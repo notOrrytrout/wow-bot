@@ -131,29 +131,27 @@
         "archive d4094a4"
       ],
       "owner": "survival",
-      "comparison": "A confirmed death remembers nearby directly targeting units with character, map, area, floor, expiry, and capacity bounds. Recent encounters inform reclaim and escape only where the evidence matches.",
+      "comparison": "Recent death risk is retained on same-worker, same-character reconnect; expiry, location and forget remain enforced.",
       "test_requirements": [
         "Recent creature entries expire with the recovery hold. Repeat deaths near one spawn, reconnect, and check that distant spawns stay unaffected."
       ],
       "disposition": "improved",
       "verification": [
-        "death_risk_reclaim_uses_current_direct_attacker_even_without_a_prior_assessment",
-        "death_risk_reclaim_does_not_leak_to_remote_spawns_of_the_same_entry",
-        "repeated_death_risk_expires_and_remains_scoped_to_character_and_area"
+        "death_risk_survives_same_character_reconnect_but_not_forget_or_character_change",
+        "reconnect_memory_forget_confirms_only_the_matching_worker_receipt"
       ],
       "feature": "Persistent death locations, `memory.rs:1116` and `risk.rs:96`",
       "legacy_reference": "archive d4094a4",
       "current_reference": "crates/wow-engine/src/lane/engine/survival.rs",
-      "baseline": "diagnostics-death-risk-baseline-a12e84c6",
+      "baseline": "death_risk_reconnect_baseline",
       "tests": [
-        "death_risk_reclaim_uses_current_direct_attacker_even_without_a_prior_assessment",
-        "death_risk_reclaim_does_not_leak_to_remote_spawns_of_the_same_entry",
-        "repeated_death_risk_expires_and_remains_scoped_to_character_and_area"
+        "death_risk_survives_same_character_reconnect_but_not_forget_or_character_change",
+        "reconnect_memory_forget_confirms_only_the_matching_worker_receipt"
       ],
-      "commit": "143232a",
-      "offline_result": "Listed tests passed offline.",
+      "commit": "da0ab65",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Session-only; reconnect persistence is not wired.",
+      "remaining_dependency": "Process-local only; worker restart clears the cache and no durable memory store is added.",
       "status": "improved"
     },
     {
@@ -482,22 +480,28 @@
         "group/encounter.rs; 902d42d"
       ],
       "owner": "survival",
-      "comparison": "Existing group pacing and local engagement work use available observations, but current GroupList projection provides loot method, not tank ownership, threat ranking or an active observed group lifecycle.",
+      "comparison": "The worker uses fresh observed threat and an explicitly assigned living tank to hold discretionary non-tank damage.",
       "test_requirements": [
         "Group encounter selection remains. Test taunting a loose attacker and reducing damage when threat approaches the tank's."
       ],
-      "disposition": "blocked-data",
-      "verification": [],
+      "disposition": "partial",
+      "verification": [
+        "observed_group_threat_uses_only_fresh_server_amounts_and_assigned_living_tank",
+        "threat_table_projects_only_complete_server_entries_and_supports_removal"
+      ],
       "feature": "Tank recovery of enemies attacking allies and threat limits, `combat/mechanics/targeting.rs:129,235`",
       "legacy_reference": "group/encounter.rs; 902d42d",
-      "current_reference": "crates/wow-state/src/group.rs; crates/wow-policy/src/group/",
-      "baseline": "Source and observation producer inspection",
-      "tests": [],
-      "commit": null,
-      "offline_result": "No runtime behavior was added.",
+      "current_reference": "crates/wow-policy/src/group/encounter.rs",
+      "baseline": "Baseline did not retain the threat table or roster.",
+      "tests": [
+        "observed_group_threat_uses_only_fresh_server_amounts_and_assigned_living_tank",
+        "threat_table_projects_only_complete_server_entries_and_supports_removal"
+      ],
+      "commit": "da0ab65",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No authoritative threat table or tank assignment with which to restore group taunt decisions.",
-      "status": "blocked_data"
+      "remaining_dependency": "No new taunt policy, peer threat inference or cross-worker shared state.",
+      "status": "partial"
     },
     {
       "id": 17,
@@ -900,28 +904,30 @@
         "6a28f3a, 05e077c, 1a10a02"
       ],
       "owner": "quests",
-      "comparison": "Visible generic gather nodes now report the unsupported capability without dispatching Gather; bounded hint search and normal grind are preserved.",
+      "comparison": "Ready cataloged mining and herbalism nodes use the correct observed profession spell and exact-node loot correlation. Unsupported resources continue to hold.",
       "test_requirements": [
         "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
       ],
-      "disposition": "blocked-proxy",
+      "disposition": "restored",
       "verification": [
-        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
-        "unsupported_gather_does_not_disable_matching_authorized_grind"
+        "copper_requires_observed_skill_known_open_lock_and_authoritative_pick",
+        "gathering_uses_stock_targeted_open_lock_and_matches_only_the_node_for_loot",
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch"
       ],
       "feature": "Gather a resource, `plugin/modes/gather.rs:211` and `plugin/action_executor/service.rs:58`",
       "legacy_reference": "6a28f3a, 05e077c, 1a10a02",
-      "current_reference": "crates/wow-engine/src/lane/engine.rs",
-      "baseline": "manager-gather-unavailable-red-149b1877",
+      "current_reference": "crates/wow-policy/src/gathering/resource.rs",
+      "baseline": "Silverleaf typed-gather baseline failed to dispatch.",
       "tests": [
-        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
-        "unsupported_gather_does_not_disable_matching_authorized_grind"
+        "copper_requires_observed_skill_known_open_lock_and_authoritative_pick",
+        "gathering_uses_stock_targeted_open_lock_and_matches_only_the_node_for_loot",
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch"
       ],
-      "commit": "d76cf53",
+      "commit": "da0ab65",
       "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Requires verified lock-specific mining/herbalism, tool/skill requirements and server loot confirmation; a generic object click is not equivalent.",
-      "status": "blocked_proxy",
+      "remaining_dependency": "Mining requires the observed stock Mining Pick. Alternative tools and non-catalog nodes are not inferred.",
+      "status": "restored",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
         "gap": "Frozen encoder does not support Gather. The worker can still queue Gather for a live node; its worker-level success fixture does not establish end-to-end dispatch or a no-repeat capability hold.",
@@ -937,7 +943,7 @@
         "6a28f3a"
       ],
       "owner": "quests",
-      "comparison": "Known Fishing and an already-equipped pole use the typed cast/bobber flow with same-character ownership, ready state, a bounded cast attempt, and matching server loot.",
+      "comparison": "Known Fishing and an already-equipped pole use the typed cast/bobber flow with same-character ownership, ready state, a bounded cast attempt, and matching server loot. The typed cast uses the stock client spell opcode.",
       "test_requirements": [
         "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
       ],
@@ -958,7 +964,7 @@
         "fishing_revalidates_current_observed_bobber_and_gather_permission_at_send",
         "fishing_bobber_uses_stock_object_frame_and_exact_loot_correlation"
       ],
-      "commit": "d76cf53",
+      "commit": "da0ab65",
       "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
       "remaining_dependency": "Automatic pole equipping and redirected fishing-hole loot are not supported.",
@@ -1243,22 +1249,26 @@
         "legacy group.rs interrupt fixtures"
       ],
       "owner": "diagnostics",
-      "comparison": "Individual interrupts are still grounded by an observed local cast and local spell readiness. Active casts do not establish group assignment, peer readiness, or legacy interruptibility evidence.",
+      "comparison": "Known interrupts use fresh casts by confirmed hostile NPCs engaged with a current observed group member; at most one local attempt.",
       "test_requirements": [
         "Local interrupts remain. With two eligible bots, test one designated interrupt and a fallback."
       ],
-      "disposition": "blocked-data",
-      "verification": [],
+      "disposition": "partial",
+      "verification": [
+        "group_cast_only_interrupts_fresh_enemy_cast_targeting_a_confirmed_member"
+      ],
       "feature": "Assign group interrupts, `plugin/modes/group.rs:581`",
       "legacy_reference": "legacy group.rs interrupt fixtures",
-      "current_reference": "crates/wow-state/src/authoritative.rs; crates/wow-policy/src/group/; crates/wow-policy/src/combat/",
-      "baseline": "Source and observation producer inspection",
-      "tests": [],
-      "commit": null,
-      "offline_result": "No runtime behavior was added.",
+      "current_reference": "crates/wow-engine/src/lane/engine/combat_interrupt.rs",
+      "baseline": "Baseline did not project server roster identities.",
+      "tests": [
+        "group_cast_only_interrupts_fresh_enemy_cast_targeting_a_confirmed_member"
+      ],
+      "commit": "da0ab65",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No authoritative roster/interrupt assignment or compatible source for group coordination.",
-      "status": "blocked_data"
+      "remaining_dependency": "No cross-worker interrupt assignment or confirmation that an attempt stopped the cast.",
+      "status": "partial"
     },
     {
       "id": 42,

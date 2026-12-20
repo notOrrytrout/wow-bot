@@ -41,7 +41,10 @@ server-confirmed position fix. The movement counters describe locally
 selected steps, not transmitted or observed progress. Geometry can be
 unavailable, and the route contains a bounded set of remaining waypoints.
 Use the evidence and freshness fields rather than assuming every field is
-known. Policy candidate traces are not available. The `why` command gives
+known. A recorded `floor_discontinuity` in navigation geometry identifies
+a local step rejection and shows the observed and sampled floor heights.
+It does not identify the cause of a server correction. Policy candidate
+traces are not available. The `why` command gives
 recorded scheduler and decision evidence, not an inferred explanation.
 
 ## Inspect quest and memory evidence
@@ -57,9 +60,12 @@ wowctl --offline --lane 7 --run RUN_ID quest search --json
 These views read the selected lane and run's worker snapshot. Quest
 objectives are server-observed active quest progress. Search and blocker
 details appear only when the worker publishes them. Inspecting memory
-returns only session-scoped counts of remembered trainers and bankers.
-It never reads or changes a persistent memory store. Use `evidence` to distinguish `recorded` (which can have
-an empty array) from `not_recorded` (`data: null`). A missing snapshot or
+returns session-scoped counts of remembered trainers and bankers, and
+when recorded, a short-lived death-risk count scoped to the same worker
+and character across reconnects. It does not expose character IDs,
+locations, or individual entries, and it never reads or changes a
+persistent memory store. Use `evidence` to distinguish `recorded` (which
+can have an empty array) from `not_recorded` (`data: null`). A missing snapshot or
 a different run is an error, not empty evidence. Offline evidence is
 reported as stale and cannot confirm current state.
 
@@ -246,6 +252,20 @@ recommendation. Backpack item use requires an observed item ID, instance
 GUID, slot, on-use spell ID, and an expected arrival position (a map,
 `point` with `x`, `y`, and `z`, and an orientation). Use only observations
 from the current character; do not guess identifiers or coordinates.
+
+Two more requests use the same local socket and permission checks:
+
+- `{"type":"fish"}` performs one cast with the known spell and an observed
+  equipped fishing pole. It reports only the cast result. It never clicks a
+  bobber or collects loot. Use the fishing mission for that full flow.
+- `{"type":"pet_follow","pet":123}` recalls the observed living, owned pet
+  of a calm character. Replace `123` with the current pet GUID. A terminal
+  `transport_accepted` means the proxy accepted the command for routing,
+  not that the pet actually moved.
+
+Automatic self-resurrection, Quest 287 exploration, and the bobber
+interaction stay in the normal policy loop; the debug sender cannot force
+them or send raw packets.
 
 A queue acknowledgment does not mean the worker executed the action.
 The CLI waits for a terminal worker event for its request only. If that
