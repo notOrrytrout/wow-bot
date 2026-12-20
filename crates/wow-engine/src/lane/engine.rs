@@ -212,6 +212,10 @@ const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
 const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
 const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
+const QUEST_SEARCH_RETRY_DELAY: Duration = Duration::from_secs(5);
+const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
+const OPPORTUNISTIC_TURN_IN_RETRY_DELAY: Duration = Duration::from_secs(30);
+const TRANSPORT_LEG_TIMEOUT: Duration = Duration::from_secs(180);
 const QUEST_ITEM_SOURCE_SEARCH_RADIUS: f32 = 5_000.0;
 const QUEST_SEARCH_ROAM_RADIUS: f32 = 25.0;
 const QUEST_TOOL_SEARCH_RANGE: f32 = 12.0;
@@ -409,6 +413,7 @@ struct ActivePlayerRecovery {
 }
 
 type SearchKey = (u32, usize, u32);
+type SearchWaypoint = (u32, u32, u32, u32);
 
 fn inventory_totals(items: &[wow_state::inventory::InventoryItemInstance]) -> BTreeMap<u32, u32> {
     let mut totals = BTreeMap::<u32, u32>::new();
@@ -447,6 +452,7 @@ pub struct LaneEngine {
     reward_metadata_waiting: Option<(u32, Instant)>,
     last_turn_in_search_query: Option<(u32, Instant)>,
     turn_in_search_failures: BTreeMap<u32, (u32, Vec3)>,
+    opportunistic_turn_in_after: BTreeMap<u32, Instant>,
     pending_movement: Option<PendingMovement>,
     next_movement: u64,
     route_job: Option<RoutePlanJob>,
@@ -457,6 +463,8 @@ pub struct LaneEngine {
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
     search_attempts: BTreeMap<SearchKey, BTreeSet<(u32, u32, u32)>>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
+    quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
+    quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
     search_retry_after: BTreeMap<SearchKey, Instant>,
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
     search_roam_cursor: BTreeMap<SearchKey, u8>,
@@ -551,6 +559,7 @@ impl LaneEngine {
             reward_metadata_waiting: None,
             last_turn_in_search_query: None,
             turn_in_search_failures: BTreeMap::new(),
+            opportunistic_turn_in_after: BTreeMap::new(),
             pending_movement: None,
             next_movement: 1,
             route_job: None,
@@ -561,6 +570,8 @@ impl LaneEngine {
             interaction_retry_after: BTreeMap::new(),
             search_attempts: BTreeMap::new(),
             quest_start_search_attempts: BTreeSet::new(),
+            quest_search_visited: BTreeMap::new(),
+            quest_waypoint_retry_after: BTreeMap::new(),
             search_retry_after: BTreeMap::new(),
             combat_target_retry_after: BTreeMap::new(),
             search_roam_cursor: BTreeMap::new(),
@@ -1004,12 +1015,26 @@ impl LaneEngine {
                         objectives,
                         complete,
                     } => {
+                        if self
+                            .state
+                            .authoritative
+                            .quests
+                            .active
+                            .get(quest)
+                            .is_none_or(|before| {
+                                before.objectives != *objectives || before.complete != *complete
+                            })
+                        {
+                            self.clear_quest_search_history(*quest);
+                        }
                         tracing::info!(lane=?self.state.lane, quest, ?objectives, complete, "authoritative quest progress updated");
                     }
                     ProtocolObservation::QuestCompleted { quest } => {
+                        self.clear_quest_search_history(*quest);
                         tracing::info!(lane=?self.state.lane, quest, "authoritative quest completion received");
                     }
                     ProtocolObservation::QuestRemoved { quest } => {
+                        self.clear_quest_search_history(*quest);
                         tracing::info!(lane=?self.state.lane, quest, "quest removed from authoritative journal");
                     }
                     ProtocolObservation::QuestTurnInDialog { quest, dialog } => {
@@ -4498,25 +4523,26 @@ impl LaneEngine {
             }
         }
         if player.map != movement.destination.map || movement.transport.is_some() {
+            if movement.started_at.elapsed() >= TRANSPORT_LEG_TIMEOUT {
+                return self
+                    .abandon_transport(&movement, "transport leg exceeded its time budget".into())
+                    .await;
+            }
             let Some(routes) = self.transport_routes.as_ref() else {
-                self.waiting(format!(
+                return self.abandon_transport(&movement, format!(
                     "travel goal is on map {} while the player is on map {}; no validated transport catalog is available",
                     movement.destination.map, player.map
-                ));
-                self.pending_movement = Some(movement);
-                return true;
+                )).await;
             };
             if movement.transport.is_none() {
                 let selected_leg = routes
                     .route_for_maps(player.map, movement.destination.map)
                     .and_then(|route| route.into_iter().next());
                 let Some((entry, leg)) = selected_leg else {
-                    self.waiting(format!(
+                    return self.abandon_transport(&movement, format!(
                         "no visible transport and no validated leg route connects map {} to map {}",
                         player.map, movement.destination.map
-                    ));
-                    self.pending_movement = Some(movement);
-                    return true;
+                    )).await;
                 };
                 let transport = nearest_visible_gameobject(
                     &self.state.authoritative.entities.0,
@@ -4575,7 +4601,13 @@ impl LaneEngine {
                 {
                     progress.observations = progress.observations.saturating_add(1);
                     if progress.observations >= traversal.max_observations {
-                        progress.phase = crate::movement::transport::TransportPhase::Blocked;
+                        return self
+                            .abandon_transport(
+                                &movement,
+                                "server did not identify the transport at the boarding point"
+                                    .into(),
+                            )
+                            .await;
                     }
                     movement.transport = Some((traversal, progress));
                     self.waiting("at the authored boarding point; waiting for the server to identify the transport gameobject".into());
@@ -4638,8 +4670,9 @@ impl LaneEngine {
                     }
                 }
                 TransportAction::Blocked => {
-                    self.waiting("transport traversal stopped because authoritative boarding, ride, exit, or waypoint checks failed".into());
-                    movement.transport = None;
+                    return self.abandon_transport(&movement,
+                        "transport traversal stopped because authoritative boarding, ride, exit, or waypoint checks failed".into()
+                    ).await;
                 }
             }
             self.pending_movement = Some(movement);
@@ -4858,8 +4891,7 @@ impl LaneEngine {
                             if movement.route_failures >= 3 {
                                 let deferred =
                                     self.record_unreachable_combat_approach(&movement, &error);
-                                self.pending_movement = None;
-                                self.current_work = None;
+                                self.release_failed_route(&movement);
                                 if deferred {
                                     self.last_wait_reason = None;
                                     return true;
@@ -4888,9 +4920,8 @@ impl LaneEngine {
                                 }),
                             );
                             if movement.route_failures >= 3 {
+                                self.release_failed_route(&movement);
                                 self.waiting("movement route worker failed three times; scheduler will re-ground before retry".into());
-                                self.pending_movement = None;
-                                self.current_work = None;
                                 return true;
                             }
                             movement.last_step = Some(Instant::now());
@@ -4912,9 +4943,8 @@ impl LaneEngine {
                             }),
                         );
                         if movement.route_failures >= 3 {
+                            self.release_failed_route(&movement);
                             self.waiting("movement route planning exceeded its deadline three times; scheduler will re-ground before retry".into());
-                            self.pending_movement = None;
-                            self.current_work = None;
                             return true;
                         }
                         movement.last_step = Some(Instant::now());
@@ -5125,6 +5155,26 @@ impl LaneEngine {
         }
     }
 
+    fn release_failed_route(&mut self, movement: &PendingMovement) {
+        if movement.purpose == MovementPurpose::SearchArea {
+            self.record_failed_search_destination(movement);
+        }
+        self.cancel_route_job();
+        self.pending_movement = None;
+        self.clear_quest_search_focus(movement.work.id);
+    }
+
+    async fn abandon_transport(&mut self, movement: &PendingMovement, reason: String) -> bool {
+        self.release_failed_route(movement);
+        // Do not send a stop command to a passenger still attached to a transport.
+        if movement.transport.is_some() && self.state.authoritative.transport.attached != Some(true)
+        {
+            self.stop_owned_movement(movement.purpose).await;
+        }
+        self.waiting(reason);
+        true
+    }
+
     async fn stop_owned_movement(&mut self, purpose: MovementPurpose) {
         if purpose == MovementPurpose::SurvivalApproach {
             let _ = self.propose_recovery(GameplayCommand::StopMovement).await;
@@ -5173,28 +5223,65 @@ impl LaneEngine {
                 .map(|_| *quest),
             _ => None,
         });
-        if focused_quest.is_some() {
-            return focused_quest;
-        }
-        let available = active
-            .iter()
-            .find(|(quest, progress)| {
-                !progress.complete
-                    && !self
-                        .search_retry_after
-                        .iter()
-                        .any(|((retry_quest, _, _), retry_after)| {
-                            retry_quest == *quest && *retry_after > now
-                        })
-            })
-            .map(|(&quest, _)| quest);
-
-        available.or_else(|| {
+        let ready = |quest| {
+            !self
+                .search_retry_after
+                .iter()
+                .any(|(&(retry_quest, _, _), &retry_after)| {
+                    retry_quest == quest && retry_after > now
+                })
+        };
+        focused_quest.filter(|&quest| ready(quest)).or_else(|| {
             active
                 .iter()
-                .find(|(_, progress)| !progress.complete)
+                .find(|(quest, progress)| !progress.complete && ready(**quest))
                 .map(|(&quest, _)| quest)
         })
+    }
+
+    fn ready_quest_turn_in(&self) -> Option<u32> {
+        use wow_state::quests::QuestTurnInStage;
+        let quests = &self.state.authoritative.quests;
+        quests.turn_in.iter().find_map(|(&quest, dialog)| {
+            (quests
+                .active
+                .get(&quest)
+                .is_some_and(|progress| progress.complete)
+                && matches!(
+                    dialog.stage,
+                    QuestTurnInStage::RequestItems { can_complete: true }
+                        | QuestTurnInStage::OfferReward { .. }
+                ))
+            .then_some(quest)
+        })
+    }
+
+    fn next_opportunistic_turn_in(&mut self, now: Instant) -> Option<u32> {
+        let active = &self.state.authoritative.quests.active;
+        if !self
+            .search_retry_after
+            .iter()
+            .any(|(&(quest, _, _), &until)| {
+                until > now
+                    && active
+                        .get(&quest)
+                        .is_some_and(|progress| !progress.complete)
+            })
+        {
+            return None;
+        }
+        let (&quest, _) = active.iter().find(|(quest, progress)| {
+            progress.complete
+                && self
+                    .opportunistic_turn_in_after
+                    .get(quest)
+                    .is_none_or(|&until| until <= now)
+        })?;
+        // Try a completed quest during a search pause without letting an
+        // unavailable turn-in giver starve other runnable objectives.
+        self.opportunistic_turn_in_after
+            .insert(quest, now + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
+        Some(quest)
     }
 
     async fn tick_quest(&mut self) -> bool {
@@ -5297,6 +5384,13 @@ impl LaneEngine {
             self.defer_quest_giver(giver);
             tracing::warn!(lane=?self.state.lane, ?giver, "quest giver did not return a quest list; delaying another interaction");
             self.pending_giver_interaction = None;
+        }
+
+        if let Some(quest) = self
+            .ready_quest_turn_in()
+            .or_else(|| self.next_opportunistic_turn_in(Instant::now()))
+        {
+            return self.tick_complete_quest(quest).await;
         }
 
         let offer = self
@@ -5720,14 +5814,14 @@ impl LaneEngine {
                 mut alternatives,
                 source,
             } => {
+                let key = (quest, objective, 0);
                 let cross_map = self
-                    .state
-                    .authoritative
-                    .position
-                    .player
-                    .is_some_and(|player| player.map != destination.map);
+                    .active_mover_position()
+                    .is_some_and(|mover| mover.map != destination.map);
                 if source == "server-poi" || cross_map {
                     let Some(controller) = self.movement_controller.as_ref() else {
+                        self.search_retry_after
+                            .insert(key, Instant::now() + QUEST_SEARCH_RETRY_DELAY);
                         self.waiting(format!("quest {quest} travel goal is on map {}; navigation controller is unavailable", destination.map));
                         return true;
                     };
@@ -5739,6 +5833,8 @@ impl LaneEngine {
                             }
                         }
                         Err(error) => {
+                            self.search_retry_after
+                                .insert(key, Instant::now() + QUEST_WAYPOINT_RETRY_DELAY);
                             self.waiting(format!("quest {quest} destination is not a validated ground point: {error:?}"));
                             return true;
                         }
@@ -5750,17 +5846,28 @@ impl LaneEngine {
                     destination,
                 });
                 if cross_map {
-                    self.queue_world_movement(
-                        destination,
-                        QUEST_SEARCH_ARRIVAL_RANGE,
-                        None,
-                        PlanOrigin::SystemPolicy,
-                        work,
-                        MovementPurpose::SearchArea,
-                    );
+                    if self
+                        .next_quest_search_destination(
+                            key,
+                            destination.map,
+                            &[destination.point],
+                            None,
+                        )
+                        .is_some()
+                    {
+                        self.queue_world_movement(
+                            destination,
+                            QUEST_SEARCH_ARRIVAL_RANGE,
+                            None,
+                            PlanOrigin::SystemPolicy,
+                            work,
+                            MovementPurpose::SearchArea,
+                        );
+                    } else {
+                        self.waiting(format!("quest {quest} objective {objective} is waiting to retry its transport route"));
+                    }
                     return true;
                 }
-                let key = (quest, objective, 0);
                 let current_pos = self.active_mover_position().map(|position| position.point);
                 let arrived = current_pos
                     .is_some_and(|position| quest_search_arrived(position, destination.point));
@@ -5772,21 +5879,18 @@ impl LaneEngine {
                     current_pos.unwrap_or(destination.point),
                     destination.point,
                 );
-                let Some(destination) = self.next_search_destination(
+                let Some(destination) = self.next_quest_search_destination(
                     key,
+                    destination.map,
                     &candidates,
                     arrived.then_some(destination.point),
                 ) else {
-                    if travel_only {
-                        self.waiting(format!(
-                            "quest {quest} objective {objective} is waiting to retry its distant waypoint"
-                        ));
-                        return true;
-                    }
-                    let origin = current_pos.unwrap_or(destination.point);
-                    let roam = self.next_search_roam_destination(key, origin);
-                    tracing::info!(lane=?self.state.lane, quest, objective, x=roam.x, y=roam.y, "quest objective search found no new hint; roaming before another search");
-                    self.queue_search_movement(roam, work).await;
+                    let reason = if travel_only {
+                        "is waiting to retry its distant waypoint"
+                    } else {
+                        "has no new usable search hint; waiting for fresh evidence"
+                    };
+                    self.waiting(format!("quest {quest} objective {objective} {reason}"));
                     return true;
                 };
                 tracing::info!(lane=?self.state.lane, quest, objective, work_id=?work.id, %source, x=destination.x, y=destination.y, "quest scheduler starting bounded objective-area travel");
@@ -5821,13 +5925,15 @@ impl LaneEngine {
                         .filter(|point| quest_search_arrived(position, *point))
                         .min_by(|a, b| position.distance(*a).total_cmp(&position.distance(*b)))
                 });
-                let Some(destination) =
-                    self.next_search_destination(key, &candidates, reached_destination)
-                else {
-                    let origin = current_pos.unwrap_or_default();
-                    let roam = self.next_search_roam_destination(key, origin);
-                    tracing::info!(lane=?self.state.lane, quest, item, current, required, x=roam.x, y=roam.y, "quest item search found no new source hint; roaming before another search");
-                    self.queue_search_movement(roam, work).await;
+                let Some(destination) = active_position.and_then(|position| {
+                    self.next_quest_search_destination(
+                        key,
+                        position.map,
+                        &candidates,
+                        reached_destination,
+                    )
+                }) else {
+                    self.waiting(format!("quest {quest} item {item} has no new usable source hint; waiting for fresh evidence"));
                     return true;
                 };
                 if reached_destination != Some(destination) {
@@ -6047,7 +6153,15 @@ impl LaneEngine {
             }
             return;
         }
-        self.record_objective_search_attempt(movement);
+        if let Some(key) = quest_search_key(&movement.work.key) {
+            self.quest_search_visited
+                .entry(key)
+                .or_default()
+                .insert(quest_start_search_point_key(
+                    movement.destination.map,
+                    movement.destination.point,
+                ));
+        }
     }
 
     fn record_failed_search_destination(&mut self, movement: &PendingMovement) {
@@ -6068,21 +6182,15 @@ impl LaneEngine {
                 ));
             return;
         }
-        self.record_objective_search_attempt(movement);
-    }
-
-    fn record_objective_search_attempt(&mut self, movement: &PendingMovement) {
-        let key = match &movement.work.key {
-            QuestWorkKey::TravelToObjective {
-                quest, objective, ..
-            } => (*quest, *objective, 0),
-            QuestWorkKey::CollectItem { quest, item } => (*quest, usize::MAX, *item),
-            _ => return,
-        };
-        self.search_attempts
-            .entry(key)
-            .or_default()
-            .insert(search_point_key(movement.destination.point));
+        if let Some(key) = quest_search_key(&movement.work.key) {
+            let now = Instant::now();
+            let waypoint =
+                quest_start_search_point_key(movement.destination.map, movement.destination.point);
+            self.quest_waypoint_retry_after
+                .insert((key, waypoint), now + QUEST_WAYPOINT_RETRY_DELAY);
+            self.search_retry_after
+                .insert(key, now + QUEST_SEARCH_RETRY_DELAY);
+        }
     }
 
     fn record_turn_in_search_failure(&mut self, quest: u32, player: WorldPosition) {
@@ -6162,6 +6270,54 @@ impl LaneEngine {
             }
             _ => true,
         }
+    }
+
+    fn clear_quest_search_history(&mut self, quest: u32) {
+        self.opportunistic_turn_in_after.remove(&quest);
+        self.quest_search_visited
+            .retain(|&(tracked, _, _), _| tracked != quest);
+        self.quest_waypoint_retry_after
+            .retain(|&((tracked, _, _), _), _| tracked != quest);
+        self.search_retry_after
+            .retain(|&(tracked, _, _), _| tracked != quest);
+    }
+
+    fn next_quest_search_destination(
+        &mut self,
+        key: SearchKey,
+        map: u32,
+        candidates: &[Vec3],
+        reached: Option<Vec3>,
+    ) -> Option<Vec3> {
+        let now = Instant::now();
+        let visited = self.quest_search_visited.entry(key).or_default();
+        if let Some(point) = reached {
+            visited.insert(quest_start_search_point_key(map, point));
+        }
+        if self
+            .search_retry_after
+            .get(&key)
+            .is_some_and(|deadline| *deadline > now)
+        {
+            return None;
+        }
+        self.search_retry_after.remove(&key);
+        self.quest_waypoint_retry_after
+            .retain(|_, deadline| *deadline > now);
+        let next = candidates.iter().take(5).copied().find(|&point| {
+            let waypoint = quest_start_search_point_key(map, point);
+            !visited.contains(&waypoint)
+                && !self
+                    .quest_waypoint_retry_after
+                    .contains_key(&(key, waypoint))
+        });
+        if next.is_none() {
+            // Keep visited points across retries. The scheduler may recheck live
+            // targets or updated hints, but it must not walk the same sweep again.
+            self.search_retry_after
+                .insert(key, now + QUEST_SEARCH_RETRY_DELAY);
+        }
+        next
     }
 
     fn next_search_destination(
@@ -7520,12 +7676,15 @@ impl LaneEngine {
         self.reward_metadata_waiting = None;
         self.last_turn_in_search_query = None;
         self.turn_in_search_failures.clear();
+        self.opportunistic_turn_in_after.clear();
         self.cancel_route_job();
         self.pending_movement = None;
         self.pending_facing = None;
         self.pending_quest_action = None;
         self.search_attempts.clear();
         self.quest_start_search_attempts.clear();
+        self.quest_search_visited.clear();
+        self.quest_waypoint_retry_after.clear();
         self.search_retry_after.clear();
         self.combat_target_retry_after.clear();
         self.search_roam_cursor.clear();
@@ -7858,7 +8017,17 @@ fn movement_failure(
 fn search_point_key(point: Vec3) -> (u32, u32, u32) {
     (point.x.to_bits(), point.y.to_bits(), point.z.to_bits())
 }
-fn quest_start_search_point_key(map: u32, point: Vec3) -> (u32, u32, u32, u32) {
+fn quest_search_key(work: &QuestWorkKey) -> Option<SearchKey> {
+    match *work {
+        QuestWorkKey::TravelToObjective {
+            quest, objective, ..
+        } if quest != 0 => Some((quest, objective, 0)),
+        QuestWorkKey::CollectItem { quest, item } => Some((quest, usize::MAX, item)),
+        _ => None,
+    }
+}
+
+fn quest_start_search_point_key(map: u32, point: Vec3) -> SearchWaypoint {
     let (x, y, z) = search_point_key(point);
     (map, x, y, z)
 }
@@ -11957,11 +12126,11 @@ mod tests {
         engine
             .search_retry_after
             .insert((3361, 0, 0), Instant::now() + Duration::from_secs(30));
-        assert_eq!(engine.next_incomplete_quest(), Some(182));
+        assert_eq!(engine.next_incomplete_quest(), None);
     }
 
     #[test]
-    fn far_apart_collection_quest_keeps_focus_while_search_is_retrying() {
+    fn focused_collection_quest_yields_only_while_deferred() {
         let mut authoritative = wow_state::AuthoritativeState::default();
         authoritative
             .quests
@@ -11988,12 +12157,13 @@ mod tests {
             quest: 3361,
             item: 10438,
         });
+        assert_eq!(engine.next_incomplete_quest(), Some(3361));
         engine.search_retry_after.insert(
             (3361, usize::MAX, 10438),
             Instant::now() + Duration::from_secs(5),
         );
 
-        assert_eq!(engine.next_incomplete_quest(), Some(3361));
+        assert_eq!(engine.next_incomplete_quest(), Some(182));
     }
 
     #[test]
@@ -12145,15 +12315,13 @@ mod tests {
 
         assert!(travel_only);
         assert_eq!(
-            engine.next_search_destination(key, &candidates, None),
+            engine.next_quest_search_destination(key, 0, &candidates, None),
             Some(destination)
         );
-        engine
-            .search_attempts
-            .entry(key)
-            .or_default()
-            .insert(search_point_key(destination));
-        assert_eq!(engine.next_search_destination(key, &candidates, None), None);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &candidates, Some(destination)),
+            None
+        );
         assert!(engine.search_retry_after[&key] > Instant::now());
     }
 
@@ -12170,6 +12338,139 @@ mod tests {
             first_tick + Duration::from_millis(50),
         ));
         assert!((movement_step_distance(7.0, Some(first_tick), next_tick) - 0.7).abs() < 0.001);
+    }
+
+    #[test]
+    fn failed_quest_route_defers_that_waypoint_and_selects_an_alternative() {
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(11)), Default::default());
+        let key = (287, 0, 0);
+        let point = Vec3::new(600.0, 0.0, 0.0);
+        let alternate = Vec3::new(700.0, 0.0, 0.0);
+        let destination = WorldPosition {
+            map: 0,
+            point,
+            orientation: 0.0,
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 287,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let movement = engine.pending_movement.take().unwrap();
+        engine.release_failed_route(&movement);
+
+        assert!(engine.current_work.is_none());
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point, alternate], None),
+            None
+        );
+        engine.search_retry_after.remove(&key);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point, alternate], None),
+            Some(alternate)
+        );
+        assert!(
+            !engine.quest_search_visited[&key].contains(&quest_start_search_point_key(0, point))
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_cross_map_travel_releases_work_and_defers_its_destination() {
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.session.in_world = true;
+        authoritative.position.player = Some(WorldPosition {
+            map: 0,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            orientation: 0.0,
+        });
+        authoritative.quests.active.insert(287, Default::default());
+        authoritative.quests.active.insert(412, Default::default());
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(11)), authoritative);
+        let destination = WorldPosition {
+            map: 1,
+            point: Vec3::new(600.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 287,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.quest_waypoint_retry_after.contains_key(&(
+            (287, 0, 0),
+            quest_start_search_point_key(1, destination.point)
+        )));
+        assert_eq!(engine.next_incomplete_quest(), Some(412));
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[test]
+    fn exhausted_quest_hints_stay_visited_but_new_hints_and_progress_can_unblock_search() {
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(11)), Default::default());
+        let key = (287, 0, 0);
+        let point = Vec3::new(50.0, 0.0, 0.0);
+        let new_point = Vec3::new(60.0, 0.0, 0.0);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point], Some(point)),
+            None
+        );
+        engine.search_retry_after.remove(&key);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point], None),
+            None
+        );
+        engine.search_retry_after.remove(&key);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point, new_point], None),
+            Some(new_point)
+        );
+        engine.clear_quest_search_history(287);
+        assert_eq!(
+            engine.next_quest_search_destination(key, 0, &[point], None),
+            Some(point)
+        );
+    }
+
+    #[test]
+    fn deferred_objective_gives_completed_quest_a_turn_without_starving_other_objectives() {
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.quests.active.insert(287, Default::default());
+        authoritative.quests.active.insert(
+            400,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        authoritative.quests.active.insert(412, Default::default());
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(11)), authoritative);
+        let now = Instant::now();
+        assert_eq!(engine.next_opportunistic_turn_in(now), None);
+        engine
+            .search_retry_after
+            .insert((287, 0, 0), now + QUEST_SEARCH_RETRY_DELAY);
+        assert_eq!(engine.next_opportunistic_turn_in(now), Some(400));
+        assert_eq!(engine.next_opportunistic_turn_in(now), None);
+        assert_eq!(engine.next_incomplete_quest(), Some(412));
     }
 
     #[test]
