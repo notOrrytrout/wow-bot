@@ -12,7 +12,7 @@ tools/check-binrw-future-compat.sh
 python3 -m unittest discover -s tools/tests -v
 ```
 
-The workspace pins Tentacli 15.3.2 in `Cargo.toml`. If Cargo reports an adapter API mismatch after a dependency change, compare the adapter with that pinned revision before changing the runtime interfaces.
+The workspace pins Tentacli 16.0.0 at revision `8dc29b48` in `Cargo.toml`. If Cargo reports an adapter API mismatch after a dependency change, compare the adapter with that pinned revision before changing the runtime interfaces.
 
 The most important regression areas are:
 

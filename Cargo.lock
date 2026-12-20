@@ -2361,8 +2361,8 @@ dependencies = [
 
 [[package]]
 name = "tentacli"
-version = "15.3.2"
-source = "git+https://github.com/tench-rt/tentacli?rev=b36d1e384e0a99557c8814112d32c7545b20e95b#b36d1e384e0a99557c8814112d32c7545b20e95b"
+version = "16.0.0"
+source = "git+https://github.com/tench-rt/tentacli?rev=8dc29b48f2b784670be0569003af75eeb20c3515#8dc29b48f2b784670be0569003af75eeb20c3515"
 dependencies = [
  "anyhow",
  "anymap2",

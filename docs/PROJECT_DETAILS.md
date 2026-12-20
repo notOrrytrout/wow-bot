@@ -31,4 +31,4 @@ Run the workspace checks in [Testing](TESTING.md), then use its live scenarios f
 
 ## Dependency note
 
-The workspace pins Tentacli 15.3.2. Tentacli still requires `binrw` 0.14, so `vendor/binrw-compat` provides that package interface by re-exporting `binrw` 0.15.2. `tools/check-binrw-future-compat.sh` makes the Rust lint that prompted this bridge an error during a workspace check.
+The workspace pins [Tentacli 16.0.0](https://github.com/tench-rt/tentacli/tree/v16.0.0) at the exact `8dc29b48` revision. Tentacli still requires `binrw` 0.14, so `vendor/binrw-compat` provides that package interface by re-exporting `binrw` 0.15.2. `tools/check-binrw-future-compat.sh` makes the Rust lint that prompted this bridge an error during a workspace check.

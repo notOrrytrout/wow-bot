@@ -94,8 +94,8 @@ the expected inventory item. The catalog covers direct item recipes,
 not applying permanent enchants, disenchanting, milling or prospecting.
 
 Profession changes were verified on `290930f`: 787 locked workspace tests
-and three local map fixtures passed offline. Tentacli remains pinned to
-`15.3.2` at `b36d1e38`. No live realm was contacted.
+and three local map fixtures passed offline against the then-current
+Tentacli 15.3.2 pin. No live realm was contacted.
 
 ## Read, follow, and wait
 
