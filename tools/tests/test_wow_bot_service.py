@@ -31,6 +31,7 @@ class WowBotServiceScriptTests(unittest.TestCase):
         self.cargo_log = Path(self.temp.name) / "cargo.log"
         self.write_command("cargo", self.fake_cargo())
         self.write_command("launchctl", self.fake_launchctl())
+        self.write_command("sleep", "#!/bin/sh\nexit 0\n")
 
     def write_command(self, name, contents):
         command = self.bin_dir / name
@@ -42,10 +43,20 @@ class WowBotServiceScriptTests(unittest.TestCase):
         return """#!/bin/sh
 set -eu
 printf '%s\\n' "$*" >> "$FAKE_CARGO_LOG"
-mkdir -p target/debug
-printf '#!/bin/sh\\nexit 0\\n' > target/debug/wow-bot-supervisor
-printf '#!/bin/sh\\nexit 0\\n' > target/debug/wow-bot-worker
-chmod +x target/debug/wow-bot-supervisor target/debug/wow-bot-worker
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+target = (Path.cwd() / os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
+for package in ("wow-bot-supervisor", "wow-bot-worker"):
+    binary = target / "debug" / package
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(f"#!/bin/sh\\n# Built in {target}\\nexit 0\\n")
+    binary.chmod(0o755)
+    print(json.dumps({"reason": "compiler-artifact",
+        "target": {"name": package, "kind": ["bin"]}, "executable": str(binary)}))
+PY
 """
 
     @staticmethod
@@ -65,7 +76,11 @@ case "$1" in
     exit 1
     ;;
   bootstrap)
-    touch "$FAKE_LAUNCHCTL_STATE"
+    if [ "${FAKE_START_INACTIVE:-0}" = 1 ]; then
+      echo inactive > "$FAKE_LAUNCHCTL_STATE"
+    else
+      touch "$FAKE_LAUNCHCTL_STATE"
+    fi
     ;;
   bootout)
     rm -f "$FAKE_LAUNCHCTL_STATE"
@@ -76,7 +91,7 @@ case "$1" in
 esac
 """
 
-    def run_service(self, action):
+    def run_service(self, action, **overrides):
         env = os.environ.copy()
         env.update(
             {
@@ -86,6 +101,8 @@ esac
                 "FAKE_LAUNCHCTL_STATE": str(self.state_file),
             }
         )
+        env.pop("CARGO_TARGET_DIR", None)
+        env.update(overrides)
         return subprocess.run(
             ["/bin/zsh", str(self.script), action],
             cwd=self.root,
@@ -106,7 +123,7 @@ esac
         started = self.run_service("start")
         self.assertEqual(started.returncode, 0, started.stderr)
         self.assertIn("Started wow-bot as a background service.", started.stdout)
-        self.assertEqual(self.cargo_log.read_text().splitlines(), ["build -p wow-bot-supervisor -p wow-bot-worker"])
+        self.assertEqual(self.cargo_log.read_text().splitlines(), ["build --locked --message-format=json-render-diagnostics -p wow-bot-supervisor -p wow-bot-worker"])
 
         service_dir = self.root / "tmp" / "service"
         plist_path = service_dir / "com.wowbot.supervisor.plist"
@@ -132,6 +149,25 @@ esac
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertIn("wow-bot service is already running.", repeated.stdout)
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
+
+    def test_start_copies_reported_artifacts_instead_of_stale_default_binaries(self):
+        default = self.root / "target" / "debug"
+        default.mkdir(parents=True)
+        for name in ("wow-bot-supervisor", "wow-bot-worker"):
+            (default / name).write_text("stale default")
+        custom = self.root / "non default target"
+        started = self.run_service("start", CARGO_TARGET_DIR=str(custom))
+        self.assertEqual(started.returncode, 0, started.stderr)
+        service_bin = self.root / "tmp" / f"bin-{os.getuid()}"
+        for name in ("wow-bot-supervisor", "wow-bot-worker"):
+            self.assertIn(str(custom), (service_bin / name).read_text())
+            self.assertEqual((default / name).read_text(), "stale default")
+
+    def test_failed_start_unloads_keepalive_service(self):
+        result = self.run_service("start", FAKE_START_INACTIVE="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not stay running", result.stderr)
+        self.assertFalse(self.state_file.exists())
 
     def test_stop_unloads_service_and_stopped_status_fails(self):
         self.assertEqual(self.run_service("start").returncode, 0)

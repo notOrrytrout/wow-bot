@@ -12,8 +12,6 @@ BOOTSTRAP_PLIST="$SERVICE_DIR/com.wowbot.supervisor.$(id -u).plist"
 LABEL="com.wowbot.supervisor"
 DOMAIN="gui/$(id -u)"
 CONFIG="$(cd "$ROOT/.." && pwd)/config.toml"
-SUPERVISOR="$ROOT/target/debug/wow-bot-supervisor"
-WORKER="$ROOT/target/debug/wow-bot-worker"
 SERVICE_BIN_DIR="$TMP_ROOT/bin-$(id -u)"
 SERVICE_SUPERVISOR="$SERVICE_BIN_DIR/wow-bot-supervisor"
 SERVICE_WORKER="$SERVICE_BIN_DIR/wow-bot-worker"
@@ -56,6 +54,56 @@ loaded() {
   launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
 }
 
+install_binaries() {
+  local artifacts
+  artifacts="$(mktemp "$SERVICE_DIR/cargo-artifacts.XXXXXX")"
+  if ! (cd "$ROOT" && cargo build --locked --message-format=json-render-diagnostics -p wow-bot-supervisor -p wow-bot-worker) >"$artifacts"; then
+    rm -f "$artifacts"
+    return 1
+  fi
+  mkdir -p "$SERVICE_BIN_DIR"
+  if /usr/bin/python3 - "$artifacts" "$SERVICE_BIN_DIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+artifact_file, install_dir = map(Path, sys.argv[1:])
+expected = {"wow-bot-supervisor", "wow-bot-worker"}
+binaries = {}
+with artifact_file.open() as stream:
+    for line in stream:
+        try:
+            artifact = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        target = artifact.get("target", {})
+        name = target.get("name")
+        executable = artifact.get("executable")
+        if (artifact.get("reason") == "compiler-artifact" and name in expected
+                and "bin" in target.get("kind", []) and executable):
+            binaries[name] = Path(executable)
+
+if set(binaries) != expected or not all(path.is_file() for path in binaries.values()):
+    sys.exit("Cargo did not report both wow-bot executables")
+
+with tempfile.TemporaryDirectory(prefix=".install-", dir=install_dir) as staging:
+    stage = Path(staging)
+    for name, binary in binaries.items():
+        shutil.copy2(binary, stage / name)
+    for name in sorted(expected):
+        os.replace(stage / name, install_dir / name)
+PY
+  then
+    rm -f "$artifacts"
+  else
+    rm -f "$artifacts"
+    return 1
+  fi
+}
+
 start_service() {
   if loaded; then
     if running; then
@@ -66,14 +114,17 @@ start_service() {
     print "Removing the loaded wow-bot service that is not running."
     launchctl bootout "$DOMAIN/$LABEL"
   fi
-  (cd "$ROOT" && cargo build -p wow-bot-supervisor -p wow-bot-worker)
-  mkdir -p "$SERVICE_BIN_DIR"
-  cp "$SUPERVISOR" "$SERVICE_SUPERVISOR"
-  cp "$WORKER" "$SERVICE_WORKER"
+  install_binaries
   write_plist
   cp "$PLIST" "$BOOTSTRAP_PLIST"
   launchctl bootstrap "$DOMAIN" "$BOOTSTRAP_PLIST"
-  wait_for_startup
+  if ! wait_for_startup; then
+    # KeepAlive would otherwise retry indefinitely after reporting failure.
+    if loaded && ! launchctl bootout "$DOMAIN/$LABEL"; then
+      print -u2 "Failed to unload the unsuccessful wow-bot launch."
+    fi
+    return 1
+  fi
   print "Started wow-bot as a background service."
   status_service
 }
@@ -109,19 +160,25 @@ status_service() {
   print "console log: $CONSOLE_LOG"
 }
 
+running_pid() {
+  launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '
+    /^[[:space:]]*pid = [0-9]+[[:space:]]*$/ && !pid { pid=$3 }
+    END { if (pid) print pid; else exit 1 }
+  '
+}
+
 running() {
-  launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '/^[[:space:]]*pid = / { found=1 } END { exit !found }'
+  running_pid >/dev/null
 }
 
 wait_for_startup() {
-  local attempt
+  local attempt first second
   for attempt in {1..20}; do
-    if running; then
+    if first="$(running_pid)"; then
       sleep 2
-      if running; then
+      if second="$(running_pid)" && [[ "$first" == "$second" ]]; then
         return 0
       fi
-      break
     fi
     sleep 0.5
   done
