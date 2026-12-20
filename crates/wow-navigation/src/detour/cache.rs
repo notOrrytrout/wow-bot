@@ -82,16 +82,26 @@ struct LoadedTiles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NegativeRouteEndpointKey {
-    bucket: [i32; 3],
-    polygon: Option<PolygonRef>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NegativeRouteKey {
     graph_id: u64,
-    start: NegativeRouteEndpointKey,
-    end: NegativeRouteEndpointKey,
+    start: [u32; 3],
+    end: [u32; 3],
+}
+
+impl NegativeRouteKey {
+    fn new(graph_id: u64, start: DetourPoint, end: DetourPoint) -> Self {
+        // Neighboring endpoints can lie on opposite sides of a walkable
+        // projection boundary or differ in recovery eligibility even when
+        // the nearest polygon ID matches. Reuse only the exact failed query.
+        let bits = |point: DetourPoint| {
+            [point.x, point.y, point.z].map(|axis| if axis == 0.0 { 0 } else { axis.to_bits() })
+        };
+        Self {
+            graph_id,
+            start: bits(start),
+            end: bits(end),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,26 +133,6 @@ fn negative_route_cacheable(error: &NavigationError) -> bool {
     )
 }
 
-fn route_point_bucket(point: (f32, f32, f32)) -> [i32; 3] {
-    const XY_BUCKET_YARDS: f32 = 1.0;
-    const Z_BUCKET_YARDS: f32 = 0.5;
-    [
-        (point.0 / XY_BUCKET_YARDS).floor() as i32,
-        (point.1 / XY_BUCKET_YARDS).floor() as i32,
-        (point.2 / Z_BUCKET_YARDS).floor() as i32,
-    ]
-}
-
-fn negative_route_endpoint_key(
-    point: DetourPoint,
-    polygon: Option<PolygonRef>,
-) -> NegativeRouteEndpointKey {
-    NegativeRouteEndpointKey {
-        bucket: route_point_bucket(point.to_wow()),
-        polygon,
-    }
-}
-
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct LocalSurfaceSample {
     pub available: bool,
@@ -162,13 +152,16 @@ impl NavigationData {
         if points.is_empty() || points.len() > super::vision::MAX_LOCAL_VISION_POINTS {
             return None;
         }
+        let started_at = Instant::now();
         Some(super::vision::LocalGeometrySample::new(
+            started_at,
             self.cached_surface_samples(map_id, points),
         ))
     }
 
-    /// Sample only route-loaded tiles. Missing or malformed tiles are unknown,
-    /// not obstacles. This performs no route search or filesystem access.
+    /// Sample route-local tiles. Missing or malformed tiles are unknown, not
+    /// obstacles. Tile identities are checked against disk and refreshed when
+    /// needed; this does not perform a route search.
     pub fn cached_surface_samples(
         &self,
         map_id: u32,
@@ -355,8 +348,9 @@ impl NavigationData {
             .collect()
     }
 
-    /// Observe alternative surfaces in cached tiles. Ranking is advisory;
-    /// neither route connectivity nor independent collision is inferred.
+    /// Observe alternative surfaces, checking cached tile identities against
+    /// disk. Ranking is advisory; neither route connectivity nor independent
+    /// collision is inferred.
     pub fn cached_surface_candidates(
         &self,
         map_id: u32,
@@ -685,15 +679,7 @@ impl NavigationData {
             components = graph.component_count(),
             "navigation graph ready"
         );
-        let start_polygon = nearest_loaded_polygon(&tiles, start, allow_water, &self.tuning)
-            .map(|(polygon, _)| polygon);
-        let end_polygon = nearest_loaded_polygon(&tiles, end_probe, allow_water, &self.tuning)
-            .map(|(polygon, _)| polygon);
-        let negative_key = NegativeRouteKey {
-            graph_id,
-            start: negative_route_endpoint_key(start, start_polygon),
-            end: negative_route_endpoint_key(end_probe, end_polygon),
-        };
+        let negative_key = NegativeRouteKey::new(graph_id, start, end_probe);
         if let Some(error) = self.cached_negative_route(negative_key) {
             tracing::debug!(
                 map_id,
@@ -715,6 +701,7 @@ impl NavigationData {
             cancelled,
             Some(graph.as_ref()),
         );
+        ensure_route_not_cancelled(cancelled)?;
         if let Err(error) = &result
             && let Some(error) = navigation_error(error)
             && negative_route_cacheable(error)
@@ -830,5 +817,29 @@ impl NavigationData {
         })?;
         ensure_route_not_cancelled(cancelled)?;
         Ok(projected.1.to_wow_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_routes_do_not_poison_neighboring_endpoint_queries() {
+        let start = DetourPoint::from_wow(1.0, 1.0, 1.0).unwrap();
+        let first = DetourPoint::from_wow(2.1, 3.0, 4.0).unwrap();
+        let second = DetourPoint::from_wow(2.2, 3.0, 4.0).unwrap();
+        assert_ne!(
+            NegativeRouteKey::new(7, start, first),
+            NegativeRouteKey::new(7, start, second)
+        );
+        assert_ne!(
+            NegativeRouteKey::new(7, start, first),
+            NegativeRouteKey::new(7, second, first)
+        );
+        assert_ne!(
+            NegativeRouteKey::new(7, start, first),
+            NegativeRouteKey::new(8, start, first)
+        );
     }
 }

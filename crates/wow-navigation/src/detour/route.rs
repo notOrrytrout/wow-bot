@@ -564,7 +564,10 @@ pub(super) fn connected_direct_surface_route(
     let Some(last) = route.last().copied() else {
         return Ok(None);
     };
-    if (last.x - end.1.x).hypot(last.z - end.1.z) > HORIZONTAL_EPSILON
+    // A close point on an overlapping floor is not proof that the route
+    // actually crossed a portal into the destination polygon.
+    if polygon != end.0
+        || (last.x - end.1.x).hypot(last.z - end.1.z) > HORIZONTAL_EPSILON
         || (last.y - end.1.y).abs() > MAX_SAMPLE_VERTICAL_DELTA_YARDS
     {
         return Ok(None);
@@ -1232,5 +1235,71 @@ pub(super) fn log_nearest_polygon_failure(
             walkable_polygons,
             allow_water
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_route_cannot_replace_its_last_point_with_an_unreached_stacked_floor() {
+        let tile = test_tile(
+            vec![
+                [0., 0., 0.],
+                [3., 0., 0.],
+                [3., 0., 3.],
+                [0., 0., 3.],
+                [0., 1., 0.],
+                [3., 1., 0.],
+                [3., 1., 3.],
+                [0., 1., 3.],
+            ],
+            &[&[0, 1, 2, 3], &[4, 5, 6, 7]],
+        );
+        let from_poly = PolygonRef {
+            tile: 0,
+            polygon: 0,
+        };
+        let to_poly = PolygonRef {
+            tile: 0,
+            polygon: 1,
+        };
+        let from = DetourPoint {
+            x: 0.5,
+            y: 0.0,
+            z: 0.5,
+        };
+        let to = DetourPoint {
+            x: 2.5,
+            y: 1.0,
+            z: 0.5,
+        };
+        let tiles = [tile];
+        assert!(
+            connected_direct_surface_route(
+                &tiles,
+                &HashMap::new(),
+                (from_poly, from),
+                (to_poly, to),
+                1.0,
+                &|| false
+            )
+            .unwrap()
+            .is_none()
+        );
+        let same_floor = DetourPoint { y: 0.0, ..to };
+        assert!(
+            connected_direct_surface_route(
+                &tiles,
+                &HashMap::new(),
+                (from_poly, from),
+                (from_poly, same_floor),
+                1.0,
+                &|| false
+            )
+            .unwrap()
+            .is_some()
+        );
     }
 }

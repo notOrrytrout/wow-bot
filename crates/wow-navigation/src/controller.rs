@@ -620,7 +620,7 @@ impl MovementController {
             self.maximum_step,
             step_range,
             LocomotionMode::Ground,
-            use_3d_arrival,
+            use_3d_arrival || !final_waypoint,
         )
     }
 
@@ -735,7 +735,7 @@ impl MovementController {
         };
         while route.index + 1 < route.points.len() {
             let point = route.points[route.index];
-            if (point.x - current.x).hypot(point.y - current.y) <= INTERMEDIATE_WAYPOINT_RANGE {
+            if current.distance(point) <= INTERMEDIATE_WAYPOINT_RANGE {
                 route.index += 1;
                 continue;
             }
@@ -774,20 +774,32 @@ fn route_segment_height(current: Vec3, waypoint: Vec3, step: Vec3) -> f32 {
 }
 
 fn should_skip_dense_collinear_waypoint(current: Vec3, point: Vec3, next: Vec3) -> bool {
-    let next_distance = (next.x - current.x).hypot(next.y - current.y);
-    if next_distance > ROUTE_LOOKAHEAD_DISTANCE {
+    if !current.is_finite()
+        || !point.is_finite()
+        || !next.is_finite()
+        || current.distance(next) > ROUTE_LOOKAHEAD_DISTANCE
+    {
         return false;
     }
-    let ax = point.x - current.x;
-    let ay = point.y - current.y;
-    let bx = next.x - current.x;
-    let by = next.y - current.y;
-    let alen = ax.hypot(ay);
-    let blen = bx.hypot(by);
-    if alen < 0.001 || blen < 0.001 {
-        return true;
+    // Compare incoming and outgoing segments, not just bearings from the
+    // player: a waypoint followed by a reversal can have identical bearings.
+    let a = [
+        point.x - current.x,
+        point.y - current.y,
+        point.z - current.z,
+    ];
+    let b = [next.x - point.x, next.y - point.y, next.z - point.z];
+    let a_len = a[0].hypot(a[1]).hypot(a[2]);
+    let b_len = b[0].hypot(b[1]).hypot(b[2]);
+    if !a_len.is_finite() || !b_len.is_finite() {
+        return false;
     }
-    let dot = ((ax * bx + ay * by) / (alen * blen)).clamp(-1.0, 1.0);
+    // Different floors can have the same XY; a degenerate horizontal leg
+    // with a vertical change is not a normal lookahead shortcut.
+    if a[0].hypot(a[1]) <= 0.001 || b[0].hypot(b[1]) <= 0.001 {
+        return false;
+    }
+    let dot = ((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (a_len * b_len)).clamp(-1.0, 1.0);
     dot.acos() <= ROUTE_LOOKAHEAD_MAX_ANGLE
 }
 
@@ -832,46 +844,61 @@ pub fn next_step_with_3d_arrival(
     {
         return Err(NavigationError::InvalidCoordinate);
     }
-    match mode {
-        LocomotionMode::Ground => {
-            let dx = destination.x - current.x;
-            let dy = destination.y - current.y;
-            let horizontal = dx.hypot(dy);
-            let distance = if use_3d_arrival {
-                current.distance(destination)
-            } else {
-                horizontal
-            };
-            if distance <= acceptable_range {
-                return Ok(None);
-            }
-            if horizontal <= f32::EPSILON {
-                return Err(NavigationError::VerticalOnlyMovement);
-            }
-            let step = maximum_step.min((horizontal - acceptable_range).max(0.25));
-            let scale = step / horizontal.max(0.001);
-            Ok(Some(MovementStep {
-                next: Vec3::new(current.x + dx * scale, current.y + dy * scale, current.z),
-                remaining: distance,
-            }))
-        }
-        LocomotionMode::Flight => {
-            let distance = current.distance(destination);
-            if distance <= acceptable_range {
-                return Ok(None);
-            }
-            let step = maximum_step.min((distance - acceptable_range).max(0.25));
-            let scale = step / distance.max(0.001);
-            Ok(Some(MovementStep {
-                next: Vec3::new(
-                    current.x + (destination.x - current.x) * scale,
-                    current.y + (destination.y - current.y) * scale,
-                    current.z + (destination.z - current.z) * scale,
-                ),
-                remaining: distance,
-            }))
-        }
+    // Subtract in f64 so opposite finite f32 coordinates cannot produce
+    // infinite deltas, and keep the remaining distance representable.
+    let dx = f64::from(destination.x) - f64::from(current.x);
+    let dy = f64::from(destination.y) - f64::from(current.y);
+    let dz = f64::from(destination.z) - f64::from(current.z);
+    let horizontal = dx.hypot(dy);
+    let ground = mode == LocomotionMode::Ground;
+    let range = f64::from(acceptable_range);
+    let distance = if !ground || use_3d_arrival {
+        horizontal.hypot(dz)
+    } else {
+        horizontal
+    };
+    if distance > f64::from(f32::MAX) {
+        return Err(NavigationError::InvalidCoordinate);
     }
+    if distance <= range {
+        return Ok(None);
+    }
+    let (distance_along_step, target_range) = if ground {
+        if horizontal == 0.0 {
+            return Err(NavigationError::VerticalOnlyMovement);
+        }
+        // A 3D interaction sphere intersects the current floor in a smaller
+        // circle; if the vertical gap exceeds the sphere, approach its center.
+        let planar_range = if use_3d_arrival {
+            let vertical = dz.abs();
+            ((range - vertical).max(0.0) * (range + vertical)).sqrt()
+        } else {
+            range
+        };
+        (horizontal, planar_range)
+    } else {
+        (distance, range)
+    };
+    // Nudge just inside the arrival band to avoid rounding stalls, but
+    // never past the actual waypoint (even at sub-quarter-yard distances).
+    let step = (distance_along_step - target_range)
+        .max(0.25)
+        .min(f64::from(maximum_step))
+        .min(distance_along_step);
+    let scale = step / distance_along_step;
+    let next = Vec3::new(
+        dx.mul_add(scale, f64::from(current.x)) as f32,
+        dy.mul_add(scale, f64::from(current.y)) as f32,
+        if ground {
+            current.z
+        } else {
+            dz.mul_add(scale, f64::from(current.z)) as f32
+        },
+    );
+    Ok(Some(MovementStep {
+        next,
+        remaining: distance as f32,
+    }))
 }
 
 #[cfg(test)]
@@ -1049,6 +1076,49 @@ mod tests {
                 .unwrap();
         assert!(step.remaining > 5.0);
         assert!(step.next.x > current.x);
+    }
+
+    #[test]
+    fn short_steps_do_not_overshoot_or_oscillate() {
+        let from = Vec3::default();
+        let nearby = Vec3::new(0.125, 0.0, 0.0);
+        for mode in [LocomotionMode::Ground, LocomotionMode::Flight] {
+            let result = next_step(from, nearby, 1.0, 0.0, mode).unwrap().unwrap();
+            assert_eq!(result.next, nearby);
+        }
+        let elevated = Vec3::new(0.125, 0.0, 5.0);
+        let step =
+            next_step_with_3d_arrival(from, elevated, 1.0, 1.0, LocomotionMode::Ground, true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(step.next, nearby);
+    }
+
+    #[test]
+    fn movement_rejects_unrepresentable_remaining_distance() {
+        let from = Vec3::new(-f32::MAX, 0.0, 0.0);
+        let to = Vec3::new(f32::MAX, 0.0, 0.0);
+        for mode in [LocomotionMode::Ground, LocomotionMode::Flight] {
+            assert_eq!(
+                next_step(from, to, 1.0, 0.0, mode),
+                Err(NavigationError::InvalidCoordinate)
+            );
+        }
+    }
+
+    #[test]
+    fn route_lookahead_cannot_skip_reversals_or_stacked_floors() {
+        let from = Vec3::default();
+        assert!(!should_skip_dense_collinear_waypoint(
+            from,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0)
+        ));
+        assert!(!should_skip_dense_collinear_waypoint(
+            from,
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 2.0)
+        ));
     }
 
     #[test]

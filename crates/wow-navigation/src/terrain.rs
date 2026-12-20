@@ -9,6 +9,8 @@ use crate::NavigationError;
 
 const GRID_SIZE: f32 = 533.333_3;
 const MAP_RESOLUTION: f32 = 128.0;
+const MAP_HEADER_SIZE: usize = 44;
+const HOLE_CELLS_PER_SIDE: usize = 16;
 const MAP_HEIGHT_NO_HEIGHT: u32 = 0x0001;
 const MAP_HEIGHT_AS_INT16: u32 = 0x0002;
 const MAP_HEIGHT_AS_INT8: u32 = 0x0004;
@@ -117,6 +119,7 @@ enum HeightGrid {
 struct TerrainTile {
     base: f32,
     heights: HeightGrid,
+    holes: Option<Vec<u16>>,
 }
 
 impl TerrainTile {
@@ -124,17 +127,41 @@ impl TerrainTile {
         if bytes.get(0..4) != Some(b"MAPS") || read_u32(bytes, 4)? != 9 {
             return Err(NavigationError::MissingNavigationData);
         }
-        let offset = read_u32(bytes, 20)? as usize;
-        if offset == 0 || bytes.get(offset..offset + 4) != Some(b"MHGT") {
+        let height_offset = read_u32(bytes, 20)? as usize;
+        let height_size = read_u32(bytes, 24)? as usize;
+        let holes_offset = read_u32(bytes, 36)? as usize;
+        let holes_size = read_u32(bytes, 40)? as usize;
+        if height_offset < MAP_HEADER_SIZE
+            || (holes_size != 0
+                && (holes_offset < MAP_HEADER_SIZE
+                    || height_offset
+                        .checked_add(height_size)
+                        .is_none_or(|end| end > holes_offset)))
+        {
             return Err(NavigationError::MissingNavigationData);
         }
-        let flags = read_u32(bytes, offset + 4)?;
-        let base = read_f32(bytes, offset + 8)?;
-        let max = read_f32(bytes, offset + 12)?;
-        if !base.is_finite() || !max.is_finite() {
+        let height = read_slice(bytes, height_offset, height_size)?;
+        if height.get(0..4) != Some(b"MHGT") {
+            return Err(NavigationError::MissingNavigationData);
+        }
+        let flags = read_u32(height, 4)?;
+        let base = read_f32(height, 8)?;
+        let max = read_f32(height, 12)?;
+        if !base.is_finite() || !max.is_finite() || max < base {
             return Err(NavigationError::InvalidCoordinate);
         }
-        let data = offset + 16;
+        let data = 16;
+        let holes = if holes_size == 0 {
+            None
+        } else {
+            let holes = read_slice(bytes, holes_offset, holes_size)?;
+            Some(read_u16_vec(
+                holes,
+                0,
+                HOLE_CELLS_PER_SIDE * HOLE_CELLS_PER_SIDE,
+            )?)
+        };
+        let bytes = height;
         let heights = if flags & MAP_HEIGHT_NO_HEIGHT != 0 {
             HeightGrid::Flat
         } else if flags & MAP_HEIGHT_AS_INT16 != 0 {
@@ -155,12 +182,26 @@ impl TerrainTile {
                 v8: read_f32_vec(bytes, data + 129 * 129 * 4, 128 * 128)?,
             }
         };
-        Ok(Self { base, heights })
+        Ok(Self {
+            base,
+            heights,
+            holes,
+        })
     }
 
     fn height(&self, world_x: f32, world_y: f32) -> Result<f32, NavigationError> {
         let x = MAP_RESOLUTION * grid_coordinate(world_x)?;
         let y = MAP_RESOLUTION * grid_coordinate(world_y)?;
+        if self.holes.as_ref().is_some_and(|holes| {
+            // One 16-bit mask per 8x8 height cell, and one bit per 2x2 square.
+            let row = (x as usize) % 128;
+            let col = (y as usize) % 128;
+            let cell = (row / 8) * HOLE_CELLS_PER_SIDE + col / 8;
+            let bit = (row % 8 / 2) * 4 + (col % 8 / 2);
+            (holes[cell] & (1 << bit)) != 0
+        }) {
+            return Err(NavigationError::MissingNavigationData);
+        }
         let value = match &self.heights {
             HeightGrid::Flat => self.base,
             HeightGrid::U8 {
@@ -307,6 +348,48 @@ mod tests {
         );
     }
 
+    fn flat_tile() -> Vec<u8> {
+        let mut bytes = vec![0_u8; MAP_HEADER_SIZE + 16];
+        bytes[0..4].copy_from_slice(b"MAPS");
+        bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&(MAP_HEADER_SIZE as u32).to_le_bytes());
+        bytes[24..28].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(b"MHGT");
+        bytes[48..52].copy_from_slice(&MAP_HEIGHT_NO_HEIGHT.to_le_bytes());
+        bytes[52..56].copy_from_slice(&42.0_f32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&42.0_f32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn truncated_height_section_does_not_read_bytes_from_other_sections() {
+        let mut bytes = flat_tile();
+        bytes[24..28].copy_from_slice(&8_u32.to_le_bytes());
+        assert!(matches!(
+            TerrainTile::parse(&bytes),
+            Err(NavigationError::MissingNavigationData)
+        ));
+    }
+
+    #[test]
+    fn terrain_fallback_does_not_supply_a_floor_inside_a_map_hole() {
+        let mut bytes = flat_tile();
+        let holes_offset = bytes.len();
+        let holes_len = HOLE_CELLS_PER_SIDE * HOLE_CELLS_PER_SIDE * 2;
+        bytes[36..40].copy_from_slice(&(holes_offset as u32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&(holes_len as u32).to_le_bytes());
+        bytes.resize(holes_offset + holes_len, 0);
+        // Row 3, column 6 are covered by hole bit 7 (four columns per row).
+        bytes[holes_offset..holes_offset + 2].copy_from_slice(&(1_u16 << 7).to_le_bytes());
+        let tile = TerrainTile::parse(&bytes).unwrap();
+        let world = |cell: f32| -cell * GRID_SIZE / MAP_RESOLUTION;
+        assert_eq!(
+            tile.height(world(3.5), world(6.5)),
+            Err(NavigationError::MissingNavigationData)
+        );
+        assert_eq!(tile.height(world(6.5), world(3.5)), Ok(42.0));
+    }
+
     #[test]
     fn flat_azerothcore_tile_returns_ground_height() {
         let unique = SystemTime::now()
@@ -315,14 +398,7 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("wow-nav-terrain-{unique}"));
         std::fs::create_dir_all(&root).unwrap();
-        let mut bytes = vec![0_u8; 36 + 16];
-        bytes[0..4].copy_from_slice(b"MAPS");
-        bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&36_u32.to_le_bytes());
-        bytes[36..40].copy_from_slice(b"MHGT");
-        bytes[40..44].copy_from_slice(&MAP_HEIGHT_NO_HEIGHT.to_le_bytes());
-        bytes[44..48].copy_from_slice(&42.0_f32.to_le_bytes());
-        bytes[48..52].copy_from_slice(&42.0_f32.to_le_bytes());
+        let bytes = flat_tile();
         let path = map_tile_path(&root, 1, 0.0, 0.0).unwrap();
         std::fs::write(path, bytes).unwrap();
         let terrain = TerrainSampler::new(&root).unwrap();

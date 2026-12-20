@@ -513,7 +513,11 @@ impl DetourTile {
             estimated_total: distance3(self.polygon_center(start)?, end_center),
         });
         let mut visited = 0usize;
+        let mut closed = vec![false; self.polygons.len()];
         while let Some(node) = open.pop() {
+            if std::mem::replace(&mut closed[node.polygon], true) {
+                continue;
+            }
             visited += 1;
             if visited > limit {
                 return Err(NavigationError::SearchLimit {
@@ -535,7 +539,7 @@ impl DetourTile {
             }
             let current_center = self.polygon_center(node.polygon)?;
             for neighbor in self.internal_neighbors(node.polygon) {
-                if !self.polygons[neighbor].walkable(allow_water) {
+                if closed[neighbor] || !self.polygons[neighbor].walkable(allow_water) {
                     continue;
                 }
                 let neighbor_center = self.polygon_center(neighbor)?;
@@ -760,4 +764,80 @@ pub(super) fn read_point(reader: &mut PacketReader<'_>) -> Result<[f32; 3]> {
         bail!("Detour point is not finite");
     }
     Ok(point)
+}
+
+#[cfg(test)]
+pub(super) fn test_tile(vertices: Vec<[f32; 3]>, polygon_vertices: &[&[u16]]) -> DetourTile {
+    DetourTile {
+        header: DetourTileHeader {
+            x: 0,
+            y: 0,
+            layer: 0,
+            user_id: 0,
+            walkable_height: 2.0,
+            walkable_radius: 0.5,
+            walkable_climb: 1.0,
+            bounds_min: [0.0; 3],
+            bounds_max: [30.0; 3],
+        },
+        vertices,
+        polygons: polygon_vertices
+            .iter()
+            .map(|vertices| NavPolygon {
+                vertices: vertices.to_vec(),
+                neighbors: Vec::new(),
+                flags: NAV_GROUND,
+                area: 0,
+                polygon_type: 0,
+            })
+            .collect(),
+        detail_meshes: vec![
+            DetailMesh {
+                vertex_base: 0,
+                triangle_base: 0,
+                vertex_count: 0,
+                triangle_count: 0,
+            };
+            polygon_vertices.len()
+        ],
+        detail_vertices: Vec::new(),
+        detail_triangles: Vec::new(),
+        off_mesh_connections: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn improved_heap_entries_do_not_spend_a_second_node_from_the_visit_budget() {
+        let centers = [
+            (0., 0.),
+            (7., 4.),
+            (8., 0.),
+            (16., 10.),
+            (5., -3.),
+            (20., 0.),
+        ];
+        let vertices = centers
+            .iter()
+            .flat_map(|&(x, z)| [[x - 0.1, 0.0, z], [x + 0.1, 0.0, z], [x, 0.0, z]])
+            .collect();
+        let polygons: Vec<[u16; 3]> = (0..6).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
+        let refs: Vec<&[u16]> = polygons.iter().map(|poly| poly.as_slice()).collect();
+        let mut tile = test_tile(vertices, &refs);
+        // Detour stores adjacent polygon indexes plus one.
+        for (polygon, links) in
+            tile.polygons
+                .iter_mut()
+                .zip([vec![2, 3], vec![4], vec![4], vec![5], vec![6], vec![]])
+        {
+            polygon.neighbors = links;
+        }
+        assert_eq!(
+            tile.find_polygon_path(0, 5, false, 6).unwrap(),
+            vec![0, 1, 3, 4, 5]
+        );
+    }
 }
