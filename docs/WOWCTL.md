@@ -69,6 +69,34 @@ can have an empty array) from `not_recorded` (`data: null`). A missing snapshot 
 a different run is an error, not empty evidence. Offline evidence is
 reported as stale and cannot confirm current state.
 
+## Professions and crafting
+
+```sh
+wowctl character professions Test4 --json
+wowctl craft recipes "Minor Healing Potion" --offline --json
+wowctl craft recipes 171 --offline --json
+```
+
+The catalog lists reviewed stock recipes by spell ID, partial name or
+profession skill ID. It does not say the selected character has learned a
+recipe. On an approved private realm, `.bot craft 2330` requests one
+craft of Minor Healing Potion and replaces the active mission. Use
+`.bot gather Skinning` for visible server-confirmed skinnable corpses;
+it does not hunt for one. For one local debug craft without changing the
+mission, use the existing opt-in `debug action-submit` with
+`{"type":"craft","recipe":2330}`.
+
+The sender checks the current character's known spell, skill, ingredients,
+and any required observed tool or station. It will not acquire materials,
+move to a crafting station, or retry a dispatched craft after an unknown
+outcome. Success requires both a matching server cast and an increase in
+the expected inventory item. The catalog covers direct item recipes,
+not applying permanent enchants, disenchanting, milling or prospecting.
+
+Profession changes were verified on `290930f`: 787 locked workspace tests
+and three local map fixtures passed offline. Tentacli remains pinned to
+`15.3.2` at `b36d1e38`. No live realm was contacted.
+
 ## Read, follow, and wait
 
 ```sh
@@ -278,3 +306,39 @@ transport acknowledgment and revalidates before sending the action.
 Neither the command nor its tests alter login, realm protections, or player
 takeover rules. The offline fixture commands above do not
 require the supervisor flag and do not dispatch.
+
+
+### Profession selection and visibility
+
+`wowctl character professions --lane <lane> --json` shows observed profession names
+and ranks and the lane's configured choices. An unobserved skill table reports
+`observed: false` and `trained: null`, not an empty list of learned professions.
+The existing `character skills` command still shows the general skill table.
+
+For example, merge this fragment into the app JSON configuration:
+
+```json
+{
+  "runtime": {
+    "runtime_tuning": {
+      "maintenance": {
+        "auto_professions_enabled": true,
+        "professions": {
+          "primary": ["jewelcrafting", "mining"],
+          "first_aid": true
+        }
+      }
+    }
+  }
+}
+```
+
+Primary choices are `alchemy`, `blacksmithing`, `enchanting`, `engineering`,
+`herbalism`, `inscription`, `jewelcrafting`, `leatherworking`, `mining`,
+`skinning`, and `tailoring`. Omit `primary` to retain class-based defaults, or
+use `[]` to prevent automatic training of new primary professions. Already
+learned primaries stay in place; choices only fill free slots in order, and
+never exceed the normal two-primary limit. Cooking and Fishing keep their
+existing behavior. First Aid is opt-in and can only use an already-observed,
+eligible trainer offer; it never initiates a trainer-list request or a detour.
+Trainer availability and prerequisites still depend on the observed game state.

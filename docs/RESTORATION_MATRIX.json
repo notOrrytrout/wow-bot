@@ -904,7 +904,7 @@
         "6a28f3a, 05e077c, 1a10a02"
       ],
       "owner": "quests",
-      "comparison": "Ready cataloged mining and herbalism nodes use the correct observed profession spell and exact-node loot correlation. Unsupported resources continue to hold.",
+      "comparison": "Ready cataloged mining and herbalism nodes use the correct observed profession spell and exact-node loot correlation. Unsupported resources continue to hold. Explicit Skinning uses stock-ready creature corpses and the same cast/loot pipeline.",
       "test_requirements": [
         "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
       ],
@@ -912,7 +912,8 @@
       "verification": [
         "copper_requires_observed_skill_known_open_lock_and_authoritative_pick",
         "gathering_uses_stock_targeted_open_lock_and_matches_only_the_node_for_loot",
-        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch"
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
+        "skinning_mission_uses_a_live_ready_normal_corpse"
       ],
       "feature": "Gather a resource, `plugin/modes/gather.rs:211` and `plugin/action_executor/service.rs:58`",
       "legacy_reference": "6a28f3a, 05e077c, 1a10a02",
@@ -921,12 +922,13 @@
       "tests": [
         "copper_requires_observed_skill_known_open_lock_and_authoritative_pick",
         "gathering_uses_stock_targeted_open_lock_and_matches_only_the_node_for_loot",
-        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch"
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
+        "skinning_mission_uses_a_live_ready_normal_corpse"
       ],
-      "commit": "da0ab65",
+      "commit": "290930f",
       "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Mining requires the observed stock Mining Pick. Alternative tools and non-catalog nodes are not inferred.",
+      "remaining_dependency": "Mining and Skinning require their observed stock tools; special corpse harvesting and fishing-pool loot are not inferred.",
       "status": "restored",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
@@ -984,24 +986,30 @@
         "0159698, 1ae68f1, protected Documents"
       ],
       "owner": "quests",
-      "comparison": "Protected Craft is not eligible as written; a narrow proven existing-action path needs separate requirement and ownership verification.",
+      "comparison": "User-requested single-cast crafting validates reviewed stock recipe, learned spell, skill, reagents, tools and nearby focus. A matching cast and inventory increase are required for confirmation.",
       "test_requirements": [
         "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "partial",
+      "verification": [
+        "craft_mission_waits_for_stock_reagents_and_confirms_one_cast_plus_inventory",
+        "cooking_requires_observed_fire_and_does_not_retry_after_world_changes",
+        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot"
+      ],
       "feature": "Automatic crafting with recipe and focus checks, `plugin/player_services.rs:755,885`",
       "legacy_reference": "0159698, 1ae68f1, protected Documents",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "current_reference": "crates/wow-engine/src/lane/engine/crafting.rs",
       "baseline": "Source and test-intent review; no new baseline fixture.",
       "tests": [
-        "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
+        "craft_mission_waits_for_stock_reagents_and_confirms_one_cast_plus_inventory",
+        "cooking_requires_observed_fire_and_does_not_retry_after_world_changes",
+        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "290930f",
+      "offline_result": "Listed and integrated workspace tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "The protected Craft branch is not eligible as written. Matching an existing cast wire shape is not enough: investigate only an explicitly authorized, exact, no-focus recipe with fresh known skill/requirements and authoritative inventory completion; do not repurpose arbitrary casts.",
-      "status": "unresolved_failure",
+      "remaining_dependency": "No automatic crafting plans, leveling, material acquisition, equipment enchanting or destructive profession processing.",
+      "status": "partial",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
         "gap": "The protected Craft branch is not eligible as written. Matching an existing cast wire shape is not enough: investigate only an explicitly authorized, exact, no-focus recipe with fresh known skill/requirements and authoritative inventory completion; do not repurpose arbitrary casts.",
