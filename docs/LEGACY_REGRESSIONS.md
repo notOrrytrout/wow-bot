@@ -140,3 +140,7 @@ See [verification results](LEGACY_RESTORATION_VERIFICATION.md) for combined runs
 ## Remote-baseline continuation
 
 See the [continuation report](LEGACY_RESTORATION_CONTINUATION.md) for timed motion, passenger recovery, local death-risk evidence, and collection cutoff results from the fetched `723f4c0` baseline. The [matrix](RESTORATION_MATRIX.json) records which behaviors remain incomplete.
+
+## Third batch
+
+See [grounded movement, tactical, escort and worker verification](LEGACY_RESTORATION_THIRD_BATCH.md) from remote baseline `8afa9fc`. The [matrix](RESTORATION_MATRIX.json) lists the remaining capability gaps.

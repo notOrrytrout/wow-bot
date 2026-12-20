@@ -7,3 +7,10 @@ The system SHALL use the same observed health, mana, level and hostile-cluster c
 - **WHEN** observed pack risk exceeds the voluntary pull limits on resume
 - **THEN** the worker defers the optional attack
 - **AND** an observed attacker is still handled by the separate defensive path
+
+### Requirement: Optional caster reposition is bounded
+An eligible solo caster MAY try at most one short grounded reposition in a confirmed encounter through the existing route planner. Active casting, stronger threats, and failure to prove a safe short route SHALL return control to normal defense without retrying the maneuver.
+
+#### Scenario: The direct attacker begins casting
+- **WHEN** a tactical reposition is already queued
+- **THEN** newly observed casting preempts the reposition

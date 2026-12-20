@@ -160,24 +160,28 @@
         "legacy plugin/survival.rs"
       ],
       "owner": "survival",
-      "comparison": "Current range/sight correction is not a dedicated survival reposition.",
+      "comparison": "A solo cloth caster can take one short grounded step away from a nearby observed attacker before a suitable cast; new pressure or cast activity cancels the reposition.",
       "test_requirements": [
         "Range and sight correction remain. Test low health with additional nearby enemies and a safe casting position."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "close_solo_caster_repositions_away_from_one_confirmed_attacker",
+        "caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch"
+      ],
       "feature": "Tactical reposition before full retreat, `plugin/survival.rs:80`",
       "legacy_reference": "legacy plugin/survival.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-policy/src/combat/survival.rs; crates/wow-engine/src/lane/engine/survival.rs",
+      "baseline": "survival-tactical-red-64c95b65",
       "tests": [
-        "Range and sight correction remain. Test low health with additional nearby enemies and a safe casting position."
+        "close_solo_caster_repositions_away_from_one_confirmed_attacker",
+        "caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "1ade328",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Current range/sight correction is not a dedicated survival reposition.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "Narrow optional reposition, not a complete general tactical planner.",
+      "status": "improved"
     },
     {
       "id": 7,
@@ -409,26 +413,28 @@
         "archive bfd6922"
       ],
       "owner": "survival",
-      "comparison": "Verified existing authoritative rear-arc reposition; did not port proactive caster cadence.",
+      "comparison": "Retained verified rear-arc handling and added a one-attempt solo caster reposition with a two-second budget, checked routes and defense preemption.",
       "test_requirements": [
         "Compare a pursuing melee enemy and a rear-only attack. Existing sight and range recovery may cover some cases."
       ],
-      "disposition": "unresolved",
+      "disposition": "improved",
       "verification": [
-        "rear_arc_reposition_targets_observed_facing_and_same_map"
+        "caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch",
+        "close_solo_caster_repositions_away_from_one_confirmed_attacker"
       ],
       "feature": "Solo caster spacing and rear positioning, `plugin/action_executor/combat.rs` and `plugin/combat/tactical_movement.rs:74`",
       "legacy_reference": "archive bfd6922",
-      "current_reference": "crates/wow-engine/src/action/spatial.rs",
-      "baseline": "Rear-arc logic existed at baseline.",
+      "current_reference": "crates/wow-engine/src/action/spatial.rs; crates/wow-engine/src/lane/engine/survival.rs",
+      "baseline": "survival-tactical-red-64c95b65",
       "tests": [
-        "rear_arc_reposition_targets_observed_facing_and_same_map"
+        "caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch",
+        "close_solo_caster_repositions_away_from_one_confirmed_attacker"
       ],
-      "commit": "247df02",
-      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "commit": "1ade328",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Proactive caster reposition and engagement-local timing remain unresolved.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No indefinite cadence or broad caster kiting.",
+      "status": "improved"
     },
     {
       "id": 16,
@@ -438,24 +444,22 @@
         "group/encounter.rs; 902d42d"
       ],
       "owner": "survival",
-      "comparison": "Retain encounter roles and pull delay; verify explicit threat and taunt independently.",
+      "comparison": "Existing group pacing and local engagement work use available observations, but current GroupList projection provides loot method, not tank ownership, threat ranking or an active observed group lifecycle.",
       "test_requirements": [
         "Group encounter selection remains. Test taunting a loose attacker and reducing damage when threat approaches the tank's."
       ],
-      "disposition": "unresolved",
+      "disposition": "blocked-data",
       "verification": [],
       "feature": "Tank recovery of enemies attacking allies and threat limits, `combat/mechanics/targeting.rs:129,235`",
       "legacy_reference": "group/encounter.rs; 902d42d",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
-      "tests": [
-        "Group encounter selection remains. Test taunting a loose attacker and reducing damage when threat approaches the tank's."
-      ],
+      "current_reference": "crates/wow-state/src/group.rs; crates/wow-policy/src/group/",
+      "baseline": "Source and observation producer inspection",
+      "tests": [],
       "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "offline_result": "No runtime behavior was added.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Retain encounter roles and pull delay; verify explicit threat and taunt independently.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No authoritative threat table or tank assignment with which to restore group taunt decisions.",
+      "status": "blocked_data"
     },
     {
       "id": 17,
@@ -546,24 +550,30 @@
         "navigation runtime; legacy plugin/movement/local.rs"
       ],
       "owner": "survival",
-      "comparison": "Existing vertical-step fixtures do not prove airborne/landing transitions.",
+      "comparison": "An observed fall cannot complete a ground movement or authorize a ground step. An already-owned route waits for newer matching-mover landing evidence and replans within the original time budget. Explicit controlled flight is unchanged.",
       "test_requirements": [
         "Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "ground_move_does_not_dispatch_while_falling_but_controlled_flight_remains_allowed",
+        "observed_fall_holds_owned_arrival_until_a_newer_landing_position",
+        "ground_hold_expires_without_sending_an_airborne_stop"
+      ],
       "feature": "Falling and landing transitions, `plugin/movement/local.rs:2454`",
       "legacy_reference": "navigation runtime; legacy plugin/movement/local.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-navigation/src/controller.rs; crates/wow-engine/src/lane/engine.rs; crates/wow-engine/src/action/validation.rs",
+      "baseline": "manager-falling-baseline-4738b294; manager-landing-baseline-4ab2707e",
       "tests": [
-        "Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support."
+        "ground_move_does_not_dispatch_while_falling_but_controlled_flight_remains_allowed",
+        "observed_fall_holds_owned_arrival_until_a_newer_landing_position",
+        "ground_hold_expires_without_sending_an_airborne_stop"
       ],
-      "commit": null,
-      "offline_result": "Existing floor continuity, bounded ground steps and unsafe-drop rejection passed offline; no explicit airborne or landing lifecycle verified.",
+      "commit": "1ade328",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Authoritative airborne-to-landed runtime phases and fixtures are still needed.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No autonomous jump or synthesized landing message.",
+      "status": "improved"
     },
     {
       "id": 21,
@@ -1135,24 +1145,22 @@
         "legacy group.rs interrupt fixtures"
       ],
       "owner": "diagnostics",
-      "comparison": "Local interrupts exist; no group assignment and freshness policy.",
+      "comparison": "Individual interrupts are still grounded by an observed local cast and local spell readiness. Active casts do not establish group assignment, peer readiness, or legacy interruptibility evidence.",
       "test_requirements": [
         "Local interrupts remain. With two eligible bots, test one designated interrupt and a fallback."
       ],
-      "disposition": "unresolved",
+      "disposition": "blocked-data",
       "verification": [],
       "feature": "Assign group interrupts, `plugin/modes/group.rs:581`",
       "legacy_reference": "legacy group.rs interrupt fixtures",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
-      "tests": [
-        "Local interrupts remain. With two eligible bots, test one designated interrupt and a fallback."
-      ],
+      "current_reference": "crates/wow-state/src/authoritative.rs; crates/wow-policy/src/group/; crates/wow-policy/src/combat/",
+      "baseline": "Source and observation producer inspection",
+      "tests": [],
       "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "offline_result": "No runtime behavior was added.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Local interrupts exist; no group assignment and freshness policy.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No authoritative roster/interrupt assignment or compatible source for group coordination.",
+      "status": "blocked_data"
     },
     {
       "id": 42,
@@ -1189,24 +1197,26 @@
         "db9ffb5, ff6744b; legacy pvp.rs"
       ],
       "owner": "diagnostics",
-      "comparison": "Authoritative objective state, queue and combat exist; objective policy not wired.",
+      "comparison": "Warsong escort uses an active matching queue, team, world timer, and exactly one live correctly-auraed carrier. Combat, stale evidence, changed carrier position, or route budget preempts movement.",
       "test_requirements": [
         "Queue, status and combat remain. Test a friendly flag carrier, contested base and friendly banner."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "warsong_escort_requires_fresh_exact_carrier_and_never_repeats_the_same_approach"
+      ],
       "feature": "Battleground objective routing, carrier escort and banner selection, `plugin/modes/pvp.rs:553,855,1324,1453`",
       "legacy_reference": "db9ffb5, ff6744b; legacy pvp.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-policy/src/battleground/objectives.rs; crates/wow-engine/src/lane/engine/battleground_escort.rs",
+      "baseline": "quests-warsong-red-d7b40fd4",
       "tests": [
-        "Queue, status and combat remain. Test a friendly flag carrier, contested base and friendly banner."
+        "warsong_escort_requires_fresh_exact_carrier_and_never_repeats_the_same_approach"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "1ade328",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Authoritative objective state, queue and combat exist; objective policy not wired.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No banner or dropped/base flag interaction, raw state interpretation, or live realm verification.",
+      "status": "improved"
     },
     {
       "id": 44,
@@ -1297,24 +1307,28 @@
         "legacy inference API; current common action validator"
       ],
       "owner": "diagnostics",
-      "comparison": "Deterministic default exists; provider trait and synthetic CLI are not live-provider proof.",
+      "comparison": "The real worker loop emits a typed quest query without model-provider setup. CLI capabilities distinguish deterministic runtime from offline model proposal fixtures.",
       "test_requirements": [
         "Provider and validation interfaces remain. Verify a mock provider, current tool permissions, stale replies and deterministic fallback through a running worker."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "worker_executes_grounded_goal_deterministically_without_a_model_provider",
+        "capabilities_do_not_claim_a_live_model_provider_for_the_deterministic_worker"
+      ],
       "feature": "Model inference and context-sensitive tools, `llm/inference.rs:213` and `llm/tools/registry.rs:255`",
       "legacy_reference": "legacy inference API; current common action validator",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "apps/wow-worker/src/main.rs; apps/wow-cli/src/main.rs",
+      "baseline": "diagnostics-model-boundary-baseline-c153ffae",
       "tests": [
-        "Provider and validation interfaces remain. Verify a mock provider, current tool permissions, stale replies and deterministic fallback through a running worker."
+        "worker_executes_grounded_goal_deterministically_without_a_model_provider",
+        "capabilities_do_not_claim_a_live_model_provider_for_the_deterministic_worker"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "1ade328",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Deterministic default exists; provider trait and synthetic CLI are not live-provider proof.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "A live provider is not wired and therefore live provider-failure behavior is not verified.",
+      "status": "improved"
     },
     {
       "id": 48,
@@ -1526,14 +1540,16 @@
   ],
   "summary": {
     "already-supported": 1,
-    "blocked-data": 6,
+    "blocked-data": 8,
     "blocked-proxy": 23,
     "disabled": 1,
-    "improved": 10,
+    "improved": 15,
     "restored": 5,
-    "unresolved": 8
+    "unresolved": 1
   },
   "verification_report": "LEGACY_RESTORATION_VERIFICATION.md",
   "continuation_baseline": "723f4c0acc312e93dc1ece0411ea9375d6a0f619",
-  "continuation_report": "LEGACY_RESTORATION_CONTINUATION.md"
+  "continuation_report": "LEGACY_RESTORATION_CONTINUATION.md",
+  "third_batch_baseline": "8afa9fc9163040169e6f8e6ed839ef1a96b5b121",
+  "third_batch_report": "LEGACY_RESTORATION_THIRD_BATCH.md"
 }
