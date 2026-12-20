@@ -1,0 +1,9 @@
+# One-shot vendor actions
+
+These actions use the existing opt-in, local `wowctl debug action-submit` path for an already authorized worker. They trade only in-game copper with a nearby, currently observed stock vendor. They do not move to a vendor or retry. To obtain an observed quote through the same CLI, use `{"type":"vendor_list","vendor":2}`. A successful result provides the matching vendor's observed slots, lot sizes, stock and copper prices; it makes no purchase.
+
+For example, submit a verified buy offer with `{"type":"vendor_buy","vendor":2,"item":42,"slot":3,"lots":1,"max_total_copper":30}` or a verified stack sale with `{"type":"vendor_sell","vendor":2,"item":42,"item_guid":9,"count":2,"min_total_copper":10}`. These IDs and prices are synthetic, not values to reuse on a realm. A buy quantity is in vendor lots. A sale quantity is individual units from that exact backpack stack.
+
+The action requires the active lane's maintenance permission and explicit operator debug authorization for the single transaction; it does not grant economy permission to the mission or an LLM. A purchase is exactly one vendor lot to avoid the stock server's multi-lot price rounding. Use a refreshed quote, known inventory and observed copper. The worker revalidates the quote ceiling or floor just before sending. The stock game request does not carry these limits, so they are not a server-guaranteed price. No extended-cost purchase, equipped gear sale, or sale of a discovered or potentially unresolved quest requirement is allowed.
+
+A queue or transport acknowledgment is not a sale. `vendor_delta_observed` means fresh backpack and copper observations matched the expected result; it is not a transaction receipt from the server. `vendor_unconfirmed` can mean a rejection, a price or inventory change, or missing observations. Inspect before retrying manually.

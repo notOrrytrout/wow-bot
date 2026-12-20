@@ -23,6 +23,35 @@ impl ActionValidator {
         context: ValidationContext,
         action: ProposedAction,
     ) -> ValidationOutcome {
+        Self::validate_with_materials(snapshot, context, action, None)
+    }
+
+    pub(crate) fn validate_with_materials(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+        materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
+    ) -> ValidationOutcome {
+        Self::validate_inner(snapshot, context, action, materials, false)
+    }
+
+    /// One explicit operator quote prepared by the opt-in local debug sender.
+    /// The ordinary mission and planner entry points cannot grant this context.
+    pub(crate) fn validate_debug_vendor(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+    ) -> ValidationOutcome {
+        Self::validate_inner(snapshot, context, action, None, true)
+    }
+
+    fn validate_inner(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+        materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
+        debug_vendor: bool,
+    ) -> ValidationOutcome {
         let current = context.current;
         if snapshot.revision != current.state || action.stamp.state != current.state {
             return reject("stale_state", "state revision changed", true);
@@ -62,7 +91,19 @@ impl ActionValidator {
                 true,
             );
         }
-        let required = required_permission(&action.command);
+        let debug_vendor = debug_vendor
+            && action.origin == PlanOrigin::Operator
+            && matches!(
+                action.command,
+                GameplayCommand::VendorBuy { .. } | GameplayCommand::VendorSell { .. }
+            );
+        let required = if debug_vendor {
+            // User-authorized, one-shot stock copper transaction. Do not grant
+            // economy permissions to other actions or the active mission.
+            PermissionSet::MAINTENANCE
+        } else {
+            required_permission(&action.command)
+        };
         if action.origin != PlanOrigin::Recovery
             && !required.is_empty()
             && !context.permissions.contains(required)
@@ -123,12 +164,30 @@ impl ActionValidator {
             );
         }
 
+        let craft_material = materials.is_some_and(|(recipe, budget, offer)| {
+            action.origin == PlanOrigin::SystemPolicy
+                && action.command == offer.command()
+                && wow_policy::gathering::materials::shopping_plan(
+                    snapshot,
+                    recipe,
+                    offer.vendor,
+                    budget,
+                ) == Some(offer)
+        });
+        if materials.is_some() && !craft_material {
+            return reject(
+                "invalid_craft_material_offer",
+                "purchase no longer matches reviewed recipe deficit and budget",
+                true,
+            );
+        }
         if let Err(outcome) = validate_command_with_battleground(
             snapshot,
             &action.command,
             context.battleground_pvp_authorized,
             &context.fresh_group_loot_rolls,
             &context.professions,
+            craft_material || debug_vendor,
         ) {
             return outcome;
         }
@@ -184,7 +243,7 @@ fn validate_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Result<(), ValidationOutcome> {
-    validate_command_with_battleground(snapshot, command, false, &[], &Default::default())
+    validate_command_with_battleground(snapshot, command, false, &[], &Default::default(), false)
 }
 
 fn validate_command_with_battleground(
@@ -193,12 +252,13 @@ fn validate_command_with_battleground(
     battleground_pvp_authorized: bool,
     fresh_group_loot_rolls: &[(EntityId, u32)],
     professions: &ProfessionTrainingSelection,
+    craft_material: bool,
 ) -> Result<(), ValidationOutcome> {
     validate_spatial_command(snapshot, command, battleground_pvp_authorized)?;
     validate_battleground_command(snapshot, command)?;
     validate_group_loot_command(snapshot, command, fresh_group_loot_rolls)?;
     validate_quest_command(snapshot, command)?;
-    validate_economy_command_for_selection(snapshot, command, professions)
+    validate_economy_command_for_selection(snapshot, command, professions, craft_material)
 }
 
 fn validate_battleground_command(
@@ -432,8 +492,27 @@ fn validate_spatial_command(
             target: Some(target),
             ..
         } => validate_hostile_player_spell_target(snapshot, *target, battleground_pvp_authorized)?,
+        GameplayCommand::EnchantEquipment {
+            spell,
+            item_guid,
+            expected_current_enchant,
+        } => {
+            if let Err(reason) = wow_policy::gathering::enchanting::ready(
+                snapshot,
+                *spell,
+                *item_guid,
+                *expected_current_enchant,
+            ) {
+                return Err(reject(
+                    reason,
+                    "permanent enchant needs confirmed recipe, owned target and supplies",
+                    true,
+                ));
+            }
+        }
         GameplayCommand::CastOnItem { spell, item_guid } => {
-            if snapshot.state.capabilities.class_id != Some(7)
+            if wow_domain::gathering::is_processing_spell(*spell)
+                || snapshot.state.capabilities.class_id != Some(7)
                 || !snapshot.state.capabilities.spells.contains(spell)
             {
                 return Err(reject(
@@ -530,6 +609,20 @@ fn validate_spatial_command(
                 return Err(reject(
                     "spell_unavailable",
                     &format!("pet summon is not ready: {reason:?}"),
+                    true,
+                ));
+            }
+        }
+        GameplayCommand::ProcessProfessionItem {
+            operation,
+            selection,
+        } => {
+            if let Err(code) =
+                wow_policy::gathering::processing::ready(snapshot, *operation, *selection)
+            {
+                return Err(reject(
+                    code,
+                    "processing requires the verified current owned stack, stock profession and safe player",
                     true,
                 ));
             }
@@ -721,13 +814,14 @@ fn validate_economy_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Result<(), ValidationOutcome> {
-    validate_economy_command_for_selection(snapshot, command, &Default::default())
+    validate_economy_command_for_selection(snapshot, command, &Default::default(), false)
 }
 
 fn validate_economy_command_for_selection(
     snapshot: &Snapshot,
     command: &GameplayCommand,
     professions: &ProfessionTrainingSelection,
+    craft_material: bool,
 ) -> Result<(), ValidationOutcome> {
     match command {
         GameplayCommand::SetAmmo { item } => {
@@ -1013,8 +1107,8 @@ fn validate_economy_command_for_selection(
                     )
             });
             if !valid
-                || (!poison && !recovery_supply && !ranged_ammo && !vendor_gear)
-                || (poison && snapshot.state.capabilities.class_id != Some(4))
+                || (!craft_material && !poison && !recovery_supply && !ranged_ammo && !vendor_gear)
+                || (!craft_material && poison && snapshot.state.capabilities.class_id != Some(4))
                 || !trusted_seller
             {
                 return Err(reject(
@@ -1351,15 +1445,18 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::MaintainBuff { .. } | GameplayCommand::SummonPet { .. } => {
             PermissionSet::MAINTENANCE
         }
-        GameplayCommand::CastOnItem { .. } | GameplayCommand::UseItemOnItem { .. } => {
-            PermissionSet::MAINTENANCE
-        }
+        GameplayCommand::CastOnItem { .. }
+        | GameplayCommand::UseItemOnItem { .. }
+        | GameplayCommand::EnchantEquipment { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::CraftRecipe { .. }
         | GameplayCommand::EquipItem { .. }
         | GameplayCommand::SetAmmo { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::RepairEquipment { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::PetSetReaction { .. } | GameplayCommand::PetSetAutocast { .. } => {
             PermissionSet::MAINTENANCE
+        }
+        GameplayCommand::ProcessProfessionItem { .. } => {
+            PermissionSet::MAINTENANCE | PermissionSet::LOOT
         }
         GameplayCommand::Loot(_) => PermissionSet::LOOT,
         GameplayCommand::Gather(_) | GameplayCommand::Fish => PermissionSet::GATHER,
@@ -1404,6 +1501,10 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
 }
 
 fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
+    if matches!(command, GameplayCommand::EnchantEquipment { .. }) {
+        return origin == PlanOrigin::Operator;
+    }
+
     match command {
         GameplayCommand::Fish => {
             return matches!(origin, PlanOrigin::SystemPolicy | PlanOrigin::Operator);

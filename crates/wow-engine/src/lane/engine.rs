@@ -24,9 +24,13 @@ mod combat_interrupt;
 mod companion_recovery;
 mod crafting;
 mod debug_action;
+mod debug_enchant;
+mod debug_processing;
+mod debug_profession;
 mod fishing;
 mod frostmane;
 mod local_search;
+mod profession_materials;
 mod taming;
 use debug_action::PendingDebugAction;
 
@@ -505,6 +509,7 @@ pub struct LaneEngine {
     last_dispatch: DispatchOutcome,
     pending_debug: Option<PendingDebugAction>,
     craft: crafting::CraftFlow,
+    profession_materials: profession_materials::MaterialFlow,
     debug_request_history: Vec<(u64, u64)>,
     movement_controller: Option<wow_navigation::MovementController>,
     transport_routes: Option<wow_navigation::transports::ValidatedTransportRoutes>,
@@ -620,6 +625,7 @@ impl LaneEngine {
             last_dispatch: DispatchOutcome::Rejected,
             pending_debug: None,
             craft: Default::default(),
+            profession_materials: Default::default(),
             debug_request_history: Vec::new(),
             movement_controller: None,
             transport_routes: None,
@@ -732,6 +738,7 @@ impl LaneEngine {
             GameplayCommand::Attack(_)
                 | GameplayCommand::Cast { .. }
                 | GameplayCommand::CastOnItem { .. }
+                | GameplayCommand::EnchantEquipment { .. }
                 | GameplayCommand::AcceptQuest { .. }
                 | GameplayCommand::TurnInQuest { .. }
                 | GameplayCommand::RequestQuestReward { .. }
@@ -887,6 +894,7 @@ impl LaneEngine {
             MissionIntent::Quest => "quest",
             MissionIntent::Gather { .. } => "gather",
             MissionIntent::Craft { .. } => "craft",
+            MissionIntent::ProfessionLevel { .. } => "profession-level",
             MissionIntent::Grind { .. } => "grind",
             MissionIntent::Battleground { .. } => "battleground",
             MissionIntent::Party { .. } => "party",
@@ -995,6 +1003,7 @@ impl LaneEngine {
             "world":{"nearby":entities,"total":nearby_total,"truncated":nearby_total>NEARBY_LIMIT},
             "character":{"health":player.and_then(|e|e.health),"level":player.and_then(|e|e.level),"power":player.and_then(|e|e.power),"class_id":caps.class_id,
                 "inventory":inv.items.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "owned_item_permanent_enchants": inv.owned_item_permanent_enchants,
                 "free_slots":inv.free_slots,"equipment":inv.equipped_items.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
                 "spells":caps.spells.iter().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
                 "talents":&caps.active_talents[..caps.active_talents.len().min(COLLECTION_LIMIT)],
@@ -1058,6 +1067,7 @@ impl LaneEngine {
             LaneMessage::Observation(o) => {
                 self.observe_debug_action(&o);
                 self.craft.observe(&o);
+                self.profession_materials.observe(&o);
                 match &o {
                     ProtocolObservation::InventoryInstances { items } => {
                         let before = &self.state.authoritative.inventory.items;
@@ -1812,49 +1822,7 @@ impl LaneEngine {
                     }
                 }
             }
-            LaneMessage::ReplaceMission(m) => {
-                self.craft = Default::default();
-                self.fishing = Default::default();
-                self.reset_local_searches();
-                self.quest_search_visited.clear();
-                self.quest_waypoint_retry_after.clear();
-                self.search_retry_after.clear();
-                self.state.mission = m;
-                self.state.mission_revision = self.state.mission_revision.next();
-                self.group_pull_delay = None;
-                self.reset_battleground_timers();
-                self.last_quest_step = None;
-                self.pending_accept = None;
-                self.pending_turn_in = None;
-                self.reward_metadata_waiting = None;
-                self.cancel_route_job();
-                self.pending_movement = None;
-                self.pending_facing = None;
-                self.assumed_facing = None;
-                self.pending_quest_action = None;
-                self.current_work = None;
-                self.credited_quest_targets.clear();
-                self.loot_retry_after.clear();
-                self.looted_corpses.clear();
-                self.corpses_ready_to_loot.clear();
-                self.los_blocked.clear();
-                self.los_attempts.clear();
-                self.server_range_recovery.clear();
-                self.behind_reposition_pending.clear();
-                self.behind_retry_after.clear();
-                self.behind_retry_cast_allowed.clear();
-                self.last_wait_reason = None;
-                tracing::info!(lane=?self.state.lane, mission=?self.state.mission.intent, revision=?self.state.mission_revision, "mission installed in lane engine");
-                self.diagnostic(
-                    DiagnosticStream::Transition,
-                    "mission_installed",
-                    serde_json::json!({
-                        "mission_id": self.state.mission.id.0,
-                        "mission_kind": self.mission_kind(),
-                        "revision": format!("{:?}", self.state.mission_revision),
-                    }),
-                );
-            }
+            LaneMessage::ReplaceMission(m) => self.install_mission(m),
             LaneMessage::SetPause(p) => {
                 if self.state.pause != p {
                     self.state.pause = p;
@@ -1966,6 +1934,51 @@ impl LaneEngine {
         }
         self.update_debug_action();
         true
+    }
+
+    fn install_mission(&mut self, m: Mission) {
+        self.craft = Default::default();
+        self.profession_materials.reset_for_new_mission();
+        self.fishing = Default::default();
+        self.reset_local_searches();
+        self.quest_search_visited.clear();
+        self.quest_waypoint_retry_after.clear();
+        self.search_retry_after.clear();
+        self.state.mission = m;
+        self.state.mission_revision = self.state.mission_revision.next();
+        self.group_pull_delay = None;
+        self.reset_battleground_timers();
+        self.last_quest_step = None;
+        self.pending_accept = None;
+        self.pending_turn_in = None;
+        self.reward_metadata_waiting = None;
+        self.cancel_route_job();
+        self.pending_movement = None;
+        self.pending_facing = None;
+        self.assumed_facing = None;
+        self.pending_quest_action = None;
+        self.current_work = None;
+        self.credited_quest_targets.clear();
+        self.loot_retry_after.clear();
+        self.looted_corpses.clear();
+        self.corpses_ready_to_loot.clear();
+        self.los_blocked.clear();
+        self.los_attempts.clear();
+        self.server_range_recovery.clear();
+        self.behind_reposition_pending.clear();
+        self.behind_retry_after.clear();
+        self.behind_retry_cast_allowed.clear();
+        self.last_wait_reason = None;
+        tracing::info!(lane=?self.state.lane, mission=?self.state.mission.intent, revision=?self.state.mission_revision, "mission installed in lane engine");
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "mission_installed",
+            serde_json::json!({
+                "mission_id": self.state.mission.id.0,
+                "mission_kind": self.mission_kind(),
+                "revision": format!("{:?}", self.state.mission_revision),
+            }),
+        );
     }
 
     async fn tick_mission(&mut self) -> bool {
@@ -2151,8 +2164,23 @@ impl LaneEngine {
         if self.pending_movement.is_some() {
             return true;
         }
-        if let MissionIntent::Craft { recipe } = self.state.mission.intent {
-            return self.tick_craft(recipe).await;
+        if let MissionIntent::Craft {
+            recipe,
+            max_material_copper,
+        } = self.state.mission.intent
+        {
+            return self.tick_craft(recipe, max_material_copper).await;
+        }
+        if let MissionIntent::ProfessionLevel {
+            recipe,
+            target_rank,
+            max_crafts,
+            max_material_copper,
+        } = self.state.mission.intent
+        {
+            return self
+                .tick_profession_level(recipe, target_rank, max_crafts, max_material_copper)
+                .await;
         }
         if let Some(result) = self.tick_safe_warlock_companion_recovery(&snapshot).await {
             return result;
@@ -2192,7 +2220,19 @@ impl LaneEngine {
                 }
             }
             MissionIntent::Grind { creature } => self.tick_grind(&creature).await,
-            MissionIntent::Craft { recipe } => self.tick_craft(recipe).await,
+            MissionIntent::Craft {
+                recipe,
+                max_material_copper,
+            } => self.tick_craft(recipe, max_material_copper).await,
+            MissionIntent::ProfessionLevel {
+                recipe,
+                target_rank,
+                max_crafts,
+                max_material_copper,
+            } => {
+                self.tick_profession_level(recipe, target_rank, max_crafts, max_material_copper)
+                    .await
+            }
             MissionIntent::Battleground { battleground } => {
                 self.tick_battleground(true, battleground.as_deref()).await
             }

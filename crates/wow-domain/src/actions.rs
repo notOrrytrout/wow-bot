@@ -21,6 +21,7 @@ pub fn is_inside_frostmane_hold_trigger(position: WorldPosition) -> bool {
 pub const MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER: u64 = 1_000;
 /// Limit each automatic vendor purchase to one server-defined lot.
 pub const MAX_MAINTENANCE_VENDOR_BUY_LOTS: u32 = 1;
+pub const MAX_DEBUG_VENDOR_QUANTITY: u32 = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LootRollChoice {
@@ -66,6 +67,17 @@ pub struct DebugGameplayRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DebugGameplayAction {
+    GatherProfession {
+        profession: DebugGatherProfession,
+        resource: Option<String>,
+    },
+    LevelProfession {
+        recipe: u32,
+        target_rank: u16,
+        max_crafts: u16,
+        #[serde(default)]
+        max_material_copper: u64,
+    },
     /// Recall the currently observed living owned pet.
     PetFollow {
         pet: EntityId,
@@ -74,6 +86,36 @@ pub enum DebugGameplayAction {
     Fish,
     Craft {
         recipe: u32,
+    },
+    ProcessProfessionItem {
+        operation: crate::gathering::ProfessionProcess,
+        item: u32,
+        item_guid: EntityId,
+        backpack_slot: u8,
+        stack_count: u32,
+    },
+    /// Apply one reviewed permanent enchant to this exact owned item.
+    EnchantEquipment {
+        spell: u32,
+        item_guid: EntityId,
+        expected_current_enchant: u32,
+    },
+    VendorList {
+        vendor: EntityId,
+    },
+    VendorBuy {
+        vendor: EntityId,
+        item: u32,
+        slot: u32,
+        lots: u32,
+        max_total_copper: u64,
+    },
+    VendorSell {
+        vendor: EntityId,
+        item: u32,
+        item_guid: EntityId,
+        count: u32,
+        min_total_copper: u64,
     },
     CastSelf {
         spell: u32,
@@ -85,6 +127,15 @@ pub enum DebugGameplayAction {
         channel_spell: u32,
         arrival: WorldPosition,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugGatherProfession {
+    Mining,
+    Herbalism,
+    Fishing,
+    Skinning,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +177,11 @@ pub enum GameplayCommand {
     Cast {
         spell: u32,
         target: Option<EntityId>,
+    },
+    EnchantEquipment {
+        spell: u32,
+        item_guid: EntityId,
+        expected_current_enchant: u32,
     },
     CastOnItem {
         spell: u32,
@@ -306,6 +362,10 @@ pub enum GameplayCommand {
         spell: u32,
         target: EntityId,
     },
+    ProcessProfessionItem {
+        operation: crate::gathering::ProfessionProcess,
+        selection: crate::gathering::ProfessionItemSelection,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -328,8 +388,11 @@ impl GameplayCommand {
                 | Self::Fish
                 | Self::UseFishingBobber(_)
                 | Self::CraftRecipe { .. }
+                | Self::VendorBuy { .. }
+                | Self::VendorSell { .. }
                 | Self::GatherResource { .. }
                 | Self::SkinCorpse { .. }
+                | Self::ProcessProfessionItem { .. }
         )
     }
 }
@@ -342,6 +405,7 @@ impl PlanOrigin {
             GameplayCommand::ExploreFrostmaneHold { .. }
             | GameplayCommand::SkinCorpse { .. }
             | GameplayCommand::GatherResource { .. } => return self == Self::SystemPolicy,
+            GameplayCommand::ProcessProfessionItem { .. } => return self == Self::Operator,
             GameplayCommand::CraftRecipe { .. } => {
                 return matches!(self, Self::SystemPolicy | Self::Operator);
             }
@@ -358,6 +422,8 @@ impl PlanOrigin {
                     | GameplayCommand::CancelMount
                     | GameplayCommand::CancelAura { .. }
                     | GameplayCommand::PetFollow { .. }
+                    | GameplayCommand::VendorBuy { .. }
+                    | GameplayCommand::VendorSell { .. }
                     | GameplayCommand::TradeAccept { .. }
                     | GameplayCommand::AuctionBuy { .. }
                     | GameplayCommand::MailTake { .. }

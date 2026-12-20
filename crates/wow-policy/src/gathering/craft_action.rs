@@ -34,20 +34,6 @@ pub fn ready(snapshot: &Snapshot, spell: u32) -> Result<&'static CraftRecipe, &'
     {
         return Err("craft_inventory_unconfirmed");
     }
-    let backpack_count = |item| {
-        inventory
-            .instances
-            .values()
-            .filter(|stack| stack.item == item)
-            .fold(0u32, |count, stack| count.saturating_add(stack.count))
-    };
-    if recipe
-        .reagents
-        .iter()
-        .any(|&(item, count)| backpack_count(item) < count)
-    {
-        return Err("craft_reagents_missing");
-    }
     if !recipe
         .tool_items
         .iter()
@@ -79,6 +65,13 @@ pub fn ready(snapshot: &Snapshot, spell: u32) -> Result<&'static CraftRecipe, &'
         })
     {
         return Err("craft_focus_not_observed");
+    }
+    if recipe
+        .reagents
+        .iter()
+        .any(|&(item, count)| super::materials::backpack_count(snapshot, item) < count)
+    {
+        return Err("craft_reagents_missing");
     }
     Ok(recipe)
 }

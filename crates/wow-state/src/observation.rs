@@ -106,6 +106,9 @@ pub enum ProtocolObservation {
         #[serde(default)]
         instances: Option<std::collections::BTreeMap<u8, crate::inventory::EquippedItemInstance>>,
     },
+    OwnedItemPermanentEnchants {
+        slots: std::collections::BTreeMap<EntityId, u32>,
+    },
     EquipmentCondition(crate::inventory::EquipmentCondition),
     Money {
         copper: u64,

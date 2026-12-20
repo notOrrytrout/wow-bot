@@ -157,11 +157,17 @@ pub struct InventoryState {
     pub equipped_items: BTreeMap<u8, u32>,
     #[serde(default)]
     pub equipped_item_instances: BTreeMap<u8, EquippedItemInstance>,
+    /// Stock permanent-slot IDs on currently observed owned equipment or backpack items.
+    /// A missing GUID is unknown; zero is a server-proven empty slot.
+    #[serde(default)]
+    pub owned_item_permanent_enchants: BTreeMap<EntityId, u32>,
     pub equipment_slots_authoritative: bool,
     pub equipment_authoritative: bool,
     #[serde(default)]
     pub equipment_condition: EquipmentCondition,
     pub money: u64,
+    #[serde(default)]
+    pub money_authoritative: bool,
     pub loot_generation: u64,
     pub bot_loot_generation: u64,
     pub current_loot: Option<EntityId>,

@@ -1,6 +1,9 @@
 //! Narrow local diagnostics actions. The normal validator and proxy remain authoritative.
-use super::*;
+use super::{debug_processing::ProcessingEvidence, *};
+mod vendor;
+use vendor::VendorEvidence;
 use wow_control_proto::WorkerToProxy;
+use wow_domain::gathering::ProfessionItemSelection;
 
 const MAX_REQUEST_MS: u64 = 60_000;
 const ARRIVAL_YARDS: f32 = 5.0;
@@ -16,7 +19,7 @@ pub(super) struct PendingDebugAction {
     player: EntityId,
     spell: Option<u32>,
     arrival: Option<WorldPosition>,
-    craft: Option<super::crafting::CraftEvidence>,
+    evidence: DebugEvidence,
     observations: CastObservations,
     action_id: ActionId,
     task: TaskId,
@@ -33,7 +36,18 @@ struct PreparedDebugAction {
     command: GameplayCommand,
     spell: Option<u32>,
     arrival: Option<WorldPosition>,
-    craft: Option<super::crafting::CraftEvidence>,
+    evidence: DebugEvidence,
+}
+
+/// One result tracker per request. Changing the route that admits the
+/// request never changes how that action's server result is confirmed.
+enum DebugEvidence {
+    Standard,
+    Craft(super::crafting::CraftEvidence),
+    Processing(ProcessingEvidence),
+    Enchant(super::debug_enchant::EnchantEvidence),
+    Vendor(VendorEvidence),
+    VendorQuote(EntityId),
 }
 
 #[derive(Default)]
@@ -100,13 +114,29 @@ impl LaneEngine {
             origin: match command {
                 GameplayCommand::PetFollow { .. }
                 | GameplayCommand::Fish
-                | GameplayCommand::CraftRecipe { .. } => PlanOrigin::Operator,
+                | GameplayCommand::CraftRecipe { .. }
+                | GameplayCommand::ProcessProfessionItem { .. }
+                | GameplayCommand::EnchantEquipment { .. }
+                | GameplayCommand::VendorList { .. }
+                | GameplayCommand::VendorBuy { .. }
+                | GameplayCommand::VendorSell { .. } => PlanOrigin::Operator,
                 _ => PlanOrigin::Llm,
             },
             stamp: self.state.stamp(),
             command,
         };
-        match finalize(snapshot, self.validation_context(), action) {
+        let context = self.validation_context();
+        let result = if matches!(
+            action.command,
+            GameplayCommand::VendorBuy { .. } | GameplayCommand::VendorSell { .. }
+        ) {
+            crate::action::validation::ActionValidator::validate_debug_vendor(
+                snapshot, context, action,
+            )
+        } else {
+            finalize(snapshot, context, action)
+        };
+        match result {
             ValidationOutcome::Sendable(command) => Ok(command),
             ValidationOutcome::Rejected(failure) => Err(failure.code),
             _ => Err("action_not_directly_sendable".into()),
@@ -126,6 +156,9 @@ impl LaneEngine {
         let reject = |engine: &Self, reason: &str| {
             engine.debug_status(request.request_id, "rejected", reason, true)
         };
+        if self.profession_materials.purchase_pending() {
+            return reject(self, "craft_material_purchase_pending");
+        }
         let now = Millis::wall_clock_now().0;
         let window_ms = request.expires_unix_ms.saturating_sub(now);
         if request.request_id == 0 || !(1..=MAX_REQUEST_MS).contains(&window_ms) {
@@ -150,6 +183,30 @@ impl LaneEngine {
             Ok(player) => player,
             Err(reason) => return reject(self, reason),
         };
+        if let Some(result) =
+            super::debug_profession::mission(&request.action, MissionId(request.request_id))
+        {
+            let mission = match result {
+                Ok(mission) => mission,
+                Err(reason) => return reject(self, reason),
+            };
+            if !super::debug_profession::safe_to_install(self, player) {
+                return reject(
+                    self,
+                    "profession_mission_requires_calm_stationary_character",
+                );
+            }
+            self.debug_request_history
+                .push((request.request_id, request.expires_unix_ms));
+            self.install_mission(mission);
+            self.debug_status(
+                request.request_id,
+                "mission_installed",
+                "normal_profession_policy_will_run",
+                true,
+            );
+            return;
+        }
         let prepared = match self.prepare_debug_action(player, &request.action, now) {
             Ok(prepared) => prepared,
             Err(reason) => return reject(self, reason),
@@ -238,7 +295,7 @@ impl LaneEngine {
             player,
             spell: prepared.spell,
             arrival: prepared.arrival,
-            craft: prepared.craft,
+            evidence: prepared.evidence,
             observations: CastObservations::default(),
             action_id,
             task,
@@ -265,6 +322,86 @@ impl LaneEngine {
         if self.observed_mounted() == Some(true) {
             return Err("dismount_required");
         }
+        if let DebugGameplayAction::VendorList { vendor } = *action {
+            if self.craft.pending()
+                || self.fishing.waiting_for_bobber()
+                || self.bag_relief_sale_pending.is_some()
+                || self.recovery_vendor_buy_pending.is_some()
+            {
+                return Err("vendor_action_already_pending");
+            }
+            VendorEvidence::check_nearby_vendor(state, player, vendor)?;
+            return Ok(PreparedDebugAction {
+                command: GameplayCommand::VendorList { vendor },
+                spell: None,
+                arrival: None,
+                evidence: DebugEvidence::VendorQuote(vendor),
+            });
+        }
+        if matches!(
+            action,
+            DebugGameplayAction::VendorBuy { .. } | DebugGameplayAction::VendorSell { .. }
+        ) {
+            if !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::MAINTENANCE)
+            {
+                return Err("permission_denied");
+            }
+            if self.craft.pending()
+                || self.fishing.waiting_for_bobber()
+                || self.bag_relief_sale_pending.is_some()
+                || self.recovery_vendor_buy_pending.is_some()
+            {
+                return Err("vendor_action_already_pending");
+            }
+            let (command, evidence) = VendorEvidence::prepare(state, player, action)?;
+            return Ok(PreparedDebugAction {
+                command,
+                spell: None,
+                arrival: None,
+                evidence: DebugEvidence::Vendor(evidence),
+            });
+        }
+        if let DebugGameplayAction::ProcessProfessionItem {
+            operation,
+            item,
+            item_guid,
+            backpack_slot,
+            stack_count,
+        } = *action
+        {
+            if self.craft.pending() || self.fishing.waiting_for_bobber() {
+                return Err("another_profession_attempt_pending");
+            }
+            let selection = ProfessionItemSelection {
+                item,
+                item_guid,
+                backpack_slot,
+                stack_count,
+            };
+            wow_policy::gathering::processing::ready(
+                &Snapshot::from_state(state),
+                operation,
+                selection,
+            )?;
+            return Ok(PreparedDebugAction {
+                command: GameplayCommand::ProcessProfessionItem {
+                    operation,
+                    selection,
+                },
+                spell: Some(operation.spell()),
+                arrival: None,
+                evidence: DebugEvidence::Processing(ProcessingEvidence::new(
+                    operation,
+                    selection,
+                    player,
+                    &self.state,
+                )),
+            });
+        }
         if let DebugGameplayAction::Craft { recipe } = *action {
             if self.craft.pending() {
                 return Err("craft_already_pending");
@@ -275,11 +412,38 @@ impl LaneEngine {
                 command: GameplayCommand::CraftRecipe { recipe },
                 spell: Some(recipe),
                 arrival: None,
-                craft: Some(super::crafting::CraftEvidence::new(
+                evidence: DebugEvidence::Craft(super::crafting::CraftEvidence::new(
                     verified,
                     player,
                     &self.state,
                 )),
+            });
+        }
+        if let DebugGameplayAction::EnchantEquipment {
+            spell,
+            item_guid,
+            expected_current_enchant,
+        } = *action
+        {
+            if self.craft.pending() || self.fishing.waiting_for_bobber() {
+                return Err("another_profession_attempt_is_active");
+            }
+            let snapshot = Snapshot::from_state(state);
+            let evidence = super::debug_enchant::EnchantEvidence::prepare(
+                &snapshot,
+                spell,
+                item_guid,
+                expected_current_enchant,
+            )?;
+            return Ok(PreparedDebugAction {
+                command: GameplayCommand::EnchantEquipment {
+                    spell,
+                    item_guid,
+                    expected_current_enchant,
+                },
+                spell: Some(spell),
+                arrival: None,
+                evidence: DebugEvidence::Enchant(evidence),
             });
         }
         let (command, spell, arrival) = match *action {
@@ -377,7 +541,7 @@ impl LaneEngine {
             command,
             spell,
             arrival,
-            craft: None,
+            evidence: DebugEvidence::Standard,
         })
     }
 
@@ -426,7 +590,7 @@ impl LaneEngine {
                     return;
                 }
             };
-            pending.craft = prepared.craft;
+            pending.evidence = prepared.evidence;
             pending.sent_unix_ms = now;
             pending.until = Instant::now() + OBSERVATION_TIMEOUT;
             self.debug_status(
@@ -440,7 +604,7 @@ impl LaneEngine {
             self.pending_debug = Some(pending);
         } else if !accepted {
             self.debug_status(pending.id, "transport_rejected", "action_rejected", true);
-        } else if pending.spell.is_none() {
+        } else if pending.spell.is_none() && matches!(pending.evidence, DebugEvidence::Standard) {
             self.debug_status(
                 pending.id,
                 "transport_accepted",
@@ -465,25 +629,65 @@ impl LaneEngine {
             || action.stamp.movement != stamp.movement
         {
             self.finish_debug_action("cancelled", "lane_authority_changed");
-        } else if let Some(craft) = &action.craft {
-            if let Some(result) = craft.result(&self.state) {
+            return;
+        }
+        let expired = Instant::now() >= action.until;
+        if action.awaiting_stop.is_some() {
+            if expired {
+                self.finish_debug_action("timeout", "required_observation_missing");
+            }
+            return;
+        }
+        let terminal = match &action.evidence {
+            DebugEvidence::Vendor(vendor) if vendor.corroborated(&self.state.authoritative) => {
+                Some((
+                    "vendor_delta_observed",
+                    "matching_backpack_and_copper_deltas",
+                ))
+            }
+            DebugEvidence::Vendor(_) if expired => {
+                Some(("vendor_unconfirmed", "required_vendor_observations_missing"))
+            }
+            DebugEvidence::Processing(evidence) if evidence.finished(&self.state) => Some((
+                "processing_finished_observed",
+                "processing_consumed_and_loot_closed",
+            )),
+            DebugEvidence::Processing(_) if expired => Some((
+                "processing_unconfirmed",
+                "processing_required_observation_missing",
+            )),
+            DebugEvidence::Craft(craft) => craft.result(&self.state).map(|result| {
                 let status = if result == "craft_output_observed" {
                     "craft_finished_observed"
                 } else {
                     "craft_unconfirmed"
                 };
-                self.finish_debug_action(status, result);
+                (status, result)
+            }),
+            DebugEvidence::Enchant(enchant)
+                if action.observations.go_at.is_some()
+                    && enchant.finished(&self.state.authoritative) =>
+            {
+                Some((
+                    "enchant_finished_observed",
+                    "matching_permanent_enchant_on_selected_guid",
+                ))
             }
-        } else if Instant::now() >= action.until {
-            self.finish_debug_action("timeout", "required_observation_missing");
-        } else if action.arrival.is_none()
-            && action
-                .observations
-                .go_at
-                .is_some_and(|go| go.elapsed() >= CAST_SETTLE)
-            && (action.observations.ended || !action.observations.updated)
-        {
-            self.finish_debug_action("cast_finished_observed", "matching_spell_go_observed");
+            DebugEvidence::Standard
+                if action.arrival.is_none()
+                    && action
+                        .observations
+                        .go_at
+                        .is_some_and(|go| go.elapsed() >= CAST_SETTLE)
+                    && (action.observations.ended || !action.observations.updated) =>
+            {
+                Some(("cast_finished_observed", "matching_spell_go_observed"))
+            }
+            _ if expired => Some(("timeout", "required_observation_missing")),
+            _ => None,
+        };
+        if let Some((status, reason)) = terminal {
+            self.finish_debug_action(status, reason);
         }
     }
 
@@ -502,9 +706,51 @@ impl LaneEngine {
             }
             return;
         }
-        if let Some(craft) = &mut action.craft {
-            if let Some(result) = craft.observe(observation) {
-                self.finish_debug_action("craft_unconfirmed", result);
+        if let DebugEvidence::VendorQuote(expected) = action.evidence {
+            if let ProtocolObservation::VendorInventory { vendor, offers } = observation
+                && *vendor == expected
+            {
+                let id = action.id;
+                self.pending_debug = None;
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "debug_action_status",
+                    serde_json::json!({
+                        "request_id": id, "status": "vendor_quote_observed",
+                        "reason": "matching_current_vendor_list", "terminal": true,
+                        "vendor": vendor, "offers": offers.iter().take(64).collect::<Vec<_>>(),
+                        "offers_truncated": offers.len() > 64,
+                    }),
+                );
+            } else if matches!(
+                observation,
+                ProtocolObservation::VendorClosed
+                    | ProtocolObservation::WorldChanged { .. }
+                    | ProtocolObservation::EnteredWorld { .. }
+                    | ProtocolObservation::LeftWorld
+            ) {
+                self.finish_debug_action("cancelled", "vendor_or_world_changed");
+            }
+            return;
+        }
+        let tracked = match &mut action.evidence {
+            DebugEvidence::Vendor(evidence) => Some(
+                (!evidence.observe(observation))
+                    .then_some(("cancelled", "vendor_or_world_changed")),
+            ),
+            DebugEvidence::Processing(evidence) => Some(evidence.observe(observation)),
+            DebugEvidence::Craft(evidence) => Some(
+                evidence
+                    .observe(observation)
+                    .map(|result| ("craft_unconfirmed", result)),
+            ),
+            DebugEvidence::Standard | DebugEvidence::Enchant(_) | DebugEvidence::VendorQuote(_) => {
+                None
+            }
+        };
+        if let Some(terminal) = tracked {
+            if let Some((status, reason)) = terminal {
+                self.finish_debug_action(status, reason);
             }
             return;
         }
@@ -512,7 +758,10 @@ impl LaneEngine {
         let (status, reason, terminal) = match observation {
             ProtocolObservation::CastFailed { spell, target, .. }
                 if Some(*spell) == action.spell
-                    && target.is_none_or(|target| target == action.player) =>
+                    && target.is_none_or(|target| {
+                        target == action.player
+                            || matches!(&action.evidence, DebugEvidence::Enchant(enchant) if target == enchant.guid)
+                    }) =>
             {
                 ("cast_failed_observed", "matching_cast_failure", true)
             }
@@ -658,6 +907,338 @@ mod tests {
         }
     }
 
+    fn vendor_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        use wow_state::{
+            entities::EntityKind,
+            inventory::{VendorInventory, VendorOffer},
+        };
+        let (mut engine, output) = fixture(8, false);
+        engine
+            .state
+            .mission
+            .permissions
+            .insert(PermissionSet::MAINTENANCE);
+        let state = &mut engine.state.authoritative;
+        state.entities.0.get_mut(&EntityId(1)).unwrap().unit_flags = Some(0);
+        let vendor = EntityId(2);
+        let entry = wow_infra::world_knowledge::embedded_azerothcore_catalog()
+            .world()
+            .vendor_services
+            .iter()
+            .find(|service| service.can_sell)
+            .unwrap()
+            .entry_id;
+        state.entities.0.insert(
+            vendor,
+            EntityState {
+                id: vendor,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition {
+                    orientation: std::f32::consts::PI,
+                    ..position(1, 3.0)
+                }),
+                entry,
+                interactable: true,
+                ..Default::default()
+            },
+        );
+        let inv = &mut state.inventory;
+        inv.money = 1_500;
+        inv.money_authoritative = true;
+        inv.instances_authoritative = true;
+        inv.vendor = Some(vendor);
+        inv.vendor_inventory = Some(VendorInventory {
+            vendor,
+            offers: vec![VendorOffer {
+                slot: 3,
+                item: 42,
+                buy_count: 2,
+                price_copper: 30,
+                stock: Some(8),
+                extended_cost: 0,
+            }],
+        });
+        inv.item_metadata.insert(
+            42,
+            ItemTemplateMetadata {
+                item_class: 7,
+                sell_price: 5,
+                ..Default::default()
+            },
+        );
+        inv.instances.insert(
+            EntityId(9),
+            InventoryItemInstance {
+                guid: EntityId(9),
+                item: 42,
+                count: 4,
+                backpack_slot: 23,
+            },
+        );
+        (engine, output)
+    }
+
+    fn vendor_buy(cap: u64) -> DebugGameplayAction {
+        DebugGameplayAction::VendorBuy {
+            vendor: EntityId(2),
+            item: 42,
+            slot: 3,
+            lots: 1,
+            max_total_copper: cap,
+        }
+    }
+
+    fn vendor_sell(minimum: u64) -> DebugGameplayAction {
+        DebugGameplayAction::VendorSell {
+            vendor: EntityId(2),
+            item: 42,
+            item_guid: EntityId(9),
+            count: 2,
+            min_total_copper: minimum,
+        }
+    }
+
+    fn observe_vendor_result(engine: &mut LaneEngine, observation: ProtocolObservation) {
+        engine.observe_debug_action(&observation);
+        reduce(&mut engine.state.authoritative, observation);
+        engine.update_debug_action();
+    }
+
+    #[test]
+    fn debug_vendor_list_requires_matching_fresh_quote_and_never_purchases() {
+        let (mut engine, mut output) = vendor_fixture();
+        engine.state.authoritative.inventory.vendor = None;
+        let quote = DebugGameplayAction::VendorList {
+            vendor: EntityId(2),
+        };
+        engine.start_debug_action(request(1, quote));
+        let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+            panic!("missing list")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::VendorList {
+                vendor: EntityId(2)
+            }
+        );
+        engine.debug_transport_result(action.id(), true);
+        assert!(engine.pending_debug.is_some());
+        engine.observe_debug_action(&ProtocolObservation::VendorInventory {
+            vendor: EntityId(3),
+            offers: Vec::new(),
+        });
+        assert!(engine.pending_debug.is_some());
+        engine.observe_debug_action(&ProtocolObservation::VendorInventory {
+            vendor: EntityId(2),
+            offers: Vec::new(),
+        });
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn debug_vendor_buy_needs_matching_stock_copper_and_backpack_result() {
+        let (mut engine, mut output) = vendor_fixture();
+        engine.start_debug_action(request(1, vendor_buy(29)));
+        assert!(output.try_recv().is_err());
+        engine.start_debug_action(request(2, vendor_buy(30)));
+        let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+            panic!("missing buy")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::VendorBuy {
+                vendor: EntityId(2),
+                item: 42,
+                slot: 3,
+                count: 1
+            }
+        );
+        assert_eq!(action.origin(), PlanOrigin::Operator);
+        engine.debug_transport_result(action.id(), true);
+        assert!(
+            engine.pending_debug.is_some(),
+            "transport is not confirmation"
+        );
+        observe_vendor_result(&mut engine, ProtocolObservation::Money { copper: 1_470 });
+        assert!(engine.pending_debug.is_some());
+        let mut item = engine.state.authoritative.inventory.instances[&EntityId(9)].clone();
+        item.count += 2;
+        observe_vendor_result(
+            &mut engine,
+            ProtocolObservation::InventoryInstances { items: vec![item] },
+        );
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err(), "one command only");
+    }
+
+    #[test]
+    fn debug_vendor_sale_guards_stack_and_quest_items_then_requires_matching_gain() {
+        let (mut engine, mut output) = vendor_fixture();
+        engine.start_debug_action(request(1, vendor_sell(11)));
+        assert!(output.try_recv().is_err());
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(71, Default::default());
+        engine.start_debug_action(request(2, vendor_sell(10)));
+        assert!(output.try_recv().is_err(), "unhydrated quest is protected");
+        engine.state.authoritative.quests.active.clear();
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .get_mut(&42)
+            .unwrap()
+            .item_class = 2;
+        engine.start_debug_action(request(3, vendor_sell(10)));
+        assert!(output.try_recv().is_err(), "gear is protected");
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .get_mut(&42)
+            .unwrap()
+            .item_class = 7;
+        engine.start_debug_action(request(4, vendor_sell(10)));
+        let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+            panic!("missing sale")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::VendorSell {
+                vendor: EntityId(2),
+                item: 42,
+                item_guid: EntityId(9),
+                count: 2
+            }
+        );
+        assert_eq!(action.origin(), PlanOrigin::Operator);
+        assert!(!PlanOrigin::Llm.permits(action.command()));
+        engine.debug_transport_result(action.id(), true);
+        let mut item = engine.state.authoritative.inventory.instances[&EntityId(9)].clone();
+        item.count -= 2;
+        observe_vendor_result(
+            &mut engine,
+            ProtocolObservation::InventoryInstances { items: vec![item] },
+        );
+        assert!(engine.pending_debug.is_some());
+        observe_vendor_result(&mut engine, ProtocolObservation::Money { copper: 1_510 });
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err(), "one command only");
+    }
+
+    #[test]
+    fn debug_processing_uses_exact_stock_cast_and_needs_its_loot_and_consumption() {
+        use wow_domain::gathering::ProfessionProcess;
+        use wow_state::LootOwnership;
+        let (mut engine, mut out) = fixture(4, false);
+        let state = &mut engine.state.authoritative;
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.unit_flags = Some(0);
+        player.mount_display_id = Some(0);
+        player.shapeshift_form = Some(0);
+        state.professions.known = true;
+        state.professions.skills.insert(773, (75, 75));
+        state.capabilities.spells.insert(51005);
+        state.inventory.instances_authoritative = true;
+        state.inventory.items.insert(2447, 7);
+        let guid = EntityId(21);
+        state.inventory.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 2447,
+                guid,
+                backpack_slot: 23,
+                count: 7,
+            },
+        );
+        let request_action = |stack_count| DebugGameplayAction::ProcessProfessionItem {
+            operation: ProfessionProcess::Milling,
+            item: 2447,
+            item_guid: guid,
+            backpack_slot: 23,
+            stack_count,
+        };
+        engine.start_debug_action(request(1, request_action(5)));
+        assert!(
+            out.try_recv().is_err(),
+            "stale stack count must be rejected"
+        );
+        engine.start_debug_action(request(2, request_action(7)));
+        let WorkerToProxy::Action(action) = out.try_recv().unwrap() else {
+            panic!("processing should send one typed cast")
+        };
+        assert_eq!(action.origin(), PlanOrigin::Operator);
+        assert!(
+            matches!(action.command(), GameplayCommand::ProcessProfessionItem { operation: ProfessionProcess::Milling, selection } if selection.item_guid == guid)
+        );
+        engine.observe_debug_action(&ProtocolObservation::CastFinished {
+            caster: EntityId(1),
+            spell: 51005,
+        });
+        engine.update_debug_action();
+        assert!(
+            engine.pending_debug.is_some(),
+            "cast completion alone does not prove processing"
+        );
+        engine.observe_debug_action(&ProtocolObservation::LootOpened {
+            target: guid,
+            ownership: LootOwnership::Bot,
+        });
+        engine.observe_debug_action(&ProtocolObservation::LootClosed {
+            ownership: LootOwnership::Bot,
+        });
+        engine.update_debug_action();
+        assert!(
+            engine.pending_debug.is_some(),
+            "loot alone does not prove input consumed"
+        );
+        let inventory = &mut engine.state.authoritative.inventory;
+        inventory.instances.get_mut(&guid).unwrap().count = 2;
+        inventory.items.insert(2447, 2);
+        engine.update_debug_action();
+        assert!(engine.pending_debug.is_none());
+        assert!(
+            out.try_recv().is_err(),
+            "debug processing must not repeat automatically"
+        );
+    }
+
+    #[test]
+    fn debug_profession_installs_only_in_a_calm_owned_session_and_sends_no_gameplay() {
+        let (mut engine, mut output) = fixture(4, false);
+        let action = DebugGameplayAction::GatherProfession {
+            profession: DebugGatherProfession::Mining,
+            resource: Some("Copper Vein".into()),
+        };
+        engine.start_debug_action(request(1, action.clone()));
+        assert_eq!(engine.state.mission.intent, MissionIntent::Quest);
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .unit_flags = Some(0);
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        engine.start_debug_action(request(2, action.clone()));
+        assert_eq!(engine.state.mission.intent, MissionIntent::Quest);
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.start_debug_action(request(3, action));
+        assert_eq!(
+            engine.state.mission,
+            Mission::gather(MissionId(3), "Copper Vein")
+        );
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
     #[test]
     fn pet_follow_debug_uses_the_current_owned_pet_and_confirms_only_transport() {
         use wow_state::entities::EntityKind;
@@ -696,6 +1277,109 @@ mod tests {
         engine.debug_transport_result(follow.id(), true);
         assert!(engine.pending_debug.is_none());
         assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn permanent_enchant_debug_waits_for_cast_go_and_exact_owned_item_effect() {
+        let (mut engine, mut output) = fixture(4, false);
+        let guid = EntityId(25);
+        let other = EntityId(28);
+        let spell = 7420;
+        let state = &mut engine.state.authoritative;
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.unit_flags = Some(0);
+        player.mount_display_id = Some(0);
+        player.shapeshift_form = Some(0);
+        state.capabilities.spells.insert(spell);
+        state.professions.known = true;
+        state.professions.skills.insert(333, (15, 75));
+        state.inventory.instances_authoritative = true;
+        state.inventory.item_metadata.insert(
+            123,
+            ItemTemplateMetadata {
+                item_class: 4,
+                subclass: 1,
+                inventory_type: 5,
+                ..Default::default()
+            },
+        );
+        for (guid, item, slot) in [
+            (guid, 123, 23),
+            (EntityId(26), 10940, 24),
+            (EntityId(27), 6218, 25),
+            (other, 123, 26),
+        ] {
+            state.inventory.instances.insert(
+                guid,
+                InventoryItemInstance {
+                    guid,
+                    item,
+                    backpack_slot: slot,
+                    count: 1,
+                },
+            );
+        }
+        state
+            .inventory
+            .owned_item_permanent_enchants
+            .insert(guid, 0);
+        engine
+            .state
+            .mission
+            .permissions
+            .insert(PermissionSet::MAINTENANCE);
+        engine.start_debug_action(request(
+            1,
+            DebugGameplayAction::EnchantEquipment {
+                spell,
+                item_guid: guid,
+                expected_current_enchant: 0,
+            },
+        ));
+        let WorkerToProxy::Action(cast) = output.try_recv().unwrap() else {
+            panic!("missing typed permanent enchant");
+        };
+        assert_eq!(
+            cast.command(),
+            &GameplayCommand::EnchantEquipment {
+                spell,
+                item_guid: guid,
+                expected_current_enchant: 0
+            }
+        );
+        engine.debug_transport_result(cast.id(), true);
+        let set_effect = |engine: &mut LaneEngine, item, enchant| {
+            engine
+                .state
+                .authoritative
+                .inventory
+                .owned_item_permanent_enchants
+                .insert(item, enchant);
+            engine.update_debug_action();
+        };
+        set_effect(&mut engine, guid, 41);
+        assert!(
+            engine.pending_debug.is_some(),
+            "effect alone is insufficient"
+        );
+        set_effect(&mut engine, guid, 0);
+        engine.observe_debug_action(&ProtocolObservation::CastFinished {
+            caster: EntityId(1),
+            spell,
+        });
+        engine.update_debug_action();
+        assert!(
+            engine.pending_debug.is_some(),
+            "spell-go alone is insufficient"
+        );
+        set_effect(&mut engine, other, 41);
+        set_effect(&mut engine, guid, 42);
+        assert!(
+            engine.pending_debug.is_some(),
+            "effect must match the GUID and enchant ID"
+        );
+        set_effect(&mut engine, guid, 41);
+        assert!(engine.pending_debug.is_none());
     }
 
     #[test]

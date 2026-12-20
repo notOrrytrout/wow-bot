@@ -68,6 +68,7 @@ use wow_world_messages::wrath::{
 /// Game-object use can open a loot window just like a corpse loot request.
 fn bot_loot_target_for_command(command: &GameplayCommand) -> Option<EntityId> {
     match command {
+        GameplayCommand::ProcessProfessionItem { selection, .. } => Some(selection.item_guid),
         GameplayCommand::Loot(target)
         | GameplayCommand::UseGameObject(target)
         | GameplayCommand::UseFishingBobber(target)
@@ -80,6 +81,30 @@ fn bot_loot_target_for_command(command: &GameplayCommand) -> Option<EntityId> {
         } if *spell == QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID => Some(*target),
         _ => None,
     }
+}
+
+fn processing_loot_type(command: &GameplayCommand) -> Option<u8> {
+    match command {
+        GameplayCommand::ProcessProfessionItem { operation, .. } => Some(operation.loot_type()),
+        _ => None,
+    }
+}
+
+fn expected_bot_loot(
+    target: Option<EntityId>,
+    process: Option<u8>,
+    guid: u64,
+    loot_type: u8,
+) -> bool {
+    target == Some(EntityId(guid))
+        && process.is_none_or(|expected| loot_type == 0 || expected == loot_type)
+}
+
+fn expected_bot_release(target: Option<EntityId>, process: Option<u8>, body: &[u8]) -> bool {
+    process.is_none()
+        || target.is_some_and(|target| {
+            body.len() == 9 && body[..8] == target.0.to_le_bytes() && body[8] == 1
+        })
 }
 
 fn gameobject_report_use_for_command(command: &GameplayCommand) -> Option<(EntityId, ClientFrame)> {
@@ -1608,6 +1633,7 @@ async fn configured_world(
     let mut last_player_sequence = 0_u64;
     let mut last_server_sequence = 0_u64;
     let mut bot_loot_target: Option<EntityId> = None;
+    let mut bot_processing_loot_type = None;
     let mut bot_loot_response_seen = false;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let (mut dr, mut dw) = downstream.into_split();
@@ -1968,6 +1994,7 @@ async fn configured_world(
                         {
                         if let Some(target) = bot_loot_target_for_command(&command) {
                             bot_loot_target = Some(target);
+                            bot_processing_loot_type = processing_loot_type(&command);
                             bot_loot_response_seen = false;
                             tracing::info!(account=%account.config.account_name, loot_guid=target.0, ?command, "bot loot command queued for transmission");
                         }
@@ -2319,7 +2346,7 @@ async fn configured_world(
                 if u32::from(frame.opcode) == SMSG_LOOT_RESPONSE_OPCODE {
                     tracing::info!(account=%account_name, opcode=u32::from(frame.opcode), body_len=frame.body.len(), packet_guid=?frame.body.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(u64::from_le_bytes), expected_guid=?bot_loot_target, "loot response packet received");
                     if let Some(loot) = parse_loot_response(&frame.body) {
-                        if bot_loot_target.is_some_and(|target| target.0 == loot.guid) {
+                        if expected_bot_loot(bot_loot_target, bot_processing_loot_type, loot.guid, loot.loot_type) {
                             bot_loot_response_seen = true;
                             suppress_bot_loot_frame = true;
                             if loot.loot_type == 0 {
@@ -2365,7 +2392,11 @@ async fn configured_world(
                     } else {
                         tracing::warn!(account=%account_name, body_len=frame.body.len(), "failed to parse loot response packet");
                     }
-                } else if matches!(u32::from(frame.opcode), SMSG_LOOT_RELEASE_RESPONSE_OPCODE | SMSG_LOOT_REMOVED_OPCODE | SMSG_LOOT_CLEAR_MONEY_OPCODE) && bot_loot_target.is_some() {
+                } else if matches!(u32::from(frame.opcode), SMSG_LOOT_RELEASE_RESPONSE_OPCODE | SMSG_LOOT_REMOVED_OPCODE | SMSG_LOOT_CLEAR_MONEY_OPCODE)
+                    && bot_loot_target.is_some()
+                    && (u32::from(frame.opcode) != SMSG_LOOT_RELEASE_RESPONSE_OPCODE
+                        || expected_bot_release(bot_loot_target, bot_processing_loot_type, &frame.body))
+                {
                     suppress_bot_loot_frame = true;
                     if u32::from(frame.opcode) == SMSG_LOOT_RELEASE_RESPONSE_OPCODE {
                         tracing::info!(account=%account_name, body_len=frame.body.len(), packet_guid=?frame.body.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(u64::from_le_bytes), expected_guid=?bot_loot_target, "loot release response received");
@@ -2659,6 +2690,7 @@ async fn run_headless_world_session(
     let mut controlled_flags = 0_u32;
     let mut movement_clock = MovementClock::default();
     let mut bot_loot_target = None;
+    let mut bot_processing_loot_type = None;
     let mut bot_loot_response_seen = false;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let mut char_enum_requested = false;
@@ -2750,6 +2782,7 @@ async fn run_headless_world_session(
                                 }
                                 if let Some(target) = bot_loot_target_for_command(&command) {
                                     bot_loot_target = Some(target);
+                                    bot_processing_loot_type = processing_loot_type(&command);
                                     bot_loot_response_seen = false;
                                 }
                                 shared.action_logs.packet(
@@ -3047,7 +3080,7 @@ async fn run_headless_world_session(
                     let packet_guid = frame.body.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(u64::from_le_bytes);
                     tracing::info!(account=%account.config.account_name, opcode, body_len=frame.body.len(), packet_guid=?packet_guid, expected_guid=?bot_loot_target, "loot response packet received");
                     if let Some(loot) = parse_loot_response(&frame.body) {
-                        if bot_loot_target.is_some_and(|target| target.0 == loot.guid) {
+                        if expected_bot_loot(bot_loot_target, bot_processing_loot_type, loot.guid, loot.loot_type) {
                             bot_loot_response_seen = true;
                             if loot.loot_type == 0 {
                                 let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::LootRejected { target: EntityId(loot.guid), loot_type: loot.loot_type, error: loot.error })).await;
@@ -3084,7 +3117,9 @@ async fn run_headless_world_session(
                     } else {
                         tracing::warn!(account=%account.config.account_name, body_len=frame.body.len(), "failed to parse loot response packet");
                     }
-                } else if opcode == 0x0161 && bot_loot_target.is_some() {
+                } else if opcode == 0x0161 && bot_loot_target.is_some()
+                    && expected_bot_release(bot_loot_target, bot_processing_loot_type, &frame.body)
+                {
                     tracing::info!(account=%account.config.account_name, body_len=frame.body.len(), packet_guid=?frame.body.get(..8).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(u64::from_le_bytes), expected_guid=?bot_loot_target, "loot release response received");
                     if let Some(target) = rejected_loot_target_without_response(
                         bot_loot_target,
@@ -3241,9 +3276,16 @@ fn select_wrath_character(body: &[u8], configured: Option<&str>) -> Option<(u64,
 
 fn bot_targeted_cast(command: &GameplayCommand) -> Option<(u32, Option<EntityId>)> {
     match command {
+        GameplayCommand::ProcessProfessionItem {
+            operation,
+            selection,
+        } => Some((operation.spell(), Some(selection.item_guid))),
         GameplayCommand::Cast { spell, target }
         | GameplayCommand::VehicleCast { spell, target } => Some((*spell, *target)),
-        GameplayCommand::CastOnItem { spell, item_guid } => Some((*spell, Some(*item_guid))),
+        GameplayCommand::CastOnItem { spell, item_guid }
+        | GameplayCommand::EnchantEquipment {
+            spell, item_guid, ..
+        } => Some((*spell, Some(*item_guid))),
         GameplayCommand::MaintainBuff { spell, target } => Some((*spell, Some(*target))),
         GameplayCommand::SummonPet { spell, player } => Some((*spell, Some(*player))),
         GameplayCommand::CastGameObject { spell, target, .. }
@@ -4424,6 +4466,46 @@ mod quest_protocol_tests {
         );
         assert!(controlled_abilities_observation(0x0179, &body[..57]).is_none());
         assert!(controlled_abilities_observation(0x0179, &[0; 8]).is_none());
+    }
+
+    #[test]
+    fn processing_uses_stock_item_cast_and_correlates_loot_type_and_exact_release() {
+        use wow_domain::gathering::{ProfessionItemSelection, ProfessionProcess};
+        let mut clock = MovementClock::default();
+        let guid = EntityId(258);
+        for (operation, byte0, byte1, loot) in [
+            (ProfessionProcess::Disenchant, 0xCE, 0x33, 4),
+            (ProfessionProcess::Milling, 0x3D, 0xC7, 8),
+            (ProfessionProcess::Prospecting, 0x14, 0x7A, 7),
+        ] {
+            let typed = GameplayCommand::ProcessProfessionItem {
+                operation,
+                selection: ProfessionItemSelection {
+                    item: 2447,
+                    item_guid: guid,
+                    backpack_slot: 23,
+                    stack_count: operation.input_count(),
+                },
+            };
+            let (frame, movement) =
+                encode_gameplay_command(typed.clone(), None, None, 0, &mut clock)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(frame.opcode, 0x012E);
+            assert_eq!(frame.body, [0, byte0, byte1, 0, 0, 0, 16, 0, 0, 0, 3, 2, 1]);
+            assert!(movement.is_none());
+            let target = bot_loot_target_for_command(&typed);
+            let expected = processing_loot_type(&typed);
+            assert_eq!(target, Some(guid));
+            assert!(expected_bot_loot(target, expected, guid.0, loot));
+            assert!(!expected_bot_loot(target, expected, 42, loot));
+            assert!(!expected_bot_loot(target, expected, guid.0, 1));
+            let mut packet = guid.0.to_le_bytes().to_vec();
+            packet.push(1);
+            assert!(expected_bot_release(target, expected, &packet));
+            packet[0] ^= 1;
+            assert!(!expected_bot_release(target, expected, &packet));
+        }
     }
 
     #[test]

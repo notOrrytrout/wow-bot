@@ -60,8 +60,10 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.current_loot_owner = None;
     state.inventory.vendor = None;
     state.inventory.vendor_inventory = None;
+    state.inventory.money_authoritative = false;
     state.inventory.instances_authoritative = false;
     state.inventory.equipment_slots_authoritative = false;
+    state.inventory.owned_item_permanent_enchants.clear();
     state.inventory.equipment_authoritative = false;
     state.inventory.equipment_condition = Default::default();
     state.inventory.trade = Default::default();
@@ -384,6 +386,10 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.inventory.instances_authoritative = true;
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::OwnedItemPermanentEnchants { slots } => {
+            state.inventory.owned_item_permanent_enchants = slots;
+            delta.changed.push("inventory".into());
+        }
         ProtocolObservation::EquipmentCondition(condition) => {
             state.inventory.equipment_condition = condition;
             delta.changed.push("inventory".into());
@@ -405,6 +411,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::Money { copper } => {
             state.inventory.money = copper;
+            state.inventory.money_authoritative = true;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::LootOpened { target, ownership } => {

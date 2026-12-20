@@ -986,7 +986,7 @@
         "0159698, 1ae68f1, protected Documents"
       ],
       "owner": "quests",
-      "comparison": "User-requested single-cast crafting validates reviewed stock recipe, learned spell, skill, reagents, tools and nearby focus. A matching cast and inventory increase are required for confirmation.",
+      "comparison": "User-requested single-cast crafting validates reviewed stock recipe, learned spell, skill, reagents, tools and nearby focus. A matching cast and inventory increase are required for confirmation. Explicit leveling can repeat the reviewed recipe to the selected rank and craft cap, with optional bounded copper sourcing of missing reagents.",
       "test_requirements": [
         "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
       ],
@@ -994,7 +994,9 @@
       "verification": [
         "craft_mission_waits_for_stock_reagents_and_confirms_one_cast_plus_inventory",
         "cooking_requires_observed_fire_and_does_not_retry_after_world_changes",
-        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot"
+        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot",
+        "bounded_leveling_uses_the_same_material_budget_and_confirmation",
+        "budgeted_crafting_waits_for_fresh_stock_and_confirmed_purchase_before_craft"
       ],
       "feature": "Automatic crafting with recipe and focus checks, `plugin/player_services.rs:755,885`",
       "legacy_reference": "0159698, 1ae68f1, protected Documents",
@@ -1003,12 +1005,14 @@
       "tests": [
         "craft_mission_waits_for_stock_reagents_and_confirms_one_cast_plus_inventory",
         "cooking_requires_observed_fire_and_does_not_retry_after_world_changes",
-        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot"
+        "reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot",
+        "bounded_leveling_uses_the_same_material_budget_and_confirmation",
+        "budgeted_crafting_waits_for_fresh_stock_and_confirmed_purchase_before_craft"
       ],
       "commit": "290930f",
       "offline_result": "Listed and integrated workspace tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No automatic crafting plans, leveling, material acquisition, equipment enchanting or destructive profession processing.",
+      "remaining_dependency": "No inferred leveling recipe, no level-up without current authoritative evidence, no travel or purchases without an explicit budget. Live realm timing is unverified.",
       "status": "partial",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",

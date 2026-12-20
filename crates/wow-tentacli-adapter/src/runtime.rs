@@ -9,7 +9,7 @@ use tentacli::{
         CtxMap, HandlerOutput, Packet, PacketOpcode, PacketType, Processor, Request,
     },
     plugins::wow::wotlk::realm::object::{
-        Object, ObjectMap, ObjectProcessor, object_names, objects,
+        Object, ObjectMap, ObjectProcessor, ObjectTypeId, object_names, objects,
         types::{
             movement::{MovementFlags, MovementInfo, UnitMoveType},
             packed_guid::PackedGuid,
@@ -130,6 +130,7 @@ pub struct ObjectObservationRuntime {
     known_equipped_items: Option<BTreeMap<u8, u32>>,
     known_equipped_item_instances: Option<BTreeMap<u8, wow_state::inventory::EquippedItemInstance>>,
     equipment_slots_observed: bool,
+    known_permanent_enchants: BTreeMap<EntityId, u32>,
     known_equipment_condition: Option<wow_state::inventory::EquipmentCondition>,
     profession_skill_info_observed: bool,
     known_profession_skills: Option<(BTreeMap<u32, (u16, u16)>, BTreeMap<usize, u32>)>,
@@ -166,6 +167,7 @@ impl ObjectObservationRuntime {
             known_equipped_items: None,
             known_equipped_item_instances: None,
             equipment_slots_observed: false,
+            known_permanent_enchants: BTreeMap::new(),
             known_equipment_condition: None,
             profession_skill_info_observed: false,
             known_profession_skills: None,
@@ -227,6 +229,7 @@ impl ObjectObservationRuntime {
         self.known_equipped_items = None;
         self.known_equipped_item_instances = None;
         self.equipment_slots_observed = false;
+        self.known_permanent_enchants.clear();
         self.known_equipment_condition = None;
         self.profession_skill_info_observed = false;
         self.known_profession_skills = None;
@@ -333,8 +336,34 @@ impl ObjectObservationRuntime {
             let guard = self.context.read().await;
             let mut inventory = BTreeMap::<u32, u32>::new();
             let mut inventory_instances = Vec::new();
+            let mut permanent_enchants = BTreeMap::new();
             if let Some(map) = objects(&guard) {
                 let names = object_names(&guard);
+                if let Some(player) = self.player_guid
+                    && let Some(owner) = map.get(&PackedGuid(player.0))
+                    && let Some(slots) = inventory_slot_guids(owner)
+                {
+                    for (slot, guid) in slots.iter().enumerate().take(39) {
+                        if (19..23).contains(&slot) {
+                            continue;
+                        } // bag containers
+                        let Some(guid) = guid.filter(|guid| *guid != 0) else {
+                            continue;
+                        };
+                        let Some(item) = map.get(&PackedGuid(guid)).filter(|item| {
+                            item.object_type_id() == ObjectTypeId::Item
+                                && item_owned_by(item, player)
+                        }) else {
+                            continue;
+                        };
+                        if let Some(enchant) =
+                            permanent_enchant_id(item.item_fields.get(&ItemField::Enchantment))
+                        {
+                            permanent_enchants.insert(EntityId(guid), enchant);
+                        }
+                    }
+                }
+
                 let controlled_mover = self.player_guid.and_then(|player| {
                     map.values()
                         .find(|object| object.guid().0 == player.0)
@@ -593,6 +622,12 @@ impl ObjectObservationRuntime {
                 }
             }
             self.known_inventory = inventory;
+            if permanent_enchants != self.known_permanent_enchants {
+                observations.push(ProtocolObservation::OwnedItemPermanentEnchants {
+                    slots: permanent_enchants.clone(),
+                });
+                self.known_permanent_enchants = permanent_enchants;
+            }
             inventory_instances.sort_by_key(|item| (item.item, item.backpack_slot, item.guid.0));
             if inventory_instances != self.known_inventory_instances {
                 observations.push(ProtocolObservation::InventoryInstances {
@@ -731,6 +766,21 @@ fn equipped_item_instances_of(
         );
     }
     Some(equipped)
+}
+
+fn permanent_enchant_id(field: Option<&FieldValue>) -> Option<u32> {
+    // ObjectMap items are created from the complete stock object-create
+    // block. The permanent ID is public; create omits zero values, and
+    // later sparse updates are merged into the live object before this read.
+    match field {
+        None => Some(0),
+        Some(FieldValue::CustomArray(fields)) => match fields.first()?.first()? {
+            None => Some(0),
+            Some(FieldValue::Integer(id)) => u32::try_from(*id).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn temporary_enchant_id(object: &Object) -> Option<u32> {
@@ -1450,6 +1500,20 @@ mod tests {
         assert_eq!(field_u32(&FieldValue::Integer(12)), Some(12));
         assert_eq!(field_u32(&FieldValue::Integer(-1)), None);
         assert_eq!(field_u32(&FieldValue::Bytes(12)), None);
+    }
+
+    #[test]
+    fn permanent_enchant_reads_only_slot_zero_and_checks_field_shape() {
+        assert_eq!(permanent_enchant_id(None), Some(0));
+        let fields = FieldValue::CustomArray(vec![
+            vec![Some(FieldValue::Integer(41)), Some(FieldValue::Integer(0))],
+            vec![Some(FieldValue::Integer(803))],
+        ]);
+        assert_eq!(permanent_enchant_id(Some(&fields)), Some(41));
+        let fields =
+            FieldValue::CustomArray(vec![vec![None], vec![Some(FieldValue::Integer(803))]]);
+        assert_eq!(permanent_enchant_id(Some(&fields)), Some(0));
+        assert_eq!(permanent_enchant_id(Some(&FieldValue::Integer(41))), None);
     }
 
     #[test]

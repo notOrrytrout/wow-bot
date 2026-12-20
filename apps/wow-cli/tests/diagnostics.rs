@@ -537,16 +537,68 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
 #[cfg(unix)]
 #[test]
 fn live_debug_cli_sends_new_typed_actions_through_the_existing_socket() {
-    mock_live_debug_send(json!({"type":"fish"}), "cast_finished_observed");
+    mock_live_debug_send_mode(json!({"type":"fish"}), "cast_finished_observed", true);
     mock_live_debug_send(
         json!({"type":"craft","recipe":2330}),
         "craft_finished_observed",
     );
     mock_live_debug_send(json!({"type":"pet_follow","pet":2}), "transport_accepted");
+    mock_live_debug_send_mode(
+        json!({
+            "type":"process_profession_item","operation":"milling","item":2447,
+            "item_guid":21,"backpack_slot":23,"stack_count":5
+        }),
+        "processing_finished_observed",
+        true,
+    );
+    mock_live_debug_send_mode(
+        json!({
+            "type":"enchant_equipment","spell":7418,"item_guid":21,"expected_current_enchant":0
+        }),
+        "enchant_finished_observed",
+        true,
+    );
+    mock_live_debug_send_mode(
+        json!({
+            "type":"vendor_buy","vendor":2,"item":42,"slot":3,"lots":1,"max_total_copper":30
+        }),
+        "vendor_delta_observed",
+        true,
+    );
+    mock_live_debug_send_mode(
+        json!({"type":"vendor_list","vendor":2}),
+        "vendor_quote_observed",
+        true,
+    );
+    mock_live_debug_send_mode(
+        json!({
+            "type":"vendor_sell","vendor":2,"item":42,"item_guid":9,"count":2,"min_total_copper":10
+        }),
+        "vendor_delta_observed",
+        true,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_debug_cli_sends_typed_profession_missions() {
+    mock_live_debug_send(
+        json!({"type":"gather_profession", "profession":"mining", "resource":"Copper Vein"}),
+        "mission_installed",
+    );
+    mock_live_debug_send(
+        json!({"type":"level_profession", "recipe":2330, "target_rank":30, "max_crafts":12, "max_material_copper":18}),
+        "mission_installed",
+    );
 }
 
 #[cfg(unix)]
 fn mock_live_debug_send(expected: Value, terminal_status: &'static str) {
+    mock_live_debug_send_mode(expected, terminal_status, false);
+}
+
+#[cfg(unix)]
+fn mock_live_debug_send_mode(expected: Value, terminal_status: &'static str, inline: bool) {
     use std::{
         io::{Read, Write},
         os::unix::{fs::DirBuilderExt, net::UnixListener},
@@ -569,7 +621,10 @@ fn mock_live_debug_send(expected: Value, terminal_status: &'static str) {
         .unwrap();
     let listener = UnixListener::bind(dir.join("ctl")).unwrap();
     let path = home.0.join("proposal.json");
-    fs::write(&path, expected.to_string()).unwrap();
+    let inline_json = expected.to_string();
+    if !inline {
+        fs::write(&path, &inline_json).unwrap();
+    }
     let log = diagnostic_path(
         &home.0.join("logs"),
         DiagnosticStream::Transition,
@@ -625,21 +680,14 @@ fn mock_live_debug_send(expected: Value, terminal_status: &'static str) {
         );
         logger.flush();
     });
-    let actual = success(
-        home.cli()
-            .args([
-                "debug",
-                "action-submit",
-                "1",
-                "--execute",
-                "--timeout",
-                "3",
-                "--input",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap(),
-    );
+    let mut cli = home.cli();
+    cli.args(["debug", "action-submit", "1", "--execute", "--timeout", "3"]);
+    if inline {
+        cli.args(["--action-json", &inline_json]);
+    } else {
+        cli.arg("--input").arg(&path);
+    }
+    let actual = success(cli.output().unwrap());
     controller.join().unwrap();
     assert_eq!(actual["outcome"], "worker_reported");
     assert_eq!(actual["result"]["status"], terminal_status);
@@ -905,5 +953,38 @@ fn profession_view_reports_snapshot_evidence_offline_without_changing_skills_vie
         assert_eq!(result["run_id"], "fixture-run");
         assert_eq!(result["stale"], true);
         assert_eq!(result["data"], expected);
+    }
+}
+
+#[test]
+fn debug_cli_rejects_ambiguous_or_invalid_inline_json_before_connecting() {
+    let fixture = Fixture::new();
+    let invalid = [
+        (
+            &["--input", "unused", "--action-json", "{\"type\":\"fish\"}"][..],
+            "invalid_arguments",
+        ),
+        (
+            &[
+                "--action-json",
+                "{\"type\":\"craft\",\"recipe\":2330,\"recipe\":1}",
+            ][..],
+            "invalid_debug_action",
+        ),
+        (
+            &["--action-json", "{\"type\":\"raw\"}"][..],
+            "invalid_debug_action",
+        ),
+    ];
+    for (args, expected) in invalid {
+        let output = fixture
+            .cli()
+            .args(["debug", "action-submit", "1", "--execute"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(reply["error"]["code"], expected);
     }
 }

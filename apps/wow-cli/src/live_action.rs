@@ -1,43 +1,144 @@
 //! One local operator request to an already authorized worker. Never connects to the realm.
 use super::{
-    AppPaths, ArgMatches, Op, emit, events, need, now, read_json, read_snapshot, request, seconds,
-    snapshot_age, val,
+    AppPaths, ArgMatches, Op, emit, events, now, read_snapshot, request, seconds, snapshot_age, val,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    fs::File,
+    io::Read,
     path::Path,
     time::{Duration, Instant},
 };
+const MAX_ACTION_BYTES: usize = 8 * 1024;
+
+use wow_domain::gathering::ProfessionItemSelection;
 use wow_domain::{DebugGameplayAction, DebugGameplayRequest, EntityId, Vec3, WorkerGeneration};
 
 pub fn schema() -> Value {
     json!({
         "format_version":1,
         "topic":"debug.action_submit",
-        "requires":["--execute","--input","explicit lane or bot selector","supervisor debug opt-in","authorized in-world session"],
+        "requires":["--execute","exactly one of --input or --action-json","explicit lane or bot selector","supervisor debug opt-in","authorized in-world session"],
         "actions":{
             "cast_self":["spell"],
             "fish":[],
+            "gather_profession":["profession","resource (required for mining/herbalism)"],
+            "level_profession":["recipe","target_rank","max_crafts","max_material_copper (optional, default zero)"],
             "craft":["recipe"],
+            "process_profession_item":["operation","item","item_guid","backpack_slot","stack_count"],
+            "enchant_equipment":["spell","item_guid","expected_current_enchant"],
             "pet_follow":["pet"],
+            "vendor_list":["vendor"],
+            "vendor_buy":["vendor","item","slot","lots","max_total_copper"],
+            "vendor_sell":["vendor","item","item_guid","count","min_total_copper"],
             "use_backpack_item":["item","item_guid","backpack_slot","channel_spell","arrival"]
         },
         "result":"queued is not applied; the terminal worker observation is separate",
         "outcomes":{
+            "gather_profession":"installs a replacement mission; does not confirm gathering or loot",
+            "level_profession":"installs a bounded replacement mission; does not confirm skill gains",
             "fish":"cast result only; this does not collect loot",
             "craft":"one cast; a successful result requires the cast and resulting inventory increase",
-            "pet_follow":"transport acceptance only; pet movement is not confirmed"
+            "process_profession_item":"one disenchant, milling, or prospecting cast; consumes the selected input and confirms its matching loot window, not the specific output",
+            "enchant_equipment":"one reviewed permanent enchant; requires matching cast and observed permanent ID on the exact item GUID; expected_current_enchant 0 requires a proven empty slot",
+            "pet_follow":"transport acceptance only; pet movement is not confirmed",
+            "vendor_buy":"one observed vendor offer; explicit total copper cap; success requires observed backpack and copper deltas",
+            "vendor_sell":"one exact unprotected backpack stack; explicit minimum total copper; success requires observed backpack and copper deltas"
         }
     })
 }
 
 fn check(action: &DebugGameplayAction) -> Result<()> {
     match action {
+        DebugGameplayAction::GatherProfession {
+            profession,
+            resource,
+        } => {
+            use wow_domain::DebugGatherProfession::*;
+            let has_resource = resource
+                .as_ref()
+                .is_some_and(|resource| !resource.trim().is_empty() && resource.len() <= 128);
+            ensure!(
+                match profession {
+                    Mining | Herbalism => has_resource,
+                    Fishing | Skinning => resource.is_none(),
+                },
+                "invalid_arguments"
+            );
+        }
+        DebugGameplayAction::LevelProfession {
+            recipe,
+            target_rank,
+            max_crafts,
+            ..
+        } => {
+            ensure!(
+                wow_policy::gathering::crafting::craft_recipe(*recipe).is_some()
+                    && wow_domain::valid_profession_level_bounds(*target_rank, *max_crafts),
+                "invalid_profession_level"
+            );
+        }
         DebugGameplayAction::Fish => {}
+        DebugGameplayAction::VendorList { vendor } => {
+            ensure!(*vendor != EntityId(0), "invalid_arguments")
+        }
+        DebugGameplayAction::VendorBuy {
+            vendor,
+            item,
+            lots,
+            max_total_copper,
+            ..
+        } => ensure!(
+            *vendor != EntityId(0) && *item != 0 && *max_total_copper > 0 && *lots == 1,
+            "invalid_arguments"
+        ),
+        DebugGameplayAction::VendorSell {
+            vendor,
+            item,
+            item_guid,
+            count,
+            min_total_copper,
+        } => ensure!(
+            *vendor != EntityId(0)
+                && *item != 0
+                && *item_guid != EntityId(0)
+                && *min_total_copper > 0
+                && (1..=wow_domain::MAX_DEBUG_VENDOR_QUANTITY).contains(count),
+            "invalid_arguments"
+        ),
         DebugGameplayAction::Craft { recipe } => ensure!(
             wow_policy::gathering::crafting::craft_recipe(*recipe).is_some(),
             "craft_recipe_unverified"
+        ),
+        DebugGameplayAction::ProcessProfessionItem {
+            operation,
+            item,
+            item_guid,
+            backpack_slot,
+            stack_count,
+        } => {
+            let selection = ProfessionItemSelection {
+                item: *item,
+                item_guid: *item_guid,
+                backpack_slot: *backpack_slot,
+                stack_count: *stack_count,
+            };
+            ensure!(
+                selection.valid_for(*operation),
+                "processing_exact_stack_required"
+            );
+            ensure!(
+                wow_policy::gathering::processing::minimum_skill(*operation, *item).is_some(),
+                "processing_item_ineligible"
+            );
+        }
+        DebugGameplayAction::EnchantEquipment {
+            spell, item_guid, ..
+        } => ensure!(
+            *item_guid != EntityId(0)
+                && wow_policy::gathering::enchanting::reviewed_enchant(*spell).is_some(),
+            "enchant_recipe_or_item_unverified"
         ),
         DebugGameplayAction::PetFollow { pet } => ensure!(*pet != EntityId(0), "invalid_arguments"),
         DebugGameplayAction::CastSelf { spell } => {
@@ -65,6 +166,22 @@ fn check(action: &DebugGameplayAction) -> Result<()> {
     Ok(())
 }
 
+fn read_action(input: Option<&Path>, inline: Option<&str>) -> Result<DebugGameplayAction> {
+    let mut file_bytes = Vec::new();
+    let bytes = match (input, inline) {
+        (Some(path), None) => {
+            File::open(path)?
+                .take((MAX_ACTION_BYTES + 1) as u64)
+                .read_to_end(&mut file_bytes)?;
+            file_bytes.as_slice()
+        }
+        (None, Some(json)) => json.as_bytes(),
+        _ => anyhow::bail!("invalid_arguments"),
+    };
+    ensure!(bytes.len() <= MAX_ACTION_BYTES, "invalid_debug_action");
+    serde_json::from_slice(bytes).context("invalid_debug_action")
+}
+
 fn terminal_record(batch: &[Value], id: u64) -> Option<&Value> {
     batch.iter().find(|v| {
         v["stream"] == "transitions"
@@ -79,6 +196,7 @@ pub fn run(
     paths: &AppPaths,
     selector: Option<&str>,
     offline: bool,
+    inline_action: Option<&str>,
 ) -> Result<()> {
     ensure!(
         !offline
@@ -91,8 +209,7 @@ pub fn run(
     let selector = selector.context("invalid_arguments")?;
     let timeout = seconds(args, "timeout", 40)?;
     ensure!((1..=60).contains(&timeout), "invalid_arguments");
-    let action = serde_json::from_value(read_json(Path::new(need(args, "input")?))?)
-        .context("invalid_debug_action")?;
+    let action = read_action(val(args, "input").map(Path::new), inline_action)?;
     check(&action)?;
 
     let status = request(&paths.root, Op::Status, Some(selector))?;

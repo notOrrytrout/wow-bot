@@ -75,6 +75,7 @@ pub const BOT_HELP_LINES: &[&str] = &[
     ".bot party [auto|tank|healer|melee|ranged|support] | .bot raid [auto|tank|healer|melee|ranged|support]",
     ".bot on | .bot off | .bot clear | .bot forget | .bot status | .bot help",
     ".bot craft <recipe-spell-id> (one craft)",
+    ".bot profession-level <recipe-spell-id> <target-rank> <max-crafts> [--materials-copper <budget>] (max 100)",
 ];
 
 pub const HELP_LINES: &[&str] = &[
@@ -82,6 +83,7 @@ pub const HELP_LINES: &[&str] = &[
     BOT_HELP_LINES[1],
     BOT_HELP_LINES[2],
     BOT_HELP_LINES[3],
+    BOT_HELP_LINES[4],
     ".log start [label] | .log mark [label] | .log status | .log stop | .log help",
     ".log start records packet metadata and limited bodies plus movement positions until .log stop",
 ];
@@ -125,18 +127,51 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
     if let Some((verb, arg)) = take_word(rest)
         && verb.eq_ignore_ascii_case("craft")
     {
-        let recipe = arg
-            .trim()
-            .parse::<u32>()
-            .ok()
+        const USAGE: &str =
+            "usage: .bot craft <recipe-spell-id> [--materials-copper <budget>] (one craft)";
+        let mut arguments = arg.split_whitespace();
+        let recipe = arguments
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
             .filter(|id| *id != 0)
-            .ok_or("usage: .bot craft <recipe-spell-id> (one craft)")?;
+            .ok_or(USAGE)?;
+        let budget = material_budget(arguments, USAGE)?;
         if wow_policy::gathering::crafting::craft_recipe(recipe).is_none() {
             return Err("recipe is not in the reviewed profession catalog".into());
         }
-        return Ok(Some(BotCommand::Mission(Mission::craft(
-            mission_id, recipe,
-        ))));
+        return Ok(Some(BotCommand::Mission(
+            Mission::craft(mission_id, recipe).with_material_budget(budget),
+        )));
+    }
+    if let Some((verb, arg)) = take_word(rest)
+        && (verb.eq_ignore_ascii_case("profession-level")
+            || verb.eq_ignore_ascii_case("levelcraft"))
+    {
+        let usage = "usage: .bot profession-level <recipe-spell-id> <target-rank 1-450> <max-crafts 1-100> [--materials-copper <budget>]";
+        let mut args = arg.split_whitespace();
+        let recipe = args
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or(usage)?;
+        let target_rank = args
+            .next()
+            .and_then(|n| n.parse::<u16>().ok())
+            .ok_or(usage)?;
+        let max_crafts = args
+            .next()
+            .and_then(|n| n.parse::<u16>().ok())
+            .ok_or(usage)?;
+        let budget = material_budget(args, usage)?;
+        if !wow_domain::missions::valid_profession_level_bounds(target_rank, max_crafts) {
+            return Err(usage.into());
+        }
+        if wow_policy::gathering::crafting::craft_recipe(recipe).is_none() {
+            return Err("recipe is not in the reviewed profession catalog".into());
+        }
+        return Ok(Some(BotCommand::Mission(
+            Mission::profession_level(mission_id, recipe, target_rank, max_crafts)
+                .with_material_budget(budget),
+        )));
     }
     if let Some(arg) = command_arg(rest, "grind") {
         return Ok(Some(BotCommand::Mission(Mission::grind(mission_id, arg))));
@@ -157,6 +192,19 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
         return role_mission(mission_id, arg, true).map(|m| Some(BotCommand::Mission(m)));
     }
     Ok(None)
+}
+
+fn material_budget<'a>(
+    mut args: impl Iterator<Item = &'a str>,
+    usage: &'static str,
+) -> Result<u64, String> {
+    match (args.next(), args.next(), args.next()) {
+        (None, None, None) => Ok(0),
+        (Some("--materials-copper"), Some(value), None) => {
+            value.parse::<u64>().map_err(|_| usage.into())
+        }
+        _ => Err(usage.into()),
+    }
 }
 
 fn command_arg<'a>(rest: &'a str, command: &str) -> Option<&'a str> {
@@ -232,11 +280,51 @@ mod tests {
             panic!("expected typed craft");
         };
         assert_eq!(mission, Mission::craft(MissionId(22), 2330));
+        let Some(BotCommand::Mission(materials)) =
+            parse(".bot craft 2330 --materials-copper 30", MissionId(22)).unwrap()
+        else {
+            panic!("expected budgeted craft");
+        };
+        assert_eq!(
+            materials,
+            Mission::craft(MissionId(22), 2330).with_material_budget(30)
+        );
         for invalid in [
             ".bot craft",
             ".bot craft 0",
             ".bot craft 2330 2",
+            ".bot craft 2330 --materials-copper",
+            ".bot craft 2330 --materials-copper -1",
+            ".bot craft 2330 --materials-copper 30 2",
             ".bot craft 99999999",
+        ] {
+            assert!(parse(invalid, MissionId(23)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn profession_level_chat_requires_a_reviewed_recipe_and_two_explicit_bounds() {
+        for verb in ["profession-level", "levelcraft"] {
+            let command = format!(".bot {verb} 2330 115 12");
+            assert_eq!(
+                parse(&command, MissionId(23)).unwrap(),
+                Some(BotCommand::Mission(Mission::profession_level(
+                    MissionId(23),
+                    2330,
+                    115,
+                    12
+                )))
+            );
+        }
+        for invalid in [
+            ".bot profession-level",
+            ".bot profession-level 2330 115",
+            ".bot levelcraft 2330 0 1",
+            ".bot levelcraft 2330 451 1",
+            ".bot levelcraft 2330 115 0",
+            ".bot levelcraft 2330 115 101",
+            ".bot levelcraft 13262 115 12",
+            ".bot levelcraft 2330 115 12 extra",
         ] {
             assert!(parse(invalid, MissionId(23)).is_err(), "{invalid}");
         }

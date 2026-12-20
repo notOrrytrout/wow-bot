@@ -66,7 +66,15 @@ fn cli() -> Command {
     for (group, ops) in GROUPS {
         let mut cmd = Command::new(*group).subcommand_required(true);
         for op in ops.split_whitespace() {
-            cmd = cmd.subcommand(Command::new(op).arg(Arg::new("selector")))
+            let mut subcommand = Command::new(op).arg(Arg::new("selector"));
+            if (*group, op) == ("debug", "action-submit") {
+                subcommand = subcommand.arg(
+                    Arg::new("action-json")
+                        .long("action-json")
+                        .help("One explicitly typed JSON debug action; use instead of --input"),
+                );
+            }
+            cmd = cmd.subcommand(subcommand);
         }
         app = app.subcommand(cmd);
     }
@@ -493,7 +501,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         None => AppPaths::discover().map_err(anyhow::Error::msg)?,
     };
     if (group, op) == ("debug", "action-submit") {
-        return live_action::run(m, &paths, selector, offline);
+        return live_action::run(m, &paths, selector, offline, val(args, "action-json"));
     }
     if group == "config" && matches!(op, "validate" | "diff") {
         anyhow::ensure!(op != "diff" || !offline, "invalid_arguments");

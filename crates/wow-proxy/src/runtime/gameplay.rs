@@ -787,6 +787,23 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
+        GameplayCommand::ProcessProfessionItem {
+            operation,
+            selection,
+        } => {
+            if !selection.valid_for(operation) {
+                return Err("profession processing requires a valid exact item selection".into());
+            }
+            Ok(Some((
+                stock_item_cast_frame(operation.spell(), selection.item_guid),
+                None,
+            )))
+        }
+        GameplayCommand::EnchantEquipment {
+            spell, item_guid, ..
+        } if item_guid.0 != 0 && spell != 0 => {
+            Ok(Some((stock_item_cast_frame(spell, item_guid), None)))
+        }
         GameplayCommand::CastOnItem { spell, item_guid } => {
             let mut body = Vec::with_capacity(20);
             body.push(0); // client cast sequence
@@ -1154,6 +1171,13 @@ pub(super) fn encode_gameplay_command(
             )))
         }
         other => Err(format!("{other:?}")),
+    }
+}
+
+fn stock_item_cast_frame(spell: u32, item_guid: EntityId) -> ClientFrame {
+    ClientFrame {
+        opcode: 0x012E, // WotLK CMSG_CAST_SPELL
+        body: encode_cast_spell(spell, Some(item_guid), 0x0000_0010),
     }
 }
 
@@ -2085,6 +2109,32 @@ mod movement_clock_tests {
         assert_eq!(buy.opcode, 0x01b2);
         assert_eq!(&buy.body[..8], &trainer.0.to_le_bytes());
         assert_eq!(&buy.body[8..], &1234_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn permanent_enchant_encodes_the_stock_normal_cast_to_exact_item() {
+        let mut clock = MovementClock::default();
+        let (frame, _) = encode_gameplay_command(
+            GameplayCommand::EnchantEquipment {
+                spell: 7420,
+                item_guid: EntityId(0x1122334455667788),
+                expected_current_enchant: 99,
+            },
+            Some(EntityId(7)),
+            None,
+            0,
+            &mut clock,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.opcode, 0x012e);
+        assert_eq!(
+            frame.body,
+            [
+                0, 0xfc, 0x1c, 0, 0, 0, 0x10, 0, 0, 0, 0xff, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
+                0x22, 0x11,
+            ]
+        );
     }
 
     #[test]

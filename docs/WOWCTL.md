@@ -83,15 +83,47 @@ recipe. On an approved private realm, `.bot craft 2330` requests one
 craft of Minor Healing Potion and replaces the active mission. Use
 `.bot gather Skinning` for visible server-confirmed skinnable corpses;
 it does not hunt for one. For one local debug craft without changing the
-mission, use the existing opt-in `debug action-submit` with
-`{"type":"craft","recipe":2330}`.
+mission, submit one typed debug action:
+
+```sh
+wowctl debug action-submit Test4 --execute --action-json '{"type":"craft","recipe":2330}' --json
+```
+
+Use `--input action.json` instead of `--action-json` if you prefer a
+file. Both routes use the same worker checks. Run
+`wowctl schema debug.action_submit --json` to list the supported types.
+The debug sender is for the operator, not the offline model preview;
+these commands do not enable an LLM provider.
+
+Use these request types with the same debug sender:
+
+| Request | What to supply |
+| --- | --- |
+| `gather_profession` | `profession` of `mining` or `herbalism` plus an exact `resource` name, or `fishing` or `skinning` with no resource. Confirms mission installation, not loot. |
+| `level_profession` | `recipe`, `target_rank`, `max_crafts`, and optional `max_material_copper`. Stops at the target, the craft cap, or unconfirmed output or skill gain. |
+| `process_profession_item` | `operation` (`disenchant`, `milling`, `prospecting`), `item`, `item_guid`, `backpack_slot`, and `stack_count`. Confirms input consumption and matching loot, not a specific drop. |
+| `enchant_equipment` | Reviewed `spell`, owned `item_guid`, and `expected_current_enchant`. Use zero only for a confirmed empty slot. |
+| `vendor_list`, `vendor_buy`, `vendor_sell` | [Read a quote or request a bounded stock vendor transaction](DEBUG_VENDOR_ACTIONS.md). |
+
+For deterministic leveling without the debug sender, use
+`.bot profession-level <recipe> <target-rank> <max-crafts>`. For an
+in-game copper budget, append `--materials-copper <budget>`. Trainer
+purchases still follow configured normal trainer policy; there is no
+arbitrary debug trainer-buy command.
 
 The sender checks the current character's known spell, skill, ingredients,
-and any required observed tool or station. It will not acquire materials,
-move to a crafting station, or retry a dispatched craft after an unknown
-outcome. Success requires both a matching server cast and an increase in
-the expected inventory item. The catalog covers direct item recipes,
-not applying permanent enchants, disenchanting, milling or prospecting.
+and any required observed tool or station. It does not buy materials by
+default. To opt in for one craft, use e.g. `.bot craft 2330 --materials-copper 30`.
+The amount is a total budget in **in-game copper**, not a target spend. The
+bot buys at most the missing ingredients for the next craft from one
+already-nearby vendor, only if a fresh list quotes enough stock for the
+whole deficit within that budget. It does not travel, use the auction house,
+or accept oversized purchase lots. It waits for the vendor response and
+matching observed inventory and copper changes; an ambiguous purchase
+stops the mission instead of retrying. It does not move to a crafting station
+or retry a dispatched craft after an unknown outcome. Success requires both a matching server cast and an increase in
+the expected inventory item. The craft catalog covers direct item recipes;
+equipment enchants and processing have separate typed requests.
 
 Profession changes were verified on `290930f`: 787 locked workspace tests
 and three local map fixtures passed offline against the then-current
