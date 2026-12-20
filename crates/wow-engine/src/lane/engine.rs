@@ -1787,11 +1787,14 @@ impl LaneEngine {
                 return self.service_pending_dismount().await;
             }
             self.pending_dismount = None;
-            if self
-                .pending_movement
-                .as_ref()
-                .is_some_and(|movement| movement.purpose == MovementPurpose::SurvivalApproach)
-            {
+            if self.pending_movement.as_ref().is_some_and(|movement| {
+                movement.purpose == MovementPurpose::SurvivalApproach
+                    && movement
+                        .resume
+                        .as_ref()
+                        .and_then(crate::action::spatial::profile)
+                        .is_some_and(|profile| profile.target == attacker)
+            }) {
                 return true;
             }
             if self.pending_movement.is_some() {

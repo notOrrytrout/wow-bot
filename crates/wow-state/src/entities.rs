@@ -39,6 +39,8 @@ pub struct EntityState {
     /// Movement flags from a server UPDATE_OBJECT movement block.
     #[serde(default)]
     pub movement_flags: Option<u32>,
+    #[serde(default)]
+    pub summoned_by: Option<EntityId>,
     pub target: Option<EntityId>,
     pub hostile: bool,
     pub interactable: bool,

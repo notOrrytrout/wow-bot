@@ -75,7 +75,7 @@ pub fn object_to_entity(
         .as_ref()
         .and_then(|movement| movement.movement_info.as_ref())
         .map(|info| info.movement_flags.bits());
-    let target = match object.unit_fields.get(&UnitField::Target) {
+    let unit_guid = |field| match object.unit_fields.get(&field) {
         Some(FieldValue::Long(value)) if *value != 0 => Some(EntityId(*value)),
         _ => None,
     };
@@ -119,7 +119,8 @@ pub fn object_to_entity(
         mount_display_id,
         npc_flags,
         movement_flags,
-        target,
+        target: unit_guid(UnitField::Target),
+        summoned_by: unit_guid(UnitField::SummonedBy),
         hostile: false,
         interactable,
     }

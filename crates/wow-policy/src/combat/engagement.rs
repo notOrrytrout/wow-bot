@@ -9,6 +9,31 @@ pub fn protected_guids(snapshot: &Snapshot) -> BTreeSet<EntityId> {
     let mut protected = BTreeSet::new();
     if let Some(player) = snapshot.state.session.character_guid.map(EntityId) {
         protected.insert(player);
+        let entities = &snapshot.state.entities;
+        // UNIT_FLAG_FLEEING. Do not start a rescue while fleeing.
+        let fleeing = entities
+            .0
+            .get(&player)
+            .and_then(|e| e.unit_flags)
+            .is_some_and(|flags| flags & 0x0080_0000 != 0);
+        if !fleeing {
+            let pet = snapshot.state.pet.guid;
+            if let Some(id) = pet
+                && !entities.0.contains_key(&id)
+                && snapshot.state.pet.control_known
+            {
+                protected.insert(id);
+            }
+            for (&id, entity) in &entities.0 {
+                if (Some(id) == pet || entity.summoned_by == Some(player))
+                    && entity.kind == EntityKind::Unit
+                    && !entity.is_dead()
+                    && is_on_active_map(snapshot, entity)
+                {
+                    protected.insert(id);
+                }
+            }
+        }
     }
     if let Some(mover) = snapshot.state.control.mover {
         protected.insert(mover);
@@ -69,8 +94,11 @@ pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
                 (Some(player), Some(position)) => player.distance(position.point),
                 _ => f32::INFINITY,
             };
-            distance(a)
-                .total_cmp(&distance(b))
+            let player = snapshot.state.session.character_guid.map(EntityId);
+            let direct = |unit: &wow_state::entities::EntityState| unit.target == player;
+            direct(b)
+                .cmp(&direct(a))
+                .then_with(|| distance(a).total_cmp(&distance(b)))
                 .then_with(|| a_id.cmp(b_id))
         })
         .map(|(id, _)| *id)
@@ -80,6 +108,54 @@ pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
 mod tests {
     use super::*;
     use wow_state::{AuthoritativeState, entities::EntityState, group::GroupMember};
+
+    #[test]
+    fn defend_owned_companions_unless_fleeing_and_switch_to_direct_threats() {
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.pet.control_known = true;
+        state.pet.guid = Some(EntityId(2));
+        for (id, owner, target) in [
+            (1, None, None),
+            (2, None, None),
+            (3, Some(1), None),
+            (4, Some(8), None),
+            (5, None, Some(2)),
+        ] {
+            state.entities.0.insert(
+                EntityId(id),
+                EntityState {
+                    id: EntityId(id),
+                    kind: EntityKind::Unit,
+                    summoned_by: owner.map(EntityId),
+                    target: target.map(EntityId),
+                    ..Default::default()
+                },
+            );
+        }
+        let select = |state: &AuthoritativeState| survival_attacker(&Snapshot::from_state(state));
+        assert_eq!(select(&state), Some(EntityId(5)));
+        state.entities.0.get_mut(&EntityId(5)).unwrap().target = Some(EntityId(4));
+        assert_eq!(select(&state), None);
+        state.entities.0.get_mut(&EntityId(5)).unwrap().target = Some(EntityId(3));
+        assert_eq!(select(&state), Some(EntityId(5)));
+        state.entities.0.get_mut(&EntityId(1)).unwrap().unit_flags = Some(0x0080_0000);
+        assert_eq!(select(&state), None);
+        state.entities.0.get_mut(&EntityId(1)).unwrap().unit_flags = None;
+        state.entities.0.insert(
+            EntityId(9),
+            EntityState {
+                id: EntityId(9),
+                kind: EntityKind::Unit,
+                target: Some(EntityId(1)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(select(&state), Some(EntityId(9)));
+        state.entities.0.get_mut(&EntityId(9)).unwrap().mark_dead();
+        state.entities.0.get_mut(&EntityId(3)).unwrap().mark_dead();
+        assert_eq!(select(&state), None);
+    }
 
     #[test]
     fn npc_targeting_player_is_survival_attacker_even_without_pull_ownership() {
