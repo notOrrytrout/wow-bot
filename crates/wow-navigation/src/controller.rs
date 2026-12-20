@@ -532,34 +532,18 @@ impl MovementController {
             step.next.z = ground;
             return Ok(Some(step));
         };
-        let (waypoint, route_index) =
+        // The route cursor already advances past reached intermediate points.
+        let (waypoint, route_index, final_waypoint) =
             self.ground_route_waypoint(navigation, current, destination)?;
-        let raw = self.routed_ground_step(
+        let Some(mut step) = self.routed_ground_step(
             current,
             waypoint,
-            destination,
+            final_waypoint,
             acceptable_range,
             use_3d_arrival,
-        )?;
-        let Some(mut step) = raw else {
-            // We reached this corridor waypoint. Advance once and immediately
-            // calculate toward the next one so the 250 ms clock does not stall.
-            self.advance_route_cursor(current.point);
-            let (waypoint, route_index) =
-                self.ground_route_waypoint(navigation, current, destination)?;
-            let Some(mut step) = self.routed_ground_step(
-                current,
-                waypoint,
-                destination,
-                acceptable_range,
-                use_3d_arrival,
-            )?
-            else {
-                return Ok(None);
-            };
-            self.apply_routed_ground_height(navigation, current, waypoint, route_index, &mut step)?;
-            self.validate_local_geometry(navigation, current, step)?;
-            return Ok(Some(step));
+        )?
+        else {
+            return Ok(None);
         };
         self.apply_routed_ground_height(navigation, current, waypoint, route_index, &mut step)?;
         self.validate_local_geometry(navigation, current, step)?;
@@ -617,15 +601,16 @@ impl MovementController {
         &self,
         current: WorldPosition,
         waypoint: Vec3,
-        destination: Vec3,
+        final_waypoint: bool,
         acceptable_range: f32,
         use_3d_arrival: bool,
     ) -> Result<Option<MovementStep>, NavigationError> {
-        let final_waypoint = waypoint.distance(destination) <= ROUTE_DESTINATION_EPSILON;
+        // Cursor tolerance is for advancing the route, not for braking.
+        // Aim at each intermediate point without overshooting it.
         let step_range = if final_waypoint {
             acceptable_range
         } else {
-            INTERMEDIATE_WAYPOINT_RANGE
+            0.0
         };
         next_step_with_3d_arrival(
             current.point,
@@ -719,7 +704,7 @@ impl MovementController {
         navigation: &NavigationData,
         current: WorldPosition,
         destination: Vec3,
-    ) -> Result<(Vec3, usize), NavigationError> {
+    ) -> Result<(Vec3, usize, bool), NavigationError> {
         let needs_route = !self.route_is_ready(current, destination);
         if needs_route {
             let points = navigation.route(
@@ -761,6 +746,7 @@ impl MovementController {
                 .copied()
                 .unwrap_or(route.destination),
             route.index,
+            route.index + 1 >= route.points.len(),
         ))
     }
 
@@ -1070,6 +1056,31 @@ mod tests {
             Err(NavigationError::VerticalOnlyMovement)
         ));
         assert!(matches!(step(false), Ok(None)));
+    }
+
+    #[test]
+    fn intermediate_points_preserve_pace_and_final_target_preserves_range() {
+        let terrain = TerrainSampler::new(std::env::temp_dir()).unwrap();
+        let controller = MovementController::new(terrain).with_maximum_step(0.7);
+        let step = |x, last| {
+            controller
+                .routed_ground_step(
+                    WorldPosition::default(),
+                    Vec3::new(x, 0., 0.),
+                    last,
+                    0.65,
+                    true,
+                )
+                .unwrap()
+                .unwrap()
+                .next
+                .x
+        };
+        for x in [0.71, 0.75, 1.0, 1.25] {
+            assert!((step(x, false) - 0.7).abs() < 0.001);
+        }
+        assert_eq!(step(0.4, false), 0.4);
+        assert!((step(1.0, true) - 0.35).abs() < 0.001);
     }
 
     #[test]
