@@ -56,7 +56,9 @@ pub fn check_corpse_loot(snapshot: &Snapshot, target: EntityId) -> CorpseLootChe
     if mover.map != position.map {
         return CorpseLootCheck::DifferentMap;
     }
-    if mover.point.distance(position.point) > CORPSE_LOOT_SAFE_RANGE {
+    if wow_domain::distance::Yards::between(mover.point, position.point)
+        .is_none_or(|distance| distance.0 > CORPSE_LOOT_SAFE_RANGE)
+    {
         return CorpseLootCheck::OutOfRange;
     }
     CorpseLootCheck::Ready
@@ -836,6 +838,15 @@ mod tests {
         assert_eq!(
             check_corpse_loot(&snapshot, EntityId(7)),
             CorpseLootCheck::Ready
+        );
+
+        let invalid_position = corpse_snapshot(WorldPosition {
+            point: Vec3::new(f32::NAN, 0.0, 0.0),
+            ..nearby
+        });
+        assert_eq!(
+            check_corpse_loot(&invalid_position, EntityId(7)),
+            CorpseLootCheck::OutOfRange
         );
 
         let outside_safe_range = corpse_snapshot(WorldPosition {

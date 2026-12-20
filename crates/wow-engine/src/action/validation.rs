@@ -37,6 +37,16 @@ impl ActionValidator {
         if action.stamp.ownership != current.ownership {
             return reject("stale_ownership", "ownership generation changed", false);
         }
+        if action.stamp.movement != current.movement
+            && matches!(
+                action.command,
+                GameplayCommand::MoveTo(_)
+                    | GameplayCommand::FaceDirection { .. }
+                    | GameplayCommand::StopMovement
+            )
+        {
+            return reject("stale_movement", "movement epoch changed", false);
+        }
         if snapshot.state.desync.suspect {
             return reject(
                 "desynchronized",
@@ -1784,6 +1794,38 @@ mod tests {
         );
         assert!(
             matches!(outcome, ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "stale_state")
+        );
+    }
+
+    #[test]
+    fn a_movement_fence_retires_movement_actions_even_when_state_is_unchanged() {
+        let current = base_stamp();
+        let stamp = ValidityStamp {
+            movement: MovementEpoch(5),
+            ..current
+        };
+        let action = ProposedAction {
+            id: ActionId(1),
+            task: TaskId(1),
+            origin: PlanOrigin::Operator,
+            stamp,
+            command: GameplayCommand::StopMovement,
+        };
+        let outcome = ActionValidator::validate(
+            &snapshot(),
+            ValidationContext {
+                current,
+                stage: ActivationStage::Act,
+                bank_keep_item_ids: Vec::new(),
+                auto_professions_enabled: true,
+                battleground_pvp_authorized: false,
+                fresh_group_loot_rolls: Vec::new(),
+                permissions: PermissionSet::ALL,
+            },
+            action,
+        );
+        assert!(
+            matches!(outcome, ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "stale_movement")
         );
     }
 
