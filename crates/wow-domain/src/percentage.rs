@@ -6,7 +6,12 @@ pub struct Percentage(pub f32);
 
 impl Percentage {
     pub fn clamped(value: f32) -> Self {
-        Self(value.clamp(0.0, 1.0))
+        // An unknown numeric value must not leak a NaN into decisions or JSON.
+        Self(if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        })
     }
     pub fn ratio(numerator: u64, denominator: u64) -> Self {
         if denominator == 0 {
@@ -38,6 +43,13 @@ mod tests {
     fn zero_denominator_is_zero() {
         assert_eq!(Percentage::ratio(10, 0), Percentage(0.0));
     }
+    #[test]
+    fn clamped_percentage_is_finite_for_nonfinite_inputs() {
+        assert_eq!(Percentage::clamped(f32::NAN), Percentage(0.0));
+        assert_eq!(Percentage::clamped(f32::NEG_INFINITY), Percentage(0.0));
+        assert_eq!(Percentage::clamped(f32::INFINITY), Percentage(1.0));
+    }
+
     #[test]
     fn ratio_clamps() {
         assert_eq!(Percentage::ratio(2, 1), Percentage(1.0));

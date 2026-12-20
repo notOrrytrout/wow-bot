@@ -1,8 +1,16 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct NonEmptyText(String);
+
+impl TryFrom<String> for NonEmptyText {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or("text cannot be empty or whitespace-only")
+    }
+}
 
 /// Return a trimmed, lowercase form for case-insensitive name matching.
 pub fn normalize_name(value: &str) -> String {
@@ -42,6 +50,16 @@ pub fn valid_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deserializing_text_preserves_the_nonempty_invariant_and_wire_shape() {
+        use serde::de::value::{Error, StrDeserializer};
+        for bad in ["", "   ", "\n\t"] {
+            assert!(NonEmptyText::deserialize(StrDeserializer::<Error>::new(bad)).is_err());
+        }
+        let good = NonEmptyText::deserialize(StrDeserializer::<Error>::new("  words ")).unwrap();
+        assert_eq!(good.as_str(), "  words ");
+    }
+
     #[test]
     fn utf8_truncation_preserves_boundary() {
         let s = "ab😀cd";
