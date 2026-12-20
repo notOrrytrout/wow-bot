@@ -127,11 +127,12 @@ pub fn object_to_entity(
 
 fn current_world_position(object: &Object, map_id: u32) -> Option<WorldPosition> {
     let point = active_spline_position(object).or_else(|| object.position())?;
-    Some(WorldPosition {
+    let position = WorldPosition {
         map: map_id,
         point: Vec3::new(point.x, point.y, point.z),
         orientation: object.facing().unwrap_or_default(),
-    })
+    };
+    (position.point.is_finite() && position.orientation.is_finite()).then_some(position)
 }
 
 /// Tentacli stores creature spline paths separately from the last position in

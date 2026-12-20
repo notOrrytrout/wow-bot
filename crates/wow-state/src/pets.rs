@@ -29,7 +29,8 @@ pub fn parse_controlled_unit_spell_bar(body: &[u8]) -> Option<ControlledUnitSpel
         let autocast = match (packed >> 24) as u8 {
             0xC1 => Some(true),
             0x81 => Some(false),
-            _ => None,
+            0x01 => None,  // passive spell
+            _ => continue, // command, reaction, or unknown slot type, not a spell
         };
         if spell != 0
             && !abilities
@@ -97,6 +98,9 @@ mod tests {
         body[18..22].copy_from_slice(&0xC100_0085_u32.to_le_bytes());
         body[22..26].copy_from_slice(&0x8100_0085_u32.to_le_bytes());
         body[26..30].copy_from_slice(&0x8100_0123_u32.to_le_bytes());
+        body[30..34].copy_from_slice(&0x0700_0002_u32.to_le_bytes()); // Attack command
+        body[34..38].copy_from_slice(&0x0600_0001_u32.to_le_bytes()); // Defensive reaction
+        body[38..42].copy_from_slice(&0x0100_0124_u32.to_le_bytes()); // Passive spell
 
         let packet = parse_controlled_unit_spell_bar(&body).expect("complete pet spell bar");
         assert_eq!(packet.mover, Some(EntityId(55)));
@@ -111,6 +115,10 @@ mod tests {
                 PetAbilityState {
                     spell: 291,
                     autocast: Some(false)
+                },
+                PetAbilityState {
+                    spell: 292,
+                    autocast: None
                 },
             ]
         );

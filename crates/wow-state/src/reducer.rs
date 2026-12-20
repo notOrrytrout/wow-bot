@@ -60,6 +60,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.vendor_inventory = None;
     state.inventory.instances_authoritative = false;
     state.inventory.equipment_slots_authoritative = false;
+    state.inventory.equipment_authoritative = false;
     state.inventory.equipment_condition = Default::default();
     state.inventory.trade = Default::default();
     state.inventory.auction = Default::default();
@@ -100,6 +101,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
             state.position.player = position;
+            state.position.moving = false;
+            state.position.flags = 0;
+            state.position.client_time = 0;
             delta.changed.extend(["session".into(), "position".into()]);
         }
         ProtocolObservation::WorldChanged {
@@ -152,6 +156,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     "auras",
                     "battleground",
                     "desync",
+                    "transport",
+                    "pet",
+                    "active_casts",
                 ]
                 .map(str::to_owned),
             );
@@ -183,8 +190,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 state.control.abilities.clear();
             }
             state.control.mover = mover;
-            state.control.mover_position = position;
-            state.control.movement_flags = flags;
+            state.control.mover_position = mover.and(position);
+            state.control.movement_flags = if mover.is_some() { flags } else { 0 };
             delta.changed.push("control".into());
         }
         ProtocolObservation::ControlledAbilities { mover, spells } => {
@@ -276,7 +283,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::EntityRemoved { entity } => {
             state.entities.0.remove(&entity);
-            state.active_casts.remove(&entity);
+            if state.active_casts.remove(&entity).is_some() {
+                delta.changed.push("active_casts".into());
+            }
+            if state.auras.by_entity.remove(&entity).is_some() {
+                delta.changed.push("auras".into());
+            }
+            if state.capabilities.combo_points.remove(&entity).is_some() {
+                delta.changed.push("capabilities".into());
+            }
             if state.control.mover == Some(entity) {
                 state.control = Default::default();
                 delta.changed.push("control".into());
@@ -301,8 +316,12 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
             if state.inventory.current_loot == Some(entity) {
                 state.inventory.current_loot = None;
-                state.inventory.current_loot_owner = None;
-                state.inventory.loot_generation = state.inventory.loot_generation.wrapping_add(1);
+                if let Some(ownership) = state.inventory.current_loot_owner.take() {
+                    advance_loot_generation(state, ownership);
+                } else {
+                    state.inventory.loot_generation =
+                        state.inventory.loot_generation.wrapping_add(1);
+                }
             }
             if state.inventory.trade.partner == Some(entity) {
                 state.inventory.trade.open = false;
@@ -603,15 +622,24 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         ProtocolObservation::AuraSlot { entity, slot, aura } => {
             let slots = state.auras.by_entity.entry(entity).or_default();
             if let Some(aura) = aura {
-                let aura = if let Some(previous) =
-                    slots.get(&slot).filter(|old| old.spell == aura.spell)
-                {
+                let aura = if let Some(previous) = slots.get(&slot).filter(|old| {
+                    old.spell == aura.spell
+                        && (old.caster.is_none()
+                            || aura.caster.is_none()
+                            || old.caster == aura.caster)
+                }) {
+                    // A flag-only update must not make an earlier duration sample look fresh.
+                    let (remaining_ms, observed_at_ms) = if aura.remaining_ms.is_some() {
+                        (aura.remaining_ms, aura.observed_at_ms)
+                    } else {
+                        (previous.remaining_ms, previous.observed_at_ms)
+                    };
                     crate::auras::AuraInstance {
                         positive: aura.positive.or(previous.positive),
                         caster: aura.caster.or(previous.caster),
                         max_duration_ms: aura.max_duration_ms.or(previous.max_duration_ms),
-                        remaining_ms: aura.remaining_ms.or(previous.remaining_ms),
-                        observed_at_ms: aura.observed_at_ms.or(previous.observed_at_ms),
+                        remaining_ms,
+                        observed_at_ms,
                         ..aura
                     }
                 } else {
@@ -699,8 +727,17 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("battleground".into());
         }
         ProtocolObservation::Desync { reason } => {
+            const MAX_DESYNC_REASONS: usize = 32;
             state.desync.suspect = true;
-            state.desync.reasons.push(reason);
+            if !state.desync.reasons.contains(&reason) {
+                state.desync.reasons.push(reason);
+                let excess = state
+                    .desync
+                    .reasons
+                    .len()
+                    .saturating_sub(MAX_DESYNC_REASONS);
+                state.desync.reasons.drain(..excess);
+            }
             delta.changed.push("desync".into());
         }
         ProtocolObservation::Resynchronized => {
@@ -724,6 +761,35 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use wow_domain::{EntityId, Vec3, WorldPosition};
+
+    #[test]
+    fn repeated_desync_diagnostics_do_not_accumulate_unbounded_history() {
+        let mut state = AuthoritativeState::default();
+        for _ in 0..100 {
+            reduce(
+                &mut state,
+                ProtocolObservation::Desync {
+                    reason: "same".into(),
+                },
+            );
+        }
+        assert_eq!(state.desync.reasons, ["same"]);
+        for i in 0..100 {
+            reduce(
+                &mut state,
+                ProtocolObservation::Desync {
+                    reason: i.to_string(),
+                },
+            );
+        }
+        assert!(state.desync.suspect);
+        assert_eq!(state.desync.reasons.len(), 32);
+        assert_eq!(state.desync.reasons[0], "68");
+        assert_eq!(state.desync.reasons[31], "99");
+        reduce(&mut state, ProtocolObservation::Resynchronized);
+        assert!(!state.desync.suspect);
+        assert!(state.desync.reasons.is_empty());
+    }
 
     #[test]
     fn removing_giver_retires_only_its_quest_context() {
@@ -1044,7 +1110,7 @@ mod tests {
                     caster: None,
                     max_duration_ms: None,
                     remaining_ms: None,
-                    observed_at_ms: None,
+                    observed_at_ms: Some(1_000),
                 }),
             },
         );
@@ -1052,6 +1118,26 @@ mod tests {
         let aura = &state.auras.by_entity[&target][&1];
         assert_eq!(aura.caster, Some(EntityId(7)));
         assert_eq!(aura.remaining_at(1_100), Some(11_000));
+
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSlot {
+                entity: target,
+                slot: 1,
+                aura: Some(crate::auras::AuraInstance {
+                    slot: 1,
+                    spell: 172,
+                    positive: None,
+                    caster: Some(EntityId(8)),
+                    remaining_ms: None,
+                    max_duration_ms: None,
+                    observed_at_ms: Some(1_200),
+                }),
+            },
+        );
+        let replacement = &state.auras.by_entity[&target][&1];
+        assert_eq!(replacement.caster, Some(EntityId(8)));
+        assert_eq!(replacement.remaining_at(1_300), None);
     }
 
     #[test]
@@ -1287,6 +1373,9 @@ mod tests {
             },
         );
         state.quests.active.insert(42, QuestProgress::default());
+        state.position.moving = true;
+        state.position.flags = 1;
+        state.position.client_time = 250;
 
         reduce(
             &mut state,
@@ -1302,6 +1391,9 @@ mod tests {
 
         assert!(state.entities.0.is_empty());
         assert!(state.quests.active.contains_key(&42));
+        assert!(!state.position.moving);
+        assert_eq!(state.position.flags, 0);
+        assert_eq!(state.position.client_time, 0);
     }
 
     #[test]
@@ -1493,6 +1585,7 @@ mod tests {
         assert_eq!(state.inventory.equipment_condition, condition);
         state.inventory.instances_authoritative = true;
         state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipment_authoritative = true;
 
         reduce(
             &mut state,
@@ -1511,6 +1604,7 @@ mod tests {
         );
         assert!(!state.inventory.instances_authoritative);
         assert!(!state.inventory.equipment_slots_authoritative);
+        assert!(!state.inventory.equipment_authoritative);
     }
 
     #[test]
@@ -1704,13 +1798,32 @@ mod tests {
         );
         s.inventory.vendor = Some(id);
         s.inventory.current_loot = Some(id);
+        s.inventory.current_loot_owner = Some(crate::LootOwnership::Bot);
         s.inventory.trade.partner = Some(id);
         s.inventory.trade.open = true;
-        reduce(&mut s, ProtocolObservation::EntityRemoved { entity: id });
+        s.auras.by_entity.insert(id, Default::default());
+        s.active_casts.insert(
+            id,
+            crate::ActiveCastState {
+                spell: 686,
+                started_at_ms: 1,
+                ends_at_ms: 99,
+            },
+        );
+        s.capabilities.combo_points.insert(id, 4);
+
+        let delta = reduce(&mut s, ProtocolObservation::EntityRemoved { entity: id });
         assert!(!s.entities.0.contains_key(&id));
         assert_eq!(s.inventory.vendor, None);
         assert_eq!(s.inventory.current_loot, None);
+        assert_eq!(s.inventory.bot_loot_generation, 1);
         assert!(!s.inventory.trade.open);
+        assert!(!s.auras.by_entity.contains_key(&id));
+        assert!(!s.active_casts.contains_key(&id));
+        assert!(!s.capabilities.combo_points.contains_key(&id));
+        for changed in ["auras", "active_casts", "capabilities"] {
+            assert!(delta.changed.iter().any(|domain| domain == changed));
+        }
     }
     #[test]
     fn player_loot_does_not_advance_bot_loot_generation() {

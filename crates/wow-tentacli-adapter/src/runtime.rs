@@ -10,7 +10,11 @@ use tentacli::{
     },
     plugins::wow::wotlk::realm::object::{
         Object, ObjectMap, ObjectProcessor, object_names, objects,
-        types::update_fields::{FieldValue, ItemField, PlayerField, UnitField},
+        types::{
+            movement::{MovementFlags, MovementInfo, UnitMoveType},
+            packed_guid::PackedGuid,
+            update_fields::{FieldValue, ItemField, PlayerField, UnitField},
+        },
     },
 };
 use tokio::sync::RwLock;
@@ -49,27 +53,36 @@ fn parse_battleground_status(
     }
 
     let battleground_type_id = u32::from_le_bytes(body[6..10].try_into().ok()?);
-    let status_raw = u32::from_le_bytes(body[19..23].try_into().ok()?);
-    let map_id = if matches!(status_raw, 2 | 3) && body.len() >= 27 {
+    let status_raw = u32_le(body.get(19..23)?)?;
+    let min_len = match status_raw {
+        0 => return None, // the only empty-slot form is the 12-byte record above
+        1 => 31,
+        2 => 39,
+        3 => 44,
+        _ => 23,
+    };
+    if body.len() < min_len {
+        return None;
+    }
+    let map_id = if matches!(status_raw, 2 | 3) {
         Some(u32::from_le_bytes(body[23..27].try_into().ok()?))
     } else {
         None
     };
-    let invite_timeout_ms = if status_raw == 2 && body.len() >= 39 {
+    let invite_timeout_ms = if status_raw == 2 {
         Some(u32::from_le_bytes(body[35..39].try_into().ok()?))
     } else {
         None
     };
-    let (auto_leave_time_ms, elapsed_time_ms, team_alliance) =
-        if status_raw == 3 && body.len() >= 44 {
-            (
-                Some(u32::from_le_bytes(body[35..39].try_into().ok()?)),
-                Some(u32::from_le_bytes(body[39..43].try_into().ok()?)),
-                Some(body[43] != 0),
-            )
-        } else {
-            (None, None, None)
-        };
+    let (auto_leave_time_ms, elapsed_time_ms, team_alliance) = if status_raw == 3 {
+        (
+            Some(u32::from_le_bytes(body[35..39].try_into().ok()?)),
+            Some(u32::from_le_bytes(body[39..43].try_into().ok()?)),
+            Some(body[43] != 0),
+        )
+    } else {
+        (None, None, None)
+    };
 
     Some(wow_state::battleground::BattlegroundQueueState {
         queue_slot,
@@ -90,6 +103,8 @@ fn new_processor_context() -> Result<(ObjectProcessor, Arc<RwLock<CtxMap>>)> {
     Ok((processor, Arc::new(RwLock::new(context))))
 }
 
+type QuestSlots = BTreeMap<usize, (u32, bool, Vec<u32>)>;
+
 /// Stateful bridge around Tentacli's WotLK ObjectProcessor.
 ///
 /// The proxy owns this adapter per configured WorldSession. Tentacli maintains
@@ -100,7 +115,7 @@ pub struct ObjectObservationRuntime {
     processor: ObjectProcessor,
     context: Arc<RwLock<CtxMap>>,
     known: BTreeMap<EntityId, wow_state::entities::EntityState>,
-    known_quests: BTreeMap<u32, (bool, Vec<u32>)>,
+    known_quest_slots: QuestSlots,
     known_inventory: BTreeMap<u32, u32>,
     known_inventory_instances: Vec<wow_state::inventory::InventoryItemInstance>,
     known_backpack_free_slots: Option<u16>,
@@ -119,6 +134,8 @@ pub struct ObjectObservationRuntime {
     pet_control_observed: bool,
     last_class_id: Option<u8>,
     last_player_position: Option<WorldPosition>,
+    last_player_movement: Option<(bool, u32, u32)>,
+    last_run_speed: Option<f32>,
     map_id: u32,
     player_guid: Option<EntityId>,
     world_initialized: bool,
@@ -133,7 +150,7 @@ impl ObjectObservationRuntime {
             processor,
             context,
             known: BTreeMap::new(),
-            known_quests: BTreeMap::new(),
+            known_quest_slots: BTreeMap::new(),
             known_inventory: BTreeMap::new(),
             known_inventory_instances: Vec::new(),
             known_backpack_free_slots: None,
@@ -152,6 +169,8 @@ impl ObjectObservationRuntime {
             pet_control_observed: false,
             last_class_id: None,
             last_player_position: None,
+            last_player_movement: None,
+            last_run_speed: None,
             map_id: 0,
             player_guid: None,
             world_initialized: false,
@@ -165,12 +184,14 @@ impl ObjectObservationRuntime {
         position: WorldPosition,
         player_guid: Option<EntityId>,
     ) -> Result<()> {
+        let character_changed =
+            self.player_guid.is_some() && player_guid.is_some() && self.player_guid != player_guid;
         let area_changed = self.world_initialized
             && (self.map_id != position.map
                 || self.last_player_position.is_some_and(|previous| {
                     previous.map != position.map || previous.point.distance(position.point) > 100.0
                 }));
-        if area_changed {
+        if area_changed || character_changed {
             self.reset_world_objects()?;
         }
         self.apply_world_position(position, player_guid);
@@ -207,6 +228,8 @@ impl ObjectObservationRuntime {
         self.known_profession_skills = None;
         self.pet_control_observed = false;
         self.last_class_id = None;
+        self.last_player_movement = None;
+        self.last_run_speed = None;
         self.last_transport = None;
         self.transport_observed = false;
         Ok(())
@@ -222,12 +245,15 @@ impl ObjectObservationRuntime {
         self.map_id = position.map;
         self.last_player_position = Some(position);
         self.world_initialized = true;
-        if player_guid.is_some() {
-            self.player_guid = player_guid;
+        if let Some(guid) = player_guid {
+            self.set_player_guid(guid);
         }
     }
 
     pub fn set_player_guid(&mut self, player_guid: EntityId) {
+        if self.player_guid != Some(player_guid) {
+            self.known_quest_slots.clear();
+        }
         self.player_guid = Some(player_guid);
     }
 
@@ -334,25 +360,14 @@ impl ObjectObservationRuntime {
                         .push(ProtocolObservation::InventoryFreeSlots { count: free_slots });
                     self.known_backpack_free_slots = Some(free_slots);
                 }
-                let equipped_ranged_guid = self
+                if let Some(item) = self
                     .player_guid
-                    .and_then(|player| map.values().find(|object| object.guid().0 == player.0))
-                    .and_then(equipped_ranged_guid_of);
-                let equipped_ranged_item = equipped_ranged_guid.and_then(|guid| {
-                    map.values()
-                        .find(|object| object.guid().0 == guid)
-                        .and_then(|object| object.entry_id())
-                });
-                if self
-                    .player_guid
-                    .is_some_and(|player| map.values().any(|object| object.guid().0 == player.0))
-                    && (!self.equipment_observed
-                        || equipped_ranged_item != self.known_equipped_ranged_item)
+                    .and_then(|player| map.get(&PackedGuid(player.0)))
+                    .and_then(|player| equipped_ranged_item_of(player, map))
+                    && (!self.equipment_observed || item != self.known_equipped_ranged_item)
                 {
-                    observations.push(ProtocolObservation::EquippedRangedItem {
-                        item: equipped_ranged_item,
-                    });
-                    self.known_equipped_ranged_item = equipped_ranged_item;
+                    observations.push(ProtocolObservation::EquippedRangedItem { item });
+                    self.known_equipped_ranged_item = item;
                     self.equipment_observed = true;
                 }
                 let equipment_condition = self
@@ -462,15 +477,37 @@ impl ObjectObservationRuntime {
                                 self.last_class_id = Some(class_id);
                             }
                         }
-                        if let Some(position) = entity.position {
-                            if self.last_player_position != Some(position) {
-                                observations.push(ProtocolObservation::PlayerPosition {
-                                    position,
-                                    moving: false,
-                                    flags: 0,
-                                    client_time: 0,
+                        if let Some(movement) = object.movement.as_ref() {
+                            if let Some(info) = movement.movement_info.as_ref()
+                                && let Some(position) = entity.position
+                            {
+                                let sample = player_movement(info);
+                                if self.last_player_position != Some(position)
+                                    || self.last_player_movement != Some(sample)
+                                {
+                                    let (moving, flags, client_time) = sample;
+                                    observations.push(ProtocolObservation::PlayerPosition {
+                                        position,
+                                        moving,
+                                        flags,
+                                        client_time,
+                                    });
+                                    self.last_player_position = Some(position);
+                                    self.last_player_movement = Some(sample);
+                                }
+                            }
+                            if let Some(speed) = movement
+                                .movement_speed
+                                .as_ref()
+                                .and_then(|speeds| speeds.0.get(&UnitMoveType::Run))
+                                .copied()
+                                .filter(|speed| speed.is_finite() && (0.1..=100.0).contains(speed))
+                                && self.last_run_speed != Some(speed)
+                            {
+                                observations.push(ProtocolObservation::RunSpeedChanged {
+                                    yards_per_second: speed,
                                 });
-                                self.last_player_position = Some(position);
+                                self.last_run_speed = Some(speed);
                             }
                         }
                         if let Some(transport) = transport_state(object)
@@ -483,27 +520,15 @@ impl ObjectObservationRuntime {
                             self.last_transport = Some(transport);
                             self.transport_observed = true;
                         }
-                        let current_quests = quest_journal(object);
-                        for (&quest, (complete, objectives)) in &current_quests {
-                            if self.known_quests.get(&quest)
-                                != Some(&(*complete, objectives.clone()))
-                            {
-                                observations.push(ProtocolObservation::QuestProgress {
-                                    quest,
-                                    objectives: objectives.clone(),
-                                    complete: *complete,
-                                });
-                            }
-                        }
-                        for removed in self
-                            .known_quests
-                            .keys()
-                            .filter(|quest| !current_quests.contains_key(quest))
-                            .copied()
+                        if let Some(FieldValue::CustomArray(rows)) =
+                            object.player_fields.get(&PlayerField::QuestLog)
                         {
-                            observations.push(ProtocolObservation::QuestRemoved { quest: removed });
+                            update_quest_journal(
+                                rows,
+                                &mut self.known_quest_slots,
+                                &mut observations,
+                            );
                         }
-                        self.known_quests = current_quests;
                         if let Some(money) = player_money(object) {
                             if self.last_money != Some(money) {
                                 observations.push(ProtocolObservation::Money { copper: money });
@@ -632,12 +657,16 @@ fn profession_skills_from_field(
     Some((skills, slots))
 }
 
-fn equipped_ranged_guid_of(object: &Object) -> Option<u64> {
-    // PLAYER_FIELD_INV_SLOT_HEAD is an array of 23 GUIDs. Equipment slot 17 is ranged/relic in 3.3.5a.
-    inventory_slot_guids(object)?
-        .get(17)
-        .and_then(|value| *value)
-        .filter(|guid| *guid != 0)
+// Outer None means the inventory slot or its referenced item is still unknown;
+// inner None means the observed ranged slot is empty.
+fn equipped_ranged_item_of(player: &Object, objects: &ObjectMap) -> Option<Option<u32>> {
+    let guid = inventory_slot_guids(player)?
+        .get(17)?
+        .filter(|guid| *guid != 0);
+    match guid {
+        Some(guid) => objects.get(&PackedGuid(guid))?.entry_id().map(Some),
+        None => Some(None),
+    }
 }
 
 fn equipped_item_instances_of(
@@ -699,13 +728,29 @@ fn equipment_condition_of(
         .filter(|guid| *guid != 0)
     {
         let item = objects.values().find(|object| object.guid().0 == guid)?;
-        let current = field_u32(item.item_fields.get(&ItemField::Durability)?)?;
-        let maximum = field_u32(item.item_fields.get(&ItemField::MaxDurability)?)?;
-        if maximum > 0 {
-            durabilities.push((current.min(maximum), maximum));
+        if let Some(durability) = item_durability(&item.item_fields)? {
+            durabilities.push(durability);
         }
     }
     Some(equipment_condition_from_durabilities(&durabilities))
+}
+
+// The object processor merges sparse updates; omitted zero fields are the
+// protocol default for a known item. In particular, jewelry has no durability,
+// while a broken durable item may omit its current (zero) durability.
+fn item_durability(fields: &BTreeMap<ItemField, FieldValue>) -> Option<Option<(u32, u32)>> {
+    let maximum = match fields.get(&ItemField::MaxDurability) {
+        Some(value) => field_u32(value)?,
+        None => 0,
+    };
+    if maximum == 0 {
+        return Some(None);
+    }
+    let current = match fields.get(&ItemField::Durability) {
+        Some(value) => field_u32(value)?,
+        None => 0,
+    };
+    Some(Some((current.min(maximum), maximum)))
 }
 
 fn equipment_condition_from_durabilities(
@@ -800,44 +845,80 @@ fn player_money(object: &tentacli::plugins::wow::wotlk::realm::object::Object) -
     }
 }
 
-fn quest_journal(
-    object: &tentacli::plugins::wow::wotlk::realm::object::Object,
-) -> BTreeMap<u32, (bool, Vec<u32>)> {
-    let mut quests = BTreeMap::new();
-    let Some(FieldValue::CustomArray(rows)) = object.player_fields.get(&PlayerField::QuestLog)
-    else {
-        return quests;
-    };
-    for row in rows {
-        let quest = row
-            .first()
-            .and_then(Option::as_ref)
-            .and_then(field_u32)
-            .filter(|quest| *quest > 0);
-        let state = row
+fn player_movement(info: &MovementInfo) -> (bool, u32, u32) {
+    let translational_flags = MovementFlags::FORWARD
+        | MovementFlags::BACKWARD
+        | MovementFlags::STRAFE_LEFT
+        | MovementFlags::STRAFE_RIGHT
+        | MovementFlags::JUMPING
+        | MovementFlags::FALLING_FAR
+        | MovementFlags::ASCENDING
+        | MovementFlags::DESCENDING
+        | MovementFlags::SPLINE_ENABLED;
+    (
+        info.movement_flags.intersects(translational_flags),
+        info.movement_flags.bits(),
+        info.time,
+    )
+}
+
+fn update_quest_journal(
+    rows: &[Vec<Option<FieldValue>>],
+    known: &mut QuestSlots,
+    observations: &mut Vec<ProtocolObservation>,
+) {
+    let previous: BTreeMap<_, _> = known
+        .values()
+        .map(|(id, complete, counts)| (*id, (*complete, counts.clone())))
+        .collect();
+    for (index, row) in rows.iter().take(25).enumerate() {
+        let previous_slot = known.get(&index);
+        let quest = row.first().and_then(Option::as_ref).and_then(field_u32);
+        let Some(quest) = quest.or_else(|| previous_slot.map(|slot| slot.0)) else {
+            continue;
+        };
+        if quest == 0 {
+            known.remove(&index);
+            continue;
+        }
+        let previous_slot = previous_slot.filter(|slot| slot.0 == quest);
+        let complete = row
             .get(1)
             .and_then(Option::as_ref)
             .and_then(field_u32)
-            .unwrap_or_default();
-        let pair = |index: usize| -> (u32, u32) {
-            row.get(index)
-                .and_then(Option::as_ref)
-                .and_then(|value| match value {
-                    FieldValue::TwoShorts((a, b)) => Some((
-                        u16::from_ne_bytes(a.to_ne_bytes()) as u32,
-                        u16::from_ne_bytes(b.to_ne_bytes()) as u32,
-                    )),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
-        let (o1, o2) = pair(2);
-        let (o3, o4) = pair(3);
-        if let Some(quest) = quest {
-            quests.insert(quest, (state & 0x0001 != 0, vec![o1, o2, o3, o4]));
+            .map_or_else(
+                || previous_slot.is_some_and(|slot| slot.1),
+                |state| state & 1 != 0,
+            );
+        let mut objectives = previous_slot.map_or_else(|| vec![0; 4], |slot| slot.2.clone());
+        for (pair_index, target) in objectives.chunks_exact_mut(2).enumerate() {
+            if let Some(Some(FieldValue::TwoShorts((a, b)))) = row.get(2 + pair_index) {
+                target.copy_from_slice(&[u32::from(*a as u16), u32::from(*b as u16)]);
+            }
+        }
+        known.insert(index, (quest, complete, objectives));
+    }
+    let current: BTreeMap<_, _> = known
+        .values()
+        .map(|(id, complete, counts)| (*id, (*complete, counts)))
+        .collect();
+    for (&quest, &(complete, objectives)) in &current {
+        if previous
+            .get(&quest)
+            .is_none_or(|(old_complete, old_counts)| {
+                *old_complete != complete || old_counts != objectives
+            })
+        {
+            observations.push(ProtocolObservation::QuestProgress {
+                quest,
+                objectives: objectives.clone(),
+                complete,
+            });
         }
     }
-    quests
+    for &quest in previous.keys().filter(|id| !current.contains_key(id)) {
+        observations.push(ProtocolObservation::QuestRemoved { quest });
+    }
 }
 
 pub fn login_verify_world(body: &[u8], character_guid: u64) -> Option<ProtocolObservation> {
@@ -866,7 +947,7 @@ fn parse_world_position(body: &[u8]) -> Option<WorldPosition> {
         point: wow_domain::Vec3::new(x, y, z),
         orientation,
     };
-    position.point.is_finite().then_some(position)
+    (position.point.is_finite() && position.orientation.is_finite()).then_some(position)
 }
 
 /// Parse AzerothCore's player SMSG_TALENTS_INFO payload. Pet packets use marker 1
@@ -1067,6 +1148,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn truncated_known_battlefield_status_cannot_replace_queue_state() {
+        for (status, length) in [(1u32, 31), (2, 39), (3, 44)] {
+            let mut body = vec![0; length];
+            body[19..23].copy_from_slice(&status.to_le_bytes());
+            assert!(parse_battleground_status(&body).is_some());
+            assert!(parse_battleground_status(&body[..length - 1]).is_none());
+        }
+        assert!(parse_battleground_status(&[0; 23]).is_none());
+    }
+
+    #[test]
+    fn sparse_quest_journal_removes_only_an_explicitly_cleared_or_replaced_slot() {
+        let mut slots = QuestSlots::from([
+            (0, (287, true, vec![1, 2, 3, 4])),
+            (1, (400, false, vec![4, 3, 2, 1])),
+        ]);
+        let mut observations = Vec::new();
+        update_quest_journal(
+            &[vec![None, None, Some(FieldValue::TwoShorts((5, 6)))]],
+            &mut slots,
+            &mut observations,
+        );
+        assert!(matches!(&observations[..], [
+            ProtocolObservation::QuestProgress { quest: 287, complete: true, objectives },
+        ] if objectives == &[5, 6, 3, 4]));
+        assert!(slots.contains_key(&1));
+
+        observations.clear();
+        update_quest_journal(
+            &[
+                vec![Some(FieldValue::Integer(0))],
+                vec![Some(FieldValue::Integer(412))],
+            ],
+            &mut slots,
+            &mut observations,
+        );
+        assert!(matches!(&observations[..], [
+            ProtocolObservation::QuestProgress { quest: 412, complete: false, objectives },
+            ProtocolObservation::QuestRemoved { quest: 287 },
+            ProtocolObservation::QuestRemoved { quest: 400 },
+        ] if objectives == &[0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn movement_observations_keep_server_flags_and_clock_at_the_same_position() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::movement::{
+            MovementExtraFlags, OrientedPoint3D, Point3D,
+        };
+        let mut info = MovementInfo {
+            movement_flags: MovementFlags::FORWARD | MovementFlags::WALKING,
+            movement_extra_flags: MovementExtraFlags::default(),
+            time: 1234,
+            location: OrientedPoint3D {
+                point: Point3D {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+                direction: 0.0,
+            },
+            taxi_info: None,
+            fall_time: 0,
+            jump_info: None,
+        };
+        assert_eq!(player_movement(&info), (true, 0x101, 1234));
+        info.movement_flags = MovementFlags::LEFT;
+        info.time = 2345;
+        assert_eq!(player_movement(&info), (false, 0x10, 2345));
+    }
+
     #[tokio::test]
     async fn pet_control_uses_pet_bar_and_initial_talents_as_authority() {
         let mut runtime = ObjectObservationRuntime::new().expect("object observer");
@@ -1194,6 +1346,13 @@ mod tests {
     }
 
     #[test]
+    fn world_position_rejects_nonfinite_facing() {
+        let mut body = [0u8; 20];
+        body[16..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_world_position(&body).is_none());
+    }
+
+    #[test]
     fn world_change_resets_observer_objects_and_old_map_entities() {
         let mut runtime = ObjectObservationRuntime::new().expect("object observer");
         let position = WorldPosition {
@@ -1251,6 +1410,17 @@ mod tests {
             temporary_enchant_id_from_field(Some(&FieldValue::None)),
             None
         );
+    }
+
+    #[test]
+    fn omitted_item_durability_is_zero_not_an_unknown_equipment_summary() {
+        assert_eq!(item_durability(&BTreeMap::new()), Some(None));
+        let mut fields = BTreeMap::from([(ItemField::MaxDurability, FieldValue::Integer(20))]);
+        assert_eq!(item_durability(&fields), Some(Some((0, 20))));
+        fields.insert(ItemField::Durability, FieldValue::Integer(15));
+        assert_eq!(item_durability(&fields), Some(Some((15, 20))));
+        fields.insert(ItemField::Durability, FieldValue::Integer(-1));
+        assert_eq!(item_durability(&fields), None);
     }
 
     #[test]
