@@ -497,6 +497,7 @@ pub struct LaneEngine {
     maintenance_retry_after: BTreeMap<(u32, EntityId), Instant>,
     active_player_recovery: Option<ActivePlayerRecovery>,
     combat_potion_lockout_until: Option<Instant>,
+    combat_potion_retry_until: Option<Instant>,
     combat_healthstone_retry_until: Option<Instant>,
     combat_emergency_health_item_retry_until: Option<Instant>,
     recovery_vendor_buy_pending: Option<(u32, u32, Instant)>,
@@ -604,6 +605,7 @@ impl LaneEngine {
             maintenance_retry_after: BTreeMap::new(),
             active_player_recovery: None,
             combat_potion_lockout_until: None,
+            combat_potion_retry_until: None,
             combat_healthstone_retry_until: None,
             combat_emergency_health_item_retry_until: None,
             recovery_vendor_buy_pending: None,
@@ -1427,9 +1429,11 @@ impl LaneEngine {
                 self.group_loot_votes_sent
                     .retain(|item| active_roll_items.contains(item));
                 if let Some(item) = group_roll_started {
+                    // A repeat start notification for the same live roll does
+                    // not reopen voting or start a new countdown.
                     self.group_loot_roll_observed_at
-                        .insert(item, Instant::now());
-                    self.group_loot_votes_sent.remove(&item);
+                        .entry(item)
+                        .or_insert_with(Instant::now);
                 }
                 if let Some(id) = updated_entity
                     && let Some(entity) = self.state.authoritative.entities.0.get(&id)
@@ -2067,6 +2071,7 @@ impl LaneEngine {
                 node.required_skill.min(u16::MAX as u32) as u16,
             )
         };
+        let position = self.active_mover_position();
         let target = self
             .state
             .authoritative
@@ -2084,10 +2089,20 @@ impl LaneEngine {
                     .find(|node| node.entry_id == entity.entry)
                     .is_none_or(&learned_skill)
             })
-            .min_by_key(|entity| entity.id);
+            .filter_map(|entity| {
+                let mover = position?;
+                let target = entity.position?;
+                if mover.map != target.map {
+                    return None;
+                }
+                let distance = Yards::between(mover.point, target.point)?;
+                Some((entity.id, distance.0))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(target, _)| target);
         if let Some(target) = target {
             return self
-                .propose_command(GameplayCommand::Gather(target.id), false)
+                .propose_command(GameplayCommand::Gather(target), false)
                 .await;
         }
         if !matching_nodes.is_empty() && !self.state.authoritative.professions.known {
@@ -2096,7 +2111,7 @@ impl LaneEngine {
             ));
             return true;
         }
-        if let Some(position) = self.active_mover_position()
+        if let Some(position) = position
             && let Some(node) = matching_nodes
                 .iter()
                 .filter(|node| learned_skill(node))
@@ -2179,11 +2194,17 @@ impl LaneEngine {
                 })
             });
             if let Some(bobber) = bobber {
-                self.fishing_cast_at = None;
-                self.fishing_retry_after = Some(now + Duration::from_secs(3));
-                return self
+                let running = self
                     .propose_command(GameplayCommand::Gather(bobber.id), false)
                     .await;
+                if self.last_dispatch == DispatchOutcome::Sent {
+                    self.fishing_cast_at = None;
+                    self.fishing_retry_after = Some(now + Duration::from_secs(3));
+                } else if now.saturating_duration_since(cast_at) >= Duration::from_secs(20) {
+                    self.fishing_cast_at = None;
+                    self.fishing_retry_after = Some(now + Duration::from_secs(5));
+                }
+                return running;
             }
             if now.duration_since(cast_at) >= Duration::from_secs(20) {
                 self.fishing_cast_at = None;
@@ -2204,8 +2225,11 @@ impl LaneEngine {
             );
             return true;
         }
-        self.fishing_cast_at = Some(now);
-        self.propose_command(GameplayCommand::Fish, false).await
+        let running = self.propose_command(GameplayCommand::Fish, false).await;
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.fishing_cast_at = Some(now);
+        }
+        running
     }
 
     async fn tick_grind(&mut self, creature: &str) -> bool {
@@ -2940,8 +2964,11 @@ impl LaneEngine {
             self.waiting(format!("death recovery has no observed entrance route from map {} to corpse map {}; waiting for a grounded map transition",player_pos.map,corpse.map));
             return true;
         }
-        let distance = player_pos.point.distance(corpse.point);
-        if distance > 4.5 {
+        let Some(distance) = Yards::between(player_pos.point, corpse.point) else {
+            self.waiting("death recovery waiting for valid corpse and player positions".into());
+            return true;
+        };
+        if distance.0 > 4.5 {
             let mode = wow_navigation::LocomotionMode::from_server_flags(
                 self.state.authoritative.control.mover.is_some(),
                 self.state.authoritative.control.movement_flags,
@@ -2950,14 +2977,17 @@ impl LaneEngine {
                 self.waiting("death recovery requires navigation controller".into());
                 return true;
             };
-            match controller.next_step(player_pos, corpse.point, 4.0, mode) {
+            match controller.next_step_with_3d_arrival(player_pos, corpse.point, 4.0, mode, true) {
                 Ok(Some(step)) => {
                     tracing::info!(lane=?self.state.lane,remaining=step.remaining,"death recovery moving ghost toward corpse");
                     return self
                         .propose_recovery(GameplayCommand::MoveTo(step.next))
                         .await;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    self.waiting("death recovery waiting for an in-range corpse position".into());
+                    return true;
+                }
                 Err(error) => {
                     self.waiting(format!("death recovery navigation failed: {error:?}"));
                     return true;
@@ -2978,12 +3008,16 @@ impl LaneEngine {
             self.waiting("death recovery stopped after bounded corpse reclaim attempts; waiting for new corpse state or resurrection".into());
             return true;
         }
-        self.corpse_reclaim_attempts = self.corpse_reclaim_attempts.saturating_add(1);
         tracing::info!(lane=?self.state.lane,?player_guid,"death recovery reclaiming corpse");
-        self.propose_recovery(GameplayCommand::ReclaimCorpse {
-            player: player_guid,
-        })
-        .await
+        let running = self
+            .propose_recovery(GameplayCommand::ReclaimCorpse {
+                player: player_guid,
+            })
+            .await;
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.corpse_reclaim_attempts = self.corpse_reclaim_attempts.saturating_add(1);
+        }
+        running
     }
 
     async fn stop_active_movement_for_handoff(&mut self, reason: &'static str) -> bool {
@@ -4688,6 +4722,8 @@ impl LaneEngine {
         let locomotion =
             wow_navigation::LocomotionMode::from_server_flags(controlled_mover, movement_flags);
         let use_3d_arrival = matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
+            || (movement.purpose == MovementPurpose::SearchArea
+                && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
         let distance = match locomotion {
             wow_navigation::LocomotionMode::Ground if use_3d_arrival => {
@@ -5949,6 +5985,61 @@ impl LaneEngine {
         }
     }
 
+    fn observed_quest_reward_giver(&self, quest: u32) -> Option<(EntityId, u8)> {
+        use wow_infra::world_knowledge::KnowledgeEntityKind;
+        use wow_state::entities::EntityKind;
+
+        let player = self.active_mover_position()?;
+        let quests = &self.state.authoritative.quests;
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let mut known_turn_ins = catalog
+            .world()
+            .quest_turn_ins
+            .iter()
+            .filter(|giver| giver.quest_id == quest)
+            .peekable();
+        let catalog_knows_quest = known_turn_ins.peek().is_some();
+        let mut nearby = quests.giver_status.iter().filter_map(|(&guid, &status)| {
+            if !wow_state::quests::quest_giver_has_reward(status) {
+                return None;
+            }
+            let entity = self.state.authoritative.entities.0.get(&guid)?;
+            let position = entity.position?;
+            let kind = match entity.kind {
+                EntityKind::Unit => KnowledgeEntityKind::Creature,
+                EntityKind::GameObject => KnowledgeEntityKind::GameObject,
+                _ => return None,
+            };
+            (position.map == player.map).then_some(())?;
+            let distance = Yards::between(player.point, position.point)?;
+            if catalog_knows_quest
+                && !known_turn_ins
+                    .clone()
+                    .any(|giver| giver.giver_entry_id == entity.entry && giver.giver_kind == kind)
+            {
+                return None;
+            }
+            Some((guid, status, distance.0))
+        });
+        if catalog_knows_quest {
+            nearby
+                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
+                .map(|(guid, status, _)| (guid, status))
+        } else {
+            // Generic reward markers are not quest-specific. Preserve the
+            // custom-quest fallback only when neither side is ambiguous.
+            let unique_completed = quests
+                .active
+                .iter()
+                .filter(|(_, progress)| progress.complete);
+            if unique_completed.count() != 1 {
+                return None;
+            }
+            let (guid, status, _) = nearby.next()?;
+            nearby.next().is_none().then_some((guid, status))
+        }
+    }
+
     async fn tick_complete_quest(&mut self, quest: u32) -> bool {
         self.set_work(QuestWorkKey::TurnIn { quest });
         if let Some(dialog) = self.state.authoritative.quests.turn_in.get(&quest).cloned() {
@@ -6026,14 +6117,7 @@ impl LaneEngine {
                 }
             }
         }
-        let reward_giver = self
-            .state
-            .authoritative
-            .quests
-            .giver_status
-            .iter()
-            .find(|(_, status)| wow_state::quests::quest_giver_has_reward(**status))
-            .map(|(&giver, &status)| (giver, status));
+        let reward_giver = self.observed_quest_reward_giver(quest);
         if let Some((giver, status)) = reward_giver {
             tracing::info!(lane=?self.state.lane, quest, ?giver, status, "quest scheduler opening authoritative turn-in giver");
             self.pending_turn_in = Some((quest, Instant::now(), "complete-quest"));
@@ -6703,9 +6787,11 @@ impl LaneEngine {
         if let Some(command) = self.select_combat_potion(&snapshot, target, recovery) {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "critical combat potion selected");
             let proposed = self.propose_combat_item(command, recovery).await;
-            if proposed {
+            if self.last_dispatch == DispatchOutcome::Sent {
                 self.combat_potion_lockout_until =
                     Some(Instant::now() + COMBAT_POTION_FALLBACK_LOCKOUT);
+            } else {
+                self.combat_potion_retry_until = Some(Instant::now() + Duration::from_secs(5));
             }
             return proposed;
         }
@@ -6860,7 +6946,10 @@ impl LaneEngine {
         let active_mana_work = healer || target_health.is_some_and(|health| health > 20);
         let now = Instant::now();
         let shared_lockout_ready =
-            combat_potion_lockout_ready(self.combat_potion_lockout_until, now);
+            combat_potion_lockout_ready(self.combat_potion_lockout_until, now)
+                && self
+                    .combat_potion_retry_until
+                    .is_none_or(|deadline| deadline <= now);
         let selection = wow_policy::combat::consumables::select_combat_potion(
             snapshot,
             target,
@@ -7123,8 +7212,13 @@ impl LaneEngine {
         if quest_step {
             self.last_quest_step = Some(Instant::now());
         }
-        let sent = self.submit(action).await;
-        if sent && let Some((pet, target)) = pet_attack {
+        let running = self.submit(action).await;
+        // The submit result is worker liveness, not dispatch success. Do not
+        // pull the target with the pet while the player is stopping or facing.
+        if running
+            && self.last_dispatch == DispatchOutcome::Sent
+            && let Some((pet, target)) = pet_attack
+        {
             let pet_action = ProposedAction {
                 id: ActionId(self.next_action),
                 task: TaskId(self.next_task),
@@ -7134,9 +7228,14 @@ impl LaneEngine {
             };
             self.next_action = self.next_action.wrapping_add(1).max(1);
             self.next_task = self.next_task.wrapping_add(1).max(1);
-            let _ = self.submit(pet_action).await;
+            let running = self.submit(pet_action).await;
+            // Callers track the primary command via last_dispatch.
+            if running {
+                self.last_dispatch = DispatchOutcome::Sent;
+            }
+            return running;
         }
-        sent
+        running
     }
 
     fn safe_npc_approach_destination(
@@ -11059,9 +11158,241 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gather_prefers_the_nearest_observed_node_on_the_current_map() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(WorldPosition::default());
+        for (id, position) in [
+            (
+                1,
+                Some(WorldPosition {
+                    map: 1,
+                    ..WorldPosition::default()
+                }),
+            ),
+            (2, None),
+            (
+                3,
+                Some(WorldPosition {
+                    point: Vec3::new(3.0, 0.0, 0.0),
+                    ..WorldPosition::default()
+                }),
+            ),
+            (
+                4,
+                Some(WorldPosition {
+                    point: Vec3::new(2.0, 0.0, 0.0),
+                    ..WorldPosition::default()
+                }),
+            ),
+        ] {
+            state.entities.0.insert(
+                EntityId(id),
+                EntityState {
+                    id: EntityId(id),
+                    name: Some("Audit Node".into()),
+                    position,
+                    kind: EntityKind::GameObject,
+                    interactable: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let (mut engine, mut rx) = test_engine(Mission::gather(MissionId(1), "Audit Node"), state);
+        assert!(engine.tick_gather("Audit Node").await);
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Gather(EntityId(4)))
+        );
+    }
+
+    #[tokio::test]
+    async fn pet_attack_follows_dispatch_not_an_unfinished_player_approach() {
+        let (mut engine, mut proxy) = combat_engine();
+        engine.state.authoritative.pet.control_known = true;
+        engine.state.authoritative.pet.guid = Some(EntityId(10));
+        let target = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap();
+        target.position.as_mut().unwrap().point.x = 20.0;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Attack(EntityId(9)), false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::DeferredMovement);
+        assert!(
+            proxy.try_recv().is_err(),
+            "the pet must not pull the target before its owner"
+        );
+        let target = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap();
+        target.position.as_mut().unwrap().point.x = 2.0;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Attack(EntityId(9)), false)
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Attack(EntityId(9)))
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::PetAttack { pet: EntityId(10), target: EntityId(9) })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_potion_does_not_consume_the_fallback_lockout() {
+        let (mut engine, mut proxy) = combat_engine();
+        let state = &mut engine.state.authoritative;
+        let player = EntityId(1);
+        state.auras.by_entity.insert(player, Default::default());
+        state.entities.0.get_mut(&player).unwrap().health = Some((15, 100));
+        state.inventory.instances.insert(
+            EntityId(11),
+            wow_state::inventory::InventoryItemInstance {
+                item: 101,
+                guid: EntityId(11),
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            101,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Minor Healing Potion".into(),
+                item_class: 0,
+                subclass: 1,
+                use_spell_id: 900,
+                ..Default::default()
+            },
+        );
+        assert!(
+            engine
+                .select_combat_potion(
+                    &Snapshot::from_state(&engine.state.authoritative),
+                    EntityId(9),
+                    true
+                )
+                .is_some()
+        );
+        engine.state.pause = PauseReasons::OPERATOR;
+        assert!(engine.dispatch_combat_target(EntityId(9), true).await);
+        assert!(engine.combat_potion_lockout_until.is_none());
+        assert!(engine.combat_potion_retry_until.is_some());
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_fishing_cast_does_not_wait_for_a_bobber() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        state.capabilities.can_fish = true;
+        let (mut engine, mut proxy) = test_engine(Mission::gather(MissionId(1), "Fishing"), state);
+        engine.state.pause = PauseReasons::OPERATOR;
+        assert!(engine.tick_fishing().await);
+        assert!(engine.fishing_cast_at.is_none());
+        assert!(proxy.try_recv().is_err());
+        engine.state.pause = PauseReasons::empty();
+        assert!(engine.tick_fishing().await);
+        assert!(engine.fishing_cast_at.is_some());
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Fish)
+        );
+    }
+
+    #[test]
+    fn a_reward_icon_for_another_quest_does_not_win_the_turn_in() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut state = wow_state::AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        for quest in [287, 400] {
+            state.quests.active.insert(
+                quest,
+                wow_state::quests::QuestProgress {
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        for (guid, entry, map) in [(2, 1252, 0), (3, 1376, 1), (4, 1376, 0)] {
+            state.quests.giver_status.insert(EntityId(guid), 6);
+            state.entities.0.insert(
+                EntityId(guid),
+                EntityState {
+                    id: EntityId(guid),
+                    kind: EntityKind::Unit,
+                    entry,
+                    position: Some(WorldPosition {
+                        map,
+                        point: Vec3::new(guid as f32, 0.0, 0.0),
+                        orientation: 0.0,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let (engine, _proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        assert_eq!(
+            engine.observed_quest_reward_giver(287),
+            Some((EntityId(2), 6))
+        );
+        assert_eq!(
+            engine.observed_quest_reward_giver(400),
+            Some((EntityId(4), 6))
+        );
+    }
+
+    #[tokio::test]
+    async fn quest_search_does_not_arrive_under_or_over_the_destination() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(WorldPosition::default());
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let destination = WorldPosition {
+            point: Vec3::new(0.0, 0.0, 60.0),
+            ..WorldPosition::default()
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 287,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_some());
+        assert!(engine.quest_search_visited.is_empty());
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn gather_and_grind_dispatch_only_matching_authorized_observations() {
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::default(),
+            orientation: 0.0,
+        };
+        state.position.player = Some(origin);
         state.entities.0.insert(
             EntityId(21),
             wow_state::entities::EntityState {
@@ -11069,6 +11400,10 @@ mod tests {
                 kind: wow_state::entities::EntityKind::GameObject,
                 name: Some("Copper Vein".into()),
                 interactable: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(2.0, 0.0, 0.0),
+                    ..origin
+                }),
                 ..Default::default()
             },
         );
@@ -11369,7 +11704,7 @@ mod tests {
         };
         engine
             .handle(LaneMessage::Observation(
-                ProtocolObservation::GroupLootRollStarted(request),
+                ProtocolObservation::GroupLootRollStarted(request.clone()),
             ))
             .await;
 
@@ -11401,6 +11736,16 @@ mod tests {
                 item_slot: 2,
                 choice: LootRollChoice::Pass,
             }
+        );
+        let observed_at = engine.group_loot_roll_observed_at[&request.item];
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::GroupLootRollStarted(request.clone()),
+            ))
+            .await;
+        assert_eq!(
+            engine.group_loot_roll_observed_at[&request.item],
+            observed_at
         );
         assert!(engine.tick_mission().await);
         assert!(
