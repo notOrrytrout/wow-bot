@@ -17,8 +17,19 @@ pub fn missing_score_metadata(snapshot: &Snapshot, reward_items: &[u32]) -> Vec<
             missing.push(item);
             continue;
         };
-        for slot in crate::gear::destination_slots(metadata) {
-            if let Some(equipped) = inventory.equipped_items.get(slot)
+        let slots = crate::gear::destination_slots(metadata);
+        let dependency = if metadata.inventory_type == 17 {
+            Some(16) // A two-hander displaces the current offhand.
+        } else if slots.contains(&16) {
+            Some(15) // The offhand must be compatible with the main hand.
+        } else {
+            None
+        };
+        for slot in slots.iter().copied().chain(dependency) {
+            if let Some(equipped) = inventory
+                .equipped_items
+                .get(&slot)
+                .filter(|item| **item != 0)
                 && !inventory.item_metadata.contains_key(equipped)
             {
                 missing.push(*equipped);
@@ -40,13 +51,13 @@ pub fn best_reward_index(snapshot: &Snapshot, reward_items: &[u32]) -> u32 {
     }
     let inventory = &snapshot.state.inventory;
     let mut best_upgrade: Option<(usize, f32)> = None;
-    let mut best_fallback: Option<(usize, f32)> = None;
+    let mut best_fallback: Option<(usize, u64)> = None;
 
     for (index, item_id) in reward_items.iter().copied().enumerate() {
         let Some(metadata) = inventory.item_metadata.get(&item_id) else {
             continue;
         };
-        let fallback = metadata.sell_price as f32 + metadata.item_level as f32 * 10.0;
+        let fallback = u64::from(metadata.sell_price) + u64::from(metadata.item_level) * 10;
         if best_fallback.is_none_or(|(_, score)| fallback > score) {
             best_fallback = Some((index, fallback));
         }
@@ -64,8 +75,9 @@ pub fn best_reward_index(snapshot: &Snapshot, reward_items: &[u32]) -> u32 {
     }
 
     best_upgrade
-        .or(best_fallback)
-        .map_or(0, |(index, _)| index as u32)
+        .map(|(index, _)| index)
+        .or_else(|| best_fallback.map(|(index, _)| index))
+        .map_or(0, |index| index as u32)
 }
 
 #[cfg(test)]
@@ -146,6 +158,62 @@ mod tests {
             .item_metadata
             .insert(201, metadata(9, 1));
         assert_eq!(best_reward_index(&snapshot, &[200, 201]), 1);
+    }
+
+    #[test]
+    fn weapon_rewards_request_the_complementary_slot_metadata() {
+        let mut snapshot = snapshot();
+        let inventory = &mut snapshot.state.inventory;
+        inventory.equipped_items.insert(15, 123);
+        inventory.equipped_items.insert(16, 124);
+        inventory.item_metadata.insert(
+            200,
+            ItemTemplateMetadata {
+                item_class: 2,
+                inventory_type: 17,
+                subclass: 1,
+                ..metadata(60, 20)
+            },
+        );
+        inventory.item_metadata.insert(
+            201,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 14,
+                subclass: 6,
+                ..metadata(60, 20)
+            },
+        );
+        assert_eq!(missing_score_metadata(&snapshot, &[200]), vec![123, 124]);
+        assert_eq!(missing_score_metadata(&snapshot, &[201]), vec![123, 124]);
+        snapshot.state.inventory.equipped_items.insert(16, 0);
+        snapshot.state.inventory.item_metadata.insert(
+            123,
+            ItemTemplateMetadata {
+                item_class: 2,
+                inventory_type: 17,
+                subclass: 1,
+                ..metadata(50, 15)
+            },
+        );
+        assert!(missing_score_metadata(&snapshot, &[200, 201]).is_empty());
+        assert!(crate::gear::equipment_score_comparison(&snapshot, 200).is_some());
+        assert!(crate::gear::equipment_score_comparison(&snapshot, 201).is_none());
+    }
+
+    #[test]
+    fn fallback_distinguishes_one_copper_at_large_item_values() {
+        let mut snapshot = snapshot();
+        for (id, sell_price) in [(1, u32::MAX - 1), (2, u32::MAX)] {
+            snapshot.state.inventory.item_metadata.insert(
+                id,
+                ItemTemplateMetadata {
+                    sell_price,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(best_reward_index(&snapshot, &[1, 2]), 1);
     }
 
     #[test]

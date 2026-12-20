@@ -681,6 +681,9 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
         };
         if auras.values().any(|aura| {
             aura.positive == Some(false)
+                && aura
+                    .remaining_at(now_ms)
+                    .is_none_or(|remaining| remaining > 0)
                 && matches!(
                     aura.spell,
                     118 | 51514
@@ -840,42 +843,53 @@ fn select_heal(snapshot: &Snapshot) -> Option<(u32, EntityId)> {
         Some(player),
     ));
 
-    let target = candidates
+    let player_map = snapshot.state.position.player.map(|position| position.map);
+    let mut candidates = candidates
         .into_iter()
         .filter_map(|entity| {
-            let health = snapshot.state.entities.0.get(&entity)?.health?;
-            if health.1 == 0 || health.0 == 0 {
+            let state = snapshot.state.entities.0.get(&entity)?;
+            if entity != player
+                && player_map
+                    .zip(state.position.map(|position| position.map))
+                    .is_some_and(|(player_map, member_map)| player_map != member_map)
+            {
                 return None;
             }
-            let fraction = health.0 as f32 / health.1 as f32;
+            let (current, maximum) = state.health?;
+            if maximum == 0 || current == 0 {
+                return None;
+            }
+            let fraction = current as f64 / maximum as f64;
             (fraction <= emergency_threshold).then_some((entity, fraction))
         })
-        .min_by(|(left_id, left), (right_id, right)| {
-            left.total_cmp(right).then_with(|| left_id.cmp(right_id))
-        })
-        .map(|(entity, _)| entity)?;
+        .collect::<Vec<_>>();
+    candidates.sort_unstable_by(|(left_id, left), (right_id, right)| {
+        left.total_cmp(right).then_with(|| left_id.cmp(right_id))
+    });
 
     let families = HEAL_FAMILIES
         .iter()
         .find(|(candidate, _)| *candidate == class_id)?
         .1;
     let now_ms = Millis::wall_clock_now().0;
-    families.iter().find_map(|family| {
-        crate::combat::spells::family_spells(*family)?
-            .iter()
-            .rev()
-            .find(|spell| {
-                snapshot.state.capabilities.spells.contains(spell)
-                    && crate::combat::readiness::check_spell_readiness(
-                        snapshot,
-                        **spell,
-                        Some(target),
-                        now_ms,
-                    )
-                    .is_ok()
-            })
-            .copied()
-            .map(|spell| (spell, target))
+    candidates.into_iter().find_map(|(target, _)| {
+        families.iter().find_map(|family| {
+            // The catalog already orders each family highest-rank first.
+            crate::combat::spells::family_spells(*family)?
+                .iter()
+                .copied()
+                .find(|spell| {
+                    snapshot.state.capabilities.spells.contains(spell)
+                        && crate::combat::readiness::check_spell_readiness(
+                            snapshot,
+                            *spell,
+                            Some(target),
+                            now_ms,
+                        )
+                        .is_ok()
+                })
+                .map(|spell| (spell, target))
+        })
     })
 }
 
@@ -1564,6 +1578,36 @@ mod tests {
                 spell: 2061,
                 target: Some(EntityId(1)),
             }
+        );
+    }
+
+    #[test]
+    fn healing_skips_a_more_injured_cross_map_ally_and_uses_highest_ready_rank() {
+        let target = EntityId(9);
+        let mut state = state(5, 0, 0, 100, target);
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        state.capabilities.spells.extend([2061, 9472]);
+        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((20, 100));
+        state.group.members.push(GroupMember {
+            entity: target,
+            online: true,
+            ..Default::default()
+        });
+        let ally = state.entities.0.get_mut(&target).unwrap();
+        ally.health = Some((5, 100));
+        ally.position = Some(wow_domain::WorldPosition {
+            map: 1,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            select_heal(&Snapshot::from_state(&state)),
+            Some((9472, EntityId(1)))
+        );
+        state.capabilities.spell_cooldowns.insert(9472, u64::MAX);
+        assert_eq!(
+            select_heal(&Snapshot::from_state(&state)),
+            Some((2061, EntityId(1)))
         );
     }
 

@@ -184,20 +184,25 @@ pub fn reagent_item_counts(spells: impl IntoIterator<Item = u32>) -> BTreeMap<u3
         let Some(spell) = metadata(spell_id) else {
             continue;
         };
-        for reagent in &spell.reagents {
-            let Ok(item) = u32::try_from(reagent.item) else {
-                continue;
-            };
-            if item == 0 || reagent.count == 0 {
-                continue;
-            }
+        for (item, count) in reagent_totals(&spell.reagents) {
             result
                 .entry(item)
-                .and_modify(|count: &mut u32| *count = (*count).max(reagent.count))
-                .or_insert(reagent.count);
+                .and_modify(|existing: &mut u32| *existing = (*existing).max(count))
+                .or_insert(count);
         }
     }
     result
+}
+
+fn reagent_totals(reagents: &[ReagentCost]) -> BTreeMap<u32, u32> {
+    let mut totals = BTreeMap::<u32, u32>::new();
+    for reagent in reagents {
+        if reagent.item > 0 && reagent.count != 0 {
+            let total = totals.entry(reagent.item as u32).or_default();
+            *total = total.saturating_add(reagent.count);
+        }
+    }
+    totals
 }
 
 pub fn family_spells(family_id: u32) -> Option<&'static [u32]> {
@@ -270,4 +275,20 @@ pub fn knows_spell(state: &Snapshot, spell: u32) -> bool {
 
 pub fn mechanically_legal(state: &Snapshot, sem: SpellSemantics, distance: f32) -> bool {
     knows_spell(state, sem.spell) && distance.is_finite() && distance <= sem.max_range
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spell_reagent_totals_sum_duplicate_rows_but_skip_empty_slots() {
+        let totals = reagent_totals(&[
+            ReagentCost { item: 8, count: 2 },
+            ReagentCost { item: 8, count: 1 },
+            ReagentCost { item: -1, count: 1 },
+            ReagentCost { item: 0, count: 10 },
+        ]);
+        assert_eq!(totals, BTreeMap::from([(8, 3)]));
+    }
 }

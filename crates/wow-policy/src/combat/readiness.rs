@@ -76,7 +76,8 @@ fn check_spell_readiness_inner(
         snapshot.state.capabilities.global_cooldown_spell,
         snapshot.state.capabilities.global_cooldown_started_at_ms,
     ) && let Some(source_spell) = crate::combat::spells::metadata(source)
-        && source_spell.global_cooldown.category != 0
+        && metadata.global_cooldown.category != 0
+        && source_spell.global_cooldown.category == metadata.global_cooldown.category
         && wow_domain::time::Millis(started)
             .saturating_add(u64::from(source_spell.global_cooldown.duration_ms))
             .0
@@ -172,9 +173,13 @@ fn check_power(
     let (current, percent_base) = match spell.power_type {
         -2 => (
             player.health.ok_or(SpellUnavailableReason::UnknownState)?.0,
-            player
-                .base_health
-                .ok_or(SpellUnavailableReason::UnknownState)?,
+            if cost.percent != 0 {
+                player
+                    .base_health
+                    .ok_or(SpellUnavailableReason::UnknownState)?
+            } else {
+                0
+            },
         ),
         0 => (
             power_of_type(player, 0)?,
@@ -201,7 +206,8 @@ fn check_power(
 
     let mut amount = i64::from(cost.base);
     if cost.percent != 0 {
-        amount += i64::from(percent_base) * i64::from(cost.percent) / 100;
+        let percent_cost = u64::from(percent_base) * u64::from(cost.percent) / 100;
+        amount += percent_cost as i64;
     }
     if cost.per_second != 0 || cost.per_second_per_level != 0 {
         let duration = spell
@@ -212,7 +218,8 @@ fn check_power(
         let per_tick = u64::from(cost.per_second)
             + u64::from(cost.per_second_per_level)
                 * u64::from(player.level.ok_or(SpellUnavailableReason::UnknownState)?);
-        amount += i64::try_from(ticks.saturating_mul(per_tick)).unwrap_or(i64::MAX);
+        amount = amount
+            .saturating_add(i64::try_from(ticks.saturating_mul(per_tick)).unwrap_or(i64::MAX));
     }
 
     let school = spell
@@ -232,7 +239,7 @@ fn check_power(
     if !multiplier.is_finite() {
         return Err(SpellUnavailableReason::UnknownState);
     }
-    amount += i64::from(flat_modifiers[school]);
+    amount = amount.saturating_add(i64::from(flat_modifiers[school]));
 
     if spell.requirements.attributes_ex4 & 0x00000400 != 0 {
         let speed_ms = if let Some(form) = player.shapeshift_form.filter(|form| *form != 0) {
@@ -249,16 +256,13 @@ fn check_power(
                 attack_times[0]
             }
         };
-        amount += i64::from(speed_ms / 100);
+        amount = amount.saturating_add(i64::from(speed_ms / 100));
     }
 
     amount = ((amount as f64) * (1.0 + f64::from(multiplier))).trunc() as i64;
     amount = amount.max(0);
-    if spell.power_type == -2 {
-        if current <= u32::try_from(amount).unwrap_or(u32::MAX) {
-            return Err(SpellUnavailableReason::InsufficientPower);
-        }
-    } else if current < u32::try_from(amount).unwrap_or(u32::MAX) {
+    let current = i64::from(current);
+    if current < amount || (spell.power_type == -2 && current == amount) {
         return Err(SpellUnavailableReason::InsufficientPower);
     }
     Ok(())
@@ -328,13 +332,13 @@ fn check_runes(
         }
         available[rune_type] += 1;
     }
-    let mut death_shortfall = 0;
+    let mut death_shortfall = 0u64;
     for (rune_type, required) in required.into_iter().enumerate() {
         let supplied = available[rune_type].min(required);
         available[rune_type] -= supplied;
-        death_shortfall += required - supplied;
+        death_shortfall += u64::from(required - supplied);
     }
-    if available[3] < death_shortfall {
+    if u64::from(available[3]) < death_shortfall {
         return Err(SpellUnavailableReason::InsufficientRunes);
     }
     Ok(())
@@ -344,18 +348,15 @@ fn check_reagents(
     snapshot: &Snapshot,
     spell: &crate::combat::spells::SpellMetadata,
 ) -> Result<(), SpellUnavailableReason> {
-    for reagent in &spell.reagents {
-        // Spell.dbc uses nonpositive reagent IDs for empty/sentinel slots.
-        if reagent.item <= 0 {
-            continue;
-        }
-        let item = u32::try_from(reagent.item)
-            .map_err(|_| SpellUnavailableReason::UnsupportedRequirement)?;
-        if !snapshot.state.inventory.has(item, reagent.count) {
-            return Err(SpellUnavailableReason::MissingReagent);
-        }
-    }
-    Ok(())
+    // Spell.dbc uses nonpositive reagent IDs for empty/sentinel slots.
+    let reagents = spell
+        .reagents
+        .iter()
+        .filter(|reagent| reagent.item > 0)
+        .map(|reagent| (reagent.item as u32, reagent.count));
+    crate::economy::inventory::has_item_quantities(snapshot, reagents)
+        .then_some(())
+        .ok_or(SpellUnavailableReason::MissingReagent)
 }
 
 fn check_equipment(
@@ -563,6 +564,76 @@ mod tests {
         );
         assert!(
             crate::combat::spells::metadata(48577).is_some_and(|spell| spell.requires_combo_points)
+        );
+    }
+
+    #[test]
+    fn unrelated_global_cooldown_does_not_block_off_gcd_spells() {
+        // Counterspell has no start-recovery category; Fireball does.
+        let off_gcd = 2139;
+        let on_gcd = 133;
+        let mut state = make_state(off_gcd, 8, 0, 100);
+        state.capabilities.spells.insert(on_gcd);
+        state.capabilities.global_cooldown_spell = Some(on_gcd);
+        state.capabilities.global_cooldown_started_at_ms = Some(100);
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            crate::combat::spells::metadata(off_gcd)
+                .unwrap()
+                .global_cooldown
+                .category,
+            0
+        );
+        assert!(check_spell_readiness(&snapshot, off_gcd, Some(EntityId(9)), 101).is_ok());
+        assert_eq!(
+            check_spell_readiness(&snapshot, on_gcd, Some(EntityId(9)), 101),
+            Err(SpellUnavailableReason::GlobalCooldown)
+        );
+    }
+
+    #[test]
+    fn oversized_power_cost_does_not_wrap_or_become_payable_at_maximum_power() {
+        let mut spell = crate::combat::spells::metadata(686).unwrap().clone();
+        let mut state = make_state(spell.id, 9, 0, u32::MAX);
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.base_mana = Some(u32::MAX);
+        player.level = Some(u32::MAX);
+        spell.duration_ms = Some(i32::MAX);
+        spell.cost.base = u32::MAX;
+        spell.cost.percent = u32::MAX;
+        spell.cost.per_second_per_level = u32::MAX;
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            check_power(
+                &snapshot,
+                EntityId(1),
+                snapshot.state.entities.0.get(&EntityId(1)).unwrap(),
+                &spell
+            ),
+            Err(SpellUnavailableReason::InsufficientPower)
+        );
+    }
+
+    #[test]
+    fn repeated_spell_reagent_rows_require_the_combined_quantity() {
+        let mut state = make_state(6202, 9, 0, 100);
+        state.inventory.items.insert(6265, 3);
+        let mut spell = crate::combat::spells::metadata(6202).unwrap().clone();
+        spell.reagents = vec![
+            crate::combat::spells::ReagentCost {
+                item: 6265,
+                count: 2
+            };
+            2
+        ];
+        assert_eq!(
+            check_reagents(&Snapshot::from_state(&state), &spell),
+            Err(SpellUnavailableReason::MissingReagent)
+        );
+        state.inventory.items.insert(6265, 4);
+        assert_eq!(
+            check_reagents(&Snapshot::from_state(&state), &spell),
+            Ok(())
         );
     }
 

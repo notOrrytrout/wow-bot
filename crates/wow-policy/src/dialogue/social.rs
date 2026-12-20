@@ -49,12 +49,7 @@ pub fn reply(context: SocialReplyContext<'_>) -> Option<GameplayCommand> {
         return None;
     }
     // Avoid replying to general /say traffic unless the speaker addresses us.
-    if context.channel == SocialChannel::Say
-        && !context
-            .message
-            .to_ascii_lowercase()
-            .contains(&context.bot_name.to_ascii_lowercase())
-    {
+    if context.channel == SocialChannel::Say && !addresses_bot(context.message, context.bot_name) {
         return None;
     }
     if context.channel == SocialChannel::Whisper
@@ -88,11 +83,20 @@ pub fn reply(context: SocialReplyContext<'_>) -> Option<GameplayCommand> {
     Some(command)
 }
 
+fn addresses_bot(message: &str, bot_name: &str) -> bool {
+    let bot_name = bot_name.trim();
+    !bot_name.is_empty()
+        && message
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case(bot_name))
+}
+
 fn normalize(message: &str) -> String {
     message
         .trim()
         .trim_matches(|c: char| c.is_ascii_punctuation())
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ':')
+        .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
@@ -178,5 +182,19 @@ mod tests {
         let mut c = ctx("hi");
         c.channel = SocialChannel::Whisper;
         assert!(reply(c).is_none());
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn say_replies_require_a_full_character_name_not_a_substring_or_empty_name() {
+        assert!(addresses_bot("Hi, twarlock!", "Twarlock"));
+        assert!(!addresses_bot("Hi, twarlocktwo!", "Twarlock"));
+        assert!(!addresses_bot("Hi, stranger!", ""));
+        assert!(is_greeting(&normalize("Hi, Twarlock!")));
+        assert!(is_thanks(&normalize("Thanks: Twarlock!")));
     }
 }

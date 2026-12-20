@@ -17,6 +17,7 @@ pub fn role_stop_distance(role: GroupRole) -> f32 {
 /// Positions from another map or absent entity state cannot guide movement.
 pub fn target_position(state: &Snapshot, player: EntityId) -> Option<WorldPosition> {
     let group = &state.state.group;
+    let player_map = state.state.position.player?.map;
     if group.encounter_target.is_some() {
         return None;
     }
@@ -33,12 +34,16 @@ pub fn target_position(state: &Snapshot, player: EntityId) -> Option<WorldPositi
         });
     candidates
         .filter_map(|id| state.state.entities.0.get(&id)?.position)
-        .find(|position| position.point.is_finite())
+        .find(|position| position.map == player_map && position.point.is_finite())
 }
 
 /// Calculate a point on the line to the member, keeping the requested gap.
 pub fn follow_destination(from: WorldPosition, target: WorldPosition, stop: f32) -> Option<Vec3> {
-    if from.map != target.map || !from.point.is_finite() || !target.point.is_finite() {
+    if from.map != target.map
+        || !from.point.is_finite()
+        || !target.point.is_finite()
+        || !stop.is_finite()
+    {
         return None;
     }
     let dx = target.point.x - from.point.x;
@@ -80,6 +85,7 @@ mod tests {
     #[test]
     fn target_position_requires_online_observed_member_state() {
         let mut state = AuthoritativeState::default();
+        state.position.player = Some(position(1, 0.0, 0.0));
         state.group.members.push(GroupMember {
             entity: EntityId(2),
             online: true,
@@ -100,6 +106,41 @@ mod tests {
         assert_eq!(
             target_position(&snapshot, EntityId(1)),
             Some(position(1, 8.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn cross_map_leader_does_not_hide_same_map_member() {
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(position(1, 0.0, 0.0));
+        state.group.leader = Some(EntityId(2));
+        for (id, member_position) in [
+            (EntityId(2), position(2, 50.0, 0.0)),
+            (EntityId(3), position(1, 25.0, 0.0)),
+        ] {
+            state.group.members.push(GroupMember {
+                entity: id,
+                online: true,
+                ..Default::default()
+            });
+            state.entities.0.insert(
+                id,
+                wow_state::entities::EntityState {
+                    id,
+                    kind: EntityKind::Player,
+                    position: Some(member_position),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            target_position(&Snapshot::from_state(&state), EntityId(1)),
+            Some(position(1, 25.0, 0.0))
+        );
+        state.position.player = None;
+        assert_eq!(
+            target_position(&Snapshot::from_state(&state), EntityId(1)),
+            None
         );
     }
 
@@ -139,6 +180,7 @@ mod tests {
     #[test]
     fn encounter_target_preempts_follow() {
         let mut state = AuthoritativeState::default();
+        state.position.player = Some(position(1, 0.0, 0.0));
         state.group.members.push(GroupMember {
             entity: EntityId(2),
             online: true,

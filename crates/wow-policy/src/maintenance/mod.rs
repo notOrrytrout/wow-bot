@@ -93,29 +93,30 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
     }
     let class_id = snapshot.state.capabilities.class_id?;
     let level = player_entity.level?;
-    let wanted = if health_low {
-        PlayerRecoveryKind::Food
-    } else {
-        PlayerRecoveryKind::Drink
-    };
     snapshot
         .state
         .inventory
         .instances
         .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
+        .filter(|instance| {
+            crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
+                && instance.count > 0
+        })
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
             if !recovery_supply_item_is_eligible(metadata, class_id, level) {
                 return None;
             }
             let kinds = recovery_kinds(metadata);
-            let matches = match wanted {
-                PlayerRecoveryKind::Food => kinds.food,
-                PlayerRecoveryKind::Drink => kinds.drink,
+            let kind = if health_low && kinds.food {
+                PlayerRecoveryKind::Food
+            } else if mana_low && kinds.drink {
+                PlayerRecoveryKind::Drink
+            } else {
+                return None;
             };
-            (matches && metadata.use_spell_id != 0).then_some(PlayerRecoveryItem {
-                kind: wanted,
+            (metadata.use_spell_id != 0).then_some(PlayerRecoveryItem {
+                kind,
                 item: instance.item,
                 item_guid: instance.guid,
                 backpack_slot: instance.backpack_slot,
@@ -123,7 +124,13 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
                 player,
             })
         })
-        .min_by_key(|item| (item.backpack_slot, item.item_guid))
+        .min_by_key(|item| {
+            (
+                item.kind != PlayerRecoveryKind::Food,
+                item.backpack_slot,
+                item.item_guid,
+            )
+        })
 }
 
 /// Return the old recovery completion threshold for this resource.
@@ -1182,7 +1189,10 @@ fn poison_count(snapshot: &Snapshot, family: &str) -> u32 {
         .inventory
         .instances
         .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
+        .filter(|instance| {
+            crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
+                && instance.count > 0
+        })
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
             (metadata.item_class == 0
@@ -1681,21 +1691,27 @@ fn gear_upgrade(
     }
     let level = snapshot.state.entities.0.get(&player)?.level?;
     let class = snapshot.state.capabilities.class_id?;
-    if let Some(destination_slot) =
-        (19u8..=22).find(|slot| !inventory.equipped_items.contains_key(slot))
-        && let Some(candidate) = inventory
-            .instances
-            .values()
-            .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
-            .filter_map(|instance| {
-                let metadata = inventory.item_metadata.get(&instance.item)?;
-                (crate::gear::container_can_equip(metadata, class, level.min(255) as u8)
-                    && !retry_after
-                        .get(&(instance.item, player))
-                        .is_some_and(|deadline| *deadline > now))
-                .then_some((metadata.container_slots, instance))
-            })
-            .max_by_key(|(slots, _)| *slots)
+    if let Some(destination_slot) = (19u8..=22).find(|slot| {
+        inventory
+            .equipped_items
+            .get(slot)
+            .is_none_or(|item| *item == 0)
+    }) && let Some(candidate) = inventory
+        .instances
+        .values()
+        .filter(|instance| {
+            crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
+                && instance.count > 0
+        })
+        .filter_map(|instance| {
+            let metadata = inventory.item_metadata.get(&instance.item)?;
+            (crate::gear::container_can_equip(metadata, class, level.min(255) as u8)
+                && !retry_after
+                    .get(&(instance.item, player))
+                    .is_some_and(|deadline| *deadline > now))
+            .then_some((metadata.container_slots, instance))
+        })
+        .max_by_key(|(slots, _)| *slots)
     {
         return Some(MaintenanceDecision::EquipItem {
             item: candidate.1.item,
@@ -1787,7 +1803,7 @@ pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option
 pub fn vendor_gear_purchase_budget(money_copper: u64) -> u64 {
     money_copper
         .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-        .min(money_copper.saturating_mul(25) / 100)
+        .min(money_copper / 4)
 }
 
 fn best_gear_destination(
@@ -2313,6 +2329,14 @@ mod tests {
     }
 
     #[test]
+    fn low_health_does_not_block_drinking_when_no_food_is_available() {
+        let mut state = player_recovery_state((50, 100), Some((20, 100)));
+        state.inventory.instances.remove(&EntityId(201));
+        let selected = select_player_recovery_item(&Snapshot::from_state(&state)).unwrap();
+        assert_eq!(selected.kind, PlayerRecoveryKind::Drink);
+    }
+
+    #[test]
     fn player_recovery_selects_drink_only_for_authoritative_low_mana() {
         let state = player_recovery_state((100, 100), Some((30, 100)));
         let selected = select_player_recovery_item(&Snapshot::from_state(&state)).unwrap();
@@ -2322,7 +2346,7 @@ mod tests {
 
     #[test]
     fn player_recovery_requires_authoritative_safe_state_and_usable_item_data() {
-        let mut state = player_recovery_state((50, 100), Some((20, 100)));
+        let mut state = player_recovery_state((50, 100), Some((90, 100)));
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(select_player_recovery_item(&snapshot).unwrap().item, 201);
 

@@ -19,9 +19,7 @@ pub fn can_craft(state: &Snapshot, req: &RecipeRequirement) -> bool {
     {
         return false;
     }
-    req.reagents
-        .iter()
-        .all(|(item, count)| state.state.inventory.has(*item, *count))
+    crate::economy::inventory::has_item_quantities(state, req.reagents.iter().copied())
 }
 
 #[cfg(test)]

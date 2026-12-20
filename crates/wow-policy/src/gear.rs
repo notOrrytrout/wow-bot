@@ -6,6 +6,9 @@ pub fn score_improves_by_fraction(
     current_score: f32,
     minimum_fraction: f32,
 ) -> bool {
+    if !new_score.is_finite() || !current_score.is_finite() || !minimum_fraction.is_finite() {
+        return false;
+    }
     let fraction = minimum_fraction.max(0.0);
     let minimum_delta = current_score.abs().max(1.0) * fraction;
     new_score > current_score + minimum_delta
@@ -140,7 +143,17 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
     );
     let mut current_scores = Vec::with_capacity(slots.len());
     for slot in slots {
-        let mut current_score = if let Some(equipped_id) = inventory.equipped_items.get(slot) {
+        if *slot == 16
+            && let Some(main_hand) = inventory.equipped_items.get(&15).filter(|item| **item != 0)
+            && inventory.item_metadata.get(main_hand)?.inventory_type == 17
+        {
+            continue;
+        }
+        let mut current_score = if let Some(equipped_id) = inventory
+            .equipped_items
+            .get(slot)
+            .filter(|item| **item != 0)
+        {
             let equipped = inventory.item_metadata.get(equipped_id)?;
             item_score_with_spec(
                 equipped,
@@ -152,7 +165,7 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
         };
         if metadata.inventory_type == 17
             && *slot == 15
-            && let Some(offhand_id) = inventory.equipped_items.get(&16)
+            && let Some(offhand_id) = inventory.equipped_items.get(&16).filter(|item| **item != 0)
         {
             let offhand = inventory.item_metadata.get(offhand_id)?;
             current_score += item_score_with_spec(
@@ -163,8 +176,11 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
         }
         current_scores.push(current_score);
     }
-    let current_score = current_scores.into_iter().min_by(f32::total_cmp)?;
-    Some((current_score, new_score))
+    let current_score = current_scores
+        .into_iter()
+        .filter(|score| score.is_finite())
+        .min_by(f32::total_cmp)?;
+    new_score.is_finite().then_some((current_score, new_score))
 }
 
 /// Return whether an observed item is a usable equipment upgrade.

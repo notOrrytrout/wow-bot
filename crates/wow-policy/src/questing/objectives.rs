@@ -108,6 +108,9 @@ pub fn resolve_with_exclusions(
     let Some(progress) = snapshot.state.quests.active.get(&quest) else {
         return ObjectiveResolution::NoSupportedObjective;
     };
+    if progress.complete {
+        return ObjectiveResolution::NoSupportedObjective;
+    }
     let Some(definition) = snapshot.state.quests.definitions.get(&quest) else {
         return ObjectiveResolution::WaitingForDefinition;
     };
@@ -207,6 +210,9 @@ pub fn resolve_with_exclusions(
         }
     }
 
+    // A search hint for the first incomplete slot is a fallback, not a
+    // reason to ignore an observed target for a later slot.
+    let mut search_fallback = None;
     for target in &definition.targets {
         let index = target.slot;
         let current = progress.objectives.get(index).copied().unwrap_or_default();
@@ -264,13 +270,17 @@ pub fn resolve_with_exclusions(
                 },
             };
         }
+        if search_fallback.is_some() {
+            continue;
+        }
         if let Some(destination) = poi_destination(player, definition) {
-            return ObjectiveResolution::SearchArea {
+            search_fallback = Some(ObjectiveResolution::SearchArea {
                 objective: index,
                 destination,
                 alternatives: vec![destination],
                 source: "server-poi",
-            };
+            });
+            continue;
         }
         if let Some(player) = player {
             let alternatives =
@@ -281,7 +291,7 @@ pub fn resolve_with_exclusions(
                     point: destination,
                     orientation: 0.0,
                 };
-                return ObjectiveResolution::SearchArea {
+                search_fallback = Some(ObjectiveResolution::SearchArea {
                     objective: index,
                     destination,
                     alternatives: alternatives
@@ -293,7 +303,7 @@ pub fn resolve_with_exclusions(
                         })
                         .collect(),
                     source: "azerothcore-static-spawn",
-                };
+                });
             }
         }
     }
@@ -302,30 +312,32 @@ pub fn resolve_with_exclusions(
         let current = snapshot.state.inventory.count(item.item);
         if current < item.required {
             let source_entries = static_hints::item_source_entries(item.item);
-            for (kind, entry) in &source_entries {
-                if let Some(entity) = nearest_live_target(
-                    snapshot,
-                    player,
-                    *kind,
-                    *entry,
-                    false,
-                    usize::MAX,
-                    &BTreeSet::new(),
-                ) {
-                    return match kind {
-                        QuestTargetKind::Creature => ObjectiveResolution::GroundedItemCreature {
-                            item: item.item,
-                            target: entity.id,
-                            dead: entity.is_dead(),
-                        },
-                        QuestTargetKind::GameObject => {
-                            ObjectiveResolution::GroundedItemGameObject {
-                                item: item.item,
-                                target: entity.id,
-                            }
-                        }
-                    };
-                }
+            if let Some(entity) = nearest_live_entity(snapshot, player, |entity| {
+                !excluded.contains(&(usize::MAX, entity.id))
+                    && source_entries.iter().any(|&(kind, entry)| {
+                        entry == entity.entry
+                            && entity.kind
+                                == match kind {
+                                    QuestTargetKind::Creature => EntityKind::Unit,
+                                    QuestTargetKind::GameObject => EntityKind::GameObject,
+                                }
+                    })
+            }) {
+                return if entity.kind == EntityKind::Unit {
+                    ObjectiveResolution::GroundedItemCreature {
+                        item: item.item,
+                        target: entity.id,
+                        dead: entity.is_dead(),
+                    }
+                } else {
+                    ObjectiveResolution::GroundedItemGameObject {
+                        item: item.item,
+                        target: entity.id,
+                    }
+                };
+            }
+            if search_fallback.is_some() {
+                continue;
             }
             let destinations = player
                 .map(|player| {
@@ -339,15 +351,15 @@ pub fn resolve_with_exclusions(
                         .collect()
                 })
                 .unwrap_or_default();
-            return ObjectiveResolution::ItemCollection {
+            search_fallback = Some(ObjectiveResolution::ItemCollection {
                 item: item.item,
                 required: item.required,
                 current,
                 destinations,
-            };
+            });
         }
     }
-    ObjectiveResolution::NoSupportedObjective
+    search_fallback.unwrap_or(ObjectiveResolution::NoSupportedObjective)
 }
 
 fn nearest_live_gameobject_entry<'a>(
@@ -376,6 +388,7 @@ fn nearest_live_target<'a>(
                 QuestTargetKind::GameObject => entity.kind == EntityKind::GameObject,
             }
             && !excluded.contains(&(objective, entity.id))
+            && !excluded.contains(&(usize::MAX, entity.id))
             && (!require_alive || !entity.is_dead())
     })
 }
@@ -485,6 +498,168 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn later_live_objective_wins_over_first_objective_search_hint() {
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        state.quests.active.insert(1, QuestProgress::default());
+        state.quests.definitions.insert(
+            1,
+            QuestDefinition {
+                quest: 1,
+                title: String::new(),
+                poi_map: Some(0),
+                poi_x: Some(100.0),
+                poi_y: Some(100.0),
+                targets: (0..2)
+                    .map(|slot| QuestTargetObjective {
+                        slot,
+                        kind: QuestTargetKind::Creature,
+                        entry: 7 + slot as u32,
+                        required: 1,
+                        item_drop: 0,
+                        text: String::new(),
+                    })
+                    .collect(),
+                items: vec![],
+            },
+        );
+        state.entities.0.insert(
+            EntityId(9),
+            EntityState {
+                id: EntityId(9),
+                entry: 8,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition::default()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve(&Snapshot::from_state(&state), 1),
+            ObjectiveResolution::GroundedCreature {
+                objective: 1,
+                target: EntityId(9)
+            }
+        );
+        assert!(matches!(
+            resolve_with_exclusions(
+                &Snapshot::from_state(&state),
+                1,
+                &BTreeSet::from([(usize::MAX, EntityId(9))])
+            ),
+            ObjectiveResolution::SearchArea { objective: 0, .. }
+        ));
+        state.quests.active.get_mut(&1).unwrap().complete = true;
+        assert_eq!(
+            resolve(&Snapshot::from_state(&state), 1),
+            ObjectiveResolution::NoSupportedObjective
+        );
+    }
+
+    #[test]
+    fn item_source_search_prefers_nearest_live_source_not_catalog_order() {
+        let item = 2589; // Linen Cloth has many indexed sources.
+        let entries = static_hints::item_source_entries(item);
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        state.quests.active.insert(3, QuestProgress::default());
+        state.quests.definitions.insert(
+            3,
+            QuestDefinition {
+                quest: 3,
+                title: String::new(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![wow_state::quests::QuestItemObjective { item, required: 1 }],
+            },
+        );
+        for (idx, &(kind, entry)) in entries.iter().take(2).enumerate() {
+            let id = EntityId(10 + idx as u64);
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    entry,
+                    kind: match kind {
+                        QuestTargetKind::Creature => EntityKind::Unit,
+                        QuestTargetKind::GameObject => EntityKind::GameObject,
+                    },
+                    position: Some(WorldPosition {
+                        point: Vec3::new(if idx == 0 { 100.0 } else { 10.0 }, 0.0, 0.0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(matches!(
+            resolve(&Snapshot::from_state(&state), 3),
+            ObjectiveResolution::GroundedItemCreature {
+                target: EntityId(11),
+                ..
+            } | ObjectiveResolution::GroundedItemGameObject {
+                target: EntityId(11),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn item_sources_honor_corpse_and_target_exclusions() {
+        let mut state = AuthoritativeState::default();
+        state.quests.active.insert(2, QuestProgress::default());
+        state.quests.definitions.insert(
+            2,
+            QuestDefinition {
+                quest: 2,
+                title: String::new(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![wow_state::quests::QuestItemObjective {
+                    item: 16305,
+                    required: 1,
+                }],
+            },
+        );
+        let (kind, entry) = static_hints::item_source_entries(16305)[0];
+        state.position.player = Some(WorldPosition::default());
+        state.entities.0.insert(
+            EntityId(9),
+            EntityState {
+                id: EntityId(9),
+                entry,
+                kind: match kind {
+                    QuestTargetKind::Creature => EntityKind::Unit,
+                    QuestTargetKind::GameObject => EntityKind::GameObject,
+                },
+                position: Some(WorldPosition::default()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            resolve(&Snapshot::from_state(&state), 2),
+            ObjectiveResolution::GroundedItemCreature {
+                target: EntityId(9),
+                ..
+            } | ObjectiveResolution::GroundedItemGameObject {
+                target: EntityId(9),
+                ..
+            }
+        ));
+        assert!(matches!(
+            resolve_with_exclusions(
+                &Snapshot::from_state(&state),
+                2,
+                &BTreeSet::from([(usize::MAX, EntityId(9))])
+            ),
+            ObjectiveResolution::ItemCollection { item: 16305, .. }
+        ));
+    }
+
     #[test]
     fn controlled_eye_uses_observed_siphon_instead_of_attack() {
         let mut state = AuthoritativeState::default();

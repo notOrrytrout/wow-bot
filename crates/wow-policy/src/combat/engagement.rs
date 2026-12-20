@@ -21,7 +21,17 @@ pub fn is_attacking_player_or_group(snapshot: &Snapshot, entity: EntityId) -> bo
     let Some(attacker) = snapshot.state.entities.0.get(&entity) else {
         return false;
     };
-    is_attacking_protected_guid(attacker, &protected_guids(snapshot))
+    is_on_active_map(snapshot, attacker)
+        && is_attacking_protected_guid(attacker, &protected_guids(snapshot))
+}
+
+fn is_on_active_map(snapshot: &Snapshot, entity: &wow_state::entities::EntityState) -> bool {
+    snapshot
+        .state
+        .control
+        .active_position(snapshot.state.position.player)
+        .zip(entity.position)
+        .is_none_or(|(player, position)| player.map == position.map && position.point.is_finite())
 }
 
 fn is_attacking_protected_guid(
@@ -47,7 +57,10 @@ pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
         .entities
         .0
         .iter()
-        .filter(|(_, attacker)| is_attacking_protected_guid(attacker, &protected))
+        .filter(|(_, attacker)| {
+            is_on_active_map(snapshot, attacker)
+                && is_attacking_protected_guid(attacker, &protected)
+        })
         .min_by(|(a_id, a), (b_id, b)| {
             let distance = |entity: &wow_state::entities::EntityState| match (
                 player_position,
@@ -117,6 +130,32 @@ mod tests {
         let snapshot = Snapshot::from_state(&state);
         assert!(!protected_guids(&snapshot).contains(&EntityId(3)));
         assert!(is_attacking_player_or_group(&snapshot, EntityId(9)));
+    }
+
+    #[test]
+    fn stale_cross_map_threat_does_not_preempt_live_attacker() {
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        for (id, map, x) in [(EntityId(8), 1, 1.0), (EntityId(9), 0, 20.0)] {
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind: EntityKind::Unit,
+                    target: Some(EntityId(1)),
+                    position: Some(wow_domain::WorldPosition {
+                        map,
+                        point: wow_domain::Vec3::new(x, 0.0, 0.0),
+                        orientation: 0.0,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let snapshot = Snapshot::from_state(&state);
+        assert!(!is_attacking_player_or_group(&snapshot, EntityId(8)));
+        assert_eq!(survival_attacker(&snapshot), Some(EntityId(9)));
     }
 
     #[test]

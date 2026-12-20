@@ -86,9 +86,14 @@ pub fn remembered_banker_destination(
         .active_position(snapshot.state.position.player)?;
     remembered
         .get(&position.map)
-        .filter(|(_, observed_at)| now.saturating_duration_since(*observed_at) <= max_age)
+        .filter(|(_, observed_at)| {
+            now.checked_duration_since(*observed_at)
+                .is_some_and(|age| age <= max_age)
+        })
         .map(|(banker, _)| *banker)
-        .filter(|banker| banker.point.distance(position.point) <= max_distance)
+        .filter(|banker| {
+            banker.map == position.map && banker.point.distance(position.point) <= max_distance
+        })
 }
 
 /// Choose backpack trade goods for one validated deposit action.

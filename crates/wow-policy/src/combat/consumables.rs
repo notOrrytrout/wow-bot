@@ -1,4 +1,4 @@
-use wow_domain::{EntityId, percentage::whole_percent};
+use wow_domain::{EntityId, percentage::whole_percent, time::Millis};
 use wow_state::{Snapshot, inventory::InventoryItemInstance};
 
 const POTION_SICKNESS_AURA: u32 = 53_787;
@@ -49,9 +49,8 @@ pub fn select_combat_potion(
     mana_threshold: Option<(u64, bool)>,
     shared_lockout_ready: bool,
 ) -> Option<CombatPotionUse> {
-    let player = EntityId(snapshot.state.session.character_guid?);
-    if !snapshot.state.session.in_world
-        || !snapshot.state.auras.by_entity.contains_key(&player)
+    let player = emergency_player(snapshot, target)?;
+    if !snapshot.state.auras.by_entity.contains_key(&player)
         || !shared_lockout_ready
         || has_potion_sickness(snapshot, player)
     {
@@ -81,18 +80,20 @@ pub fn select_combat_potion(
         return None;
     }
 
-    select_backpack_use_item(snapshot, |metadata| {
-        let kinds = potion_kinds(metadata);
-        if health_critical {
-            kinds.health
-        } else {
-            mana_critical && kinds.mana
-        }
-    })
-    .filter(|_| snapshot.state.entities.0.contains_key(&target))
+    if health_critical
+        && let Some(potion) =
+            select_backpack_use_item(snapshot, |metadata| potion_kinds(metadata).health)
+    {
+        return Some(potion);
+    }
+    if mana_critical {
+        return select_backpack_use_item(snapshot, |metadata| potion_kinds(metadata).mana);
+    }
+    None
 }
 
 fn has_potion_sickness(snapshot: &Snapshot, player: EntityId) -> bool {
+    let now_ms = Millis::wall_clock_now().0;
     snapshot
         .state
         .auras
@@ -100,7 +101,7 @@ fn has_potion_sickness(snapshot: &Snapshot, player: EntityId) -> bool {
         .get(&player)
         .into_iter()
         .flat_map(|auras| auras.values())
-        .any(|aura| aura.spell == POTION_SICKNESS_AURA)
+        .any(|aura| aura.spell == POTION_SICKNESS_AURA && aura.remaining_at(now_ms) != Some(0))
 }
 
 /// Select an emergency healthstone from a current backpack instance at the legacy 30% gate.
@@ -143,7 +144,13 @@ pub fn select_emergency_health_item(
 fn emergency_player(snapshot: &Snapshot, target: EntityId) -> Option<EntityId> {
     let player = EntityId(snapshot.state.session.character_guid?);
     if !snapshot.state.session.in_world
-        || !snapshot.state.entities.0.contains_key(&player)
+        || !snapshot
+            .state
+            .entities
+            .0
+            .get(&player)
+            .and_then(|entity| entity.health)
+            .is_some_and(|(current, maximum)| current > 0 && maximum > 0)
         || !snapshot.state.entities.0.contains_key(&target)
     {
         return None;
@@ -178,12 +185,17 @@ fn select_backpack_use_item(
     snapshot: &Snapshot,
     matches: impl Fn(&wow_state::inventory::ItemTemplateMetadata) -> bool,
 ) -> Option<CombatItemUse> {
-    snapshot
-        .state
-        .inventory
+    let inventory = &snapshot.state.inventory;
+    if !inventory.instances_authoritative {
+        return None;
+    }
+    inventory
         .instances
         .values()
-        .filter(|instance| instance.count > 0 && instance.backpack_slot >= 23)
+        .filter(|instance| {
+            instance.count > 0
+                && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
+        })
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
             matches(metadata).then_some(CombatItemUse {
@@ -206,6 +218,7 @@ mod tests {
         let mut state = AuthoritativeState::default();
         state.session.in_world = true;
         state.session.character_guid = Some(player.0);
+        state.inventory.instances_authoritative = true;
         state.auras.by_entity.insert(player, Default::default());
         state.entities.0.insert(
             player,
@@ -264,6 +277,50 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn consumables_require_live_player_and_current_backpack() {
+        let (mut state, target) = potion_state();
+        let pick = |state: &AuthoritativeState| {
+            select_combat_potion(
+                &Snapshot::from_state(state),
+                target,
+                Some((25, false)),
+                Some((25, true)),
+                true,
+            )
+        };
+        assert!(pick(&state).is_some());
+        state.inventory.instances_authoritative = false;
+        assert!(pick(&state).is_none());
+        state.inventory.instances_authoritative = true;
+        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((0, 100));
+        assert!(pick(&state).is_none());
+        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((15, 100));
+        state
+            .inventory
+            .instances
+            .get_mut(&EntityId(11))
+            .unwrap()
+            .backpack_slot = 39;
+        assert!(pick(&state).is_none());
+    }
+
+    #[test]
+    fn potion_selection_can_restore_mana_when_no_health_potion_is_available() {
+        let (mut state, target) = potion_state();
+        state.inventory.item_metadata.get_mut(&101).unwrap().name = "Mana Potion".into();
+        let pick = |state: &AuthoritativeState| {
+            select_combat_potion(
+                &Snapshot::from_state(state),
+                target,
+                Some((25, false)),
+                Some((25, true)),
+                true,
+            )
+        };
+        assert_eq!(pick(&state).map(|potion| potion.item), Some(101));
     }
 
     #[test]

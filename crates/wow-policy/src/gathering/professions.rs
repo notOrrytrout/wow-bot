@@ -44,7 +44,7 @@ pub fn training_state_safe(state: &Snapshot) -> bool {
 }
 
 pub fn learned(state: &Snapshot, skill: u32) -> bool {
-    state.state.professions.skills.contains_key(&skill)
+    state.state.professions.skill(skill) > 0
 }
 
 /// Return preserved primary lines and fill free slots with gathering-compatible
@@ -585,5 +585,20 @@ mod tests {
             training_decision(&state, trainer, &BTreeMap::new(), Instant::now()),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod learned_tests {
+    use super::*;
+
+    #[test]
+    fn zero_rank_does_not_count_as_a_learned_skill() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.professions.known = true;
+        state.professions.skills.insert(COOKING, (0, 75));
+        let snapshot = Snapshot::from_state(&state);
+        assert!(!learned(&snapshot, COOKING));
+        assert!(missing_skills(&snapshot).unwrap().contains(&COOKING));
     }
 }
