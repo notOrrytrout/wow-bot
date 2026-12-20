@@ -28,6 +28,19 @@ impl Vec3 {
         let dz = f64::from(self.z) - f64::from(other.z);
         (dx * dx + dy * dy + dz * dz).sqrt() as f32
     }
+    /// Limit the full displacement, including elevation changes on slopes.
+    pub fn step_towards(self, target: Self, limit: f32) -> Self {
+        let distance = self.distance(target);
+        if distance <= limit || !distance.is_finite() {
+            return target;
+        }
+        let scale = limit.max(0.0) / distance;
+        Self::new(
+            (target.x - self.x).mul_add(scale, self.x),
+            (target.y - self.y).mul_add(scale, self.y),
+            (target.z - self.z).mul_add(scale, self.z),
+        )
+    }
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }

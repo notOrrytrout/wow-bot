@@ -11,7 +11,6 @@ use super::packet::{
 use crate::framing::{ClientFrame, ServerFrame, upstream_edge::write_server_frame};
 
 pub(super) const SMSG_FORCE_RUN_SPEED_CHANGE_OPCODE: u16 = 0x00E2;
-const CMSG_FORCE_RUN_SPEED_CHANGE_ACK_OPCODE: u32 = 0x00E3;
 
 pub(super) const SMSG_TIME_SYNC_REQ_OPCODE: u16 = 0x0390;
 const CMSG_TIME_SYNC_RESP_OPCODE: u32 = 0x0391;
@@ -1118,28 +1117,70 @@ pub(super) fn parse_force_run_speed_change(body: &[u8]) -> Option<(EntityId, u32
         .then_some((EntityId(guid), move_event, speed))
 }
 
-pub(super) fn encode_force_run_speed_change_ack(
-    guid: EntityId,
-    move_event: u32,
-    speed: f32,
+const ROOT: u32 = 0x0000_0800;
+const MOVING_FLAGS: u32 = 0x04C0_30CF;
+pub(super) const FORCE_ROOT: u32 = 0x00E8;
+pub(super) const FORCE_UNROOT: u32 = 0x00EA;
+
+#[derive(Default)]
+pub(super) struct PlayerMotion {
+    disabled: bool,
+    pub speed: Option<f32>,
+    pub sent: Option<Instant>,
+}
+
+impl PlayerMotion {
+    pub fn blocked(&self, flags: u32) -> bool {
+        self.disabled || flags & ROOT != 0
+    }
+
+    pub fn root_flags(flags: u32, rooted: bool) -> u32 {
+        if rooted {
+            (flags & !MOVING_FLAGS) | ROOT
+        } else {
+            flags & !ROOT
+        }
+    }
+
+    pub fn observe_control(&mut self, body: &[u8], player: Option<EntityId>) {
+        let mut cursor = 0;
+        if let Some(guid) = read_packed_guid(body, &mut cursor)
+            && Some(EntityId(guid)) == player
+            && let [allowed @ (0 | 1)] = &body[cursor..]
+        {
+            self.disabled = *allowed == 0;
+        }
+    }
+
+    pub fn limit(&self, from: Vec3, to: Vec3, now: Instant) -> Vec3 {
+        let elapsed = self.sent.map_or(Duration::from_millis(100), |last| {
+            now.saturating_duration_since(last)
+        });
+        from.step_towards(to, self.speed.unwrap_or(7.0) * elapsed.as_secs_f32())
+    }
+}
+
+pub(super) fn movement_ack(
+    correction: MovementCorrectionExpectation,
+    flags: u32,
     client_time: u32,
     position: WorldPosition,
+    speed: Option<f32>,
 ) -> ClientFrame {
-    let mut body = Vec::with_capacity(42);
-    push_packed_guid(&mut body, guid);
-    body.extend_from_slice(&move_event.to_le_bytes());
-    // MovementInfo with no movement flags, followed by the confirmed speed.
-    body.extend_from_slice(&0_u32.to_le_bytes());
-    body.extend_from_slice(&0_u16.to_le_bytes());
-    body.extend_from_slice(&client_time.to_le_bytes());
-    body.extend_from_slice(&position.point.x.to_le_bytes());
-    body.extend_from_slice(&position.point.y.to_le_bytes());
-    body.extend_from_slice(&position.point.z.to_le_bytes());
-    body.extend_from_slice(&position.orientation.to_le_bytes());
-    body.extend_from_slice(&0.0_f32.to_le_bytes());
-    body.extend_from_slice(&speed.to_le_bytes());
+    let mut body = encode_simple_movement(
+        correction.mover,
+        flags,
+        client_time,
+        position.point,
+        position.orientation,
+    );
+    let guid_len = 1 + body[0].count_ones() as usize;
+    body.splice(guid_len..guid_len, correction.counter.to_le_bytes());
+    if let Some(speed) = speed {
+        body.extend_from_slice(&speed.to_le_bytes());
+    }
     ClientFrame {
-        opcode: CMSG_FORCE_RUN_SPEED_CHANGE_ACK_OPCODE,
+        opcode: correction.ack_opcode,
         body,
     }
 }
@@ -1261,12 +1302,12 @@ const CORRECTION_ACK_OPCODES: &[CorrectionAckOpcode] = &[
         format: CorrectionAckFormat::NoTail,
     },
     CorrectionAckOpcode {
-        request: 0x00E8,
+        request: FORCE_ROOT,
         ack: 0x00E9,
         format: CorrectionAckFormat::NoTail,
     },
     CorrectionAckOpcode {
-        request: 0x00EA,
+        request: FORCE_UNROOT,
         ack: 0x00EB,
         format: CorrectionAckFormat::NoTail,
     },
@@ -1543,8 +1584,7 @@ pub(super) fn validate_player_takeover(
         return Err("movement flags contain contradictory directions");
     }
     const KNOWN_MOVEMENT_FLAGS: u32 = 0x7FFF_FFFF;
-    const ROOT: u32 = 0x0000_0800;
-    const MOVING_FLAGS: u32 = 0x04C0_30CF;
+
     if flags & !KNOWN_MOVEMENT_FLAGS != 0 {
         return Err("movement flags contain an unsupported bit");
     }
@@ -1576,6 +1616,49 @@ pub(super) fn validate_player_takeover(
 #[cfg(test)]
 mod movement_clock_tests {
     use super::*;
+
+    #[test]
+    fn root_and_release_preserve_client_control_and_acknowledge_the_mover() {
+        let mut motion = PlayerMotion::default();
+        let mut flags = 1;
+        let mut request = vec![];
+        push_packed_guid(&mut request, EntityId(3158));
+        request.extend_from_slice(&42u32.to_le_bytes());
+        for opcode in [FORCE_ROOT, FORCE_UNROOT] {
+            let correction = movement_correction_expectation(opcode, &request).unwrap();
+            flags = PlayerMotion::root_flags(flags, opcode == FORCE_ROOT);
+            assert_eq!(flags & 1, 0);
+            assert_eq!(motion.blocked(flags), opcode == FORCE_ROOT);
+            let ack = movement_ack(correction, flags, 12, WorldPosition::default(), None);
+            assert_eq!(
+                validate_movement_correction_ack(ack.opcode, &ack.body, correction),
+                Ok(EntityId(3158))
+            );
+        }
+        motion.observe_control(&[1, 7, 0], Some(EntityId(7)));
+        assert!(motion.blocked(flags));
+    }
+
+    #[test]
+    fn motion_tracks_player_control_and_elapsed_speed() {
+        let now = Instant::now();
+        let mut motion = PlayerMotion {
+            sent: Some(now),
+            speed: Some(5.),
+            ..Default::default()
+        };
+        motion.observe_control(&[1, 7, 0], Some(EntityId(7)));
+        motion.observe_control(&[1, 8, 1], Some(EntityId(7)));
+        assert!(motion.disabled);
+        motion.observe_control(&[1, 7, 1], Some(EntityId(7)));
+        assert!(!motion.disabled);
+        let step = motion.limit(
+            Vec3::default(),
+            Vec3::new(3., 0., 4.),
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(step, Vec3::new(0.3, 0., 0.4));
+    }
 
     #[test]
     fn battleground_commands_use_the_legacy_wotlk_packet_layouts() {

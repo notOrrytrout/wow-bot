@@ -2346,7 +2346,7 @@ async fn configured_world(
                         }
                     }
                 }
-                forward_protocol_observations(&account, &account_name, u32::from(frame.opcode), &frame.body).await;
+                forward_protocol_observations(&account, player_guid, &account_name, u32::from(frame.opcode), &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => {
                         if server_movement_stamp.is_none()
@@ -2572,6 +2572,7 @@ async fn run_headless_world_session(
     let mut object_observer =
         ObjectObservationRuntime::new().context("initialize headless Tentacli object observer")?;
     let mut player_guid = None;
+    let mut motion = PlayerMotion::default();
     let mut canonical_position = None;
     let mut canonical_flags = 0_u32;
     let mut controlled_mover = None;
@@ -2631,9 +2632,8 @@ async fn run_headless_world_session(
                             tracing::warn!(account=%account.config.account_name, source="bot", sequence, session="headless", ownership_generation=generation, current_generation=owner.generation.get(), movement_epoch, current_epoch=owner.movement_epoch.get(), world_generation, current_world_generation=movement_world_generation, owner=?owner.mode, attended_control=?owner.attended_control, reason="stale stamp or sequence", "dropped stale bot movement command before headless routing");
                             continue;
                         }
-                        let command = dispatch.command().clone();
-                        if world_transfer_pending
-                            && matches!(command, GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } | GameplayCommand::StopMovement)
+                        let mut command = dispatch.command().clone();
+                        if world_transfer_pending && is_locomotion(&command)
                         {
                             tracing::debug!(account=%account.config.account_name, ?command, "discarded locomotion command during world transfer");
                             continue;
@@ -2646,6 +2646,16 @@ async fn run_headless_world_session(
                             canonical_position,
                             canonical_flags,
                         );
+                        if controlled_mover.is_none() {
+                            if motion.blocked(canonical_flags) && is_locomotion(&command) {
+                                tracing::debug!("server suspended player movement");
+                                continue;
+                            }
+                            if let GameplayCommand::MoveTo(ref mut to) = command
+                                && let Some(from) = canonical_position {
+                                *to = motion.limit(from.point, *to, std::time::Instant::now());
+                            }
+                        }
                         match encode_gameplay_command(
                             command.clone(),
                             movement_context.mover,
@@ -2683,6 +2693,9 @@ async fn run_headless_world_session(
                                 }
                                 write_client_frame(&mut writer, &mut enc, &frame).await?;
                                 tracing::info!(account=%account.config.account_name, opcode=frame.opcode, "headless bot gameplay packet transmitted");
+                                if movement.is_some() && controlled_mover.is_none() {
+                                    motion.sent = Some(std::time::Instant::now());
+                                }
                                 if let Some((spell, target)) = bot_cast {
                                     tracing::info!(account=%account.config.account_name, opcode=frame.opcode, spell, ?target, "headless bot cast request transmitted");
                                 }
@@ -2780,19 +2793,28 @@ async fn run_headless_world_session(
                     world_transfer_pending = true;
                     tracing::info!(account=%account.config.account_name, "headless world transfer started");
                 }
+                if opcode == 0x0159 {
+                    motion.observe_control(&frame.body,player_guid);
+                }
+                if matches!(opcode, FORCE_ROOT | FORCE_UNROOT)
+                    && let Some(correction) = movement_correction_expectation(opcode,&frame.body)
+                    && Some(correction.mover) == player_guid {
+                    canonical_flags = PlayerMotion::root_flags(canonical_flags, opcode == FORCE_ROOT);
+                    if let Some(position) = canonical_position {
+                        let ack = movement_ack(correction,canonical_flags,movement_clock.next_timestamp(),position,None);
+                        write_client_frame(&mut writer,&mut enc,&ack).await?;
+                        motion.sent = Some(std::time::Instant::now());
+                    }
+                }
                 if opcode == u32::from(SMSG_FORCE_RUN_SPEED_CHANGE_OPCODE)
                     && let Some((mover, move_event, speed)) =
                         parse_force_run_speed_change(&frame.body)
                     && player_guid == Some(mover)
                 {
+                    motion.speed = Some(speed);
                     if let Some(position) = canonical_position {
-                        let ack = encode_force_run_speed_change_ack(
-                            mover,
-                            move_event,
-                            speed,
-                            movement_clock.next_timestamp(),
-                            position,
-                        );
+                        let correction = movement_correction_expectation(opcode,&frame.body).context("invalid speed correction")?;
+                        let ack = movement_ack(correction,canonical_flags,movement_clock.next_timestamp(),position,Some(speed));
                         shared.action_logs.packet(
                             &account.config.account_name,
                             "proxy",
@@ -2801,6 +2823,7 @@ async fn run_headless_world_session(
                             &ack.body,
                         ).await;
                         write_client_frame(&mut writer, &mut enc, &ack).await?;
+                        motion.sent = Some(std::time::Instant::now());
                         tracing::info!(
                             account=%account.config.account_name,
                             speed_yards_per_second=speed,
@@ -3051,9 +3074,19 @@ async fn run_headless_world_session(
                         }
                     }
                 }
-                forward_protocol_observations(&account, &account.config.account_name, opcode, &frame.body).await;
+                forward_protocol_observations(&account, player_guid, &account.config.account_name, opcode, &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
-                    Ok(observations) => for observation in observations {
+                    Ok(observations) => for mut observation in observations {
+                        // Server object updates use server uptime. Progress checks
+                        // compare samples on the headless client's monotonic clock.
+                        if let ProtocolObservation::PlayerPosition { position, flags, client_time, .. } = &mut observation {
+                            *client_time = movement_clock.current_timestamp();
+                            canonical_position = Some(*position);
+                            canonical_flags = *flags;
+                        }
+                        if let ProtocolObservation::RunSpeedChanged { yards_per_second } = &observation {
+                            motion.speed = Some(*yards_per_second);
+                        }
                         if let ProtocolObservation::ControlledMover { mover, position, flags } = &observation {
                             controlled_mover = *mover;
                             controlled_position = *position;
@@ -3164,6 +3197,15 @@ fn log_bot_cast_progress(
         event,
         "authoritative spell cast progress"
     );
+}
+
+fn is_locomotion(command: &GameplayCommand) -> bool {
+    matches!(
+        command,
+        GameplayCommand::MoveTo(_)
+            | GameplayCommand::FaceDirection { .. }
+            | GameplayCommand::StopMovement
+    )
 }
 
 fn should_publish_movement_prediction(command: &GameplayCommand) -> bool {
@@ -3428,12 +3470,14 @@ fn parse_headless_pong(body: &[u8]) -> Option<u32> {
 
 async fn forward_protocol_observations(
     account: &AccountRuntime,
+    player: Option<EntityId>,
     account_name: &str,
     opcode: u32,
     body: &[u8],
 ) {
     if opcode == u32::from(SMSG_FORCE_RUN_SPEED_CHANGE_OPCODE)
-        && let Some((_, _, yards_per_second)) = parse_force_run_speed_change(body)
+        && let Some((mover, _, yards_per_second)) = parse_force_run_speed_change(body)
+        && Some(mover) == player
     {
         tracing::info!(
             account = account_name,

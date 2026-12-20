@@ -67,11 +67,21 @@ pub struct MovementStep {
 #[derive(Clone, Debug)]
 struct RouteCursor {
     revision: u64,
+    last_position: Vec3,
     map: u32,
     destination: Vec3,
     points: Vec<Vec3>,
     surfaces: Vec<Option<RouteSurface>>,
     index: usize,
+}
+
+impl RouteCursor {
+    fn matches(&self, current: WorldPosition, destination: Vec3) -> bool {
+        self.map == current.map
+            && self.destination.distance(destination) <= ROUTE_DESTINATION_EPSILON
+            && self.index < self.points.len()
+            && self.last_position.distance(current.point) <= ROUTE_LOOKAHEAD_DISTANCE
+    }
 }
 
 /// A route computed off the lane thread and ready for installation.
@@ -233,12 +243,12 @@ impl MovementController {
         *lock_recover(&self.geometry) = None;
     }
 
-    pub fn route_is_ready(&self, map: u32, destination: Vec3) -> bool {
-        lock_recover(&self.route).as_ref().is_some_and(|route| {
-            route.map == map
-                && route.destination.distance(destination) <= ROUTE_DESTINATION_EPSILON
-                && route.index < route.points.len()
-        })
+    // A summon can move the player within the same map. Never follow the
+    // old corridor from the new position, even when the goal is unchanged.
+    pub fn route_is_ready(&self, current: WorldPosition, destination: Vec3) -> bool {
+        lock_recover(&self.route)
+            .as_ref()
+            .is_some_and(|route| route.matches(current, destination))
     }
 
     pub fn has_navigation_data(&self) -> bool {
@@ -459,6 +469,7 @@ impl MovementController {
                 .route_revision
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1),
+            last_position: current,
             map: plan.map,
             destination: plan.destination,
             points: plan.points,
@@ -679,6 +690,7 @@ impl MovementController {
             return Err(NavigationError::FloorDiscontinuity);
         }
         step.next.z = height;
+        step.next = current.point.step_towards(step.next, self.maximum_step);
         Ok(())
     }
 
@@ -688,14 +700,7 @@ impl MovementController {
         current: WorldPosition,
         destination: Vec3,
     ) -> Result<(Vec3, usize), NavigationError> {
-        let needs_route = {
-            let guard = lock_recover(&self.route);
-            guard.as_ref().is_none_or(|route| {
-                route.map != current.map
-                    || route.destination.distance(destination) > ROUTE_DESTINATION_EPSILON
-                    || route.index >= route.points.len()
-            })
-        };
+        let needs_route = !self.route_is_ready(current, destination);
         if needs_route {
             let points = navigation.route(
                 current.map,
@@ -718,6 +723,7 @@ impl MovementController {
                     .route_revision
                     .fetch_add(1, Ordering::Relaxed)
                     .wrapping_add(1),
+                last_position: current.point,
                 map: current.map,
                 destination,
                 points,
@@ -743,6 +749,7 @@ impl MovementController {
         let Some(route) = guard.as_mut() else {
             return;
         };
+        route.last_position = current;
         while route.index + 1 < route.points.len() {
             let point = route.points[route.index];
             if current.distance(point) <= INTERMEDIATE_WAYPOINT_RANGE {
@@ -938,6 +945,15 @@ mod tests {
             .collect();
         let plan = planned_route(1, destination, points, vec![None; 140]).unwrap();
         controller.install_route(plan.clone(), origin);
+
+        let mut player = WorldPosition {
+            map: 1,
+            point: origin,
+            orientation: 0.,
+        };
+        assert!(controller.route_is_ready(player, destination));
+        player.point = Vec3::new(365., -311., 33.);
+        assert!(!controller.route_is_ready(player, destination));
 
         let snapshot = controller.route_snapshot().unwrap();
         assert_eq!(snapshot["revision"], 1);

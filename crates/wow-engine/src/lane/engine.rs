@@ -4830,7 +4830,7 @@ impl LaneEngine {
         if locomotion == wow_navigation::LocomotionMode::Ground
             && let Some(controller) = self.movement_controller.clone()
             && controller.has_navigation_data()
-            && !controller.route_is_ready(player.map, movement.destination.point)
+            && !controller.route_is_ready(player, movement.destination.point)
         {
             if let Some(job) = self.route_job.as_mut() {
                 let is_current = job.token
@@ -5015,7 +5015,7 @@ impl LaneEngine {
             // A completed job may have installed the route on this tick.
             // Do not submit a duplicate job that outlives its movement.
             if self.route_job.is_some()
-                || controller.route_is_ready(player.map, movement.destination.point)
+                || controller.route_is_ready(player, movement.destination.point)
             {
                 self.pending_movement = Some(movement);
                 return true;
@@ -7973,7 +7973,7 @@ fn movement_step_distance(run_speed: f32, last_step: Option<Instant>, now: Insta
     let elapsed = last_step
         .map(|at| now.saturating_duration_since(at))
         .unwrap_or(MOVEMENT_STEP_INTERVAL)
-        .clamp(MOVEMENT_STEP_INTERVAL, Duration::from_millis(250));
+        .min(Duration::from_millis(250));
     run_speed * elapsed.as_secs_f32()
 }
 
@@ -10362,6 +10362,10 @@ mod tests {
     #[test]
     fn movement_step_uses_elapsed_packet_time_with_a_bounded_gap() {
         let now = Instant::now();
+        assert!(
+            (movement_step_distance(7.0, Some(now - Duration::from_millis(95)), now) - 0.665).abs()
+                < 0.001
+        );
         assert!((movement_step_distance(7.0, None, now) - 0.7).abs() < 0.001);
         assert!(
             (movement_step_distance(7.0, Some(now - Duration::from_millis(200)), now) - 1.4).abs()
