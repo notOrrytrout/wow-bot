@@ -203,6 +203,12 @@ impl LaneEngine {
         let escaping = active == Some(MovementPurpose::Escape);
         let mode = if target.is_none() && protected {
             "recover"
+        } else if !escaping
+            && encounter.decision == "flee"
+            && encounter.player > 0
+            && (encounter.escape_routes.is_empty() || self.movement_controller.is_none())
+        {
+            "defend_no_exit"
         } else if target.is_some() && (escaping || encounter.decision == "flee" || protected) {
             "flee"
         } else {
@@ -220,7 +226,24 @@ impl LaneEngine {
             );
         }
         if mode == "flee" && escaping {
-            return true;
+            let redirect = snapshot
+                .state
+                .control
+                .active_position(snapshot.state.position.player)
+                .zip(self.pending_movement.as_ref())
+                .is_some_and(|(from, m)| {
+                    self.safety
+                        .encounter
+                        .redirect(from.point, m.destination.point)
+                });
+            if !redirect || self.safety.escape_retry.is_some_and(|t| now < t) {
+                return true;
+            }
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "combat_escape_redirect",
+                self.safety.status(),
+            );
         }
         if escaping
             || active == Some(MovementPurpose::CorpseRun)

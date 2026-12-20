@@ -23,6 +23,7 @@ use wow_domain::{EntityId, WorldPosition};
 use wow_state::{ProtocolObservation, capabilities::TalentRank};
 
 use crate::objects::object_to_entity;
+mod motion;
 
 const SMSG_TALENTS_INFO: u16 = 0x04c0;
 const SMSG_PET_SPELLS: u16 = 0x0179;
@@ -114,6 +115,7 @@ type QuestSlots = BTreeMap<usize, (u32, bool, Vec<u32>)>;
 pub struct ObjectObservationRuntime {
     processor: ObjectProcessor,
     context: Arc<RwLock<CtxMap>>,
+    motion: BTreeMap<EntityId, motion::Motion>,
     known: BTreeMap<EntityId, wow_state::entities::EntityState>,
     known_quest_slots: QuestSlots,
     known_inventory: BTreeMap<u32, u32>,
@@ -149,6 +151,7 @@ impl ObjectObservationRuntime {
         Ok(Self {
             processor,
             context,
+            motion: BTreeMap::new(),
             known: BTreeMap::new(),
             known_quest_slots: BTreeMap::new(),
             known_inventory: BTreeMap::new(),
@@ -210,6 +213,7 @@ impl ObjectObservationRuntime {
 
     fn reset_world_objects(&mut self) -> Result<()> {
         (self.processor, self.context) = new_processor_context()?;
+        self.motion.clear();
         self.known.clear();
         self.known_inventory.clear();
         self.known_inventory_instances.clear();
@@ -259,6 +263,16 @@ impl ObjectObservationRuntime {
 
     pub async fn observe(&mut self, opcode: u16, body: &[u8]) -> Result<Vec<ProtocolObservation>> {
         let mut observations = Vec::new();
+        if opcode == 0x00dd
+            && let Some((id, movement)) = motion::parse(body)
+            && self
+                .known
+                .get(&id)
+                .is_some_and(|e| e.kind == wow_state::entities::EntityKind::Unit)
+            && Some(id) != self.known_controlled_mover
+        {
+            self.motion.insert(id, movement);
+        }
         if opcode == SMSG_BATTLEFIELD_STATUS
             && let Some(queue) = parse_battleground_status(body)
         {
@@ -384,7 +398,15 @@ impl ObjectObservationRuntime {
                     self.known_equipment_condition = Some(equipment_condition);
                 }
                 for object in map.values() {
-                    let entity = object_to_entity(object, names, self.map_id);
+                    let mut entity = object_to_entity(object, names, self.map_id);
+                    if let Some(movement) = self.motion.get_mut(&entity.id) {
+                        if entity.is_dead()
+                            || Some(entity.id) == controlled_mover
+                            || !movement.apply(&mut entity.position, self.map_id)
+                        {
+                            self.motion.remove(&entity.id);
+                        }
+                    }
                     if self.player_guid == Some(entity.id)
                         && self.known.get(&entity.id).is_none_or(|previous| {
                             previous.power_type != entity.power_type
@@ -570,6 +592,7 @@ impl ObjectObservationRuntime {
         {
             observations.push(ProtocolObservation::EntityRemoved { entity: removed });
         }
+        self.motion.retain(|id, _| current.contains_key(id));
         self.known = current;
         Ok(observations)
     }

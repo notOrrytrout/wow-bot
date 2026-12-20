@@ -23,7 +23,31 @@ pub struct Threat {
     pub target: EntityId,
     pub victim: &'static str,
     pub distance: Option<f32>,
+    pub position: Option<Vec3>,
 }
+impl Encounter {
+    /// Compare equal travel distances so a nearly finished escape does not
+    /// continually restart just because the next endpoint is farther away.
+    pub fn redirect(&self, from: Vec3, destination: Vec3) -> bool {
+        let Some(&best) = self.escape_routes.first() else {
+            return false;
+        };
+        let horizon = from.distance(destination).min(from.distance(best)).min(16.);
+        if horizon < 4. {
+            return false;
+        }
+        let risk = |end| {
+            let next = from.step_towards(end, horizon);
+            self.attackers
+                .iter()
+                .filter_map(|a| a.position)
+                .map(|p| (40. - p.distance(next)).max(0.))
+                .sum::<f32>()
+        };
+        crate::risk::routing::should_replace(risk(destination), risk(best), 8., false)
+    }
+}
+
 fn fraction(pair: Option<(u32, u32)>) -> Option<f32> {
     pair.filter(|(_, max)| *max > 0)
         .map(|(n, max)| n.min(max) as f32 / max as f32)
@@ -86,6 +110,7 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
             target,
             victim,
             distance,
+            position: e.position.map(|p| p.point),
         });
         if let Some(pos) = e.position {
             danger.push(pos.point);
@@ -174,18 +199,24 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
             if !crate::risk::routing::should_replace(initial, score(end), 15., false) {
                 continue;
             }
-            let exposed = bystanders.iter().any(|q| {
-                q.distance(start) > 18.
-                    && (1..=4)
-                        .any(|i| start.step_towards(end, i as f32 * radius / 4.).distance(*q) < 18.)
-            });
-            if !exposed {
-                routes.push((score(end), end));
+            let exposed = bystanders
+                .iter()
+                .copied()
+                .filter(|q| {
+                    q.distance(start) > 18.
+                        && (1..=4).any(|i| {
+                            start.step_towards(end, i as f32 * radius / 4.).distance(*q) < 18.
+                        })
+                })
+                .count();
+            // Prefer clear paths. In a pack, keep exits that still reduce total danger.
+            if exposed == 0 || out.player >= 2 {
+                routes.push((exposed, score(end), end));
             }
         }
     }
-    routes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    out.escape_routes = routes.into_iter().map(|(_, p)| p).collect();
+    routes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    out.escape_routes = routes.into_iter().map(|(_, _, p)| p).collect();
     out
 }
 
@@ -238,6 +269,42 @@ mod tests {
                 .iter()
                 .any(|p| p.distance(Vec3::new(0., 0., 0.)) < 17.)
         );
+    }
+    #[test]
+    fn moving_pack_invalidates_active_escape() {
+        let mut s = pack(5, 7);
+        let origin = Vec3::new(0., 0., 0.);
+        let goal = assess(&s, &[], false).escape_routes[0];
+        assert!(!assess(&s, &[], false).redirect(origin, goal));
+        for e in s.state.entities.0.values_mut() {
+            if let Some(p) = e.position.as_mut() {
+                p.point = Vec3::new(-10., 0., 0.);
+            }
+        }
+        let moved = assess(&s, &[], false);
+        assert!(moved.redirect(origin, goal));
+        assert!(!moved.redirect(origin, Vec3::new(-2., 0., 0.)));
+    }
+    #[test]
+    fn surrounded_player_keeps_lower_risk_exits() {
+        let mut s = pack(5, 7);
+        for (i, point) in ring(Vec3::new(0., 0., 0.), 20.).enumerate() {
+            let id = EntityId(100 + i as u64);
+            s.state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind: EntityKind::Unit,
+                    hostile: true,
+                    position: Some(wow_domain::WorldPosition {
+                        point,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(!assess(&s, &[], false).escape_routes.is_empty());
     }
     #[test]
     fn healthy_caster_assists_companion_against_one_stronger_enemy() {
