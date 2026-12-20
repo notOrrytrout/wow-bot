@@ -1,6 +1,6 @@
 //! Adapted from ref-wow-bot-old's encounter power assessment and escape search.
 use serde::Serialize;
-use wow_domain::{EntityId, Vec3, WorldPosition};
+use wow_domain::{EntityId, GameplayCommand, Vec3, WorldPosition};
 use wow_state::{Snapshot, entities::EntityKind};
 
 #[derive(Debug, Serialize, Default)]
@@ -31,6 +31,122 @@ pub struct Threat {
 /// used to select escape destinations.
 pub fn escape_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> bool {
     crate::risk::routing::route_avoids_threats(start, points, danger, 18., 3.)
+}
+
+const CASTER_REPOSITION_DISTANCE: f32 = 6.;
+const CASTER_THREAT_MAX_RANGE: f32 = 7.;
+const TACTICAL_MAX_ROUTE: f32 = 12.;
+const TACTICAL_MAX_ELEVATION: f32 = 2.;
+
+/// A narrow reposition is optional. New pressure or an active cast always
+/// returns control to the existing defense/retreat path.
+pub fn caster_reposition_context<'a>(
+    snapshot: &Snapshot,
+    encounter: &'a Encounter,
+) -> Option<(WorldPosition, &'a Threat)> {
+    let state = &snapshot.state;
+    let player = state.session.character_guid.map(EntityId)?;
+    let position = state.position.player?;
+    let [threat] = encounter.attackers.as_slice() else {
+        return None;
+    };
+    let enemy = threat.position?;
+    if encounter.reason != "defend"
+        || encounter.player != 1
+        || threat.target != player
+        || !matches!(state.capabilities.class_id, Some(5 | 8 | 9))
+        || encounter.health.is_none_or(|health| health < 0.55)
+        || encounter.mana.is_none_or(|mana| mana < 0.35)
+        || state.control.mover.is_some()
+        || wow_navigation::LocomotionMode::Ground.blocks_ground_steps(state.position.flags)
+        || state.transport.attached == Some(true)
+        || !position.point.is_finite()
+        || !position.orientation.is_finite()
+        || (position.point.z - enemy.z).abs() > TACTICAL_MAX_ELEVATION
+        || crate::group::state::online_members_except(snapshot, Some(player))
+            .next()
+            .is_some()
+    {
+        return None;
+    }
+    let now = wow_domain::time::Millis::wall_clock_now().0;
+    if [player, threat.id].into_iter().any(|entity| {
+        state
+            .active_casts
+            .get(&entity)
+            .is_some_and(|cast| cast.ends_at_ms > now)
+    }) {
+        return None;
+    }
+    Some((position, threat))
+}
+
+/// Propose only a short move directly away from the one confirmed attacker,
+/// retaining the selected spell's supported casting envelope.
+pub fn caster_reposition_destination(
+    snapshot: &Snapshot,
+    encounter: &Encounter,
+    command: &GameplayCommand,
+) -> Option<WorldPosition> {
+    let (position, threat) = caster_reposition_context(snapshot, encounter)?;
+    let GameplayCommand::Cast {
+        spell,
+        target: Some(target),
+    } = command
+    else {
+        return None;
+    };
+    if threat.id != *target || snapshot.state.position.moving {
+        return None;
+    }
+    let metadata = crate::combat::spells::metadata(*spell)?;
+    if !metadata.attack_spell
+        || metadata.damage_over_time
+        || !metadata.cast_time_ms.is_some_and(|time| time > 0)
+    {
+        return None;
+    }
+    let (minimum, maximum) = crate::combat::spells::range_for(*spell, true)?;
+    let distance = threat.distance?;
+    if distance < minimum.max(1.)
+        || distance > CASTER_THREAT_MAX_RANGE
+        || distance + CASTER_REPOSITION_DISTANCE + TACTICAL_MAX_ELEVATION > maximum
+    {
+        return None;
+    }
+    let enemy = threat.position?;
+    let dx = position.point.x - enemy.x;
+    let dy = position.point.y - enemy.y;
+    let horizontal = dx.hypot(dy);
+    if !horizontal.is_finite() || horizontal < 1. {
+        return None;
+    }
+    let candidate = Vec3::new(
+        position.point.x + dx / horizontal * CASTER_REPOSITION_DISTANCE,
+        position.point.y + dy / horizontal * CASTER_REPOSITION_DISTANCE,
+        position.point.z,
+    );
+    tactical_route_is_safe(position.point, &[candidate], &encounter.escape_danger).then_some(
+        WorldPosition {
+            point: candidate,
+            ..position
+        },
+    )
+}
+
+/// Use the shared route clearance machinery, but do not permit an optional
+/// maneuver to approach an existing threat or make a large detour.
+pub fn tactical_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> bool {
+    points
+        .iter()
+        .all(|p| (p.z - start.z).abs() <= TACTICAL_MAX_ELEVATION)
+        && std::iter::once(start)
+            .chain(points.iter().copied())
+            .zip(points.iter().copied())
+            .map(|(from, to)| from.distance(to))
+            .sum::<f32>()
+            <= TACTICAL_MAX_ROUTE
+        && crate::risk::routing::route_avoids_threats(start, points, danger, 18., 0.1)
 }
 
 impl Encounter {
@@ -295,6 +411,61 @@ mod tests {
         }
         Snapshot::from_state(&s)
     }
+    #[test]
+    fn close_solo_caster_repositions_away_from_one_confirmed_attacker() {
+        let mut snapshot = pack(1, 7);
+        let player = snapshot.state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power_type = Some(0);
+        player.power = Some((90, 100));
+        snapshot.state.capabilities.spells.insert(686);
+        let cast = GameplayCommand::Cast {
+            spell: 686,
+            target: Some(EntityId(2)),
+        };
+        let evaluate = |snapshot: &Snapshot, command: &GameplayCommand| {
+            caster_reposition_destination(snapshot, &assess(snapshot, |_, _| false, false), command)
+        };
+        let goal =
+            evaluate(&snapshot, &cast).expect("a safe small move precedes the selected cast");
+        assert_eq!(goal.point, Vec3::new(-6., 0., 0.));
+
+        assert!(evaluate(&snapshot, &GameplayCommand::Attack(EntityId(2))).is_none());
+        snapshot
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .target = None;
+        assert!(
+            evaluate(&snapshot, &cast).is_none(),
+            "no pre-pull reposition"
+        );
+    }
+
+    #[test]
+    fn tactical_routes_refuse_detours_floor_changes_and_new_hostiles() {
+        let start = Vec3::default();
+        let end = Vec3::new(-6., 0., 0.);
+        let attacker = Vec3::new(3., 0., 0.);
+        assert!(tactical_route_is_safe(start, &[end], &[attacker]));
+        assert!(!tactical_route_is_safe(
+            start,
+            &[end],
+            &[attacker, Vec3::new(-20., 0., 0.)]
+        ));
+        assert!(!tactical_route_is_safe(
+            start,
+            &[Vec3::new(-6., 0., 3.)],
+            &[attacker]
+        ));
+        assert!(!tactical_route_is_safe(
+            start,
+            &[Vec3::new(0., 8., 0.), end],
+            &[attacker]
+        ));
+    }
+
     #[test]
     fn solo_caster_and_level_pressure() {
         assert_eq!(

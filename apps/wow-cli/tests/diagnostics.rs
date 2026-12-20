@@ -758,3 +758,21 @@ fn restoration_capabilities_distinguish_inspection_from_unsupported_operations()
         assert!(unsupported.contains(&json!(capability)));
     }
 }
+
+#[test]
+fn capabilities_do_not_claim_a_live_model_provider_for_the_deterministic_worker() {
+    let fixture = Fixture::new();
+    let response = success(
+        fixture
+            .cli()
+            .args(["capabilities", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        response["model_execution"],
+        json!({"worker_policy":"deterministic","live_provider":false})
+    );
+    assert_eq!(response["offline_model_action_preview"], true);
+    assert_eq!(response["offline_model_action_runner"], true);
+}

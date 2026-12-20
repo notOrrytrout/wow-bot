@@ -13,6 +13,8 @@ use std::{
 use tokio::sync::Semaphore;
 use wow_domain::{Vec3, WorldPosition};
 
+const MOVEMENTFLAG_FALLING: u32 = 0x0000_1000;
+const MOVEMENTFLAG_FALLING_FAR: u32 = 0x0000_2000;
 const MOVEMENTFLAG_DISABLE_GRAVITY: u32 = 0x0000_0400;
 const MOVEMENTFLAG_CAN_FLY: u32 = 0x0100_0000;
 const MOVEMENTFLAG_FLYING: u32 = 0x0200_0000;
@@ -46,6 +48,12 @@ pub enum VerticalAuthority {
 }
 
 impl LocomotionMode {
+    /// Falling observations do not authorize a ground step. Explicit
+    /// controlled flight remains subject to its separate 3D locomotion.
+    pub fn blocks_ground_steps(self, flags: u32) -> bool {
+        self == Self::Ground && flags & (MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) != 0
+    }
+
     pub fn from_server_flags(controlled_mover: bool, flags: u32) -> Self {
         if controlled_mover
             && flags & (MOVEMENTFLAG_DISABLE_GRAVITY | MOVEMENTFLAG_CAN_FLY | MOVEMENTFLAG_FLYING)

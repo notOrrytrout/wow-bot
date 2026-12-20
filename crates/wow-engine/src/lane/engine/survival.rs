@@ -114,6 +114,35 @@ impl DeathRisks {
     }
 }
 
+const TACTICAL_REPOSITION_BUDGET: Duration = Duration::from_secs(2);
+const TACTICAL_ENCOUNTER_QUIET: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct CasterEngagement {
+    tried: bool,
+    quiet_since: Option<Instant>,
+    active: Option<(EntityId, Instant)>,
+}
+
+impl CasterEngagement {
+    fn observe(&mut self, engaged: bool, now: Instant) {
+        if engaged {
+            if self.quiet_since.take().is_some_and(|since| {
+                now.saturating_duration_since(since) >= TACTICAL_ENCOUNTER_QUIET
+            }) {
+                self.tried = false;
+            }
+        } else {
+            self.quiet_since.get_or_insert(now);
+        }
+    }
+
+    fn begin(&mut self, target: EntityId, now: Instant) {
+        self.tried = true;
+        self.active = Some((target, now + TACTICAL_REPOSITION_BUDGET));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
@@ -128,6 +157,7 @@ pub(super) struct Safety {
     escape_retry: Option<Instant>,
     escape_failures: EscapeFailures,
     death_risks: DeathRisks,
+    caster_engagement: CasterEngagement,
     mode: &'static str,
     last_event: Option<(&'static str, Option<EntityId>, usize, usize)>,
 }
@@ -155,8 +185,11 @@ impl MovementPurpose {
     pub(super) fn recovery(self) -> bool {
         matches!(
             self,
-            Self::SurvivalApproach | Self::CorpseRun | Self::Escape
+            Self::SurvivalApproach | Self::CorpseRun | Self::Escape | Self::TacticalReposition
         )
+    }
+    pub(super) fn checks_combat_route_risk(self) -> bool {
+        matches!(self, Self::Escape | Self::TacticalReposition)
     }
 }
 
@@ -199,6 +232,7 @@ impl Safety {
                 if !previous.is_some_and(PlayerLifeStatus::requires_recovery) {
                     self.encounter = Encounter::default();
                     self.escape_failures = EscapeFailures::default();
+                    self.caster_engagement = CasterEngagement::default();
                     self.release = Retry::default();
                     self.query = Retry::default();
                     self.reset_route();
@@ -275,6 +309,89 @@ impl Safety {
 }
 
 impl LaneEngine {
+    pub(super) fn try_caster_reposition(
+        &mut self,
+        snapshot: &Snapshot,
+        target: EntityId,
+        command: &GameplayCommand,
+    ) -> bool {
+        let now = Instant::now();
+        if self.safety.caster_engagement.tried
+            || self.pending_movement.is_some()
+            || self.pending_facing.is_some()
+            || self.pending_dismount.is_some()
+            || self.observed_mounted() == Some(true)
+            || !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self
+                .movement_controller
+                .as_ref()
+                .is_none_or(|controller| !controller.has_navigation_data())
+        {
+            return false;
+        }
+        let Some(destination) = wow_policy::combat::survival::caster_reposition_destination(
+            snapshot,
+            &self.safety.encounter,
+            command,
+        ) else {
+            return false;
+        };
+        self.safety.caster_engagement.begin(target, now);
+        let work = self.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination,
+        });
+        self.queue_world_movement(
+            destination,
+            1.,
+            None,
+            PlanOrigin::Recovery,
+            work,
+            MovementPurpose::TacticalReposition,
+        );
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "combat_tactical_reposition",
+            json!({"target": target, "destination": destination, "budget_ms": TACTICAL_REPOSITION_BUDGET.as_millis()}),
+        );
+        true
+    }
+
+    fn tactical_still_viable(
+        &self,
+        snapshot: &Snapshot,
+        encounter: &Encounter,
+        now: Instant,
+    ) -> bool {
+        self.safety
+            .caster_engagement
+            .active
+            .is_some_and(|(target, deadline)| {
+                now < deadline
+                    && wow_policy::combat::survival::caster_reposition_context(snapshot, encounter)
+                        .is_some_and(|(_, threat)| threat.id == target)
+            })
+    }
+
+    pub(super) fn refresh_tactical_reposition(&mut self) -> bool {
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let now = Instant::now();
+        let player = snapshot.state.session.character_guid.map(EntityId);
+        let encounter = assess(
+            &snapshot,
+            |entry, at| self.safety.death_risks.matches(player, entry, at, now),
+            self.safety
+                .protection
+                .is_some_and(|deadline| now < deadline),
+        );
+        if !self.tactical_still_viable(&snapshot, &encounter, now) {
+            return false;
+        }
+        self.safety.encounter.escape_danger = encounter.escape_danger;
+        true
+    }
+
     pub(super) fn record_failed_escape_exit(&mut self, destination: WorldPosition) {
         self.safety
             .escape_failures
@@ -415,6 +532,9 @@ impl LaneEngine {
             encounter.decision
         };
         let event = (mode, target, encounter.player, encounter.companions);
+        self.safety.caster_engagement.observe(target.is_some(), now);
+        let tactical = active == Some(MovementPurpose::TacticalReposition);
+        let keep_tactical = tactical && self.tactical_still_viable(snapshot, &encounter, now);
         self.safety.encounter = encounter;
         self.safety.mode = mode;
         if self.safety.last_event != Some(event) {
@@ -425,6 +545,14 @@ impl LaneEngine {
                 self.safety.status(),
             );
         }
+        if keep_tactical {
+            return true;
+        }
+        if tactical {
+            self.stop_active_movement_for_handoff("tactical reposition yielded to defense")
+                .await;
+        }
+        self.safety.caster_engagement.active = None;
         if mode == "flee" && escaping {
             let redirect = snapshot
                 .state
@@ -485,6 +613,25 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch() {
+        let now = Instant::now();
+        let mut engagement = CasterEngagement::default();
+        engagement.begin(EntityId(1), now);
+        assert_eq!(
+            engagement.active,
+            Some((EntityId(1), now + TACTICAL_REPOSITION_BUDGET))
+        );
+        engagement.observe(true, now + Duration::from_secs(8));
+        assert!(engagement.tried);
+        engagement.observe(false, now + Duration::from_secs(9));
+        engagement.observe(true, now + Duration::from_secs(10));
+        assert!(engagement.tried, "brief loss of sight cannot rearm a move");
+        engagement.observe(false, now + Duration::from_secs(11));
+        engagement.observe(true, now + Duration::from_secs(16));
+        assert!(!engagement.tried);
+    }
+
     #[test]
     fn repeated_death_risk_expires_and_remains_scoped_to_character_and_area() {
         let mut risks = DeathRisks::default();

@@ -19,10 +19,18 @@ use wow_policy::questing::{
 };
 use wow_state::{ProtocolObservation, Snapshot, reduce};
 
+mod battleground_escort;
 mod debug_action;
 mod local_search;
 mod taming;
 use debug_action::PendingDebugAction;
+
+#[derive(Clone, Copy, Debug)]
+struct AirborneGroundHold {
+    mover: Option<EntityId>,
+    map: u32,
+    observed_revision: Option<StateRevision>,
+}
 
 #[derive(Clone, Debug)]
 struct PendingMovement {
@@ -45,6 +53,8 @@ struct PendingMovement {
     last_progress_log: Option<Instant>,
     progress_source: Option<&'static str>,
     progress_revision: Option<StateRevision>,
+    progress_flags: u32,
+    airborne_hold: Option<AirborneGroundHold>,
     last_player_client_time: Option<u32>,
     last_position_update_at: Instant,
     route_failures: u8,
@@ -200,9 +210,11 @@ struct PendingTravelPreparation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MovementPurpose {
     SearchArea,
+    BattlegroundEscort(EntityId),
     LocalExploration,
     ApproachGroundedTarget,
     SurvivalApproach,
+    TacticalReposition,
     Escape,
     CorpseRun,
     RepairVendor,
@@ -529,6 +541,7 @@ pub struct LaneEngine {
     last_maintenance_tick: Option<Instant>,
     last_maintenance_status: Option<String>,
     post_combat_loot: Option<(EntityId, Instant, Option<wow_state::entities::EntityState>)>,
+    last_battleground_escort: Option<(EntityId, WorldPosition)>,
     battleground_status_retry_after: Option<Instant>,
     battleground_status_requested_at: Option<Instant>,
     battleground_queue_retry_after: Option<Instant>,
@@ -639,6 +652,7 @@ impl LaneEngine {
             last_maintenance_tick: None,
             last_maintenance_status: None,
             post_combat_loot: None,
+            last_battleground_escort: None,
             battleground_status_retry_after: None,
             battleground_status_requested_at: None,
             battleground_queue_retry_after: None,
@@ -1407,15 +1421,16 @@ impl LaneEngine {
                     ProtocolObservation::PlayerPosition {
                         position,
                         client_time,
+                        flags,
                         ..
                     } if self.state.authoritative.control.mover.is_none() => {
-                        Some(("player", *position, Some(*client_time), None))
+                        Some(("player", *position, Some(*client_time), None, *flags))
                     }
                     ProtocolObservation::ControlledMover {
                         mover,
                         position: Some(position),
-                        ..
-                    } => Some(("controlled_mover", *position, None, *mover)),
+                        flags,
+                    } => Some(("controlled_mover", *position, None, *mover, *flags)),
                     _ => None,
                 };
                 let owned_kill = match &o {
@@ -1588,7 +1603,7 @@ impl LaneEngine {
                         entity.position = Some(position);
                     }
                 }
-                if let Some((source, position, client_time, mover)) = movement_position {
+                if let Some((source, position, client_time, mover, flags)) = movement_position {
                     let source_is_active = match source {
                         "player" => self.state.authoritative.control.mover.is_none(),
                         _ => self.state.authoritative.control.mover == mover,
@@ -1598,6 +1613,7 @@ impl LaneEngine {
                             source,
                             position,
                             client_time,
+                            flags,
                             delta.revision,
                         );
                     }
@@ -2555,6 +2571,7 @@ impl LaneEngine {
     }
 
     fn reset_battleground_timers(&mut self) {
+        self.last_battleground_escort = None;
         self.battleground_status_retry_after = None;
         self.battleground_status_requested_at = None;
         self.battleground_queue_retry_after = None;
@@ -2727,9 +2744,16 @@ impl LaneEngine {
         let Some(target) =
             wow_policy::battleground::combat::select_hostile_player_target(&snapshot)
         else {
-            self.waiting("battleground match is active; waiting for an observed hostile player on this battleground map".into());
+            if self.escorting_battleground_carrier() || self.queue_battleground_escort(&snapshot) {
+                return true;
+            }
+            self.waiting("battleground match is active; waiting for an observed hostile player or eligible flag escort".into());
             return true;
         };
+        if self.escorting_battleground_carrier() {
+            self.stop_active_movement_for_handoff("battleground combat preempts flag escort")
+                .await;
+        }
         let selected = match wow_policy::combat::selector::select_action(&snapshot, target) {
             Ok(selected) => selected,
             Err(reason) => {
@@ -4379,6 +4403,8 @@ impl LaneEngine {
             last_progress_log: None,
             progress_source: initial_source,
             progress_revision: initial_position.map(|_| self.state.authoritative.revision),
+            progress_flags: self.active_movement_flags(),
+            airborne_hold: None,
             last_player_client_time: initial_position
                 .map(|_| self.state.authoritative.position.client_time),
             last_position_update_at: now,
@@ -4568,11 +4594,20 @@ impl LaneEngine {
         }
     }
 
+    fn active_movement_flags(&self) -> u32 {
+        if self.state.authoritative.control.mover.is_some() {
+            self.state.authoritative.control.movement_flags
+        } else {
+            self.state.authoritative.position.flags
+        }
+    }
+
     fn observe_movement_position(
         &mut self,
         source: &'static str,
         position: WorldPosition,
         client_time: Option<u32>,
+        flags: u32,
         revision: StateRevision,
     ) {
         let Some(movement) = self.pending_movement.as_mut() else {
@@ -4605,6 +4640,7 @@ impl LaneEngine {
         }
         movement.progress_source = Some(source);
         movement.progress_revision = Some(revision);
+        movement.progress_flags = flags;
     }
 
     async fn tick_movement(&mut self) -> bool {
@@ -4612,6 +4648,11 @@ impl LaneEngine {
             return true;
         }
         if let Some(active) = self.pending_movement.as_ref() {
+            if !self.battleground_escort_is_current(active) {
+                self.stop_active_movement_for_handoff("battleground flag escort evidence changed")
+                    .await;
+                return true;
+            }
             if !active.purpose.recovery() && self.collection_work_no_longer_needed(&active.work.key)
             {
                 self.stop_active_movement_for_handoff("collection satisfied or no longer active")
@@ -4630,6 +4671,16 @@ impl LaneEngine {
                     .await;
                 return true;
             }
+        }
+        if self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|movement| movement.purpose == MovementPurpose::TacticalReposition)
+            && !self.refresh_tactical_reposition()
+        {
+            self.stop_active_movement_for_handoff("tactical reposition no longer safe")
+                .await;
+            return true;
         }
         let Some(mut movement) = self.pending_movement.take() else {
             return true;
@@ -4655,6 +4706,66 @@ impl LaneEngine {
             self.pending_movement = Some(movement);
             return true;
         };
+        let mover = self.state.authoritative.control.mover;
+        let movement_flags = self.active_movement_flags();
+        let locomotion =
+            wow_navigation::LocomotionMode::from_server_flags(mover.is_some(), movement_flags);
+        if self.state.authoritative.transport.attached != Some(true)
+            && (locomotion.blocks_ground_steps(movement_flags) || movement.airborne_hold.is_some())
+        {
+            let hold = *movement.airborne_hold.get_or_insert(AirborneGroundHold {
+                mover,
+                map: player.map,
+                observed_revision: movement.progress_revision,
+            });
+            if hold.mover != mover
+                || hold.map != player.map
+                || movement.started_at.elapsed() >= movement.operation_budget
+            {
+                self.release_failed_route(&movement);
+                self.waiting(
+                    "ground movement could not safely resume from the airborne observation".into(),
+                );
+                return true;
+            }
+            let fresh_ground = !locomotion.blocks_ground_steps(movement_flags)
+                && movement.progress_revision.is_some_and(|revision| {
+                    hold.observed_revision
+                        .is_none_or(|previous| revision > previous)
+                })
+                && !wow_navigation::LocomotionMode::from_server_flags(
+                    mover.is_some(),
+                    movement.progress_flags,
+                )
+                .blocks_ground_steps(movement.progress_flags);
+            if !fresh_ground {
+                self.cancel_route_job();
+                self.waiting(
+                    "ground movement is waiting for a newer observed landing position".into(),
+                );
+                self.pending_movement = Some(movement);
+                return true;
+            }
+
+            // Plan again from the landing point, not from a pre-fall
+            // corridor or its old stall clock. Keep the original time budget.
+            self.cancel_route_job();
+            if let Some(controller) = &self.movement_controller {
+                controller.clear_route();
+            }
+            movement.runtime.route = None;
+            movement.runtime.waypoint = 0;
+            movement.last_step = None;
+            movement.awaiting_progress = false;
+            movement.last_progress_at = step_started_at;
+            movement.airborne_hold = None;
+            self.last_wait_reason = None;
+            self.diagnostic(
+                DiagnosticStream::Navigation,
+                "ground_movement_resumed_after_landing",
+                serde_json::json!({"movement_id":movement.runtime.id.0,"map":player.map}),
+            );
+        }
         if movement.purpose == MovementPurpose::LocalExploration {
             if self.state.authoritative.transport.attached == Some(true) {
                 return self
@@ -4912,14 +5023,7 @@ impl LaneEngine {
             return true;
         }
         movement.transport = None;
-        let controlled_mover = self.state.authoritative.control.mover.is_some();
-        let movement_flags = if controlled_mover {
-            self.state.authoritative.control.movement_flags
-        } else {
-            self.state.authoritative.position.flags
-        };
-        let locomotion =
-            wow_navigation::LocomotionMode::from_server_flags(controlled_mover, movement_flags);
+        let controlled_mover = mover.is_some();
         if movement.purpose == MovementPurpose::LocalExploration
             && locomotion != wow_navigation::LocomotionMode::Ground
         {
@@ -4929,7 +5033,12 @@ impl LaneEngine {
             return true;
         }
         let use_3d_arrival = matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
-            || movement.purpose == MovementPurpose::LocalExploration
+            || matches!(
+                movement.purpose,
+                MovementPurpose::LocalExploration
+                    | MovementPurpose::BattlegroundEscort(_)
+                    | MovementPurpose::TacticalReposition
+            )
             || (movement.purpose == MovementPurpose::SearchArea
                 && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
@@ -5107,8 +5216,9 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
-                            if movement.purpose == MovementPurpose::Escape
-                                && !wow_policy::combat::survival::escape_route_is_safe(
+                            if movement.purpose.checks_combat_route_risk()
+                                && !combat_movement_route_is_safe(
+                                    movement.purpose,
                                     player.point,
                                     plan.points(),
                                     &self.safety.encounter.escape_danger,
@@ -5120,7 +5230,9 @@ impl LaneEngine {
                                     MOVEMENT_ROUTE_REJECTED,
                                     serde_json::json!({
                                         "movement_id": movement.runtime.id.0,
-                                        "reason": "escape_route_latest_threat_exposure",
+                                        "reason": if movement.purpose == MovementPurpose::TacticalReposition {
+                                            "tactical_route_latest_rejected"
+                                        } else { "escape_route_latest_threat_exposure" },
                                         "destination": destination,
                                     }),
                                 );
@@ -5199,6 +5311,11 @@ impl LaneEngine {
                                     "planning_ms": job.started_at.elapsed().as_millis(),
                                 }),
                             );
+                            if movement.purpose == MovementPurpose::TacticalReposition {
+                                self.stop_owned_movement(movement.purpose).await;
+                                self.release_failed_route(&movement);
+                                return true;
+                            }
                             if movement.purpose == MovementPurpose::Escape
                                 && matches!(error, wow_navigation::NavigationError::RetryExhausted)
                             {
@@ -5316,7 +5433,9 @@ impl LaneEngine {
             let cancellation = crate::runtime::CancellationToken::new();
             let worker_token = cancellation.clone();
             let worker_controller = controller.clone();
-            let escape_danger = (movement.purpose == MovementPurpose::Escape)
+            let purpose = movement.purpose;
+            let combat_danger = purpose
+                .checks_combat_route_risk()
                 .then(|| self.safety.encounter.escape_danger.clone());
             let explore = movement.purpose == MovementPurpose::LocalExploration;
             let route_start = player;
@@ -5351,7 +5470,7 @@ impl LaneEngine {
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
-                    let destination = if escape_danger.is_some() || explore {
+                    let destination = if combat_danger.is_some() || explore {
                         match worker_controller.project_grounded_waypoint(WorldPosition {
                             point: destination,
                             ..route_start
@@ -5381,18 +5500,10 @@ impl LaneEngine {
                     }
                     match result {
                         Ok(plan) => {
-                            if let Some(danger) = &escape_danger {
+                            if let Some(danger) = &combat_danger {
                                 let points = plan.points();
-                                if std::iter::once(route_start.point)
-                                    .chain(points.iter().copied())
-                                    .zip(points.iter().copied())
-                                    .map(|(from, to)| from.distance(to))
-                                    .sum::<f32>()
-                                    > 60.
-                                {
-                                    continue;
-                                }
-                                if !wow_policy::combat::survival::escape_route_is_safe(
+                                if !combat_movement_route_is_safe(
+                                    purpose,
                                     route_start.point,
                                     points,
                                     danger,
@@ -5404,7 +5515,9 @@ impl LaneEngine {
                                             MOVEMENT_ROUTE_REJECTED,
                                             serde_json::json!({
                                                 "movement_id": movement_id,
-                                                "reason": "escape_route_threat_exposure",
+                                                "reason": if purpose == MovementPurpose::TacticalReposition {
+                                                    "tactical_route_rejected"
+                                                } else { "escape_route_threat_exposure" },
                                                 "destination": destination,
                                             }),
                                         );
@@ -5420,7 +5533,7 @@ impl LaneEngine {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
                 }
-                if escape_danger.is_some() {
+                if combat_danger.is_some() {
                     return Err(wow_navigation::NavigationError::RetryExhausted);
                 }
                 Err(last_error.unwrap_or(wow_navigation::NavigationError::RoutePlanningCancelled))
@@ -5463,8 +5576,9 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
-                if movement.purpose == MovementPurpose::Escape
-                    && !wow_policy::combat::survival::escape_route_is_safe(
+                if movement.purpose.checks_combat_route_risk()
+                    && !combat_movement_route_is_safe(
+                        movement.purpose,
                         player.point,
                         &[step.next],
                         &self.safety.encounter.escape_danger,
@@ -5475,7 +5589,9 @@ impl LaneEngine {
                         MOVEMENT_STEP_REJECTED,
                         serde_json::json!({
                             "movement_id": movement.runtime.id.0,
-                            "reason": "escape_step_threat_exposure",
+                            "reason": if movement.purpose == MovementPurpose::TacticalReposition {
+                                "tactical_step_rejected"
+                            } else { "escape_step_threat_exposure" },
                             "from": player.point,
                             "to": step.next,
                         }),
@@ -7330,6 +7446,9 @@ impl LaneEngine {
             }
         };
         tracing::info!(lane=?self.state.lane, ?target, recovery, command=?selected.command, "shared combat selector chose action");
+        if recovery && self.try_caster_reposition(&snapshot, target, &selected.command) {
+            return true;
+        }
         if recovery {
             self.last_survival_action = Some((target, Instant::now()));
             self.propose_recovery(selected.command).await
@@ -8654,6 +8773,28 @@ fn route_budget(yards: f32) -> Duration {
         (yards / 3.5 + ROUTE_PLAN_DEADLINE.as_secs_f32())
             .clamp(MOVEMENT_OPERATION_TIMEOUT.as_secs_f32(), 900.0),
     )
+}
+
+fn combat_movement_route_is_safe(
+    purpose: MovementPurpose,
+    from: Vec3,
+    points: &[Vec3],
+    danger: &[Vec3],
+) -> bool {
+    use wow_policy::combat::survival::{escape_route_is_safe, tactical_route_is_safe};
+    match purpose {
+        MovementPurpose::TacticalReposition => tactical_route_is_safe(from, points, danger),
+        MovementPurpose::Escape => {
+            std::iter::once(from)
+                .chain(points.iter().copied())
+                .zip(points.iter().copied())
+                .map(|(from, to)| from.distance(to))
+                .sum::<f32>()
+                <= 60.
+                && escape_route_is_safe(from, points, danger)
+        }
+        _ => false,
+    }
 }
 
 fn movement_failure(
@@ -10970,6 +11111,7 @@ mod tests {
                 orientation: 0.0,
             },
             Some(40),
+            0,
             StateRevision(1),
         );
         assert_eq!(
@@ -10985,6 +11127,7 @@ mod tests {
                 orientation: 0.0,
             },
             Some(41),
+            0,
             StateRevision(2),
         );
         assert_eq!(
@@ -11008,6 +11151,7 @@ mod tests {
                 orientation: 0.0,
             },
             Some(42),
+            0,
             StateRevision(3),
         );
         assert!(engine.pending_movement.as_ref().unwrap().last_progress_at > stalled_since);
@@ -11130,6 +11274,72 @@ mod tests {
             },
         );
         test_engine(Mission::quest(MissionId(9)), authoritative)
+    }
+
+    #[tokio::test]
+    async fn tactical_caster_reposition_yields_to_a_new_cast_and_does_not_restart() {
+        let (mut engine, mut proxy) = combat_engine();
+        let player = EntityId(1);
+        let target = EntityId(9);
+        {
+            let state = &mut engine.state.authoritative;
+            state.capabilities.class_id = Some(9);
+            state.capabilities.spells.insert(686);
+            let me = state.entities.0.get_mut(&player).unwrap();
+            me.health = Some((100, 100));
+            me.power = Some((90, 100));
+            me.power_type = Some(0);
+            me.level = Some(10);
+            let attacker = state.entities.0.get_mut(&target).unwrap();
+            attacker.target = Some(player);
+            attacker.level = Some(10);
+        }
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        let selected = GameplayCommand::Cast {
+            spell: 686,
+            target: Some(target),
+        };
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            !engine.tick_safety(&snapshot).await,
+            "defense remains the primary decision"
+        );
+        assert!(engine.try_caster_reposition(&snapshot, target, &selected));
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(movement.purpose, MovementPurpose::TacticalReposition);
+        assert_eq!(movement.destination.point, Vec3::new(-6., 0., 0.));
+        assert!(
+            movement.resume.is_none(),
+            "defense is selected afresh on arrival"
+        );
+        assert!(engine.tick_safety(&snapshot).await);
+        assert!(proxy.try_recv().is_err(), "no move before route validation");
+
+        let now_ms = Millis::wall_clock_now().0;
+        engine.state.authoritative.active_casts.insert(
+            target,
+            wow_state::authoritative::ActiveCastState {
+                spell: 116,
+                started_at_ms: now_ms,
+                ends_at_ms: now_ms + 5000,
+            },
+        );
+        let new_pressure = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            !engine.tick_safety(&new_pressure).await,
+            "new combat evidence returns immediately to normal defense"
+        );
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = proxy.try_recv().expect("movement handoff stops") else {
+            panic!("expected a stop action");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        engine.state.authoritative.active_casts.clear();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(!engine.try_caster_reposition(&snapshot, target, &selected));
     }
 
     #[tokio::test]
@@ -12628,6 +12838,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warsong_escort_requires_fresh_exact_carrier_and_never_repeats_the_same_approach() {
+        use wow_state::{
+            battleground::{BattlegroundQueueState, BattlegroundQueueStatus},
+            entities::{EntityKind, EntityState},
+        };
+
+        let mut state = wow_state::AuthoritativeState::default();
+        let own = EntityId(1);
+        let carrier = EntityId(2);
+        let from = WorldPosition {
+            map: 489,
+            point: Vec3::new(0., 0., 10.),
+            orientation: 0.,
+        };
+        state.session.in_world = true;
+        state.session.character_guid = Some(own.0);
+        state.position.player = Some(from);
+        state.entities.0.insert(
+            own,
+            EntityState {
+                id: own,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            carrier,
+            EntityState {
+                id: carrier,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(22., 0., 10.),
+                    ..from
+                }),
+                ..Default::default()
+            },
+        );
+        state.battleground.queues.insert(
+            0,
+            BattlegroundQueueState {
+                queue_slot: 0,
+                battleground_type_id: Some(2),
+                status: BattlegroundQueueStatus::InProgress,
+                map_id: Some(489),
+                invite_timeout_ms: None,
+                elapsed_time_ms: Some(10_000),
+                auto_leave_time_ms: Some(0),
+                team_alliance: Some(true),
+            },
+        );
+        state.battleground.map_id = Some(489);
+        state.battleground.world_states.insert(4247, 1);
+        let mut aura = wow_state::auras::AuraInstance {
+            slot: 0,
+            spell: 23335,
+            positive: None,
+            caster: None,
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        state
+            .auras
+            .by_entity
+            .entry(carrier)
+            .or_default()
+            .insert(0, aura.clone());
+        let (engine, mut proxy) = test_engine(Mission::battleground(MissionId(5)), state);
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        let controller =
+            wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap();
+        let mut engine = engine.with_movement_controller(controller);
+        assert!(engine.tick_battleground_combat().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "own flag aura identifies an opponent, not a friendly carrier"
+        );
+        aura.spell = 23333;
+        engine
+            .state
+            .authoritative
+            .auras
+            .by_entity
+            .get_mut(&carrier)
+            .unwrap()
+            .insert(0, aura.clone());
+        engine
+            .state
+            .authoritative
+            .battleground
+            .world_states
+            .insert(4247, 0);
+        assert!(engine.tick_battleground_combat().await);
+        assert!(engine.pending_movement.is_none(), "expired active timer");
+        engine
+            .state
+            .authoritative
+            .battleground
+            .world_states
+            .insert(4247, 1);
+        assert!(engine.tick_battleground_combat().await);
+        assert!(
+            engine.pending_movement.is_some(),
+            "the live matching enemy flag aura should allow an escort approach"
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "planning must not directly dispatch movement or an interaction"
+        );
+        engine.state.authoritative.auras.by_entity.clear();
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "stale aura must cancel the route before moving"
+        );
+        while let Ok(message) = proxy.try_recv() {
+            if let WorkerToProxy::Action(action) = message {
+                assert_eq!(action.command(), &GameplayCommand::StopMovement);
+            }
+        }
+        engine
+            .state
+            .authoritative
+            .auras
+            .by_entity
+            .entry(carrier)
+            .or_default()
+            .insert(0, aura);
+        assert!(engine.tick_battleground_combat().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "the same position must not start repeated movement"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&carrier)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 31.;
+        assert!(engine.tick_battleground_combat().await);
+        assert!(
+            engine.pending_movement.is_some(),
+            "a fresh displaced carrier can be approached"
+        );
+        engine.state.authoritative.entities.0.insert(
+            EntityId(3),
+            EntityState {
+                id: EntityId(3),
+                kind: EntityKind::Player,
+                hostile: true,
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(3., 0., 10.),
+                    ..from
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "combat preempts non-combat movement"
+        );
+    }
+
+    #[tokio::test]
     async fn group_mission_passes_a_fresh_allowed_loot_roll_once() {
         let mut authoritative = wow_state::AuthoritativeState::default();
         authoritative.session.in_world = true;
@@ -13627,6 +14014,102 @@ mod tests {
         );
         assert!(engine.pending_movement.is_none());
         assert!(engine.current_work.is_none());
+    }
+
+    #[tokio::test]
+    async fn observed_fall_holds_owned_arrival_until_a_newer_landing_position() {
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(3., 4., 20.),
+            orientation: 0.,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(position);
+        state.position.client_time = 39;
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination: position,
+        });
+        engine.queue_world_movement(
+            position,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+
+        let packet = |flags, client_time| {
+            LaneMessage::Observation(ProtocolObservation::PlayerPosition {
+                position,
+                moving: false,
+                flags,
+                client_time,
+            })
+        };
+        assert!(engine.handle(packet(0x1000, 41)).await);
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_some(),
+            "an airborne pose is not a grounded arrival"
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "holding must not transmit a ground movement or arrival"
+        );
+
+        assert!(engine.handle(packet(0, 40)).await);
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_some(),
+            "stale landing evidence cannot resume movement"
+        );
+        assert!(proxy.try_recv().is_err());
+
+        assert!(engine.handle(packet(0, 42)).await);
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "a newer pose can resume the still-owned move"
+        );
+    }
+
+    #[tokio::test]
+    async fn ground_hold_expires_without_sending_an_airborne_stop() {
+        let position = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(position);
+        state.position.flags = 0x2000;
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination: position,
+        });
+        engine.queue_world_movement(
+            position,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        let work = engine
+            .pending_movement
+            .as_mut()
+            .expect("a fresh hold preserves bounded work");
+        work.operation_budget = Duration::ZERO;
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(proxy.try_recv().is_err());
     }
 
     #[tokio::test]

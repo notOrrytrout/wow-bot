@@ -1,0 +1,106 @@
+use super::*;
+
+const ESCORT_GAP: f32 = 10.;
+const CARRIER_MOVEMENT_TO_REPLAN: f32 = 6.;
+const ESCORT_MOVEMENT_BUDGET: Duration = Duration::from_secs(8);
+
+impl LaneEngine {
+    fn grounded_escort_target(&self, snapshot: &Snapshot) -> Option<(EntityId, WorldPosition)> {
+        let state = &snapshot.state;
+        let player = self.authoritative_player_id()?;
+        if !self.battleground_pvp_authorized()
+            || !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || !self.player_is_on_foot()
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || state.active_casts.contains_key(&player)
+            || state
+                .entities
+                .0
+                .get(&player)
+                .and_then(|entity| entity.in_combat())
+                != Some(false)
+            || wow_navigation::LocomotionMode::Ground.blocks_ground_steps(state.position.flags)
+            || !wow_policy::combat::engagement::attackers(snapshot).is_empty()
+        {
+            return None;
+        }
+        wow_policy::battleground::objectives::warsong_flag_escort(snapshot)
+    }
+
+    pub(super) fn escorting_battleground_carrier(&self) -> bool {
+        self.pending_movement
+            .as_ref()
+            .is_some_and(|m| matches!(m.purpose, MovementPurpose::BattlegroundEscort(_)))
+    }
+
+    pub(super) fn battleground_escort_is_current(&self, movement: &PendingMovement) -> bool {
+        let MovementPurpose::BattlegroundEscort(carrier) = movement.purpose else {
+            return true;
+        };
+        let Some((attempted, prior)) = self.last_battleground_escort else {
+            return false;
+        };
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        movement.started_at.elapsed() < ESCORT_MOVEMENT_BUDGET
+            && attempted == carrier
+            && wow_policy::battleground::combat::select_hostile_player_target(&snapshot).is_none()
+            && self
+                .grounded_escort_target(&snapshot)
+                .is_some_and(|(current, position)| {
+                    current == carrier
+                        && position.map == prior.map
+                        && position.point.distance(prior.point) < CARRIER_MOVEMENT_TO_REPLAN
+                })
+    }
+
+    pub(super) fn queue_battleground_escort(&mut self, snapshot: &Snapshot) -> bool {
+        if self.pending_movement.is_some()
+            || self
+                .movement_controller
+                .as_ref()
+                .is_none_or(|controller| !controller.has_navigation_data())
+        {
+            return false;
+        }
+        let Some((carrier, position)) = self.grounded_escort_target(snapshot) else {
+            return false;
+        };
+        if self
+            .last_battleground_escort
+            .is_some_and(|(previous, prior)| {
+                previous == carrier
+                    && prior.map == position.map
+                    && prior.point.distance(position.point) < CARRIER_MOVEMENT_TO_REPLAN
+            })
+        {
+            return false;
+        }
+        let Some(point) = snapshot.state.position.player.and_then(|from| {
+            wow_policy::group::follow::follow_destination(from, position, ESCORT_GAP)
+        }) else {
+            return false;
+        };
+        let destination = WorldPosition {
+            point,
+            orientation: 0.,
+            ..position
+        };
+        let work = self.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination,
+        });
+        self.last_battleground_escort = Some((carrier, position));
+        self.queue_world_movement(
+            destination,
+            2.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::BattlegroundEscort(carrier),
+        );
+        true
+    }
+}

@@ -144,10 +144,13 @@ setting updates, Windows named pipes and MCP integration.
 
 ## Preview model actions offline
 
-The debug action preview is separate from the normal LLM mode. It does not
-pick a provider, connect to a worker, or send an action. Supply a model's
-JSON proposal and a separate, developer-owned synthetic state fixture.
-Keep the fixture out of the model's control.
+Normal worker missions use deterministic policy; this build does not wire
+a live model provider. `wowctl capabilities --json` reports both facts
+under `model_execution`, separately from the offline preview and runner.
+
+The debug action preview does not pick a provider, connect to a worker, or
+send an action. Supply a JSON proposal and a separate, developer-owned
+synthetic state fixture. Keep the fixture out of the model's control.
 
 ```sh
 wowctl schema debug.action_preview --json

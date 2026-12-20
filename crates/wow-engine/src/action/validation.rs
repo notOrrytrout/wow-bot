@@ -257,6 +257,23 @@ fn validate_spatial_command(
                 false,
             ));
         }
+        GameplayCommand::MoveTo(_) => {
+            let controlled = snapshot.state.control.mover.is_some();
+            let flags = if controlled {
+                snapshot.state.control.movement_flags
+            } else {
+                snapshot.state.position.flags
+            };
+            if wow_navigation::LocomotionMode::from_server_flags(controlled, flags)
+                .blocks_ground_steps(flags)
+            {
+                return Err(reject(
+                    "airborne_ground_move",
+                    "observed falling state cannot authorize a ground step",
+                    true,
+                ));
+            }
+        }
         GameplayCommand::FaceDirection { orientation } if !orientation.is_finite() => {
             return Err(reject(
                 "bad_orientation",
@@ -1400,6 +1417,23 @@ fn reject(code: &str, message: &str, retryable: bool) -> ValidationOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ground_move_does_not_dispatch_while_falling_but_controlled_flight_remains_allowed() {
+        let mut s = wow_state::AuthoritativeState::default();
+        s.position.flags = 0x2000;
+        let step = wow_domain::GameplayCommand::MoveTo(wow_domain::Vec3::new(1., 2., 3.));
+        assert!(
+            super::validate_spatial_command(&wow_state::Snapshot::from_state(&s), &step, false)
+                .is_err()
+        );
+        s.control.mover = Some(wow_domain::EntityId(10));
+        s.control.movement_flags = 0x0200_0000 | 0x2000;
+        assert!(
+            super::validate_spatial_command(&wow_state::Snapshot::from_state(&s), &step, false)
+                .is_ok()
+        );
+    }
+
     use super::*;
     use wow_state::{
         AuthoritativeState,

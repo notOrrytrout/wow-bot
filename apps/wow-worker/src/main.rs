@@ -481,6 +481,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_executes_grounded_goal_deterministically_without_a_model_provider() {
+        use wow_control_proto::WorkerToProxy;
+        use wow_domain::{GameplayCommand, MissionId, PlanOrigin};
+        use wow_state::ProtocolObservation;
+
+        let args = Args {
+            lane: LaneId(1),
+            generation: WorkerGeneration(1),
+            control: String::new(),
+            maps_dir: Default::default(),
+            transport_routes: None,
+            runtime_tuning: Default::default(),
+        };
+        let lane = args.lane;
+        let generation = args.generation;
+        let diagnostics = DiagnosticLogger::new("offline-no-provider", []);
+        let (mut supervisor, worker) = tokio::io::duplex(8192);
+        let (worker_reader, worker_writer) = tokio::io::split(worker);
+        let (lane_tx, lane_rx) = mpsc::channel(16);
+        let (proxy_tx, proxy_rx) = mpsc::channel(16);
+        let engine = LaneEngine::new(initial_state(&args), lane_rx, proxy_tx)
+            .with_runtime_tuning(args.runtime_tuning);
+        let engine_task = tokio::spawn(engine.run());
+        let transport_task = tokio::spawn(async move {
+            let result = run_transport(
+                worker_reader,
+                worker_writer,
+                proxy_rx,
+                &lane_tx,
+                lane,
+                generation,
+                &diagnostics,
+            )
+            .await;
+            let _ = lane_tx.send(LaneMessage::Shutdown).await;
+            result
+        });
+
+        for frame in [
+            SupervisorWire::Proxy(ProxyToWorker::Observation(
+                ProtocolObservation::EnteredWorld {
+                    character_guid: 1,
+                    position: None,
+                },
+            )),
+            SupervisorWire::Proxy(ProxyToWorker::Observation(
+                ProtocolObservation::QuestProgress {
+                    quest: 42,
+                    objectives: vec![0],
+                    complete: false,
+                },
+            )),
+            SupervisorWire::Command(SupervisorCommand::ReplaceMission {
+                lane,
+                mission: Mission::goal(MissionId(7), "Check my active objective"),
+            }),
+            SupervisorWire::Command(SupervisorCommand::StartLane(lane)),
+        ] {
+            write_frame(&mut supervisor, &frame).await.unwrap();
+        }
+
+        let action = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match read_frame::<_, WorkerWire>(&mut supervisor).await.unwrap() {
+                    WorkerWire::Proxy(WorkerToProxy::Action(action)) => break action,
+                    WorkerWire::Event(WorkerEvent::Heartbeat { .. }) => {}
+                    other => panic!("unexpected no-provider worker frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a grounded quest action should not wait for a provider");
+
+        assert_eq!(action.command(), &GameplayCommand::QueryQuest { quest: 42 });
+        assert_eq!(action.origin(), PlanOrigin::SystemPolicy);
+
+        write_frame(
+            &mut supervisor,
+            &SupervisorWire::Command(SupervisorCommand::Shutdown),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), transport_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), engine_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn start_lane_removes_only_the_startup_pause() {
         let (mut supervisor, reader) = tokio::io::duplex(512);
         let lane = LaneId(1);

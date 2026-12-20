@@ -423,6 +423,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 "format_version":1,"build":env!("CARGO_PKG_VERSION"),
                 "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
                 "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview","debug.action_run","debug.action_submit"],
+                "model_execution":{"worker_policy":"deterministic","live_provider":false},
                 "offline_model_action_preview":true,
                 "offline_model_action_runner":true,
                 "controls":["pause","resume","auto","manual","quest start","mission cancel"],
