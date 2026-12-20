@@ -1,5 +1,7 @@
 # Survival and recovery gaps
 
+See the [full comparison with the old bot](LEGACY_REGRESSIONS.md) for the 50 reviewed behaviors, command coverage and proposed tests. Rows 1–9 cover this list.
+
 This review compares the old bot at `d01d0de` with the current combat, movement and death paths. Old paths start in `bot/src`. Priority reflects the effect on a solo quest run. A proposed test describes the desired result.
 
 | Priority | Feature and status | Old source | Proposed test |
