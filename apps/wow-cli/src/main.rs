@@ -327,6 +327,20 @@ fn snapshot_age(ts: &Value) -> Option<u64> {
     now().checked_sub(ts.as_u64()?)
 }
 
+fn snapshot_for_run(paths: &AppPaths, lane: u64, run: Option<&str>, offline: bool) -> Value {
+    let mut snap = read_snapshot(paths, lane)
+        .ok()
+        .filter(|v| run.is_none_or(|id| v["run_id"] == id))
+        .unwrap_or_default();
+    if !snap.is_null() {
+        let age = snapshot_age(&snap["unix_ms"]);
+        snap["age_ms"] = json!(age);
+        snap["offline"] = json!(offline);
+        snap["stale"] = json!(offline || age.is_none_or(|age| age > 2000));
+    }
+    snap
+}
+
 fn create_bundle_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -475,16 +489,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         status["lane"].as_u64().context("select --bot or --lane")?
     };
     let run = val(m, "run").or(status["run_id"].as_str());
-    let mut snap = read_snapshot(lane)
-        .ok()
-        .filter(|v| run.is_none_or(|id| v["run_id"] == id))
-        .unwrap_or_default();
-    if !snap.is_null() {
-        let age = snapshot_age(&snap["unix_ms"]);
-        snap["age_ms"] = json!(age);
-        snap["offline"] = json!(offline);
-        snap["stale"] = json!(offline || age.is_none_or(|age| age > 2000));
-    }
+    let mut snap = snapshot_for_run(&paths, lane, run, offline);
     let view = match (group, op) {
         ("bot", "snapshot") => Some(""),
         ("bot", "status") => Some(""),
@@ -544,6 +549,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
     let limit = val(m, "limit").unwrap_or("200").parse::<usize>()?;
     anyhow::ensure!((1..=10000).contains(&limit), "invalid limit");
     let timeout = seconds(m, "timeout", if op == "wait" { 30 } else { 0 })?;
+    let timeout = if op == "capture" && timeout == 0 {
+        30
+    } else {
+        timeout
+    };
     let start = Instant::now();
     let since = if val(m, "since").is_some() {
         now().saturating_sub(seconds(m, "since", 0)? * 1000)
@@ -598,6 +608,15 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 .last()
                 .and_then(|v| v["run_id"].as_str())
                 .map(String::from);
+            if selected_run
+                .as_deref()
+                .is_some_and(|id| snap["run_id"] != id)
+            {
+                snap = Value::Null;
+            }
+        }
+        if follow && !offline && !initial {
+            snap = snapshot_for_run(&paths, lane, selected_run.as_deref(), false);
         }
         batch.retain(|v| {
             let t = v["record_type"].as_str().unwrap_or_default();
@@ -620,6 +639,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     _ => true,
                 }
         });
+        // Use one deadline decision per iteration: a capture must never fall
+        // through to the generic timeout exit before writing the output bundle.
+        let expired = timeout > 0 && start.elapsed() >= Duration::from_secs(timeout);
         if op == "wait" {
             if let Some(event) = batch.first() {
                 return emit(m, event);
@@ -644,18 +666,13 @@ fn execute(m: &ArgMatches) -> Result<()> {
             }
         } else {
             if !batch.is_empty() {
-                rows.extend(batch);
-                history.truncated |= trim_history(&mut rows, limit, HISTORY_OUTPUT_BUDGET)?;
+                history.truncated |= merge_history(&mut rows, batch, limit, HISTORY_OUTPUT_BUDGET)?;
             }
             let stats = events::summary(&rows);
             let active_movement = snap["navigation"]["movement"]["id"].as_u64();
             let quality = history.quality();
             match (group, op) {
-                ("debug", "bundle" | "capture")
-                    if op == "bundle"
-                        || start.elapsed()
-                            >= Duration::from_secs(if timeout == 0 { 30 } else { timeout }) =>
-                {
+                ("debug", "bundle" | "capture") if op == "bundle" || expired => {
                     let path = Path::new(need(m, "output")?);
                     create_bundle_dir(path)?;
                     let projected: Vec<_> = rows.iter().map(events::shareable_record).collect();
@@ -714,7 +731,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         if !follow {
             return Ok(());
         }
-        if timeout > 0 && start.elapsed() >= Duration::from_secs(timeout) {
+        if expired {
             if op == "wait" {
                 bail!("timeout")
             }
@@ -729,6 +746,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
     }
 }
 const HISTORY_OUTPUT_BUDGET: usize = 8 * 1024 * 1024;
+
+fn merge_history(
+    rows: &mut Vec<Value>,
+    batch: Vec<Value>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<bool> {
+    rows.extend(batch);
+    // Workers flush different streams independently. Receipt order across
+    // scans is not event order, so even a previously sorted batch can be late.
+    rows.sort_by_key(|row| row["unix_ms"].as_u64());
+    trim_history(rows, max_rows, max_bytes)
+}
 
 /// Keep the most recent complete records. The byte limit is on serialized
 /// records (including the newline), independently of the row count limit.
@@ -762,6 +792,21 @@ fn lines(rows: &[Value]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_history_does_not_evict_new_evidence_for_a_late_flush() {
+        let mut rows = vec![json!({"unix_ms":10}), json!({"unix_ms":30})];
+        assert!(
+            merge_history(
+                &mut rows,
+                vec![json!({"unix_ms":5}), json!({"unix_ms":20})],
+                2,
+                1024,
+            )
+            .unwrap()
+        );
+        assert_eq!(rows, vec![json!({"unix_ms":20}), json!({"unix_ms":30})]);
+    }
 
     #[test]
     fn capture_budget_keeps_only_complete_recent_rows() {

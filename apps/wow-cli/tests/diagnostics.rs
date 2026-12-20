@@ -99,6 +99,44 @@ fn terminal_rejection_reaches_cli_without_another_record_or_shutdown() {
 }
 
 #[test]
+fn offline_explanation_never_mixes_snapshot_and_events_from_different_runs() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+
+    let fixture = Fixture::new();
+    let logs = fixture.0.join("logs");
+    let lane = LaneId(7);
+    let stream = DiagnosticStream::Navigation;
+    let log = diagnostic_path(&logs, stream, lane);
+    let snapshot = diagnostic_snapshot_path(&logs, lane);
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    fs::write(
+        snapshot,
+        json!({"format_version":1,"run_id":"older", "lane":7,"unix_ms":1,
+            "mission":{"kind":"older-mission"},"navigation":{"movement":{"id":1}}})
+        .to_string(),
+    )
+    .unwrap();
+    let logger = DiagnosticLogger::new("recent", [(stream, lane, log)]);
+    logger.record(
+        stream,
+        lane,
+        MOVEMENT_STEP_REJECTED,
+        json!({"movement_id":2,"reason":"NoRoute"}),
+    );
+    logger.flush();
+    let output = success(
+        fixture
+            .cli()
+            .args(["why", "--offline", "--lane", "7", "--json"])
+            .output()
+            .unwrap(),
+    );
+
+    assert!(output["mission"].is_null());
+    assert_eq!(output["navigation"]["last_rejection"]["movement_id"], 2);
+}
+
+#[test]
 fn bundle_does_not_copy_raw_capture_data() {
     let fixture = Fixture::new();
     let lane = LaneId(7);
