@@ -65,24 +65,28 @@
         "runtime/motion.rs"
       ],
       "owner": "survival",
-      "comparison": "Single-segment sampling remains; verify turns, stops and quiet intervals with synthetic observations.",
+      "comparison": "Supported ground splines follow bounded, already-decoded linear waypoints using server duration. Stops and fresh object movement evidence take precedence.",
       "test_requirements": [
         "[Motion adapter](../crates/wow-tentacli-adapter/src/runtime/motion.rs) samples a single linear segment on incoming traffic. Test turns, stops and silent intervals."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "parsed_linear_turn_advances_by_server_duration_and_stop_supersedes_it",
+        "unchanged_projection_with_new_movement_time_invalidates_the_overlay"
+      ],
       "feature": "Timed movement along multiple segments, `plugin/movement/server.rs:395`",
       "legacy_reference": "runtime/motion.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-tentacli-adapter/src/runtime/motion.rs",
+      "baseline": "survival-motion-red-898502e1",
       "tests": [
-        "[Motion adapter](../crates/wow-tentacli-adapter/src/runtime/motion.rs) samples a single linear segment on incoming traffic. Test turns, stops and silent intervals."
+        "parsed_linear_turn_advances_by_server_duration_and_stop_supersedes_it",
+        "unchanged_projection_with_new_movement_time_invalidates_the_overlay"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Single-segment sampling remains; verify turns, stops and quiet intervals with synthetic observations.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No nonlinear projection or independent tick-time publication during a wholly silent world stream.",
+      "status": "improved"
     },
     {
       "id": 4,
@@ -123,24 +127,30 @@
         "archive d4094a4"
       ],
       "owner": "survival",
-      "comparison": "Temporary entry cooldown is not persistent, bounded spatial memory.",
+      "comparison": "A confirmed death remembers nearby directly targeting units with character, map, area, floor, expiry, and capacity bounds. Recent encounters inform reclaim and escape only where the evidence matches.",
       "test_requirements": [
         "Recent creature entries expire with the recovery hold. Repeat deaths near one spawn, reconnect, and check that distant spawns stay unaffected."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "death_risk_reclaim_uses_current_direct_attacker_even_without_a_prior_assessment",
+        "death_risk_reclaim_does_not_leak_to_remote_spawns_of_the_same_entry",
+        "repeated_death_risk_expires_and_remains_scoped_to_character_and_area"
+      ],
       "feature": "Persistent death locations, `memory.rs:1116` and `risk.rs:96`",
       "legacy_reference": "archive d4094a4",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine/survival.rs",
+      "baseline": "diagnostics-death-risk-baseline-a12e84c6",
       "tests": [
-        "Recent creature entries expire with the recovery hold. Repeat deaths near one spawn, reconnect, and check that distant spawns stay unaffected."
+        "death_risk_reclaim_uses_current_direct_attacker_even_without_a_prior_assessment",
+        "death_risk_reclaim_does_not_leak_to_remote_spawns_of_the_same_entry",
+        "repeated_death_risk_expires_and_remains_scoped_to_character_and_area"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Temporary entry cooldown is not persistent, bounded spatial memory.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "Session-only; reconnect persistence is not wired.",
+      "status": "improved"
     },
     {
       "id": 6,
@@ -550,9 +560,9 @@
         "Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support."
       ],
       "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "offline_result": "Existing floor continuity, bounded ground steps and unsafe-drop rejection passed offline; no explicit airborne or landing lifecycle verified.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Existing vertical-step fixtures do not prove airborne/landing transitions.",
+      "remaining_dependency": "Authoritative airborne-to-landed runtime phases and fixtures are still needed.",
       "status": "unresolved_failure"
     },
     {
@@ -563,24 +573,32 @@
         "38047544; legacy plugin/movement/local.rs"
       ],
       "owner": "survival",
-      "comparison": "General transport phases exist; verify dedicated elevator floors/boarding.",
+      "comparison": "An already-attached passenger can resume a validated same-map elevator traversal. Unknown attachment pauses, wrong attachment blocks, and only a unique nearby authored exit on the requested floor can resume ground travel.",
       "test_requirements": [
         "General transport legs remain. Test waiting for an elevator, boarding, changing floors and resuming the original route."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "improved",
+      "verification": [
+        "recovers_an_already_attached_elevator_passenger_and_waits_for_exit_floor",
+        "will_not_complete_or_walk_an_elevator_exit_from_another_transport",
+        "same_map_passenger_requires_a_unique_nearby_authored_exit_on_the_destination_floor",
+        "attached_same_map_passenger_without_a_validated_exit_does_not_walk"
+      ],
       "feature": "Elevator boarding, stability and recovery, `plugin/movement/local.rs:50–275`",
       "legacy_reference": "38047544; legacy plugin/movement/local.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/movement/transport.rs; crates/wow-navigation/src/transports.rs",
+      "baseline": "manager-elevator-baseline-f83d1928",
       "tests": [
-        "General transport legs remain. Test waiting for an elevator, boarding, changing floors and resuming the original route."
+        "recovers_an_already_attached_elevator_passenger_and_waits_for_exit_floor",
+        "will_not_complete_or_walk_an_elevator_exit_from_another_transport",
+        "same_map_passenger_requires_a_unique_nearby_authored_exit_on_the_destination_floor",
+        "attached_same_map_passenger_without_a_validated_exit_does_not_walk"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "General transport phases exist; verify dedicated elevator floors/boarding.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "No automatic platform boarding, inferred detachment, or live elevator verification.",
+      "status": "improved"
     },
     {
       "id": 22,
@@ -590,23 +608,25 @@
         "2ea747a; legacy vision.rs"
       ],
       "owner": "survival",
-      "comparison": "Keep geometry, local vision and stall fixtures; persistent avoidance across attempts not established.",
+      "comparison": "Verified current exact failure caching, stale geometry rejection and bounded stall handling. Added an isolated negative-route cache regression.",
       "test_requirements": [
         "Navigation geometry and progress diagnostics remain. Test repeated blocked approaches and whether the next decision uses earlier obstacle evidence."
       ],
       "disposition": "unresolved",
-      "verification": [],
+      "verification": [
+        "repeated_disconnected_route_reuses_only_fresh_exact_failure_evidence"
+      ],
       "feature": "Local obstacle history and stuck detection, `vision.rs:115,218` and `plugin/movement/vision.rs:34`",
       "legacy_reference": "2ea747a; legacy vision.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-navigation/src/detour/cache.rs; crates/wow-navigation/src/controller.rs",
+      "baseline": "Existing exact-route and stall checks passed.",
       "tests": [
-        "Navigation geometry and progress diagnostics remain. Test repeated blocked approaches and whether the next decision uses earlier obstacle evidence."
+        "repeated_disconnected_route_reuses_only_fresh_exact_failure_evidence"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Keep geometry, local vision and stall fixtures; persistent avoidance across attempts not established.",
+      "remaining_dependency": "Legacy obstacle memory across nearby attempts remains unimplemented; cover the actual cache rather than treating it as vision.",
       "status": "unresolved_failure"
     },
     {
@@ -673,24 +693,22 @@
         "legacy quest 12848"
       ],
       "owner": "quests",
-      "comparison": "Existing actions have not been shown equivalent to ordered key, gate and credit sequence.",
+      "comparison": "The verified backpack key must be used on the observed prison game object before report-use; unit-target item use and direct game-object spell cast are not equivalent.",
       "test_requirements": [
         "Quest 12848 has a creature objective but no tool, spell or item-use rule. Test the key and prison interaction before combat."
       ],
-      "disposition": "unresolved",
+      "disposition": "blocked-proxy",
       "verification": [],
       "feature": "Unlock the Acherus prison, `plugin/modes/quest/work.rs:975`",
       "legacy_reference": "legacy quest 12848",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
-      "tests": [
-        "Quest 12848 has a creature objective but no tool, spell or item-use rule. Test the key and prison interaction before combat."
-      ],
+      "current_reference": "Current UseItemInstance and CastGameObject action boundaries",
+      "baseline": "Source/interface comparison only.",
+      "tests": [],
       "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "offline_result": "No runtime change or verification claim.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Existing actions have not been shown equivalent to ordered key, gate and credit sequence.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "The unchanged action/dispatch interface does not support the equivalent key-on-object transaction.",
+      "status": "blocked_proxy"
     },
     {
       "id": 26,
@@ -729,27 +747,25 @@
         "legacy processor_tests.inc.rs; current quest exhaustion tests"
       ],
       "owner": "quests",
-      "comparison": "Exhausted trusted hints can progress to bounded local search; route backoff and authoritative objective handling are preserved.",
+      "comparison": "A satisfied or unsupported focused quest yields to other active work under the existing bounded retry policy.",
       "test_requirements": [
         "Current code retries routes. Test a stale active task, a missing target and another actionable quest. Never infer objective credit."
       ],
       "disposition": "improved",
       "verification": [
-        "local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds",
-        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+        "satisfied_or_unsupported_focused_quest_yields_to_other_available_work"
       ],
       "feature": "Recover idle quest work, `plugin/modes/quest/work.rs:1847`",
       "legacy_reference": "legacy processor_tests.inc.rs; current quest exhaustion tests",
-      "current_reference": "crates/wow-engine/src/lane/engine/local_search.rs",
-      "baseline": "quests-resource-baseline-a59353f6",
+      "current_reference": "crates/wow-engine/src/lane/engine.rs",
+      "baseline": "quests-yields-red-a53a0270",
       "tests": [
-        "local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds",
-        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+        "satisfied_or_unsupported_focused_quest_yields_to_other_available_work"
       ],
-      "commit": "247df02",
-      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "This does not add recovery for unactionable or failed quests.",
+      "remaining_dependency": "Does not infer progress, abandon quests, or fabricate supported objectives.",
       "status": "improved"
     },
     {
@@ -787,24 +803,28 @@
         "current lane engine tests; legacy collection.rs"
       ],
       "owner": "quests",
-      "comparison": "Preserve current authoritative loot and progress; exact stop needs verification.",
+      "comparison": "Queued and resumed collection actions stop when observable inventory meets the actual required count or the active quest is removed. The count does not authorize turn-in.",
       "test_requirements": [
         "Test an allowlisted quest collection, confirmed completion, pending loot and stopping before the next acquisition."
       ],
-      "disposition": "unresolved",
-      "verification": [],
+      "disposition": "restored",
+      "verification": [
+        "collection_count_reaching_target_cancels_queued_acquisition_before_dispatch",
+        "removed_quest_does_not_resume_stale_item_acquisition"
+      ],
       "feature": "Collection limits and completion, `collection.rs` and `plugin/modes/quest/services.rs:482`",
       "legacy_reference": "current lane engine tests; legacy collection.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine.rs",
+      "baseline": "quests-collection-red-5f3d6d8e; manager-removed-quest-baseline-710ebaff",
       "tests": [
-        "Test an allowlisted quest collection, confirmed completion, pending loot and stopping before the next acquisition."
+        "collection_count_reaching_target_cancels_queued_acquisition_before_dispatch",
+        "removed_quest_does_not_resume_stale_item_acquisition"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "143232a",
+      "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Preserve current authoritative loot and progress; exact stop needs verification.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "Unrelated generic post-combat loot behavior is unchanged.",
+      "status": "restored"
     },
     {
       "id": 30,
@@ -1304,24 +1324,22 @@
         "133eab7; legacy memory.rs:1907–2168"
       ],
       "owner": "diagnostics",
-      "comparison": "Store/clear primitives and ephemeral hints are not reconnect/shared outcome learning.",
+      "comparison": "In-memory primitives and database clear exist, but no authorized persistent read/write worker binding or stable per-character lifecycle was found.",
       "test_requirements": [
         "Storage helpers remain. Test whether a successful route or repeated failure informs a later session and expires correctly."
       ],
-      "disposition": "unresolved",
+      "disposition": "blocked-data",
       "verification": [],
       "feature": "Learned facts, outcome suppression and shared group experience, `memory.rs:569,669`",
       "legacy_reference": "133eab7; legacy memory.rs:1907–2168",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
-      "tests": [
-        "Storage helpers remain. Test whether a successful route or repeated failure informs a later session and expires correctly."
-      ],
+      "current_reference": "crates/wow-infra/src/memory/; existing worker launch and clear paths",
+      "baseline": "Source/interface comparison only.",
+      "tests": [],
       "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "offline_result": "No runtime change or verification claim.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Store/clear primitives and ephemeral hints are not reconnect/shared outcome learning.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "Requires a stable worker/store binding, scoped persistent read/write authority, and lifecycle/forget handling.",
+      "status": "blocked_data"
     },
     {
       "id": 49,
@@ -1508,12 +1526,14 @@
   ],
   "summary": {
     "already-supported": 1,
-    "blocked-data": 5,
-    "blocked-proxy": 22,
+    "blocked-data": 6,
+    "blocked-proxy": 23,
     "disabled": 1,
-    "improved": 7,
-    "restored": 4,
-    "unresolved": 14
+    "improved": 10,
+    "restored": 5,
+    "unresolved": 8
   },
-  "verification_report": "LEGACY_RESTORATION_VERIFICATION.md"
+  "verification_report": "LEGACY_RESTORATION_VERIFICATION.md",
+  "continuation_baseline": "723f4c0acc312e93dc1ece0411ea9375d6a0f619",
+  "continuation_report": "LEGACY_RESTORATION_CONTINUATION.md"
 }
