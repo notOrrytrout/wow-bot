@@ -1136,6 +1136,7 @@ mod tests {
 
         // Flight remains 3-D: the same offset is outside the interaction envelope.
         s.state.control.mover = Some(EntityId(9));
+        s.state.control.mover_position = s.state.position.player;
         s.state.control.movement_flags = 0x0200_0000;
         assert!(movement_requirement(&s, &command).is_some());
     }
@@ -1166,6 +1167,7 @@ mod tests {
         assert!(movement_requirement(&s, &command).is_none());
 
         s.state.control.mover = Some(EntityId(9));
+        s.state.control.mover_position = s.state.position.player;
         s.state.control.movement_flags = 0x0200_0000;
         assert!(movement_requirement(&s, &command).is_some());
     }
