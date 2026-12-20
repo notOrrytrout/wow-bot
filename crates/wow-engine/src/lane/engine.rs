@@ -211,6 +211,7 @@ const QUEST_START_HUB_SWEEP_RADIUS_YARDS: f32 = 40.0;
 const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
 const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
+const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
 const QUEST_ITEM_SOURCE_SEARCH_RADIUS: f32 = 5_000.0;
 const QUEST_SEARCH_ROAM_RADIUS: f32 = 25.0;
 const QUEST_TOOL_SEARCH_RANGE: f32 = 12.0;
@@ -4448,10 +4449,11 @@ impl LaneEngine {
         let Some(mut movement) = self.pending_movement.take() else {
             return true;
         };
-        if movement
-            .last_step
-            .is_some_and(|at| at.elapsed() < MOVEMENT_STEP_INTERVAL - MOVEMENT_STEP_EARLY_TOLERANCE)
-        {
+        // Pace successful steps from the same phase of successive ticks.
+        // Starting the timer after geometry work skips ticks and loses that
+        // computation time from the next movement distance budget.
+        let step_started_at = Instant::now();
+        if !movement_step_due(movement.last_step, step_started_at) {
             self.pending_movement = Some(movement);
             return true;
         }
@@ -5015,7 +5017,7 @@ impl LaneEngine {
             .run_speed_yards_per_second
             .filter(|speed| speed.is_finite() && (0.1..=100.0).contains(speed))
             .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND);
-        let maximum_step = movement_step_distance(run_speed, movement.last_step, Instant::now());
+        let maximum_step = movement_step_distance(run_speed, movement.last_step, step_started_at);
         let step_result = match &self.movement_controller {
             Some(controller) => controller
                 .clone()
@@ -5041,6 +5043,7 @@ impl LaneEngine {
                         "remaining": distance,
                         "run_speed_yards_per_second": run_speed,
                         "step_interval_ms": MOVEMENT_STEP_INTERVAL.as_millis(),
+                        "maximum_step": maximum_step,
                         "purpose": format!("{:?}", movement.purpose),
                         "step_remaining": step.remaining,
                         "from": {
@@ -5110,7 +5113,7 @@ impl LaneEngine {
                 return true;
             }
         };
-        movement.last_step = Some(Instant::now());
+        movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
         let survival = movement.purpose == MovementPurpose::SurvivalApproach;
         self.pending_movement = Some(movement);
@@ -5761,18 +5764,25 @@ impl LaneEngine {
                 let current_pos = self.active_mover_position().map(|position| position.point);
                 let arrived = current_pos
                     .is_some_and(|position| quest_search_arrived(position, destination.point));
-                let candidates = bounded_candidates(
+                let (candidates, travel_only) = objective_search_candidates(
                     alternatives
                         .into_iter()
                         .map(|position| position.point)
                         .collect(),
                     current_pos.unwrap_or(destination.point),
+                    destination.point,
                 );
                 let Some(destination) = self.next_search_destination(
                     key,
                     &candidates,
                     arrived.then_some(destination.point),
                 ) else {
+                    if travel_only {
+                        self.waiting(format!(
+                            "quest {quest} objective {objective} is waiting to retry its distant waypoint"
+                        ));
+                        return true;
+                    }
                     let origin = current_pos.unwrap_or(destination.point);
                     let roam = self.next_search_roam_destination(key, origin);
                     tracing::info!(lane=?self.state.lane, quest, objective, x=roam.x, y=roam.y, "quest objective search found no new hint; roaming before another search");
@@ -7659,6 +7669,12 @@ fn relocate_moved_mob_corpse(
     true
 }
 
+fn movement_step_due(last_step: Option<Instant>, now: Instant) -> bool {
+    last_step.is_none_or(|at| {
+        now.saturating_duration_since(at) >= MOVEMENT_STEP_INTERVAL - MOVEMENT_STEP_EARLY_TOLERANCE
+    })
+}
+
 fn movement_step_distance(run_speed: f32, last_step: Option<Instant>, now: Instant) -> f32 {
     let elapsed = last_step
         .map(|at| now.saturating_duration_since(at))
@@ -7724,7 +7740,25 @@ fn giver_retry_delay(attempts: u8) -> Duration {
 }
 
 fn bounded_candidates(candidates: Vec<Vec3>, origin: Vec3) -> Vec<Vec3> {
-    bounded_candidates_within(candidates, origin, 250.0)
+    bounded_candidates_within(candidates, origin, QUEST_LOCAL_SEARCH_RADIUS)
+}
+
+fn objective_search_candidates(
+    alternatives: Vec<Vec3>,
+    origin: Vec3,
+    destination: Vec3,
+) -> (Vec<Vec3>, bool) {
+    let candidates = bounded_candidates(alternatives, origin);
+    // The radius limits the local sweep, not travel to the objective. Keep
+    // the primary waypoint when there is no nearby hint; the normal route
+    // planner still has to find a valid path before movement can proceed.
+    if candidates.is_empty()
+        && Yards::between(origin, destination)
+            .is_some_and(|distance| distance.0 > QUEST_LOCAL_SEARCH_RADIUS)
+    {
+        return (vec![destination], true);
+    }
+    (candidates, false)
 }
 
 fn bounded_candidates_within(
@@ -12094,6 +12128,63 @@ mod tests {
         assert_eq!(
             movement_failure(MOVEMENT_OPERATION_TIMEOUT, MOVEMENT_STALL_TIMEOUT),
             Some(MovementFailure::TimedOut)
+        );
+    }
+
+    #[test]
+    fn distant_quest_objective_can_be_selected_beyond_the_local_search_radius() {
+        let origin = Vec3::new(-6176.33, 370.02, 399.19);
+        let destination = Vec3::new(-5670.42, 687.54, 387.924);
+        assert!(origin.distance(destination) > 590.0);
+
+        let (mut engine, _proxy_rx) =
+            test_engine(Mission::quest(MissionId(11)), Default::default());
+        let key = (287, 0, 0);
+        let (candidates, travel_only) =
+            objective_search_candidates(vec![destination], origin, destination);
+
+        assert!(travel_only);
+        assert_eq!(
+            engine.next_search_destination(key, &candidates, None),
+            Some(destination)
+        );
+        engine
+            .search_attempts
+            .entry(key)
+            .or_default()
+            .insert(search_point_key(destination));
+        assert_eq!(engine.next_search_destination(key, &candidates, None), None);
+        assert!(engine.search_retry_after[&key] > Instant::now());
+    }
+
+    #[test]
+    fn movement_pacing_uses_the_start_of_the_previous_tick() {
+        let first_tick = Instant::now();
+        let geometry_finished = first_tick + Duration::from_millis(35);
+        let next_tick = first_tick + MOVEMENT_STEP_INTERVAL;
+
+        assert!(!movement_step_due(Some(geometry_finished), next_tick));
+        assert!(movement_step_due(Some(first_tick), next_tick));
+        assert!(!movement_step_due(
+            Some(first_tick),
+            first_tick + Duration::from_millis(50),
+        ));
+        assert!((movement_step_distance(7.0, Some(first_tick), next_tick) - 0.7).abs() < 0.001);
+    }
+
+    #[test]
+    fn objective_search_keeps_local_hints_and_rejects_invalid_distant_goals() {
+        let origin = Vec3::default();
+        let nearby = Vec3::new(30.0, 0.0, 0.0);
+        let distant = Vec3::new(600.0, 0.0, 0.0);
+        let invalid = Vec3::new(f32::INFINITY, 0.0, 0.0);
+        assert_eq!(
+            objective_search_candidates(vec![distant, nearby], origin, distant),
+            (vec![nearby], false)
+        );
+        assert_eq!(
+            objective_search_candidates(vec![invalid], origin, invalid),
+            (vec![], false)
         );
     }
 
