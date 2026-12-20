@@ -32,6 +32,7 @@ class WowBotServiceScriptTests(unittest.TestCase):
         self.write_command("cargo", self.fake_cargo())
         self.write_command("launchctl", self.fake_launchctl())
         self.write_command("sleep", "#!/bin/sh\nexit 0\n")
+        self.write_command("pgrep", "#!/bin/sh\nexit 1\n")
 
     def write_command(self, name, contents):
         command = self.bin_dir / name
@@ -43,6 +44,7 @@ class WowBotServiceScriptTests(unittest.TestCase):
         return """#!/bin/sh
 set -eu
 printf '%s\\n' "$*" >> "$FAKE_CARGO_LOG"
+if [ "${FAKE_CARGO_FAIL:-0}" = 1 ]; then exit 1; fi
 python3 - <<'PY'
 import json
 import os
@@ -50,6 +52,8 @@ from pathlib import Path
 
 target = (Path.cwd() / os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 for package in ("wow-bot-supervisor", "wow-bot-worker"):
+    if package == "wow-bot-worker" and os.environ.get("FAKE_MISSING_WORKER") == "1":
+        continue
     binary = target / "debug" / package
     binary.parent.mkdir(parents=True, exist_ok=True)
     binary.write_text(f"#!/bin/sh\\n# Built in {target}\\nexit 0\\n")
@@ -162,6 +166,35 @@ esac
         for name in ("wow-bot-supervisor", "wow-bot-worker"):
             self.assertIn(str(custom), (service_bin / name).read_text())
             self.assertEqual((default / name).read_text(), "stale default")
+
+    def test_restart_leaves_running_service_and_binaries_untouched_on_failed_build_or_missing_artifact(self):
+        self.assertEqual(self.run_service("start").returncode, 0)
+        installed = self.root / "tmp" / f"bin-{os.getuid()}"
+        prior = {name: (installed / name).read_bytes() for name in ("wow-bot-supervisor", "wow-bot-worker")}
+        for failure in ("FAKE_CARGO_FAIL", "FAKE_MISSING_WORKER"):
+            with self.subTest(failure=failure):
+                self.state_file.write_text("original running service")
+                result = self.run_service("restart", **{failure: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(self.state_file.is_file(), result.stderr)
+                self.assertEqual(self.state_file.read_text(), "original running service")
+                for name, contents in prior.items():
+                    self.assertEqual((installed / name).read_bytes(), contents)
+                self.assertEqual(list(installed.glob(".install-*")), [])
+
+    def test_restart_installs_one_staged_pair(self):
+        self.assertEqual(self.run_service("start").returncode, 0)
+        self.state_file.write_text("original running service")
+        custom = self.root / "new target"
+        restarted = self.run_service("restart", CARGO_TARGET_DIR=str(custom))
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.assertIn("Stopped wow-bot service.", restarted.stdout)
+        self.assertEqual(self.state_file.read_text(), "")
+        self.assertEqual(len(self.cargo_log.read_text().splitlines()), 2)
+        installed = self.root / "tmp" / f"bin-{os.getuid()}"
+        for name in ("wow-bot-supervisor", "wow-bot-worker"):
+            self.assertIn(str(custom), (installed / name).read_text())
+        self.assertEqual(list(installed.glob(".install-*")), [])
 
     def test_failed_start_unloads_keepalive_service(self):
         result = self.run_service("start", FAKE_START_INACTIVE="1")

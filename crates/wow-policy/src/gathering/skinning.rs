@@ -1,4 +1,4 @@
-use super::resource::{has_observed_tool, safe_to_gather};
+use super::resource::{has_observed_tool_category, safe_to_gather};
 use wow_domain::{EntityId, gathering::*};
 use wow_state::{Snapshot, entities::EntityKind};
 
@@ -29,7 +29,7 @@ pub fn ready_skinning_spell(snapshot: &Snapshot, target: EntityId) -> Option<(u3
         || skill <= 0
         || skill < required_skill
         || from.map != to.map
-        || !has_observed_tool(snapshot, SKINNING_KNIFE)
+        || !has_observed_tool_category(snapshot, SKINNING_TOOL_CATEGORY)
         || !safe_to_gather(snapshot)
     {
         return None;

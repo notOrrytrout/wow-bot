@@ -9,6 +9,16 @@ pub enum EntityKind {
     Player,
     GameObject,
 }
+/// Conservative static NPC reaction for the observed local player.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FactionReaction {
+    #[default]
+    Unknown,
+    Friendly,
+    Neutral,
+    Hostile,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntityState {
     pub id: EntityId,
@@ -46,6 +56,8 @@ pub struct EntityState {
     pub summoned_by: Option<EntityId>,
     pub target: Option<EntityId>,
     pub hostile: bool,
+    #[serde(default)]
+    pub faction_reaction: FactionReaction,
     pub interactable: bool,
     /// Stock observed ready game-object chest, not inferred from a static spawn.
     #[serde(default)]

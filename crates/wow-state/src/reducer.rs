@@ -42,6 +42,21 @@ fn mark_entity_changed(delta: &mut StateDelta, entity: EntityId, sections: &[&st
         .extend(sections.iter().map(|section| (*section).into()));
 }
 
+fn enter_character_world(state: &mut AuthoritativeState, character: u64) {
+    let previous = state.session.character_guid;
+    if state.session.in_world || previous.is_some() {
+        clear_world_transients(state);
+        if previous != Some(character) || character == 0 {
+            state.position = Default::default();
+            state.quests = Default::default();
+            state.inventory = Default::default();
+            state.professions = Default::default();
+            state.capabilities = Default::default();
+            state.group = Default::default();
+        }
+    }
+}
+
 fn clear_world_transients(state: &mut AuthoritativeState) {
     state.entities = Default::default();
     state.auras = Default::default();
@@ -61,6 +76,13 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.vendor = None;
     state.inventory.vendor_inventory = None;
     state.inventory.money_authoritative = false;
+    state.inventory.money = 0;
+    state.inventory.items.clear();
+    state.inventory.instances.clear();
+    state.inventory.free_slots = 0;
+    state.inventory.equipped_items.clear();
+    state.inventory.equipped_item_instances.clear();
+    state.inventory.equipped_ranged_item = None;
     state.inventory.instances_authoritative = false;
     state.inventory.equipment_slots_authoritative = false;
     state.inventory.owned_item_permanent_enchants.clear();
@@ -84,8 +106,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             character_guid,
             position,
         } => {
-            if state.session.in_world {
-                clear_world_transients(state);
+            if state.session.in_world || state.session.character_guid.is_some() {
+                enter_character_world(state, character_guid);
                 delta.changed.extend(
                     [
                         "entities",
@@ -98,6 +120,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                         "group",
                         "quests",
                         "inventory",
+                        "professions",
+                        "capabilities",
                         "trainer",
                     ]
                     .map(str::to_owned),
@@ -115,14 +139,17 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             character_guid,
             position,
         } => {
+            if state.session.in_world || state.session.character_guid.is_some() {
+                enter_character_world(state, character_guid);
+            } else {
+                clear_world_transients(state);
+            }
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
             state.position.player = Some(position);
-            state.inventory.bank = Default::default();
             state.position.moving = false;
             state.position.flags = 0;
             state.position.client_time = 0;
-            clear_world_transients(state);
             delta.changed.extend(
                 [
                     "session",
@@ -137,6 +164,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     "group",
                     "quests",
                     "inventory",
+                    "professions",
+                    "capabilities",
                     "trainer",
                 ]
                 .map(str::to_owned),
@@ -374,6 +403,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::InventoryTotals { items } => {
+            state.inventory.items = items;
+            delta.changed.push("inventory".into());
+        }
+        ProtocolObservation::InventoryInstancesUnavailable => {
+            state.inventory.instances.clear();
+            state.inventory.instances_authoritative = false;
+            delta.changed.push("inventory".into());
+        }
         ProtocolObservation::ItemTemplate { item, metadata } => {
             state.inventory.item_metadata.insert(item, metadata);
             delta.changed.push("inventory".into());
@@ -573,8 +611,22 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("quests".into());
         }
         ProtocolObservation::SpellKnown { spell } => {
-            state.capabilities.spells.insert(spell);
+            if spell != 0 && state.capabilities.spells.insert(spell) {
+                delta.changed.push("capabilities".into());
+            }
+        }
+        ProtocolObservation::InitialSpellbook { spells } => {
+            let old = std::mem::replace(&mut state.capabilities.spells, spells);
+            for forgotten in old.difference(&state.capabilities.spells) {
+                state.capabilities.spell_cooldowns.remove(forgotten);
+            }
             delta.changed.push("capabilities".into());
+        }
+        ProtocolObservation::SpellForgotten { spell } => {
+            if state.capabilities.spells.remove(&spell) {
+                state.capabilities.spell_cooldowns.remove(&spell);
+                delta.changed.push("capabilities".into());
+            }
         }
         ProtocolObservation::SpellCooldown { spell, ready_at_ms } => {
             state
@@ -823,6 +875,37 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use wow_domain::{EntityId, Vec3, WorldPosition};
+
+    #[test]
+    fn refreshed_spellbook_and_forgetting_withdraw_stale_capabilities() {
+        let mut state = AuthoritativeState::default();
+        reduce(&mut state, ProtocolObservation::SpellKnown { spell: 7 });
+        reduce(
+            &mut state,
+            ProtocolObservation::SpellCooldown {
+                spell: 7,
+                ready_at_ms: 100,
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::SpellCooldown {
+                spell: 19,
+                ready_at_ms: 100,
+            },
+        ); // item cooldown
+        reduce(
+            &mut state,
+            ProtocolObservation::InitialSpellbook {
+                spells: [8, 9].into_iter().collect(),
+            },
+        );
+        assert_eq!(state.capabilities.spells, [8, 9].into_iter().collect());
+        assert!(!state.capabilities.spell_cooldowns.contains_key(&7));
+        assert_eq!(state.capabilities.spell_cooldowns.get(&19), Some(&100));
+        reduce(&mut state, ProtocolObservation::SpellForgotten { spell: 8 });
+        assert_eq!(state.capabilities.spells, [9].into_iter().collect());
+    }
 
     #[test]
     fn repeated_desync_diagnostics_do_not_accumulate_unbounded_history() {
@@ -1433,14 +1516,64 @@ mod tests {
         assert!(state.active_casts.is_empty());
         assert!(state.quests.giver_status.is_empty());
         assert!(state.quests.active.contains_key(&42));
-        assert_eq!(state.inventory.count(99), 2);
+        assert!(
+            state.inventory.items.is_empty(),
+            "require new carried evidence after transfer"
+        );
         assert!(state.capabilities.spells.contains(&686));
+    }
+
+    #[test]
+    fn character_swap_requires_new_player_owned_evidence_without_intervening_logout() {
+        for world_change in [false, true] {
+            let mut state = AuthoritativeState::default();
+            state.session.character_guid = Some(7);
+            state.session.in_world = true;
+            state.session.authenticated = true;
+            state.inventory.items.insert(99, 2);
+            state.inventory.money = 37;
+            state.inventory.money_authoritative = true;
+            state.inventory.instances_authoritative = true;
+            state.quests.active.insert(42, QuestProgress::default());
+            state.quests.completed.push(15);
+            state.capabilities.spells.insert(686);
+            state.capabilities.class_id = Some(9);
+            state.professions.known = true;
+            state.professions.skills.insert(186, (45, 75));
+            let next = WorldPosition::default();
+            reduce(
+                &mut state,
+                if world_change {
+                    ProtocolObservation::WorldChanged {
+                        character_guid: 8,
+                        position: next,
+                    }
+                } else {
+                    ProtocolObservation::EnteredWorld {
+                        character_guid: 8,
+                        position: Some(next),
+                    }
+                },
+            );
+            assert!(state.session.authenticated);
+            assert_eq!(state.session.character_guid, Some(8));
+            assert!(state.inventory.items.is_empty());
+            assert!(!state.inventory.instances_authoritative);
+            assert!(!state.inventory.money_authoritative);
+            assert!(state.quests.active.is_empty());
+            assert!(state.quests.completed.is_empty());
+            assert!(state.capabilities.spells.is_empty());
+            assert!(state.capabilities.class_id.is_none());
+            assert!(state.professions.skills.is_empty());
+            assert!(!state.professions.known);
+        }
     }
 
     #[test]
     fn repeated_world_entry_clears_old_session_npcs() {
         let mut state = AuthoritativeState::default();
         state.session.in_world = true;
+        state.session.character_guid = Some(7);
         state.entities.0.insert(
             EntityId(99),
             EntityState {
@@ -1604,7 +1737,7 @@ mod tests {
                 },
             },
         );
-        assert_eq!(state.inventory.instances.get(&item.guid), Some(&item));
+        assert!(state.inventory.instances.is_empty());
         assert_eq!(state.inventory.usable_instance(99), None);
         reduce(
             &mut state,

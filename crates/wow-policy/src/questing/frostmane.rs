@@ -45,7 +45,9 @@ pub fn eligible_position(snapshot: &Snapshot, player: EntityId) -> Option<WorldP
         && state.transport.attached != Some(true)
         && locomotion == LocomotionMode::Ground
         && !locomotion.blocks_ground_steps(state.position.flags)
-        && !state.active_casts.contains_key(&player)
+        && state
+            .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+            .is_none()
         && crate::combat::engagement::attackers(snapshot).is_empty()
         && kills_confirmed(snapshot))
     .then_some(position)

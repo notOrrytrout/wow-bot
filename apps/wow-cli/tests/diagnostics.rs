@@ -988,3 +988,76 @@ fn debug_cli_rejects_ambiguous_or_invalid_inline_json_before_connecting() {
         assert_eq!(reply["error"]["code"], expected);
     }
 }
+
+#[test]
+fn navigation_export_does_not_draw_rejected_steps_or_join_movement_ids() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Navigation,
+        LaneId(7),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = |sequence: u64, kind: &str, movement_id: u64, x: f64| {
+        json!({"format_version":1,"lane":7,"run_id":"offline-fixture",
+            "unix_ms":sequence,"sequence":sequence,"record_type":kind,"movement_id":movement_id,
+            "from":{"x":x-1.0,"y":0.0,"z":0.0},"to":{"x":x,"y":0.0,"z":0.0}})
+    };
+    let rows = [
+        record(1, "movement_step_selected", 11, 1.0),
+        record(2, "movement_step_rejected", 11, 9000.0),
+        record(3, "movement_step_selected", 11, 2.0),
+        record(4, "movement_step_selected", 12, 51.0),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(|value| format!("{value}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for format in ["json", "geojson", "svg"] {
+        let output = fixture.0.join(format!("navigation.{format}"));
+        let report = success(
+            fixture
+                .cli()
+                .args([
+                    "navigation",
+                    "export",
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--format",
+                    format,
+                    "--output",
+                    output.to_str().unwrap(),
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(report["selected_steps"], 3);
+        assert_eq!(report["segments"], 2);
+        let data = fs::read_to_string(output).unwrap();
+        assert!(!data.contains("9000.0"));
+        match format {
+            "json" => {
+                let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(parsed["segments"][0]["movement_id"], 11);
+                assert_eq!(parsed["segments"][0]["points"].as_array().unwrap().len(), 3);
+                assert_eq!(parsed["segments"][1]["movement_id"], 12);
+                assert_eq!(parsed["segments"][1]["points"].as_array().unwrap().len(), 2);
+            }
+            "geojson" => {
+                let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(parsed["type"], "FeatureCollection");
+                assert_eq!(parsed["features"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    parsed["features"][0]["geometry"]["coordinates"],
+                    json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+                );
+            }
+            _ => assert_eq!(data.matches("<polyline").count(), 2),
+        }
+    }
+}

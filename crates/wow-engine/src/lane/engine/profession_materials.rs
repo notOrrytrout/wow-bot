@@ -179,7 +179,8 @@ impl LaneEngine {
                 money_before,
                 ack: true,
                 ..
-            } if snapshot.state.inventory.money == money_before - offer.price
+            } if snapshot.state.inventory.money_authoritative
+                && snapshot.state.inventory.money == money_before - offer.price
                 && snapshot.state.inventory.instances_authoritative
                 && materials::backpack_count(&snapshot, offer.item).saturating_sub(before)
                     >= offer.units =>
@@ -192,7 +193,9 @@ impl LaneEngine {
                 money_before,
                 ack: true,
                 ..
-            } if snapshot.state.inventory.money < money_before - offer.price => {
+            } if snapshot.state.inventory.money_authoritative
+                && snapshot.state.inventory.money < money_before - offer.price =>
+            {
                 Phase::Stopped("craft_material_price_unconfirmed")
             }
             Phase::Buying { offer, .. }

@@ -11,18 +11,18 @@ use tentacli::{
     plugins::wow::wotlk::realm::object::{
         Object, ObjectMap, ObjectProcessor, ObjectTypeId, object_names, objects,
         types::{
-            movement::{MovementFlags, MovementInfo, UnitMoveType},
+            movement::{MovementFlags, MovementInfo, ObjectUpdateFlags, UnitMoveType},
             packed_guid::PackedGuid,
-            update_fields::{FieldValue, ItemField, PlayerField, UnitField},
+            update_fields::{ContainerField, FieldValue, ItemField, PlayerField, UnitField},
         },
     },
 };
 use tokio::sync::RwLock;
 use wow_domain::binary::{array_at, u16_le, u32_le};
 use wow_domain::{EntityId, WorldPosition};
-use wow_state::{ProtocolObservation, capabilities::TalentRank};
+use wow_state::{ProtocolObservation, capabilities::TalentRank, inventory::InventoryItemInstance};
 
-use crate::objects::object_to_entity;
+use crate::objects::{object_to_entity, object_to_entity_for_player};
 mod motion;
 
 const SMSG_TALENTS_INFO: u16 = 0x04c0;
@@ -118,8 +118,8 @@ pub struct ObjectObservationRuntime {
     motion: BTreeMap<EntityId, motion::Motion>,
     known: BTreeMap<EntityId, wow_state::entities::EntityState>,
     known_quest_slots: QuestSlots,
-    known_inventory: BTreeMap<u32, u32>,
-    known_inventory_instances: Vec<wow_state::inventory::InventoryItemInstance>,
+    known_inventory: Option<BTreeMap<u32, u32>>,
+    known_inventory_instances: Option<Vec<InventoryItemInstance>>,
     known_backpack_free_slots: Option<u16>,
     known_controlled_mover: Option<EntityId>,
     last_controlled_position: Option<WorldPosition>,
@@ -155,8 +155,8 @@ impl ObjectObservationRuntime {
             motion: BTreeMap::new(),
             known: BTreeMap::new(),
             known_quest_slots: BTreeMap::new(),
-            known_inventory: BTreeMap::new(),
-            known_inventory_instances: Vec::new(),
+            known_inventory: None,
+            known_inventory_instances: None,
             known_backpack_free_slots: None,
             known_controlled_mover: None,
             last_controlled_position: None,
@@ -217,8 +217,8 @@ impl ObjectObservationRuntime {
         (self.processor, self.context) = new_processor_context()?;
         self.motion.clear();
         self.known.clear();
-        self.known_inventory.clear();
-        self.known_inventory_instances.clear();
+        self.known_inventory = None;
+        self.known_inventory_instances = None;
         self.known_backpack_free_slots = None;
         self.known_controlled_mover = None;
         self.last_controlled_position = None;
@@ -334,11 +334,17 @@ impl ObjectObservationRuntime {
         let mut current = BTreeMap::new();
         {
             let guard = self.context.read().await;
-            let mut inventory = BTreeMap::<u32, u32>::new();
-            let mut inventory_instances = Vec::new();
+            let mut inventory = None;
+            let mut inventory_instances = None;
+            let mut backpack_free_slots = None;
             let mut permanent_enchants = BTreeMap::new();
             if let Some(map) = objects(&guard) {
                 let names = object_names(&guard);
+                let player_faction = self
+                    .player_guid
+                    .and_then(|player| map.get(&PackedGuid(player.0)))
+                    .and_then(|player| player.as_unit())
+                    .and_then(|player| player.faction_template());
                 if let Some(player) = self.player_guid
                     && let Some(owner) = map.get(&PackedGuid(player.0))
                     && let Some(slots) = inventory_slot_guids(owner)
@@ -391,20 +397,26 @@ impl ObjectObservationRuntime {
                     self.last_controlled_position = controlled_position;
                     self.last_controlled_flags = controlled_flags;
                 }
-                let backpack_slots: BTreeMap<u64, u8> = self
-                    .player_guid
-                    .and_then(|player| map.values().find(|object| object.guid().0 == player.0))
-                    .map(backpack_slots_of)
-                    .unwrap_or_default();
-                if let Some(player) = self
-                    .player_guid
-                    .and_then(|player| map.values().find(|object| object.guid().0 == player.0))
-                    && let Some(free_slots) = backpack_free_slots_of(player)
-                    && self.known_backpack_free_slots != Some(free_slots)
+                if let Some(player) = self.player_guid
+                    && let Some(owner) = map.get(&PackedGuid(player.0))
+                    && let Some(slots) = observed_backpack_slots(owner)
                 {
-                    observations
-                        .push(ProtocolObservation::InventoryFreeSlots { count: free_slots });
-                    self.known_backpack_free_slots = Some(free_slots);
+                    backpack_free_slots = Some(
+                        slots
+                            .iter()
+                            .filter(|slot| slot.is_none_or(|guid| guid == 0))
+                            .count() as u16,
+                    );
+                    inventory_instances = backpack_instances(slots, map, player);
+                    if let Some(backpack) = &inventory_instances {
+                        inventory = carried_counts(owner, backpack, map, player);
+                    }
+                }
+                if self.known_backpack_free_slots != backpack_free_slots {
+                    observations.push(ProtocolObservation::InventoryFreeSlots {
+                        count: backpack_free_slots.unwrap_or(0),
+                    });
+                    self.known_backpack_free_slots = backpack_free_slots;
                 }
                 if let Some(item) = self
                     .player_guid
@@ -430,7 +442,8 @@ impl ObjectObservationRuntime {
                     self.known_equipment_condition = Some(equipment_condition);
                 }
                 for object in map.values() {
-                    let mut entity = object_to_entity(object, names, self.map_id);
+                    let mut entity =
+                        object_to_entity_for_player(object, names, self.map_id, player_faction);
                     if incoming_motion
                         .as_ref()
                         .is_some_and(|(id, _)| *id == entity.id)
@@ -467,32 +480,6 @@ impl ObjectObservationRuntime {
                             raw_max_powers=?object.unit_fields.get(&UnitField::MaxPowers),
                             "player combat state observation updated"
                         );
-                    }
-                    if self
-                        .player_guid
-                        .is_some_and(|player| item_owned_by(object, player))
-                    {
-                        if let (Some(entry), Some(stack)) =
-                            (object.entry_id(), item_stack_count(object))
-                        {
-                            if entry != 0 && stack != 0 {
-                                *inventory.entry(entry).or_default() = inventory
-                                    .get(&entry)
-                                    .copied()
-                                    .unwrap_or_default()
-                                    .saturating_add(stack);
-                                if let Some(&slot) = backpack_slots.get(&object.guid().0) {
-                                    inventory_instances.push(
-                                        wow_state::inventory::InventoryItemInstance {
-                                            item: entry,
-                                            guid: EntityId(object.guid().0),
-                                            backpack_slot: slot,
-                                            count: stack,
-                                        },
-                                    );
-                                }
-                            }
-                        }
                     }
                     if self.player_guid == Some(entity.id) {
                         entity.self_resurrection_spell = observed_self_resurrection_field(
@@ -612,29 +599,23 @@ impl ObjectObservationRuntime {
                     current.insert(entity.id, entity);
                 }
             }
-            let mut inventory_entries: std::collections::BTreeSet<u32> =
-                self.known_inventory.keys().copied().collect();
-            inventory_entries.extend(inventory.keys().copied());
-            for item in inventory_entries {
-                let count = inventory.get(&item).copied().unwrap_or_default();
-                if self.known_inventory.get(&item).copied().unwrap_or_default() != count {
-                    observations.push(ProtocolObservation::InventoryCount { item, count });
-                }
+            if inventory != self.known_inventory {
+                observations.push(ProtocolObservation::InventoryTotals {
+                    items: inventory.clone().unwrap_or_default(),
+                });
+                self.known_inventory = inventory;
             }
-            self.known_inventory = inventory;
             if permanent_enchants != self.known_permanent_enchants {
                 observations.push(ProtocolObservation::OwnedItemPermanentEnchants {
                     slots: permanent_enchants.clone(),
                 });
                 self.known_permanent_enchants = permanent_enchants;
             }
-            inventory_instances.sort_by_key(|item| (item.item, item.backpack_slot, item.guid.0));
-            if inventory_instances != self.known_inventory_instances {
-                observations.push(ProtocolObservation::InventoryInstances {
-                    items: inventory_instances.clone(),
-                });
-                self.known_inventory_instances = inventory_instances;
-            }
+            observe_backpack_instances(
+                &mut self.known_inventory_instances,
+                inventory_instances,
+                &mut observations,
+            );
         }
         for removed in self
             .known
@@ -867,40 +848,137 @@ fn equipment_condition_from_durabilities(
     result
 }
 
-fn backpack_slots_of(
-    object: &tentacli::plugins::wow::wotlk::realm::object::Object,
-) -> BTreeMap<u64, u8> {
-    let mut slots = BTreeMap::new();
-    let Some(FieldValue::LongArray(values)) = object.player_fields.get(&PlayerField::PackSlot)
-    else {
-        return slots;
+const EMPTY_BACKPACK: [Option<u64>; 16] = [None; 16];
+const EMPTY_EQUIPPED: [Option<u64>; 23] = [None; 23];
+
+fn full_own_player_object(object: &Object) -> bool {
+    object.object_type_id() == ObjectTypeId::Player
+        && object.movement.as_ref().is_some_and(|movement| {
+            movement
+                .object_update_flags
+                .contains(ObjectUpdateFlags::SELF)
+        })
+}
+
+fn observed_backpack_slots(object: &Object) -> Option<&[Option<u64>]> {
+    match object.player_fields.get(&PlayerField::PackSlot) {
+        Some(FieldValue::LongArray(slots)) if slots.len() == EMPTY_BACKPACK.len() => Some(slots),
+        // Sparse stock create blocks omit zero fields. Only a full local-player
+        // creation attests that every absent backpack slot starts empty.
+        None if full_own_player_object(object) => Some(&EMPTY_BACKPACK),
+        _ => None,
+    }
+}
+
+fn owned_stack(map: &ObjectMap, player: EntityId, guid: u64) -> Option<(u32, u32)> {
+    let item = map.get(&PackedGuid(guid))?;
+    (matches!(
+        item.object_type_id(),
+        ObjectTypeId::Item | ObjectTypeId::Container
+    ) && item_owned_by(item, player))
+    .then_some(())?;
+    Some((
+        item.entry_id().filter(|id| *id != 0)?,
+        item_stack_count(item)?,
+    ))
+}
+
+fn backpack_instances(
+    slots: &[Option<u64>],
+    map: &ObjectMap,
+    player: EntityId,
+) -> Option<Vec<InventoryItemInstance>> {
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(position, guid)| guid.filter(|guid| *guid != 0).map(|guid| (position, guid)))
+        .map(|(position, guid)| {
+            let (item, count) = owned_stack(map, player, guid)?;
+            Some(InventoryItemInstance {
+                item,
+                guid: EntityId(guid),
+                backpack_slot: 23 + u8::try_from(position).ok()?,
+                count,
+            })
+        })
+        .collect()
+}
+
+fn observe_backpack_instances(
+    previous: &mut Option<Vec<InventoryItemInstance>>,
+    current: Option<Vec<InventoryItemInstance>>,
+    output: &mut Vec<ProtocolObservation>,
+) {
+    if current != *previous {
+        output.push(match &current {
+            Some(items) => ProtocolObservation::InventoryInstances {
+                items: items.clone(),
+            },
+            None => ProtocolObservation::InventoryInstancesUnavailable,
+        });
+        *previous = current;
+    }
+}
+
+fn carried_counts(
+    player_object: &Object,
+    backpack: &[InventoryItemInstance],
+    map: &ObjectMap,
+    player: EntityId,
+) -> Option<BTreeMap<u32, u32>> {
+    let gear = match inventory_slot_guids(player_object) {
+        Some(slots) if slots.len() == EMPTY_EQUIPPED.len() => slots,
+        None if full_own_player_object(player_object) => &EMPTY_EQUIPPED,
+        _ => return None,
     };
-    for (index, guid) in values.iter().enumerate() {
-        if let Some(guid) = *guid {
-            if guid != 0 {
-                if let Ok(slot) = u8::try_from(23usize + index) {
-                    slots.insert(guid, slot);
-                }
+    let mut counts = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |guid, item, count| {
+        if !seen.insert(guid) {
+            return None;
+        }
+        let total = counts.entry(item).or_insert(0_u32);
+        *total = total.saturating_add(count);
+        Some(())
+    };
+    for instance in backpack {
+        add(instance.guid.0, instance.item, instance.count)?;
+    }
+    // Only containers in the four equipped bag slots contribute carried
+    // contents. Player-owned bank/buyback objects never qualify.
+    for guid in gear[19..23]
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|guid| *guid != 0)
+    {
+        let bag = map.get(&PackedGuid(guid)).filter(|bag| {
+            bag.object_type_id() == ObjectTypeId::Container && item_owned_by(bag, player)
+        })?;
+        let slots = bag
+            .container_fields
+            .get(&ContainerField::NumSlots)
+            .and_then(field_u32)?;
+        if !(1..=36).contains(&slots) {
+            return None;
+        }
+        if let Some(field) = bag.container_fields.get(&ContainerField::Slot) {
+            let FieldValue::LongArray(contents) = field else {
+                return None;
+            };
+            for guid in contents
+                .get(..slots as usize)?
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|guid| *guid != 0)
+            {
+                let (item, count) = owned_stack(map, player, guid)?;
+                add(guid, item, count)?;
             }
         }
     }
-    slots
-}
-
-fn backpack_free_slots_of(
-    object: &tentacli::plugins::wow::wotlk::realm::object::Object,
-) -> Option<u16> {
-    let Some(FieldValue::LongArray(values)) = object.player_fields.get(&PlayerField::PackSlot)
-    else {
-        return None;
-    };
-    u16::try_from(
-        values
-            .iter()
-            .filter(|guid| guid.is_none_or(|guid| guid == 0))
-            .count(),
-    )
-    .ok()
+    Some(counts)
 }
 
 fn item_owned_by(
@@ -937,7 +1015,8 @@ fn observed_self_resurrection_field(dead: bool, field: Option<&FieldValue>) -> O
 
 fn player_money(object: &tentacli::plugins::wow::wotlk::realm::object::Object) -> Option<u64> {
     match object.player_fields.get(&PlayerField::Coinage) {
-        Some(FieldValue::Integer(value)) if *value >= 0 => Some(*value as u64),
+        Some(FieldValue::Integer(value)) => Some(u64::from(*value as u32)),
+        None if full_own_player_object(object) => Some(0),
         _ => None,
     }
 }
@@ -1378,6 +1457,108 @@ mod tests {
         ));
     }
 
+    fn inventory_object(guid: u64, kind: ObjectTypeId) -> Object {
+        Object {
+            guid: PackedGuid(guid),
+            object_type_id: kind,
+            object_type_mask: Default::default(),
+            movement: None,
+            object_fields: Default::default(),
+            unit_fields: Default::default(),
+            player_fields: Default::default(),
+            item_fields: Default::default(),
+            container_fields: Default::default(),
+            game_object_fields: Default::default(),
+            dynamic_object_fields: Default::default(),
+            corpse_fields: Default::default(),
+        }
+    }
+
+    #[test]
+    fn backpack_publication_distinguishes_empty_complete_and_missing_objects() {
+        let owner = EntityId(1);
+        let mut player = inventory_object(owner.0, ObjectTypeId::Player);
+        let map = ObjectMap::default();
+        assert!(
+            observed_backpack_slots(&player).is_none(),
+            "no self create evidence"
+        );
+        player.movement = Some(
+            tentacli::plugins::wow::wotlk::realm::object::types::movement::Movement {
+                object_update_flags: ObjectUpdateFlags::SELF,
+                ..Default::default()
+            },
+        );
+        let mut output = Vec::new();
+        let mut previous = None;
+        let slots = observed_backpack_slots(&player).unwrap();
+        observe_backpack_instances(
+            &mut previous,
+            backpack_instances(slots, &map, owner),
+            &mut output,
+        );
+        assert!(
+            matches!(output.pop(), Some(ProtocolObservation::InventoryInstances { items }) if items.is_empty())
+        );
+
+        let mut slots = EMPTY_BACKPACK.to_vec();
+        slots[0] = Some(77);
+        player
+            .player_fields
+            .insert(PlayerField::PackSlot, FieldValue::LongArray(slots));
+        let current = backpack_instances(observed_backpack_slots(&player).unwrap(), &map, owner);
+        assert!(
+            current.is_none(),
+            "stock slot referenced an item not yet received"
+        );
+        observe_backpack_instances(&mut previous, current, &mut output);
+        assert!(matches!(
+            output.pop(),
+            Some(ProtocolObservation::InventoryInstancesUnavailable)
+        ));
+    }
+
+    #[test]
+    fn carried_inventory_excludes_buyback_and_counts_known_equipped_bag_contents() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::ObjectField;
+        let owner = EntityId(1);
+        let mut player = inventory_object(owner.0, ObjectTypeId::Player);
+        let mut slots = EMPTY_EQUIPPED.to_vec();
+        slots[19] = Some(10);
+        player
+            .player_fields
+            .insert(PlayerField::InvSlot, FieldValue::LongArray(slots));
+        let mut bag = inventory_object(10, ObjectTypeId::Container);
+        bag.item_fields
+            .insert(ItemField::Owner, FieldValue::Long(owner.0));
+        bag.container_fields
+            .insert(ContainerField::NumSlots, FieldValue::Integer(4));
+        bag.container_fields.insert(
+            ContainerField::Slot,
+            FieldValue::LongArray(vec![Some(11), None, None, None]),
+        );
+        let item = |guid, count| {
+            let mut item = inventory_object(guid, ObjectTypeId::Item);
+            item.item_fields
+                .insert(ItemField::Owner, FieldValue::Long(owner.0));
+            item.item_fields
+                .insert(ItemField::StackCount, FieldValue::Integer(count));
+            item.object_fields
+                .insert(ObjectField::Entry, FieldValue::Integer(42));
+            item
+        };
+        let mut map = ObjectMap::default();
+        map.insert(PackedGuid(10), bag);
+        map.insert(PackedGuid(11), item(11, 2));
+        map.insert(PackedGuid(77), item(77, 3)); // same owner, not carried (e.g. buyback)
+        assert_eq!(
+            carried_counts(&player, &[], &map, owner),
+            Some(BTreeMap::from([(42, 2)]))
+        );
+        map.remove(&PackedGuid(11));
+        assert!(carried_counts(&player, &[], &map, owner).is_none());
+    }
+
     #[test]
     fn skill_info_projects_rank_and_maximum_by_skill_line() {
         let mut entries = vec![None; 384];
@@ -1467,7 +1648,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        runtime.known_inventory.insert(123, 2);
+        runtime.known_inventory = Some(BTreeMap::from([(123, 2)]));
 
         runtime
             .set_world(WorldPosition { map: 2, ..position }, Some(EntityId(7)))
@@ -1475,7 +1656,7 @@ mod tests {
 
         assert_eq!(runtime.map_id, 2);
         assert!(!runtime.known.contains_key(&EntityId(99)));
-        assert!(runtime.known_inventory.is_empty());
+        assert!(runtime.known_inventory.is_none());
         assert!(runtime.last_player_position.is_some_and(|pos| pos.map == 2));
     }
 

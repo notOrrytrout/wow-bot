@@ -413,6 +413,26 @@ fn create_bundle_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn compare_effective_config(
+    live: &Value,
+    file: &Value,
+    ignored: &[wow_infra::config::source::IgnoredRuntimeTuning],
+) -> Value {
+    let tuning_matches = live["tuning"] == file["tuning"];
+    let exposed = |config: &Value| {
+        json!({
+            "worker_queue":config["worker_queue"],
+            "handshake_timeout_ms":config["handshake_timeout_ms"],
+        })
+    };
+    let live_limits = exposed(live);
+    let file_limits = exposed(file);
+    json!({"format_version":1,"matches":tuning_matches && live_limits==file_limits,
+        "tuning_matches":tuning_matches, "live":live["tuning"],"file":file["tuning"],
+        "live_limits":live_limits,"file_limits":file_limits,
+        "ignored_runtime_tuning":ignored})
+}
+
 fn execute(m: &ArgMatches) -> Result<()> {
     let (group, g) = m.subcommand().unwrap();
     let (op, args) = g.subcommand().unwrap_or(("", g));
@@ -507,19 +527,33 @@ fn execute(m: &ArgMatches) -> Result<()> {
         anyhow::ensure!(op != "diff" || !offline, "invalid_arguments");
         let (cfg, ignored) = wow_infra::config::source::load_toml_with_notices(need(m, "config")?)
             .context("invalid TOML configuration or roster")?;
-        let tuning = json!(cfg.runtime.runtime_tuning);
+        let file = json!({
+            "worker_queue":cfg.runtime.worker_queue,
+            "handshake_timeout_ms":cfg.runtime.handshake_timeout_ms,
+            "tuning":cfg.runtime.runtime_tuning,
+        });
         if op == "validate" {
             return emit(
                 m,
-                &json!({"valid":true,"format_version":1,"tuning":tuning,"ignored_runtime_tuning":ignored}),
+                &json!({"valid":true,"format_version":1,"tuning":file["tuning"],
+                    "worker_queue":file["worker_queue"],"handshake_timeout_ms":file["handshake_timeout_ms"],
+                    "listener_binds":{"worker":cfg.runtime.control_bind,"auth":cfg.proxy.auth_bind,
+                        "world":cfg.proxy.world_bind,"transparent_world":cfg.proxy.transparent_world_bind},
+                    "ignored_runtime_tuning":ignored}),
             );
         }
-        let live = request(&paths.root, Op::Status, None)?;
-        return emit(
-            m,
-            &json!({"format_version":1,"matches":live["config"]["tuning"]==tuning,
-                "live":live["config"]["tuning"],"file":tuning,"ignored_runtime_tuning":ignored}),
+        let status = request(&paths.root, Op::Status, None)?;
+        let live = status
+            .get("config")
+            .context("live configuration required")?;
+        anyhow::ensure!(
+            live["worker_queue"].is_u64()
+                && live["handshake_timeout_ms"].is_u64()
+                && live["tuning"].is_object(),
+            "invalid_operator_reply"
         );
+        let comparison = compare_effective_config(live, &file, &ignored);
+        return emit(m, &comparison);
     }
     let action = match (group, op) {
         ("bot", "pause") => Some(Op::Pause),
@@ -909,6 +943,22 @@ fn lines(rows: &[Value]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_diff_detects_queue_and_timeout_drift_with_identical_tuning() {
+        let file = json!({"worker_queue":16,"handshake_timeout_ms":2000,"tuning":{"movement":{}}});
+        for (field, changed) in [("worker_queue", 32), ("handshake_timeout_ms", 3000)] {
+            let mut live = file.clone();
+            live[field] = json!(changed);
+            live["not_exposed"] = json!("synthetic-private-property");
+            let result = compare_effective_config(&live, &file, &[]);
+            assert_eq!(result["matches"], false);
+            assert_eq!(result["tuning_matches"], true);
+            assert_eq!(result["live_limits"][field], changed);
+            assert!(!result.to_string().contains("synthetic-private-property"));
+        }
+        assert_eq!(compare_effective_config(&file, &file, &[])["matches"], true);
+    }
 
     #[test]
     fn retained_history_does_not_evict_new_evidence_for_a_late_flush() {

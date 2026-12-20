@@ -6,13 +6,22 @@ use tentacli::plugins::wow::wotlk::realm::object::{
 use wow_domain::{EntityId, Vec3, WorldPosition};
 use wow_state::{
     ProtocolObservation,
-    entities::{EntityKind, EntityState},
+    entities::{EntityKind, EntityState, FactionReaction},
 };
 
 pub fn object_to_entity(
     object: &Object,
     names: Option<&ObjectNameRegistry>,
     map_id: u32,
+) -> EntityState {
+    object_to_entity_for_player(object, names, map_id, None)
+}
+
+pub(crate) fn object_to_entity_for_player(
+    object: &Object,
+    names: Option<&ObjectNameRegistry>,
+    map_id: u32,
+    player_faction: Option<u32>,
 ) -> EntityState {
     let id = EntityId(object.guid().0);
     let entry = object.entry_id().unwrap_or_default();
@@ -127,6 +136,21 @@ pub fn object_to_entity(
         ObjectTypeId::Player => EntityKind::Player,
         _ => EntityKind::Unknown,
     };
+    // Do not infer any PvP permission or a hostile reaction for charmed,
+    // player-controlled, non-attackable, immune, or non-selectable units.
+    const NO_PROVEN_PVE_TARGET: u32 =
+        0x0000_0002 | 0x0000_0008 | 0x0000_0100 | 0x0001_0000 | 0x0200_0000;
+    let faction_reaction = if kind == EntityKind::Unit
+        && unit_guid(UnitField::CharmedBy).is_none()
+        && unit_flags.is_none_or(|flags| flags & NO_PROVEN_PVE_TARGET == 0)
+    {
+        crate::faction::creature_reaction(
+            object.as_unit().and_then(|unit| unit.faction_template()),
+            player_faction,
+        )
+    } else {
+        FactionReaction::Unknown
+    };
     EntityState {
         id,
         entry,
@@ -157,7 +181,8 @@ pub fn object_to_entity(
         } else {
             unit_guid(UnitField::SummonedBy)
         },
-        hostile: false,
+        hostile: faction_reaction == FactionReaction::Hostile,
+        faction_reaction,
         interactable,
         resource_node_ready,
     }
@@ -347,6 +372,98 @@ mod tests {
             dynamic_object_fields: BTreeMap::new(),
             corpse_fields: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn stock_faction_projection_reaches_combat_policy_without_loosening_authority() {
+        use wow_domain::{EntityId, WorldPosition};
+        use wow_policy::{
+            combat::engagement::is_attacking_player_or_group,
+            group::encounter::observed_group_enemy,
+        };
+        use wow_state::entities::{EntityKind, EntityState, FactionReaction};
+        use wow_state::group::{GroupLifecycle, GroupMember};
+        use wow_state::{AuthoritativeState, ProtocolObservation, Snapshot, reduce};
+
+        let player = EntityId(1);
+        let member = EntityId(2);
+        let hostile = EntityId(3);
+        let friendly = EntityId(4);
+        let unknown = EntityId(5);
+        let neutral = EntityId(6);
+        let pet = EntityId(7);
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(player.0);
+        let at = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 0., 0.),
+            orientation: 0.,
+        };
+        state.position.player = Some(at);
+        state.group.lifecycle = GroupLifecycle::Active;
+        state.group.roster_identity = Some((EntityId(70), 1));
+        state.group.members.push(GroupMember {
+            entity: member,
+            online: true,
+            ..Default::default()
+        });
+        state.entities.0.insert(
+            member,
+            EntityState {
+                id: member,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                position: Some(at),
+                ..Default::default()
+            },
+        );
+        let mut player_object = object(ObjectTypeId::Player, None);
+        player_object
+            .unit_fields
+            .insert(UnitField::FactionTemplate, FieldValue::Integer(1));
+        let player_faction = player_object.as_unit().and_then(|p| p.faction_template());
+        for (id, template, flags, reaction) in [
+            (hostile, 14, 0x0008_0000, FactionReaction::Hostile),
+            (friendly, 10, 0x0008_0000, FactionReaction::Friendly),
+            (unknown, 99_999, 0, FactionReaction::Unknown),
+            (neutral, 7, 0x0008_0000, FactionReaction::Neutral),
+            (pet, 14, 0x0000_0008, FactionReaction::Unknown),
+            (EntityId(8), 11, 0, FactionReaction::Unknown),
+        ] {
+            let mut object = object(ObjectTypeId::Unit, None);
+            object.guid = PackedGuid(id.0);
+            object
+                .unit_fields
+                .insert(UnitField::FactionTemplate, FieldValue::Integer(template));
+            object
+                .unit_fields
+                .insert(UnitField::Flags, FieldValue::Integer(flags));
+            object
+                .unit_fields
+                .insert(UnitField::Target, FieldValue::Long(member.0));
+            let mut entity =
+                super::object_to_entity_for_player(&object, None, at.map, player_faction);
+            assert_eq!(entity.faction_reaction, reaction);
+            assert_eq!(entity.hostile, reaction == FactionReaction::Hostile);
+            entity.position = Some(at);
+            entity.health = Some((100, 100));
+            reduce(&mut state, ProtocolObservation::EntityUpsert { entity });
+        }
+        let snapshot = Snapshot::from_state(&state);
+        assert!(observed_group_enemy(&snapshot, hostile));
+        assert!(is_attacking_player_or_group(&snapshot, hostile));
+        assert!(
+            is_attacking_player_or_group(&snapshot, neutral),
+            "engaged neutral may require direct defense"
+        );
+        for entity in [friendly, unknown, pet] {
+            assert!(!observed_group_enemy(&snapshot, entity));
+            assert!(!is_attacking_player_or_group(&snapshot, entity));
+        }
+        assert!(
+            !observed_group_enemy(&snapshot, neutral),
+            "neutral fallback never authorizes a group pull"
+        );
     }
 
     #[test]

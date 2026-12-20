@@ -834,6 +834,15 @@ fn combat_cycle(snapshot: &Snapshot) -> std::time::Duration {
 /// Dedicated healing trees keep a wider reserve; other trees heal only in an
 /// emergency. Unknown health and offline group members cannot trigger a cast.
 fn select_heal(snapshot: &Snapshot) -> Option<(u32, EntityId)> {
+    select_heal_where(snapshot, |_, _| true)
+}
+
+/// Reuse the known-heal policy while allowing callers to require a ready
+/// local cast, without scheduling movement toward an out-of-range ally.
+pub fn select_heal_where(
+    snapshot: &Snapshot,
+    mut accepts: impl FnMut(u32, EntityId) -> bool,
+) -> Option<(u32, EntityId)> {
     const HEAL_FAMILIES: &[(u8, &[u32])] = &[
         (2, &[20473, 635, 19750]),  // Holy Paladin
         (5, &[47540, 2061, 2060]),  // Priest
@@ -900,6 +909,7 @@ fn select_heal(snapshot: &Snapshot) -> Option<(u32, EntityId)> {
                             now_ms,
                         )
                         .is_ok()
+                        && accepts(*spell, target)
                 })
                 .map(|spell| (spell, target))
         })
@@ -911,9 +921,7 @@ pub fn has_legal_self_heal(snapshot: &Snapshot) -> bool {
     let Some(player) = snapshot.state.session.character_guid.map(EntityId) else {
         return false;
     };
-    let mut self_only = snapshot.clone();
-    self_only.state.group.members.clear();
-    select_heal(&self_only).is_some_and(|(_, target)| target == player)
+    select_heal_where(snapshot, |_, target| target == player).is_some()
 }
 
 pub fn supported_class_trees() -> impl Iterator<Item = (u8, u8, Vec<(u8, u32)>)> {

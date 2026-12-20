@@ -175,8 +175,11 @@ start or stop worker processes or change runtime tuning.
 
 Config inspection does not rewrite the input. Use an already private TOML
 and roster. Validation lists known ignored setting keys without their
-values. Effective config and diff expose selected supervisor settings, not
-the complete roster, credentials or worker overrides.
+values and shows the resolved listener binds. Present invalid listener or
+limit values are rejected rather than silently replaced with defaults.
+Effective config and diff expose selected supervisor settings: tuning,
+worker queue capacity, and handshake timeout. They do not show the
+complete roster, credentials or worker overrides.
 
 ## Export and replay
 
@@ -188,7 +191,10 @@ wowctl replay verify --input expected.json --candidate actual.json --json
 ```
 
 The bundle is a metadata-only projection. It does not export free text,
-snapshots, coordinates, credentials, chat, or packet bodies. Local
+snapshots, coordinates, credentials, chat, or packet bodies. Navigation exports
+include only recorded **selected** steps, not rejected steps or actual travel.
+Separate movements stay separate: JSON has a `segments` array, GeoJSON places
+each segment in its own feature, and SVG draws independent shapes. Local
 `events export`, navigation exports and snapshot output are different:
 they can contain private runtime observations. Do not share them as
 sanitized artifacts. Bundle and export commands refuse to overwrite an
@@ -347,23 +353,20 @@ and ranks and the lane's configured choices. An unobserved skill table reports
 `observed: false` and `trained: null`, not an empty list of learned professions.
 The existing `character skills` command still shows the general skill table.
 
-For example, merge this fragment into the app JSON configuration:
+For the normal TOML service configuration, merge these settings into the
+existing `config.toml`:
 
-```json
-{
-  "runtime": {
-    "runtime_tuning": {
-      "maintenance": {
-        "auto_professions_enabled": true,
-        "professions": {
-          "primary": ["jewelcrafting", "mining"],
-          "first_aid": true
-        }
-      }
-    }
-  }
-}
+```toml
+[runtime_tuning.maintenance]
+auto_professions_enabled = true
+
+[runtime_tuning.maintenance.professions]
+primary = ["jewelcrafting", "mining"]
+first_aid = true
 ```
+
+If launching explicitly with a JSON configuration, use the equivalent
+`runtime.runtime_tuning.maintenance.professions` keys.
 
 Primary choices are `alchemy`, `blacksmithing`, `enchanting`, `engineering`,
 `herbalism`, `inscription`, `jewelcrafting`, `leatherworking`, `mining`,

@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use wow_domain::EntityId;
-use wow_state::{Snapshot, entities::EntityKind};
+use wow_state::{
+    Snapshot,
+    entities::{EntityKind, FactionReaction},
+};
 
 /// Authoritative GUIDs whose attackers are part of the bot's active encounter.
 /// PvP players are intentionally excluded from automatic self-defense here;
@@ -65,6 +68,12 @@ fn is_attacking_protected_guid(
 ) -> bool {
     attacker.kind == EntityKind::Unit
         && !attacker.is_dead()
+        && attacker.faction_reaction != FactionReaction::Friendly
+        // Explicit idle disagrees with targeting alone. If combat flags are
+        // absent retain the legacy fallback unless we know the unit is neutral.
+        && (attacker.in_combat() == Some(true)
+            || attacker.in_combat().is_none()
+                && attacker.faction_reaction != FactionReaction::Neutral)
         && attacker
             .target
             .is_some_and(|target| protected.contains(&target))

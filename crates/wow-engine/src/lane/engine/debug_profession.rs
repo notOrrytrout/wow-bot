@@ -1,7 +1,7 @@
 use super::*;
 use wow_domain::DebugGatherProfession;
-use wow_infra::world_knowledge::{GatheringKind, embedded_azerothcore_catalog};
-use wow_policy::gathering::targets::normalized_name;
+use wow_infra::world_knowledge::GatheringKind;
+use wow_policy::gathering::targets::stock_nodes;
 
 pub(super) fn mission(
     action: &DebugGameplayAction,
@@ -50,12 +50,9 @@ fn gather_resource(
     let resource = resource
         .filter(|name| !name.trim().is_empty() && name.len() <= 128)
         .ok_or("invalid_profession_resource")?;
-    let normalized = normalized_name(resource);
-    embedded_azerothcore_catalog()
-        .world()
-        .gather_nodes
+    stock_nodes(resource)
         .iter()
-        .find(|node| node.kind == kind && normalized_name(&node.name) == normalized)
+        .find(|node| node.kind == kind)
         .map(|node| node.name.clone())
         .ok_or("profession_resource_not_in_catalog")
 }
@@ -68,7 +65,9 @@ pub(super) fn safe_to_install(engine: &LaneEngine, player: EntityId) -> bool {
         || state.position.moving
         || state.control.mover.is_some()
         || state.transport.attached == Some(true)
-        || state.active_casts.contains_key(&player)
+        || state
+            .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+            .is_some()
         || state.inventory.current_loot.is_some()
     {
         return false;

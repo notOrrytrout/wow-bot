@@ -593,6 +593,7 @@ mod tests {
         let state = &mut engine.state.authoritative;
         let missing = state.inventory.instances.remove(&EntityId(10)).unwrap();
         state.inventory.money = 1_000_000;
+        state.inventory.money_authoritative = true;
         state.inventory.free_slots = 4;
         for item in state
             .inventory
@@ -873,6 +874,43 @@ mod tests {
         assert!(engine.tick_mission().await);
         assert!(engine.pending_movement.is_none());
         assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn material_buy_requires_fresh_copper_even_if_cached_balance_is_sufficient() {
+        let (mut engine, mut out, reagent, vendor) = materials_fixture(7);
+        engine.state.authoritative.inventory.money_authoritative = false;
+        assert!(engine.tick_mission().await);
+        assert_command(&mut out, GameplayCommand::VendorList { vendor });
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(material_list(
+                    vendor,
+                    &reagent,
+                    reagent.count,
+                    7
+                )))
+                .await
+        );
+        assert!(engine.tick_mission().await);
+        assert!(out.try_recv().is_err());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::Money {
+                    copper: 1_000_000
+                }))
+                .await
+        );
+        assert!(engine.tick_mission().await);
+        assert_command(
+            &mut out,
+            GameplayCommand::VendorBuy {
+                vendor,
+                slot: 1,
+                item: reagent.item,
+                count: 1,
+            },
+        );
     }
 
     #[tokio::test]

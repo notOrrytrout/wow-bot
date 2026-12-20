@@ -3298,6 +3298,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wow-domain",
+ "wow-policy",
  "wow-state",
 ]
 

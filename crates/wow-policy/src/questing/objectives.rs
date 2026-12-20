@@ -105,6 +105,25 @@ pub fn resolve_with_exclusions(
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
 ) -> ObjectiveResolution {
+    resolve_with_poi_preference(snapshot, quest, excluded, true)
+}
+
+/// Retry resolution using only observed targets and authored static hints.
+/// An unavailable XY-only server marker must not hide viable spawn hints.
+pub fn resolve_without_poi(
+    snapshot: &Snapshot,
+    quest: u32,
+    excluded: &BTreeSet<(usize, EntityId)>,
+) -> ObjectiveResolution {
+    resolve_with_poi_preference(snapshot, quest, excluded, false)
+}
+
+fn resolve_with_poi_preference(
+    snapshot: &Snapshot,
+    quest: u32,
+    excluded: &BTreeSet<(usize, EntityId)>,
+    allow_poi: bool,
+) -> ObjectiveResolution {
     let Some(progress) = snapshot.state.quests.active.get(&quest) else {
         return ObjectiveResolution::NoSupportedObjective;
     };
@@ -282,7 +301,7 @@ pub fn resolve_with_exclusions(
         if search_fallback.is_some() {
             continue;
         }
-        if let Some(destination) = poi_destination(player, definition) {
+        if allow_poi && let Some(destination) = poi_destination(player, definition) {
             search_fallback = Some(ObjectiveResolution::SearchArea {
                 objective: index,
                 destination,

@@ -8,6 +8,7 @@ use wow_domain::gathering::ProfessionItemSelection;
 const MAX_REQUEST_MS: u64 = 60_000;
 const ARRIVAL_YARDS: f32 = 5.0;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(35);
+const VENDOR_QUOTE_TTL: Duration = Duration::from_secs(10);
 // Spell-go can precede a channel start. Give the matching cast observations time to settle.
 const CAST_SETTLE: Duration = Duration::from_millis(500);
 
@@ -59,6 +60,28 @@ struct CastObservations {
 }
 
 impl LaneEngine {
+    pub(super) fn refresh_debug_vendor_quote(&mut self, observed: Option<EntityId>, now: Instant) {
+        let state = &self.state.authoritative;
+        let visible_at_interaction_distance = |vendor| {
+            state.session.in_world
+                && state.inventory.vendor == Some(vendor)
+                && state.position.player.is_some_and(|point| {
+                    state.entities.0.get(&vendor).is_some_and(|merchant| {
+                        wow_policy::interaction::is_nearby_interactable_unit(merchant, point, 5.0)
+                    })
+                })
+        };
+        if let Some(vendor) = observed {
+            self.debug_vendor_quote =
+                visible_at_interaction_distance(vendor).then_some((vendor, now));
+        } else if self.debug_vendor_quote.is_some_and(|(vendor, when)| {
+            now.saturating_duration_since(when) >= VENDOR_QUOTE_TTL
+                || !visible_at_interaction_distance(vendor)
+        }) {
+            self.debug_vendor_quote = None;
+        }
+    }
+
     fn debug_status(&self, id: u64, status: &str, reason: &str, terminal: bool) {
         self.diagnostic(
             DiagnosticStream::Transition,
@@ -356,6 +379,16 @@ impl LaneEngine {
                 || self.recovery_vendor_buy_pending.is_some()
             {
                 return Err("vendor_action_already_pending");
+            }
+            let selected_vendor = match *action {
+                DebugGameplayAction::VendorBuy { vendor, .. }
+                | DebugGameplayAction::VendorSell { vendor, .. } => vendor,
+                _ => unreachable!("only typed vendor trades enter this branch"),
+            };
+            if !self.debug_vendor_quote.is_some_and(|(vendor, observed)| {
+                vendor == selected_vendor && observed.elapsed() < VENDOR_QUOTE_TTL
+            }) {
+                return Err("vendor_quote_stale_or_missing");
             }
             let (command, evidence) = VendorEvidence::prepare(state, player, action)?;
             return Ok(PreparedDebugAction {
@@ -975,6 +1008,7 @@ mod tests {
                 backpack_slot: 23,
             },
         );
+        engine.refresh_debug_vendor_quote(Some(vendor), Instant::now());
         (engine, output)
     }
 
@@ -1034,6 +1068,57 @@ mod tests {
         });
         assert!(engine.pending_debug.is_none());
         assert!(output.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn debug_vendor_trade_requires_quote_after_leaving_interaction_distance() {
+        let (mut engine, mut out) = vendor_fixture();
+        let initial = engine.state.authoritative.position.player.unwrap();
+        let far = WorldPosition {
+            point: Vec3::new(50., 0., 0.),
+            ..initial
+        };
+        for position in [far, initial] {
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::PlayerPosition {
+                            position,
+                            moving: false,
+                            flags: 0,
+                            client_time: 0
+                        }
+                    ))
+                    .await
+            );
+        }
+        engine.start_debug_action(request(1, vendor_buy(30)));
+        assert!(
+            out.try_recv().is_err(),
+            "returning cannot revive an old quote"
+        );
+        let vendor = EntityId(2);
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::VendorInventory {
+                        vendor,
+                        offers: engine
+                            .state
+                            .authoritative
+                            .inventory
+                            .vendor_inventory
+                            .as_ref()
+                            .unwrap()
+                            .offers
+                            .clone(),
+                    }
+                ))
+                .await
+        );
+        engine.start_debug_action(request(2, vendor_buy(30)));
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+            if matches!(action.command(), GameplayCommand::VendorBuy { .. })));
     }
 
     #[test]

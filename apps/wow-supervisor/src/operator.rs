@@ -26,7 +26,7 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 struct Operator {
     lanes: Vec<(LaneId, String)>,
     routes: Vec<TerminalRoute>,
-    tx: mpsc::Sender<SupervisorCommand>,
+    worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
     status: Value,
     debug_actions_enabled: bool,
 }
@@ -66,11 +66,19 @@ impl Operator {
                 } else {
                     (PauseReasons::empty(), PauseReasons::OPERATOR)
                 };
-                if self
-                    .tx
-                    .try_send(SupervisorCommand::UpdatePause { lane, set, clear })
-                    .is_err()
-                {
+                let Some(route) = self.worker_routes.get(&lane) else {
+                    return json!({"error":"dispatch_unavailable"});
+                };
+                // Admit critical pause/resume controls to the target lane before
+                // claiming success. A slow lane holds only this client request.
+                if !matches!(
+                    timeout(
+                        ACK_DEADLINE,
+                        route.send(SupervisorCommand::UpdatePause { lane, set, clear })
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return json!({"error":"dispatch_unavailable"});
                 }
                 json!({"queued":true,"lane":lane})
@@ -90,8 +98,10 @@ impl Operator {
                     return json!({"error":"debug_action_expired"});
                 }
                 let request_id = request.request_id;
-                if self
-                    .tx
+                let Some(route) = self.worker_routes.get(&lane) else {
+                    return json!({"error":"dispatch_unavailable"});
+                };
+                if route
                     .try_send(SupervisorCommand::DebugAction { lane, request })
                     .is_err()
                 {
@@ -183,7 +193,7 @@ pub fn listen(
     run: &str,
     config: &AppConfig,
     routes: &HashMap<String, Vec<TerminalRoute>>,
-    tx: mpsc::Sender<SupervisorCommand>,
+    worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
     debug_actions_enabled: bool,
 ) -> io::Result<Endpoint> {
     let dir = state.join("operator");
@@ -233,7 +243,7 @@ pub fn listen(
         lanes,
         status,
         routes: routes.values().flatten().cloned().collect(),
-        tx,
+        worker_routes,
         debug_actions_enabled,
     });
     let task = tokio::spawn(async move {
@@ -334,7 +344,7 @@ mod tests {
         let operator = Operator {
             lanes: vec![(LaneId(2), "004".into()), (LaneId(3), "2".into())],
             routes: Vec::new(),
-            tx,
+            worker_routes: HashMap::from([(LaneId(2), tx)]),
             status: json!({}),
             debug_actions_enabled: false,
         };
@@ -356,10 +366,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_lane_does_not_delay_pause_to_another_lane() {
+        let (blocked_tx, mut blocked_rx) = mpsc::channel(1);
+        let (ready_tx, mut ready_rx) = mpsc::channel(1);
+        blocked_tx
+            .try_send(SupervisorCommand::StartLane(LaneId(1)))
+            .unwrap();
+        let operator = Operator {
+            lanes: vec![(LaneId(1), "blocked".into()), (LaneId(2), "ready".into())],
+            routes: Vec::new(),
+            worker_routes: HashMap::from([(LaneId(1), blocked_tx), (LaneId(2), ready_tx)]),
+            status: json!({}),
+            debug_actions_enabled: false,
+        };
+        let pause = |selector: &str| OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: Op::Pause,
+            selector: Some(selector.into()),
+        };
+        let blocked = operator.handle(pause("blocked"));
+        tokio::pin!(blocked);
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(blocked.as_mut().poll(cx).is_pending())
+            })
+            .await
+        );
+
+        let ready = timeout(Duration::from_millis(250), operator.handle(pause("ready")))
+            .await
+            .expect("unrelated lane must not wait for the full lane");
+        assert_eq!(ready["queued"], true);
+        assert!(
+            matches!(ready_rx.try_recv(), Ok(SupervisorCommand::UpdatePause {
+            lane: LaneId(2), set, clear
+        }) if set == PauseReasons::OPERATOR && clear.is_empty())
+        );
+
+        assert!(matches!(
+            blocked_rx.try_recv(),
+            Ok(SupervisorCommand::StartLane(LaneId(1)))
+        ));
+        assert_eq!(blocked.await["queued"], true);
+        assert!(
+            matches!(blocked_rx.try_recv(), Ok(SupervisorCommand::UpdatePause {
+            lane: LaneId(1), set, clear
+        }) if set == PauseReasons::OPERATOR && clear.is_empty())
+        );
+    }
+
+    #[tokio::test]
     async fn control_socket_resolves_aliases_and_only_toggles_operator_pause() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
         assert_eq!(send(&server.path, Op::Status, "SAMPLE").await["lane"], 2);
         assert_eq!(
             send(&server.path, Op::Pause, "synthetic").await["error"],
@@ -395,7 +463,15 @@ mod tests {
     async fn debug_command_is_disabled_by_default() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             send(&server.path, Op::Status, "sample").await["debug_actions_enabled"],
             false
@@ -415,7 +491,15 @@ mod tests {
     async fn debug_command_requires_one_lane_and_queues_only_fresh_requests() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, true).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            true,
+        )
+        .unwrap();
         let expires = Millis::wall_clock_now().0 + 5000;
 
         let without_selector = OperatorRequest {
@@ -473,7 +557,15 @@ mod tests {
     async fn idle_client_does_not_block_status_or_oversized_request_rejection() {
         let root = TestRoot::new();
         let (tx, _) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
         let _idle = UnixStream::connect(&server.path).await.unwrap();
         let status = timeout(
             Duration::from_secs(1),
@@ -501,7 +593,15 @@ mod tests {
                 sender,
             }],
         )]);
-        let server = listen(&root.0, "test-run", &config(), &routes, tx, false).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &routes,
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
         let (reply, ()) = tokio::join!(send(&server.path, Op::Auto, "sample"), async {
             let command = receiver.recv().await.unwrap();
             assert_eq!(command.text, ".bot on");
@@ -524,7 +624,7 @@ mod tests {
                 "test-run",
                 &config(),
                 &HashMap::new(),
-                tx.clone(),
+                HashMap::from([(LaneId(2), tx.clone())]),
                 false
             )
             .is_err()
@@ -534,7 +634,17 @@ mod tests {
         let private = root.0.join("private");
         fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
         std::os::unix::fs::symlink(&private, &dir).unwrap();
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).is_err());
+        assert!(
+            listen(
+                &root.0,
+                "test-run",
+                &config(),
+                &HashMap::new(),
+                HashMap::from([(LaneId(2), tx)]),
+                false
+            )
+            .is_err()
+        );
         assert!(!private.join("ctl").exists());
     }
 
@@ -542,7 +652,15 @@ mod tests {
     async fn dropping_server_does_not_unlink_replacement_file() {
         let root = TestRoot::new();
         let (tx, _) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
         let path = server.path.clone();
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"replacement").unwrap();
@@ -565,13 +683,23 @@ mod tests {
                 "test-run",
                 &config(),
                 &HashMap::new(),
-                tx.clone(),
+                HashMap::from([(LaneId(2), tx.clone())]),
                 false
             )
             .is_err()
         );
         drop(listener);
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).is_err());
+        assert!(
+            listen(
+                &root.0,
+                "test-run",
+                &config(),
+                &HashMap::new(),
+                HashMap::from([(LaneId(2), tx)]),
+                false
+            )
+            .is_err()
+        );
         assert_eq!(path.symlink_metadata().unwrap().ino(), inode);
     }
 }

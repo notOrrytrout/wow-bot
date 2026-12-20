@@ -101,11 +101,25 @@ pub fn advance_transport(
 
     match progress.phase {
         TransportPhase::ApproachBoardingPoint => {
-            if !safe_local_waypoint(
-                current,
-                traversal.boarding_point,
-                traversal.max_vertical_delta,
-            ) {
+            let Some(position) = same_map_position(current, traversal.boarding_point) else {
+                progress.phase = TransportPhase::Blocked;
+                return step(progress, TransportAction::Blocked);
+            };
+            let xy = (position.point.x - traversal.boarding_point.point.x)
+                .hypot(position.point.y - traversal.boarding_point.point.y);
+            // Distant dry-land travel uses the normal grounded route. The
+            // strict local floor check only gates interaction with the dock.
+            if !traversal.proximity.is_finite()
+                || traversal.proximity < 0.
+                || !traversal.max_vertical_delta.is_finite()
+                || traversal.max_vertical_delta < 0.
+                || (xy <= traversal.proximity
+                    && !safe_local_waypoint(
+                        current,
+                        traversal.boarding_point,
+                        traversal.max_vertical_delta,
+                    ))
+            {
                 progress.phase = TransportPhase::Blocked;
                 return step(progress, TransportAction::Blocked);
             }
@@ -155,16 +169,22 @@ pub fn advance_transport(
     }
 }
 
+fn same_map_position(
+    current: Option<WorldPosition>,
+    waypoint: WorldPosition,
+) -> Option<WorldPosition> {
+    current.filter(|position| {
+        position.point.is_finite() && waypoint.point.is_finite() && position.map == waypoint.map
+    })
+}
+
 fn safe_local_waypoint(
     current: Option<WorldPosition>,
     waypoint: WorldPosition,
     max_vertical_delta: f32,
 ) -> bool {
-    current.is_some_and(|position| {
-        position.point.is_finite()
-            && waypoint.point.is_finite()
-            && position.map == waypoint.map
-            && max_vertical_delta.is_finite()
+    same_map_position(current, waypoint).is_some_and(|position| {
+        max_vertical_delta.is_finite()
             && max_vertical_delta >= 0.0
             && (position.point.z - waypoint.point.z).abs() <= max_vertical_delta
     })
@@ -241,6 +261,25 @@ mod tests {
         assert_eq!(exit.action, TransportAction::MoveToExitPoint);
         let done = advance_transport(spec, exit.progress, Some(pos(10.0, 0.0)), &off_transport);
         assert_eq!(done.action, TransportAction::Complete);
+    }
+
+    #[test]
+    fn distant_ground_approach_may_start_at_a_different_elevation() {
+        let spec = traversal(8);
+        let approach = advance_transport(
+            spec,
+            TransportProgress::default(),
+            Some(pos(40., 12.)),
+            &TransportState::default(),
+        );
+        assert_eq!(approach.action, TransportAction::MoveToBoardingPoint);
+        let wrong_floor_at_dock = advance_transport(
+            spec,
+            approach.progress,
+            Some(pos(0., 12.)),
+            &TransportState::default(),
+        );
+        assert_eq!(wrong_floor_at_dock.action, TransportAction::Blocked);
     }
 
     #[test]

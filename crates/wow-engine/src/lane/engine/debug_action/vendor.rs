@@ -146,15 +146,9 @@ impl VendorEvidence {
                                 .any(|equipped| equipped.guid == item_guid)
                     })
                     .ok_or("sale_stack_unavailable")?;
-                let safe = state.quests.active.keys().all(|id| {
-                    state.quests.definitions.get(id).is_some_and(|quest| {
-                        quest.items.iter().all(|objective| objective.item != item)
-                            && quest
-                                .targets
-                                .iter()
-                                .all(|objective| objective.item_drop != item)
-                    })
-                });
+                let safe =
+                    wow_policy::economy::inventory::protected_active_quest_items(&state.quests)
+                        .is_some_and(|protected| !protected.contains(&item));
                 let metadata = inv
                     .item_metadata
                     .get(&item)

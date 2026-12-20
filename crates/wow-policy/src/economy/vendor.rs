@@ -15,14 +15,10 @@ pub fn safe_gray_item_sales(state: &Snapshot) -> Vec<VendorTrashCandidate> {
     if !state.state.inventory.instances_authoritative {
         return Vec::new();
     }
-    let quest_items: std::collections::BTreeSet<u32> = state
-        .state
-        .quests
-        .active
-        .keys()
-        .filter_map(|quest| state.state.quests.definitions.get(quest))
-        .flat_map(|quest| quest.items.iter().map(|objective| objective.item))
-        .collect();
+    let Some(quest_items) = super::inventory::protected_active_quest_items(&state.state.quests)
+    else {
+        return Vec::new();
+    };
     state
         .state
         .inventory

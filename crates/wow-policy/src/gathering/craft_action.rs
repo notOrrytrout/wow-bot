@@ -1,4 +1,4 @@
-use super::crafting::{CraftRecipe, craft_recipe, spell_focus_range, tool_category_skill};
+use super::crafting::{CraftRecipe, craft_recipe, spell_focus_range};
 use wow_state::{Snapshot, entities::EntityKind};
 
 /// A recipe, its requirements and its output come only from the shared catalog.
@@ -39,13 +39,10 @@ pub fn ready(snapshot: &Snapshot, spell: u32) -> Result<&'static CraftRecipe, &'
         .iter()
         .copied()
         .all(|item| super::resource::has_observed_tool(snapshot, item))
-        || !recipe.tool_categories.iter().all(|&category| {
-            super::resource::has_observed_tool_where(snapshot, |item| {
-                tool_category_skill(item, category).is_some_and(|(skill, rank)| {
-                    rank == 0 || state.professions.skill(skill) >= rank
-                })
-            })
-        })
+        || !recipe
+            .tool_categories
+            .iter()
+            .all(|&category| super::resource::has_observed_tool_category(snapshot, category))
     {
         return Err("craft_tool_missing");
     }

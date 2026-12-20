@@ -223,23 +223,42 @@ fn string(root: &toml::Value, path: &[&str]) -> Option<String> {
     table(root, path)?.as_str().map(str::to_owned)
 }
 
-fn number(root: &toml::Value, path: &[&str]) -> Option<u64> {
-    table(root, path)?
-        .as_integer()
-        .and_then(|n| u64::try_from(n).ok())
+fn configured_number<T: TryFrom<i64>>(root: &toml::Value, path: &[&str]) -> Result<Option<T>> {
+    optional_local_value(root, path)?
+        .map(|value| {
+            value
+                .as_integer()
+                .and_then(|value| T::try_from(value).ok())
+                .with_context(|| format!("{} must be an integer in range", path.join(".")))
+        })
+        .transpose()
+}
+
+fn configured_nonempty_string(root: &toml::Value, path: &[&str]) -> Result<Option<String>> {
+    optional_local_value(root, path)?
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .with_context(|| format!("{} must be a nonempty string", path.join(".")))
+        })
+        .transpose()
 }
 
 fn endpoint(
     root: &toml::Value,
     bind_path: &[&str],
     port_path: &[&str],
-    default_port: u64,
-) -> String {
-    if let Some(bind) = string(root, bind_path).filter(|value| !value.trim().is_empty()) {
-        return bind;
+    default_port: u16,
+) -> Result<String> {
+    let port = configured_number::<u16>(root, port_path)?.unwrap_or(default_port);
+    if let Some(bind) = configured_nonempty_string(root, bind_path)? {
+        bind.parse::<std::net::SocketAddr>()
+            .map_err(|_| anyhow::anyhow!("{} must be a socket address", bind_path.join(".")))?;
+        return Ok(bind);
     }
-    let port = number(root, port_path).unwrap_or(default_port);
-    format!("{DEFAULT_PROXY_BIND_HOST}:{port}")
+    Ok(format!("{DEFAULT_PROXY_BIND_HOST}:{port}"))
 }
 
 fn resolve_from(parent: &Path, path: PathBuf) -> PathBuf {
@@ -397,13 +416,13 @@ fn load_toml_inner(
             .as_bool()
             .context("debug.enabled must be a boolean")?;
     }
-    config.runtime.control_bind =
-        string(&values, &["server", "bind"]).unwrap_or_else(|| config.runtime.control_bind.clone());
-    config.runtime.worker_queue = number(&values, &["proxy", "limits", "worker_command_capacity"])
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(config.runtime.worker_queue);
+    config.runtime.control_bind = configured_nonempty_string(&values, &["server", "bind"])?
+        .unwrap_or(config.runtime.control_bind);
+    config.runtime.worker_queue =
+        configured_number(&values, &["proxy", "limits", "worker_command_capacity"])?
+            .unwrap_or(config.runtime.worker_queue);
     config.runtime.handshake_timeout_ms =
-        number(&values, &["proxy", "limits", "handshake_timeout_ms"])
+        configured_number(&values, &["proxy", "limits", "handshake_timeout_ms"])?
             .unwrap_or(config.runtime.handshake_timeout_ms);
     if let Some(tuning) = values.get("runtime_tuning") {
         config.runtime.runtime_tuning = parse_runtime_tuning(tuning.clone(), notice)
@@ -413,46 +432,42 @@ fn load_toml_inner(
 
     config.upstream = UpstreamConfig {
         auth_host,
-        auth_port: number(&values, &["proxy", "upstream", "auth_port"])
-            .and_then(|n| u16::try_from(n).ok())
+        auth_port: configured_number(&values, &["proxy", "upstream", "auth_port"])?
             .unwrap_or(DEFAULT_UPSTREAM_AUTH_PORT),
         world_host,
-        world_port: number(&values, &["proxy", "upstream", "world_port"])
-            .and_then(|n| u16::try_from(n).ok())
+        world_port: configured_number(&values, &["proxy", "upstream", "world_port"])?
             .unwrap_or(DEFAULT_UPSTREAM_WORLD_PORT),
         realm_name,
     };
-    let player_auth_port = number(&values, &["proxy", "player", "auth_port"])
-        .unwrap_or(u64::from(DEFAULT_PROXY_AUTH_PORT));
-    let player_world_port = number(&values, &["proxy", "player", "world_port"])
-        .unwrap_or(u64::from(DEFAULT_PROXY_WORLD_PORT));
-    let passthrough_port = number(&values, &["proxy", "account", "passthrough_world_port"])
-        .unwrap_or(u64::from(DEFAULT_TRANSPARENT_WORLD_PORT));
+    let passthrough_port =
+        configured_number::<u16>(&values, &["proxy", "account", "passthrough_world_port"])?
+            .unwrap_or(DEFAULT_TRANSPARENT_WORLD_PORT);
     config.proxy = ProxyConfig {
         auth_bind: endpoint(
             &values,
             &["proxy", "player", "auth_bind"],
             &["proxy", "player", "auth_port"],
-            player_auth_port,
-        ),
+            DEFAULT_PROXY_AUTH_PORT,
+        )?,
         world_bind: endpoint(
             &values,
             &["proxy", "player", "world_bind"],
             &["proxy", "player", "world_port"],
-            player_world_port,
-        ),
+            DEFAULT_PROXY_WORLD_PORT,
+        )?,
         transparent_world_bind: format!("{DEFAULT_PROXY_BIND_HOST}:{passthrough_port}"),
         advertise_host: string(&values, &["proxy", "player", "advertise_host"])
             .filter(|value| !value.is_empty())
             .unwrap_or(proxy_client_host),
-        max_pre_auth_connections: number(&values, &["proxy", "limits", "max_pre_auth_connections"])
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(config.proxy.max_pre_auth_connections),
-        max_pre_auth_connections_per_ip: number(
+        max_pre_auth_connections: configured_number(
+            &values,
+            &["proxy", "limits", "max_pre_auth_connections"],
+        )?
+        .unwrap_or(config.proxy.max_pre_auth_connections),
+        max_pre_auth_connections_per_ip: configured_number(
             &values,
             &["proxy", "limits", "max_pre_auth_connections_per_ip"],
-        )
-        .and_then(|n| usize::try_from(n).ok())
+        )?
         .unwrap_or(config.proxy.max_pre_auth_connections_per_ip),
         warden_client_image: string(&values, &["proxy", "warden_client_image"]).map(PathBuf::from),
     };
@@ -639,6 +654,38 @@ character = "Fixture"
                 ("[debug]\nenabled = 1", "debug.enabled must be a boolean"),
                 ("data_dir = true", "data_dir must be a nonempty path string"),
                 (
+                    "[server]\nbind = true",
+                    "server.bind must be a nonempty string",
+                ),
+                (
+                    "[proxy.player]\nauth_bind = 1234",
+                    "proxy.player.auth_bind must be a nonempty string",
+                ),
+                (
+                    "[proxy.player]\nworld_bind = ''",
+                    "proxy.player.world_bind must be a nonempty string",
+                ),
+                (
+                    "[proxy.player]\nworld_bind = 'not-an-address'",
+                    "proxy.player.world_bind must be a socket address",
+                ),
+                (
+                    "[proxy.player]\nauth_bind = '127.0.0.1:3725'\nauth_port = -1",
+                    "proxy.player.auth_port must be an integer in range",
+                ),
+                (
+                    "[proxy.upstream]\nauth_port = 65536",
+                    "proxy.upstream.auth_port must be an integer in range",
+                ),
+                (
+                    "[proxy.limits]\nworker_command_capacity = '5'",
+                    "proxy.limits.worker_command_capacity must be an integer in range",
+                ),
+                (
+                    "[proxy.account]\npassthrough_world_port = '8088'",
+                    "proxy.account.passthrough_world_port must be an integer in range",
+                ),
+                (
                     "[wow]\ndbc_dir = ''",
                     "wow.dbc_dir must be a nonempty path string",
                 ),
@@ -653,6 +700,17 @@ character = "Fixture"
             let resolved = load_toml(&path)?.runtime.runtime_data.resolved();
             assert_eq!(resolved.dbc, directory.join("override"));
             assert_eq!(resolved.maps, directory.join("assets/maps"));
+
+            fs::write(
+                &path,
+                "[proxy.player]\nauth_bind = '127.0.0.1:3900'\nworld_port = 3901",
+            )?;
+            let configured = load_toml(&path)?;
+            assert_eq!(configured.proxy.auth_bind, "127.0.0.1:3900");
+            assert_eq!(
+                configured.proxy.world_bind,
+                format!("{DEFAULT_PROXY_BIND_HOST}:3901")
+            );
 
             let json_path = directory.join("truncated.json");
             let truncated = br#"{"runtime":{"runtime_tuning":"#;

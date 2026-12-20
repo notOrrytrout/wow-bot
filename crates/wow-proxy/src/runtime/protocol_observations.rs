@@ -451,6 +451,7 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_UPDATE_WORLD_STATE: u32 = 0x02C3;
     const SMSG_INITIAL_SPELLS: u32 = 0x012A;
     const SMSG_LEARNED_SPELL: u32 = 0x012B;
+    const SMSG_REMOVED_SPELL: u32 = 0x0203;
     const SMSG_AURA_UPDATE_ALL: u32 = 0x0495;
     const SMSG_AURA_UPDATE: u32 = 0x0496;
     const SMSG_SPELL_COOLDOWN: u32 = 0x0134;
@@ -495,15 +496,17 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
         SMSG_TRAINER_LIST => parse_trainer_list(body).into_iter().collect(),
         SMSG_MAIL_LIST_RESULT => parse_mail_list(body).into_iter().collect(),
         SMSG_SHOW_BANK => parse_bank_opened(body).into_iter().collect(),
-        SMSG_INITIAL_SPELLS => parse_initial_spells(body),
-        SMSG_LEARNED_SPELL => body
-            .get(0..4)
-            .map(|bytes| {
-                vec![ProtocolObservation::SpellKnown {
-                    spell: u32_le_at(bytes, 0).unwrap_or_default(),
-                }]
-            })
-            .unwrap_or_default(),
+        SMSG_INITIAL_SPELLS => parse_initial_spells(body).into_iter().collect(),
+        SMSG_LEARNED_SPELL => u32_le_at(body, 0)
+            .filter(|spell| *spell != 0)
+            .map(|spell| ProtocolObservation::SpellKnown { spell })
+            .into_iter()
+            .collect(),
+        SMSG_REMOVED_SPELL => u32_le_at(body, 0)
+            .filter(|spell| body.len() == 4 && *spell != 0)
+            .map(|spell| ProtocolObservation::SpellForgotten { spell })
+            .into_iter()
+            .collect(),
         SMSG_AURA_UPDATE_ALL => parse_aura_update_all(body).into_iter().collect(),
         SMSG_AURA_UPDATE => parse_aura_update(body).into_iter().collect(),
         SMSG_SPELL_COOLDOWN => parse_spell_cooldowns(body),
@@ -1218,26 +1221,24 @@ pub(super) fn parse_combo_points(body: &[u8]) -> ProtocolObservation {
     ProtocolObservation::ComboPoints { target, points }
 }
 
-pub(super) fn parse_initial_spells(body: &[u8]) -> Vec<ProtocolObservation> {
-    if body.len() < 3 {
-        return Vec::new();
+pub(super) fn parse_initial_spells(body: &[u8]) -> Option<ProtocolObservation> {
+    if body.first() != Some(&0) {
+        return None;
     }
-    let Some(count) = wow_domain::binary::u16_le_at(body, 1).map(|count| count as usize) else {
-        return Vec::new();
-    };
-    if count > 4096 || body.len() < 3 + count.saturating_mul(6) {
-        return Vec::new();
+    let count = usize::from(wow_domain::binary::u16_le_at(body, 1)?);
+    let spell_end = 3 + count * 6;
+    let cooldowns = usize::from(wow_domain::binary::u16_le_at(body, spell_end)?);
+    // The stock packet ends with a counted 16-byte cooldown list. A truncated
+    // refresh must not clear the prior authoritative spellbook.
+    if count > 4096 || body.len() != spell_end + 2 + cooldowns * 16 {
+        return None;
     }
-    let mut out = Vec::with_capacity(count);
-    let mut offset = 3usize;
-    for _ in 0..count {
-        let spell = u32_le_at(body, offset).unwrap_or_default();
-        offset += 6;
-        if spell != 0 {
-            out.push(ProtocolObservation::SpellKnown { spell });
-        }
-    }
-    out
+    let spells = body
+        .get(3..spell_end)?
+        .chunks_exact(6)
+        .filter_map(|row| u32_le_at(row, 0).filter(|spell| *spell != 0))
+        .collect();
+    Some(ProtocolObservation::InitialSpellbook { spells })
 }
 
 pub(super) fn parse_aura_update(body: &[u8]) -> Option<ProtocolObservation> {

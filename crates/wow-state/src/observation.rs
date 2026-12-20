@@ -88,6 +88,11 @@ pub enum ProtocolObservation {
         item: u32,
         count: u32,
     },
+    /// Full carried counts, excluding equipped, bank and vendor buyback items.
+    /// An empty replacement also revokes previous counts during incomplete hydration.
+    InventoryTotals {
+        items: std::collections::BTreeMap<u32, u32>,
+    },
     ItemTemplate {
         item: u32,
         metadata: crate::inventory::ItemTemplateMetadata,
@@ -95,6 +100,7 @@ pub enum ProtocolObservation {
     InventoryInstances {
         items: Vec<crate::inventory::InventoryItemInstance>,
     },
+    InventoryInstancesUnavailable,
     InventoryFreeSlots {
         count: u16,
     },
@@ -185,6 +191,12 @@ pub enum ProtocolObservation {
         quest: u32,
     },
     SpellKnown {
+        spell: u32,
+    },
+    InitialSpellbook {
+        spells: std::collections::BTreeSet<u32>,
+    },
+    SpellForgotten {
         spell: u32,
     },
     SpellCooldown {

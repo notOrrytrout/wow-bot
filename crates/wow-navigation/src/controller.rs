@@ -353,6 +353,19 @@ impl MovementController {
         })
     }
 
+    /// A map marker supplies XY only. Seed from terrain rather than
+    /// treating missing Z as sea level, then require ordinary MMAP grounding.
+    /// This is a search hint, not evidence of an indoor floor or an action target.
+    pub fn project_grounded_map_marker(
+        &self,
+        mut position: WorldPosition,
+    ) -> Result<WorldPosition, NavigationError> {
+        position.point.z =
+            self.terrain
+                .ground_height(position.map, position.point.x, position.point.y)?;
+        self.project_grounded_waypoint(position)
+    }
+
     /// Classify the server-observed position against a nearby Detour floor.
     /// Missing or distant mesh data stays unknown.
     pub fn surface_kind_at(&self, position: WorldPosition) -> Option<crate::detour::SurfaceKind> {

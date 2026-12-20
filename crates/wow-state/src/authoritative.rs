@@ -41,3 +41,35 @@ pub struct AuthoritativeState {
     #[serde(default)]
     pub active_casts: BTreeMap<EntityId, ActiveCastState>,
 }
+
+impl AuthoritativeState {
+    /// A cached cast is actionable only until its server-observed end time.
+    /// A missing finish observation must not keep the player busy forever.
+    pub fn active_cast_at(&self, caster: EntityId, now_ms: u64) -> Option<&ActiveCastState> {
+        self.active_casts
+            .get(&caster)
+            .filter(|cast| cast.ends_at_ms > now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_readiness_ignores_cached_cast_at_its_observed_deadline() {
+        let caster = EntityId(1);
+        let mut state = AuthoritativeState::default();
+        state.active_casts.insert(
+            caster,
+            ActiveCastState {
+                spell: 42,
+                started_at_ms: 500,
+                ends_at_ms: 1000,
+            },
+        );
+        assert!(state.active_cast_at(caster, 999).is_some());
+        assert!(state.active_cast_at(caster, 1000).is_none());
+        assert!(state.active_cast_at(EntityId(2), 999).is_none());
+    }
+}

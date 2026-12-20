@@ -26,7 +26,10 @@ pub fn bank_work_allowed(snapshot: &Snapshot) -> bool {
     };
     snapshot.state.session.in_world
         && crate::safety::player_can_do_stationary_work(snapshot)
-        && !snapshot.state.active_casts.contains_key(&player)
+        && snapshot
+            .state
+            .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+            .is_none()
         && entity.health.is_some_and(|(current, _)| current > 0)
         && entity.in_combat() != Some(true)
         && !snapshot
@@ -108,14 +111,10 @@ pub fn profession_material_deposit_candidates(
     if !snapshot.state.inventory.instances_authoritative {
         return Vec::new();
     }
-    let quest_items = snapshot
-        .state
-        .quests
-        .active
-        .keys()
-        .filter_map(|quest| snapshot.state.quests.definitions.get(quest))
-        .flat_map(|quest| quest.items.iter().map(|objective| objective.item))
-        .collect::<BTreeSet<_>>();
+    let Some(quest_items) = super::inventory::protected_active_quest_items(&snapshot.state.quests)
+    else {
+        return Vec::new();
+    };
     let spell_reagents = crate::combat::spells::reagent_item_counts(
         snapshot.state.capabilities.spells.iter().copied(),
     )

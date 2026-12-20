@@ -16,6 +16,7 @@ SERVICE_BIN_DIR="$TMP_ROOT/bin-$(id -u)"
 SERVICE_SUPERVISOR="$SERVICE_BIN_DIR/wow-bot-supervisor"
 SERVICE_WORKER="$SERVICE_BIN_DIR/wow-bot-worker"
 CONSOLE_LOG="$TMP_LOGS/supervisor-console.log"
+STAGED_BINARIES=""
 
 mkdir -p "$LOGS" "$TMP_LOGS" "$SERVICE_DIR"
 chmod 700 "$TMP_ROOT" "$TMP_LOGS" "$SERVICE_DIR"
@@ -54,23 +55,32 @@ loaded() {
   launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
 }
 
-install_binaries() {
-  local artifacts
-  artifacts="$(mktemp "$SERVICE_DIR/cargo-artifacts.XXXXXX")"
+cleanup_staged_binaries() {
+  if [[ -n "$STAGED_BINARIES" ]]; then
+    rm -rf -- "$STAGED_BINARIES"
+    STAGED_BINARIES=""
+  fi
+}
+trap cleanup_staged_binaries EXIT
+
+stage_binaries() {
+  mkdir -p "$SERVICE_BIN_DIR" || return 1
+  # Stage on the destination filesystem. Never change the running pair while
+  # Cargo builds or while its two reported executable files are validated.
+  STAGED_BINARIES="$(mktemp -d "$SERVICE_BIN_DIR/.install-XXXXXX")" || return 1
+  local artifacts="$STAGED_BINARIES/cargo-artifacts.jsonl"
   if ! (cd "$ROOT" && cargo build --locked --message-format=json-render-diagnostics -p wow-bot-supervisor -p wow-bot-worker) >"$artifacts"; then
-    rm -f "$artifacts"
+    cleanup_staged_binaries
     return 1
   fi
-  mkdir -p "$SERVICE_BIN_DIR"
-  if /usr/bin/python3 - "$artifacts" "$SERVICE_BIN_DIR" <<'PY'
+  if ! /usr/bin/python3 - "$artifacts" "$STAGED_BINARIES" <<'PY_STAGE'
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 
-artifact_file, install_dir = map(Path, sys.argv[1:])
+artifact_file, staging = map(Path, sys.argv[1:])
 expected = {"wow-bot-supervisor", "wow-bot-worker"}
 binaries = {}
 with artifact_file.open() as stream:
@@ -86,35 +96,39 @@ with artifact_file.open() as stream:
                 and "bin" in target.get("kind", []) and executable):
             binaries[name] = Path(executable)
 
-if set(binaries) != expected or not all(path.is_file() for path in binaries.values()):
+if set(binaries) != expected or not all(
+        path.is_file() and os.access(path, os.X_OK) for path in binaries.values()):
     sys.exit("Cargo did not report both wow-bot executables")
 
-with tempfile.TemporaryDirectory(prefix=".install-", dir=install_dir) as staging:
-    stage = Path(staging)
-    for name, binary in binaries.items():
-        shutil.copy2(binary, stage / name)
-    for name in sorted(expected):
-        os.replace(stage / name, install_dir / name)
-PY
+for name, binary in binaries.items():
+    shutil.copy2(binary, staging / name)
+PY_STAGE
   then
-    rm -f "$artifacts"
-  else
-    rm -f "$artifacts"
+    cleanup_staged_binaries
     return 1
   fi
 }
 
+install_staged_binaries() {
+  mv -f -- "$STAGED_BINARIES/wow-bot-supervisor" "$SERVICE_SUPERVISOR"
+  mv -f -- "$STAGED_BINARIES/wow-bot-worker" "$SERVICE_WORKER"
+  cleanup_staged_binaries
+}
+
 start_service() {
+  if loaded && running; then
+    print "wow-bot service is already running."
+    status_service
+    return
+  fi
+  if [[ -z "$STAGED_BINARIES" ]]; then
+    stage_binaries || return 1
+  fi
   if loaded; then
-    if running; then
-      print "wow-bot service is already running."
-      status_service
-      return
-    fi
     print "Removing the loaded wow-bot service that is not running."
     launchctl bootout "$DOMAIN/$LABEL"
   fi
-  install_binaries
+  install_staged_binaries
   write_plist
   cp "$PLIST" "$BOOTSTRAP_PLIST"
   launchctl bootstrap "$DOMAIN" "$BOOTSTRAP_PLIST"
@@ -136,6 +150,14 @@ stop_service() {
   else
     print "wow-bot service is not loaded."
   fi
+}
+
+restart_service() {
+  # Build and stage both binaries before interrupting the working service.
+  stage_binaries || return 1
+  stop_service
+  sleep 2
+  start_service
 }
 
 status_service() {
@@ -190,7 +212,7 @@ wait_for_startup() {
 case "${1:-status}" in
   start) start_service ;;
   stop) stop_service ;;
-  restart) stop_service; sleep 2; start_service ;;
+  restart) restart_service ;;
   status) status_service ;;
   *) print -u2 "usage: $0 {start|stop|restart|status}"; exit 2 ;;
 esac

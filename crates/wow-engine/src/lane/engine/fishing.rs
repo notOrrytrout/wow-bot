@@ -23,6 +23,23 @@ impl FishingCycle {
     pub(super) fn waiting_for_bobber(&self) -> bool {
         self.cast.is_some()
     }
+
+    pub(super) fn observe(&mut self, observation: &ProtocolObservation, now: Instant) -> bool {
+        let ProtocolObservation::CastFailed { spell, target, .. } = *observation else {
+            return false;
+        };
+        if spell == wow_domain::fishing::SPELL_ID
+            && self
+                .cast
+                .as_ref()
+                .is_some_and(|attempt| target.is_none_or(|id| id == attempt.owner))
+        {
+            self.cast = None;
+            self.retry_after = Some(now + RETRY_DELAY);
+            return true;
+        }
+        false
+    }
 }
 
 impl LaneEngine {

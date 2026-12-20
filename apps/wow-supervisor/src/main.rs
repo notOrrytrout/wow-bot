@@ -21,7 +21,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tracing_subscriber::EnvFilter;
@@ -249,8 +249,6 @@ async fn main() -> Result<()> {
     let worker_control_endpoint = local_worker_endpoint(actual_control_bind).to_string();
     tracing::info!(bind=%actual_control_bind, "worker control listener ready");
 
-    let (supervisor_tx, mut supervisor_rx) =
-        mpsc::channel::<SupervisorCommand>(config.runtime.worker_queue);
     let mut managed = Vec::new();
     let mut lane_io = HashMap::<LaneId, Arc<LaneIo>>::new();
     let mut terminal_routes = HashMap::<String, Vec<TerminalRoute>>::new();
@@ -273,7 +271,7 @@ async fn main() -> Result<()> {
                     sender: terminal_tx,
                 });
         }
-        let (worker_rx, worker_tx) =
+        let (worker_rx, worker_tx, supervisor_tx) =
             if let Some((w2p_tx, w2p_rx, p2w_tx, p2w_rx, cmd_tx, cmd_rx)) = worker_channels {
                 lane_io.insert(
                     account.lane,
@@ -281,13 +279,14 @@ async fn main() -> Result<()> {
                         worker_to_proxy: w2p_tx,
                         proxy_to_worker: Mutex::new(Some(p2w_rx)),
                         commands: Mutex::new(Some(cmd_rx)),
-                        command_tx: cmd_tx,
+                        command_tx: cmd_tx.clone(),
                         generation,
                     }),
                 );
-                (Some(w2p_rx), Some(p2w_tx))
+                (Some(w2p_rx), Some(p2w_tx), cmd_tx)
             } else {
-                (None, None)
+                // Manual-only accounts have no worker command receiver.
+                (None, None, mpsc::channel(1).0)
             };
         managed.push(ManagedLane {
             config: ProxyAccountConfig {
@@ -304,7 +303,7 @@ async fn main() -> Result<()> {
             },
             worker_rx,
             worker_tx,
-            supervisor_tx: supervisor_tx.clone(),
+            supervisor_tx,
             terminal_commands: terminal_rx,
         });
     }
@@ -318,11 +317,14 @@ async fn main() -> Result<()> {
     let accept_worker_shutdown = worker_shutdown.clone();
     let (worker_disconnect_tx, mut worker_disconnect_rx) = mpsc::unbounded_channel();
     let (stop_accept, accept_stop) = oneshot::channel();
+    let (shutdown_workers, shutdown_rx) = watch::channel(false);
+
     let mut accept_task = tokio::spawn(accept_workers(
         listener,
         accept_routes,
         worker_disconnect_tx,
         accept_worker_shutdown,
+        shutdown_rx,
         accept_stop,
     ));
 
@@ -332,6 +334,7 @@ async fn main() -> Result<()> {
         path: &worker_bin,
         control: &worker_control_endpoint,
         maps_dir: &runtime_paths.maps,
+        mmaps_dir: &runtime_paths.mmaps,
         transport_routes: &transport_routes,
         runtime_tuning: &config.runtime.runtime_tuning,
         log_dir: &app_paths.logs,
@@ -343,6 +346,7 @@ async fn main() -> Result<()> {
     if let Err(error) = start_workers(&mut children, lanes, |lane| {
         spawn_worker(&launch, lane, WorkerGeneration(1), &mut worker_logs)
     }) {
+        shutdown_workers.send_replace(true);
         rollback_worker_startup(
             &worker_shutdown,
             stop_accept,
@@ -354,29 +358,14 @@ async fn main() -> Result<()> {
         return Err(error);
     }
 
-    let dispatch_routes = routes.clone();
-    let mut dispatcher = tokio::spawn(async move {
-        while let Some(command) = supervisor_rx.recv().await {
-            match &command {
-                SupervisorCommand::Shutdown => {
-                    for route in dispatch_routes.values() {
-                        let _ = route.command_tx.send(command.clone()).await;
-                    }
-                    break;
-                }
-                SupervisorCommand::StartLane(lane)
-                | SupervisorCommand::StopLane(lane)
-                | SupervisorCommand::SetPause { lane, .. }
-                | SupervisorCommand::UpdatePause { lane, .. }
-                | SupervisorCommand::ReplaceMission { lane, .. }
-                | SupervisorCommand::DebugAction { lane, .. } => {
-                    if let Some(route) = dispatch_routes.get(lane) {
-                        let _ = route.command_tx.send(command).await;
-                    }
-                }
-            }
-        }
-    });
+    // StartLane reaches each bounded lane queue before other producers are
+    // exposed. A worker still needs an authoritative world entry to act.
+    for (&lane, route) in routes.iter() {
+        let _ = route
+            .command_tx
+            .send(SupervisorCommand::StartLane(lane))
+            .await;
+    }
 
     #[cfg(unix)]
     let _operator = operator::listen(
@@ -384,7 +373,10 @@ async fn main() -> Result<()> {
         &run_id,
         &config,
         &terminal_routes,
-        supervisor_tx.clone(),
+        routes
+            .iter()
+            .map(|(&lane, route)| (lane, route.command_tx.clone()))
+            .collect(),
         args.enable_debug_actions,
     )
     .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
@@ -409,13 +401,6 @@ async fn main() -> Result<()> {
     };
     let mut proxy_task = tokio::spawn(wow_proxy::runtime::run(proxy, managed));
 
-    // Workers begin in STARTUP_GATE. Clear it only after listeners and routing exist.
-    for lane in routes.keys().copied() {
-        supervisor_tx
-            .send(SupervisorCommand::StartLane(lane))
-            .await
-            .ok();
-    }
     tracing::info!(accounts = routes.len(), "wow-bot runtime started");
     let terminal_task = if io::stdin().is_terminal() {
         Some(tokio::spawn(async move {
@@ -461,28 +446,15 @@ async fn main() -> Result<()> {
     };
 
     worker_shutdown.store(true, Ordering::Release);
-    // The dispatcher may be blocked on a worker that has stopped reading.
+    #[cfg(unix)]
+    drop(_operator);
     if let Some(task) = terminal_task {
         let _ = cancel_task(task).await;
     }
     let mut cleanup_failed = false;
-    match supervisor_tx.try_send(SupervisorCommand::Shutdown) {
-        Ok(()) => match tokio::time::timeout(Duration::from_secs(1), &mut dispatcher).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::error!(%error, "command dispatcher failed");
-                cleanup_failed = true;
-            }
-            Err(_) => {
-                tracing::warn!("command dispatcher did not stop within one second");
-                let _ = cancel_task(dispatcher).await;
-            }
-        },
-        Err(error) => {
-            tracing::warn!(%error, "could not queue supervisor shutdown");
-            let _ = cancel_task(dispatcher).await;
-        }
-    }
+    // A full ordinary queue cannot prevent a graceful shutdown frame from
+    // reaching a healthy lane. The writer observes this latch independently.
+    shutdown_workers.send_replace(true);
     if !matches!(&stop_reason, StopReason::Proxy(_)) {
         let _ = cancel_task(proxy_task).await;
     }
@@ -1103,6 +1075,7 @@ async fn accept_workers(
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
     disconnect_tx: mpsc::UnboundedSender<String>,
     shutting_down: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut sessions = JoinSet::new();
@@ -1123,14 +1096,28 @@ async fn accept_workers(
         let routes = routes.clone();
         let disconnect_tx = disconnect_tx.clone();
         let shutting_down = shutting_down.clone();
+        let shutdown_rx = shutdown_rx.clone();
         sessions.spawn(async move {
-            if let Err(e) = attach_worker(stream, routes, disconnect_tx).await
+            if let Err(e) = attach_worker(stream, routes, disconnect_tx, shutdown_rx).await
                 && should_log_worker_disconnect(shutting_down.load(Ordering::Acquire), &e)
             {
                 tracing::warn!(%peer, error=%format_args!("{e:#}"), "worker control connection ended");
             }
         });
     };
+    // On requested shutdown, let healthy writers flush the independent
+    // shutdown latch concurrently. A stalled writer cannot extend teardown
+    // beyond the bounded grace interval or hold up another lane.
+    drop(listener);
+    if result.is_ok() {
+        let drain = async { while sessions.join_next().await.is_some() {} };
+        if tokio::time::timeout(Duration::from_secs(1), drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!("some worker connections did not flush shutdown within one second");
+        }
+    }
     sessions.shutdown().await;
     result
 }
@@ -1151,10 +1138,11 @@ async fn attach_worker(
     stream: TcpStream,
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
     disconnect_tx: mpsc::UnboundedSender<String>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     let (reader, writer) = stream.into_split();
-    supervise_connection(reader, writer, routes, disconnect_tx).await
+    supervise_connection(reader, writer, routes, disconnect_tx, shutdown_rx).await
 }
 
 async fn supervise_connection(
@@ -1162,10 +1150,22 @@ async fn supervise_connection(
     mut writer: impl tokio::io::AsyncWrite + Unpin,
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
     disconnect_tx: mpsc::UnboundedSender<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let hello: WorkerWire = read_frame(&mut reader).await?;
     let (lane, generation) = match hello {
-        WorkerWire::Hello { lane, generation } => (lane, generation),
+        WorkerWire::Hello {
+            lane,
+            generation,
+            protocol,
+        } => {
+            anyhow::ensure!(
+                protocol == wow_control_proto::WORKER_PROTOCOL_VERSION,
+                "worker protocol {protocol} does not match supervisor protocol {}; rebuild both binaries",
+                wow_control_proto::WORKER_PROTOCOL_VERSION
+            );
+            (lane, generation)
+        }
         _ => bail!("first worker frame was not Hello"),
     };
     let route = routes
@@ -1199,10 +1199,22 @@ async fn supervise_connection(
     let outbound = async {
         loop {
             let frame = tokio::select! {
-                value = p2w.recv() => SupervisorWire::Proxy(value.context("proxy output route closed")?),
-                value = commands.recv() => SupervisorWire::Command(value.context("worker command route closed")?),
+                biased;
+                signal = async { shutdown_rx.wait_for(|shutdown| *shutdown).await.map(drop) } => {
+                    signal.context("supervisor shutdown signal closed")?;
+                    SupervisorWire::Command(SupervisorCommand::Shutdown)
+                }
+                normal = async {
+                    tokio::select! {
+                        value = p2w.recv() => value.map(SupervisorWire::Proxy).context("proxy output route closed"),
+                        value = commands.recv() => value.map(SupervisorWire::Command).context("worker command route closed"),
+                    }
+                } => normal?,
             };
             write_frame(&mut writer, &frame).await?;
+            if matches!(frame, SupervisorWire::Command(SupervisorCommand::Shutdown)) {
+                return Ok(());
+            }
         }
     };
     let inbound = async {
@@ -1251,29 +1263,30 @@ struct WorkerLaunch<'a> {
     path: &'a Path,
     control: &'a str,
     maps_dir: &'a Path,
+    mmaps_dir: &'a Path,
     transport_routes: &'a Path,
     runtime_tuning: &'a wow_infra::config::runtime_data::RuntimeTuning,
     log_dir: &'a Path,
     run_id: &'a str,
 }
 
-fn spawn_worker(
+fn worker_command(
     launch: &WorkerLaunch<'_>,
     lane: LaneId,
     generation: WorkerGeneration,
-    logs: &mut JoinSet<()>,
-) -> Result<Child> {
+) -> Result<Command> {
     let WorkerLaunch {
         path,
         control,
         maps_dir,
+        mmaps_dir,
         transport_routes,
         runtime_tuning,
         log_dir,
         run_id,
     } = *launch;
-    tracing::info!(%lane, worker=%path.display(), "starting worker process");
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .kill_on_drop(true)
         .arg("--lane")
         .arg(lane.to_string())
@@ -1283,6 +1296,8 @@ fn spawn_worker(
         .arg(control)
         .arg("--maps-dir")
         .arg(maps_dir)
+        .arg("--mmaps-dir")
+        .arg(mmaps_dir)
         .arg("--transport-routes")
         .arg(transport_routes)
         .arg("--runtime-tuning-json")
@@ -1296,7 +1311,19 @@ fn spawn_worker(
                 stream.worker_env_key()?,
                 diagnostic_path(log_dir, stream, lane),
             ))
-        }))
+        }));
+    Ok(command)
+}
+
+fn spawn_worker(
+    launch: &WorkerLaunch<'_>,
+    lane: LaneId,
+    generation: WorkerGeneration,
+    logs: &mut JoinSet<()>,
+) -> Result<Child> {
+    let path = launch.path;
+    tracing::info!(%lane, worker=%path.display(), "starting worker process");
+    let mut child = worker_command(launch, lane, generation)?
         .spawn()
         .with_context(|| format!("start worker {}", path.display()))?;
 
@@ -1553,6 +1580,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supervisor_passes_both_resolved_nav_asset_directories() {
+        let paths = wow_infra::config::runtime_data::RuntimeDataPaths {
+            root: PathBuf::from("/fixture/data"),
+            dbc: None,
+            maps: Some("/fixture/terrain".into()),
+            vmaps: None,
+            mmaps: Some("/fixture/mesh".into()),
+        }
+        .resolved();
+        let runtime_tuning = Default::default();
+        let launch = WorkerLaunch {
+            path: Path::new("fake-worker"),
+            control: "127.0.0.1:1",
+            maps_dir: &paths.maps,
+            mmaps_dir: &paths.mmaps,
+            transport_routes: Path::new("/fixture/transports.json"),
+            runtime_tuning: &runtime_tuning,
+            log_dir: Path::new("/fixture/logs"),
+            run_id: "test",
+        };
+        let command = worker_command(&launch, LaneId(1), WorkerGeneration(2)).unwrap();
+        let args = command.as_std().get_args().collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--maps-dir", "/fixture/terrain"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--mmaps-dir", "/fixture/mesh"])
+        );
+    }
+
+    #[test]
     fn idle_terminal_does_not_block_runtime_shutdown() {
         let (input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         writer.write_all(b"hello\n").unwrap();
@@ -1667,6 +1727,95 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn latched_shutdown_bypasses_a_full_command_queue() {
+        let lane = LaneId(4);
+        let generation = WorkerGeneration(2);
+        let (worker, connection) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(connection);
+        let (mut worker_read, mut worker_write) = tokio::io::split(worker);
+        let (_proxy_tx, proxy_rx) = mpsc::channel(1);
+        let (worker_tx, _worker_rx) = mpsc::channel(1);
+        let (command_tx, commands) = mpsc::channel(1);
+        command_tx
+            .try_send(SupervisorCommand::StartLane(lane))
+            .unwrap();
+        let route = Arc::new(LaneIo {
+            worker_to_proxy: worker_tx,
+            proxy_to_worker: Mutex::new(Some(proxy_rx)),
+            commands: Mutex::new(Some(commands)),
+            command_tx,
+            generation,
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        shutdown_tx.send_replace(true);
+        write_frame(
+            &mut worker_write,
+            &WorkerWire::Hello {
+                lane,
+                generation,
+                protocol: wow_control_proto::WORKER_PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        let (disconnect_tx, mut disconnect_rx) = mpsc::unbounded_channel();
+        let process = supervise_connection(
+            reader,
+            writer,
+            Arc::new(HashMap::from([(lane, route)])),
+            disconnect_tx,
+            shutdown_rx,
+        );
+        let (result, frame) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(process, read_frame::<_, SupervisorWire>(&mut worker_read))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(matches!(
+            frame.unwrap(),
+            SupervisorWire::Command(SupervisorCommand::Shutdown)
+        ));
+        assert!(
+            disconnect_rx.try_recv().is_err(),
+            "graceful flush is not a failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_rejects_unversioned_worker_before_installing_lane() {
+        let (mut worker, reader) = tokio::io::duplex(256);
+        let (writer, _worker_read) = tokio::io::duplex(256);
+        write_frame(
+            &mut worker,
+            &WorkerWire::Hello {
+                lane: LaneId(4),
+                generation: WorkerGeneration(2),
+                protocol: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let (disconnect, mut disconnections) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let result = supervise_connection(
+            reader,
+            writer,
+            Arc::new(HashMap::new()),
+            disconnect,
+            shutdown_rx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(result.contains("does not match supervisor protocol"));
+        assert!(
+            disconnections.try_recv().is_err(),
+            "no attached lane was disconnected"
+        );
+    }
+
     async fn check_worker_failure(duplicate_hello: bool) {
         let lane = LaneId(4);
         let generation = WorkerGeneration(2);
@@ -1682,7 +1831,11 @@ mod tests {
             command_tx,
             generation,
         });
-        let hello = WorkerWire::Hello { lane, generation };
+        let hello = WorkerWire::Hello {
+            lane,
+            generation,
+            protocol: wow_control_proto::WORKER_PROTOCOL_VERSION,
+        };
         write_frame(&mut worker, &hello).await.unwrap();
         if duplicate_hello {
             write_frame(&mut worker, &hello).await.unwrap();
@@ -1697,9 +1850,10 @@ mod tests {
         }
         let routes = Arc::new(HashMap::from([(lane, route)]));
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            supervise_connection(reader, writer, routes, tx),
+            supervise_connection(reader, writer, routes, tx, shutdown_rx),
         )
         .await
         .expect("control loop stalled")

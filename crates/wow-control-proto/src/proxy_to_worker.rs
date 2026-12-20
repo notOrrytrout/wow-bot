@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use wow_domain::{ActionId, MovementEpoch, OwnershipGeneration, RequestId, WorkerGeneration};
+use wow_domain::{
+    ActionId, MissionId, MovementEpoch, OwnershipGeneration, RequestId, WorkerGeneration,
+};
 use wow_state::ProtocolObservation;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ActionTransportResult {
@@ -29,4 +31,8 @@ pub enum ProxyToWorker {
     WorkerGeneration(WorkerGeneration),
     Shutdown,
     ForgetReconnectMemory(RequestId),
+    DefaultHeadlessMission {
+        character_guid: u64,
+        mission_id: MissionId,
+    },
 }

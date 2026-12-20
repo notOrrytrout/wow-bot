@@ -49,7 +49,9 @@ impl LaneEngine {
             || self.pending_dismount.is_some()
             || self.pending_movement.is_some()
             || self.pending_quest_action.is_some()
-            || state.active_casts.contains_key(&player)
+            || state
+                .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+                .is_some()
             || state.entities.0.get(&player).and_then(|e| e.in_combat()) != Some(false)
         {
             self.waiting(format!("hunter quest {quest} requires a confirmed safe on-foot hunter without a pet or active work"));

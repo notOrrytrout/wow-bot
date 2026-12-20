@@ -1,5 +1,5 @@
 //! Explicit stock permanent gear enchants, not trade enchants, scrolls or temporary imbues.
-use crate::gathering::{crafting::tool_category_skill, resource};
+use crate::gathering::resource;
 use wow_domain::EntityId;
 use wow_state::{Snapshot, inventory::InventoryState};
 
@@ -150,10 +150,7 @@ pub fn ready(
     }) {
         return Err("enchant_reagents_missing");
     }
-    if !resource::has_observed_tool_where(snapshot, |item| {
-        tool_category_skill(item, recipe.rod)
-            .is_some_and(|(skill, rank)| rank == 0 || state.professions.skill(skill) >= rank)
-    }) {
+    if !resource::has_observed_tool_category(snapshot, recipe.rod) {
         return Err("enchant_rod_missing");
     }
     Ok(recipe)

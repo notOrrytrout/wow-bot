@@ -58,6 +58,7 @@ pub fn eligible_offers(
     let inventory = &snapshot.state.inventory;
     let has_room = inventory.free_slots > 0;
     let can_buy = budget > 0
+        && inventory.money_authoritative
         && has_room
         && inventory.vendor == Some(vendor)
         && nearby_seller(snapshot, vendor)

@@ -25,18 +25,23 @@ struct Args {
     generation: WorkerGeneration,
     control: String,
     maps_dir: std::path::PathBuf,
+    mmaps_dir: std::path::PathBuf,
     transport_routes: Option<std::path::PathBuf>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
 }
 
 fn args() -> Result<Args> {
+    parse_args(env::args().skip(1))
+}
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut lane = None;
     let mut generation = None;
     let mut control = None;
     let mut maps_dir = None;
+    let mut mmaps_dir = None;
     let mut transport_routes = None;
     let mut runtime_tuning = None;
-    let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--lane" => {
@@ -57,6 +62,11 @@ fn args() -> Result<Args> {
                     it.next().context("--maps-dir requires a value")?,
                 ))
             }
+            "--mmaps-dir" => {
+                mmaps_dir = Some(std::path::PathBuf::from(
+                    it.next().context("--mmaps-dir requires a value")?,
+                ))
+            }
             "--transport-routes" => {
                 transport_routes = Some(std::path::PathBuf::from(
                     it.next().context("--transport-routes requires a value")?,
@@ -71,7 +81,7 @@ fn args() -> Result<Args> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: wow-bot-worker --lane <id> --generation <n> --control <host:port> --maps-dir <path>"
+                    "usage: wow-bot-worker --lane <id> --generation <n> --control <host:port> --maps-dir <path> --mmaps-dir <path>"
                 );
                 std::process::exit(0);
             }
@@ -83,6 +93,7 @@ fn args() -> Result<Args> {
         generation: generation.context("missing --generation")?,
         control: control.context("missing --control")?,
         maps_dir: maps_dir.context("missing --maps-dir")?,
+        mmaps_dir: mmaps_dir.context("missing --mmaps-dir")?,
         transport_routes,
         runtime_tuning: runtime_tuning.unwrap_or_default(),
     })
@@ -130,19 +141,14 @@ async fn main() -> Result<()> {
             args.maps_dir.display()
         )
     })?;
-    let runtime_root = args
-        .maps_dir
-        .parent()
-        .context("maps directory has no AzerothCore runtime root")?;
-    let mmaps_dir = runtime_root.join("mmaps");
     // Keep the existing navmesh step planner. Smaller 100 ms steps preserve
     // normal ground-run speed while giving the client frequent position updates.
     let movement_controller =
-        wow_navigation::MovementController::new_with_mmaps(terrain, &mmaps_dir)
+        wow_navigation::MovementController::new_with_mmaps(terrain, &args.mmaps_dir)
             .map_err(|e| {
                 anyhow::anyhow!(
                     "failed to initialize Detour/MMAP navigation at {}: {e:?}",
-                    mmaps_dir.display()
+                    args.mmaps_dir.display()
                 )
             })?
             .with_maximum_step(0.7);
@@ -192,6 +198,7 @@ async fn main() -> Result<()> {
         &WorkerWire::Hello {
             lane: args.lane,
             generation: args.generation,
+            protocol: wow_control_proto::WORKER_PROTOCOL_VERSION,
         },
     )
     .await?;
@@ -329,6 +336,21 @@ async fn read_control(
             SupervisorWire::Proxy(ProxyToWorker::ForgetReconnectMemory(request)) => {
                 if lane_tx
                     .send(LaneMessage::ForgetReconnectMemory(request))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            SupervisorWire::Proxy(ProxyToWorker::DefaultHeadlessMission {
+                character_guid,
+                mission_id,
+            }) => {
+                if lane_tx
+                    .send(LaneMessage::DefaultHeadlessMission {
+                        character_guid,
+                        mission_id,
+                    })
                     .await
                     .is_err()
                 {
@@ -489,6 +511,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn worker_requires_and_preserves_the_separately_resolved_mmaps_path() {
+        let common = [
+            "--lane",
+            "1",
+            "--generation",
+            "2",
+            "--control",
+            "127.0.0.1:1",
+            "--maps-dir",
+            "/fixture/terrain/maps",
+        ];
+        let config = parse_args(
+            common
+                .into_iter()
+                .chain(["--mmaps-dir", "/fixture/nav/mesh"])
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            config.maps_dir,
+            std::path::Path::new("/fixture/terrain/maps")
+        );
+        assert_eq!(config.mmaps_dir, std::path::Path::new("/fixture/nav/mesh"));
+        assert!(
+            parse_args(common.into_iter().map(str::to_owned))
+                .unwrap_err()
+                .to_string()
+                .contains("missing --mmaps-dir")
+        );
+    }
+
     #[tokio::test]
     async fn worker_executes_grounded_goal_deterministically_without_a_model_provider() {
         use wow_control_proto::WorkerToProxy;
@@ -500,6 +554,7 @@ mod tests {
             generation: WorkerGeneration(1),
             control: String::new(),
             maps_dir: Default::default(),
+            mmaps_dir: Default::default(),
             transport_routes: None,
             runtime_tuning: Default::default(),
         };

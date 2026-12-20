@@ -372,12 +372,15 @@ pub(super) fn take_bot_cast_failure(
     last_bot_cast: &mut Option<(u32, Option<EntityId>, std::time::Instant)>,
 ) -> Option<(u8, u32, u8, Option<EntityId>)> {
     let (cast_count, spell, reason) = parse_cast_failed(body)?;
-    let target = last_bot_cast
-        .take()
-        .filter(|(pending_spell, _, at)| {
-            *pending_spell == spell && at.elapsed() < Duration::from_secs(5)
-        })
-        .and_then(|(_, target, _)| target);
+    let (pending_spell, target, at) = *last_bot_cast.as_ref()?;
+    if at.elapsed() >= Duration::from_secs(5) {
+        *last_bot_cast = None;
+        return None;
+    }
+    if pending_spell != spell {
+        return None;
+    }
+    *last_bot_cast = None;
     Some((cast_count, spell, reason, target))
 }
 
@@ -454,6 +457,8 @@ pub(super) async fn write_bot_notice<W: tokio::io::AsyncWrite + Unpin>(
     .await
 }
 
+const WOTLK_CMSG_CAST_SPELL: u32 = 0x012E;
+
 pub(super) fn encode_gameplay_command(
     command: GameplayCommand,
     player_guid: Option<EntityId>,
@@ -462,8 +467,6 @@ pub(super) fn encode_gameplay_command(
     movement_clock: &mut MovementClock,
 ) -> std::result::Result<Option<(ClientFrame, Option<(WorldPosition, bool, u32, u32)>)>, String> {
     const CMSG_USE_ITEM: u32 = 0x00AB;
-    const CMSG_CAST_SPELL: u32 = 0x012F;
-    const WOTLK_CMSG_CAST_SPELL: u32 = 0x012E;
     const CMSG_GAMEOBJ_USE: u32 = 0x00B1;
     const MSG_MOVE_STOP: u32 = 0x00B7;
     const MSG_MOVE_START_FORWARD: u32 = 0x00B5;
@@ -805,19 +808,7 @@ pub(super) fn encode_gameplay_command(
             Ok(Some((stock_item_cast_frame(spell, item_guid), None)))
         }
         GameplayCommand::CastOnItem { spell, item_guid } => {
-            let mut body = Vec::with_capacity(20);
-            body.push(0); // client cast sequence
-            body.extend_from_slice(&spell.to_le_bytes());
-            body.push(0); // cast flags
-            body.extend_from_slice(&0x0000_0010_u32.to_le_bytes()); // TARGET_FLAG_ITEM
-            push_packed_guid(&mut body, item_guid);
-            Ok(Some((
-                ClientFrame {
-                    opcode: CMSG_CAST_SPELL,
-                    body,
-                },
-                None,
-            )))
+            Ok(Some((stock_item_cast_frame(spell, item_guid), None)))
         }
         GameplayCommand::UseItemInstance {
             item: _,
@@ -1176,7 +1167,7 @@ pub(super) fn encode_gameplay_command(
 
 fn stock_item_cast_frame(spell: u32, item_guid: EntityId) -> ClientFrame {
     ClientFrame {
-        opcode: 0x012E, // WotLK CMSG_CAST_SPELL
+        opcode: WOTLK_CMSG_CAST_SPELL,
         body: encode_cast_spell(spell, Some(item_guid), 0x0000_0010),
     }
 }
@@ -1256,6 +1247,9 @@ pub(super) fn parse_force_run_speed_change(body: &[u8]) -> Option<(EntityId, u32
 
 const ROOT: u32 = 0x0000_0800;
 const MOVING_FLAGS: u32 = 0x04C0_30CF;
+pub(super) fn has_movement_flags(flags: u32) -> bool {
+    flags & MOVING_FLAGS != 0
+}
 pub(super) const FORCE_ROOT: u32 = 0x00E8;
 pub(super) const FORCE_UNROOT: u32 = 0x00EA;
 
@@ -1725,7 +1719,7 @@ pub(super) fn validate_player_takeover(
     if flags & !KNOWN_MOVEMENT_FLAGS != 0 {
         return Err("movement flags contain an unsupported bit");
     }
-    if flags & ROOT != 0 && flags & MOVING_FLAGS != 0 {
+    if flags & ROOT != 0 && has_movement_flags(flags) {
         return Err("rooted movement cannot contain active movement flags");
     }
     let required = match opcode {
@@ -2153,7 +2147,7 @@ mod movement_clock_tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(cast.opcode, 0x012f);
+        assert_eq!(cast.opcode, 0x012e);
         assert_eq!(&cast.body[..6], &[0, 0x28, 0x20, 0, 0, 0]);
         assert_eq!(&cast.body[6..10], &0x10_u32.to_le_bytes());
         assert_eq!(cast.body.len(), 19);

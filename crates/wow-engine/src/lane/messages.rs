@@ -1,6 +1,6 @@
 use wow_domain::{
-    ActionId, ActivationStage, DebugGameplayRequest, Mission, MovementEpoch, OwnershipGeneration,
-    PauseReasons, ProposedAction, RequestId,
+    ActionId, ActivationStage, DebugGameplayRequest, Mission, MissionId, MovementEpoch,
+    OwnershipGeneration, PauseReasons, ProposedAction, RequestId,
 };
 use wow_state::ProtocolObservation;
 pub enum LaneMessage {
@@ -12,6 +12,10 @@ pub enum LaneMessage {
         accepted: bool,
     },
     ReplaceMission(Mission),
+    DefaultHeadlessMission {
+        character_guid: u64,
+        mission_id: MissionId,
+    },
     SetPause(PauseReasons),
     UpdatePause {
         set: PauseReasons,

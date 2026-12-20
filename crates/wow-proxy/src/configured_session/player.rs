@@ -19,6 +19,7 @@ pub struct PlayerPresence {
     pub channel_block_until: Option<Instant>,
     pub idle_resume_armed: bool,
     pub explicit_manual_off: bool,
+    pub operator_manual_off: bool,
     pub idle_window: Duration,
     resume_retry_at: Option<Instant>,
     resume_retry_delay: Duration,
@@ -31,6 +32,7 @@ impl PlayerPresence {
             channel_block_until: None,
             idle_resume_armed: false,
             explicit_manual_off: false,
+            operator_manual_off: false,
             idle_window,
             resume_retry_at: None,
             resume_retry_delay: Duration::from_secs(1),
@@ -40,8 +42,7 @@ impl PlayerPresence {
         self.connections.insert(id);
     }
     pub fn detach(&mut self, id: u64) -> bool {
-        self.connections.remove(&id);
-        self.connections.is_empty()
+        self.connections.remove(&id) && self.connections.is_empty()
     }
     pub fn count(&self) -> usize {
         self.connections.len()
@@ -54,11 +55,16 @@ impl PlayerPresence {
         }
     }
     pub fn bot_on(&mut self) {
+        self.operator_manual_off = false;
         self.explicit_manual_off = false;
         self.idle_resume_armed = true;
         self.reset_resume_retry();
     }
     pub fn bot_off(&mut self) {
+        self.operator_manual_off = true;
+        self.enter_attended_manual();
+    }
+    pub fn enter_attended_manual(&mut self) {
         self.explicit_manual_off = true;
         self.idle_resume_armed = false;
     }

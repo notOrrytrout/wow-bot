@@ -1,33 +1,22 @@
-use wow_domain::{EntityId, gathering::*};
-use wow_infra::world_knowledge::{GatheringKind, embedded_azerothcore_catalog};
+use super::{crafting::tool_category_skill, targets::stock_node};
+use wow_domain::{EntityId, distance::Yards, gathering::*};
+use wow_infra::world_knowledge::{GatherNode, GatheringKind};
 use wow_navigation::LocomotionMode;
-use wow_state::{Snapshot, entities::EntityKind};
+use wow_state::{
+    Snapshot,
+    entities::{EntityKind, EntityState},
+};
 
-/// As in stock OpenLock, the node's lock type and required skill are
-/// determined by its template, not the display name or an arbitrary click.
-pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<u32> {
+/// A static hint can be used for search only when the player can actually
+/// use this known lock's profession, tool and spell. It never proves a live node.
+pub fn known_resource_spell(snapshot: &Snapshot, node: &GatherNode) -> Option<u32> {
     let state = &snapshot.state;
-    let object = state.entities.0.get(&target)?;
-    let position = state.position.player?;
-    let destination = object.position?;
-    if target.0 == 0
-        || object.kind != EntityKind::GameObject
-        || !object.resource_node_ready
-        || !state.professions.known
-        || !position.point.is_finite()
-        || !destination.point.is_finite()
-        || position.map != destination.map
-    {
+    if !state.professions.known {
         return None;
     }
-    let node = embedded_azerothcore_catalog()
-        .world()
-        .gather_nodes
-        .iter()
-        .find(|node| node.entry_id == object.entry)?;
     let (skill, spells) = match node.kind {
         GatheringKind::Mining => {
-            if !has_observed_tool(snapshot, MINING_PICK) {
+            if !has_observed_tool_category(snapshot, MINING_TOOL_CATEGORY) {
                 return None;
             }
             (MINING_SKILL, MINING_SPELLS)
@@ -36,14 +25,33 @@ pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<
         GatheringKind::Fishing => return None,
     };
     let skill = u32::from(state.professions.skill(skill));
-    (skill != 0 && skill >= node.required_skill)
-        .then(|| {
-            spells
-                .iter()
-                .copied()
-                .find(|spell| state.capabilities.spells.contains(spell))
-        })
-        .flatten()
+    if skill == 0 || skill < node.required_skill {
+        return None;
+    }
+    spells
+        .iter()
+        .copied()
+        .find(|spell| state.capabilities.spells.contains(spell))
+}
+
+/// Ready state and map come only from the live object, never its display name.
+pub fn ready_node_distance(snapshot: &Snapshot, object: &EntityState) -> Option<f32> {
+    let from = snapshot.state.position.player?;
+    let to = object.position?;
+    if object.id.0 == 0
+        || object.kind != EntityKind::GameObject
+        || !object.resource_node_ready
+        || from.map != to.map
+    {
+        return None;
+    }
+    Some(Yards::between(from.point, to.point)?.0)
+}
+
+pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<u32> {
+    let object = snapshot.state.entities.0.get(&target)?;
+    ready_node_distance(snapshot, object)?;
+    known_resource_spell(snapshot, stock_node(object.entry)?)
 }
 
 pub fn ready_to_gather(snapshot: &Snapshot, target: EntityId, spell: u32) -> bool {
@@ -52,6 +60,14 @@ pub fn ready_to_gather(snapshot: &Snapshot, target: EntityId, spell: u32) -> boo
 
 pub(super) fn has_observed_tool(snapshot: &Snapshot, tool: u32) -> bool {
     has_observed_tool_where(snapshot, |item| item == tool)
+}
+
+pub(super) fn has_observed_tool_category(snapshot: &Snapshot, category: u32) -> bool {
+    has_observed_tool_where(snapshot, |item| {
+        tool_category_skill(item, category).is_some_and(|(skill, rank)| {
+            rank == 0 || snapshot.state.professions.skill(skill) >= rank
+        })
+    })
 }
 
 pub(super) fn has_observed_tool_where(snapshot: &Snapshot, matches: impl Fn(u32) -> bool) -> bool {
@@ -93,7 +109,9 @@ pub(super) fn safe_to_gather(snapshot: &Snapshot) -> bool {
         && !state
             .auras
             .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
-        && !state.active_casts.contains_key(&player)
+        && state
+            .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+            .is_none()
         && crate::combat::engagement::attackers(snapshot).is_empty()
 }
 
@@ -160,5 +178,30 @@ mod tests {
             None,
             "entity visibility alone is insufficient"
         );
+    }
+
+    #[test]
+    fn stock_combination_tools_match_only_their_supported_professions() {
+        let mut state = AuthoritativeState::default();
+        state.inventory.equipment_slots_authoritative = true;
+        for (item, mining, skinning) in [
+            (MINING_PICK, true, false),
+            (SKINNING_KNIFE, false, true),
+            (40772, true, true),  // Gnomish Army Knife
+            (40892, true, false), // Hammer Pick
+            (40893, true, true),  // Bladed Pickaxe
+            (6948, false, false), // Hearthstone
+        ] {
+            state.inventory.equipped_items.insert(15, item);
+            let snapshot = Snapshot::from_state(&state);
+            assert_eq!(
+                has_observed_tool_category(&snapshot, MINING_TOOL_CATEGORY),
+                mining
+            );
+            assert_eq!(
+                has_observed_tool_category(&snapshot, SKINNING_TOOL_CATEGORY),
+                skinning
+            );
+        }
     }
 }

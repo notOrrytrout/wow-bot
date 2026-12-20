@@ -14,7 +14,9 @@ impl LaneEngine {
             || !self.player_is_on_foot()
             || state.control.mover.is_some()
             || state.transport.attached == Some(true)
-            || state.active_casts.contains_key(&player)
+            || state
+                .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
+                .is_some()
             || state
                 .entities
                 .0

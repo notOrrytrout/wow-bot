@@ -42,6 +42,11 @@ pub enum SessionMessage {
     UpstreamConnected(bool),
     WorldAuthoritative(bool),
     WorldTransferReady,
+    HeadlessReady {
+        character_guid: u64,
+        default_mission: wow_domain::MissionId,
+        committed: tokio::sync::oneshot::Sender<bool>,
+    },
     WorldTransition {
         hold_for_server: bool,
         committed: tokio::sync::oneshot::Sender<(MovementEpoch, u64)>,
@@ -223,18 +228,13 @@ impl ConfiguredSessionActor {
                     self.state.world_transfer_held = false;
                     self.world_generation = self.world_generation.wrapping_add(1).max(1);
                     self.publish_session_state().await;
-                    if self.state.worker_running {
+                    if self.state.worker_running && !self.state.player.operator_manual_off {
                         self.state.ownership.player_logout_reclaiming(true);
-                        self.publish_ownership().await;
-                        let ticket = self.state.ownership.reconnect();
-                        if self.state.upstream_connected && self.state.ownership.commit(ticket) {
-                            let _ = self.update_player_pause(false).await;
-                            self.publish_ownership().await;
-                        }
+                        self.state.ownership.reconnect();
                     } else {
                         self.state.ownership.player_logout_no_bot();
-                        self.publish_ownership().await;
                     }
+                    self.publish_ownership().await;
                 }
                 false
             }
@@ -278,24 +278,7 @@ impl ConfiguredSessionActor {
                 false
             }
             SessionMessage::BotOn { committed: reply } => {
-                if !self.state.worker_running {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(false);
-                    }
-                    return false;
-                }
-                let _movement_guard = self.lock_movement_gate().await;
-                self.state.player.bot_on();
-                let ticket = self.state.ownership.begin(ControlMode::Bot);
-                self.publish_ownership().await;
-                let committed =
-                    self.state.upstream_connected && self.state.ownership.commit(ticket);
-                if committed {
-                    let _ = self.update_player_pause(false).await;
-                }
-                let owner = self.state.ownership.snapshot();
-                tracing::info!(lane=?self.state.lane, committed, generation=?owner.generation, movement_epoch=?owner.movement_epoch, "bot ownership command applied: ON");
-                self.publish_ownership().await;
+                let committed = self.enable_bot_control(true).await;
                 if let Some(reply) = reply {
                     let _ = reply.send(committed);
                 }
@@ -406,6 +389,27 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
+            SessionMessage::HeadlessReady {
+                character_guid,
+                default_mission,
+                committed,
+            } => {
+                // This is automatic recovery, never a replacement for the explicit
+                // .bot on command. A successful headless handoff needs no player.
+                let allowed = self.state.player.count() == 0
+                    && self.state.upstream_connected
+                    && self.state.world_authoritative;
+                if allowed {
+                    self.send_worker(ProxyToWorker::DefaultHeadlessMission {
+                        character_guid,
+                        mission_id: default_mission,
+                    })
+                    .await;
+                }
+                let enabled = allowed && self.enable_bot_control(false).await;
+                let _ = committed.send(enabled);
+                false
+            }
             SessionMessage::WorldTransition {
                 hold_for_server,
                 committed,
@@ -451,13 +455,33 @@ impl ConfiguredSessionActor {
         }
     }
 
+    async fn enable_bot_control(&mut self, explicit: bool) -> bool {
+        if !self.state.worker_running || (!explicit && self.state.player.operator_manual_off) {
+            return false;
+        }
+        let _movement_guard = self.lock_movement_gate().await;
+        if explicit {
+            self.state.player.bot_on();
+        }
+        let ticket = self.state.ownership.begin(ControlMode::Bot);
+        self.publish_ownership().await;
+        let committed = self.state.upstream_connected && self.state.ownership.commit(ticket);
+        if committed {
+            let _ = self.update_player_pause(false).await;
+        }
+        let owner = self.state.ownership.snapshot();
+        tracing::info!(lane=?self.state.lane, committed, explicit, generation=?owner.generation, movement_epoch=?owner.movement_epoch, "bot ownership enable requested");
+        self.publish_ownership().await;
+        committed
+    }
+
     async fn attach_player(&mut self, connection: u64) -> bool {
         let _movement_guard = self.lock_movement_gate().await;
         self.state.player.attach(connection);
         let paused = self.update_player_pause(true).await.is_ok();
         let mut movement_stopped = false;
         if paused {
-            self.state.player.bot_off();
+            self.state.player.enter_attended_manual();
             self.state.ownership.player_attached_manual_off();
             self.publish_ownership().await;
             movement_stopped = self.send_movement_stop().await;
@@ -870,6 +894,35 @@ mod tests {
         assert_eq!(actor.state.player.count(), 0);
         assert!(!actor.state.upstream_connected);
         assert!(!actor.state.world_authoritative);
+
+        // A delayed duplicate detach cannot tear down the next session.
+        actor.handle(SessionMessage::UpstreamConnected(true)).await;
+        actor.handle(SessionMessage::WorldAuthoritative(true)).await;
+        actor
+            .handle(SessionMessage::PlayerDetached { connection: 2 })
+            .await;
+        assert!(actor.state.world_authoritative);
+        let (committed, enabled) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::HeadlessReady {
+                character_guid: 42,
+                default_mission: wow_domain::MissionId(2),
+                committed,
+            })
+            .await;
+        assert_eq!(enabled.await, Ok(false));
+        assert!(actor.state.player.operator_manual_off);
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+
+        let (committed, enabled) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::BotOn {
+                committed: Some(committed),
+            })
+            .await;
+        assert_eq!(enabled.await, Ok(true));
+        assert!(!actor.state.player.operator_manual_off);
+        assert!(actor.state.ownership.snapshot().bot_allowed());
     }
 
     #[tokio::test]
