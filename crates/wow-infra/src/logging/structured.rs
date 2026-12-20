@@ -155,6 +155,7 @@ impl DiagnosticLogger {
         if let Some(object) = fields.as_object_mut() {
             object.insert("lane".into(), Value::from(lane.get()));
             object.insert("run_id".into(), Value::String(self.run_id.to_string()));
+            object.insert("unix_ms".into(), Value::from(Millis::wall_clock_now().0));
         } else {
             return;
         }
@@ -229,7 +230,7 @@ impl JsonlWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = super::run::open_jsonl_append(path)?;
         Ok(Self {
             writer: BufWriter::with_capacity(64 * 1024, file),
             sequence: 0,
@@ -245,7 +246,6 @@ impl JsonlWriter {
         self.sequence = self.sequence.wrapping_add(1);
         object.insert("record_type".into(), Value::String(record_type.to_owned()));
         object.insert("format_version".into(), Value::from(1));
-        object.insert("unix_ms".into(), Value::from(Millis::wall_clock_now().0));
         object.insert("sequence".into(), Value::from(self.sequence));
         let mut line = serde_json::to_vec(&fields).map_err(std::io::Error::other)?;
         line.push(b'\n');
@@ -372,6 +372,18 @@ fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn asynchronous_writer_preserves_the_enqueued_event_time() {
+        let root = test_dir("emission-time");
+        let path = diagnostic_path(&root, DiagnosticStream::Network, LaneId(1));
+        let mut writer = JsonlWriter::open(&path, FlushPolicy::EveryRecord).unwrap();
+        writer.write("fixture", json!({"unix_ms": 42})).unwrap();
+        let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["unix_ms"], 42);
+        drop(writer);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn records_share_schema_sequence_and_flush_to_lane_specific_paths() {

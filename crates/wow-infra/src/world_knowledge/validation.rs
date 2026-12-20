@@ -7,7 +7,7 @@ pub fn validate(k: &WorldKnowledge) -> Result<(), String> {
     }
 }
 
-use super::azerothcore::AzerothCoreCatalog;
+use super::azerothcore::{AzerothCoreCatalog, legacy_map_id};
 
 pub fn validate_azerothcore_catalog(catalog: &AzerothCoreCatalog) -> Result<(), String> {
     if catalog.catalog_format_version != 1 {
@@ -136,10 +136,9 @@ pub fn validate_azerothcore_catalog(catalog: &AzerothCoreCatalog) -> Result<(), 
         .values()
         .chain(catalog.gameobject_spawns.values())
     {
-        if spawns
-            .iter()
-            .any(|spawn| !spawn.iter().all(|value| value.is_finite()) || spawn[0] < 0.0)
-        {
+        if spawns.iter().any(|spawn| {
+            legacy_map_id(spawn[0]).is_none() || !spawn[1..].iter().all(|value| value.is_finite())
+        }) {
             return Err(
                 "quest spawn catalog contains a non-finite coordinate or invalid map ID".into(),
             );

@@ -4,7 +4,7 @@ use super::{
         DEFAULT_PROXY_BIND_HOST, DEFAULT_PROXY_WORLD_PORT, DEFAULT_TRANSPARENT_WORLD_PORT,
         DEFAULT_UPSTREAM_AUTH_PORT, DEFAULT_UPSTREAM_WORLD_PORT, ProxyConfig, UpstreamConfig,
     },
-    runtime_data::RuntimeTuning,
+    runtime_data::{RuntimeDataPaths, RuntimeTuning},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -326,6 +326,27 @@ pub fn load_toml_with_notices(
     Ok((config, notices))
 }
 
+/// Read the asset paths without loading the bot roster or modifying the TOML file.
+pub fn load_runtime_data_toml(path: &Path) -> Result<RuntimeDataPaths> {
+    let values = read_secure_toml(path, "TOML config", InputAccess::Inspect)?;
+    runtime_data_paths(&values, path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+fn runtime_data_paths(values: &toml::Value, parent: &Path) -> Result<RuntimeDataPaths> {
+    let root = optional_data_path(values, &["data_dir"])?.unwrap_or_else(|| PathBuf::from("data"));
+    let override_path = |key| {
+        optional_data_path(values, &["wow", key])
+            .map(|path| path.map(|path| resolve_from(parent, path)))
+    };
+    Ok(RuntimeDataPaths {
+        root: resolve_from(parent, root),
+        dbc: override_path("dbc_dir")?,
+        maps: override_path("maps_dir")?,
+        vmaps: override_path("vmaps_dir")?,
+        mmaps: override_path("mmaps_dir")?,
+    })
+}
+
 fn load_toml_inner(
     path: &Path,
     access: InputAccess,
@@ -359,10 +380,6 @@ fn load_toml_inner(
     let realm_name = string(&values, &["proxy", "upstream", "realm_name"])
         .or_else(|| string(&values, &["wow", "realm_name"]))
         .unwrap_or_else(|| "AzerothCore".to_owned());
-    let data_dir =
-        optional_data_path(&values, &["data_dir"])?.unwrap_or_else(|| PathBuf::from("data"));
-    let data_dir = resolve_from(parent, data_dir);
-
     let mut config = AppConfig {
         setup_complete: true,
         ..AppConfig::default()
@@ -392,16 +409,7 @@ fn load_toml_inner(
         config.runtime.runtime_tuning = parse_runtime_tuning(tuning.clone(), notice)
             .context("parse runtime_tuning settings")?;
     }
-    let data_path = |key| {
-        optional_data_path(&values, &["wow", key])
-            .map(|value| value.map(|path| resolve_from(parent, path)))
-    };
-    let data = &mut config.runtime.runtime_data;
-    data.root = data_dir;
-    data.dbc = data_path("dbc_dir")?;
-    data.maps = data_path("maps_dir")?;
-    data.vmaps = data_path("vmaps_dir")?;
-    data.mmaps = data_path("mmaps_dir")?;
+    config.runtime.runtime_data = runtime_data_paths(&values, parent)?;
 
     config.upstream = UpstreamConfig {
         auth_host,

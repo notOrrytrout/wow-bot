@@ -584,6 +584,7 @@ fn nearby_quest_start_locations(
 fn closest_by_distance<T>(candidates: impl IntoIterator<Item = (f32, T)>) -> Option<T> {
     candidates
         .into_iter()
+        .filter(|(distance, _)| distance.is_finite())
         .min_by(|left, right| left.0.total_cmp(&right.0))
         .map(|(_, candidate)| candidate)
 }
@@ -605,13 +606,21 @@ pub enum VendorKind {
     Auction,
 }
 
+pub(super) fn legacy_map_id(value: f32) -> Option<u32> {
+    (value.is_finite()
+        && value >= 0.0
+        && f64::from(value) <= f64::from(u32::MAX)
+        && value.fract() == 0.0)
+        .then_some(value as u32)
+}
+
 fn ordered_spawns<'a>(
     spawns: impl IntoIterator<Item = &'a [f32; 5]>,
     map: u32,
     from: Vec3,
 ) -> Vec<Vec3> {
     let points = spawns.into_iter().filter_map(|spawn| {
-        if spawn[0] as u32 != map {
+        if legacy_map_id(spawn[0]) != Some(map) {
             return None;
         }
         let point = Vec3::new(spawn[1], spawn[2], spawn[3]);
@@ -623,7 +632,7 @@ fn ordered_spawns<'a>(
 fn ordered_points(points: impl IntoIterator<Item = Vec3>, from: Vec3) -> Vec<Vec3> {
     let mut points: Vec<_> = points
         .into_iter()
-        .map(|point| (from.distance(point), point))
+        .filter_map(|point| Yards::between(from, point).map(|distance| (distance.0, point)))
         .collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut distinct = Vec::new();
@@ -693,6 +702,22 @@ mod tests {
             z: 0.0,
             orientation: 0.0,
         }
+    }
+
+    #[test]
+    fn malformed_map_ids_and_nonfinite_distances_do_not_select_spawns() {
+        let fractional = [0.5, 3.0, 0.0, 0.0, 0.0];
+        let outside_u32 = [u32::MAX as f32, 9.0, 0.0, 0.0, 0.0];
+        let map_zero = [0.0, 8.0, 0.0, 0.0, 0.0];
+        let from = Vec3::default();
+        assert_eq!(
+            ordered_spawns([&fractional, &map_zero], 0, from),
+            vec![Vec3::new(8.0, 0.0, 0.0)]
+        );
+        assert!(ordered_spawns([&outside_u32], u32::MAX, from).is_empty());
+        let invalid_origin = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert!(ordered_spawns([&map_zero], 0, invalid_origin).is_empty());
+        assert!(nearest_spawn_candidate([(1, &spawn(0, 8.0))], 0, invalid_origin).is_none());
     }
 
     #[test]

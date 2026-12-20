@@ -77,6 +77,13 @@ fn default_repo_data_root() -> Result<PathBuf, String> {
         })
 }
 
+/// Locate the normal user configuration beside the workspace, independent
+/// of any override for the writable bot data directory.
+pub fn adjacent_toml_config() -> Option<PathBuf> {
+    let workspace = discover_workspace_root()?;
+    Some(workspace.parent()?.join("config.toml"))
+}
+
 fn discover_workspace_root() -> Option<PathBuf> {
     env::current_dir()
         .ok()

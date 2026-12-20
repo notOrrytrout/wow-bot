@@ -56,17 +56,37 @@ fn validate_data_directory(kind: &str, path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let mut entries = fs::read_dir(path).map_err(|e| {
+    let err = |e| {
         format!(
             "failed to read required {kind} data at {}: {e}",
             path.display()
         )
-    })?;
-    if entries.next().is_none() {
-        return Err(format!(
-            "required {kind} data directory is empty: {}",
-            path.display()
-        ));
+    };
+    for entry in fs::read_dir(path).map_err(err)? {
+        if entry.map_err(err)?.file_type().map_err(err)?.is_file() {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(format!(
+        "required {kind} data directory has no files: {}",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_alone_do_not_count_as_runtime_assets() {
+        let root =
+            std::env::temp_dir().join(format!("wow-runtime-validate-{}", std::process::id()));
+        fs::create_dir_all(root.join("nested")).unwrap();
+        let invalid = validate_data_directory("maps", &root);
+        fs::write(root.join("0010000.map"), b"fixture").unwrap();
+        let valid = validate_data_directory("maps", &root);
+        fs::remove_dir_all(root).unwrap();
+        assert!(invalid.unwrap_err().contains("has no files"));
+        assert!(valid.is_ok());
+    }
 }
