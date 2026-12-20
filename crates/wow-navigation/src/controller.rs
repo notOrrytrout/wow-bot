@@ -155,6 +155,7 @@ struct GeometryEvidence {
 #[derive(Clone)]
 pub struct MovementController {
     terrain: TerrainSampler,
+    floors: Arc<Mutex<crate::vmap::FloorCache>>,
     maximum_step: f32,
     navigation: Option<Arc<NavigationData>>,
     geometry: Arc<Mutex<Option<GeometryEvidence>>>,
@@ -180,6 +181,7 @@ impl MovementController {
     fn with_navigation(terrain: TerrainSampler, navigation: Option<Arc<NavigationData>>) -> Self {
         Self {
             terrain,
+            floors: Default::default(),
             maximum_step: 1.5,
             navigation,
             geometry: Arc::new(Mutex::new(None)),
@@ -679,19 +681,37 @@ impl MovementController {
         } else {
             best.map_or(expected_z, |(h, _)| h)
         };
-        if let Some((_, crate::detour::SurfaceKind::Ground)) = best
-            && let Ok(terrain) = self
-                .terrain
-                .ground_height(current.map, step.next.x, step.next.y)
-        {
-            height = refine_ground_height(height, terrain);
-        }
+        let probe = Vec3::new(step.next.x, step.next.y, height);
+        height = self.contact_height(current, probe);
         if (height - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
             return Err(NavigationError::FloorDiscontinuity);
         }
         step.next.z = height;
         step.next = current.point.step_towards(step.next, self.maximum_step);
         Ok(())
+    }
+
+    fn contact_height(&self, current: WorldPosition, probe: Vec3) -> f32 {
+        if let Some(floor) =
+            lock_recover(&self.floors).height(self.terrain.maps_dir(), current.map, probe)
+        {
+            return floor;
+        }
+        let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y) else {
+            return probe.z;
+        };
+        // Stay on continuous terrain across polygon boundaries. A single
+        // elevated raster sample must not move the player to a different floor.
+        if (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+            && (terrain - current.point.z).abs() <= self.maximum_step
+            && self
+                .terrain
+                .ground_height(current.map, current.point.x, current.point.y)
+                .is_ok_and(|z| (z - current.point.z).abs() < 0.1)
+        {
+            return terrain;
+        }
+        refine_ground_height(probe.z, terrain)
     }
 
     fn ground_route_waypoint(
@@ -752,7 +772,21 @@ impl MovementController {
         route.last_position = current;
         while route.index + 1 < route.points.len() {
             let point = route.points[route.index];
-            if current.distance(point) <= INTERMEDIATE_WAYPOINT_RANGE {
+            // Compare against the same collision floor used to execute the step.
+            let on_waypoint = current.distance(point) <= INTERMEDIATE_WAYPOINT_RANGE;
+            let near =
+                (current.x - point.x).hypot(current.y - point.y) <= INTERMEDIATE_WAYPOINT_RANGE;
+            if on_waypoint
+                || (near && {
+                    let player = WorldPosition {
+                        map: route.map,
+                        point: current,
+                        orientation: 0.,
+                    };
+                    let z = self.contact_height(player, point);
+                    current.distance(Vec3 { z, ..point }) <= INTERMEDIATE_WAYPOINT_RANGE
+                })
+            {
                 route.index += 1;
                 continue;
             }

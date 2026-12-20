@@ -17,13 +17,16 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
     let plan = c.plan_route_cancellable(p, dest, &|| false).unwrap();
     c.install_route(plan, p.point);
     let mut cur = p;
+    let mut previous = 0f32;
+    let mut reversals = 0;
     for i in 0..6000 {
         let limit = if i % 100 < 50 { 0.455 } else { 0.7 };
         if cur.point.distance(dest) < 18.0 {
             eprintln!(
-                "arrived after {i} steps, distance {}",
+                "{reversals} sharp reversals, arrived after {i} steps, distance {}",
                 cur.point.distance(dest)
             );
+            assert!(reversals < 10, "repeated vertical corrections on quest 287");
             return;
         }
         let step = c
@@ -34,6 +37,11 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
             .expect("route ended outside search radius");
         assert!(step.next.is_finite());
         assert!(step.next.distance(cur.point) <= limit + 0.001);
+        let dz = step.next.z - cur.point.z;
+        if previous * dz < 0. && previous.abs().min(dz.abs()) > 0.1 {
+            reversals += 1;
+        }
+        previous = dz;
         cur.point = step.next;
     }
     panic!("did not reach the objective area from {p:?}, last position {cur:?}");

@@ -711,7 +711,7 @@ pub(super) fn closest_on_segment_xz(
     }
 }
 
-pub(super) fn triangle_height_xz(
+pub(crate) fn triangle_height_xz(
     x: f32,
     z: f32,
     a: [f32; 3],

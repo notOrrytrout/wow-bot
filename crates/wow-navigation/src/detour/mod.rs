@@ -11,7 +11,8 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 
-use reader::PacketReader;
+pub(crate) use format::triangle_height_xz;
+pub(crate) use reader::PacketReader;
 
 mod reader;
 

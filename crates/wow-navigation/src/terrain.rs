@@ -7,7 +7,7 @@ use std::{
 
 use crate::NavigationError;
 
-const GRID_SIZE: f32 = 533.333_3;
+pub(crate) const GRID_SIZE: f32 = 533.333_3;
 const MAP_RESOLUTION: f32 = 128.0;
 const MAP_HEADER_SIZE: usize = 44;
 const HOLE_CELLS_PER_SIDE: usize = 16;
