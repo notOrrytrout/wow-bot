@@ -38,24 +38,28 @@
         "legacy plugin/death.rs"
       ],
       "owner": "survival",
-      "comparison": "No typed self-resurrection dispatch or life-state authorization.",
+      "comparison": "Server-selected self-resurrection uses the typed death-recovery path once before normal release.",
       "test_requirements": [
         "Maintaining a Soulstone does not use a self-resurrection spell. Test a usable spell, failure and bounded fallback to release."
       ],
-      "disposition": "blocked-proxy",
-      "verification": [],
+      "disposition": "restored",
+      "verification": [
+        "a_server_selected_self_resurrection_precedes_normal_release",
+        "self_resurrection_uses_stock_empty_request_for_the_current_player"
+      ],
       "feature": "Self-resurrection before release, `plugin/death.rs:1043`",
       "legacy_reference": "legacy plugin/death.rs",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine.rs",
+      "baseline": "manager-self-resurrection-red-5f369a01",
       "tests": [
-        "Maintaining a Soulstone does not use a self-resurrection spell. Test a usable spell, failure and bounded fallback to release."
+        "a_server_selected_self_resurrection_precedes_normal_release",
+        "self_resurrection_uses_stock_empty_request_for_the_current_player"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "d76cf53",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No typed self-resurrection dispatch or life-state authorization.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "Other-player resurrection offers are a separate capability.",
+      "status": "restored"
     },
     {
       "id": 3,
@@ -292,24 +296,28 @@
         "02f7946"
       ],
       "owner": "survival",
-      "comparison": "PetSetReaction cannot substitute for recall; preserve pet controls.",
+      "comparison": "Typed pet follow uses existing pet controls after observed escape progress, only when it will not interrupt observed player defense.",
       "test_requirements": [
         "Pet attack, defense and autocast remain. No follow command appears in actions. Test that a fleeing owner can disengage without the pet holding the pack."
       ],
-      "disposition": "blocked-proxy",
-      "verification": [],
+      "disposition": "restored",
+      "verification": [
+        "pet_follow_requires_observed_escape_progress_and_does_not_interrupt_owner_defense",
+        "pet_follow_cannot_cross_a_movement_epoch"
+      ],
       "feature": "Recall a pet during retreat or danger, `plugin/combat.rs:2159` and `plugin/combat/orchestrator.rs:849`",
       "legacy_reference": "02f7946",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine/survival.rs",
+      "baseline": "survival-pet-follow-wire-red-a6e3bfa2",
       "tests": [
-        "Pet attack, defense and autocast remain. No follow command appears in actions. Test that a fleeing owner can disengage without the pet holding the pack."
+        "pet_follow_requires_observed_escape_progress_and_does_not_interrupt_owner_defense",
+        "pet_follow_cannot_cross_a_movement_epoch"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "d76cf53",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "PetSetReaction cannot substitute for recall; preserve pet controls.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "Not a blanket pet recall while attackers are pursuing the player.",
+      "status": "restored"
     },
     {
       "id": 11,
@@ -892,23 +900,27 @@
         "6a28f3a, 05e077c, 1a10a02"
       ],
       "owner": "quests",
-      "comparison": "Engine request exists but unchanged encoder has no Gather dispatch. Worker proposals remain possible; no end-to-end dispatch or reliable capability hold was demonstrated.",
+      "comparison": "Visible generic gather nodes now report the unsupported capability without dispatching Gather; bounded hint search and normal grind are preserved.",
       "test_requirements": [
         "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
       ],
       "disposition": "blocked-proxy",
-      "verification": [],
+      "verification": [
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
+        "unsupported_gather_does_not_disable_matching_authorized_grind"
+      ],
       "feature": "Gather a resource, `plugin/modes/gather.rs:211` and `plugin/action_executor/service.rs:58`",
       "legacy_reference": "6a28f3a, 05e077c, 1a10a02",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine.rs",
+      "baseline": "manager-gather-unavailable-red-149b1877",
       "tests": [
-        "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
+        "unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch",
+        "unsupported_gather_does_not_disable_matching_authorized_grind"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "d76cf53",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Frozen encoder does not support Gather. The worker can still queue Gather for a live node; its worker-level success fixture does not establish end-to-end dispatch or a no-repeat capability hold.",
+      "remaining_dependency": "Requires verified lock-specific mining/herbalism, tool/skill requirements and server loot confirmation; a generic object click is not equivalent.",
       "status": "blocked_proxy",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
@@ -925,24 +937,32 @@
         "6a28f3a"
       ],
       "owner": "quests",
-      "comparison": "Unchanged encoder does not support the full cast plus owned-bobber sequence. Worker proposals remain possible; no end-to-end dispatch or reliable capability hold was demonstrated.",
+      "comparison": "Known Fishing and an already-equipped pole use the typed cast/bobber flow with same-character ownership, ready state, a bounded cast attempt, and matching server loot.",
       "test_requirements": [
         "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
       ],
-      "disposition": "blocked-proxy",
-      "verification": [],
+      "disposition": "partial",
+      "verification": [
+        "fishing_bobber_decodes_owner_and_waits_for_the_stock_ready_update",
+        "fishing_does_not_treat_generic_object_names_as_owned_ready_bobbers",
+        "fishing_revalidates_current_observed_bobber_and_gather_permission_at_send",
+        "fishing_bobber_uses_stock_object_frame_and_exact_loot_correlation"
+      ],
       "feature": "Equip a fishing pole, cast, identify and use the owner's bobber, `plugin/fishing.rs:97,171`",
       "legacy_reference": "6a28f3a",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine/fishing.rs",
+      "baseline": "diagnostics-fishing-baseline-ed176b0e; diagnostics-fishing-proxy-baseline-ba957a79; diagnostics-fishing-adapter-baseline-5bb7a914",
       "tests": [
-        "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
+        "fishing_bobber_decodes_owner_and_waits_for_the_stock_ready_update",
+        "fishing_does_not_treat_generic_object_names_as_owned_ready_bobbers",
+        "fishing_revalidates_current_observed_bobber_and_gather_permission_at_send",
+        "fishing_bobber_uses_stock_object_frame_and_exact_loot_correlation"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "d76cf53",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Frozen encoder does not support the full fishing/bobber path. The worker still proposes fishing/bobber actions at its retry cadence. Archived tests also require a cast lease to reset across mission changes and reject foreign or pre-existing bobbers; current fishing does not prove either. Guard dispatch first.",
-      "status": "blocked_proxy",
+      "remaining_dependency": "Automatic pole equipping and redirected fishing-hole loot are not supported.",
+      "status": "partial",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
         "gap": "Frozen encoder does not support the full fishing/bobber path. The worker still proposes fishing/bobber actions at its retry cadence. Archived tests also require a cast lease to reset across mission changes and reject foreign or pre-existing bobbers; current fishing does not prove either. Guard dispatch first.",
@@ -1552,24 +1572,30 @@
         "local AreaTrigger data and server quest handler; legacy quest 287"
       ],
       "owner": "quests",
-      "comparison": "Trigger 169 is verified in both local data copies (map 0, ground position −5586.46/679.30/384.95, radius 8 yd), but no current area-trigger action or authoritative event usable by the headless bot is wired. Existing offline quest navigation is not completion evidence.",
+      "comparison": "After confirmed journal kills, the worker can navigate to the verified trigger and send trigger 169 once, then waits for server completion.",
       "test_requirements": [
         "Confirmed kill count, correct map and radius, complete server observation"
       ],
-      "disposition": "blocked-proxy",
-      "verification": [],
+      "disposition": "restored",
+      "verification": [
+        "frostmane_exploration_uses_grounded_position_only_after_kills_and_waits_for_journal",
+        "frostmane_area_trigger_codec_is_fixed_and_requires_current_in_range_player",
+        "frostmane_ground_route_reaches_verified_trigger_volume"
+      ],
       "feature": "Quest 287 explicit exploration",
       "legacy_reference": "local AreaTrigger data and server quest handler; legacy quest 287",
-      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
-      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "current_reference": "crates/wow-engine/src/lane/engine/frostmane.rs",
+      "baseline": "quests-frostmane-red-2295915a",
       "tests": [
-        "Confirmed kill count, correct map and radius, complete server observation"
+        "frostmane_exploration_uses_grounded_position_only_after_kills_and_waits_for_journal",
+        "frostmane_area_trigger_codec_is_fixed_and_requires_current_in_range_player",
+        "frostmane_ground_route_reaches_verified_trigger_volume"
       ],
-      "commit": null,
-      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "commit": "d76cf53",
+      "offline_result": "Listed tests passed offline; no live realm result.",
       "realm_result": "Not run.",
-      "remaining_dependency": "There is no supported area-trigger action for headless completion. The existing offline route fixture does not show the five-kill-to-exploration blocker in diagnostics; that read-only evidence could be added without sending a trigger or inferring credit.",
-      "status": "blocked_proxy",
+      "remaining_dependency": "Only Quest 287 and trigger 169 are ported; no inferred exploration credit.",
+      "status": "restored",
       "plan_cross_check": {
         "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
         "gap": "There is no supported area-trigger action for headless completion. The existing offline route fixture does not show the five-kill-to-exploration blocker in diagnostics; that read-only evidence could be added without sending a trigger or inferring credit.",
