@@ -242,3 +242,7 @@ Indexed source member metadata for the project archives below, without extractin
 Inspect only project source, test fixtures and Git metadata. Saved account configuration, private runtime logs, and server protections are out of scope. Do not use archives as executable inputs. Temporary worktrees are based on the same clean revision, not the protected development checkouts.
 The workspace guidance names an older working path that is not present. The user-supplied plan identifies the mounted checkout and exact revision, and both were verified before creating isolated worktrees.
 The historical comparison found clear patch equivalents, selectable source evidence, and separate compatibility boundaries; not every archive member received a semantic comparison.
+
+## Follow-up source and plan cross-check
+
+The [follow-up content comparison](LEGACY_SOURCE_COMPARISON.json) records audited source-member counts and reference matches for 54 project archives; see the [plan audit](LEGACY_RESTORATION_PLAN_AUDIT.md) for limits and findings.

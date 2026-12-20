@@ -1,0 +1,960 @@
+{
+  "refs": {
+    "published": 89,
+    "legacy": 91,
+    "protected-head": 81,
+    "september": 75,
+    "chat-memory": 79,
+    "archive-history": 90,
+    "early-tentacli": 79
+  },
+  "new_archive_paths": [],
+  "content_files_total": 3430,
+  "matched_count": 1438,
+  "unique_archive_blobs": 708,
+  "unique_unmatched_blobs": 495,
+  "archive_only_test_names": 64,
+  "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+  "archives": [
+    {
+      "archive": "~/Documents/wowdev/wow-bot.zip",
+      "sampled": 72,
+      "matching_reference": 58,
+      "matches": {
+        "published": 33,
+        "september": 58,
+        "protected-head": 46,
+        "chat-memory": 50,
+        "archive-history": 1,
+        "legacy": 1
+      },
+      "category_counts": {
+        "survival-movement": 36,
+        "quest-service": 21,
+        "group-memory-operator": 15
+      },
+      "distinct_no_exact_ref": 14,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Quarantine/20261214T060434Z/WowRustZips/Latest-wow-bot17-9.zip",
+      "sampled": 91,
+      "matching_reference": 91,
+      "matches": {
+        "archive-history": 65,
+        "legacy": 91,
+        "early-tentacli": 28,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "quest-service": 25,
+        "survival-movement": 54,
+        "group-memory-operator": 12
+      },
+      "distinct_no_exact_ref": 0,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot fix.zip",
+      "sampled": 41,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 32,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-00011.zip",
+      "sampled": 33,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "quest-service": 4,
+        "survival-movement": 28,
+        "group-memory-operator": 1
+      },
+      "distinct_no_exact_ref": 31,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-0004.zip",
+      "sampled": 33,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "survival-movement": 28,
+        "quest-service": 4,
+        "group-memory-operator": 1
+      },
+      "distinct_no_exact_ref": 31,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-0005-1.zip",
+      "sampled": 33,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "quest-service": 4,
+        "survival-movement": 28,
+        "group-memory-operator": 1
+      },
+      "distinct_no_exact_ref": 31,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-0005.zip",
+      "sampled": 33,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "survival-movement": 28,
+        "quest-service": 4,
+        "group-memory-operator": 1
+      },
+      "distinct_no_exact_ref": 31,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-0008.zip",
+      "sampled": 35,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "survival-movement": 28,
+        "quest-service": 6,
+        "group-memory-operator": 1
+      },
+      "distinct_no_exact_ref": 33,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-8-29-2-compiles.zip",
+      "sampled": 61,
+      "matching_reference": 26,
+      "matches": {
+        "early-tentacli": 26,
+        "archive-history": 13,
+        "legacy": 13
+      },
+      "category_counts": {
+        "survival-movement": 44,
+        "quest-service": 9,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 35,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-8-29-2-fixed-module-splits-compile-fix.zip",
+      "sampled": 79,
+      "matching_reference": 27,
+      "matches": {
+        "early-tentacli": 27,
+        "archive-history": 14,
+        "legacy": 14
+      },
+      "category_counts": {
+        "group-memory-operator": 9,
+        "survival-movement": 49,
+        "quest-service": 21
+      },
+      "distinct_no_exact_ref": 52,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-8-29-2-fixed-module-splits.zip",
+      "sampled": 79,
+      "matching_reference": 27,
+      "matches": {
+        "early-tentacli": 27,
+        "archive-history": 14,
+        "legacy": 14
+      },
+      "category_counts": {
+        "group-memory-operator": 9,
+        "survival-movement": 49,
+        "quest-service": 21
+      },
+      "distinct_no_exact_ref": 52,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-8-29-2.zip",
+      "sampled": 61,
+      "matching_reference": 26,
+      "matches": {
+        "early-tentacli": 26,
+        "archive-history": 13,
+        "legacy": 13
+      },
+      "category_counts": {
+        "quest-service": 9,
+        "survival-movement": 44,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 35,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-async-combat-travel-merged-compiles-2026-08-28.zip",
+      "sampled": 57,
+      "matching_reference": 10,
+      "matches": {
+        "early-tentacli": 10,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 41,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 47,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-backup-compiles-20260828.zip",
+      "sampled": 59,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 43,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 51,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-best-merged.zip",
+      "sampled": 41,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 32,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-best-runtime-fixes-0013.8.zip",
+      "sampled": 41,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "survival-movement": 32,
+        "quest-service": 6,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-cleaned-legacy-removed-compiles-2026-08-28.zip",
+      "sampled": 57,
+      "matching_reference": 11,
+      "matches": {
+        "early-tentacli": 11,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 41,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 46,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-compiles-clippy.zip",
+      "sampled": 58,
+      "matching_reference": 13,
+      "matches": {
+        "early-tentacli": 13,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 42,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 45,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-fix.zip",
+      "sampled": 41,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 32,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-fixed-backup-2026-08-29.zip",
+      "sampled": 58,
+      "matching_reference": 14,
+      "matches": {
+        "early-tentacli": 14,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 42,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 44,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-fixed-three-issues-compiles-source-backup-2026-08-28.zip",
+      "sampled": 57,
+      "matching_reference": 10,
+      "matches": {
+        "early-tentacli": 10,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 41,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 47,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-loot-recipient-travel-generation.zip",
+      "sampled": 58,
+      "matching_reference": 13,
+      "matches": {
+        "early-tentacli": 13,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "group-memory-operator": 8,
+        "survival-movement": 42,
+        "quest-service": 8
+      },
+      "distinct_no_exact_ref": 45,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-loot-task-death-recovery.zip",
+      "sampled": 58,
+      "matching_reference": 13,
+      "matches": {
+        "early-tentacli": 13,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "group-memory-operator": 8,
+        "survival-movement": 42,
+        "quest-service": 8
+      },
+      "distinct_no_exact_ref": 45,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-multi-bot-roster-pet-fixes.zip",
+      "sampled": 79,
+      "matching_reference": 41,
+      "matches": {
+        "early-tentacli": 41,
+        "archive-history": 17,
+        "legacy": 17
+      },
+      "category_counts": {
+        "quest-service": 21,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-old.zip",
+      "sampled": 37,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 28,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 35,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-pre-git-20260829-234709.tar.gz",
+      "sampled": 158,
+      "matching_reference": 41,
+      "matches": {
+        "early-tentacli": 41,
+        "archive-history": 17,
+        "legacy": 17
+      },
+      "category_counts": {
+        "quest-service": 42,
+        "survival-movement": 98,
+        "group-memory-operator": 18
+      },
+      "distinct_no_exact_ref": 41,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-review-1-fixed-no-build-artifacts.zip",
+      "sampled": 79,
+      "matching_reference": 78,
+      "matches": {
+        "early-tentacli": 78,
+        "archive-history": 29,
+        "legacy": 28
+      },
+      "category_counts": {
+        "quest-service": 21,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 1,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-review-2-fixed-no-build-artifacts.zip",
+      "sampled": 79,
+      "matching_reference": 79,
+      "matches": {
+        "early-tentacli": 79,
+        "archive-history": 29,
+        "legacy": 28
+      },
+      "category_counts": {
+        "quest-service": 21,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 0,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-review-audit-offensive-hardening-fixed-no-build-artifacts.zip",
+      "sampled": 79,
+      "matching_reference": 78,
+      "matches": {
+        "early-tentacli": 78,
+        "archive-history": 29,
+        "legacy": 28
+      },
+      "category_counts": {
+        "quest-service": 21,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 1,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-source-backup-20260828.zip",
+      "sampled": 58,
+      "matching_reference": 9,
+      "matches": {
+        "early-tentacli": 9,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 42,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 49,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-travel-preparation-taskruntime-fixed-compiles-2026-08-28.zip",
+      "sampled": 57,
+      "matching_reference": 13,
+      "matches": {
+        "early-tentacli": 13,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 41,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 44,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-updated.zip",
+      "sampled": 59,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 43,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 51,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-working-backup-2026-08-29-0911.zip",
+      "sampled": 58,
+      "matching_reference": 14,
+      "matches": {
+        "early-tentacli": 14,
+        "archive-history": 8,
+        "legacy": 8
+      },
+      "category_counts": {
+        "survival-movement": 42,
+        "group-memory-operator": 8,
+        "quest-service": 8
+      },
+      "distinct_no_exact_ref": 44,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot-wotlk-time-sync-item-query-fix-six-fixes.zip",
+      "sampled": 79,
+      "matching_reference": 46,
+      "matches": {
+        "early-tentacli": 46,
+        "archive-history": 17,
+        "legacy": 17
+      },
+      "category_counts": {
+        "survival-movement": 49,
+        "quest-service": 21,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 33,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot.zip",
+      "sampled": 59,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 43,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 51,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot1.zip",
+      "sampled": 41,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "survival-movement": 32,
+        "group-memory-operator": 3,
+        "quest-service": 6
+      },
+      "distinct_no_exact_ref": 38,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot8-29.zip",
+      "sampled": 58,
+      "matching_reference": 19,
+      "matches": {
+        "early-tentacli": 19,
+        "archive-history": 10,
+        "legacy": 10
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 42,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 39,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot_checkpoint_pre-quest-loot-fixes_2026-08-27.zip",
+      "sampled": 56,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 40,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 48,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot_checkpoint_quest-loot-fixes_2026-08-27.zip",
+      "sampled": 56,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "group-memory-operator": 8,
+        "quest-service": 8,
+        "survival-movement": 40
+      },
+      "distinct_no_exact_ref": 48,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/bkup/tentacli-llm-bot_runtime-diagnostics-and-questing-fixes_2026-08-27.zip",
+      "sampled": 56,
+      "matching_reference": 8,
+      "matches": {
+        "early-tentacli": 8,
+        "archive-history": 7,
+        "legacy": 7
+      },
+      "category_counts": {
+        "quest-service": 8,
+        "survival-movement": 40,
+        "group-memory-operator": 8
+      },
+      "distinct_no_exact_ref": 48,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/tentacli-llm-bot 9-6-26.zip",
+      "sampled": 86,
+      "matching_reference": 50,
+      "matches": {
+        "early-tentacli": 41,
+        "archive-history": 38,
+        "legacy": 34
+      },
+      "category_counts": {
+        "quest-service": 23,
+        "survival-movement": 52,
+        "group-memory-operator": 11
+      },
+      "distinct_no_exact_ref": 36,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/tentacli-llm-bot-1222.zip",
+      "sampled": 84,
+      "matching_reference": 52,
+      "matches": {
+        "archive-history": 36,
+        "legacy": 32,
+        "early-tentacli": 45
+      },
+      "category_counts": {
+        "quest-service": 23,
+        "group-memory-operator": 11,
+        "survival-movement": 50
+      },
+      "distinct_no_exact_ref": 32,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/tentacli-llm-bot-before-proxy-changes.zip",
+      "sampled": 80,
+      "matching_reference": 57,
+      "matches": {
+        "early-tentacli": 51,
+        "archive-history": 35,
+        "legacy": 32
+      },
+      "category_counts": {
+        "quest-service": 22,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 23,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/tentacli-llm-bot-clean-20260830-175604.zip",
+      "sampled": 79,
+      "matching_reference": 42,
+      "matches": {
+        "early-tentacli": 42,
+        "archive-history": 18,
+        "legacy": 18
+      },
+      "category_counts": {
+        "quest-service": 21,
+        "survival-movement": 49,
+        "group-memory-operator": 9
+      },
+      "distinct_no_exact_ref": 37,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/tentacli-llm-bot-repairs-2026-09-06.zip",
+      "sampled": 86,
+      "matching_reference": 50,
+      "matches": {
+        "archive-history": 38,
+        "legacy": 34,
+        "early-tentacli": 41
+      },
+      "category_counts": {
+        "quest-service": 23,
+        "survival-movement": 52,
+        "group-memory-operator": 11
+      },
+      "distinct_no_exact_ref": 36,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/wow-bot-104.zip",
+      "sampled": 98,
+      "matching_reference": 73,
+      "matches": {
+        "archive-history": 73,
+        "legacy": 58,
+        "early-tentacli": 29,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "quest-service": 25,
+        "survival-movement": 59,
+        "group-memory-operator": 14
+      },
+      "distinct_no_exact_ref": 25,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/wow-bot-bounded-solo-caster-posture.zip",
+      "sampled": 98,
+      "matching_reference": 55,
+      "matches": {
+        "archive-history": 55,
+        "legacy": 46,
+        "early-tentacli": 29,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "group-memory-operator": 14,
+        "quest-service": 25,
+        "survival-movement": 59
+      },
+      "distinct_no_exact_ref": 43,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/wow-bot-movement-ownership-fix.zip",
+      "sampled": 98,
+      "matching_reference": 73,
+      "matches": {
+        "archive-history": 73,
+        "legacy": 58,
+        "early-tentacli": 29,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "group-memory-operator": 14,
+        "quest-service": 25,
+        "survival-movement": 59
+      },
+      "distinct_no_exact_ref": 25,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/WowRustZips/wow-botupdated1152.zip",
+      "sampled": 98,
+      "matching_reference": 54,
+      "matches": {
+        "archive-history": 54,
+        "legacy": 45,
+        "early-tentacli": 29,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "quest-service": 25,
+        "survival-movement": 59,
+        "group-memory-operator": 14
+      },
+      "distinct_no_exact_ref": 44,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Wow_dev_work-2/tentacli-llm-bot-8-26-12am.zip",
+      "sampled": 40,
+      "matching_reference": 3,
+      "matches": {
+        "early-tentacli": 3,
+        "archive-history": 3,
+        "legacy": 3
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 31,
+        "group-memory-operator": 3
+      },
+      "distinct_no_exact_ref": 37,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Wow_dev_work-2/tentacli-llm-bot-player-behavior-compile-test-0013.7-clean.zip",
+      "sampled": 36,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "survival-movement": 28,
+        "group-memory-operator": 2,
+        "quest-service": 6
+      },
+      "distinct_no_exact_ref": 34,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Wow_dev_work-2/tentacli-llm-bot-player-behavior-compile-test-0013.7-fixed.zip",
+      "sampled": 36,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "survival-movement": 28,
+        "group-memory-operator": 2,
+        "quest-service": 6
+      },
+      "distinct_no_exact_ref": 34,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Wow_dev_work-2/tentacli-llm-bot.zip",
+      "sampled": 36,
+      "matching_reference": 2,
+      "matches": {
+        "early-tentacli": 2,
+        "archive-history": 2,
+        "legacy": 2
+      },
+      "category_counts": {
+        "quest-service": 6,
+        "survival-movement": 28,
+        "group-memory-operator": 2
+      },
+      "distinct_no_exact_ref": 34,
+      "error": null
+    },
+    {
+      "archive": "WoWDev/Wow_dev_work/refs/old-bot-with-all-capibilites.zip",
+      "sampled": 91,
+      "matching_reference": 91,
+      "matches": {
+        "archive-history": 65,
+        "legacy": 91,
+        "early-tentacli": 28,
+        "september": 1,
+        "chat-memory": 1,
+        "protected-head": 1
+      },
+      "category_counts": {
+        "quest-service": 25,
+        "survival-movement": 54,
+        "group-memory-operator": 12
+      },
+      "distinct_no_exact_ref": 0,
+      "error": null
+    }
+  ],
+  "method": "Byte-level SHA-256 of allowlisted Rust member bodies read without extraction or execution. Excludes proxy and security source, generated output, credentials and runtime data. Sample matches are not whole-archive equivalence; test identifiers are discovery leads, not confirmed gaps."
+}

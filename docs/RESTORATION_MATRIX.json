@@ -180,8 +180,14 @@
       "commit": "1ade328",
       "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Narrow optional reposition, not a complete general tactical planner.",
-      "status": "improved"
+      "remaining_dependency": "The implemented 55%+ healthy solo-caster maneuver does not restore the legacy low-health/high-risk reposition branch with extra idle threats. Keep this as partial.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "The implemented 55%+ healthy solo-caster maneuver does not restore the legacy low-health/high-risk reposition branch with extra idle threats. Keep this as partial.",
+        "evidence": "d01d0de:bot/src/plugin/survival.rs and current caster policy",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 7,
@@ -209,8 +215,14 @@
       "commit": "247df02",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Dedicated hostile ground-effect observations remain unavailable.",
-      "status": "improved"
+      "remaining_dependency": "Per-exit cooldown exists, but hostile ground effects are not sensed. The pinned adapter dependency already decodes dynamic-object caster, spell, radius and cast time. Investigate a bounded observation for confirmed hostile effects only; unknown effects must not be inferred.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Per-exit cooldown exists, but hostile ground effects are not sensed. The pinned adapter dependency already decodes dynamic-object caster, spell, radius and cast time. Investigate a bounded observation for confirmed hostile effects only; unknown effects must not be inferred.",
+        "evidence": "Legacy plugin/combat.rs ground hazards; pinned Tentacli DynamicObjectField; current adapter projection",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 8,
@@ -220,11 +232,11 @@
         "EntityState; legacy risk.rs"
       ],
       "owner": "survival",
-      "comparison": "Do not infer elite rank or equipment not present in authoritative state.",
+      "comparison": "Observed equipment condition and class are available for a safe partial assessment; authoritative creature rank is still missing.",
       "test_requirements": [
         "The current estimate uses level, resources and attackers. Compare an elite and a normal enemy with equal levels."
       ],
-      "disposition": "blocked-data",
+      "disposition": "unresolved",
       "verification": [],
       "feature": "Class, equipment and enemy rank in fight estimates, `risk.rs:50`",
       "legacy_reference": "EntityState; legacy risk.rs",
@@ -236,8 +248,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Do not infer elite rank or equipment not present in authoritative state.",
-      "status": "blocked_data"
+      "remaining_dependency": "Creature rank is still unavailable; confirmed equipment durability, class, and gear condition are already observed. A bounded gear/class contribution with neutral defaults for unknown data is actionable without proxy changes.",
+      "status": "unresolved_failure",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Creature rank is still unavailable; confirmed equipment durability, class, and gear condition are already observed. A bounded gear/class contribution with neutral defaults for unknown data is actionable without proxy changes.",
+        "evidence": "d01d0de:bot/src/risk.rs and current EquipmentCondition observation/state",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 9,
@@ -332,11 +350,11 @@
         "lane/engine/survival.rs; legacy plugin/combat.rs"
       ],
       "owner": "survival",
-      "comparison": "No proven pet-route evidence; do not infer from player route.",
+      "comparison": "Actual pet routing is unavailable, but confirmed same-floor threats on a direct pet-to-target corridor can conservatively veto an optional pet attack.",
       "test_requirements": [
         "The engine sends pet attack after dispatching the player's attack. Test a pet path through a hazard while the player has clear sight."
       ],
-      "disposition": "blocked-data",
+      "disposition": "unresolved",
       "verification": [],
       "feature": "Reject unsafe pet paths, `plugin/combat.rs:1154`",
       "legacy_reference": "lane/engine/survival.rs; legacy plugin/combat.rs",
@@ -348,8 +366,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No proven pet-route evidence; do not infer from player route.",
-      "status": "blocked_data"
+      "remaining_dependency": "The actual pet path is unavailable. A conservative veto for an observed unrelated same-floor hostile intersecting the straight pet-to-target corridor is possible, without claiming that corridor is the real route or changing direct player defense.",
+      "status": "unresolved_failure",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "The actual pet path is unavailable. A conservative veto for an observed unrelated same-floor hostile intersecting the straight pet-to-target corridor is possible, without claiming that corridor is the real route or changing direct player defense.",
+        "evidence": "Legacy combat.rs in the Aug 29 archive; current pet/entity positions and risk::routing",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 13,
@@ -433,8 +457,14 @@
       "commit": "1ade328",
       "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No indefinite cadence or broad caster kiting.",
-      "status": "improved"
+      "remaining_dependency": "Existing close-range melee selection does not cover abandoning an already-queued ranged approach when a hunter loses their pet and a grounded melee defense is available. Adapt the old fixture.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Existing close-range melee selection does not cover abandoning an already-queued ranged approach when a hunter loses their pet and a grounded melee defense is available. Adapt the old fixture.",
+        "evidence": "Aug 29 split/roster archives: close_petless_hunter_abandons_a_ranged_cast_positioning_plan",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 16,
@@ -636,8 +666,14 @@
       "commit": "143232a",
       "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Legacy obstacle memory across nearby attempts remains unimplemented; cover the actual cache rather than treating it as vision.",
-      "status": "unresolved_failure"
+      "remaining_dependency": "Exact disconnected-route cache and freshest probes do not recover short-lived local obstacle memory across attempts. Do not seed memory from missing tiles, stale samples, or a different floor.",
+      "status": "unresolved_failure",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Exact disconnected-route cache and freshest probes do not recover short-lived local obstacle memory across attempts. Do not seed memory from missing tiles, stale samples, or a different floor.",
+        "evidence": "d01d0de:bot/src/vision.rs; current detour/cache.rs and controller.rs",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 23,
@@ -692,8 +728,14 @@
       "commit": "e10c31b",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Only when the rod and beast are already in range and the safe hunter state is confirmed. No realm verification.",
-      "status": "restored"
+      "remaining_dependency": "Safe one-shot hunter rod use remains. Missing prerequisites or a sent attempt with no journal update can still pin this quest instead of yielding other active work.",
+      "status": "restored",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Safe one-shot hunter rod use remains. Missing prerequisites or a sent attempt with no journal update can still pin this quest instead of yielding other active work.",
+        "evidence": "Current tick_hunter_taming and the shared unsupported-objective deferral path",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 25,
@@ -732,7 +774,7 @@
       "test_requirements": [
         "Quest 5441 has a blackjack rule. The current resolver selects a live target without the old sleep aura 17743 check. Place an awake peon closer than a sleeping one."
       ],
-      "disposition": "restored",
+      "disposition": "improved",
       "verification": [
         "lazy_peons_selects_only_live_observed_sleeping_target_never_attacks"
       ],
@@ -746,8 +788,14 @@
       "commit": "247df02",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No realm verification.",
-      "status": "restored"
+      "remaining_dependency": "Sleeping aura is required when selecting a peon, but deferred movement or dismount can resume item use without checking that aura again. Revalidate the original quest, rod and observed sleeping target before dispatch; do not fall back to attack.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Sleeping aura is required when selecting a peon, but deferred movement or dismount can resume item use without checking that aura again. Revalidate the original quest, rod and observed sleeping target before dispatch; do not fall back to attack.",
+        "evidence": "Current quest item resolver and deferred semantic resume",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 27,
@@ -844,7 +892,7 @@
         "6a28f3a, 05e077c, 1a10a02"
       ],
       "owner": "quests",
-      "comparison": "Engine request exists but unchanged encoder has no Gather dispatch.",
+      "comparison": "Engine request exists but unchanged encoder has no Gather dispatch. Worker proposals remain possible; no end-to-end dispatch or reliable capability hold was demonstrated.",
       "test_requirements": [
         "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
       ],
@@ -860,8 +908,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Engine request exists but unchanged encoder has no Gather dispatch.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "Frozen encoder does not support Gather. The worker can still queue Gather for a live node; its worker-level success fixture does not establish end-to-end dispatch or a no-repeat capability hold.",
+      "status": "blocked_proxy",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Frozen encoder does not support Gather. The worker can still queue Gather for a live node; its worker-level success fixture does not establish end-to-end dispatch or a no-repeat capability hold.",
+        "evidence": "Current tick_gather and existing frozen dispatch coverage; archived d2c5a96 exact failed live-node route fixture",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 31,
@@ -871,7 +925,7 @@
         "6a28f3a"
       ],
       "owner": "quests",
-      "comparison": "Unchanged encoder does not support the full cast plus owned-bobber sequence.",
+      "comparison": "Unchanged encoder does not support the full cast plus owned-bobber sequence. Worker proposals remain possible; no end-to-end dispatch or reliable capability hold was demonstrated.",
       "test_requirements": [
         "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
       ],
@@ -887,8 +941,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Unchanged encoder does not support the full cast plus owned-bobber sequence.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "Frozen encoder does not support the full fishing/bobber path. The worker still proposes fishing/bobber actions at its retry cadence. Archived tests also require a cast lease to reset across mission changes and reject foreign or pre-existing bobbers; current fishing does not prove either. Guard dispatch first.",
+      "status": "blocked_proxy",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Frozen encoder does not support the full fishing/bobber path. The worker still proposes fishing/bobber actions at its retry cadence. Archived tests also require a cast lease to reset across mission changes and reject foreign or pre-existing bobbers; current fishing does not prove either. Guard dispatch first.",
+        "evidence": "Current tick_fishing; checkpoint-9/11c fishing lease and owned-bobber fixtures; frozen dispatch coverage",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 32,
@@ -898,11 +958,11 @@
         "0159698, 1ae68f1, protected Documents"
       ],
       "owner": "quests",
-      "comparison": "can_craft checks exist; protected runtime has an ineligible new dispatch.",
+      "comparison": "Protected Craft is not eligible as written; a narrow proven existing-action path needs separate requirement and ownership verification.",
       "test_requirements": [
         "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
       ],
-      "disposition": "blocked-proxy",
+      "disposition": "unresolved",
       "verification": [],
       "feature": "Automatic crafting with recipe and focus checks, `plugin/player_services.rs:755,885`",
       "legacy_reference": "0159698, 1ae68f1, protected Documents",
@@ -914,8 +974,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "can_craft checks exist; protected runtime has an ineligible new dispatch.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "The protected Craft branch is not eligible as written. Matching an existing cast wire shape is not enough: investigate only an explicitly authorized, exact, no-focus recipe with fresh known skill/requirements and authoritative inventory completion; do not repurpose arbitrary casts.",
+      "status": "unresolved_failure",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "The protected Craft branch is not eligible as written. Matching an existing cast wire shape is not enough: investigate only an explicitly authorized, exact, no-focus recipe with fresh known skill/requirements and authoritative inventory completion; do not repurpose arbitrary casts.",
+        "evidence": "Protected Documents crafting delta; current crafting policy and action validation",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 33,
@@ -995,8 +1061,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Keep existing vendor relief. No automatic deletion authorization or command.",
-      "status": "disabled_by_policy"
+      "remaining_dependency": "Default quest mode lacks ECONOMY; vendor relief may still detour, request lists, then propose a sale validation rejects. Gate travel and sale on existing authority, and distinguish worker liveness from a sent sale. Keep item deletion disabled.",
+      "status": "disabled_by_policy",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Default quest mode lacks ECONOMY; vendor relief may still detour, request lists, then propose a sale validation rejects. Gate travel and sale on existing authority, and distinguish worker liveness from a sent sale. Keep item deletion disabled.",
+        "evidence": "Current Mission::quest, tick_bag_relief and VendorSell validation",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 36,
@@ -1114,7 +1186,7 @@
         "dc8bb6b; archive 1b368a4"
       ],
       "owner": "diagnostics",
-      "comparison": "Offline group follow keeps an eligible leader or selects a known living, non-hostile peer.",
+      "comparison": "Offline follow preserves an eligible leader or uses the nearest observed non-hostile peer that is not confirmed dead.",
       "test_requirements": [
         "Follow and role distances remain. Test a lagging member and a blocked or dangerous formation point."
       ],
@@ -1134,8 +1206,14 @@
       "commit": "247df02",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Roster producer and active formation/wait-for-straggler state were not verified.",
-      "status": "improved"
+      "remaining_dependency": "The offline follow selector rejects confirmed dead/hostile anchors; it does not require a known living health result. Runtime GroupState projection, straggler waiting and stack/spread remain unproved.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "The offline follow selector rejects confirmed dead/hostile anchors; it does not require a known living health result. Runtime GroupState projection, straggler waiting and stack/spread remain unproved.",
+        "evidence": "Current group/follow.rs; GroupState reducer and proxy group-list loot-only projection",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 41,
@@ -1215,8 +1293,14 @@
       "commit": "1ade328",
       "offline_result": "Listed tests passed offline.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No banner or dropped/base flag interaction, raw state interpretation, or live realm verification.",
-      "status": "improved"
+      "remaining_dependency": "Warsong escort cancels when aura/queue evidence disappears or changes, but retained explicitly expired aura can still pass has_any. Add a known-expired aura and duplicate-carrier regression before claiming time freshness.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Warsong escort cancels when aura/queue evidence disappears or changes, but retained explicitly expired aura can still pass has_any. Add a known-expired aura and duplicate-carrier regression before claiming time freshness.",
+        "evidence": "Current battleground/objectives.rs, AuraState::has_any and AuraInstance::remaining_at",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 44,
@@ -1394,11 +1478,11 @@
         "crates/wow-infra/src/config/source.rs tests"
       ],
       "owner": "diagnostics",
-      "comparison": "Retained configuration warning and strict unmapped-key behavior.",
+      "comparison": "Configuration warning and strict validation tests are preserved; ignored historical tuning knobs are not restored.",
       "test_requirements": [
         "[Config reader](../crates/wow-infra/src/config/source.rs) explicitly drops legacy sections and individual keys. Verify warnings and replacement settings before migrating a configuration."
       ],
-      "disposition": "already-supported",
+      "disposition": "improved",
       "verification": [
         "Existing config tests in workspace suite."
       ],
@@ -1412,8 +1496,14 @@
       "commit": null,
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Individual absent compatibility keys were not given fictitious semantics.",
-      "status": "already_supported"
+      "remaining_dependency": "Strict config warnings and retained supported values are verified, but ignored legacy group, action, quest and recovery knobs were not reimplemented.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Strict config warnings and retained supported values are verified, but ignored legacy group, action, quest and recovery knobs were not reimplemented.",
+        "evidence": "Current legacy_tuning_keeps_supported_values and tuning_rejects_typos_ambiguous_keys_and_invalid_distances",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 51,
@@ -1427,7 +1517,7 @@
       "test_requirements": [
         "Exhaustion, safe directions, no repeat, current quest interruption, evidence resume"
       ],
-      "disposition": "restored",
+      "disposition": "improved",
       "verification": [
         "local_search_rings_never_repeat_and_keep_the_origin_after_failures",
         "local_search_rejects_actual_route_exposure_between_safe_endpoints",
@@ -1445,8 +1535,14 @@
       "commit": "247df02",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No realm verification; unsupported objectives remain deferred.",
-      "status": "restored"
+      "remaining_dependency": "A server POI can hide later trusted spawn hints for the same objective; an exhausted first slot can hide later static work in the same quest. A wrong-floor first live target can also mask a valid later target. New objective progress resets search, but ordinary meaningful observations do not generally reopen an exhausted ring. Existing tests do not cover all three search kinds end to end.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "A server POI can hide later trusted spawn hints for the same objective; an exhausted first slot can hide later static work in the same quest. A wrong-floor first live target can also mask a valid later target. New objective progress resets search, but ordinary meaningful observations do not generally reopen an exhausted ring. Existing tests do not cover all three search kinds end to end.",
+        "evidence": "Current questing/objectives.rs and lane/engine.rs; September backup e970ee4 roaming fixture",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 52,
@@ -1472,8 +1568,14 @@
       "commit": null,
       "offline_result": "Not separately verified; no behavioral change claimed.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Trigger 169 is verified in both local data copies (map 0, ground position −5586.46/679.30/384.95, radius 8 yd), but no current area-trigger action or authoritative event usable by the headless bot is wired. Existing offline quest navigation is not completion evidence.",
-      "status": "blocked_proxy"
+      "remaining_dependency": "There is no supported area-trigger action for headless completion. The existing offline route fixture does not show the five-kill-to-exploration blocker in diagnostics; that read-only evidence could be added without sending a trigger or inferring credit.",
+      "status": "blocked_proxy",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "There is no supported area-trigger action for headless completion. The existing offline route fixture does not show the five-kill-to-exploration blocker in diagnostics; that read-only evidence could be added without sending a trigger or inferring credit.",
+        "evidence": "Original Quest 287 scenarios; local area trigger 169 data; current map fixture and dispatch surface",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 53,
@@ -1501,8 +1603,14 @@
       "commit": "247df02",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "Profession-specific observed trainer routing and live travel remain unverified.",
-      "status": "improved"
+      "remaining_dependency": "Observed class trainer travel is implemented. The protected observed profession trainer fixture and bounded profession cross-map fallback are not. Require reliable skill/service provenance before using an observed trainer for a missing profession.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Observed class trainer travel is implemented. The protected observed profession trainer fixture and bounded profession cross-map fallback are not. Require reliable skill/service provenance before using an observed trainer for a missing profession.",
+        "evidence": "Protected Documents observed profession trainer fixture; current profession trainer travel and bounded transport cost",
+        "changes_this_audit": "documentation only"
+      }
     },
     {
       "id": 54,
@@ -1516,7 +1624,7 @@
       "test_requirements": [
         "Run selection, absence, typed view payload, no cross-lane leaks"
       ],
-      "disposition": "restored",
+      "disposition": "improved",
       "verification": [
         "restoration_snapshot_queries_use_worker_evidence_without_connecting",
         "restoration_snapshot_queries_distinguish_no_evidence_from_no_blockers",
@@ -1534,22 +1642,32 @@
       "commit": "247df02 + e10c31b",
       "offline_result": "Listed regression(s) passed in the offline suite.",
       "realm_result": "Not run.",
-      "remaining_dependency": "No raw memory data or live-realm claim.",
-      "status": "restored"
+      "remaining_dependency": "Quest blockers can say recorded empty without recording a quest-wide wait; trusted remaining candidates are not the entire trusted search set, and the local-sweep danger field names the check rather than its current outcome. Original diagnostics obligations are also only partly covered.",
+      "status": "improved",
+      "plan_cross_check": {
+        "audited_revision": "45c2f514757555d25bc042a26065f298960457c5",
+        "gap": "Quest blockers can say recorded empty without recording a quest-wide wait; trusted remaining candidates are not the entire trusted search set, and the local-sweep danger field names the check rather than its current outcome. Original diagnostics obligations are also only partly covered.",
+        "evidence": "Current local_search.rs, wowctl restoration_snapshot_view, WOWCTL.md and original diagnostics list",
+        "changes_this_audit": "documentation only"
+      }
     }
   ],
   "summary": {
-    "already-supported": 1,
-    "blocked-data": 8,
-    "blocked-proxy": 23,
+    "blocked-data": 6,
+    "blocked-proxy": 22,
     "disabled": 1,
-    "improved": 15,
-    "restored": 5,
-    "unresolved": 1
+    "improved": 19,
+    "restored": 2,
+    "unresolved": 4
   },
   "verification_report": "LEGACY_RESTORATION_VERIFICATION.md",
   "continuation_baseline": "723f4c0acc312e93dc1ece0411ea9375d6a0f619",
   "continuation_report": "LEGACY_RESTORATION_CONTINUATION.md",
   "third_batch_baseline": "8afa9fc9163040169e6f8e6ed839ef1a96b5b121",
-  "third_batch_report": "LEGACY_RESTORATION_THIRD_BATCH.md"
+  "third_batch_report": "LEGACY_RESTORATION_THIRD_BATCH.md",
+  "latest_plan_cross_check": {
+    "revision": "45c2f514757555d25bc042a26065f298960457c5",
+    "report": "LEGACY_RESTORATION_PLAN_AUDIT.md",
+    "archive_comparison": "LEGACY_SOURCE_COMPARISON.json"
+  }
 }

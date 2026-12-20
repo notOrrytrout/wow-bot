@@ -144,3 +144,7 @@ See the [continuation report](LEGACY_RESTORATION_CONTINUATION.md) for timed moti
 ## Third batch
 
 See [grounded movement, tactical, escort and worker verification](LEGACY_RESTORATION_THIRD_BATCH.md) from remote baseline `8afa9fc`. The [matrix](RESTORATION_MATRIX.json) lists the remaining capability gaps.
+
+## Follow-up source and plan cross-check
+
+A [follow-up plan audit](LEGACY_RESTORATION_PLAN_AUDIT.md) at published `45c2f51` reconciles this inventory with both plans and identifies additional implementable gaps.
