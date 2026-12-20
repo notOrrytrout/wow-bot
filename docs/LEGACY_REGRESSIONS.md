@@ -107,3 +107,32 @@ I compared the variants of GameplayCommand with the match arms in encode_gamepla
 - Keep the catalog rules for Inoculation (9303), Gift of the Naaru (9283), Lazy Peons (5441) and the Eye of Acherus tool (12641). Rule presence alone does not establish successful completion.
 - Keep the current route pacing, floor checks, bounded loot retries, blocked-target deferral, escape reassessment and closer corpse retries. Port one missing decision at a time and test it through the existing engine.
 - Treat the legacy setup app, operator API and model integration as separate products for comparison. This review did not test every setup screen, service endpoint, class rotation or server encounter.
+
+## Expanded restoration tracking
+
+See [source inventory](LEGACY_SOURCE_INVENTORY.md) for the Git and archive inventory and [restoration matrix](RESTORATION_MATRIX.json) for the complete row-level disposition and verification. The original 50 audit classifications above describe the starting point rather than a new claim of coverage.
+
+| ID | Additional behavior | Baseline finding |
+|---:|---|---|
+| 51 | Bounded search after trusted hints | Same bounded policy across monster, item and eligible gathering search; stable evidenced area, not player drift. |
+| 52 | Quest 287 explicit exploration | Area trigger 169 on map 0 requires server confirmation; no typed area trigger path verified. |
+| 53 | Observed trainer and cross-map service routing | Protected worktree has trainer test and validated route fixture; no action should be credited by arrival prediction. |
+| 54 | Quest and memory structured CLI diagnostics | Existing per-run diagnostic snapshots; add only evidence-backed views without external calls. |
+
+Historical tests are retained where still valid, adapted when an interface changed, deduplicated against existing coverage, marked superseded when current behavior is stronger, and blocked when an unchanged interface cannot execute them. Examples include retained death/pet and search-exhaustion fixtures, adaptable caster/group and trainer tests, and unavailable stand-state/area-trigger dispatch.
+
+## Historical regression test disposition
+
+| Historical intent | Treatment |
+|---|---|
+| Corpse recovery and pet checks | Existing branch counterparts retain the discovered regression tests. |
+| Exhausted known quest hints and cave travel | Existing tests retained; shared resource/item/creature search and safe local ring tests add coverage beyond them. |
+| Gather movement without locally grounded objective evidence | Retain the current stronger non-roaming regression from `1a10a02`. |
+| Actual route danger, per-exit backoff, voluntary pulls, sleeping quest target, and exact hunter rod | Adapted to the current policy/worker action types and verified offline. |
+| Confirmed rear-arc positioning | Adapted fixture passes the current path; no proactive caster cadence inferred. |
+| Trainer transport | Adapted protected-checkout two-leg fixture with a bounded walking estimate. |
+| Raid reset, battleground objectives, and legacy material goals | Don't port stale interfaces. The old battleground lifecycle test was superseded by queue/status coverage in `3991ebf`. |
+| Recovery posture, swimming, taxi, quest abandon, trade, auction, and vehicle exit | Runtime regressions cannot demonstrate these behaviors without their unavailable observation or dispatch paths. |
+| Diagnostic cadence | Legacy scheduler internals are obsolete; current bounded logging retained and CLI synthetic fixtures cover selected run, stale state, missing fields, and limited memory. |
+
+See [verification results](LEGACY_RESTORATION_VERIFICATION.md) for combined runs and boundaries.

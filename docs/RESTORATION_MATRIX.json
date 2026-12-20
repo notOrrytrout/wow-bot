@@ -1,0 +1,1519 @@
+{
+  "schema_version": 1,
+  "baseline": "49c2dc231059f8f743d87a02d62c9fede908f8b4",
+  "proxy_tree": "50b91bb211e59de04682513750f50b4d8314cf47",
+  "behaviors": [
+    {
+      "id": 1,
+      "audit_class": "Missing",
+      "behavior": "Accept another player's resurrection offer, `plugin/death.rs:992`",
+      "source_refs": [
+        "7a1b9c2 (legacy freshness tests)"
+      ],
+      "owner": "survival",
+      "comparison": "No typed offer observation/response; preserve corpse reclaim.",
+      "test_requirements": [
+        "The engine can reclaim its own corpse. It has no offer response. Test expiry, session change, manual control and a single acceptance. Checking danger at the arrival location is a new safeguard."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Accept another player's resurrection offer, `plugin/death.rs:992`",
+      "legacy_reference": "7a1b9c2 (legacy freshness tests)",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The engine can reclaim its own corpse. It has no offer response. Test expiry, session change, manual control and a single acceptance. Checking danger at the arrival location is a new safeguard."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No typed offer observation/response; preserve corpse reclaim.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 2,
+      "audit_class": "Missing",
+      "behavior": "Self-resurrection before release, `plugin/death.rs:1043`",
+      "source_refs": [
+        "legacy plugin/death.rs"
+      ],
+      "owner": "survival",
+      "comparison": "No typed self-resurrection dispatch or life-state authorization.",
+      "test_requirements": [
+        "Maintaining a Soulstone does not use a self-resurrection spell. Test a usable spell, failure and bounded fallback to release."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Self-resurrection before release, `plugin/death.rs:1043`",
+      "legacy_reference": "legacy plugin/death.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Maintaining a Soulstone does not use a self-resurrection spell. Test a usable spell, failure and bounded fallback to release."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No typed self-resurrection dispatch or life-state authorization.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 3,
+      "audit_class": "Partial",
+      "behavior": "Timed movement along multiple segments, `plugin/movement/server.rs:395`",
+      "source_refs": [
+        "runtime/motion.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Single-segment sampling remains; verify turns, stops and quiet intervals with synthetic observations.",
+      "test_requirements": [
+        "[Motion adapter](../crates/wow-tentacli-adapter/src/runtime/motion.rs) samples a single linear segment on incoming traffic. Test turns, stops and silent intervals."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Timed movement along multiple segments, `plugin/movement/server.rs:395`",
+      "legacy_reference": "runtime/motion.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "[Motion adapter](../crates/wow-tentacli-adapter/src/runtime/motion.rs) samples a single linear segment on incoming traffic. Test turns, stops and silent intervals."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Single-segment sampling remains; verify turns, stops and quiet intervals with synthetic observations.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 4,
+      "audit_class": "Partial",
+      "behavior": "Risk along actual route segments, `risk.rs:347`",
+      "source_refs": [
+        "lane/engine/survival.rs; legacy risk.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Actual validated route segments, replanned route, and current movement step reject observed threat exposure.",
+      "test_requirements": [
+        "Escape scoring samples straight directions. Compare two routes around a wall with the same endpoint and different exposure."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "escape_routes_to_the_same_endpoint_can_have_different_exposure",
+        "escape_does_not_reapproach_the_enemies_it_is_leaving"
+      ],
+      "feature": "Risk along actual route segments, `risk.rs:347`",
+      "legacy_reference": "lane/engine/survival.rs; legacy risk.rs",
+      "current_reference": "crates/wow-policy/src/combat/survival.rs; crates/wow-engine/src/lane/engine.rs",
+      "baseline": "survival-escape-red-cd57966f",
+      "tests": [
+        "escape_routes_to_the_same_endpoint_can_have_different_exposure",
+        "escape_does_not_reapproach_the_enemies_it_is_leaving"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "The full historical danger model is not restored.",
+      "status": "improved"
+    },
+    {
+      "id": 5,
+      "audit_class": "Partial",
+      "behavior": "Persistent death locations, `memory.rs:1116` and `risk.rs:96`",
+      "source_refs": [
+        "archive d4094a4"
+      ],
+      "owner": "survival",
+      "comparison": "Temporary entry cooldown is not persistent, bounded spatial memory.",
+      "test_requirements": [
+        "Recent creature entries expire with the recovery hold. Repeat deaths near one spawn, reconnect, and check that distant spawns stay unaffected."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Persistent death locations, `memory.rs:1116` and `risk.rs:96`",
+      "legacy_reference": "archive d4094a4",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Recent creature entries expire with the recovery hold. Repeat deaths near one spawn, reconnect, and check that distant spawns stay unaffected."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Temporary entry cooldown is not persistent, bounded spatial memory.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 6,
+      "audit_class": "Missing",
+      "behavior": "Tactical reposition before full retreat, `plugin/survival.rs:80`",
+      "source_refs": [
+        "legacy plugin/survival.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Current range/sight correction is not a dedicated survival reposition.",
+      "test_requirements": [
+        "Range and sight correction remain. Test low health with additional nearby enemies and a safe casting position."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Tactical reposition before full retreat, `plugin/survival.rs:80`",
+      "legacy_reference": "legacy plugin/survival.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Range and sight correction remain. Test low health with additional nearby enemies and a safe casting position."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Current range/sight correction is not a dedicated survival reposition.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 7,
+      "audit_class": "Partial",
+      "behavior": "Ground hazard escape and per-exit failure cooldowns, `plugin/combat.rs:1245`",
+      "source_refs": [
+        "lane/engine/survival.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Failed exits receive a per-destination, map-and-floor-scoped, expiring cooldown.",
+      "test_requirements": [
+        "General escape retries remain. Test a hostile ground effect and one failed direction."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "failed_escape_exit_cooldowns_are_local_timed_and_bounded"
+      ],
+      "feature": "Ground hazard escape and per-exit failure cooldowns, `plugin/combat.rs:1245`",
+      "legacy_reference": "lane/engine/survival.rs",
+      "current_reference": "crates/wow-engine/src/lane/engine/survival.rs",
+      "baseline": "Current baseline retries escape globally.",
+      "tests": [
+        "failed_escape_exit_cooldowns_are_local_timed_and_bounded"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Dedicated hostile ground-effect observations remain unavailable.",
+      "status": "improved"
+    },
+    {
+      "id": 8,
+      "audit_class": "Partial",
+      "behavior": "Class, equipment and enemy rank in fight estimates, `risk.rs:50`",
+      "source_refs": [
+        "EntityState; legacy risk.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Do not infer elite rank or equipment not present in authoritative state.",
+      "test_requirements": [
+        "The current estimate uses level, resources and attackers. Compare an elite and a normal enemy with equal levels."
+      ],
+      "disposition": "blocked-data",
+      "verification": [],
+      "feature": "Class, equipment and enemy rank in fight estimates, `risk.rs:50`",
+      "legacy_reference": "EntityState; legacy risk.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The current estimate uses level, resources and attackers. Compare an elite and a normal enemy with equal levels."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Do not infer elite rank or equipment not present in authoritative state.",
+      "status": "blocked_data"
+    },
+    {
+      "id": 9,
+      "audit_class": "Missing",
+      "behavior": "Battleground spirit guide and wave, `plugin/death.rs:705`",
+      "source_refs": [
+        "ff6744b; legacy plugin/death.rs"
+      ],
+      "owner": "survival",
+      "comparison": "No verified spirit-guide/wave observations and actions.",
+      "test_requirements": [
+        "Test queue confirmation and prevent a normal corpse run while queued."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Battleground spirit guide and wave, `plugin/death.rs:705`",
+      "legacy_reference": "ff6744b; legacy plugin/death.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Test queue confirmation and prevent a normal corpse run while queued."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No verified spirit-guide/wave observations and actions.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 10,
+      "audit_class": "Partial",
+      "behavior": "Recall a pet during retreat or danger, `plugin/combat.rs:2159` and `plugin/combat/orchestrator.rs:849`",
+      "source_refs": [
+        "02f7946"
+      ],
+      "owner": "survival",
+      "comparison": "PetSetReaction cannot substitute for recall; preserve pet controls.",
+      "test_requirements": [
+        "Pet attack, defense and autocast remain. No follow command appears in actions. Test that a fleeing owner can disengage without the pet holding the pack."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Recall a pet during retreat or danger, `plugin/combat.rs:2159` and `plugin/combat/orchestrator.rs:849`",
+      "legacy_reference": "02f7946",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Pet attack, defense and autocast remain. No follow command appears in actions. Test that a fleeing owner can disengage without the pet holding the pack."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "PetSetReaction cannot substitute for recall; preserve pet controls.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 11,
+      "audit_class": "Partial",
+      "behavior": "Check voluntary pulls across modes, `combat/mechanics/targeting.rs:429`",
+      "source_refs": [
+        "missions/grind.rs::pull_is_safe"
+      ],
+      "owner": "survival",
+      "comparison": "Quest/goal and grind share voluntary pull health, mana, level and pack limits. Direct defense retains its existing validator path.",
+      "test_requirements": [
+        "The cluster check in [the grind policy](../crates/wow-policy/src/missions/grind.rs) is private to grinding. Compare quest and grind choices at low health near a pack. Preserve direct defense."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "quest_voluntary_pull_matches_grind_safety_and_preserves_defense",
+        "quest_voluntary_pull_rechecks_pack_risk_on_resume"
+      ],
+      "feature": "Check voluntary pulls across modes, `combat/mechanics/targeting.rs:429`",
+      "legacy_reference": "missions/grind.rs::pull_is_safe",
+      "current_reference": "crates/wow-policy/src/combat/pull.rs; crates/wow-engine/src/lane/engine.rs",
+      "baseline": "Helper regressions failed before the shared guard was installed.",
+      "tests": [
+        "quest_voluntary_pull_matches_grind_safety_and_preserves_defense",
+        "quest_voluntary_pull_rechecks_pack_risk_on_resume"
+      ],
+      "commit": "e10c31b",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Does not rerank quest targets or add any attack authority.",
+      "status": "improved"
+    },
+    {
+      "id": 12,
+      "audit_class": "Missing",
+      "behavior": "Reject unsafe pet paths, `plugin/combat.rs:1154`",
+      "source_refs": [
+        "lane/engine/survival.rs; legacy plugin/combat.rs"
+      ],
+      "owner": "survival",
+      "comparison": "No proven pet-route evidence; do not infer from player route.",
+      "test_requirements": [
+        "The engine sends pet attack after dispatching the player's attack. Test a pet path through a hazard while the player has clear sight."
+      ],
+      "disposition": "blocked-data",
+      "verification": [],
+      "feature": "Reject unsafe pet paths, `plugin/combat.rs:1154`",
+      "legacy_reference": "lane/engine/survival.rs; legacy plugin/combat.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The engine sends pet attack after dispatching the player's attack. Test a pet path through a hazard while the player has clear sight."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No proven pet-route evidence; do not infer from player route.",
+      "status": "blocked_data"
+    },
+    {
+      "id": 13,
+      "audit_class": "Missing",
+      "behavior": "Directed pet interrupt, `plugin/combat.rs:2393`",
+      "source_refs": [
+        "02f7946"
+      ],
+      "owner": "survival",
+      "comparison": "No explicit directed pet cast.",
+      "test_requirements": [
+        "Player interrupts and pet autocast remain. Test a pet interrupt when the owner's interrupt is unavailable."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Directed pet interrupt, `plugin/combat.rs:2393`",
+      "legacy_reference": "02f7946",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Player interrupts and pet autocast remain. Test a pet interrupt when the owner's interrupt is unavailable."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No explicit directed pet cast.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 14,
+      "audit_class": "Partial",
+      "behavior": "Cancel automatic shots, attacks and pending casts, `plugin/execution_clock.rs:381,1600`",
+      "source_refs": [
+        "lane/engine/survival.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Local intent can be cleared; server cast/automatic attack stop not established.",
+      "test_requirements": [
+        "Stopping movement or clearing local work does not confirm a server cast stopped. Test retreat during a cast and target loss during auto shot."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Cancel automatic shots, attacks and pending casts, `plugin/execution_clock.rs:381,1600`",
+      "legacy_reference": "lane/engine/survival.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Stopping movement or clearing local work does not confirm a server cast stopped. Test retreat during a cast and target loss during auto shot."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Local intent can be cleared; server cast/automatic attack stop not established.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 15,
+      "audit_class": "Verify",
+      "behavior": "Solo caster spacing and rear positioning, `plugin/action_executor/combat.rs` and `plugin/combat/tactical_movement.rs:74`",
+      "source_refs": [
+        "archive bfd6922"
+      ],
+      "owner": "survival",
+      "comparison": "Verified existing authoritative rear-arc reposition; did not port proactive caster cadence.",
+      "test_requirements": [
+        "Compare a pursuing melee enemy and a rear-only attack. Existing sight and range recovery may cover some cases."
+      ],
+      "disposition": "unresolved",
+      "verification": [
+        "rear_arc_reposition_targets_observed_facing_and_same_map"
+      ],
+      "feature": "Solo caster spacing and rear positioning, `plugin/action_executor/combat.rs` and `plugin/combat/tactical_movement.rs:74`",
+      "legacy_reference": "archive bfd6922",
+      "current_reference": "crates/wow-engine/src/action/spatial.rs",
+      "baseline": "Rear-arc logic existed at baseline.",
+      "tests": [
+        "rear_arc_reposition_targets_observed_facing_and_same_map"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Proactive caster reposition and engagement-local timing remain unresolved.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 16,
+      "audit_class": "Partial",
+      "behavior": "Tank recovery of enemies attacking allies and threat limits, `combat/mechanics/targeting.rs:129,235`",
+      "source_refs": [
+        "group/encounter.rs; 902d42d"
+      ],
+      "owner": "survival",
+      "comparison": "Retain encounter roles and pull delay; verify explicit threat and taunt independently.",
+      "test_requirements": [
+        "Group encounter selection remains. Test taunting a loose attacker and reducing damage when threat approaches the tank's."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Tank recovery of enemies attacking allies and threat limits, `combat/mechanics/targeting.rs:129,235`",
+      "legacy_reference": "group/encounter.rs; 902d42d",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Group encounter selection remains. Test taunting a loose attacker and reducing damage when threat approaches the tank's."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Retain encounter roles and pull delay; verify explicit threat and taunt independently.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 17,
+      "audit_class": "Partial",
+      "behavior": "Sit to recover and stand on interruption, `plugin/recovery.rs:294,504`",
+      "source_refs": [
+        "Documents worktree; player_recovery_*"
+      ],
+      "owner": "survival",
+      "comparison": "Protected documents includes sit/stand test intent but requires new typed/encoded posture.",
+      "test_requirements": [
+        "Food, drink and recovery timers remain. Test the actual posture before eating and when attacked."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Sit to recover and stand on interruption, `plugin/recovery.rs:294,504`",
+      "legacy_reference": "Documents worktree; player_recovery_*",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Food, drink and recovery timers remain. Test the actual posture before eating and when attacked."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Protected documents includes sit/stand test intent but requires new typed/encoded posture.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 18,
+      "audit_class": "Missing",
+      "behavior": "Autonomous water entry, swimming and exit, `plugin/movement/local.rs:2364,2529`",
+      "source_refs": [
+        "legacy plugin/movement/local.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Current movement has ground/flight, not typed swim start/stop.",
+      "test_requirements": [
+        "The navigation controller has ground and flight modes. Test a shoreline crossing in both directions."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Autonomous water entry, swimming and exit, `plugin/movement/local.rs:2364,2529`",
+      "legacy_reference": "legacy plugin/movement/local.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The navigation controller has ground and flight modes. Test a shoreline crossing in both directions."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Current movement has ground/flight, not typed swim start/stop.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 19,
+      "audit_class": "Partial",
+      "behavior": "Backward and lateral movement, `plugin/movement/local.rs:2376`",
+      "source_refs": [
+        "legacy plugin/movement/local.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Player input observation is not supported bot strafe/backpedal.",
+      "test_requirements": [
+        "The proxy recognizes player strafe input. Bot MoveTo faces the destination and moves forward. Test retreat while facing the attacker."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Backward and lateral movement, `plugin/movement/local.rs:2376`",
+      "legacy_reference": "legacy plugin/movement/local.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The proxy recognizes player strafe input. Bot MoveTo faces the destination and moves forward. Test retreat while facing the attacker."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Player input observation is not supported bot strafe/backpedal.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 20,
+      "audit_class": "Verify",
+      "behavior": "Falling and landing transitions, `plugin/movement/local.rs:2454`",
+      "source_refs": [
+        "navigation runtime; legacy plugin/movement/local.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Existing vertical-step fixtures do not prove airborne/landing transitions.",
+      "test_requirements": [
+        "Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Falling and landing transitions, `plugin/movement/local.rs:2454`",
+      "legacy_reference": "navigation runtime; legacy plugin/movement/local.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Existing vertical-step fixtures do not prove airborne/landing transitions.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 21,
+      "audit_class": "Partial",
+      "behavior": "Elevator boarding, stability and recovery, `plugin/movement/local.rs:50–275`",
+      "source_refs": [
+        "38047544; legacy plugin/movement/local.rs"
+      ],
+      "owner": "survival",
+      "comparison": "General transport phases exist; verify dedicated elevator floors/boarding.",
+      "test_requirements": [
+        "General transport legs remain. Test waiting for an elevator, boarding, changing floors and resuming the original route."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Elevator boarding, stability and recovery, `plugin/movement/local.rs:50–275`",
+      "legacy_reference": "38047544; legacy plugin/movement/local.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "General transport legs remain. Test waiting for an elevator, boarding, changing floors and resuming the original route."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "General transport phases exist; verify dedicated elevator floors/boarding.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 22,
+      "audit_class": "Verify",
+      "behavior": "Local obstacle history and stuck detection, `vision.rs:115,218` and `plugin/movement/vision.rs:34`",
+      "source_refs": [
+        "2ea747a; legacy vision.rs"
+      ],
+      "owner": "survival",
+      "comparison": "Keep geometry, local vision and stall fixtures; persistent avoidance across attempts not established.",
+      "test_requirements": [
+        "Navigation geometry and progress diagnostics remain. Test repeated blocked approaches and whether the next decision uses earlier obstacle evidence."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Local obstacle history and stuck detection, `vision.rs:115,218` and `plugin/movement/vision.rs:34`",
+      "legacy_reference": "2ea747a; legacy vision.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Navigation geometry and progress diagnostics remain. Test repeated blocked approaches and whether the next decision uses earlier obstacle evidence."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Keep geometry, local vision and stall fixtures; persistent avoidance across attempts not established.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 23,
+      "audit_class": "Missing",
+      "behavior": "Recover a failed quest, `plugin/modes/quest/services.rs:9`",
+      "source_refs": [
+        "legacy failed_quest_* fixtures"
+      ],
+      "owner": "quests",
+      "comparison": "No typed quest abandon; retained quest state must stay authoritative.",
+      "test_requirements": [
+        "No quest removal command. Test explicit permission, confirmed log slot, combat exclusion and reacquisition. Never remove an active quest merely because travel failed."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Recover a failed quest, `plugin/modes/quest/services.rs:9`",
+      "legacy_reference": "legacy failed_quest_* fixtures",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "No quest removal command. Test explicit permission, confirmed log slot, combat exclusion and reacquisition. Never remove an active quest merely because travel failed."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No typed quest abandon; retained quest state must stay authoritative.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 24,
+      "audit_class": "Missing",
+      "behavior": "Hunter taming rods, `world_knowledge.rs` and `plugin/modes/quest/work.rs:1339`",
+      "source_refs": [
+        "legacy taming quests 6064/6084/6085"
+      ],
+      "owner": "quests",
+      "comparison": "Three exact hunter lessons can use their observed rod through the existing item action. No quest slot is fabricated, and one sent action cannot grant credit.",
+      "test_requirements": [
+        "Catalog quests 6064, 6084 and 6085 contain rods but no creature targets or item-use rules. Test each rod against its intended creature."
+      ],
+      "disposition": "restored",
+      "verification": [
+        "hunter_taming_uses_only_the_observed_rod_and_waits_for_authoritative_completion"
+      ],
+      "feature": "Hunter taming rods, `world_knowledge.rs` and `plugin/modes/quest/work.rs:1339`",
+      "legacy_reference": "legacy taming quests 6064/6084/6085",
+      "current_reference": "crates/wow-engine/src/lane/engine/taming.rs",
+      "baseline": "quests-taming-red-5cc8bbbb",
+      "tests": [
+        "hunter_taming_uses_only_the_observed_rod_and_waits_for_authoritative_completion"
+      ],
+      "commit": "e10c31b",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Only when the rod and beast are already in range and the safe hunter state is confirmed. No realm verification.",
+      "status": "restored"
+    },
+    {
+      "id": 25,
+      "audit_class": "Partial",
+      "behavior": "Unlock the Acherus prison, `plugin/modes/quest/work.rs:975`",
+      "source_refs": [
+        "legacy quest 12848"
+      ],
+      "owner": "quests",
+      "comparison": "Existing actions have not been shown equivalent to ordered key, gate and credit sequence.",
+      "test_requirements": [
+        "Quest 12848 has a creature objective but no tool, spell or item-use rule. Test the key and prison interaction before combat."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Unlock the Acherus prison, `plugin/modes/quest/work.rs:975`",
+      "legacy_reference": "legacy quest 12848",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Quest 12848 has a creature objective but no tool, spell or item-use rule. Test the key and prison interaction before combat."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Existing actions have not been shown equivalent to ordered key, gate and credit sequence.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 26,
+      "audit_class": "Partial",
+      "behavior": "Select only sleeping Lazy Peons, `plugin/modes/quest/work.rs:1203`",
+      "source_refs": [
+        "legacy quest 5441; AuraState"
+      ],
+      "owner": "quests",
+      "comparison": "Only the observed sleeping target may receive the existing scripted item action; no fallthrough to attack.",
+      "test_requirements": [
+        "Quest 5441 has a blackjack rule. The current resolver selects a live target without the old sleep aura 17743 check. Place an awake peon closer than a sleeping one."
+      ],
+      "disposition": "restored",
+      "verification": [
+        "lazy_peons_selects_only_live_observed_sleeping_target_never_attacks"
+      ],
+      "feature": "Select only sleeping Lazy Peons, `plugin/modes/quest/work.rs:1203`",
+      "legacy_reference": "legacy quest 5441; AuraState",
+      "current_reference": "crates/wow-policy/src/questing/objectives.rs",
+      "baseline": "quests-peon-baseline-5ab8591b",
+      "tests": [
+        "lazy_peons_selects_only_live_observed_sleeping_target_never_attacks"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No realm verification.",
+      "status": "restored"
+    },
+    {
+      "id": 27,
+      "audit_class": "Verify",
+      "behavior": "Recover idle quest work, `plugin/modes/quest/work.rs:1847`",
+      "source_refs": [
+        "legacy processor_tests.inc.rs; current quest exhaustion tests"
+      ],
+      "owner": "quests",
+      "comparison": "Exhausted trusted hints can progress to bounded local search; route backoff and authoritative objective handling are preserved.",
+      "test_requirements": [
+        "Current code retries routes. Test a stale active task, a missing target and another actionable quest. Never infer objective credit."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds",
+        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+      ],
+      "feature": "Recover idle quest work, `plugin/modes/quest/work.rs:1847`",
+      "legacy_reference": "legacy processor_tests.inc.rs; current quest exhaustion tests",
+      "current_reference": "crates/wow-engine/src/lane/engine/local_search.rs",
+      "baseline": "quests-resource-baseline-a59353f6",
+      "tests": [
+        "local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds",
+        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "This does not add recovery for unactionable or failed quests.",
+      "status": "improved"
+    },
+    {
+      "id": 28,
+      "audit_class": "Missing",
+      "behavior": "Spend talent points, `plugin/modes/quest/services.rs:137`",
+      "source_refs": [
+        "legacy plugin/modes/quest/services.rs"
+      ],
+      "owner": "quests",
+      "comparison": "Talent observation is not a spend command.",
+      "test_requirements": [
+        "Talent observation remains. Test an allowed build, prerequisites and confirmed point consumption."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Spend talent points, `plugin/modes/quest/services.rs:137`",
+      "legacy_reference": "legacy plugin/modes/quest/services.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Talent observation remains. Test an allowed build, prerequisites and confirmed point consumption."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Talent observation is not a spend command.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 29,
+      "audit_class": "Verify",
+      "behavior": "Collection limits and completion, `collection.rs` and `plugin/modes/quest/services.rs:482`",
+      "source_refs": [
+        "current lane engine tests; legacy collection.rs"
+      ],
+      "owner": "quests",
+      "comparison": "Preserve current authoritative loot and progress; exact stop needs verification.",
+      "test_requirements": [
+        "Test an allowlisted quest collection, confirmed completion, pending loot and stopping before the next acquisition."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Collection limits and completion, `collection.rs` and `plugin/modes/quest/services.rs:482`",
+      "legacy_reference": "current lane engine tests; legacy collection.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Test an allowlisted quest collection, confirmed completion, pending loot and stopping before the next acquisition."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Preserve current authoritative loot and progress; exact stop needs verification.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 30,
+      "audit_class": "Dispatch",
+      "behavior": "Gather a resource, `plugin/modes/gather.rs:211` and `plugin/action_executor/service.rs:58`",
+      "source_refs": [
+        "6a28f3a, 05e077c, 1a10a02"
+      ],
+      "owner": "quests",
+      "comparison": "Engine request exists but unchanged encoder has no Gather dispatch.",
+      "test_requirements": [
+        "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Gather a resource, `plugin/modes/gather.rs:211` and `plugin/action_executor/service.rs:58`",
+      "legacy_reference": "6a28f3a, 05e077c, 1a10a02",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Engine selects Gather. Test the complete path from a reachable node to inventory confirmation."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Engine request exists but unchanged encoder has no Gather dispatch.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 31,
+      "audit_class": "Dispatch",
+      "behavior": "Equip a fishing pole, cast, identify and use the owner's bobber, `plugin/fishing.rs:97,171`",
+      "source_refs": [
+        "6a28f3a"
+      ],
+      "owner": "quests",
+      "comparison": "Unchanged encoder does not support the full cast plus owned-bobber sequence.",
+      "test_requirements": [
+        "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Equip a fishing pole, cast, identify and use the owner's bobber, `plugin/fishing.rs:97,171`",
+      "legacy_reference": "6a28f3a",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Engine selects Fish and Gather. Test both commands and ignore other players' bobbers."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Unchanged encoder does not support the full cast plus owned-bobber sequence.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 32,
+      "audit_class": "Partial",
+      "behavior": "Automatic crafting with recipe and focus checks, `plugin/player_services.rs:755,885`",
+      "source_refs": [
+        "0159698, 1ae68f1, protected Documents"
+      ],
+      "owner": "quests",
+      "comparison": "can_craft checks exist; protected runtime has an ineligible new dispatch.",
+      "test_requirements": [
+        "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Automatic crafting with recipe and focus checks, `plugin/player_services.rs:755,885`",
+      "legacy_reference": "0159698, 1ae68f1, protected Documents",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "The crafting policy checks requirements. No runtime caller of can_craft was found. Test missing focus, missing reagents and inventory confirmation."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "can_craft checks exist; protected runtime has an ineligible new dispatch.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 33,
+      "audit_class": "Missing",
+      "behavior": "Bind at an inn and use the hearthstone, `plugin/player_services.rs:588,625`",
+      "source_refs": [
+        "403f149"
+      ],
+      "owner": "quests",
+      "comparison": "Current operator hearth evidence is not automatic inn binding or use.",
+      "test_requirements": [
+        "Both legacy options are ignored. Test a valid bind destination, cooldown and interrupted travel."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Bind at an inn and use the hearthstone, `plugin/player_services.rs:588,625`",
+      "legacy_reference": "403f149",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Both legacy options are ignored. Test a valid bind destination, cooldown and interrupted travel."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Current operator hearth evidence is not automatic inn binding or use.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 34,
+      "audit_class": "Missing",
+      "behavior": "Flight master routes, `plugin/player_services.rs:677`",
+      "source_refs": [
+        "38047544; legacy flight master code"
+      ],
+      "owner": "quests",
+      "comparison": "Generic transport is not taxi query/activation.",
+      "test_requirements": [
+        "No taxi query or activation command. Test fare, known nodes and confirmed arrival. A transport flag is insufficient."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Flight master routes, `plugin/player_services.rs:677`",
+      "legacy_reference": "38047544; legacy flight master code",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "No taxi query or activation command. Test fare, known nodes and confirmed arrival. A transport flag is insufficient."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Generic transport is not taxi query/activation.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 35,
+      "audit_class": "Partial",
+      "behavior": "Full bag fallback, `plugin/action_executor/service.rs:601`",
+      "source_refs": [
+        "legacy service.rs; current vendor policy"
+      ],
+      "owner": "quests",
+      "comparison": "Keep existing vendor relief. No automatic deletion authorization or command.",
+      "test_requirements": [
+        "Vendor relief remains. Old item deletion has no equivalent command. Keep this disabled unless a separate item policy explicitly authorizes it."
+      ],
+      "disposition": "disabled",
+      "verification": [],
+      "feature": "Full bag fallback, `plugin/action_executor/service.rs:601`",
+      "legacy_reference": "legacy service.rs; current vendor policy",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Vendor relief remains. Old item deletion has no equivalent command. Keep this disabled unless a separate item policy explicitly authorizes it."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Keep existing vendor relief. No automatic deletion authorization or command.",
+      "status": "disabled_by_policy"
+    },
+    {
+      "id": 36,
+      "audit_class": "Dispatch",
+      "behavior": "Trade negotiation, `plugin/action_executor/social.rs:5`",
+      "source_refs": [
+        "current validation; legacy social.rs"
+      ],
+      "owner": "quests",
+      "comparison": "TradeAccept validation exists without encoder; no supported negotiation sequence.",
+      "test_requirements": [
+        "TradeAccept has validation but no encoder arm. Opening, editing and canceling offers are also absent. Test invalidation when an offer changes."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Trade negotiation, `plugin/action_executor/social.rs:5`",
+      "legacy_reference": "current validation; legacy social.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "TradeAccept has validation but no encoder arm. Opening, editing and canceling offers are also absent. Test invalidation when an offer changes."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "TradeAccept validation exists without encoder; no supported negotiation sequence.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 37,
+      "audit_class": "Dispatch",
+      "behavior": "Auction search, purchase, posting and cancellation, `plugin/action_executor/service.rs:58`",
+      "source_refs": [
+        "current validation; legacy service.rs"
+      ],
+      "owner": "quests",
+      "comparison": "AuctionBuy validation is not purchase/post/cancel dispatch.",
+      "test_requirements": [
+        "AuctionBuy lacks an encoder arm. Other listed operations lack typed commands. Use offline fixtures for all asset changes."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Auction search, purchase, posting and cancellation, `plugin/action_executor/service.rs:58`",
+      "legacy_reference": "current validation; legacy service.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "AuctionBuy lacks an encoder arm. Other listed operations lack typed commands. Use offline fixtures for all asset changes."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "AuctionBuy validation is not purchase/post/cancel dispatch.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 38,
+      "audit_class": "Missing",
+      "behavior": "Accept or decline a group invitation and leave a broken group, `plugin/action_executor/social.rs:210` and `plugin/player_services.rs:1121`",
+      "source_refs": [
+        "archive 6e3cf06"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Roster observation does not provide pending invite/reply/leave.",
+      "test_requirements": [
+        "Group observations remain. Test a current invitation, an expired invitation and confirmed roster changes."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Accept or decline a group invitation and leave a broken group, `plugin/action_executor/social.rs:210` and `plugin/player_services.rs:1121`",
+      "legacy_reference": "archive 6e3cf06",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Group observations remain. Test a current invitation, an expired invitation and confirmed roster changes."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Roster observation does not provide pending invite/reply/leave.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 39,
+      "audit_class": "Missing",
+      "behavior": "Resurrect a fallen teammate, `plugin/modes/group.rs:78`",
+      "source_refs": [
+        "legacy group.rs recovery fixtures"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Need authoritative friendly corpse and explicitly validated supported spell.",
+      "test_requirements": [
+        "Test a partial wipe with a living healer, enough mana and a safe target. This differs from accepting a resurrection."
+      ],
+      "disposition": "blocked-data",
+      "verification": [],
+      "feature": "Resurrect a fallen teammate, `plugin/modes/group.rs:78`",
+      "legacy_reference": "legacy group.rs recovery fixtures",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Test a partial wipe with a living healer, enough mana and a safe target. This differs from accepting a resurrection."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Need authoritative friendly corpse and explicitly validated supported spell.",
+      "status": "blocked_data"
+    },
+    {
+      "id": 40,
+      "audit_class": "Partial",
+      "behavior": "Wait for stragglers and choose safe stack or spread positions, `plugin/modes/group.rs:247,363,400`",
+      "source_refs": [
+        "dc8bb6b; archive 1b368a4"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Offline group follow keeps an eligible leader or selects a known living, non-hostile peer.",
+      "test_requirements": [
+        "Follow and role distances remain. Test a lagging member and a blocked or dangerous formation point."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "restores_follow_anchor_with_stable_nearest_peer_when_leader_is_ineligible",
+        "restores_follow_anchor_without_offline_hostile_or_confirmed_dead_candidates"
+      ],
+      "feature": "Wait for stragglers and choose safe stack or spread positions, `plugin/modes/group.rs:247,363,400`",
+      "legacy_reference": "dc8bb6b; archive 1b368a4",
+      "current_reference": "crates/wow-policy/src/group/follow.rs",
+      "baseline": "diagnostics-group-baseline-repro-ec7d3563",
+      "tests": [
+        "restores_follow_anchor_with_stable_nearest_peer_when_leader_is_ineligible",
+        "restores_follow_anchor_without_offline_hostile_or_confirmed_dead_candidates"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Roster producer and active formation/wait-for-straggler state were not verified.",
+      "status": "improved"
+    },
+    {
+      "id": 41,
+      "audit_class": "Partial",
+      "behavior": "Assign group interrupts, `plugin/modes/group.rs:581`",
+      "source_refs": [
+        "legacy group.rs interrupt fixtures"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Local interrupts exist; no group assignment and freshness policy.",
+      "test_requirements": [
+        "Local interrupts remain. With two eligible bots, test one designated interrupt and a fallback."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Assign group interrupts, `plugin/modes/group.rs:581`",
+      "legacy_reference": "legacy group.rs interrupt fixtures",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Local interrupts remain. With two eligible bots, test one designated interrupt and a fallback."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Local interrupts exist; no group assignment and freshness policy.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 42,
+      "audit_class": "Verify",
+      "behavior": "Track a raid boss reset, `raid.rs`",
+      "source_refs": [
+        "legacy raid.rs reset fixture"
+      ],
+      "owner": "diagnostics",
+      "comparison": "No trusted boss classification or encounter lifecycle producer; missing observations cannot distinguish escape, despawn, and a reset.",
+      "test_requirements": [
+        "Test loss of combat at partial health versus a full reset. Check that group encounter work clears only on sufficient evidence."
+      ],
+      "disposition": "blocked-data",
+      "verification": [],
+      "feature": "Track a raid boss reset, `raid.rs`",
+      "legacy_reference": "legacy raid.rs reset fixture",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Test loss of combat at partial health versus a full reset. Check that group encounter work clears only on sufficient evidence."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No trusted boss classification or encounter lifecycle producer; missing observations cannot distinguish escape, despawn, and a reset.",
+      "status": "blocked_data"
+    },
+    {
+      "id": 43,
+      "audit_class": "Partial",
+      "behavior": "Battleground objective routing, carrier escort and banner selection, `plugin/modes/pvp.rs:553,855,1324,1453`",
+      "source_refs": [
+        "db9ffb5, ff6744b; legacy pvp.rs"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Authoritative objective state, queue and combat exist; objective policy not wired.",
+      "test_requirements": [
+        "Queue, status and combat remain. Test a friendly flag carrier, contested base and friendly banner."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Battleground objective routing, carrier escort and banner selection, `plugin/modes/pvp.rs:553,855,1324,1453`",
+      "legacy_reference": "db9ffb5, ff6744b; legacy pvp.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Queue, status and combat remain. Test a friendly flag carrier, contested base and friendly banner."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Authoritative objective state, queue and combat exist; objective policy not wired.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 44,
+      "audit_class": "Dispatch",
+      "behavior": "Enter and exit vehicles, `plugin/action_executor/combat.rs:1010`",
+      "source_refs": [
+        "legacy action_executor/combat.rs"
+      ],
+      "owner": "diagnostics",
+      "comparison": "No typed exit; EnterVehicle validation not dispatch.",
+      "test_requirements": [
+        "VehicleCast exists. EnterVehicle lacks an encoder arm and no typed exit exists. Test the full control handoff."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Enter and exit vehicles, `plugin/action_executor/combat.rs:1010`",
+      "legacy_reference": "legacy action_executor/combat.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "VehicleCast exists. EnterVehicle lacks an encoder arm and no typed exit exists. Test the full control handoff."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No typed exit; EnterVehicle validation not dispatch.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 45,
+      "audit_class": "Dispatch",
+      "behavior": "Scheduled social replies and chat, `plugin/social.rs:160` and `plugin/action_executor/world.rs:5`",
+      "source_refs": [
+        "4691506; legacy social.rs"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Chat proposal and validation do not provide supported output.",
+      "test_requirements": [
+        "Policy can propose Chat. Test the encoder with a synthetic whisper and reject stale recipients."
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Scheduled social replies and chat, `plugin/social.rs:160` and `plugin/action_executor/world.rs:5`",
+      "legacy_reference": "4691506; legacy social.rs",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Policy can propose Chat. Test the encoder with a synthetic whisper and reject stale recipients."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Chat proposal and validation do not provide supported output.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 46,
+      "audit_class": "Partial",
+      "behavior": "Goal work with inventory targets and child tasks, `plugin/modes/goal.rs:21,156,292`",
+      "source_refs": [
+        "ff6744b; legacy goal.rs:477"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Current goal carries free-form text only, without an authorized numeric item/count/source or typed child task. Inventory alone cannot supply the goal.",
+      "test_requirements": [
+        "Engine tick_goal delegates to active quest work. Test a material goal with no active quest and stop at the exact count."
+      ],
+      "disposition": "blocked-data",
+      "verification": [],
+      "feature": "Goal work with inventory targets and child tasks, `plugin/modes/goal.rs:21,156,292`",
+      "legacy_reference": "ff6744b; legacy goal.rs:477",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Engine tick_goal delegates to active quest work. Test a material goal with no active quest and stop at the exact count."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Current goal carries free-form text only, without an authorized numeric item/count/source or typed child task. Inventory alone cannot supply the goal.",
+      "status": "blocked_data"
+    },
+    {
+      "id": 47,
+      "audit_class": "Partial",
+      "behavior": "Model inference and context-sensitive tools, `llm/inference.rs:213` and `llm/tools/registry.rs:255`",
+      "source_refs": [
+        "legacy inference API; current common action validator"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Deterministic default exists; provider trait and synthetic CLI are not live-provider proof.",
+      "test_requirements": [
+        "Provider and validation interfaces remain. Verify a mock provider, current tool permissions, stale replies and deterministic fallback through a running worker."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Model inference and context-sensitive tools, `llm/inference.rs:213` and `llm/tools/registry.rs:255`",
+      "legacy_reference": "legacy inference API; current common action validator",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Provider and validation interfaces remain. Verify a mock provider, current tool permissions, stale replies and deterministic fallback through a running worker."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Deterministic default exists; provider trait and synthetic CLI are not live-provider proof.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 48,
+      "audit_class": "Partial",
+      "behavior": "Learned facts, outcome suppression and shared group experience, `memory.rs:569,669`",
+      "source_refs": [
+        "133eab7; legacy memory.rs:1907–2168"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Store/clear primitives and ephemeral hints are not reconnect/shared outcome learning.",
+      "test_requirements": [
+        "Storage helpers remain. Test whether a successful route or repeated failure informs a later session and expires correctly."
+      ],
+      "disposition": "unresolved",
+      "verification": [],
+      "feature": "Learned facts, outcome suppression and shared group experience, `memory.rs:569,669`",
+      "legacy_reference": "133eab7; legacy memory.rs:1907–2168",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Storage helpers remain. Test whether a successful route or repeated failure informs a later session and expires correctly."
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Store/clear primitives and ephemeral hints are not reconnect/shared outcome learning.",
+      "status": "unresolved_failure"
+    },
+    {
+      "id": 49,
+      "audit_class": "Verify",
+      "behavior": "Bulk goals, replanning and memory inspection, `supervisor/api.rs:108,337,409`",
+      "source_refs": [
+        "current wowctl; legacy supervisor/api.rs"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Added read-only session memory evidence and explicit unsupported bulk/replan/raw-memory capabilities.",
+      "test_requirements": [
+        "Compare the old operator actions with current supervisor and CLI controls. Test each operation with a local fixture. A different interface is acceptable."
+      ],
+      "disposition": "improved",
+      "verification": [
+        "restoration_capabilities_distinguish_inspection_from_unsupported_operations",
+        "observation_reports_only_fresh_session_memory_counts"
+      ],
+      "feature": "Bulk goals, replanning and memory inspection, `supervisor/api.rs:108,337,409`",
+      "legacy_reference": "current wowctl; legacy supervisor/api.rs",
+      "current_reference": "apps/wow-cli/src/main.rs; crates/wow-engine/src/lane/engine.rs",
+      "baseline": "diagnostics-cli-baseline-2e2d965c; manager-memory-baseline-e428a92b",
+      "tests": [
+        "restoration_capabilities_distinguish_inspection_from_unsupported_operations",
+        "observation_reports_only_fresh_session_memory_counts"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Bulk goal, arbitrary replan, and backend inspection remain unavailable.",
+      "status": "improved"
+    },
+    {
+      "id": 50,
+      "audit_class": "Partial",
+      "behavior": "Runtime tuning compatibility, old `bot-config/src/runtime_tuning.rs`",
+      "source_refs": [
+        "crates/wow-infra/src/config/source.rs tests"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Retained configuration warning and strict unmapped-key behavior.",
+      "test_requirements": [
+        "[Config reader](../crates/wow-infra/src/config/source.rs) explicitly drops legacy sections and individual keys. Verify warnings and replacement settings before migrating a configuration."
+      ],
+      "disposition": "already-supported",
+      "verification": [
+        "Existing config tests in workspace suite."
+      ],
+      "feature": "Runtime tuning compatibility, old `bot-config/src/runtime_tuning.rs`",
+      "legacy_reference": "crates/wow-infra/src/config/source.rs tests",
+      "current_reference": "crates/wow-infra/src/config/source.rs",
+      "baseline": "Config compatibility tests already present.",
+      "tests": [
+        "Existing config tests in workspace suite."
+      ],
+      "commit": null,
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Individual absent compatibility keys were not given fictitious semantics.",
+      "status": "already_supported"
+    },
+    {
+      "id": 51,
+      "audit_class": "Discovered",
+      "behavior": "Bounded search after trusted hints",
+      "source_refs": [
+        "legacy quest_core.rs; main next_quest_search_destination; 1a10a02"
+      ],
+      "owner": "quests",
+      "comparison": "Trusted-hint exhaustion can enter finite local search for eligible creature, item-source and gathering work with route and threat checks.",
+      "test_requirements": [
+        "Exhaustion, safe directions, no repeat, current quest interruption, evidence resume"
+      ],
+      "disposition": "restored",
+      "verification": [
+        "local_search_rings_never_repeat_and_keep_the_origin_after_failures",
+        "local_search_rejects_actual_route_exposure_between_safe_endpoints",
+        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+      ],
+      "feature": "Bounded search after trusted hints",
+      "legacy_reference": "legacy quest_core.rs; main next_quest_search_destination; 1a10a02",
+      "current_reference": "crates/wow-engine/src/lane/engine/local_search.rs; crates/wow-policy/src/risk/routing.rs",
+      "baseline": "quests-resource-baseline-a59353f6",
+      "tests": [
+        "local_search_rings_never_repeat_and_keep_the_origin_after_failures",
+        "local_search_rejects_actual_route_exposure_between_safe_endpoints",
+        "live_same_floor_objective_and_survival_preempt_only_local_exploration"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No realm verification; unsupported objectives remain deferred.",
+      "status": "restored"
+    },
+    {
+      "id": 52,
+      "audit_class": "Discovered",
+      "behavior": "Quest 287 explicit exploration",
+      "source_refs": [
+        "local AreaTrigger data and server quest handler; legacy quest 287"
+      ],
+      "owner": "quests",
+      "comparison": "Trigger 169 is verified in both local data copies (map 0, ground position −5586.46/679.30/384.95, radius 8 yd), but no current area-trigger action or authoritative event usable by the headless bot is wired. Existing offline quest navigation is not completion evidence.",
+      "test_requirements": [
+        "Confirmed kill count, correct map and radius, complete server observation"
+      ],
+      "disposition": "blocked-proxy",
+      "verification": [],
+      "feature": "Quest 287 explicit exploration",
+      "legacy_reference": "local AreaTrigger data and server quest handler; legacy quest 287",
+      "current_reference": "Current behavior described in LEGACY_REGRESSIONS.md",
+      "baseline": "Source and test-intent review; no new baseline fixture.",
+      "tests": [
+        "Confirmed kill count, correct map and radius, complete server observation"
+      ],
+      "commit": null,
+      "offline_result": "Not separately verified; no behavioral change claimed.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Trigger 169 is verified in both local data copies (map 0, ground position −5586.46/679.30/384.95, radius 8 yd), but no current area-trigger action or authoritative event usable by the headless bot is wired. Existing offline quest navigation is not completion evidence.",
+      "status": "blocked_proxy"
+    },
+    {
+      "id": 53,
+      "audit_class": "Discovered",
+      "behavior": "Observed trainer and cross-map service routing",
+      "source_refs": [
+        "protected Documents: validated_routes_find_bounded_cross_map_trainer_paths"
+      ],
+      "owner": "quests",
+      "comparison": "Recent observed class trainers may use up to two validated transport legs with a short walking estimate.",
+      "test_requirements": [
+        "Observed trainer and bounded map-aware two-leg route"
+      ],
+      "disposition": "improved",
+      "verification": [
+        "validated_routes_find_bounded_cross_map_trainer_paths"
+      ],
+      "feature": "Observed trainer and cross-map service routing",
+      "legacy_reference": "protected Documents: validated_routes_find_bounded_cross_map_trainer_paths",
+      "current_reference": "crates/wow-engine/src/lane/engine.rs; crates/wow-navigation/src/transports.rs",
+      "baseline": "manager-trainer-detour-baseline-b09e956c",
+      "tests": [
+        "validated_routes_find_bounded_cross_map_trainer_paths"
+      ],
+      "commit": "247df02",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "Profession-specific observed trainer routing and live travel remain unverified.",
+      "status": "improved"
+    },
+    {
+      "id": 54,
+      "audit_class": "Discovered",
+      "behavior": "Quest and memory structured CLI diagnostics",
+      "source_refs": [
+        "apps/wow-cli/tests/diagnostics.rs"
+      ],
+      "owner": "diagnostics",
+      "comparison": "Quest search/objective/blocker and scoped memory read views expose lane, run, freshness, and actual evidence for both trusted-hint and local exploration stages.",
+      "test_requirements": [
+        "Run selection, absence, typed view payload, no cross-lane leaks"
+      ],
+      "disposition": "restored",
+      "verification": [
+        "restoration_snapshot_queries_use_worker_evidence_without_connecting",
+        "restoration_snapshot_queries_distinguish_no_evidence_from_no_blockers",
+        "search_diagnostics_identify_trusted_hint_before_exploration_has_an_origin"
+      ],
+      "feature": "Quest and memory structured CLI diagnostics",
+      "legacy_reference": "apps/wow-cli/tests/diagnostics.rs",
+      "current_reference": "apps/wow-cli/src/main.rs; apps/wow-cli/tests/diagnostics.rs; crates/wow-engine/src/lane/engine/local_search.rs",
+      "baseline": "diagnostics-cli-baseline-2e2d965c; manager-memory-baseline-e428a92b; manager-trusted-hint-diagnostic-baseline-e53c0f32",
+      "tests": [
+        "restoration_snapshot_queries_use_worker_evidence_without_connecting",
+        "restoration_snapshot_queries_distinguish_no_evidence_from_no_blockers",
+        "search_diagnostics_identify_trusted_hint_before_exploration_has_an_origin"
+      ],
+      "commit": "247df02 + e10c31b",
+      "offline_result": "Listed regression(s) passed in the offline suite.",
+      "realm_result": "Not run.",
+      "remaining_dependency": "No raw memory data or live-realm claim.",
+      "status": "restored"
+    }
+  ],
+  "summary": {
+    "already-supported": 1,
+    "blocked-data": 5,
+    "blocked-proxy": 22,
+    "disabled": 1,
+    "improved": 7,
+    "restored": 4,
+    "unresolved": 14
+  },
+  "verification_report": "LEGACY_RESTORATION_VERIFICATION.md"
+}
