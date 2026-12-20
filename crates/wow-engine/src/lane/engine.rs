@@ -3003,7 +3003,7 @@ impl LaneEngine {
             self.waiting("waiting for a confirmed corpse map transition".into());
             return true;
         }
-        if !self.safety.settled(now) {
+        if !self.safety.settled(now) || self.safety.reclaim_waiting(now) {
             return true;
         }
         if !self.safe_reclaim_position(player_guid, player_pos, corpse) {
@@ -3015,6 +3015,15 @@ impl LaneEngine {
             return true;
         }
         if !corpse_reclaim_attempt_allowed(self.corpse_reclaim_attempts) {
+            if self.safety.retry_closer(now) {
+                self.corpse_reclaim_attempts = 0;
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "death_retry_closer",
+                    self.death_status(),
+                );
+                return true;
+            }
             self.waiting("death recovery stopped after bounded corpse reclaim attempts; waiting for new corpse state or resurrection".into());
             return true;
         }

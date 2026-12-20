@@ -9,6 +9,8 @@ pub(super) struct Safety {
     release: Retry,
     query: Retry,
     route: Retry,
+    reclaim_stage: usize,
+    reclaim_after: Option<Instant>,
     ghost_since: Option<Instant>,
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
@@ -65,8 +67,7 @@ impl Safety {
                     self.encounter = Encounter::default();
                     self.release = Retry::default();
                     self.query = Retry::default();
-                    self.route = Retry::default();
-                    self.corpse_target = None;
+                    self.reset_route();
                     self.mode = "death_recovery";
                     self.protection = None;
                 }
@@ -88,6 +89,23 @@ impl Safety {
     pub(super) fn reset_route(&mut self) {
         self.corpse_target = None;
         self.route = Retry::default();
+        self.reclaim_stage = 0;
+        self.reclaim_after = None;
+    }
+    fn reclaim_radius(&self) -> f32 {
+        [32., 18., 10., 5.][self.reclaim_stage]
+    }
+    pub(super) fn retry_closer(&mut self, now: Instant) -> bool {
+        if self.reclaim_radius() <= 5. {
+            return false;
+        }
+        self.reclaim_stage += 1;
+        self.reclaim_after = Some(now + Duration::from_secs(10));
+        self.route = Retry::default();
+        true
+    }
+    pub(super) fn reclaim_waiting(&self, now: Instant) -> bool {
+        self.reclaim_after.is_some_and(|t| now < t)
     }
     pub(super) fn release_due(&mut self, now: Instant) -> bool {
         self.release.due(now, &[2, 5, 10])
@@ -116,7 +134,7 @@ impl LaneEngine {
         json!({"state":format!("{:?}",self.player_life_status()),"generation":life.recovery_generation,
         "corpse":{"position":life.corpse,"reclaim_ready_ms":life.reclaim_ready_at_ms,"destination":self.pending_movement.as_ref().filter(|m|m.purpose==MovementPurpose::CorpseRun).map(|m|m.destination)},
         "release_attempts":self.safety.release.attempts,"query_attempts":self.safety.query.attempts,
-        "route_attempts":self.safety.route.attempts,"reclaim_attempts":self.corpse_reclaim_attempts})
+        "route_attempts":self.safety.route.attempts,"reclaim_attempts":self.corpse_reclaim_attempts,"reclaim_radius":self.safety.reclaim_radius()})
     }
 
     fn safety_route(&mut self, purpose: MovementPurpose, destinations: Vec<Vec3>) {
@@ -143,7 +161,7 @@ impl LaneEngine {
     ) -> bool {
         let entities = &self.state.authoritative.entities.0;
         position.map == corpse.map
-            && position.point.distance(corpse.point) <= 32.
+            && position.point.distance(corpse.point) <= self.safety.reclaim_radius()
             && corpse_reclaim_is_safe(entities, player, position)
             && !entities.values().any(|e| {
                 !e.is_dead()
@@ -172,7 +190,7 @@ impl LaneEngine {
         let Some(controller) = self.movement_controller.as_ref() else {
             return;
         };
-        let mut points: Vec<_> = ring(corpse.point, 28.)
+        let mut points: Vec<_> = ring(corpse.point, self.safety.reclaim_radius() - 4.)
             .chain(std::iter::once(corpse.point))
             .filter_map(|point| {
                 controller
@@ -285,6 +303,20 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unanswered_reclaims_tighten_radius_with_bounded_retries() {
+        let mut safety = Safety::default();
+        let now = Instant::now();
+        for radius in [18., 10., 5.] {
+            assert!(safety.retry_closer(now));
+            assert_eq!(safety.reclaim_radius(), radius);
+            assert!(safety.reclaim_waiting(now));
+            assert!(!safety.reclaim_waiting(now + Duration::from_secs(11)));
+        }
+        assert!(!safety.retry_closer(now));
+        safety.reset_route();
+        assert_eq!(safety.reclaim_radius(), 32.);
+    }
     #[test]
     fn release_waits_for_ghost_and_retries_are_bounded() {
         let mut s = Safety::default();
