@@ -21,3 +21,9 @@ The bot can defend a companion, reassess an active escape, and try shorter exits
 ## CLI checks
 
 Use `wowctl --lane 1 survival threats --json` for enemy positions and targets. Use `survival status` for the current mode and reason, `survival escape-routes` for candidate points, and `death status` for the corpse, retry count and reclaim radius. Use `death history` to check recovery transitions.
+
+## Quest 287 blocker outside the survival comparison
+
+The local AzerothCore base data in `data/sql/base/db_world/quest_template.sql` requires five Frostmane Headhunters and exploration of Frostmane Hold. The file `areatrigger_involvedrelation.sql` links trigger 169 to quest 287. The generated bot catalog lists only creature 1123 and the five kills. The server still reported the quest as incomplete after the fifth kill.
+
+Add area objectives to the catalog and quest resolver. Test travel to the trigger with the correct map and geometry. Wait for server confirmation before turn-in. This is a current gap. The review did not establish support for this trigger in the old bot.
