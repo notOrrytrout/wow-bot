@@ -9161,7 +9161,7 @@ mod tests {
                         id: banker,
                         kind: wow_state::entities::EntityKind::Unit,
                         interactable: true,
-                        npc_flags: Some(0x8),
+                        npc_flags: Some(0x0002_0000),
                         position: Some(position),
                         ..Default::default()
                     },
@@ -9231,7 +9231,7 @@ mod tests {
             wow_state::entities::EntityState {
                 id: banker,
                 kind: wow_state::entities::EntityKind::Unit,
-                npc_flags: Some(0x8),
+                npc_flags: Some(0x0002_0000),
                 interactable: true,
                 position: Some(WorldPosition {
                     point: Vec3::new(11.0, 10.0, 5.0),

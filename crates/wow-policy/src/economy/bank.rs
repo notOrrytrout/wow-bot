@@ -5,7 +5,9 @@ use wow_state::Snapshot;
 pub const BANK_BAG_PRESSURE_FREE_SLOTS: u16 = 2;
 pub const BANK_INTERACTION_RANGE_YARDS: f32 = 5.0;
 pub const BACKPACK_SLOT_RANGE: std::ops::RangeInclusive<u8> = 23..=38;
-const NPC_FLAG_BANKER: u32 = 0x0000_0008;
+// WotLK UNIT_NPC_FLAG_BANKER. The adapter preserves server NPC flag bits;
+// bit 0x8 is an unrelated/unknown NPC flag, not a banking service.
+const NPC_FLAG_BANKER: u32 = 0x0002_0000;
 
 pub fn is_banker_flags(flags: u32) -> bool {
     flags & NPC_FLAG_BANKER != 0
@@ -224,6 +226,13 @@ mod tests {
         (Snapshot::from_state(&state), banker)
     }
 
+    #[test]
+    fn banker_recognition_uses_the_live_wotlk_npc_flag() {
+        assert!(is_banker_flags(0x0002_0000));
+        assert!(is_banker_flags(0x0002_0001)); // banker and gossip
+        assert!(!is_banker_flags(0x0000_0008));
+        assert!(!is_banker_flags(0x0080_0000)); // guild banker is a separate service
+    }
     #[test]
     fn nearby_banker_requires_current_unit_service_flag_and_range() {
         let (snapshot, banker) = snapshot_with_banker();

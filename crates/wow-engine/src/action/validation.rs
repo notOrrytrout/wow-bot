@@ -1759,7 +1759,7 @@ mod tests {
             EntityState {
                 id: banker,
                 kind: EntityKind::Unit,
-                npc_flags: Some(0x8),
+                npc_flags: Some(0x0002_0000),
                 interactable: true,
                 position: Some(position),
                 ..Default::default()
