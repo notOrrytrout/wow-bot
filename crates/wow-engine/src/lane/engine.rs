@@ -217,7 +217,6 @@ const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
 const OPPORTUNISTIC_TURN_IN_RETRY_DELAY: Duration = Duration::from_secs(30);
 const TRANSPORT_LEG_TIMEOUT: Duration = Duration::from_secs(180);
 const QUEST_ITEM_SOURCE_SEARCH_RADIUS: f32 = 5_000.0;
-const QUEST_SEARCH_ROAM_RADIUS: f32 = 25.0;
 const QUEST_TOOL_SEARCH_RANGE: f32 = 12.0;
 const MAX_INTERACTION_RETRIES: usize = 512;
 const MAX_CORPSE_RECLAIM_ATTEMPTS: u8 = 3;
@@ -467,7 +466,6 @@ pub struct LaneEngine {
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
     search_retry_after: BTreeMap<SearchKey, Instant>,
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
-    search_roam_cursor: BTreeMap<SearchKey, u8>,
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
@@ -575,7 +573,6 @@ impl LaneEngine {
             quest_waypoint_retry_after: BTreeMap::new(),
             search_retry_after: BTreeMap::new(),
             combat_target_retry_after: BTreeMap::new(),
-            search_roam_cursor: BTreeMap::new(),
             current_work: None,
             last_wait_reason: None,
             last_dispatch: DispatchOutcome::Rejected,
@@ -2133,7 +2130,7 @@ impl LaneEngine {
             if let Some(destination) = self.next_search_destination(key, &candidates, reached) {
                 let work = self.set_work(QuestWorkKey::TravelToObjective {
                     quest: 0,
-                    objective: 0,
+                    objective: node.entry_id as usize,
                     destination: WorldPosition {
                         map: position.map,
                         point: destination,
@@ -2144,19 +2141,6 @@ impl LaneEngine {
                 self.queue_search_movement(destination, work).await;
                 return true;
             }
-            let roam = self.next_search_roam_destination(key, position.point);
-            let work = self.set_work(QuestWorkKey::TravelToObjective {
-                quest: 0,
-                objective: 0,
-                destination: WorldPosition {
-                    map: position.map,
-                    point: roam,
-                    orientation: 0.0,
-                },
-            });
-            tracing::info!(lane=?self.state.lane, resource, entry=node.entry_id, "gather resource hints exhausted locally; searching a nearby area");
-            self.queue_search_movement(roam, work).await;
-            return true;
         }
         self.waiting(format!("waiting for an observed {resource} resource"));
         true
@@ -6237,7 +6221,12 @@ impl LaneEngine {
             }
             return;
         }
-        if let Some(key) = quest_search_key(&movement.work.key) {
+        if let Some(key) = resource_search_key(&movement.work.key) {
+            self.search_attempts
+                .entry(key)
+                .or_default()
+                .insert(search_point_key(movement.destination.point));
+        } else if let Some(key) = quest_search_key(&movement.work.key) {
             self.quest_search_visited
                 .entry(key)
                 .or_default()
@@ -6266,7 +6255,12 @@ impl LaneEngine {
                 ));
             return;
         }
-        if let Some(key) = quest_search_key(&movement.work.key) {
+        if let Some(key) = resource_search_key(&movement.work.key) {
+            self.search_attempts
+                .entry(key)
+                .or_default()
+                .insert(search_point_key(movement.destination.point));
+        } else if let Some(key) = quest_search_key(&movement.work.key) {
             let now = Instant::now();
             let waypoint =
                 quest_start_search_point_key(movement.destination.map, movement.destination.point);
@@ -6435,17 +6429,6 @@ impl LaneEngine {
         self.search_retry_after
             .insert(key, now + Duration::from_secs(5));
         None
-    }
-
-    fn next_search_roam_destination(&mut self, key: SearchKey, origin: Vec3) -> Vec3 {
-        let cursor = self.search_roam_cursor.entry(key).or_default();
-        let angle = f32::from(*cursor % 8) * std::f32::consts::FRAC_PI_4;
-        *cursor = cursor.wrapping_add(1);
-        Vec3::new(
-            origin.x + angle.cos() * QUEST_SEARCH_ROAM_RADIUS,
-            origin.y + angle.sin() * QUEST_SEARCH_ROAM_RADIUS,
-            origin.z,
-        )
     }
 
     fn pending_quest_action_blocks(&mut self) -> bool {
@@ -7786,7 +7769,6 @@ impl LaneEngine {
         self.quest_waypoint_retry_after.clear();
         self.search_retry_after.clear();
         self.combat_target_retry_after.clear();
-        self.search_roam_cursor.clear();
         self.current_work = None;
         self.last_wait_reason = None;
         self.last_dispatch = DispatchOutcome::Rejected;
@@ -8116,6 +8098,19 @@ fn movement_failure(
 fn search_point_key(point: Vec3) -> (u32, u32, u32) {
     (point.x.to_bits(), point.y.to_bits(), point.z.to_bits())
 }
+fn resource_search_key(work: &QuestWorkKey) -> Option<SearchKey> {
+    match *work {
+        // quest == 0 identifies non-quest travel; a non-zero objective here
+        // carries the gathering catalog entry for the active resource.
+        QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective,
+            ..
+        } if objective != 0 => Some((u32::try_from(objective).ok()?, usize::MAX, 0)),
+        _ => None,
+    }
+}
+
 fn quest_search_key(work: &QuestWorkKey) -> Option<SearchKey> {
     match *work {
         QuestWorkKey::TravelToObjective {
@@ -11112,6 +11107,7 @@ mod tests {
     async fn emergency_non_potion_health_items_ignore_potion_lockout() {
         let target = EntityId(9);
         let (mut engine, _) = combat_engine();
+        engine.state.authoritative.inventory.instances_authoritative = true;
         engine
             .state
             .authoritative
@@ -11254,6 +11250,7 @@ mod tests {
     async fn a_rejected_potion_does_not_consume_the_fallback_lockout() {
         let (mut engine, mut proxy) = combat_engine();
         let state = &mut engine.state.authoritative;
+        state.inventory.instances_authoritative = true;
         let player = EntityId(1);
         state.auras.by_entity.insert(player, Default::default());
         state.entities.0.get_mut(&player).unwrap().health = Some((15, 100));
@@ -11504,6 +11501,28 @@ mod tests {
         assert_eq!(
             movement.destination.point,
             Vec3::new(spawn.x, spawn.y, spawn.z)
+        );
+
+        // With the same resource still enabled but no local spawn hint,
+        // waiting must not fall back to a synthetic circular search.
+        engine.pending_movement = None;
+        engine
+            .state
+            .authoritative
+            .position
+            .player
+            .as_mut()
+            .unwrap()
+            .point
+            .z += 100_000.0;
+        assert!(engine.tick_gather(&node.name).await);
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            engine
+                .last_wait_reason
+                .as_deref()
+                .unwrap()
+                .contains("waiting for an observed")
         );
     }
 
@@ -12848,17 +12867,6 @@ mod tests {
             ),
             vec![distant_source]
         );
-    }
-
-    #[test]
-    fn exhausted_search_selects_a_nearby_roam_waypoint() {
-        let (mut engine, _proxy_rx) =
-            test_engine(Mission::quest(MissionId(11)), Default::default());
-        let origin = Vec3::new(1.0, 2.0, 3.0);
-        let destination = engine.next_search_roam_destination((182, 0, 0), origin);
-
-        assert!((destination.distance(origin) - QUEST_SEARCH_ROAM_RADIUS).abs() < 0.001);
-        assert_eq!(destination.z, origin.z);
     }
 
     #[test]
