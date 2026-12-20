@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use wow_domain::{ActionId, MovementEpoch, OwnershipGeneration, WorkerGeneration};
+use wow_domain::{ActionId, MovementEpoch, OwnershipGeneration, RequestId, WorkerGeneration};
 use wow_state::ProtocolObservation;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ActionTransportResult {
@@ -28,4 +28,5 @@ pub enum ProxyToWorker {
     },
     WorkerGeneration(WorkerGeneration),
     Shutdown,
+    ForgetReconnectMemory(RequestId),
 }

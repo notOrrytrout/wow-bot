@@ -79,6 +79,15 @@ impl ActionValidator {
                 false,
             );
         }
+        if let GameplayCommand::GatherResource { spell, target } = action.command
+            && !wow_policy::gathering::resource::ready_to_gather(snapshot, target, spell)
+        {
+            return reject(
+                "gather_resource_not_ready",
+                "resource needs current lock, profession, tool, and safe player evidence",
+                true,
+            );
+        }
         if let Some(movement) = spatial::movement_requirement(snapshot, &action.command) {
             return ValidationOutcome::NeedsMovement(movement);
         }
@@ -1314,7 +1323,9 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::Loot(_) => PermissionSet::LOOT,
         GameplayCommand::Gather(_) | GameplayCommand::Fish => PermissionSet::GATHER,
         // The matched loot window is automatically serviced by the proxy.
-        GameplayCommand::UseFishingBobber(_) => PermissionSet::GATHER | PermissionSet::LOOT,
+        GameplayCommand::UseFishingBobber(_) | GameplayCommand::GatherResource { .. } => {
+            PermissionSet::GATHER | PermissionSet::LOOT
+        }
         GameplayCommand::ExploreFrostmaneHold { .. }
         | GameplayCommand::QueryQuestGivers
         | GameplayCommand::QueryQuest { .. }
@@ -1352,11 +1363,12 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
 }
 
 fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
-    if matches!(
-        command,
-        GameplayCommand::Fish | GameplayCommand::UseFishingBobber(_)
-    ) {
-        return origin == PlanOrigin::SystemPolicy;
+    match command {
+        GameplayCommand::Fish => {
+            return matches!(origin, PlanOrigin::SystemPolicy | PlanOrigin::Operator);
+        }
+        GameplayCommand::UseFishingBobber(_) => return origin == PlanOrigin::SystemPolicy,
+        _ => {}
     }
     if matches!(
         command,

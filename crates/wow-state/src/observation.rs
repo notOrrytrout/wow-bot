@@ -236,6 +236,18 @@ pub enum ProtocolObservation {
         fishing: bool,
     },
     Group(crate::group::GroupState),
+    ObservedGroupRoster(Option<crate::group::ObservedGroupRoster>),
+    GroupThreatObserved {
+        enemy: EntityId,
+        table: crate::group::ObservedThreatTable,
+    },
+    GroupThreatRemoved {
+        enemy: EntityId,
+        member: EntityId,
+    },
+    GroupThreatCleared {
+        enemy: EntityId,
+    },
     GroupLootMethod(Option<crate::group::GroupLootMethod>),
     GroupLootRollStarted(crate::group::GroupLootRollRequest),
     BattlegroundQueue(crate::battleground::BattlegroundQueueState),

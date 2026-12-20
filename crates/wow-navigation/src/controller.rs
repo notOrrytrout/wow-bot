@@ -155,9 +155,19 @@ impl PlannedRoute {
 struct GeometryEvidence {
     recorded_at: Instant,
     map: u32,
-    probes: [[f32; 3]; 3],
+    probes: Option<[[f32; 3]; 3]>,
     sample: Option<LocalGeometrySample>,
     assessment: Option<LocalRouteAssessment>,
+    ground_contact_failure: Option<GroundContactFailure>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct GroundContactFailure {
+    observed_z: f32,
+    destination: Vec3,
+    sampled_floor_z: f32,
+    vertical_delta_yards: f32,
+    maximum_vertical_delta_yards: f32,
 }
 
 #[derive(Clone)]
@@ -240,11 +250,13 @@ impl MovementController {
             Some(UnsafeDrop) => "unsafe_drop",
             Some(Unknown) => "unknown",
             Some(Stale) => "stale",
+            None if evidence.ground_contact_failure.is_some() => "floor_discontinuity",
             None => "unavailable",
         };
         Some(serde_json::json!({
             "map":evidence.map, "probes":evidence.probes, "samples":samples,
             "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
+            "ground_contact_failure":evidence.ground_contact_failure,
         }))
     }
 
@@ -531,13 +543,10 @@ impl MovementController {
             else {
                 return Ok(None);
             };
-            let ground = self
-                .terrain
-                .ground_height(current.map, step.next.x, step.next.y)?;
-            if (ground - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
-                return Err(NavigationError::FloorDiscontinuity);
-            }
-            step.next.z = ground;
+            step.next =
+                budgeted_ground_contact(current.point, step.next, self.maximum_step, |probe| {
+                    self.terrain.ground_height(current.map, probe.x, probe.y)
+                })?;
             return Ok(Some(step));
         };
         // The route cursor already advances past reached intermediate points.
@@ -585,9 +594,10 @@ impl MovementController {
         *lock_recover(&self.geometry) = Some(GeometryEvidence {
             recorded_at: Instant::now(),
             map: current.map,
-            probes,
+            probes: Some(probes),
             sample,
             assessment,
+            ground_contact_failure: None,
         });
         Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)
     }
@@ -677,11 +687,34 @@ impl MovementController {
         let probe = Vec3::new(step.next.x, step.next.y, height);
         height = self.contact_height(current, probe);
         if (height - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
+            self.record_ground_contact_discontinuity(current, probe, height);
             return Err(NavigationError::FloorDiscontinuity);
         }
         step.next.z = height;
         step.next = current.point.step_towards(step.next, self.maximum_step);
         Ok(())
+    }
+
+    fn record_ground_contact_discontinuity(
+        &self,
+        current: WorldPosition,
+        requested: Vec3,
+        sampled_floor_z: f32,
+    ) {
+        *lock_recover(&self.geometry) = Some(GeometryEvidence {
+            recorded_at: Instant::now(),
+            map: current.map,
+            probes: None,
+            sample: None,
+            assessment: None,
+            ground_contact_failure: Some(GroundContactFailure {
+                observed_z: current.point.z,
+                destination: requested,
+                sampled_floor_z,
+                vertical_delta_yards: sampled_floor_z - current.point.z,
+                maximum_vertical_delta_yards: MAX_GROUND_VERTICAL_STEP,
+            }),
+        });
     }
 
     fn contact_height(&self, current: WorldPosition, probe: Vec3) -> f32 {
@@ -814,6 +847,65 @@ fn refine_ground_height(mesh: f32, terrain: f32) -> f32 {
     } else {
         mesh
     }
+}
+
+/// Apply the existing movement budget to a terrain-only grounded 3D step.
+/// If a terrain height consumes budget vertically, shorten XY and sample
+/// that exact location again. Never interpolate an unsampled terrain height.
+fn budgeted_ground_contact(
+    from: Vec3,
+    proposed: Vec3,
+    maximum_step: f32,
+    mut ground_height: impl FnMut(Vec3) -> Result<f32, NavigationError>,
+) -> Result<Vec3, NavigationError> {
+    let mut probe = Vec3 {
+        z: from.z,
+        ..proposed
+    };
+    for _ in 0..6 {
+        if probe.x == from.x && probe.y == from.y {
+            return Err(NavigationError::VerticalOnlyMovement);
+        }
+        let height = ground_height(probe)?;
+        if !height.is_finite() {
+            return Err(NavigationError::InvalidCoordinate);
+        }
+        if (height - from.z).abs() > MAX_GROUND_VERTICAL_STEP {
+            return Err(NavigationError::FloorDiscontinuity);
+        }
+        let grounded = Vec3 { z: height, ..probe };
+        let distance = from.distance(grounded);
+        if distance <= maximum_step {
+            return Ok(grounded);
+        }
+        // For the observed rise, what horizontal length could fit in the
+        // remaining 3D budget? If this surface is too high at any horizontal
+        // distance, look closer to the current ground rather than gliding
+        // toward the higher surface through unsupported air.
+        let rise = (height - from.z).abs();
+        let horizontal = (probe.x - from.x).hypot(probe.y - from.y);
+        let horizontal_budget = ((maximum_step - rise).max(0.) * (maximum_step + rise)).sqrt();
+        let fraction = if horizontal_budget > 0. {
+            (horizontal_budget / horizontal).min(1.) * 0.998
+        } else {
+            0.5
+        };
+        let shortened = Vec3::new(
+            (probe.x - from.x).mul_add(fraction, from.x),
+            (probe.y - from.y).mul_add(fraction, from.y),
+            from.z,
+        );
+        probe = if shortened == probe {
+            Vec3::new(
+                (probe.x - from.x).mul_add(0.5, from.x),
+                (probe.y - from.y).mul_add(0.5, from.y),
+                from.z,
+            )
+        } else {
+            shortened
+        };
+    }
+    Err(NavigationError::FloorDiscontinuity)
 }
 
 fn route_segment_height(current: Vec3, waypoint: Vec3, step: Vec3) -> f32 {
@@ -992,9 +1084,10 @@ mod tests {
         *lock_recover(&controller.geometry) = Some(GeometryEvidence {
             recorded_at: Instant::now() - Duration::from_secs(1),
             map: 1,
-            probes: [[0.0; 3]; 3],
+            probes: Some([[0.0; 3]; 3]),
             sample: None,
             assessment: None,
+            ground_contact_failure: None,
         });
         let geometry = controller.geometry_snapshot().unwrap();
         assert!(geometry["record_age_ms"].as_u64().unwrap() >= 1000);
@@ -1130,6 +1223,127 @@ mod tests {
                 .iter()
                 .all(|point| point.distance(Vec3::new(15.0, 0.0, 0.0)) <= 12.0)
         );
+    }
+
+    #[test]
+    fn shortened_ground_step_samples_its_own_floor_and_never_relaxes_discontinuity() {
+        let from = Vec3::default();
+        let proposed = Vec3::new(1., 0., 0.);
+        let slope = |point: Vec3| point.x * point.x;
+        let mut probes = Vec::new();
+        let next = budgeted_ground_contact(from, proposed, 1., |point| {
+            probes.push(point);
+            Ok(slope(point))
+        })
+        .unwrap();
+        assert_eq!(probes.first(), Some(&proposed));
+        assert_eq!(probes.last().map(|p| p.x), Some(next.x));
+        assert!(probes.len() > 1);
+        assert_eq!(next.z, slope(next));
+        assert!(from.distance(next) <= 1.);
+        let mut cliff_probes = 0;
+        assert_eq!(
+            budgeted_ground_contact(from, proposed, 1., |_| {
+                cliff_probes += 1;
+                Ok(4.0)
+            }),
+            Err(NavigationError::FloorDiscontinuity)
+        );
+        assert_eq!(
+            cliff_probes, 1,
+            "do not attempt to pass the existing discontinuity limit"
+        );
+    }
+
+    #[test]
+    fn ground_discontinuity_diagnostics_preserve_signed_delta_without_fabricated_geometry() {
+        let terrain = TerrainSampler::new(std::env::temp_dir()).unwrap();
+        let controller = MovementController::new(terrain);
+        let current = WorldPosition {
+            map: 1,
+            point: Vec3::new(10., 20., 30.),
+            orientation: 0.,
+        };
+        let probe = Vec3::new(11., 20., 30.);
+        for floor in [34.0, 26.0] {
+            controller.record_ground_contact_discontinuity(current, probe, floor);
+            let record = controller.geometry_snapshot().unwrap();
+            assert_eq!(record["assessment"], "floor_discontinuity");
+            assert!(record["samples"].is_null());
+            assert!(record["probes"].is_null());
+            let contact = &record["ground_contact_failure"];
+            assert_eq!(contact["sampled_floor_z"], floor);
+            assert_eq!(contact["vertical_delta_yards"], floor - current.point.z);
+            assert_eq!(
+                contact["maximum_vertical_delta_yards"],
+                MAX_GROUND_VERTICAL_STEP
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_only_steps_stay_on_sampled_slope_inside_full_movement_budget() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("wow-nav-slope-{}", std::process::id())));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let mut tile = vec![0u8; 60];
+        tile[0..4].copy_from_slice(b"MAPS");
+        tile[4..8].copy_from_slice(&9u32.to_le_bytes());
+        tile[20..24].copy_from_slice(&44u32.to_le_bytes());
+        tile[24..28].copy_from_slice(&(16u32 + (129 * 129 + 128 * 128) * 4).to_le_bytes());
+        tile[44..48].copy_from_slice(b"MHGT");
+        tile[56..60].copy_from_slice(&256.0f32.to_le_bytes());
+        for row in 0..129 {
+            for _ in 0..129 {
+                tile.extend_from_slice(&(row as f32 * 2.0).to_le_bytes());
+            }
+        }
+        for row in 0..128 {
+            for _ in 0..128 {
+                tile.extend_from_slice(&(row as f32 * 2.0 + 1.0).to_le_bytes());
+            }
+        }
+        std::fs::write(
+            crate::terrain::map_tile_path(&fixture.0, 0, -20., -20.).unwrap(),
+            tile,
+        )
+        .unwrap();
+        let terrain = TerrainSampler::new(&fixture.0).unwrap();
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-20., -20., terrain.ground_height(0, -20., -20.).unwrap()),
+            orientation: 0.,
+        };
+        let controller = MovementController::new(terrain.clone()).with_maximum_step(1.0);
+        for goal_x in [-30., -10.] {
+            let goal = Vec3::new(
+                goal_x,
+                -20.,
+                terrain.ground_height(0, goal_x, -20.).unwrap(),
+            );
+            let step = controller
+                .next_step(current, goal, 0., LocomotionMode::Ground)
+                .expect("ordinary slope should allow a shorter grounded step")
+                .unwrap();
+            assert!(
+                (step.next.x - current.point.x).abs() > 0.5,
+                "the route must make real horizontal progress"
+            );
+            assert_eq!(
+                step.next.z,
+                terrain.ground_height(0, step.next.x, step.next.y).unwrap()
+            );
+            assert!(
+                step.next.distance(current.point) <= 1.0,
+                "replacing Z must not exceed the full step budget: {step:?}"
+            );
+        }
     }
 
     #[test]

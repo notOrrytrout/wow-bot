@@ -75,6 +75,15 @@ impl LaneEngine {
             return None;
         }
         let snapshot = Snapshot::from_state(state);
+        if !recovery
+            && matches!(
+                self.state.mission.intent,
+                MissionIntent::Party { .. } | MissionIntent::Raid { .. }
+            )
+            && !wow_policy::group::encounter::observed_group_cast(&snapshot, target, now_ms)
+        {
+            return None;
+        }
         if recovery
             && !wow_policy::combat::engagement::is_attacking_player_or_group(&snapshot, target)
         {

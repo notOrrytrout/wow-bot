@@ -66,6 +66,12 @@ pub struct DebugGameplayRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DebugGameplayAction {
+    /// Recall the currently observed living owned pet.
+    PetFollow {
+        pet: EntityId,
+    },
+    /// Cast Fishing once; this does not click a bobber or collect loot.
+    Fish,
     CastSelf {
         spell: u32,
     },
@@ -285,6 +291,11 @@ pub enum GameplayCommand {
         body: Vec<u8>,
     },
     UseFishingBobber(EntityId),
+    /// Known profession open-lock cast for one observed resource node.
+    GatherResource {
+        spell: u32,
+        target: EntityId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -306,6 +317,7 @@ impl GameplayCommand {
                 | Self::ExploreFrostmaneHold { .. }
                 | Self::Fish
                 | Self::UseFishingBobber(_)
+                | Self::GatherResource { .. }
         )
     }
 }
@@ -315,7 +327,8 @@ impl PlanOrigin {
     pub fn permits(self, command: &GameplayCommand) -> bool {
         match command {
             GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
-            GameplayCommand::ExploreFrostmaneHold { .. } => return self == Self::SystemPolicy,
+            GameplayCommand::ExploreFrostmaneHold { .. }
+            | GameplayCommand::GatherResource { .. } => return self == Self::SystemPolicy,
             _ => {}
         }
         match self {

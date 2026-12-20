@@ -326,6 +326,15 @@ async fn read_control(
                 }
             }
             SupervisorWire::Proxy(ProxyToWorker::Shutdown) => break,
+            SupervisorWire::Proxy(ProxyToWorker::ForgetReconnectMemory(request)) => {
+                if lane_tx
+                    .send(LaneMessage::ForgetReconnectMemory(request))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             SupervisorWire::Proxy(ProxyToWorker::ActionResult { action, result }) => {
                 tracing::info!(?action, ?result, "gameplay action transport result");
                 let accepted = matches!(result, ActionTransportResult::Accepted);

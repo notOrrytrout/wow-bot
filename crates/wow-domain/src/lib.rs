@@ -7,6 +7,7 @@ pub mod distance;
 pub mod endpoint;
 pub mod errors;
 pub mod fishing;
+pub mod gathering;
 pub mod geometry;
 pub mod ids;
 pub mod intents;

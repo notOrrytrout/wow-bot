@@ -24,7 +24,7 @@ pub fn authorize(
     if !owner.permits(ClientKind::Bot) {
         return Err(GateRejection::SourceNotPermitted);
     }
-    if action.command().requires_movement_fence() && stamp.movement != owner.movement_epoch {
+    if stamp.movement != owner.movement_epoch {
         return Err(GateRejection::StaleMovement);
     }
     Ok(())
@@ -87,6 +87,31 @@ mod tests {
         stamp.movement = MovementEpoch(owner.movement_epoch.0.wrapping_add(1));
         assert_eq!(
             authorize(&action(stamp, recall), stamp.worker, owner),
+            Err(GateRejection::StaleMovement)
+        );
+    }
+
+    #[test]
+    fn stale_world_epoch_also_rejects_ordinary_casts() {
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let stamp = ValidityStamp {
+            worker: WorkerGeneration(1),
+            ownership: owner.generation,
+            movement: MovementEpoch(owner.movement_epoch.0.wrapping_add(1)),
+            ..ValidityStamp::default()
+        };
+        assert_eq!(
+            authorize(
+                &action(
+                    stamp,
+                    GameplayCommand::Cast {
+                        spell: 7,
+                        target: None
+                    }
+                ),
+                stamp.worker,
+                owner,
+            ),
             Err(GateRejection::StaleMovement)
         );
     }

@@ -476,10 +476,18 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     match opcode {
         SMSG_INIT_WORLD_STATES => parse_initial_world_states(body).into_iter().collect(),
         SMSG_UPDATE_WORLD_STATE => parse_world_state_update(body).into_iter().collect(),
-        SMSG_GROUP_LIST => parse_group_loot_method(body).into_iter().collect(),
+        SMSG_GROUP_LIST => vec![ProtocolObservation::ObservedGroupRoster(
+            parse_group_roster(body),
+        )],
         SMSG_GROUP_UNINVITE | SMSG_GROUP_DESTROYED => {
-            vec![ProtocolObservation::GroupLootMethod(None)]
+            vec![ProtocolObservation::ObservedGroupRoster(None)]
         }
+        0x0482 | 0x0483 => parse_group_threat(body, opcode == 0x0482)
+            .into_iter()
+            .collect(),
+        0x0484 | 0x0485 => parse_group_threat_removal(body, opcode == 0x0484)
+            .into_iter()
+            .collect(),
         SMSG_LOOT_START_ROLL => parse_group_loot_roll(body).into_iter().collect(),
         SMSG_ITEM_QUERY_SINGLE_RESPONSE => parse_item_template(body).into_iter().collect(),
         SMSG_LIST_INVENTORY => parse_vendor_list(body).into_iter().collect(),
@@ -546,33 +554,113 @@ fn parse_world_state_update(body: &[u8]) -> Option<ProtocolObservation> {
     })
 }
 
-fn parse_group_loot_method(body: &[u8]) -> Option<ProtocolObservation> {
-    let group_type = *body.first()?;
-    let mut cursor = 4usize;
-    if group_type & 0x08 != 0 {
-        cursor = cursor.checked_add(5)?;
-    }
-    cursor = cursor.checked_add(8 + 4)?; // group GUID and update counter
-    let count = usize::try_from(u32_le_at(body, cursor)?).ok()?;
-    cursor = cursor.checked_add(4)?;
-    if count > 39 {
+// The stock 3.3.5 SMSG_GROUP_LIST describes the other members (not self).
+fn parse_group_roster(body: &[u8]) -> Option<wow_state::group::ObservedGroupRoster> {
+    use wow_state::group::{GroupLootMethod, GroupMember, ObservedGroupRoster};
+    let kind = *body.first()?;
+    if kind & 0x11 != 0 {
+        // leave packet or a separate PvP roster
         return None;
     }
-    for _ in 0..count {
-        let name_length = body.get(cursor..)?.iter().position(|byte| *byte == 0)?;
-        cursor = cursor.checked_add(name_length + 1 + 8 + 4)?;
-        body.get(..cursor)?;
+    let mut cursor = 4 + usize::from(kind & 0x08 != 0) * 5;
+    let group = EntityId(u64_le_at(body, cursor)?);
+    cursor += 8;
+    let counter = read_u32(body, &mut cursor)?;
+    let count = usize::try_from(read_u32(body, &mut cursor)?).ok()?;
+    if group.0 == 0 || !(1..=39).contains(&count) {
+        return None;
     }
-    let leader = u64_le_at(body, cursor)?;
-    cursor = cursor.checked_add(8)?;
-    let method = if count > 0 && leader != 0 {
-        Some(wow_state::group::GroupLootMethod::from_wire(
-            *body.get(cursor)?,
-        ))
+    let mut members = Vec::with_capacity(count);
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..count {
+        let (name, next) = cstring_at(body, cursor, Some(48)).ok()?;
+        cursor = next;
+        if name.is_empty() {
+            return None;
+        }
+        let entity = EntityId(u64_le_at(body, cursor)?);
+        cursor += 8;
+        let [status, _, flags, roles] = <[u8; 4]>::try_from(body.get(cursor..cursor + 4)?).ok()?;
+        cursor += 4;
+        if entity.0 == 0 || !ids.insert(entity) {
+            return None;
+        }
+        // Keep only an explicitly assigned tank. Ambiguous multi-role
+        // preferences and raw class IDs do not identify a tank.
+        let role = if flags & 2 != 0 || (roles & 0x0e) == 2 {
+            Some("tank".to_owned())
+        } else {
+            None
+        };
+        members.push(GroupMember {
+            entity,
+            name: name.to_owned(),
+            role,
+            online: status & 1 != 0,
+        });
+    }
+    let leader = EntityId(u64_le_at(body, cursor)?);
+    cursor += 8;
+    let tail = body.get(cursor..)?;
+    if leader.0 == 0 || tail.len() != 13 {
+        return None;
+    }
+    Some(ObservedGroupRoster {
+        group,
+        counter,
+        leader,
+        raid: kind & 2 != 0,
+        members,
+        loot_method: GroupLootMethod::from_wire(tail[0]),
+    })
+}
+
+fn parse_group_threat(body: &[u8], includes_highest: bool) -> Option<ProtocolObservation> {
+    let mut cursor = 0;
+    let enemy = EntityId(read_packed_guid(body, &mut cursor)?);
+    if enemy.0 == 0 {
+        return None;
+    }
+    if includes_highest && read_packed_guid(body, &mut cursor)? == 0 {
+        return None;
+    }
+    let count = read_u32(body, &mut cursor)?;
+    if count > 128 {
+        return None;
+    }
+    let mut entries_x100 = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let victim = EntityId(read_packed_guid(body, &mut cursor)?);
+        let threat = read_u32(body, &mut cursor)?;
+        if victim.0 == 0 || entries_x100.insert(victim, threat).is_some() {
+            return None;
+        }
+    }
+    (cursor == body.len()).then(|| ProtocolObservation::GroupThreatObserved {
+        enemy,
+        table: wow_state::group::ObservedThreatTable {
+            observed_at_ms: Millis::wall_clock_now().0,
+            entries_x100,
+        },
+    })
+}
+
+fn parse_group_threat_removal(body: &[u8], one_victim: bool) -> Option<ProtocolObservation> {
+    let mut cursor = 0;
+    let enemy = EntityId(read_packed_guid(body, &mut cursor)?);
+    if enemy.0 == 0 {
+        return None;
+    }
+    let event = if one_victim {
+        let member = EntityId(read_packed_guid(body, &mut cursor)?);
+        if member.0 == 0 {
+            return None;
+        }
+        ProtocolObservation::GroupThreatRemoved { enemy, member }
     } else {
-        None
+        ProtocolObservation::GroupThreatCleared { enemy }
     };
-    Some(ProtocolObservation::GroupLootMethod(method))
+    (cursor == body.len()).then_some(event)
 }
 
 fn parse_group_loot_roll(body: &[u8]) -> Option<ProtocolObservation> {
@@ -605,38 +693,82 @@ mod group_loot_observation_tests {
     use super::*;
 
     fn group_list(method: u8) -> Vec<u8> {
-        let mut body = vec![0; 4]; // party flags, subgroup, flags, roles
-        body.extend_from_slice(&[0; 8]); // group GUID
-        body.extend_from_slice(&0_u32.to_le_bytes()); // update counter
-        body.extend_from_slice(&1_u32.to_le_bytes()); // one other member
-        body.extend_from_slice(b"Member\0");
-        body.extend_from_slice(&7_u64.to_le_bytes()); // member GUID
-        body.extend_from_slice(&[1, 0, 0, 0]); // online, subgroup, flags, roles
-        body.extend_from_slice(&8_u64.to_le_bytes()); // leader GUID
+        let mut body = vec![2, 0, 0, 0]; // raid, subgroup, flags, roles
+        body.extend_from_slice(&41_u64.to_le_bytes());
+        body.extend_from_slice(&9_u32.to_le_bytes());
+        body.extend_from_slice(&2_u32.to_le_bytes());
+        for (name, id, status, flags) in [("Tank", 7_u64, 1, 2), ("Absent", 8, 0, 0)] {
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&id.to_le_bytes());
+            body.extend_from_slice(&[status, 0, flags, 0]);
+        }
+        body.extend_from_slice(&7_u64.to_le_bytes());
         body.push(method);
-        body.extend_from_slice(&8_u64.to_le_bytes()); // master looter GUID
-        body.push(2); // threshold
+        body.extend_from_slice(&0_u64.to_le_bytes()); // master looter
+        body.extend_from_slice(&[2, 0, 0, 0]); // threshold and difficulties
         body
     }
 
     #[test]
-    fn group_list_projects_known_and_unknown_server_loot_methods() {
+    fn group_list_projects_only_the_server_roster_and_clears_invalid_evidence() {
+        use wow_state::group::GroupLootMethod;
+        let body = group_list(4);
+        let events = maintenance_observations(0x007d, &body);
+        let [ProtocolObservation::ObservedGroupRoster(Some(roster))] = events.as_slice() else {
+            panic!("server roster expected");
+        };
+        assert_eq!(
+            (roster.group, roster.counter, roster.leader),
+            (EntityId(41), 9, EntityId(7))
+        );
+        assert!(roster.raid);
+        assert_eq!(roster.loot_method, GroupLootMethod::NeedBeforeGreed);
+        assert!(roster.members[0].online);
+        assert_eq!(roster.members[0].role.as_deref(), Some("tank"));
+        assert!(!roster.members[1].online);
+        assert!(
+            matches!(maintenance_observations(0x007d, &group_list(9)).as_slice(),
+            [ProtocolObservation::ObservedGroupRoster(Some(roster))] if roster.loot_method == GroupLootMethod::Unknown(9))
+        );
+        for cut in 0..body.len() {
+            assert!(matches!(
+                maintenance_observations(0x007d, &body[..cut]).as_slice(),
+                [ProtocolObservation::ObservedGroupRoster(None)]
+            ));
+        }
         assert!(matches!(
-            maintenance_observations(0x007D, &group_list(4)).as_slice(),
-            [ProtocolObservation::GroupLootMethod(Some(
-                wow_state::group::GroupLootMethod::NeedBeforeGreed
-            ))]
+            maintenance_observations(0x007c, &[]).as_slice(),
+            [ProtocolObservation::ObservedGroupRoster(None)]
+        ));
+    }
+
+    #[test]
+    fn threat_table_projects_only_complete_server_entries_and_supports_removal() {
+        let mut body = vec![1, 12, 1, 7]; // enemy packed GUID, highest victim packed GUID
+        body.extend_from_slice(&2_u32.to_le_bytes());
+        for (victim, threat) in [(7, 10_000_u32), (8, 8_000)] {
+            body.extend_from_slice(&[1, victim]);
+            body.extend_from_slice(&threat.to_le_bytes());
+        }
+        assert!(matches!(maintenance_observations(0x0482, &body).as_slice(),
+            [ProtocolObservation::GroupThreatObserved { enemy: EntityId(12), table }]
+                if table.entries_x100.get(&EntityId(8)) == Some(&8_000)));
+        for cut in 0..body.len() {
+            assert!(maintenance_observations(0x0482, &body[..cut]).is_empty());
+        }
+        assert!(matches!(
+            maintenance_observations(0x0484, &[1, 12, 1, 7]).as_slice(),
+            [ProtocolObservation::GroupThreatRemoved {
+                enemy: EntityId(12),
+                member: EntityId(7)
+            }]
         ));
         assert!(matches!(
-            maintenance_observations(0x007D, &group_list(9)).as_slice(),
-            [ProtocolObservation::GroupLootMethod(Some(
-                wow_state::group::GroupLootMethod::Unknown(9)
-            ))]
-        ));
-        assert!(maintenance_observations(0x007D, &group_list(4)[..20]).is_empty());
-        assert!(matches!(
-            maintenance_observations(0x007C, &[]).as_slice(),
-            [ProtocolObservation::GroupLootMethod(None)]
+            maintenance_observations(0x0485, &[1, 12]).as_slice(),
+            [ProtocolObservation::GroupThreatCleared {
+                enemy: EntityId(12)
+            }]
         ));
     }
 

@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use wow_domain::EntityId;
+
+pub const GROUP_THREAT_MAX_AGE_MS: u64 = 2500;
 
 /// Group loot settings received in the authoritative group roster packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,12 +46,28 @@ impl GroupLootRollRequest {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GroupMember {
     pub entity: EntityId,
     pub name: String,
     pub role: Option<String>,
     pub online: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservedGroupRoster {
+    pub group: EntityId,
+    pub counter: u32,
+    pub leader: EntityId,
+    pub raid: bool,
+    pub members: Vec<GroupMember>,
+    pub loot_method: GroupLootMethod,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObservedThreatTable {
+    pub observed_at_ms: u64,
+    pub entries_x100: BTreeMap<EntityId, u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -69,14 +88,128 @@ pub struct GroupState {
     pub lifecycle: GroupLifecycle,
     pub encounter_target: Option<EntityId>,
     #[serde(default)]
+    pub roster_identity: Option<(EntityId, u32)>,
+    #[serde(default)]
+    pub observed_threat: BTreeMap<EntityId, ObservedThreatTable>,
+    #[serde(default)]
     pub loot_method: Option<GroupLootMethod>,
     #[serde(default)]
     pub loot_rolls: Vec<GroupLootRollRequest>,
 }
 
+impl GroupState {
+    pub fn update_roster(&mut self, mut roster: ObservedGroupRoster) {
+        if let Some((group, counter)) = self.roster_identity
+            && group == roster.group
+        {
+            let advance = roster.counter.wrapping_sub(counter);
+            if advance == 0 || advance >= 0x8000_0000 {
+                return;
+            }
+        }
+        roster.members.sort_by_key(|member| member.entity);
+        let group_changed = self
+            .roster_identity
+            .is_none_or(|(group, _)| group != roster.group);
+        let changed = group_changed
+            || self.leader != Some(roster.leader)
+            || self.members != roster.members
+            || self.raid != roster.raid;
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.encounter_target = None;
+            self.observed_threat.clear();
+            if group_changed {
+                self.loot_rolls.clear();
+            }
+        }
+        self.roster_identity = Some((roster.group, roster.counter));
+        self.members = roster.members;
+        self.leader = Some(roster.leader);
+        self.raid = roster.raid;
+        self.lifecycle = GroupLifecycle::Active;
+        self.loot_method = Some(roster.loot_method);
+    }
+
+    pub fn clear_observed_roster(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_refresh_preserves_live_threat_but_membership_change_and_leave_clear_it() {
+        use crate::{ProtocolObservation, reduce};
+        let player = EntityId(7);
+        let enemy = EntityId(9);
+        let mut state = crate::AuthoritativeState::default();
+        state.entities.0.insert(
+            enemy,
+            crate::entities::EntityState {
+                id: enemy,
+                ..Default::default()
+            },
+        );
+        let mut roster = ObservedGroupRoster {
+            group: EntityId(18),
+            counter: 4,
+            leader: player,
+            raid: false,
+            members: vec![GroupMember {
+                entity: player,
+                online: true,
+                ..Default::default()
+            }],
+            loot_method: GroupLootMethod::NeedBeforeGreed,
+        };
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster.clone())),
+        );
+        let generation = state.group.generation;
+        let table = ObservedThreatTable {
+            observed_at_ms: 1000,
+            entries_x100: [(player, 100)].into_iter().collect(),
+        };
+        let observed = || ProtocolObservation::GroupThreatObserved {
+            enemy,
+            table: table.clone(),
+        };
+        reduce(&mut state, observed());
+        roster.counter = 5;
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster.clone())),
+        );
+        assert_eq!(state.group.generation, generation);
+        assert_eq!(state.group.observed_threat.get(&enemy), Some(&table));
+        roster.counter = 4;
+        roster.members[0].online = false;
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster.clone())),
+        );
+        assert!(state.group.members[0].online);
+        assert!(!state.group.observed_threat.is_empty());
+        roster.counter = 6;
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster)),
+        );
+        assert!(!state.group.members[0].online);
+        assert!(state.group.observed_threat.is_empty());
+        reduce(&mut state, observed());
+        reduce(&mut state, ProtocolObservation::ObservedGroupRoster(None));
+        assert!(state.group.members.is_empty() && state.group.observed_threat.is_empty());
+        assert_eq!(state.group.lifecycle, GroupLifecycle::Solo);
+    }
 
     #[test]
     fn loot_votes_use_the_observed_allowed_choice_mask() {

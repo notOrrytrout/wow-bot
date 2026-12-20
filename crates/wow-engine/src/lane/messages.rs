@@ -1,6 +1,6 @@
 use wow_domain::{
     ActionId, ActivationStage, DebugGameplayRequest, Mission, MovementEpoch, OwnershipGeneration,
-    PauseReasons, ProposedAction,
+    PauseReasons, ProposedAction, RequestId,
 };
 use wow_state::ProtocolObservation;
 pub enum LaneMessage {
@@ -24,5 +24,6 @@ pub enum LaneMessage {
         bot_allowed: bool,
     },
     MovementFence(MovementEpoch),
+    ForgetReconnectMemory(RequestId),
     Shutdown,
 }

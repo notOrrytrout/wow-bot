@@ -191,6 +191,7 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         | GameplayCommand::RequestQuestReward { giver: target, .. }
         | GameplayCommand::ChooseQuestReward { giver: target, .. }
         | GameplayCommand::CastGameObject { target, .. }
+        | GameplayCommand::GatherResource { target, .. }
         | GameplayCommand::VendorBuy { vendor: target, .. }
         | GameplayCommand::VendorList { vendor: target }
         | GameplayCommand::TrainerList { trainer: target }

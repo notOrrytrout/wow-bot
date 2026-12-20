@@ -47,6 +47,9 @@ pub struct EntityState {
     pub target: Option<EntityId>,
     pub hostile: bool,
     pub interactable: bool,
+    /// Stock observed ready game-object chest, not inferred from a static spawn.
+    #[serde(default)]
+    pub resource_node_ready: bool,
 }
 
 impl EntityState {

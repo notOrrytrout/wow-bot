@@ -52,6 +52,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.pet = Default::default();
     state.trainer = Default::default();
     state.active_casts.clear();
+    state.group.clear_observed_roster();
     state.quests.giver_status.clear();
     state.quests.offers.clear();
     state.quests.turn_in.clear();
@@ -92,6 +93,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                         "control",
                         "pet",
                         "active_casts",
+                        "group",
                         "quests",
                         "inventory",
                         "trainer",
@@ -130,6 +132,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     "control",
                     "pet",
                     "active_casts",
+                    "group",
                     "quests",
                     "inventory",
                     "trainer",
@@ -298,6 +301,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             mark_entity_changed(&mut delta, entity_id, &["entities"]);
         }
         ProtocolObservation::EntityRemoved { entity } => {
+            state.group.observed_threat.remove(&entity);
+
             state.entities.0.remove(&entity);
             if state.active_casts.remove(&entity).is_some() {
                 delta.changed.push("active_casts".into());
@@ -702,6 +707,40 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         ProtocolObservation::Group(group) => {
             state.group = group;
             delta.changed.push("group".into());
+        }
+        ProtocolObservation::ObservedGroupRoster(roster) => {
+            if let Some(roster) = roster {
+                state.group.update_roster(roster);
+            } else {
+                state.group.clear_observed_roster();
+            }
+            delta.changed.push("group".into());
+        }
+        ProtocolObservation::GroupThreatObserved { enemy, table } => {
+            if state.group.roster_identity.is_some() && state.entities.0.contains_key(&enemy) {
+                state.group.observed_threat.retain(|_, old| {
+                    old.observed_at_ms <= table.observed_at_ms
+                        && table.observed_at_ms - old.observed_at_ms
+                            <= crate::group::GROUP_THREAT_MAX_AGE_MS
+                });
+                if state.group.observed_threat.len() < 64
+                    || state.group.observed_threat.contains_key(&enemy)
+                {
+                    state.group.observed_threat.insert(enemy, table);
+                }
+                delta.changed.push("group".into());
+            }
+        }
+        ProtocolObservation::GroupThreatRemoved { enemy, member } => {
+            if let Some(table) = state.group.observed_threat.get_mut(&enemy) {
+                table.entries_x100.remove(&member);
+                delta.changed.push("group".into());
+            }
+        }
+        ProtocolObservation::GroupThreatCleared { enemy } => {
+            if state.group.observed_threat.remove(&enemy).is_some() {
+                delta.changed.push("group".into());
+            }
         }
         ProtocolObservation::GroupLootMethod(method) => {
             state.group.loot_method = method;

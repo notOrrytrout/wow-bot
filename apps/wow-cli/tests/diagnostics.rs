@@ -528,6 +528,21 @@ fn live_debug_action_requires_explicit_opt_in_before_connecting() {
 #[cfg(unix)]
 #[test]
 fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
+    mock_live_debug_send(
+        json!({"type":"cast_self","spell":41}),
+        "cast_finished_observed",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_debug_cli_sends_new_typed_actions_through_the_existing_socket() {
+    mock_live_debug_send(json!({"type":"fish"}), "cast_finished_observed");
+    mock_live_debug_send(json!({"type":"pet_follow","pet":2}), "transport_accepted");
+}
+
+#[cfg(unix)]
+fn mock_live_debug_send(expected: Value, terminal_status: &'static str) {
     use std::{
         io::{Read, Write},
         os::unix::{fs::DirBuilderExt, net::UnixListener},
@@ -550,7 +565,7 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
         .unwrap();
     let listener = UnixListener::bind(dir.join("ctl")).unwrap();
     let path = home.0.join("proposal.json");
-    fs::write(&path, br#"{"type":"cast_self","spell":41}"#).unwrap();
+    fs::write(&path, expected.to_string()).unwrap();
     let log = diagnostic_path(
         &home.0.join("logs"),
         DiagnosticStream::Transition,
@@ -581,7 +596,7 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
         sock.read_to_string(&mut input).unwrap();
         let call: Value = serde_json::from_str(&input).unwrap();
         let action = &call["operation"]["debug_action"];
-        assert_eq!(action["action"], json!({"type":"cast_self","spell":41}));
+        assert_eq!(action["action"], expected);
         assert_eq!(action["expected_run_id"], "synthetic");
         assert_eq!(action["expected_worker"], 3);
         let id = action["request_id"].as_u64().unwrap();
@@ -602,7 +617,7 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
             DiagnosticStream::Transition,
             LaneId(1),
             "debug_action_status",
-            json!({"request_id":id,"status":"cast_finished_observed","terminal":true}),
+            json!({"request_id":id,"status":terminal_status,"terminal":true}),
         );
         logger.flush();
     });
@@ -623,7 +638,7 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
     );
     controller.join().unwrap();
     assert_eq!(actual["outcome"], "worker_reported");
-    assert_eq!(actual["result"]["status"], "cast_finished_observed");
+    assert_eq!(actual["result"]["status"], terminal_status);
 }
 
 #[test]
@@ -775,4 +790,62 @@ fn capabilities_do_not_claim_a_live_model_provider_for_the_deterministic_worker(
     );
     assert_eq!(response["offline_model_action_preview"], true);
     assert_eq!(response["offline_model_action_runner"], true);
+}
+
+#[test]
+fn debug_action_schema_lists_typed_cast_and_recall_not_automatic_actions() {
+    let fixture = Fixture::new();
+    let response = success(
+        fixture
+            .cli()
+            .args(["schema", "debug.action_submit", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(response["actions"]["fish"], json!([]));
+    assert_eq!(response["actions"]["pet_follow"], json!(["pet"]));
+    for operation in [
+        "raw",
+        "self_resurrect",
+        "use_fishing_bobber",
+        "explore_frostmane_hold",
+    ] {
+        assert!(response["actions"].get(operation).is_none());
+    }
+}
+
+#[test]
+fn memory_inspect_only_exposes_scoped_reconnect_counters() {
+    let fixture = Fixture::new();
+    let path = wow_infra::logging::structured::diagnostic_snapshot_path(
+        &fixture.0.join("logs"),
+        LaneId(7),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        json!({
+            "format_version":1,"run_id":"fixture-run","lane":7,"unix_ms":1,
+            "memory":{
+                "scope":"session", "reconnect_scope":"same_worker_same_character",
+                "death_risk_count":2, "character_guid":12345,
+                "death_risk_entries":[{"ignored":"sensitive"}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let response = success(
+        fixture
+            .cli()
+            .args(["memory", "inspect", "--lane", "7", "--offline", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        response["data"],
+        json!({
+            "scope":"session", "reconnect_scope":"same_worker_same_character", "death_risk_count":2
+        })
+    );
 }

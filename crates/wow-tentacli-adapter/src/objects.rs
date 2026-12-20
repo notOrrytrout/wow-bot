@@ -114,6 +114,13 @@ pub fn object_to_entity(
         }
         _ => false,
     };
+    let resource_node_ready = object.as_game_object().is_some_and(|go| {
+        // Chest type 3, GO_STATE_READY 1, not IN_USE or NOT_SELECTABLE.
+        // GO_FLAG_LOCKED is allowed: normal profession spells open the lock.
+        go.game_object_type() == Some(3)
+            && go.state() == Some(1)
+            && go.flags().is_some_and(|flags| flags & 0x11 == 0)
+    });
     let kind = match object.object_type_id() {
         ObjectTypeId::GameObject => EntityKind::GameObject,
         ObjectTypeId::Unit => EntityKind::Unit,
@@ -152,6 +159,7 @@ pub fn object_to_entity(
         },
         hostile: false,
         interactable,
+        resource_node_ready,
     }
 }
 
@@ -338,6 +346,30 @@ mod tests {
             game_object_fields: BTreeMap::new(),
             dynamic_object_fields: BTreeMap::new(),
             corpse_fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn resource_node_requires_observed_ready_chest_and_selectable_flags() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::GameObjectField;
+        let mut chest = object(ObjectTypeId::GameObject, None);
+        assert!(!object_to_entity(&chest, None, 0).resource_node_ready);
+        chest
+            .game_object_fields
+            .insert(GameObjectField::Bytes1, FieldValue::Bytes(3 << 8 | 1));
+        assert!(!object_to_entity(&chest, None, 0).resource_node_ready);
+        chest
+            .game_object_fields
+            .insert(GameObjectField::Flags, FieldValue::Integer(2));
+        assert!(
+            object_to_entity(&chest, None, 0).resource_node_ready,
+            "locked may open normally"
+        );
+        for flags in [1, 0x10] {
+            chest
+                .game_object_fields
+                .insert(GameObjectField::Flags, FieldValue::Integer(flags));
+            assert!(!object_to_entity(&chest, None, 0).resource_node_ready);
         }
     }
 

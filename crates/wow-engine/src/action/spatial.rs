@@ -117,6 +117,7 @@ pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
         GameplayCommand::Interact(target)
         | GameplayCommand::UseGameObject(target)
         | GameplayCommand::CastGameObject { target, .. }
+        | GameplayCommand::GatherResource { target, .. }
         | GameplayCommand::Gather(target)
         | GameplayCommand::EnterVehicle(target)
         | GameplayCommand::UseItem {

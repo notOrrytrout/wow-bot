@@ -463,6 +463,7 @@ pub(super) fn encode_gameplay_command(
 ) -> std::result::Result<Option<(ClientFrame, Option<(WorldPosition, bool, u32, u32)>)>, String> {
     const CMSG_USE_ITEM: u32 = 0x00AB;
     const CMSG_CAST_SPELL: u32 = 0x012F;
+    const WOTLK_CMSG_CAST_SPELL: u32 = 0x012E;
     const CMSG_GAMEOBJ_USE: u32 = 0x00B1;
     const MSG_MOVE_STOP: u32 = 0x00B7;
     const MSG_MOVE_START_FORWARD: u32 = 0x00B5;
@@ -723,7 +724,7 @@ pub(super) fn encode_gameplay_command(
                 .ok_or("Fishing requires the current player GUID")?;
             Ok(Some((
                 ClientFrame {
-                    opcode: CMSG_CAST_SPELL,
+                    opcode: WOTLK_CMSG_CAST_SPELL,
                     body: encode_cast_spell(
                         wow_domain::fishing::SPELL_ID,
                         Some(player),
@@ -742,9 +743,18 @@ pub(super) fn encode_gameplay_command(
                 None,
             )))
         }
-        GameplayCommand::CastGameObject { spell, target, .. } => Ok(Some((
+        GameplayCommand::GatherResource { spell, target }
+            if target.0 == 0 || !wow_domain::gathering::is_resource_spell(spell) =>
+        {
+            Err(
+                "resource gathering requires an observed target and a stock profession spell"
+                    .into(),
+            )
+        }
+        GameplayCommand::GatherResource { spell, target }
+        | GameplayCommand::CastGameObject { spell, target, .. } => Ok(Some((
             ClientFrame {
-                opcode: 0x012E,
+                opcode: WOTLK_CMSG_CAST_SPELL,
                 body: encode_cast_spell(spell, Some(target), 0x0000_0800),
             },
             None,

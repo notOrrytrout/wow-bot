@@ -61,6 +61,14 @@ impl DeathRisk {
     }
 }
 
+fn confirmed_death_risk_owner(state: &wow_state::AuthoritativeState) -> Option<EntityId> {
+    state
+        .session
+        .character_guid
+        .filter(|id| state.session.in_world && *id != 0)
+        .map(EntityId)
+}
+
 #[derive(Default)]
 struct DeathRisks {
     owner: Option<EntityId>,
@@ -202,12 +210,44 @@ impl MovementPurpose {
 }
 
 impl Safety {
+    pub(super) fn reset_session(&mut self) {
+        let mut death_risks = std::mem::take(&mut self.death_risks);
+        let now = Instant::now();
+        death_risks.recent.retain(|risk| now < risk.expires);
+        *self = Self {
+            death_risks,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn confirm_reconnect_character(&mut self, character: EntityId) {
+        if character == EntityId(0) || self.death_risks.owner != Some(character) {
+            self.forget_death_risks();
+        }
+    }
+
+    pub(super) fn forget_death_risks(&mut self) {
+        self.death_risks = Default::default();
+    }
+
+    pub(super) fn reconnect_death_risk_count(
+        &self,
+        state: &wow_state::AuthoritativeState,
+        now: Instant,
+    ) -> usize {
+        let owner = confirmed_death_risk_owner(state);
+        if owner.is_none() || self.death_risks.owner != owner {
+            return 0;
+        }
+        self.death_risks
+            .recent
+            .iter()
+            .filter(|risk| now < risk.expires)
+            .count()
+    }
+
     pub(super) fn record_death(&mut self, state: &wow_state::AuthoritativeState) {
-        let Some((player, at)) = state
-            .session
-            .character_guid
-            .map(EntityId)
-            .zip(state.position.player)
+        let Some((player, at)) = confirmed_death_risk_owner(state).zip(state.position.player)
         else {
             return;
         };
@@ -438,7 +478,7 @@ impl LaneEngine {
     pub(super) fn refresh_tactical_reposition(&mut self) -> bool {
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         let now = Instant::now();
-        let player = snapshot.state.session.character_guid.map(EntityId);
+        let player = confirmed_death_risk_owner(&snapshot.state);
         let encounter = assess(
             &snapshot,
             |entry, at| self.safety.death_risks.matches(player, entry, at, now),
@@ -542,7 +582,9 @@ impl LaneEngine {
         position: WorldPosition,
         corpse: WorldPosition,
     ) -> bool {
-        let entities = &self.state.authoritative.entities.0;
+        let state = &self.state.authoritative;
+        let entities = &state.entities.0;
+        let owner = confirmed_death_risk_owner(state).filter(|owner| *owner == player);
         let now = Instant::now();
         position.map == corpse.map
             && position.point.distance(corpse.point) <= self.safety.reclaim_radius()
@@ -551,12 +593,10 @@ impl LaneEngine {
                 !e.is_dead()
                     && (e.target == Some(player)
                         || (e.kind == wow_state::entities::EntityKind::Unit
-                            && self.safety.death_risks.matches(
-                                Some(player),
-                                e.entry,
-                                e.position,
-                                now,
-                            )))
+                            && self
+                                .safety
+                                .death_risks
+                                .matches(owner, e.entry, e.position, now)))
                     && e.position.is_some_and(|p| {
                         p.map == position.map
                             && p.point.distance(position.point) < CORPSE_HOSTILE_CLEARANCE_YARDS
@@ -603,7 +643,7 @@ impl LaneEngine {
     pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> bool {
         let now = Instant::now();
         let protected = self.safety.protection.is_some_and(|t| now < t);
-        let player = snapshot.state.session.character_guid.map(EntityId);
+        let player = confirmed_death_risk_owner(&snapshot.state);
         let mut encounter = assess(
             snapshot,
             |entry, position| {
@@ -624,6 +664,17 @@ impl LaneEngine {
                     .escape_failures
                     .blocked(WorldPosition { point, ..position }, now)
             });
+        }
+        if self.observed_group_mission()
+            && encounter.player == 0
+            && encounter.companions == 0
+            && !protected
+            && !encounter.attackers.is_empty()
+        {
+            // Normal party pressure belongs to group pacing, not the solo
+            // escape/Recovery path. Direct attacks still preempt group work.
+            encounter.decision = "continue";
+            encounter.reason = "group_pressure";
         }
         let can_plan_escape = self
             .movement_controller

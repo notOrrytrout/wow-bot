@@ -18,14 +18,22 @@ pub fn schema() -> Value {
         "requires":["--execute","--input","explicit lane or bot selector","supervisor debug opt-in","authorized in-world session"],
         "actions":{
             "cast_self":["spell"],
+            "fish":[],
+            "pet_follow":["pet"],
             "use_backpack_item":["item","item_guid","backpack_slot","channel_spell","arrival"]
         },
-        "result":"queued is not applied; the terminal worker observation is separate"
+        "result":"queued is not applied; the terminal worker observation is separate",
+        "outcomes":{
+            "fish":"cast result only; this does not collect loot",
+            "pet_follow":"transport acceptance only; pet movement is not confirmed"
+        }
     })
 }
 
 fn check(action: &DebugGameplayAction) -> Result<()> {
     match action {
+        DebugGameplayAction::Fish => {}
+        DebugGameplayAction::PetFollow { pet } => ensure!(*pet != EntityId(0), "invalid_arguments"),
         DebugGameplayAction::CastSelf { spell } => {
             ensure!(*spell != 0, "invalid_arguments");
         }

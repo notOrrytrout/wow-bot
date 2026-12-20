@@ -41,17 +41,22 @@ pub enum SessionMessage {
     Tick(Instant),
     UpstreamConnected(bool),
     WorldAuthoritative(bool),
+    WorldTransferReady,
     WorldTransition {
+        hold_for_server: bool,
         committed: tokio::sync::oneshot::Sender<(MovementEpoch, u64)>,
     },
     Observation(ProtocolObservation),
+    ForgetReconnectMemory {
+        committed: tokio::sync::oneshot::Sender<bool>,
+    },
     Shutdown,
 }
 
 #[derive(Clone, Debug)]
 pub enum GameplayDispatch {
     Unfenced(GameplayCommand),
-    BotMovement {
+    BotAction {
         command: GameplayCommand,
         generation: OwnershipGeneration,
         movement_epoch: MovementEpoch,
@@ -63,19 +68,19 @@ pub enum GameplayDispatch {
 impl GameplayDispatch {
     pub fn command(&self) -> &GameplayCommand {
         match self {
-            Self::Unfenced(command) | Self::BotMovement { command, .. } => command,
+            Self::Unfenced(command) | Self::BotAction { command, .. } => command,
         }
     }
 
     pub fn into_command(self) -> GameplayCommand {
         match self {
-            Self::Unfenced(command) | Self::BotMovement { command, .. } => command,
+            Self::Unfenced(command) | Self::BotAction { command, .. } => command,
         }
     }
 
-    pub fn bot_movement_stamp(&self) -> Option<(OwnershipGeneration, MovementEpoch, u64, u64)> {
+    pub fn bot_stamp(&self) -> Option<(OwnershipGeneration, MovementEpoch, u64, u64)> {
         match self {
-            Self::BotMovement {
+            Self::BotAction {
                 generation,
                 movement_epoch,
                 sequence,
@@ -93,7 +98,7 @@ impl GameplayDispatch {
     ) -> bool {
         match self {
             Self::Unfenced(_) => true,
-            Self::BotMovement {
+            Self::BotAction {
                 generation,
                 movement_epoch,
                 world_generation: stamped_world_generation,
@@ -108,7 +113,7 @@ impl GameplayDispatch {
     }
 
     pub fn is_new_sequence(&self, last: &mut Option<(u64, u64, u64)>) -> bool {
-        let Self::BotMovement {
+        let Self::BotAction {
             generation,
             movement_epoch,
             sequence,
@@ -215,6 +220,7 @@ impl ConfiguredSessionActor {
                 if final_connection {
                     self.state.upstream_connected = false;
                     self.state.world_authoritative = false;
+                    self.state.world_transfer_held = false;
                     self.world_generation = self.world_generation.wrapping_add(1).max(1);
                     self.publish_session_state().await;
                     if self.state.worker_running {
@@ -355,6 +361,7 @@ impl ConfiguredSessionActor {
                 self.state.upstream_connected = value;
                 if !value {
                     self.state.world_authoritative = false;
+                    self.state.world_transfer_held = false;
                 }
                 if !value && changed {
                     self.state.ownership.fence_movement();
@@ -392,7 +399,18 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            SessionMessage::WorldTransition { committed } => {
+            SessionMessage::WorldTransferReady => {
+                if self.state.world_transfer_held {
+                    self.state.world_transfer_held = false;
+                    self.publish_ownership().await;
+                }
+                false
+            }
+            SessionMessage::WorldTransition {
+                hold_for_server,
+                committed,
+            } => {
+                self.state.world_transfer_held |= hold_for_server;
                 let _movement_guard = self.lock_movement_gate().await;
                 self.state.ownership.fence_movement();
                 self.world_generation = self.world_generation.wrapping_add(1).max(1);
@@ -404,6 +422,29 @@ impl ConfiguredSessionActor {
             SessionMessage::Observation(observation) => {
                 self.send_worker(ProxyToWorker::Observation(observation))
                     .await;
+                false
+            }
+            SessionMessage::ForgetReconnectMemory { committed } => {
+                if self
+                    .state
+                    .pending_forget
+                    .as_ref()
+                    .is_some_and(|(_, reply)| !reply.is_closed())
+                {
+                    let _ = committed.send(false);
+                    return false;
+                }
+                self.state.forget_sequence = self.state.forget_sequence.wrapping_add(1).max(1);
+                let request = wow_domain::RequestId(self.state.forget_sequence);
+                if self.worker_tx.as_ref().is_some_and(|worker| {
+                    worker
+                        .try_send(ProxyToWorker::ForgetReconnectMemory(request))
+                        .is_ok()
+                }) {
+                    self.state.pending_forget = Some((request, committed));
+                } else {
+                    let _ = committed.send(false);
+                }
                 false
             }
             SessionMessage::Shutdown => true,
@@ -450,27 +491,27 @@ impl ConfiguredSessionActor {
         match msg {
             WorkerToProxy::Action(action) => {
                 let id = action.id();
-                let result = match self.state.worker.map_or_else(
-                    || Err("worker is disabled".to_owned()),
-                    |worker| {
-                        authorize(&action, worker, self.state.ownership.snapshot())
-                            .map_err(|error| format!("{error:?}"))
-                    },
-                ) {
+                let owner = self.state.ownership.snapshot();
+                let allowed = if self.state.world_transfer_held {
+                    Err("waiting for authoritative server transfer".into())
+                } else {
+                    self.state.worker.map_or_else(
+                        || Err("worker is disabled".to_owned()),
+                        |worker| {
+                            authorize(&action, worker, owner).map_err(|error| format!("{error:?}"))
+                        },
+                    )
+                };
+                let result = match allowed {
                     Ok(()) => {
                         let movement_epoch = action.stamp().movement;
-                        let command = action.into_command();
-                        let dispatch = if command.requires_movement_fence() {
-                            let sequence = self.next_movement_sequence();
-                            GameplayDispatch::BotMovement {
-                                command,
-                                generation: self.state.ownership.snapshot().generation,
-                                movement_epoch,
-                                sequence,
-                                world_generation: self.world_generation,
-                            }
-                        } else {
-                            GameplayDispatch::Unfenced(command)
+                        let sequence = self.next_movement_sequence();
+                        let dispatch = GameplayDispatch::BotAction {
+                            command: action.into_command(),
+                            generation: owner.generation,
+                            movement_epoch,
+                            sequence,
+                            world_generation: self.world_generation,
                         };
                         match self.upstream_tx.send(dispatch).await {
                             Ok(()) => ActionTransportResult::Accepted,
@@ -500,6 +541,18 @@ impl ConfiguredSessionActor {
             }
             WorkerToProxy::ShutdownAck => true,
             WorkerToProxy::Ready => false,
+            WorkerToProxy::ReconnectMemoryForgotten(request) => {
+                if self
+                    .state
+                    .pending_forget
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == request)
+                    && let Some((_, committed)) = self.state.pending_forget.take()
+                {
+                    let _ = committed.send(true);
+                }
+                false
+            }
             WorkerToProxy::Movement {
                 movement,
                 epoch,
@@ -511,13 +564,11 @@ impl ConfiguredSessionActor {
                         .is_none_or(|(worker, previous)| {
                             Some(worker) != self.state.worker || movement.get() > previous
                         });
-                let rejection_reason =
-                    bot_movement_rejection_reason(owner, epoch, destination.is_finite()).or_else(
-                        || {
-                            (!sequence_is_fresh)
-                                .then_some("movement sequence is stale or duplicated")
-                        },
-                    );
+                let rejection_reason = self
+                    .worker_movement_rejection(owner, epoch, destination.is_finite())
+                    .or_else(|| {
+                        (!sequence_is_fresh).then_some("movement sequence is stale or duplicated")
+                    });
                 let accepted = rejection_reason.is_none();
                 self.diagnostics.record(
                     DiagnosticStream::ProxyMovement,
@@ -540,7 +591,7 @@ impl ConfiguredSessionActor {
                     let sequence = self.next_movement_sequence();
                     let _ = self
                         .upstream_tx
-                        .send(GameplayDispatch::BotMovement {
+                        .send(GameplayDispatch::BotAction {
                             command: GameplayCommand::MoveTo(destination),
                             generation: owner.generation,
                             movement_epoch: owner.movement_epoch,
@@ -559,9 +610,11 @@ impl ConfiguredSessionActor {
                             Some(worker) != self.state.worker || movement.get() > previous
                         });
                 let rejection_reason =
-                    bot_movement_rejection_reason(owner, epoch, true).or_else(|| {
-                        (!sequence_is_fresh).then_some("movement sequence is stale or duplicated")
-                    });
+                    self.worker_movement_rejection(owner, epoch, true)
+                        .or_else(|| {
+                            (!sequence_is_fresh)
+                                .then_some("movement sequence is stale or duplicated")
+                        });
                 let accepted = rejection_reason.is_none();
                 self.diagnostics.record(
                     DiagnosticStream::ProxyMovement,
@@ -584,7 +637,7 @@ impl ConfiguredSessionActor {
                     let sequence = self.next_movement_sequence();
                     let _ = self
                         .upstream_tx
-                        .send(GameplayDispatch::BotMovement {
+                        .send(GameplayDispatch::BotAction {
                             command: GameplayCommand::StopMovement,
                             generation: owner.generation,
                             movement_epoch: owner.movement_epoch,
@@ -595,6 +648,19 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
+        }
+    }
+
+    fn worker_movement_rejection(
+        &self,
+        owner: crate::ownership::OwnershipSnapshot,
+        epoch: MovementEpoch,
+        destination_is_finite: bool,
+    ) -> Option<&'static str> {
+        if self.state.world_transfer_held {
+            Some("waiting for authoritative server transfer")
+        } else {
+            bot_movement_rejection_reason(owner, epoch, destination_is_finite)
         }
     }
 
@@ -639,6 +705,7 @@ impl ConfiguredSessionActor {
 
     async fn publish_ownership(&self) {
         let owner = self.state.ownership.snapshot();
+        let bot_allowed = owner.bot_allowed() && !self.state.world_transfer_held;
         self.ownership_state.send_replace(owner);
         self.assistance_armed
             .send_replace(owner.bot_assistance_armed());
@@ -649,7 +716,7 @@ impl ConfiguredSessionActor {
             serde_json::json!({
                 "generation": owner.generation.get(),
                 "movement_epoch": owner.movement_epoch.get(),
-                "bot_allowed": owner.bot_allowed(),
+                "bot_allowed": bot_allowed,
                 "player_present": owner.player_present(),
             }),
         );
@@ -657,7 +724,7 @@ impl ConfiguredSessionActor {
             generation: owner.generation,
             movement_epoch: owner.movement_epoch,
             player_present: owner.player_present(),
-            bot_allowed: owner.bot_allowed(),
+            bot_allowed,
         }))
         .await;
     }
@@ -677,6 +744,52 @@ mod tests {
 
     fn test_diagnostics() -> DiagnosticLogger {
         DiagnosticLogger::new("test", Vec::new())
+    }
+
+    #[tokio::test]
+    async fn reconnect_memory_forget_confirms_only_the_matching_worker_receipt() {
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(8);
+        let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+        let state = ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration(1)));
+        let (assistance_armed, _) = tokio::sync::watch::channel(false);
+        let (ownership_state, _) = tokio::sync::watch::channel(state.ownership.snapshot());
+        let mut actor = ConfiguredSessionActor {
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed,
+            ownership_state,
+            movement_gate: Default::default(),
+            world_generation: 1,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let (committed, mut result) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::ForgetReconnectMemory { committed })
+            .await;
+        let ProxyToWorker::ForgetReconnectMemory(request) = worker_rx.try_recv().unwrap() else {
+            panic!("expected a typed worker-only forget request");
+        };
+        actor
+            .handle_worker(WorkerToProxy::ReconnectMemoryForgotten(
+                wow_domain::RequestId(0),
+            ))
+            .await;
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(upstream_rx.try_recv().is_err());
+        actor
+            .handle_worker(WorkerToProxy::ReconnectMemoryForgotten(request))
+            .await;
+        assert!(result.await.unwrap());
     }
 
     #[tokio::test]
@@ -999,7 +1112,10 @@ mod tests {
             .expect("second bot movement should queue");
         let (committed, receiver) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::WorldTransition { committed })
+            .handle(SessionMessage::WorldTransition {
+                hold_for_server: false,
+                committed,
+            })
             .await;
         let (fenced_epoch, fenced_world_generation) =
             receiver.await.expect("world movement fence should commit");
@@ -1009,7 +1125,7 @@ mod tests {
                 .is_current(actor.state.ownership.snapshot(), fenced_world_generation)
         );
         let current_owner = actor.state.ownership.snapshot();
-        let stale_world_dispatch = GameplayDispatch::BotMovement {
+        let stale_world_dispatch = GameplayDispatch::BotAction {
             command: GameplayCommand::StopMovement,
             generation: current_owner.generation,
             movement_epoch: current_owner.movement_epoch,
@@ -1017,6 +1133,108 @@ mod tests {
             world_generation: 1,
         };
         assert!(!stale_world_dispatch.is_current(current_owner, fenced_world_generation));
+    }
+
+    #[tokio::test]
+    async fn official_transfer_holds_worker_actions_until_authoritative_arrival() {
+        use wow_domain::{
+            ActionId, PlanOrigin, SendableAction, TaskId, ValidatedAction, ValidityStamp,
+        };
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(16);
+        let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+        let worker = WorkerGeneration::ZERO;
+        let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(worker));
+        state.ownership.player_attached_bot_on();
+        let mut actor = ConfiguredSessionActor {
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed: tokio::sync::watch::channel(false).0,
+            ownership_state: tokio::sync::watch::channel(
+                crate::ownership::AccountOwnership::default().snapshot(),
+            )
+            .0,
+            movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            world_generation: 1,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let action = |id, owner: crate::ownership::OwnershipSnapshot| {
+            SessionMessage::Worker(WorkerToProxy::Action(SendableAction::from_validated(
+                ValidatedAction {
+                    id: ActionId(id),
+                    task: TaskId(1),
+                    origin: PlanOrigin::SystemPolicy,
+                    stamp: ValidityStamp {
+                        worker,
+                        ownership: owner.generation,
+                        movement: owner.movement_epoch,
+                        ..ValidityStamp::default()
+                    },
+                    command: GameplayCommand::Cast {
+                        spell: 7,
+                        target: None,
+                    },
+                },
+            )))
+        };
+        let before = actor.state.ownership.snapshot();
+        actor.handle(action(1, before)).await;
+        let queued = upstream_rx.try_recv().expect("an ordinary cast was queued");
+        let _ = worker_rx.try_recv();
+
+        let (committed, receiver) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::WorldTransition {
+                hold_for_server: true,
+                committed,
+            })
+            .await;
+        let (_, generation) = receiver.await.unwrap();
+        let after = actor.state.ownership.snapshot();
+        assert!(!queued.is_current(after, generation));
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
+        ));
+        actor.handle(action(2, after)).await;
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(ProxyToWorker::ActionResult {
+                result: ActionTransportResult::Rejected { .. },
+                ..
+            })
+        ));
+        actor
+            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+                movement: MovementId(1),
+                epoch: after.movement_epoch,
+                destination: Vec3::new(1.0, 2.0, 3.0),
+            }))
+            .await;
+        assert!(upstream_rx.try_recv().is_err());
+        actor.handle(SessionMessage::WorldTransferReady).await;
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(ProxyToWorker::OwnershipChanged(owner)) if owner.bot_allowed
+        ));
+        actor.handle(action(3, before)).await;
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "old worker action after arrival"
+        );
+        actor.handle(action(4, after)).await;
+        assert!(
+            upstream_rx
+                .try_recv()
+                .unwrap()
+                .is_current(after, generation)
+        );
     }
 
     #[tokio::test]

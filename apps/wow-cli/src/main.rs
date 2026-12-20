@@ -372,6 +372,15 @@ fn restoration_snapshot_view(snap: &Value, group: &str, op: &str) -> Option<Valu
                         .map(|count| (key.to_owned(), json!(count)))
                 })
                 .collect::<serde_json::Map<_, _>>();
+            if memory["reconnect_scope"] == "same_worker_same_character"
+                && let Some(count) = memory["death_risk_count"].as_u64()
+            {
+                summary.insert(
+                    "reconnect_scope".into(),
+                    json!("same_worker_same_character"),
+                );
+                summary.insert("death_risk_count".into(), json!(count));
+            }
             if summary.is_empty() {
                 return Some(Value::Null);
             }

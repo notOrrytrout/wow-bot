@@ -14,7 +14,7 @@ pub(super) struct PendingDebugAction {
     sent_unix_ms: u64,
     stamp: ValidityStamp,
     player: EntityId,
-    spell: u32,
+    spell: Option<u32>,
     arrival: Option<WorldPosition>,
     observations: CastObservations,
     action_id: ActionId,
@@ -30,7 +30,7 @@ struct AwaitingStop {
 
 struct PreparedDebugAction {
     command: GameplayCommand,
-    spell: u32,
+    spell: Option<u32>,
     arrival: Option<WorldPosition>,
 }
 
@@ -95,7 +95,10 @@ impl LaneEngine {
         let action = ProposedAction {
             id,
             task,
-            origin: PlanOrigin::Llm,
+            origin: match command {
+                GameplayCommand::PetFollow { .. } | GameplayCommand::Fish => PlanOrigin::Operator,
+                _ => PlanOrigin::Llm,
+            },
             stamp: self.state.stamp(),
             command,
         };
@@ -258,12 +261,35 @@ impl LaneEngine {
             return Err("dismount_required");
         }
         let (command, spell, arrival) = match *action {
+            DebugGameplayAction::Fish => {
+                if self.fishing.waiting_for_bobber() {
+                    return Err("fishing_attempt_already_active");
+                }
+                (
+                    GameplayCommand::Fish,
+                    Some(wow_domain::fishing::SPELL_ID),
+                    None,
+                )
+            }
+            DebugGameplayAction::PetFollow { pet } if pet != EntityId(0) => {
+                let snapshot = Snapshot::from_state(state);
+                if !state
+                    .entities
+                    .0
+                    .get(&player)
+                    .is_some_and(|entity| entity.in_combat() == Some(false))
+                    || !wow_policy::combat::engagement::attackers(&snapshot).is_empty()
+                {
+                    return Err("pet_follow_requires_confirmed_calm");
+                }
+                (GameplayCommand::PetFollow { pet }, None, None)
+            }
             DebugGameplayAction::CastSelf { spell } if spell != 0 => (
                 GameplayCommand::Cast {
                     spell,
                     target: Some(player),
                 },
-                spell,
+                Some(spell),
                 None,
             ),
             DebugGameplayAction::UseBackpackItem {
@@ -310,18 +336,19 @@ impl LaneEngine {
                         target: None,
                         cast_count: 0,
                     },
-                    channel_spell,
+                    Some(channel_spell),
                     Some(arrival),
                 )
             }
             _ => return Err("invalid_action"),
         };
-        if state
-            .capabilities
-            .spell_cooldowns
-            .get(&spell)
-            .is_some_and(|end| *end > now)
-        {
+        if spell.is_some_and(|spell| {
+            state
+                .capabilities
+                .spell_cooldowns
+                .get(&spell)
+                .is_some_and(|end| *end > now)
+        }) {
             return Err("spell_cooldown_active");
         }
         Ok(PreparedDebugAction {
@@ -385,8 +412,17 @@ impl LaneEngine {
                 false,
             );
             self.pending_debug = Some(pending);
-        } else if action == pending.action_id && !accepted {
+        } else if action != pending.action_id {
+            self.pending_debug = Some(pending);
+        } else if !accepted {
             self.debug_status(pending.id, "transport_rejected", "action_rejected", true);
+        } else if pending.spell.is_none() {
+            self.debug_status(
+                pending.id,
+                "transport_accepted",
+                "command_routed_no_gameplay_effect_confirmed",
+                true,
+            );
         } else {
             self.pending_debug = Some(pending);
         }
@@ -436,7 +472,7 @@ impl LaneEngine {
         let id = action.id;
         let (status, reason, terminal) = match observation {
             ProtocolObservation::CastFailed { spell, target, .. }
-                if *spell == action.spell
+                if Some(*spell) == action.spell
                     && target.is_none_or(|target| target == action.player) =>
             {
                 ("cast_failed_observed", "matching_cast_failure", true)
@@ -447,7 +483,7 @@ impl LaneEngine {
                 started_at_ms,
                 ..
             } if *caster == action.player
-                && *spell == action.spell
+                && Some(*spell) == action.spell
                 && *started_at_ms >= action.sent_unix_ms =>
             {
                 action.observations.started = true;
@@ -458,13 +494,14 @@ impl LaneEngine {
                 ("cast_started_observed", "matching_cast_start", false)
             }
             ProtocolObservation::CastFinished { caster, spell }
-                if *caster == action.player && *spell == action.spell =>
+                if *caster == action.player && Some(*spell) == action.spell =>
             {
                 action.observations.go_at.get_or_insert_with(Instant::now);
                 ("spell_go_observed", "matching_spell_go", false)
             }
             ProtocolObservation::CastUpdated { caster, ends_at_ms }
                 if *caster == action.player
+                    && action.spell.is_some()
                     && (action.observations.started || action.observations.go_at.is_some()) =>
             {
                 action.observations.updated = true;
@@ -579,6 +616,141 @@ mod tests {
             expected_run_id: "synthetic-test".into(),
             expected_worker: WorkerGeneration(3),
             action,
+        }
+    }
+
+    #[test]
+    fn pet_follow_debug_uses_the_current_owned_pet_and_confirms_only_transport() {
+        use wow_state::entities::EntityKind;
+
+        let (mut engine, mut output) = fixture(4, false);
+        let player = EntityId(1);
+        let pet = EntityId(2);
+        let state = &mut engine.state.authoritative;
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0);
+        state.pet.control_known = true;
+        state.pet.guid = Some(pet);
+        state.entities.0.insert(
+            pet,
+            EntityState {
+                id: pet,
+                kind: EntityKind::Unit,
+                summoned_by: Some(player),
+                health: Some((50, 50)),
+                position: Some(position(1, 2.0)),
+                ..Default::default()
+            },
+        );
+        engine.start_debug_action(request(
+            1,
+            DebugGameplayAction::PetFollow { pet: EntityId(3) },
+        ));
+        assert!(output.try_recv().is_err());
+        engine.start_debug_action(request(2, DebugGameplayAction::PetFollow { pet }));
+        let WorkerToProxy::Action(follow) = output.try_recv().unwrap() else {
+            panic!("missing typed pet follow");
+        };
+        assert_eq!(follow.command(), &GameplayCommand::PetFollow { pet });
+        assert!(engine.pending_debug.is_some());
+        engine.debug_transport_result(ActionId(999), true);
+        assert!(engine.pending_debug.is_some());
+        engine.debug_transport_result(follow.id(), true);
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn fishing_debug_requires_gather_permission_and_stops_at_the_cast() {
+        let (mut engine, mut output) = fixture(4, false);
+        let state = &mut engine.state.authoritative;
+        let p = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        p.unit_flags = Some(0);
+        p.mount_display_id = Some(0);
+        p.shapeshift_form = Some(0);
+        state.capabilities.can_fish = true;
+        state
+            .capabilities
+            .spells
+            .insert(wow_domain::fishing::SPELL_ID);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 6256);
+        state.inventory.item_metadata.insert(
+            6256,
+            ItemTemplateMetadata {
+                item_class: 2,
+                subclass: 20,
+                ..Default::default()
+            },
+        );
+
+        engine
+            .state
+            .mission
+            .permissions
+            .remove(PermissionSet::GATHER);
+        engine.start_debug_action(request(1, DebugGameplayAction::Fish));
+        assert!(output.try_recv().is_err());
+        engine
+            .state
+            .mission
+            .permissions
+            .insert(PermissionSet::GATHER);
+        engine.start_debug_action(request(2, DebugGameplayAction::Fish));
+        let WorkerToProxy::Action(cast) = output.try_recv().unwrap() else {
+            panic!("missing typed fish cast");
+        };
+        assert_eq!(cast.command(), &GameplayCommand::Fish);
+        engine.debug_transport_result(cast.id(), true);
+        assert!(engine.pending_debug.is_some(), "an ack isn't a cast result");
+        assert!(!engine.fishing.waiting_for_bobber());
+        engine.observe_debug_action(&ProtocolObservation::CastFailed {
+            spell: wow_domain::fishing::SPELL_ID,
+            reason: 1,
+            target: None,
+        });
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn urgent_direct_threat_cancels_a_debug_action_waiting_behind_stop() {
+        use wow_state::entities::EntityKind;
+
+        let (mut engine, mut output) = fixture(4, true);
+        engine.start_debug_action(request(1, DebugGameplayAction::CastSelf { spell: 7 }));
+        let WorkerToProxy::Action(stop) = output.try_recv().unwrap() else {
+            panic!("missing stop");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(engine.pending_debug.is_some());
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: EntityState {
+                        id: EntityId(9),
+                        entry: 1123,
+                        kind: EntityKind::Unit,
+                        hostile: true,
+                        target: Some(EntityId(1)),
+                        health: Some((100, 100)),
+                        position: Some(position(1, 2.0)),
+                        ..Default::default()
+                    },
+                },
+            ))
+            .await;
+        assert!(engine.pending_debug.is_none());
+        engine.debug_transport_result(stop.id(), true);
+        while let Ok(message) = output.try_recv() {
+            if let WorkerToProxy::Action(action) = message {
+                assert_ne!(
+                    action.command(),
+                    &GameplayCommand::Cast {
+                        spell: 7,
+                        target: Some(EntityId(1))
+                    }
+                );
+            }
         }
     }
 
