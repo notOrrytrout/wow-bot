@@ -48,6 +48,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.battleground = Default::default();
     state.transport = Default::default();
     state.control = Default::default();
+    state.life = Default::default();
     state.pet = Default::default();
     state.trainer = Default::default();
     state.active_casts.clear();
@@ -256,8 +257,10 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
         }
         ProtocolObservation::CorpseLocation { position } => {
-            state.life.corpse = position;
-            state.life.recovery_generation = state.life.recovery_generation.wrapping_add(1);
+            if state.life.corpse != position {
+                state.life.corpse = position;
+                state.life.recovery_generation = state.life.recovery_generation.wrapping_add(1);
+            }
             delta.changed.push("life".into());
         }
         ProtocolObservation::CorpseReclaimDelay { ready_at_ms } => {
@@ -274,6 +277,19 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     .and_then(|old| old.level)
                     .zip(entity.level)
                     .is_some_and(|(old, new)| new > old);
+            if state.session.character_guid == Some(entity_id.0)
+                && entity.is_dead()
+                && state
+                    .entities
+                    .0
+                    .get(&entity_id)
+                    .is_some_and(|old| !old.is_dead())
+            {
+                state.life.corpse = None;
+                state.life.recovery_generation = state.life.recovery_generation.wrapping_add(1);
+                state.active_casts.remove(&entity_id);
+                delta.changed.push("life".into());
+            }
             state.entities.0.insert(entity_id, entity);
             if player_leveled {
                 state.trainer = Default::default();
@@ -1901,4 +1917,37 @@ mod tests {
         assert_eq!(state.capabilities.specialization_tree, None);
         assert_eq!(state.capabilities.active_glyph_properties, None);
     }
+}
+
+#[test]
+fn repeated_corpse_does_not_reset_attempts_and_next_death_retires_it() {
+    let mut state = AuthoritativeState::default();
+    state.session.character_guid = Some(1);
+    let mut player = crate::entities::EntityState {
+        id: EntityId(1),
+        health: Some((10, 10)),
+        ..Default::default()
+    };
+    reduce(
+        &mut state,
+        ProtocolObservation::EntityUpsert {
+            entity: player.clone(),
+        },
+    );
+    for _ in 0..2 {
+        reduce(
+            &mut state,
+            ProtocolObservation::CorpseLocation {
+                position: Some(Default::default()),
+            },
+        );
+    }
+    assert_eq!(state.life.recovery_generation, 1);
+    player.mark_dead();
+    reduce(
+        &mut state,
+        ProtocolObservation::EntityUpsert { entity: player },
+    );
+    assert!(state.life.corpse.is_none());
+    assert_eq!(state.life.recovery_generation, 2);
 }

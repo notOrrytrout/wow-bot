@@ -71,13 +71,17 @@ fn is_attacking_protected_guid(
 }
 
 pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
+    attackers(snapshot).into_iter().next()
+}
+
+pub fn attackers(snapshot: &Snapshot) -> Vec<EntityId> {
     let protected = protected_guids(snapshot);
     let player_position = snapshot
         .state
         .control
         .active_position(snapshot.state.position.player)
         .map(|p| p.point);
-    snapshot
+    let mut threats: Vec<_> = snapshot
         .state
         .entities
         .0
@@ -86,22 +90,21 @@ pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
             is_on_active_map(snapshot, attacker)
                 && is_attacking_protected_guid(attacker, &protected)
         })
-        .min_by(|(a_id, a), (b_id, b)| {
-            let distance = |entity: &wow_state::entities::EntityState| match (
-                player_position,
-                entity.position,
-            ) {
+        .collect();
+    threats.sort_by(|(a_id, a), (b_id, b)| {
+        let distance =
+            |entity: &wow_state::entities::EntityState| match (player_position, entity.position) {
                 (Some(player), Some(position)) => player.distance(position.point),
                 _ => f32::INFINITY,
             };
-            let player = snapshot.state.session.character_guid.map(EntityId);
-            let direct = |unit: &wow_state::entities::EntityState| unit.target == player;
-            direct(b)
-                .cmp(&direct(a))
-                .then_with(|| distance(a).total_cmp(&distance(b)))
-                .then_with(|| a_id.cmp(b_id))
-        })
-        .map(|(id, _)| *id)
+        let player = snapshot.state.session.character_guid.map(EntityId);
+        let direct = |unit: &wow_state::entities::EntityState| unit.target == player;
+        direct(b)
+            .cmp(&direct(a))
+            .then_with(|| distance(a).total_cmp(&distance(b)))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    threats.into_iter().map(|(id, _)| *id).collect()
 }
 
 #[cfg(test)]

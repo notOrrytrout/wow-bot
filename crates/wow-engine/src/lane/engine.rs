@@ -1,3 +1,4 @@
+mod survival;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
 use std::{
@@ -199,6 +200,8 @@ enum MovementPurpose {
     SearchArea,
     ApproachGroundedTarget,
     SurvivalApproach,
+    Escape,
+    CorpseRun,
     RepairVendor,
     ClassTrainer,
     ProfessionTrainer,
@@ -530,6 +533,7 @@ pub struct LaneEngine {
     group_loot_votes_sent: std::collections::BTreeSet<EntityId>,
     last_recovery_action: Option<Instant>,
     last_logged_player_life_status: Option<PlayerLifeStatus>,
+    safety: survival::Safety,
     corpse_reclaim_attempts: u8,
     corpse_recovery_generation: u64,
     last_survival_action: Option<(EntityId, Instant)>,
@@ -637,6 +641,7 @@ impl LaneEngine {
             group_loot_votes_sent: std::collections::BTreeSet::new(),
             last_recovery_action: None,
             last_logged_player_life_status: None,
+            safety: Default::default(),
             corpse_reclaim_attempts: 0,
             corpse_recovery_generation,
             last_survival_action: None,
@@ -924,7 +929,9 @@ impl LaneEngine {
                 "cooldowns":caps.spell_cooldowns.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
                 "buffs":id.map(|i|state.auras.spells(i).into_iter().take(COLLECTION_LIMIT).collect::<Vec<_>>()),
                 "collection_limit":COLLECTION_LIMIT},
-            "combat":{"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
+            "death":self.death_status(),
+            "survival":self.safety.status(),
+            "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
             "quest":{"active":state.quests.active.iter().take(COLLECTION_LIMIT).map(|(quest,progress)|json!({
                 "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
             })).collect::<Vec<_>>(),"available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
@@ -1139,23 +1146,21 @@ impl LaneEngine {
                         ) {
                             self.pending_quest_action = None;
                         }
-                        if self
-                            .post_combat_loot
-                            .as_ref()
-                            .is_some_and(|(pending, _, _)| pending == target)
-                            && *error == Some(LOOT_ERROR_MASTER_INV_FULL)
+                        let (attempts, retry_after) = self.loot_retry_after[target];
+                        if retry_after.is_none()
+                            && self
+                                .post_combat_loot
+                                .as_ref()
+                                .is_some_and(|(pending, _, _)| pending == target)
                         {
                             self.post_combat_loot = None;
                         }
-                        if *error == Some(LOOT_ERROR_MASTER_INV_FULL) {
+                        if full_bag {
                             tracing::warn!(lane=?self.state.lane, ?target, loot_type, ?error, "loot was rejected because the inventory is full");
+                        } else if let Some(deadline) = retry_after {
+                            tracing::warn!(lane=?self.state.lane, ?target, loot_type, ?error, attempts, ?deadline, "loot request rejected; target will retry after a delay");
                         } else {
-                            let (attempts, retry_after) = self
-                                .loot_retry_after
-                                .get(target)
-                                .copied()
-                                .unwrap_or_default();
-                            tracing::warn!(lane=?self.state.lane, ?target, loot_type, ?error, attempts, ?retry_after, "loot request rejected; target will retry after a delay");
+                            tracing::warn!(lane=?self.state.lane, ?target, loot_type, ?error, attempts, "loot retry limit reached, skipping corpse");
                         }
                     }
                     ProtocolObservation::LootOpened {
@@ -1178,6 +1183,8 @@ impl LaneEngine {
                     }
                     ProtocolObservation::EntityRemoved { entity } => {
                         self.loot_retry_after.remove(entity);
+                        self.los_attempts.remove(entity);
+                        self.los_blocked.remove(entity);
                         self.looted_corpses.remove(entity);
                     }
                     _ => {}
@@ -1242,6 +1249,15 @@ impl LaneEngine {
                                 let attempts = self.los_attempts.entry(*target).or_default();
                                 *attempts = attempts.saturating_add(1);
                                 tracing::info!(lane=?self.state.lane, spell, ?target, attempts=*attempts, "authoritative line-of-sight failure armed shared reposition recovery");
+                                if *attempts >= 4 {
+                                    self.defer_combat_target(*target);
+                                    self.los_attempts.remove(target);
+                                    self.los_blocked.remove(target);
+                                    tracing::warn!(
+                                        ?target,
+                                        "repeated line-of-sight failures, deferring quest target"
+                                    );
+                                }
                             }
                             97 => {
                                 let attempts = self
@@ -1749,6 +1765,13 @@ impl LaneEngine {
         }
         let life_status = self.player_life_status();
         if self.last_logged_player_life_status != Some(life_status) {
+            self.safety
+                .transition(life_status, self.last_logged_player_life_status);
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "death_transition",
+                self.death_status(),
+            );
             match life_status {
                 PlayerLifeStatus::Dead => {
                     tracing::warn!(lane=?self.state.lane, "player death detected from authoritative health");
@@ -1777,7 +1800,10 @@ impl LaneEngine {
         if self.tick_active_player_recovery(&snapshot, Instant::now()) {
             return true;
         }
-        if let Some(attacker) = wow_policy::combat::engagement::survival_attacker(&snapshot) {
+        if self.tick_safety(&snapshot).await {
+            return true;
+        }
+        if let Some(attacker) = self.safety.encounter.attackers.first().map(|a| a.id) {
             if self
                 .pending_dismount
                 .as_ref()
@@ -2906,6 +2932,7 @@ impl LaneEngine {
         let generation = self.state.authoritative.life.recovery_generation;
         if generation != self.corpse_recovery_generation {
             self.corpse_recovery_generation = generation;
+            self.safety.reset_route();
             self.corpse_reclaim_attempts = 0;
         }
         let now = Instant::now();
@@ -2918,6 +2945,17 @@ impl LaneEngine {
         self.last_recovery_action = Some(now);
         self.pending_quest_action = None;
         self.post_combat_loot = None;
+        if self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|m| m.purpose == MovementPurpose::CorpseRun)
+        {
+            if self.player_life_status() == PlayerLifeStatus::Ghost
+                && self.safety.corpse_target == self.state.authoritative.life.corpse
+            {
+                return true;
+            }
+        }
         if self
             .stop_active_movement_for_handoff("death recovery took control")
             .await
@@ -2943,60 +2981,48 @@ impl LaneEngine {
             self.waiting("death recovery waiting for authoritative position".into());
             return true;
         };
-        let wall = Millis::wall_clock_now().0;
+        if self.player_life_status() != PlayerLifeStatus::Ghost {
+            if self.safety.release_due(now) {
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "death_release",
+                    self.death_status(),
+                );
+                return self.propose_recovery(GameplayCommand::ReleaseSpirit).await;
+            }
+            self.waiting("waiting for server ghost confirmation".into());
+            return true;
+        }
         let Some(corpse) = self.state.authoritative.life.corpse else {
-            tracing::info!(lane=?self.state.lane,"death recovery releasing spirit and querying corpse");
-            let _ = self.propose_recovery(GameplayCommand::ReleaseSpirit).await;
-            return self.propose_recovery(GameplayCommand::QueryCorpse).await;
+            if self.safety.query_due(now) {
+                return self.propose_recovery(GameplayCommand::QueryCorpse).await;
+            }
+            return true;
         };
         if !corpse_route_map_matches(player_pos, corpse) {
-            self.waiting(format!("death recovery has no observed entrance route from map {} to corpse map {}; waiting for a grounded map transition",player_pos.map,corpse.map));
+            self.waiting("waiting for a confirmed corpse map transition".into());
             return true;
         }
-        let Some(distance) = Yards::between(player_pos.point, corpse.point) else {
-            self.waiting("death recovery waiting for valid corpse and player positions".into());
+        if !self.safety.settled(now) {
             return true;
-        };
-        if distance.0 > 4.5 {
-            let mode = wow_navigation::LocomotionMode::from_server_flags(
-                self.state.authoritative.control.mover.is_some(),
-                self.state.authoritative.control.movement_flags,
-            );
-            let Some(controller) = self.movement_controller.as_ref() else {
-                self.waiting("death recovery requires navigation controller".into());
-                return true;
-            };
-            match controller.next_step_with_3d_arrival(player_pos, corpse.point, 4.0, mode, true) {
-                Ok(Some(step)) => {
-                    tracing::info!(lane=?self.state.lane,remaining=step.remaining,"death recovery moving ghost toward corpse");
-                    return self
-                        .propose_recovery(GameplayCommand::MoveTo(step.next))
-                        .await;
-                }
-                Ok(None) => {
-                    self.waiting("death recovery waiting for an in-range corpse position".into());
-                    return true;
-                }
-                Err(error) => {
-                    self.waiting(format!("death recovery navigation failed: {error:?}"));
-                    return true;
-                }
-            }
         }
-        if wall < self.state.authoritative.life.reclaim_ready_at_ms {
+        if !self.safe_reclaim_position(player_guid, player_pos, corpse) {
+            self.route_to_corpse(player_guid, player_pos, corpse);
+            return true;
+        }
+        if Millis::wall_clock_now().0 < self.state.authoritative.life.reclaim_ready_at_ms {
             self.waiting("death recovery waiting for corpse reclaim timer".into());
-            return true;
-        }
-        if !corpse_reclaim_is_safe(&self.state.authoritative.entities.0, player_guid, corpse) {
-            self.waiting(
-                "death recovery waiting for nearby hostiles to leave corpse reclaim area".into(),
-            );
             return true;
         }
         if !corpse_reclaim_attempt_allowed(self.corpse_reclaim_attempts) {
             self.waiting("death recovery stopped after bounded corpse reclaim attempts; waiting for new corpse state or resurrection".into());
             return true;
         }
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "death_reclaim",
+            self.death_status(),
+        );
         tracing::info!(lane=?self.state.lane,?player_guid,"death recovery reclaiming corpse");
         let running = self
             .propose_recovery(GameplayCommand::ReclaimCorpse {
@@ -4496,6 +4522,20 @@ impl LaneEngine {
         if self.pending_debug.is_some() {
             return true;
         }
+        if let Some(active) = self.pending_movement.as_ref() {
+            let life = self.player_life_status();
+            let stale = if active.purpose == MovementPurpose::CorpseRun {
+                life != PlayerLifeStatus::Ghost
+                    || self.safety.corpse_target != self.state.authoritative.life.corpse
+            } else {
+                life.requires_recovery()
+            };
+            if stale {
+                self.stop_active_movement_for_handoff("life state changed")
+                    .await;
+                return true;
+            }
+        }
         let Some(mut movement) = self.pending_movement.take() else {
             return true;
         };
@@ -5042,6 +5082,7 @@ impl LaneEngine {
             let cancellation = crate::runtime::CancellationToken::new();
             let worker_token = cancellation.clone();
             let worker_controller = controller.clone();
+            let escape = movement.purpose == MovementPurpose::Escape;
             let route_start = player;
             let mut route_destinations = vec![movement.destination.point];
             route_destinations.extend(movement.alternate_destinations.iter().copied());
@@ -5071,6 +5112,22 @@ impl LaneEngine {
                 let _permit = route_planning_permit;
                 let mut last_error = None;
                 for destination in route_destinations {
+                    if worker_token.is_cancelled() {
+                        return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
+                    }
+                    let destination = if escape {
+                        match worker_controller.project_grounded_waypoint(WorldPosition {
+                            point: destination,
+                            ..route_start
+                        }) {
+                            Ok(projected) if (projected.point.z - destination.z).abs() <= 5. => {
+                                projected.point
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        destination
+                    };
                     let (result, timings) = wow_navigation::measure_route(|| {
                         worker_controller.plan_route_cancellable_with_straightness(
                             route_start,
@@ -5083,6 +5140,17 @@ impl LaneEngine {
                         logger.record(DiagnosticStream::Navigation,lane,"movement_route_profile",serde_json::json!({"movement_id":movement_id,"timings":timings,"success":result.is_ok()}));
                     }
                     match result {
+                        Ok(plan)
+                            if escape
+                                && plan
+                                    .points()
+                                    .windows(2)
+                                    .map(|p| p[0].distance(p[1]))
+                                    .sum::<f32>()
+                                    > 60. =>
+                        {
+                            continue;
+                        }
                         Ok(plan) => return Ok((destination, plan)),
                         Err(error) => last_error = Some(error),
                     }
@@ -5212,7 +5280,7 @@ impl LaneEngine {
         };
         movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
-        let survival = movement.purpose == MovementPurpose::SurvivalApproach;
+        let survival = movement.purpose.recovery();
         self.pending_movement = Some(movement);
         let running = if survival {
             self.propose_recovery(GameplayCommand::MoveTo(next)).await
@@ -5252,13 +5320,18 @@ impl LaneEngine {
     }
 
     async fn stop_owned_movement(&mut self, purpose: MovementPurpose) {
-        if purpose == MovementPurpose::SurvivalApproach {
+        if purpose.recovery() {
             let _ = self.propose_recovery(GameplayCommand::StopMovement).await;
         } else {
             let _ = self
                 .propose_command(GameplayCommand::StopMovement, false)
                 .await;
         }
+    }
+
+    fn defer_combat_target(&mut self, target: EntityId) {
+        self.combat_target_retry_after
+            .insert(target, Instant::now() + Duration::from_secs(30));
     }
 
     fn record_unreachable_combat_approach(
@@ -5277,8 +5350,7 @@ impl LaneEngine {
         else {
             return false;
         };
-        self.combat_target_retry_after
-            .insert(target, Instant::now() + Duration::from_secs(30));
+        self.defer_combat_target(target);
         tracing::warn!(
             lane=?self.state.lane,
             ?target,
@@ -7860,6 +7932,7 @@ impl LaneEngine {
         self.last_maintenance_status = None;
         self.post_combat_loot = None;
         self.last_recovery_action = None;
+        self.safety = Default::default();
         self.last_logged_player_life_status = None;
         self.last_survival_action = None;
     }
@@ -10647,6 +10720,56 @@ mod tests {
             panic!("the retained post-combat corpse must receive a loot request");
         };
         assert_eq!(loot.command(), &GameplayCommand::Loot(target));
+    }
+
+    #[tokio::test]
+    async fn repeated_blocked_casts_defer_quest_target() {
+        let (mut engine, _rx) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let target = EntityId(77);
+        for n in 1..=4 {
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(ProtocolObservation::CastFailed {
+                        target: Some(target),
+                        spell: 686,
+                        reason: 47,
+                    }))
+                    .await
+            );
+            assert_eq!(
+                engine.combat_target_retry_after.contains_key(&target),
+                n == 4
+            );
+        }
+        assert!(!engine.los_blocked.contains(&target));
+    }
+
+    #[tokio::test]
+    async fn third_loot_rejection_releases_quest_work() {
+        let (mut engine, _rx) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let target = EntityId(77);
+        engine.post_combat_loot = Some((target, Instant::now(), None));
+        for attempt in 1..=3 {
+            engine.pending_quest_action = Some(PendingQuestAction::CorpseLoot {
+                target,
+                baseline_generation: 0,
+                started: Instant::now(),
+            });
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::LootRejected {
+                            target,
+                            loot_type: 0,
+                            error: None,
+                        }
+                    ))
+                    .await
+            );
+            assert!(engine.pending_quest_action.is_none());
+            assert_eq!(engine.post_combat_loot.is_some(), attempt < 3);
+        }
+        assert_eq!(engine.loot_retry_after[&target], (3, None));
     }
 
     #[tokio::test]

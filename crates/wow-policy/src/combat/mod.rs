@@ -7,3 +7,4 @@ pub mod pets;
 pub mod readiness;
 pub mod selector;
 pub mod spells;
+pub mod survival;
