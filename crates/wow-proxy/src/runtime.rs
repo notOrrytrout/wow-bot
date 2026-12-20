@@ -2489,6 +2489,11 @@ async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime
                 tracing::info!(account=%account.config.account_name, connected_for_ms=connected_for.as_millis(), retry_after_ms=retry.as_millis(), "headless autonomous session ended; reconnect scheduled")
             }
             Err(error) => {
+                if error.is::<crate::auth::login::AccountBanned>() {
+                    tracing::error!(lane=%account.config.lane,"server denied account access; automatic reconnection stopped");
+                    let _ = account.headless_enabled.send(false);
+                    return;
+                }
                 if is_missing_warden_client_image(&error) {
                     tracing::error!(
                         account=%account.config.account_name,

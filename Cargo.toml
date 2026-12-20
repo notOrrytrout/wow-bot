@@ -57,3 +57,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Keep long Detour searches inside the worker's planning budget during local runs.
+[profile.dev.package.wow-navigation]
+opt-level = 3

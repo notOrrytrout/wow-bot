@@ -216,8 +216,13 @@ impl NavigationData {
         points: &[[f32; 3]],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Option<super::surface::RouteSurface>>> {
-        self.route_surfaces_bounded_cancellable(map_id, points, None, is_cancelled)
-            .map(|(surfaces, _complete)| surfaces)
+        crate::timing::measure(
+            |t| &mut t.surface_projection_us,
+            || {
+                self.route_surfaces_bounded_cancellable(map_id, points, None, is_cancelled)
+                    .map(|(surfaces, _complete)| surfaces)
+            },
+        )
     }
 
     /// Attach route surfaces without allowing optional floor metadata to hold a

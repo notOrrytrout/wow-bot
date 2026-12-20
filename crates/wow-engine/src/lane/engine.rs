@@ -33,6 +33,8 @@ struct PendingMovement {
     resume_origin: PlanOrigin,
     work: QuestWorkRuntime,
     last_step: Option<Instant>,
+    awaiting_progress: bool,
+    operation_budget: Duration,
     purpose: MovementPurpose,
     started_at: Instant,
     last_progress_at: Instant,
@@ -4250,6 +4252,8 @@ impl LaneEngine {
             resume_origin,
             work,
             last_step: None,
+            awaiting_progress: false,
+            operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
             started_at: now,
             last_progress_at: now,
@@ -4721,14 +4725,19 @@ impl LaneEngine {
             }
         };
 
+        // A pending plan cannot produce displacement. Its own deadline applies.
         let movement_failure = movement_failure(
             movement.started_at.elapsed(),
-            movement.last_progress_at.elapsed(),
+            movement.operation_budget,
+            (movement.awaiting_progress
+                && self.route_job.is_none()
+                && distance > movement.acceptable_range)
+                .then(|| movement.last_progress_at.elapsed()),
         );
         if movement_failure == Some(MovementFailure::TimedOut) {
             tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, key=?movement.work.key, ?locomotion, remaining=distance, "movement operation timed out");
             self.stop_owned_movement(movement.purpose).await;
-            self.current_work = None;
+            self.release_failed_route(&movement);
             self.waiting(format!(
                 "movement for {:?} timed out; waiting for authoritative state before retry",
                 movement.work.key
@@ -4749,14 +4758,13 @@ impl LaneEngine {
                 serde_json::json!({
                     "work_id": movement.work.id.0,
                     "movement_id": movement.runtime.id.0,
-                    "movement_id": movement.runtime.id.0,
                     "source": movement.progress_source,
                     "revision": movement.progress_revision.map(StateRevision::get),
                     "reason": reason,
                 }),
             );
             self.stop_owned_movement(movement.purpose).await;
-            self.current_work = None;
+            self.release_failed_route(&movement);
             self.waiting(format!(
                 "movement for {:?} stalled; scheduler will re-ground before retry",
                 movement.work.key
@@ -4790,6 +4798,7 @@ impl LaneEngine {
             if mounted || !self.observed_travel_forms().is_empty() {
                 self.begin_travel_cleanup();
             }
+            self.diagnostic(DiagnosticStream::Navigation,"movement_arrived",serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"remaining":distance,"position":player,"destination":movement.destination}));
             self.record_search_arrival(&movement);
             self.stop_owned_movement(movement.purpose).await;
             // Keep the quest focus after reaching a search point. Reaching a
@@ -4832,7 +4841,10 @@ impl LaneEngine {
                 if !is_current {
                     job.cancellation.cancel();
                 }
-                if !job.deadline_exceeded && job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE {
+                if !job.deadline_exceeded
+                    && !job.task.is_finished()
+                    && job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE
+                {
                     job.deadline_exceeded = true;
                     job.cancellation.cancel();
                 }
@@ -4846,28 +4858,40 @@ impl LaneEngine {
                 let result = job.task.await;
                 let current_stamp = self.state.stamp();
                 let stamp = job.stamped.stamp;
-                let authority_matches = stamp.mission == current_stamp.mission
-                    && stamp.permission == current_stamp.permission
-                    && stamp.worker == current_stamp.worker
-                    && stamp.ownership == current_stamp.ownership
-                    && stamp.movement == current_stamp.movement;
-                let route_start_is_current = job.stamped.value.map == player.map
-                    && job.stamped.value.point.distance(player.point) <= 2.5;
                 let token_matches = job.token.movement == movement.runtime.id
                     && job.token.epoch == movement.runtime.epoch
                     && movement.runtime.epoch == self.state.movement_epoch;
-                if token_matches
-                    && authority_matches
-                    && route_start_is_current
-                    && !job.cancellation.is_cancelled()
+                let stale = if job.token.movement != movement.runtime.id {
+                    Some("MovementIdChanged")
+                } else if !token_matches || stamp.movement != current_stamp.movement {
+                    Some("MovementEpochChanged")
+                } else if stamp.mission != current_stamp.mission {
+                    Some("MissionRevisionChanged")
+                } else if stamp.permission != current_stamp.permission {
+                    Some("PermissionRevisionChanged")
+                } else if stamp.worker != current_stamp.worker {
+                    Some("WorkerGenerationChanged")
+                } else if stamp.ownership != current_stamp.ownership {
+                    Some("OwnershipGenerationChanged")
+                } else if job.stamped.value.map != player.map
+                    || !job.stamped.value.point.is_finite()
+                    || !player.point.is_finite()
+                    || job.stamped.value.point.distance(player.point) > 2.5
                 {
+                    Some("RouteStartPositionChanged")
+                } else if job.cancellation.is_cancelled() {
+                    Some("RouteCancelled")
+                } else {
+                    None
+                };
+                if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
                             movement.destination.point = destination;
                             movement.runtime.destination.point = destination;
                             movement.alternate_destinations.clear();
                             let points = plan.points().to_vec();
-                            let cost = points
+                            let cost: f32 = points
                                 .windows(2)
                                 .map(|pair| pair[0].distance(pair[1]))
                                 .sum();
@@ -4876,7 +4900,13 @@ impl LaneEngine {
                                 .runtime
                                 .replace_route(route, self.state.movement_epoch)
                             {
+                                let point_count = plan.points().len();
+                                let install_start = Instant::now();
                                 controller.install_route(plan, player.point);
+                                let installation_us = install_start.elapsed().as_micros();
+                                movement.operation_budget =
+                                    movement.operation_budget.max(route_budget(cost));
+                                movement.awaiting_progress = false;
                                 movement.route_failures = 0;
                                 self.diagnostic(
                                     DiagnosticStream::Navigation,
@@ -4884,7 +4914,7 @@ impl LaneEngine {
                                     serde_json::json!({
                                         "movement_id": movement.runtime.id.0,
                                         "epoch": movement.runtime.epoch.get(),
-                                        "source_revision": stamp.state.get(),
+                                        "source_revision": stamp.state.get(), "installation_us":installation_us,"route_yards":cost,"point_count":point_count,"operation_budget_ms":movement.operation_budget.as_millis(),
                                         "planning_ms": job.started_at.elapsed().as_millis(),
                                         "from": job.stamped.value,
                                         "destination": movement.destination,
@@ -4977,12 +5007,16 @@ impl LaneEngine {
                         serde_json::json!({
                             "movement_id": job.token.movement.0,
                             "epoch": job.token.epoch.get(),
-                            "reason": "movement_or_authority_changed",
+                            "reason": stale, "planning_ms":job.started_at.elapsed().as_millis(),
                         }),
                     );
                 }
             }
-            if self.route_job.is_some() {
+            // A completed job may have installed the route on this tick.
+            // Do not submit a duplicate job that outlives its movement.
+            if self.route_job.is_some()
+                || controller.route_is_ready(player.map, movement.destination.point)
+            {
                 self.pending_movement = Some(movement);
                 return true;
             }
@@ -5022,6 +5056,9 @@ impl LaneEngine {
                     "path_straightness": path_straightness,
                 }),
             );
+            let diagnostics = self.diagnostics.clone();
+            let lane = self.state.lane;
+            let movement_id = movement.runtime.id.0;
             let route_planning_permit = permit;
             let stamped = crate::runtime::Stamped {
                 stamp: self.state.stamp(),
@@ -5031,12 +5068,18 @@ impl LaneEngine {
                 let _permit = route_planning_permit;
                 let mut last_error = None;
                 for destination in route_destinations {
-                    match worker_controller.plan_route_cancellable_with_straightness(
-                        route_start,
-                        destination,
-                        path_straightness,
-                        &|| worker_token.is_cancelled(),
-                    ) {
+                    let (result, timings) = wow_navigation::measure_route(|| {
+                        worker_controller.plan_route_cancellable_with_straightness(
+                            route_start,
+                            destination,
+                            path_straightness,
+                            &|| worker_token.is_cancelled(),
+                        )
+                    });
+                    if let Some(logger) = &diagnostics {
+                        logger.record(DiagnosticStream::Navigation,lane,"movement_route_profile",serde_json::json!({"movement_id":movement_id,"timings":timings,"success":result.is_ok()}));
+                    }
+                    match result {
                         Ok(plan) => return Ok((destination, plan)),
                         Err(error) => last_error = Some(error),
                     }
@@ -5046,6 +5089,7 @@ impl LaneEngine {
                 }
                 Err(last_error.unwrap_or(wow_navigation::NavigationError::RoutePlanningCancelled))
             });
+            movement.awaiting_progress = false;
             self.route_job = Some(RoutePlanJob {
                 token: crate::movement::ReplanToken {
                     movement: movement.runtime.id,
@@ -5167,12 +5211,21 @@ impl LaneEngine {
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
         let survival = movement.purpose == MovementPurpose::SurvivalApproach;
         self.pending_movement = Some(movement);
-        if survival {
+        let running = if survival {
             self.propose_recovery(GameplayCommand::MoveTo(next)).await
         } else {
             self.propose_command(GameplayCommand::MoveTo(next), false)
                 .await
+        };
+        if running
+            && self.last_dispatch == DispatchOutcome::Sent
+            && let Some(active) = self.pending_movement.as_mut()
+            && !active.awaiting_progress
+        {
+            active.awaiting_progress = true;
+            active.last_progress_at = Instant::now();
         }
+        running
     }
 
     fn release_failed_route(&mut self, movement: &PendingMovement) {
@@ -6264,6 +6317,7 @@ impl LaneEngine {
             let now = Instant::now();
             let waypoint =
                 quest_start_search_point_key(movement.destination.map, movement.destination.point);
+            self.diagnostic(DiagnosticStream::Navigation,"quest_waypoint_deferred",serde_json::json!({"quest":key.0,"objective":key.1,"destination":movement.destination,"retry_ms":QUEST_WAYPOINT_RETRY_DELAY.as_millis()}));
             self.quest_waypoint_retry_after
                 .insert((key, waypoint), now + QUEST_WAYPOINT_RETRY_DELAY);
             self.search_retry_after
@@ -8082,13 +8136,22 @@ enum MovementFailure {
     Stalled,
 }
 
+// Allow for corners, walking and planning, without extending the deadline on every retry.
+fn route_budget(yards: f32) -> Duration {
+    Duration::from_secs_f32(
+        (yards / 3.5 + ROUTE_PLAN_DEADLINE.as_secs_f32())
+            .clamp(MOVEMENT_OPERATION_TIMEOUT.as_secs_f32(), 900.0),
+    )
+}
+
 fn movement_failure(
     movement_elapsed: Duration,
-    no_progress_elapsed: Duration,
+    budget: Duration,
+    no_progress_elapsed: Option<Duration>,
 ) -> Option<MovementFailure> {
-    if movement_elapsed >= MOVEMENT_OPERATION_TIMEOUT {
+    if movement_elapsed >= budget {
         Some(MovementFailure::TimedOut)
-    } else if no_progress_elapsed >= MOVEMENT_STALL_TIMEOUT {
+    } else if no_progress_elapsed.is_some_and(|elapsed| elapsed >= MOVEMENT_STALL_TIMEOUT) {
         Some(MovementFailure::Stalled)
     } else {
         None
@@ -12648,19 +12711,45 @@ mod tests {
     #[test]
     fn movement_failure_uses_bounded_stall_and_operation_limits() {
         assert_eq!(
-            movement_failure(Duration::from_secs(4), Duration::from_secs(4)),
+            movement_failure(Duration::from_secs(6), MOVEMENT_OPERATION_TIMEOUT, None),
             None
         );
         assert_eq!(
-            movement_failure(Duration::from_secs(5), MOVEMENT_STALL_TIMEOUT),
+            movement_failure(MOVEMENT_OPERATION_TIMEOUT, MOVEMENT_OPERATION_TIMEOUT, None),
+            Some(MovementFailure::TimedOut)
+        );
+        assert!(route_budget(1839.46) > Duration::from_secs(263));
+        assert_eq!(route_budget(1e8), Duration::from_secs(900));
+        assert_eq!(
+            movement_failure(
+                Duration::from_secs(4),
+                MOVEMENT_OPERATION_TIMEOUT,
+                Some(Duration::from_secs(4))
+            ),
+            None
+        );
+        assert_eq!(
+            movement_failure(
+                Duration::from_secs(5),
+                MOVEMENT_OPERATION_TIMEOUT,
+                Some(MOVEMENT_STALL_TIMEOUT)
+            ),
             Some(MovementFailure::Stalled)
         );
         assert_eq!(
-            movement_failure(MOVEMENT_OPERATION_TIMEOUT, Duration::from_secs(4)),
+            movement_failure(
+                MOVEMENT_OPERATION_TIMEOUT,
+                MOVEMENT_OPERATION_TIMEOUT,
+                Some(Duration::from_secs(4))
+            ),
             Some(MovementFailure::TimedOut)
         );
         assert_eq!(
-            movement_failure(MOVEMENT_OPERATION_TIMEOUT, MOVEMENT_STALL_TIMEOUT),
+            movement_failure(
+                MOVEMENT_OPERATION_TIMEOUT,
+                MOVEMENT_OPERATION_TIMEOUT,
+                Some(MOVEMENT_STALL_TIMEOUT)
+            ),
             Some(MovementFailure::TimedOut)
         );
     }

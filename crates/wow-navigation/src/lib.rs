@@ -8,6 +8,8 @@ pub mod risk;
 pub mod route;
 pub mod service;
 pub mod terrain;
+mod timing;
+pub use timing::measure_route;
 pub mod transports;
 pub mod vmap;
 pub use route::*;

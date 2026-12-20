@@ -275,15 +275,21 @@ fn route_between_loaded_polygons(
         );
         return Ok(route);
     }
-    let corridor = find_loaded_path_with_retry(
-        tiles,
-        graph,
-        start.0,
-        end.0,
-        max_visited,
-        tuning.long_route_max_visited_nodes,
-        cancelled,
+    let corridor = crate::timing::measure(
+        |t| &mut t.polygon_search_us,
+        || {
+            find_loaded_path_with_retry(
+                tiles,
+                graph,
+                start.0,
+                end.0,
+                max_visited,
+                tuning.long_route_max_visited_nodes,
+                cancelled,
+            )
+        },
     )?;
+    crate::timing::corridor(corridor.len());
     ensure_route_not_cancelled(cancelled)?;
     let route = corridor_surface_route(
         tiles,
@@ -674,7 +680,7 @@ pub(super) fn funnel_corridor_surface_route(
     }
     portals.push([end, end]);
 
-    let corners = string_pull(&portals);
+    let corners = crate::timing::measure(|t| &mut t.smoothing_us, || string_pull(&portals));
     if corners.len() < 2 {
         return Err(NavigationError::NoRoute {
             detail: "navigation corridor funnel produced no traversable segment".into(),
@@ -690,7 +696,7 @@ pub(super) fn funnel_corridor_surface_route(
     // against the original A* corridor below, so this cannot create an
     // ungrounded shortcut through geometry.
     let steering_points = if round_corners {
-        rounded_funnel_points(&corners)
+        crate::timing::measure(|t| &mut t.smoothing_us, || rounded_funnel_points(&corners))
     } else {
         corners.clone()
     };
@@ -897,7 +903,10 @@ pub(super) fn corridor_midpoint_surface_route(
     // angular. Round those interior midpoint corners, then accept the smoother
     // version only if every dense chord still resolves to the original A*
     // corridor. Any questionable corner keeps the exact conservative route.
-    let rounded = rounded_funnel_points(&steering_corners);
+    let rounded = crate::timing::measure(
+        |t| &mut t.smoothing_us,
+        || rounded_funnel_points(&steering_corners),
+    );
     if rounded.len() >= 2 {
         let spacing = sample_spacing.clamp(0.25, 0.5);
         let mut smoothed = Vec::new();
@@ -979,42 +988,49 @@ fn validate_corridor_order(
     corridor: &[PolygonRef],
     route: &[DetourPoint],
 ) -> Result<()> {
-    let mut cursor = 0;
-    let supports = |polygon: PolygonRef, point: DetourPoint| {
-        tiles[polygon.tile]
-            .closest_point_on_polygon(polygon.polygon, point)
-            .is_some_and(|surface| {
-                (surface.x - point.x).hypot(surface.z - point.z) <= 0.001
-                    && (surface.y - point.y).abs() <= 0.05
-            })
-    };
-    let first = *corridor.first().context("empty polygon corridor")?;
-    let start = *route.first().context("empty surface route")?;
-    if !supports(first, start) {
-        bail!("route starts on a different corridor surface");
-    }
-    for segment in route.windows(2) {
-        while !supports(corridor[cursor], segment[1]) {
-            let next = *corridor
-                .get(cursor + 1)
-                .context("route left its ordered corridor")?;
-            let edge = graph
-                .get(&corridor[cursor])
-                .into_iter()
-                .flatten()
-                .find(|edge| edge.to == next)
-                .context("missing ordered corridor portal")?;
-            if !crosses_portal(segment[0], segment[1], edge.portal) {
-                bail!("route changes polygon without crossing its portal");
+    crate::timing::measure(
+        |t| &mut t.collision_validation_us,
+        || {
+            let mut cursor = 0;
+            let supports = |polygon: PolygonRef, point: DetourPoint| {
+                tiles[polygon.tile]
+                    .closest_point_on_polygon(polygon.polygon, point)
+                    .is_some_and(|surface| {
+                        (surface.x - point.x).hypot(surface.z - point.z) <= 0.001
+                            && (surface.y - point.y).abs() <= 0.05
+                    })
+            };
+            let first = *corridor.first().context("empty polygon corridor")?;
+            let start = *route.first().context("empty surface route")?;
+            if !supports(first, start) {
+                bail!("route starts on a different corridor surface");
             }
-            cursor += 1;
-        }
-    }
-    // A destination on a shared boundary can still belong to the last polygon.
-    if cursor + 1 < corridor.len() && !supports(*corridor.last().unwrap(), *route.last().unwrap()) {
-        bail!("route did not reach its destination surface");
-    }
-    Ok(())
+            for segment in route.windows(2) {
+                while !supports(corridor[cursor], segment[1]) {
+                    let next = *corridor
+                        .get(cursor + 1)
+                        .context("route left its ordered corridor")?;
+                    let edge = graph
+                        .get(&corridor[cursor])
+                        .into_iter()
+                        .flatten()
+                        .find(|edge| edge.to == next)
+                        .context("missing ordered corridor portal")?;
+                    if !crosses_portal(segment[0], segment[1], edge.portal) {
+                        bail!("route changes polygon without crossing its portal");
+                    }
+                    cursor += 1;
+                }
+            }
+            // A destination on a shared boundary can still belong to the last polygon.
+            if cursor + 1 < corridor.len()
+                && !supports(*corridor.last().unwrap(), *route.last().unwrap())
+            {
+                bail!("route did not reach its destination surface");
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn append_polygon_surface_segment(
@@ -1091,10 +1107,15 @@ pub(super) fn append_corridor_surface_segment(
     sample_spacing: f32,
     route: &mut Vec<DetourPoint>,
 ) -> Result<()> {
-    append_sampled_surface_segment(start, end, sample_spacing, route, |point| {
-        corridor_surface_at_point(tiles, corridor, point)
-            .context("funnel shortcut leaves the walkable navigation corridor")
-    })
+    crate::timing::measure(
+        |t| &mut t.collision_validation_us,
+        || {
+            append_sampled_surface_segment(start, end, sample_spacing, route, |point| {
+                corridor_surface_at_point(tiles, corridor, point)
+                    .context("funnel shortcut leaves the walkable navigation corridor")
+            })
+        },
+    )
 }
 
 fn append_sampled_surface_segment(

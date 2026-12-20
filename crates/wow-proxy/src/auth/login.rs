@@ -18,6 +18,16 @@ use wow_srp::{
     normalized_string::NormalizedString, server::SrpVerifier,
 };
 
+#[derive(Debug)]
+pub(crate) struct AccountBanned;
+
+impl std::fmt::Display for AccountBanned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upstream rejected login: account banned")
+    }
+}
+impl std::error::Error for AccountBanned {}
+
 #[derive(Clone, Debug)]
 pub struct LoginIdentity {
     pub account: String,
@@ -105,6 +115,9 @@ pub async fn upstream_login(config: &UpstreamAuthConfig, password: &str) -> Resu
                 ..
             },
         ) => (generator, large_safe_prime, salt, server_public_key),
+        ServerOpcodeMessage::CMD_AUTH_LOGON_CHALLENGE(
+            CMD_AUTH_LOGON_CHALLENGE_Server::FailBanned,
+        ) => return Err(AccountBanned.into()),
         other => bail!("upstream auth challenge failed: {other:?}"),
     };
     let generator = *generator.first().context("empty SRP generator")?;

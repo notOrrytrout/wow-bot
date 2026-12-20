@@ -624,11 +624,8 @@ impl MovementController {
         )
     }
 
-    /// Keep execution on the Detour-authorized vertical layer. Route-surface
-    /// identity is preferred; if optional surface metadata is unavailable, the
-    /// already-validated route segment remains the vertical authority. Raw
-    /// terrain height is diagnostic/fallback data only and never overwrites a
-    /// valid routed layer.
+    /// Select the surface closest to the accepted route at tile seams.
+    /// Refine small rasterization offsets only on matching outdoor ground.
     fn apply_routed_ground_height(
         &self,
         navigation: &NavigationData,
@@ -651,24 +648,37 @@ impl MovementController {
         };
 
         let probe = [step.next.x, step.next.y, expected_z];
-        for surface in surfaces.into_iter().flatten() {
-            if let Some(height) = navigation.height_on_route_surface(surface, probe) {
-                if (height - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
-                    return Err(NavigationError::FloorDiscontinuity);
-                }
-                step.next.z = height;
-                return Ok(());
-            }
+        let best = surfaces
+            .into_iter()
+            .flatten()
+            .filter_map(|surface| {
+                navigation
+                    .height_on_route_surface(surface, probe)
+                    .map(|height| (height, surface.kind))
+            })
+            .min_by(|a, b| {
+                (a.0 - expected_z)
+                    .abs()
+                    .total_cmp(&(b.0 - expected_z).abs())
+            });
+        // At a portal the previous polygon may still project onto its lower edge.
+        // The route already contains the validated height on the outgoing side.
+        let mut height = if (step.next.x - waypoint.x).hypot(step.next.y - waypoint.y) < 0.01 {
+            waypoint.z
+        } else {
+            best.map_or(expected_z, |(h, _)| h)
+        };
+        if let Some((_, crate::detour::SurfaceKind::Ground)) = best
+            && let Ok(terrain) = self
+                .terrain
+                .ground_height(current.map, step.next.x, step.next.y)
+        {
+            height = refine_ground_height(height, terrain);
         }
-
-        // Surface metadata is advisory and may be absent after cache eviction or
-        // a soft-budget cutoff. The route itself was already projected onto the
-        // navmesh, so interpolate along that accepted segment rather than
-        // snapping to the raw MAPS terrain layer.
-        if (expected_z - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
+        if (height - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
             return Err(NavigationError::FloorDiscontinuity);
         }
-        step.next.z = expected_z;
+        step.next.z = height;
         Ok(())
     }
 
@@ -760,6 +770,14 @@ fn route_planning_error(
         NavigationError::RoutePlanningDeadlineExceeded
     } else {
         cause.into()
+    }
+}
+
+fn refine_ground_height(mesh: f32, terrain: f32) -> f32 {
+    if (mesh - terrain).abs() <= 0.5 {
+        terrain
+    } else {
+        mesh
     }
 }
 
@@ -1170,6 +1188,13 @@ mod tests {
         );
         assert!((z - 12.5).abs() < 0.001);
     }
+    #[test]
+    fn terrain_refinement_preserves_tunnels_and_stacked_floors() {
+        assert_eq!(refine_ground_height(391.23, 390.867), 390.867);
+        assert_eq!(refine_ground_height(426.4, 486.8), 426.4);
+        assert_eq!(refine_ground_height(412.0, 395.0), 412.0);
+    }
+
     #[test]
     fn routed_height_preserves_stacked_floor_instead_of_raw_terrain() {
         let z = route_segment_height(

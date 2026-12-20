@@ -1,0 +1,35 @@
+use wow_domain::{Vec3, WorldPosition};
+use wow_navigation::*;
+// Offline regression for the long outdoor and tunnel route to quest 287.
+#[test]
+#[ignore = "requires local WotLK maps and mmaps under WOW_TEST_DATA"]
+fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").expect("set WOW_TEST_DATA"));
+    let t = TerrainSampler::new(dir.join("maps")).unwrap();
+    let c = MovementController::new_with_mmaps(t.clone(), dir.join("mmaps")).unwrap();
+    let p = WorldPosition {
+        map: 0,
+        point: Vec3::new(-6196.882, 379.0652, 391.23016),
+        orientation: 0.,
+    };
+    let dest = Vec3::new(-5670.42, 687.54, 387.924);
+    let plan = c.plan_route_cancellable(p, dest, &|| false).unwrap();
+    c.install_route(plan, p.point);
+    let mut cur = p;
+    for _ in 0..4500 {
+        if cur.point.distance(dest) < 18.0 {
+            return;
+        }
+        let step = c
+            .clone()
+            .with_maximum_step(0.65)
+            .next_step_with_3d_arrival(cur, dest, 18.0, LocomotionMode::Ground, true)
+            .expect("valid ground step")
+            .expect("route ended outside search radius");
+        assert!(step.next.is_finite());
+        assert!((step.next.z - cur.point.z).abs() <= 3.5);
+        cur.point = step.next;
+    }
+    panic!("did not reach the objective area from {p:?}, last position {cur:?}");
+}
