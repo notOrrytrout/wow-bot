@@ -7,66 +7,18 @@ This tool reports source route topology. It does not create grounded positions.
 import argparse
 import hashlib
 import json
-import re
 import struct
 import sys
 from pathlib import Path
 from dbc import read_wdbc
-
-
-def insert_rows(path, table):
-    """Read tuples from MySQL INSERT statements without evaluating SQL."""
-    if not path:
-        return []
-    body = Path(path).read_text(encoding="utf-8")
-    rows = []
-    for match in re.finditer(
-        rf"INSERT\s+INTO\s+`?{re.escape(table)}`?\s+(?:\([^;]*?\)\s+)?VALUES\s*(.*?);",
-        body,
-        re.IGNORECASE | re.DOTALL,
-    ):
-        text = match.group(1)
-        i = 0
-        while i < len(text):
-            if text[i] != "(":
-                i += 1
-                continue
-            i += 1
-            row, value, quoted = [], [], False
-            while i < len(text):
-                char = text[i]
-                if quoted:
-                    if char == "\\" and i + 1 < len(text):
-                        value.append(text[i + 1])
-                        i += 2
-                        continue
-                    if char == "'":
-                        if i + 1 < len(text) and text[i + 1] == "'":
-                            value.append("'")
-                            i += 2
-                            continue
-                        quoted = False
-                    else:
-                        value.append(char)
-                elif char == "'":
-                    quoted = True
-                elif char == ",":
-                    row.append("".join(value).strip())
-                    value = []
-                elif char == ")":
-                    row.append("".join(value).strip())
-                    rows.append(row)
-                    i += 1
-                    break
-                else:
-                    value.append(char)
-                i += 1
-    return rows
+from sql_dump import insert_rows
 
 
 def read_taxipath_sql(path):
     nodes = []
-    for row in insert_rows(path, "taxipathnode_dbc"):
+    for row in insert_rows(path, "taxipathnode_dbc", columns=(
+        None, "PathID", "NodeIndex", "ContinentID", None, None, None, "Flags", None, None, None,
+    )):
         if len(row) < 11:
             raise ValueError(f"taxipathnode row has {len(row)} fields; expected 11")
         nodes.append((int(row[1]), int(row[2]), int(row[3]), int(row[7])))
@@ -90,7 +42,7 @@ def read_taxipath_dbc(path):
 def create_manifest(transport_rows, gameobject_rows, nodes):
     objects = {}
     for row in gameobject_rows:
-        if len(row) >= 10 and row[1] == "15":
+        if len(row) >= 9 and row[1] == "15":
             # TransportMgr::GeneratePath reads GameObjectTemplate::moTransport.taxiPathId,
             # which is Data0 (column index 8 in the SQL row).
             objects[int(row[0])] = int(row[8])
@@ -174,8 +126,12 @@ def main():
         nodes = (read_taxipath_sql(args.taxipathnode_sql) if args.taxipathnode_sql else
                  read_taxipath_dbc(args.taxipathnode_dbc) if args.taxipathnode_dbc else [])
         manifest, gaps = create_manifest(
-            insert_rows(args.transports_sql, "transports"),
-            insert_rows(args.gameobject_template_sql, "gameobject_template"), nodes)
+            insert_rows(args.transports_sql, "transports", columns=(None, "entry", "name")),
+            insert_rows(args.gameobject_template_sql, "gameobject_template", columns=(
+                "entry", "type", None, None, None, None, None, None, "Data0",
+            )),
+            nodes,
+        )
         node_source = args.taxipathnode_sql or args.taxipathnode_dbc
         manifest["taxipathnode_source"] = (
             {
@@ -186,7 +142,7 @@ def main():
             else None
         )
         args.output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    except (OSError, ValueError, IndexError, struct.error) as error:
+    except (OSError, ValueError, TypeError, IndexError, struct.error) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     print(f"wrote {len(manifest['transports'])} transports to {args.output}")

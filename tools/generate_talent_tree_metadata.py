@@ -30,7 +30,7 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("crates/wow-state/data/wotlk-talent-trees.json"),
+        default=Path(__file__).resolve().parents[1] / "crates/wow-state/data/wotlk-talent-trees.json",
     )
     args = parser.parse_args()
 

@@ -16,6 +16,23 @@ import tempfile
 from pathlib import Path
 
 
+def write_catalog(output: Path, catalog: dict) -> None:
+    body = json.dumps(catalog, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary_output = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=output.parent, prefix=f".{output.name}.",
+            suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_output = Path(temporary.name)
+            temporary.write(body)
+        temporary_output.replace(output)
+    finally:
+        if temporary_output is not None:
+            temporary_output.unlink(missing_ok=True)
+
+
 def main() -> None:
     repo = Path(__file__).resolve().parents[1]
     infra_catalog = repo / "crates/wow-infra/data/world-knowledge/azerothcore-catalog.json"
@@ -54,10 +71,7 @@ def main() -> None:
         "world_data": services.get("source", {}),
         "note": "AzerothCore revision is null when the supplied source is not a Git checkout; source file hashes remain available.",
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temporary_output = args.output.with_suffix(args.output.suffix + ".tmp")
-    temporary_output.write_text(json.dumps(catalog, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-    temporary_output.replace(args.output)
+    write_catalog(args.output, catalog)
     print(f"wrote consolidated AzerothCore World Knowledge catalog: {args.output}")
     print(f"quests={len(catalog.get('quests', {}))}, quest spell rules={len(catalog.get('quest_spell_rules', {}))}, "
           f"quest item-use rules={len(catalog.get('quest_item_use_rules', {}))}, "

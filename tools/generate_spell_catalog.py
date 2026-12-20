@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import struct
 from pathlib import Path
 from dbc import read_wdbc
 
@@ -80,14 +81,22 @@ SPELL_FIELDS = 234
 
 
 def dbc_string(strings: bytes, offset: int) -> str:
-    if offset >= len(strings):
+    if not 0 <= offset < len(strings):
         return ""
-    return strings[offset:].split(b"\0", 1)[0].decode("utf-8", errors="replace")
+    end = strings.find(b"\0", offset)
+    return strings[offset:end].decode("utf-8", errors="replace") if end >= 0 else ""
 
 
-def indexed_rows(path: Path) -> dict[int, tuple[int, ...]]:
-    rows = read_wdbc(path).iter_integer_rows()
-    return {row[0]: row for row in rows if row and row[0]}
+def indexed_rows(path: Path, minimum_fields: int) -> dict[int, tuple[int, ...]]:
+    rows = read_wdbc(path, minimum_fields=minimum_fields).iter_integer_rows(minimum_fields)
+    indexed = {}
+    for row in rows:
+        if not row[0]:
+            continue
+        if row[0] in indexed:
+            raise ValueError(f"{path.name} has duplicate record ID {row[0]}")
+        indexed[row[0]] = row
+    return indexed
 
 
 def float_value(bits: int) -> float:
@@ -133,12 +142,12 @@ def generate(dbc_dir: Path) -> dict:
     spell_bytes = spell_file.source
     if not spell_rows or spell_file.field_count != SPELL_FIELDS:
         raise ValueError(f"Spell.dbc must have {SPELL_FIELDS} fields")
-    ranges = indexed_rows(paths["SpellRange.dbc"])
-    cast_times = indexed_rows(paths["SpellCastTimes.dbc"])
-    durations = indexed_rows(paths["SpellDuration.dbc"])
-    rune_costs = indexed_rows(paths["SpellRuneCost.dbc"])
-    item_rows = indexed_rows(paths["Item.dbc"])
-    shapeshift_forms = indexed_rows(paths["SpellShapeshiftForm.dbc"])
+    ranges = indexed_rows(paths["SpellRange.dbc"], minimum_fields=6)
+    cast_times = indexed_rows(paths["SpellCastTimes.dbc"], minimum_fields=2)
+    durations = indexed_rows(paths["SpellDuration.dbc"], minimum_fields=2)
+    rune_costs = indexed_rows(paths["SpellRuneCost.dbc"], minimum_fields=5)
+    item_rows = indexed_rows(paths["Item.dbc"], minimum_fields=7)
+    shapeshift_forms = indexed_rows(paths["SpellShapeshiftForm.dbc"], minimum_fields=23)
     spell_by_id = {row[0]: row for row in spell_rows if row[0]}
     mount_spell_ids = sorted(
         row[0] for row in spell_rows
@@ -151,19 +160,19 @@ def generate(dbc_dir: Path) -> dict:
 
     # Get class spell IDs from learned abilities and all reviewed talent ranks.
     class_spells: dict[int, set[int]] = {class_id: set() for class_id in CLASS_IDS}
-    ability_rows, _, _ = read_dbc(paths["SkillLineAbility.dbc"])
+    ability_rows = read_wdbc(paths["SkillLineAbility.dbc"], minimum_fields=5).iter_integer_rows(5)
     for row in ability_rows:
         spell_id, class_mask = row[2], row[4]
         for class_id in CLASS_IDS:
             if class_mask & (1 << (class_id - 1)) and spell_id:
                 class_spells[class_id].add(spell_id)
 
-    talent_tabs = indexed_rows(paths["TalentTab.dbc"])
+    talent_tabs = indexed_rows(paths["TalentTab.dbc"], minimum_fields=21)
     tab_classes = {
         tab_id: [class_id for class_id in CLASS_IDS if row[20] & (1 << (class_id - 1))]
         for tab_id, row in talent_tabs.items()
     }
-    talents, _, _ = read_dbc(paths["Talent.dbc"])
+    talents = read_wdbc(paths["Talent.dbc"], minimum_fields=9).iter_integer_rows(9)
     for row in talents:
         classes = tab_classes.get(row[1], [])
         for spell_id in row[4:9]:
@@ -343,7 +352,7 @@ def main() -> None:
     args = parser.parse_args()
     catalog = generate(args.dbc_dir)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(catalog, separators=(",", ":")) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(catalog, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"wrote metadata for {len(catalog['spells'])} player class spells to {args.output}")
 
 

@@ -14,6 +14,7 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 from dbc import read_wdbc
+from sql_dump import insert_rows
 
 CREATE_COLUMN_RE = re.compile(r"^\s*`([^`]+)`\s+")
 
@@ -38,72 +39,8 @@ def table_columns(path: Path) -> list[str]:
     return columns
 
 
-def parse_tuple(line: str) -> list[str | None]:
-    text = line.strip()
-    if not text.startswith("("):
-        raise ValueError("not a tuple")
-    if text.endswith(",") or text.endswith(";"):
-        text = text[:-1]
-    if not text.endswith(")"):
-        raise ValueError("tuple does not end with ')'")
-    text = text[1:-1]
-
-    values: list[str | None] = []
-    current: list[str] = []
-    quoted = False
-    escaped = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if quoted:
-            if escaped:
-                escapes = {"0": "\0", "b": "\b", "n": "\n", "r": "\r", "t": "\t", "Z": "\x1a"}
-                current.append(escapes.get(ch, ch))
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == "'":
-                # MySQL also permits doubled quotes in some dumps.
-                if i + 1 < len(text) and text[i + 1] == "'":
-                    current.append("'")
-                    i += 1
-                else:
-                    quoted = False
-            else:
-                current.append(ch)
-        else:
-            if ch == "'":
-                quoted = True
-            elif ch == ",":
-                raw = "".join(current).strip()
-                values.append(None if raw.upper() == "NULL" else raw)
-                current.clear()
-            else:
-                current.append(ch)
-        i += 1
-    raw = "".join(current).strip()
-    values.append(None if raw.upper() == "NULL" else raw)
-    return values
-
-
 def rows(path: Path):
-    """Yield rows from AzerothCore's mysqldump-style one-tuple-per-line base SQL."""
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        in_insert = False
-        for line in fh:
-            if line.startswith("INSERT INTO "):
-                in_insert = True
-                # Current AzerothCore base dumps place VALUES on this line and data on following lines.
-                continue
-            if not in_insert:
-                continue
-            stripped = line.lstrip()
-            if stripped.startswith("("):
-                yield parse_tuple(stripped)
-                if stripped.rstrip().endswith(";"):
-                    in_insert = False
-            elif stripped.startswith("UNLOCK TABLES"):
-                in_insert = False
+    return insert_rows(path, columns=lambda: table_columns(path))
 
 
 def indexes(path: Path, names: list[str]) -> dict[str, int]:
@@ -210,6 +147,10 @@ def profession_spell_skills(skill_line_ability_path: Path, spell_path: Path | No
 
 
 def git_commit(root: Path) -> str | None:
+    # git -C also searches parent directories; a copied source directory may
+    # live inside an unrelated repository. Worktrees have a .git file.
+    if not (root / ".git").exists():
+        return None
     try:
         return subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
