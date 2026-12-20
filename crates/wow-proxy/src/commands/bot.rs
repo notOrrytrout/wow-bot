@@ -74,12 +74,14 @@ pub const BOT_HELP_LINES: &[&str] = &[
     ".bot quest | .bot gather \"resource\" | .bot grind \"creature\" | .bot pvp bg | .bot goal \"text\"",
     ".bot party [auto|tank|healer|melee|ranged|support] | .bot raid [auto|tank|healer|melee|ranged|support]",
     ".bot on | .bot off | .bot clear | .bot forget | .bot status | .bot help",
+    ".bot craft <recipe-spell-id> (one craft)",
 ];
 
 pub const HELP_LINES: &[&str] = &[
     BOT_HELP_LINES[0],
     BOT_HELP_LINES[1],
     BOT_HELP_LINES[2],
+    BOT_HELP_LINES[3],
     ".log start [label] | .log mark [label] | .log status | .log stop | .log help",
     ".log start records packet metadata and limited bodies plus movement positions until .log stop",
 ];
@@ -119,6 +121,22 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
     }
     if let Some(arg) = command_arg(rest, "gather") {
         return Ok(Some(BotCommand::Mission(Mission::gather(mission_id, arg))));
+    }
+    if let Some((verb, arg)) = take_word(rest)
+        && verb.eq_ignore_ascii_case("craft")
+    {
+        let recipe = arg
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|id| *id != 0)
+            .ok_or("usage: .bot craft <recipe-spell-id> (one craft)")?;
+        if wow_policy::gathering::crafting::craft_recipe(recipe).is_none() {
+            return Err("recipe is not in the reviewed profession catalog".into());
+        }
+        return Ok(Some(BotCommand::Mission(Mission::craft(
+            mission_id, recipe,
+        ))));
     }
     if let Some(arg) = command_arg(rest, "grind") {
         return Ok(Some(BotCommand::Mission(Mission::grind(mission_id, arg))));
@@ -205,6 +223,23 @@ mod tests {
                 role: GroupRole::Auto
             }
         );
+    }
+
+    #[test]
+    fn crafting_is_a_single_reviewed_recipe_not_a_raw_spell_or_batch() {
+        let Some(BotCommand::Mission(mission)) = parse(".bot craft 2330", MissionId(22)).unwrap()
+        else {
+            panic!("expected typed craft");
+        };
+        assert_eq!(mission, Mission::craft(MissionId(22), 2330));
+        for invalid in [
+            ".bot craft",
+            ".bot craft 0",
+            ".bot craft 2330 2",
+            ".bot craft 99999999",
+        ] {
+            assert!(parse(invalid, MissionId(23)).is_err(), "{invalid}");
+        }
     }
 
     #[test]

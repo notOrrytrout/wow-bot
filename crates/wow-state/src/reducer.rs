@@ -677,7 +677,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             current,
             max,
         } => {
-            state.professions.known = true;
+            // A single skill update says nothing about other occupied primary slots.
             state.professions.skills.insert(skill, (current, max));
             delta.changed.push("professions".into());
         }
@@ -1229,6 +1229,20 @@ mod tests {
             },
         );
         assert_eq!(state.pet.has_active_pet(&state.entities), Some(false));
+
+        reduce(
+            &mut state,
+            ProtocolObservation::Skill {
+                skill: 164,
+                current: 50,
+                max: 75,
+            },
+        );
+        assert!(
+            !state.professions.known,
+            "one skill does not establish free primary slots"
+        );
+        assert_eq!(state.professions.skill(164), 50);
 
         reduce(
             &mut state,

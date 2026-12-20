@@ -273,6 +273,7 @@ impl FixtureSession {
                 permissions: self.permissions,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: false,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
             },

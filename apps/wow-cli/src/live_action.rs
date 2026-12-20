@@ -19,12 +19,14 @@ pub fn schema() -> Value {
         "actions":{
             "cast_self":["spell"],
             "fish":[],
+            "craft":["recipe"],
             "pet_follow":["pet"],
             "use_backpack_item":["item","item_guid","backpack_slot","channel_spell","arrival"]
         },
         "result":"queued is not applied; the terminal worker observation is separate",
         "outcomes":{
             "fish":"cast result only; this does not collect loot",
+            "craft":"one cast; a successful result requires the cast and resulting inventory increase",
             "pet_follow":"transport acceptance only; pet movement is not confirmed"
         }
     })
@@ -33,6 +35,10 @@ pub fn schema() -> Value {
 fn check(action: &DebugGameplayAction) -> Result<()> {
     match action {
         DebugGameplayAction::Fish => {}
+        DebugGameplayAction::Craft { recipe } => ensure!(
+            wow_policy::gathering::crafting::craft_recipe(*recipe).is_some(),
+            "craft_recipe_unverified"
+        ),
         DebugGameplayAction::PetFollow { pet } => ensure!(*pet != EntityId(0), "invalid_arguments"),
         DebugGameplayAction::CastSelf { spell } => {
             ensure!(*spell != 0, "invalid_arguments");

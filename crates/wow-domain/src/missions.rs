@@ -21,6 +21,7 @@ pub enum MissionIntent {
     Party { role: GroupRole },
     Raid { role: GroupRole },
     Goal { text: String },
+    Craft { recipe: u32 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -85,6 +86,15 @@ impl Mission {
                 | PermissionSet::MAINTENANCE,
         }
     }
+    /// Request exactly one execution of a reviewed and currently known recipe.
+    pub fn craft(id: MissionId, recipe: u32) -> Self {
+        Self {
+            id,
+            intent: MissionIntent::Craft { recipe },
+            permissions: PermissionSet::MAINTENANCE,
+        }
+    }
+
     pub fn goal(id: MissionId, text: impl Into<String>) -> Self {
         Self {
             id,

@@ -2,7 +2,9 @@ use crate::maintenance::MaintenanceDecision;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use wow_domain::WorldPosition;
-use wow_infra::world_knowledge::AzerothCoreCatalog;
+use wow_infra::{
+    config::runtime_data::ProfessionTrainingSelection, world_knowledge::AzerothCoreCatalog,
+};
 use wow_state::Snapshot;
 
 /// Supported primary skill lines. These IDs come from the WotLK SkillLine table.
@@ -44,12 +46,19 @@ pub fn training_state_safe(state: &Snapshot) -> bool {
 }
 
 pub fn learned(state: &Snapshot, skill: u32) -> bool {
-    state.state.professions.skill(skill) > 0
+    let professions = &state.state.professions;
+    professions.skill(skill) > 0
+        || (PRIMARY_SKILLS.contains(&skill)
+            && (professions.slots.values().any(|line| *line == skill)
+                || professions.primary_professions.contains(&skill)))
 }
 
 /// Return preserved primary lines and fill free slots with gathering-compatible
 /// profession goals. Unknown profession state must not be treated as empty.
-pub fn selected_skills(state: &Snapshot) -> Option<Vec<u32>> {
+pub fn selected_skills(
+    state: &Snapshot,
+    selection: &ProfessionTrainingSelection,
+) -> Option<Vec<u32>> {
     let professions = &state.state.professions;
     if !professions.known {
         return None;
@@ -57,7 +66,7 @@ pub fn selected_skills(state: &Snapshot) -> Option<Vec<u32>> {
     let mut selected = PRIMARY_SKILLS
         .iter()
         .copied()
-        .filter(|skill| professions.skill(*skill) > 0)
+        .filter(|skill| learned(state, *skill))
         .collect::<Vec<_>>();
     let preferred = match state.state.capabilities.class_id {
         Some(1 | 2 | 6) => [186, 164],
@@ -76,7 +85,14 @@ pub fn selected_skills(state: &Snapshot) -> Option<Vec<u32>> {
         197 => Some(333),
         _ => None,
     });
-    for skill in partner.into_iter().chain(preferred) {
+    let pending = match &selection.primary {
+        Some(choices) => choices
+            .iter()
+            .map(|choice| choice.skill())
+            .collect::<Vec<_>>(),
+        None => partner.into_iter().chain(preferred).collect(),
+    };
+    for skill in pending {
         if selected.len() >= 2 {
             break;
         }
@@ -84,14 +100,20 @@ pub fn selected_skills(state: &Snapshot) -> Option<Vec<u32>> {
             selected.push(skill);
         }
     }
-    selected.extend([FIRST_AID, COOKING, FISHING]);
+    selected.extend([COOKING, FISHING]);
+    if selection.first_aid {
+        selected.push(FIRST_AID);
+    }
     Some(selected)
 }
 
 /// Return missing skills in legacy service priority order. First Aid is last so
 /// it cannot block a primary profession, Cooking, or Fishing.
-pub fn missing_skills(state: &Snapshot) -> Option<Vec<u32>> {
-    let mut missing = selected_skills(state)?
+pub fn missing_skills(
+    state: &Snapshot,
+    selection: &ProfessionTrainingSelection,
+) -> Option<Vec<u32>> {
+    let mut missing = selected_skills(state, selection)?
         .into_iter()
         .filter(|skill| !learned(state, *skill))
         .collect::<Vec<_>>();
@@ -99,9 +121,12 @@ pub fn missing_skills(state: &Snapshot) -> Option<Vec<u32>> {
     Some(missing)
 }
 
-pub fn actionable_missing_skills(state: &Snapshot) -> Option<Vec<u32>> {
+pub fn actionable_missing_skills(
+    state: &Snapshot,
+    selection: &ProfessionTrainingSelection,
+) -> Option<Vec<u32>> {
     Some(
-        missing_skills(state)?
+        missing_skills(state, selection)?
             .into_iter()
             .filter(|skill| *skill != FIRST_AID)
             .collect(),
@@ -127,7 +152,7 @@ fn skill_order(missing: &[u32], skill: u32) -> usize {
 
 /// Preserve the old level-ten city-training gate, with early Cooking, Mining,
 /// or Skinning bootstrap when authoritative skill state is available.
-pub fn bootstrap_due(state: &Snapshot) -> bool {
+pub fn bootstrap_due(state: &Snapshot, selection: &ProfessionTrainingSelection) -> bool {
     let level = state
         .state
         .session
@@ -139,7 +164,7 @@ pub fn bootstrap_due(state: &Snapshot) -> bool {
     if !state.state.professions.known {
         return false;
     }
-    let Some(missing) = actionable_missing_skills(state) else {
+    let Some(missing) = actionable_missing_skills(state, selection) else {
         return false;
     };
     if level >= 10 {
@@ -150,26 +175,21 @@ pub fn bootstrap_due(state: &Snapshot) -> bool {
         .any(|skill| matches!(*skill, COOKING | 186 | 393))
 }
 
-pub fn is_nearby_profession_trainer(state: &Snapshot, trainer: wow_domain::EntityId) -> bool {
-    let Some(position) = state
+fn observed_trainer_service(
+    state: &Snapshot,
+    trainer: wow_domain::EntityId,
+) -> Option<&'static wow_infra::world_knowledge::TrainerService> {
+    let position = state
         .state
         .control
-        .active_position(state.state.position.player)
-    else {
-        return false;
-    };
-    let Some(entity) = state.state.entities.0.get(&trainer) else {
-        return false;
-    };
-    let Some(wanted) = actionable_missing_skills(state) else {
-        return false;
-    };
+        .active_position(state.state.position.player)?;
+    let entity = state.state.entities.0.get(&trainer)?;
     if !crate::interaction::is_nearby_interactable_unit(entity, position, 5.0)
         || !entity
             .npc_flags
             .is_some_and(crate::maintenance::is_profession_trainer_flags)
     {
-        return false;
+        return None;
     }
     let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
     catalog
@@ -177,24 +197,42 @@ pub fn is_nearby_profession_trainer(state: &Snapshot, trainer: wow_domain::Entit
         .trainer_services
         .iter()
         .find(|service| service.entry_id == entity.entry)
-        .is_some_and(|service| service.skills.iter().any(|skill| wanted.contains(skill)))
+}
+
+pub fn is_nearby_profession_trainer(
+    state: &Snapshot,
+    trainer: wow_domain::EntityId,
+    selection: &ProfessionTrainingSelection,
+) -> bool {
+    observed_trainer_service(state, trainer).is_some_and(|service| {
+        actionable_missing_skills(state, selection)
+            .is_some_and(|wanted| service.skills.iter().any(|skill| wanted.contains(skill)))
+    })
+}
+
+pub fn is_current_profession_trainer(state: &Snapshot, trainer: wow_domain::EntityId) -> bool {
+    state.state.trainer.trainer == Some(trainer)
+        && state.state.trainer.trainer_type == Some(2)
+        && observed_trainer_service(state, trainer).is_some()
 }
 
 /// Check a live offer against the trusted trainer spell-to-skill mapping and
 /// selected missing profession goals. The current trainer list remains primary.
-pub fn offer_skill(state: &Snapshot, trainer: wow_domain::EntityId, spell: u32) -> Option<u32> {
-    if !bootstrap_due(state)
-        || !is_nearby_profession_trainer(state, trainer)
-        || state.state.trainer.trainer != Some(trainer)
-    {
+pub fn offer_skill(
+    state: &Snapshot,
+    trainer: wow_domain::EntityId,
+    spell: u32,
+    selection: &ProfessionTrainingSelection,
+) -> Option<u32> {
+    if !is_current_profession_trainer(state, trainer) {
         return None;
     }
     let entity = state.state.entities.0.get(&trainer)?;
     let skill = wow_infra::world_knowledge::embedded_azerothcore_catalog()
         .profession_skill_for_trainer_spell(entity.entry, spell)?;
-    actionable_missing_skills(state)?
-        .contains(&skill)
-        .then_some(skill)
+    (missing_skills(state, selection)?.contains(&skill)
+        && (skill == FIRST_AID || bootstrap_due(state, selection)))
+    .then_some(skill)
 }
 
 pub fn training_decision(
@@ -202,15 +240,15 @@ pub fn training_decision(
     trainer: wow_domain::EntityId,
     retry_after: &BTreeMap<(u32, wow_domain::EntityId), Instant>,
     now: Instant,
+    selection: &ProfessionTrainingSelection,
 ) -> Option<MaintenanceDecision> {
-    if !bootstrap_due(state)
-        || !training_state_safe(state)
-        || !is_nearby_profession_trainer(state, trainer)
-    {
+    let normal_service =
+        bootstrap_due(state, selection) && is_nearby_profession_trainer(state, trainer, selection);
+    if !training_state_safe(state) {
         return None;
     }
     if state.state.trainer.trainer != Some(trainer) {
-        return (!retry_after.get(&(0, trainer)).is_some_and(|at| *at > now))
+        return (normal_service && !retry_after.get(&(0, trainer)).is_some_and(|at| *at > now))
             .then_some(MaintenanceDecision::TrainerList { trainer });
     }
     if state.state.trainer.trainer_type != Some(2)
@@ -227,14 +265,14 @@ pub fn training_decision(
         .map(wow_domain::EntityId)
         .and_then(|player| state.state.entities.0.get(&player))
         .and_then(|player| player.level)?;
-    let missing = actionable_missing_skills(state)?;
+    let missing = missing_skills(state, selection)?;
     let mut offers = state
         .state
         .trainer
         .offers
         .iter()
         .filter(|offer| {
-            offer_skill(state, trainer, offer.spell).is_some()
+            offer_skill(state, trainer, offer.spell, selection).is_some()
                 && offer.usable == 0
                 && offer.required_level as u32 <= player_level
                 && !state.state.capabilities.spells.contains(&offer.spell)
@@ -252,7 +290,7 @@ pub fn training_decision(
         .collect::<Vec<_>>();
     offers.sort_by_key(|offer| {
         (
-            offer_skill(state, trainer, offer.spell)
+            offer_skill(state, trainer, offer.spell, selection)
                 .map(|skill| skill_order(&missing, skill))
                 .unwrap_or(usize::MAX),
             std::cmp::Reverse(offer.required_level),
@@ -266,19 +304,20 @@ pub fn training_decision(
     })
 }
 
-/// Check each live nearby trainer in distance order. A current but stale or
-/// irrelevant trainer list does not prevent a query to another nearby trainer.
+/// Check normal nearby services first. First Aid never opens its own trainer
+/// list and never takes priority over an available normal service.
 pub fn nearby_training_decision(
     state: &Snapshot,
     retry_after: &BTreeMap<(u32, wow_domain::EntityId), Instant>,
     now: Instant,
+    selection: &ProfessionTrainingSelection,
 ) -> Option<MaintenanceDecision> {
     let mut trainers = state
         .state
         .entities
         .0
         .values()
-        .filter(|entity| is_nearby_profession_trainer(state, entity.id))
+        .filter(|entity| is_nearby_profession_trainer(state, entity.id, selection))
         .map(|entity| entity.id)
         .collect::<Vec<_>>();
     let position = state
@@ -305,12 +344,20 @@ pub fn nearby_training_decision(
     {
         trainers.swap(0, index);
     }
+    let mut normal = selection.clone();
+    normal.first_aid = false;
     for trainer in trainers {
-        if let Some(decision) = training_decision(state, trainer, retry_after, now) {
+        if let Some(decision) = training_decision(state, trainer, retry_after, now, &normal) {
             return Some(decision);
         }
     }
-    None
+    training_decision(
+        state,
+        state.state.trainer.trainer?,
+        retry_after,
+        now,
+        selection,
+    )
 }
 
 /// Return a location for a trainer for an unlearned selected profession.
@@ -319,15 +366,16 @@ pub fn nearby_training_decision(
 pub fn trainer_destination(
     state: &Snapshot,
     catalog: &AzerothCoreCatalog,
+    selection: &ProfessionTrainingSelection,
 ) -> Option<(u32, WorldPosition)> {
     if !state.state.professions.known {
         return None;
     }
     let pos = state.state.position.player?;
-    if !bootstrap_due(state) {
+    if !bootstrap_due(state, selection) {
         return None;
     }
-    let (entry, point) = actionable_missing_skills(state)?
+    let (entry, point) = actionable_missing_skills(state, selection)?
         .into_iter()
         .filter(|skill| !learned(state, *skill))
         .find_map(|skill| catalog.nearest_profession_trainer(skill, pos.map, pos.point))?;
@@ -346,13 +394,69 @@ mod tests {
     use super::*;
     use wow_state::{AuthoritativeState, Snapshot};
 
+    fn defaults() -> ProfessionTrainingSelection {
+        ProfessionTrainingSelection {
+            first_aid: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_aid_requires_explicit_opt_in() {
+        let mut state = Snapshot::from_state(&AuthoritativeState::default());
+        state.state.professions.known = true;
+        assert!(
+            !selected_skills(&state, &Default::default())
+                .unwrap()
+                .contains(&FIRST_AID)
+        );
+    }
+
     #[test]
     fn profession_selection_requires_known_ranks_and_preserves_known_lines() {
         let mut state = Snapshot::from_state(&AuthoritativeState::default());
-        assert_eq!(selected_skills(&state), None);
+        assert_eq!(selected_skills(&state, &defaults()), None);
         state.state.professions.known = true;
         state.state.professions.skills.insert(164, (75, 150));
-        assert_eq!(selected_skills(&state).unwrap()[..2], [164, 186]);
+        assert_eq!(
+            selected_skills(&state, &defaults()).unwrap()[..2],
+            [164, 186]
+        );
+    }
+
+    #[test]
+    fn explicit_selection_uses_free_slots_and_keeps_existing_professions() {
+        use wow_infra::config::runtime_data::PrimaryProfession::{Inscription, Jewelcrafting};
+        let explicit = ProfessionTrainingSelection {
+            primary: Some(vec![Inscription, Jewelcrafting]),
+            first_aid: false,
+        };
+        let mut state = Snapshot::from_state(&AuthoritativeState::default());
+        assert_eq!(selected_skills(&state, &explicit), None);
+        state.state.professions.known = true;
+        assert_eq!(
+            selected_skills(&state, &explicit),
+            Some(vec![773, 755, COOKING, FISHING])
+        );
+        state.state.professions.skills.insert(164, (1, 75));
+        assert_eq!(
+            selected_skills(&state, &explicit),
+            Some(vec![164, 773, COOKING, FISHING])
+        );
+        state.state.professions.slots.insert(25, 186);
+        assert_eq!(
+            selected_skills(&state, &explicit),
+            Some(vec![164, 186, COOKING, FISHING])
+        );
+        let disabled = ProfessionTrainingSelection {
+            primary: Some(vec![]),
+            first_aid: false,
+        };
+        state.state.professions.slots.clear();
+        assert_eq!(
+            selected_skills(&state, &disabled),
+            Some(vec![164, COOKING, FISHING])
+        );
     }
 
     #[test]
@@ -360,13 +464,16 @@ mod tests {
         let mut state = Snapshot::from_state(&AuthoritativeState::default());
         state.state.professions.known = true;
         state.state.capabilities.class_id = Some(3);
-        assert_eq!(selected_skills(&state).unwrap()[..2], [186, 202]);
         assert_eq!(
-            missing_skills(&state).unwrap()[..3],
+            selected_skills(&state, &defaults()).unwrap()[..2],
+            [186, 202]
+        );
+        assert_eq!(
+            missing_skills(&state, &defaults()).unwrap()[..3],
             [COOKING, FISHING, 186]
         );
         state.state.professions.skills.insert(COOKING, (1, 75));
-        assert_eq!(missing_skills(&state).unwrap()[0], FISHING);
+        assert_eq!(missing_skills(&state, &defaults()).unwrap()[0], FISHING);
     }
 
     #[test]
@@ -382,12 +489,15 @@ mod tests {
             },
         );
         state.state.professions.known = true;
-        assert!(bootstrap_due(&state));
-        assert_eq!(missing_skills(&state).unwrap().last(), Some(&FIRST_AID));
+        assert!(bootstrap_due(&state, &defaults()));
+        assert_eq!(
+            missing_skills(&state, &defaults()).unwrap().last(),
+            Some(&FIRST_AID)
+        );
         state.state.professions.skills.insert(COOKING, (1, 75));
         state.state.professions.skills.insert(186, (1, 75));
         state.state.professions.skills.insert(393, (1, 75));
-        assert!(!bootstrap_due(&state));
+        assert!(!bootstrap_due(&state, &defaults()));
     }
 
     #[test]
@@ -413,13 +523,21 @@ mod tests {
         for skill in [164, 186, COOKING, FISHING] {
             state.state.professions.skills.insert(skill, (1, 75));
         }
-        assert_eq!(missing_skills(&state).unwrap(), vec![FIRST_AID]);
-        assert!(actionable_missing_skills(&state).unwrap().is_empty());
-        assert!(!bootstrap_due(&state));
+        assert_eq!(
+            missing_skills(&state, &defaults()).unwrap(),
+            vec![FIRST_AID]
+        );
+        assert!(
+            actionable_missing_skills(&state, &defaults())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!bootstrap_due(&state, &defaults()));
         assert!(
             trainer_destination(
                 &state,
-                wow_infra::world_knowledge::embedded_azerothcore_catalog()
+                wow_infra::world_knowledge::embedded_azerothcore_catalog(),
+                &defaults(),
             )
             .is_none()
         );
@@ -481,7 +599,7 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            nearby_training_decision(&state, &BTreeMap::new(), Instant::now()),
+            nearby_training_decision(&state, &BTreeMap::new(), Instant::now(), &defaults()),
             Some(MaintenanceDecision::TrainerList { trainer: second })
         );
     }
@@ -499,13 +617,13 @@ mod tests {
         let mut state = Snapshot::from_state(&AuthoritativeState::default());
         state.state.professions.known = true;
         let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
-        assert!(trainer_destination(&state, catalog).is_none());
+        assert!(trainer_destination(&state, catalog, &defaults()).is_none());
         state.state.position.player = Some(WorldPosition {
             map: 0,
             point: wow_domain::Vec3::default(),
             orientation: 0.0,
         });
-        assert!(trainer_destination(&state, catalog).is_some());
+        assert!(trainer_destination(&state, catalog, &defaults()).is_some());
     }
 
     #[test]
@@ -564,7 +682,13 @@ mod tests {
             },
         );
         assert_eq!(
-            training_decision(&state, trainer, &BTreeMap::new(), Instant::now()),
+            training_decision(
+                &state,
+                trainer,
+                &BTreeMap::new(),
+                Instant::now(),
+                &defaults()
+            ),
             Some(MaintenanceDecision::TrainerList { trainer })
         );
         state.state.trainer.trainer = Some(trainer);
@@ -577,14 +701,79 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            training_decision(&state, trainer, &BTreeMap::new(), Instant::now()),
+            training_decision(
+                &state,
+                trainer,
+                &BTreeMap::new(),
+                Instant::now(),
+                &defaults()
+            ),
             Some(MaintenanceDecision::TrainerBuy { trainer, spell })
         );
         state.state.trainer.offers[0].spell = u32::MAX;
         assert_eq!(
-            training_decision(&state, trainer, &BTreeMap::new(), Instant::now()),
+            training_decision(
+                &state,
+                trainer,
+                &BTreeMap::new(),
+                Instant::now(),
+                &defaults()
+            ),
             None
         );
+
+        // An opt-in First Aid visit cannot itself request a list or detour. A
+        // matching offer is valid only after a current, observed list arrives.
+        let service = catalog
+            .world()
+            .trainer_services
+            .iter()
+            .find(|service| {
+                service
+                    .spell_skills
+                    .iter()
+                    .any(|mapping| mapping.skill == FIRST_AID)
+            })
+            .unwrap();
+        let spell = service
+            .spell_skills
+            .iter()
+            .find(|mapping| mapping.skill == FIRST_AID)
+            .unwrap()
+            .spell;
+        state.state.entities.0.get_mut(&trainer).unwrap().entry = service.entry_id;
+        for skill in [COOKING, FISHING] {
+            state.state.professions.skills.insert(skill, (1, 75));
+        }
+        let optional = ProfessionTrainingSelection {
+            primary: Some(vec![]),
+            first_aid: true,
+        };
+        state.state.trainer.trainer = None;
+        let decide = |state: &Snapshot, selection: &ProfessionTrainingSelection| {
+            nearby_training_decision(state, &BTreeMap::new(), Instant::now(), selection)
+        };
+        assert_eq!(decide(&state, &optional), None);
+        assert!(trainer_destination(&state, catalog, &optional).is_none());
+        state.state.trainer.trainer = Some(trainer);
+        state.state.trainer.offers[0].spell = spell;
+        assert_eq!(
+            decide(&state, &optional),
+            Some(MaintenanceDecision::TrainerBuy { trainer, spell })
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &ProfessionTrainingSelection {
+                    first_aid: false,
+                    ..optional.clone()
+                }
+            ),
+            None
+        );
+        state.state.trainer.offers[0].required_skill_line = FIRST_AID;
+        state.state.trainer.offers[0].required_skill_rank = 1;
+        assert_eq!(decide(&state, &optional), None);
     }
 }
 
@@ -599,6 +788,10 @@ mod learned_tests {
         state.professions.skills.insert(COOKING, (0, 75));
         let snapshot = Snapshot::from_state(&state);
         assert!(!learned(&snapshot, COOKING));
-        assert!(missing_skills(&snapshot).unwrap().contains(&COOKING));
+        assert!(
+            missing_skills(&snapshot, &Default::default())
+                .unwrap()
+                .contains(&COOKING)
+        );
     }
 }

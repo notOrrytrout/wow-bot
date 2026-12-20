@@ -718,6 +718,22 @@ pub(super) fn encode_gameplay_command(
                 None,
             )))
         }
+        GameplayCommand::CraftRecipe { recipe } => {
+            if player_guid.is_none_or(|guid| guid.0 == 0)
+                || wow_policy::gathering::crafting::craft_recipe(recipe).is_none()
+            {
+                return Err(
+                    "craft requires the current player and a verified production recipe".into(),
+                );
+            }
+            Ok(Some((
+                ClientFrame {
+                    opcode: WOTLK_CMSG_CAST_SPELL,
+                    body: encode_cast_spell(recipe, None, 0),
+                },
+                None,
+            )))
+        }
         GameplayCommand::Fish => {
             let player = player_guid
                 .filter(|guid| guid.0 != 0)
@@ -739,6 +755,18 @@ pub(super) fn encode_gameplay_command(
                 ClientFrame {
                     opcode: CMSG_GAMEOBJ_USE,
                     body: raw_guid_body(entity),
+                },
+                None,
+            )))
+        }
+        GameplayCommand::SkinCorpse { spell, target } => {
+            if target.0 == 0 || !wow_domain::gathering::SKINNING_SPELLS.contains(&spell) {
+                return Err("skinning requires observed corpse and a stock Skinning spell".into());
+            }
+            Ok(Some((
+                ClientFrame {
+                    opcode: WOTLK_CMSG_CAST_SPELL,
+                    body: encode_cast_spell(spell, Some(target), 0x0000_0002),
                 },
                 None,
             )))

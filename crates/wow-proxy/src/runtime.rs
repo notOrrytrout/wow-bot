@@ -71,7 +71,8 @@ fn bot_loot_target_for_command(command: &GameplayCommand) -> Option<EntityId> {
         GameplayCommand::Loot(target)
         | GameplayCommand::UseGameObject(target)
         | GameplayCommand::UseFishingBobber(target)
-        | GameplayCommand::GatherResource { target, .. } => Some(*target),
+        | GameplayCommand::GatherResource { target, .. }
+        | GameplayCommand::SkinCorpse { target, .. } => Some(*target),
         GameplayCommand::CastGameObject {
             spell,
             target,
@@ -3246,7 +3247,8 @@ fn bot_targeted_cast(command: &GameplayCommand) -> Option<(u32, Option<EntityId>
         GameplayCommand::MaintainBuff { spell, target } => Some((*spell, Some(*target))),
         GameplayCommand::SummonPet { spell, player } => Some((*spell, Some(*player))),
         GameplayCommand::CastGameObject { spell, target, .. }
-        | GameplayCommand::GatherResource { spell, target } => Some((*spell, Some(*target))),
+        | GameplayCommand::GatherResource { spell, target }
+        | GameplayCommand::SkinCorpse { spell, target } => Some((*spell, Some(*target))),
         GameplayCommand::UseItemInstance { spell, target, .. } if *spell != 0 => {
             Some((*spell, *target))
         }
@@ -4422,6 +4424,63 @@ mod quest_protocol_tests {
         );
         assert!(controlled_abilities_observation(0x0179, &body[..57]).is_none());
         assert!(controlled_abilities_observation(0x0179, &[0; 8]).is_none());
+    }
+
+    #[test]
+    fn skinning_uses_stock_unit_target_and_exact_corpse_loot() {
+        let mut clock = MovementClock::default();
+        let target = EntityId(0x0102);
+        let typed = GameplayCommand::SkinCorpse {
+            spell: 8613,
+            target,
+        };
+        let (frame, movement) =
+            encode_gameplay_command(typed.clone(), Some(EntityId(9)), None, 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(frame.opcode, 0x012E);
+        assert_eq!(frame.body, [0, 0xA5, 0x21, 0, 0, 0, 2, 0, 0, 0, 3, 2, 1]);
+        assert!(movement.is_none());
+        assert_eq!(bot_loot_target_for_command(&typed), Some(target));
+        assert!(gameobject_report_use_for_command(&typed).is_none());
+        assert!(
+            encode_gameplay_command(
+                GameplayCommand::SkinCorpse {
+                    spell: 2366,
+                    target
+                },
+                None,
+                None,
+                0,
+                &mut clock
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reviewed_crafts_use_stock_no_target_cast_and_never_open_bot_loot() {
+        let mut clock = MovementClock::default();
+        let command = GameplayCommand::CraftRecipe { recipe: 2330 };
+        assert_eq!(bot_loot_target_for_command(&command), None);
+        let (frame, movement) =
+            encode_gameplay_command(command.clone(), Some(EntityId(1)), None, 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(frame.opcode, 0x012E);
+        assert_eq!(frame.body, [0, 0x1a, 0x09, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(movement.is_none());
+        assert!(encode_gameplay_command(command, None, None, 0, &mut clock).is_err());
+        assert!(
+            encode_gameplay_command(
+                GameplayCommand::CraftRecipe { recipe: 99999999 },
+                Some(EntityId(1)),
+                None,
+                0,
+                &mut clock
+            )
+            .is_err()
+        );
     }
 
     #[test]

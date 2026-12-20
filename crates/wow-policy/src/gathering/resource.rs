@@ -27,15 +27,7 @@ pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<
         .find(|node| node.entry_id == object.entry)?;
     let (skill, spells) = match node.kind {
         GatheringKind::Mining => {
-            let inventory = &state.inventory;
-            if !((inventory.instances_authoritative
-                && inventory.usable_instance(MINING_PICK).is_some())
-                || (inventory.equipment_slots_authoritative
-                    && inventory
-                        .equipped_items
-                        .values()
-                        .any(|&item| item == MINING_PICK)))
-            {
+            if !has_observed_tool(snapshot, MINING_PICK) {
                 return None;
             }
             (MINING_SKILL, MINING_SPELLS)
@@ -55,6 +47,25 @@ pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<
 }
 
 pub fn ready_to_gather(snapshot: &Snapshot, target: EntityId, spell: u32) -> bool {
+    safe_to_gather(snapshot) && observed_resource_spell(snapshot, target) == Some(spell)
+}
+
+pub(super) fn has_observed_tool(snapshot: &Snapshot, tool: u32) -> bool {
+    has_observed_tool_where(snapshot, |item| item == tool)
+}
+
+pub(super) fn has_observed_tool_where(snapshot: &Snapshot, matches: impl Fn(u32) -> bool) -> bool {
+    let inventory = &snapshot.state.inventory;
+    (inventory.instances_authoritative
+        && inventory
+            .instances
+            .values()
+            .any(|stack| stack.count > 0 && matches(stack.item)))
+        || (inventory.equipment_slots_authoritative
+            && inventory.equipped_items.values().copied().any(matches))
+}
+
+pub(super) fn safe_to_gather(snapshot: &Snapshot) -> bool {
     let state = &snapshot.state;
     let Some(player) = state
         .session
@@ -84,7 +95,6 @@ pub fn ready_to_gather(snapshot: &Snapshot, target: EntityId, spell: u32) -> boo
             .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
         && !state.active_casts.contains_key(&player)
         && crate::combat::engagement::attackers(snapshot).is_empty()
-        && observed_resource_spell(snapshot, target) == Some(spell)
 }
 
 #[cfg(test)]

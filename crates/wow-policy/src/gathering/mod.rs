@@ -1,7 +1,9 @@
 pub mod bootstrap;
 pub mod capability;
+pub mod craft_action;
 pub mod crafting;
 pub mod fishing;
 pub mod professions;
 pub mod resource;
+pub mod skinning;
 pub mod targets;

@@ -265,6 +265,7 @@ mod tests {
                 mount_min_travel_yards: 80,
                 auto_bank_deposit_enabled: true,
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 bank_keep_item_ids: Vec::new(),
             },
             ..RuntimeTuning::default()

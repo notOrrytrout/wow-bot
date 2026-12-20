@@ -9,6 +9,7 @@ wow-control-proto.workspace = true
 wow-domain.workspace = true
 wow-infra.workspace = true
 wow-state.workspace = true
+wow-policy.workspace = true
 wow-tentacli-adapter.workspace = true
 
 anyhow.workspace = true

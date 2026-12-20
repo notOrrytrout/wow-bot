@@ -33,13 +33,14 @@ const GROUPS: &[(&str, &str)] = &[
     ("world", "state nearby"),
     (
         "character",
-        "status position inventory equipment spells talents skills buffs cooldowns",
+        "status position inventory equipment spells talents skills professions buffs cooldowns",
     ),
     (
         "quest",
         "list progress available start search objectives blockers",
     ),
     ("memory", "inspect"),
+    ("craft", "recipes"),
     ("mission", "current history explain cancel"),
     ("decision", "current history rejected explain"),
     ("combat", "status history encounter attackers pet"),
@@ -445,6 +446,41 @@ fn execute(m: &ArgMatches) -> Result<()> {
     }
     if group == "schema" {
         return emit(m, &schemas(selector)?);
+    }
+    if (group, op) == ("craft", "recipes") {
+        let filter = selector.map(str::to_ascii_lowercase);
+        let numeric = filter
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok());
+        let limit = seconds(m, "limit", 100)?;
+        anyhow::ensure!((1..=1000).contains(&limit), "invalid_arguments");
+        let rows = wow_policy::gathering::crafting::craft_recipes()
+            .iter()
+            .filter(|recipe| {
+                if let Some(id) = numeric {
+                    recipe.spell_id == id || recipe.skill_line == id
+                } else {
+                    filter
+                        .as_ref()
+                        .is_none_or(|text| recipe.name.to_ascii_lowercase().contains(text))
+                }
+            });
+        let total = rows.clone().count();
+        let data = rows
+            .take(limit as usize)
+            .map(|recipe| {
+                json!({
+                    "spell":recipe.spell_id,"name":recipe.name,"profession_skill":recipe.skill_line,
+                    "minimum_rank":recipe.min_skill,"output_item":recipe.output_item,
+                    "reagents":recipe.reagents,"tools":recipe.tool_items,
+                    "tool_categories":recipe.tool_categories,"focus":recipe.spell_focus
+                })
+            })
+            .collect::<Vec<_>>();
+        return emit(
+            m,
+            &json!({"source":"stock_catalog","total":total,"recipes":data}),
+        );
     }
     if group == "debug" && matches!(op, "action-preview" | "action-run") {
         return action_preview::run(m, op == "action-run");

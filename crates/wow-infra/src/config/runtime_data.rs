@@ -75,8 +75,85 @@ pub struct MaintenanceTuning {
     pub auto_bank_deposit_enabled: bool,
     /// Bootstrap selected profession skills when a safe matching trainer is nearby.
     pub auto_professions_enabled: bool,
+    pub professions: ProfessionTrainingSelection,
     /// Item IDs that automatic bank deposits must keep in the backpack.
     pub bank_keep_item_ids: Vec<u32>,
+}
+
+/// Missing configuration preserves class-based primary defaults. An explicit
+/// empty list disables new primary training without removing learned skills.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfessionTrainingSelection {
+    #[serde(deserialize_with = "deserialize_primary_professions")]
+    pub primary: Option<Vec<PrimaryProfession>>,
+    /// Opportunistically train First Aid from a matching current trainer list.
+    pub first_aid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimaryProfession {
+    Alchemy,
+    Blacksmithing,
+    Enchanting,
+    Engineering,
+    Herbalism,
+    Inscription,
+    Jewelcrafting,
+    Leatherworking,
+    Mining,
+    Skinning,
+    Tailoring,
+}
+
+impl PrimaryProfession {
+    pub const ALL: [Self; 11] = [
+        Self::Alchemy,
+        Self::Blacksmithing,
+        Self::Enchanting,
+        Self::Engineering,
+        Self::Herbalism,
+        Self::Inscription,
+        Self::Jewelcrafting,
+        Self::Leatherworking,
+        Self::Mining,
+        Self::Skinning,
+        Self::Tailoring,
+    ];
+
+    pub const fn skill(self) -> u32 {
+        match self {
+            Self::Alchemy => 171,
+            Self::Blacksmithing => 164,
+            Self::Enchanting => 333,
+            Self::Engineering => 202,
+            Self::Herbalism => 182,
+            Self::Inscription => 773,
+            Self::Jewelcrafting => 755,
+            Self::Leatherworking => 165,
+            Self::Mining => 186,
+            Self::Skinning => 393,
+            Self::Tailoring => 197,
+        }
+    }
+}
+
+fn deserialize_primary_professions<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<PrimaryProfession>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let choices = Option::<Vec<PrimaryProfession>>::deserialize(deserializer)?;
+    if let Some(choices) = &choices
+        && (choices.len() > 2 || (choices.len() == 2 && choices[0] == choices[1]))
+    {
+        return Err(serde::de::Error::custom(
+            "expected at most two distinct primary professions",
+        ));
+    }
+    Ok(choices)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,6 +210,7 @@ impl Default for MaintenanceTuning {
             mount_min_travel_yards: 80,
             auto_bank_deposit_enabled: true,
             auto_professions_enabled: true,
+            professions: ProfessionTrainingSelection::default(),
             bank_keep_item_ids: Vec::new(),
         }
     }
@@ -244,5 +322,37 @@ mod tests {
         assert!(configured.need_usable_upgrades);
         assert!(configured.greed_non_upgrades);
         assert_eq!(configured.max_need_quality(), 7);
+    }
+}
+
+#[cfg(test)]
+mod profession_selection_tests {
+    use super::*;
+
+    #[test]
+    fn named_primary_selection_is_bounded_and_opt_in_for_first_aid() {
+        let parse = |json| serde_json::from_str::<ProfessionTrainingSelection>(json);
+        let defaults = parse("{}").unwrap();
+        assert_eq!(defaults.primary, None);
+        assert!(!defaults.first_aid);
+        let explicit =
+            parse(r#"{"primary":["inscription","jewelcrafting"],"first_aid":true}"#).unwrap();
+        assert_eq!(
+            explicit.primary,
+            Some(vec![
+                PrimaryProfession::Inscription,
+                PrimaryProfession::Jewelcrafting
+            ])
+        );
+        assert!(explicit.first_aid);
+        assert_eq!(parse(r#"{"primary":[]}"#).unwrap().primary, Some(vec![]));
+        for bad in [
+            r#"{"primary":["alchemy","alchemy"]}"#,
+            r#"{"primary":["alchemy","mining","skinning"]}"#,
+            r#"{"primary":["first_aid"]}"#,
+            r#"{"primary":["archaeology"]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

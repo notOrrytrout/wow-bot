@@ -192,6 +192,7 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         | GameplayCommand::ChooseQuestReward { giver: target, .. }
         | GameplayCommand::CastGameObject { target, .. }
         | GameplayCommand::GatherResource { target, .. }
+        | GameplayCommand::SkinCorpse { target, .. }
         | GameplayCommand::VendorBuy { vendor: target, .. }
         | GameplayCommand::VendorList { vendor: target }
         | GameplayCommand::TrainerList { trainer: target }
@@ -233,6 +234,7 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         | GameplayCommand::PetSetReaction { .. }
         | GameplayCommand::PetSetAutocast { .. }
         | GameplayCommand::Fish
+        | GameplayCommand::CraftRecipe { .. }
         | GameplayCommand::StopMovement
         | GameplayCommand::CancelMount
         | GameplayCommand::CancelAura { .. }

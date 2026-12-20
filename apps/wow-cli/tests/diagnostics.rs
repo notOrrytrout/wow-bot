@@ -538,6 +538,10 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
 #[test]
 fn live_debug_cli_sends_new_typed_actions_through_the_existing_socket() {
     mock_live_debug_send(json!({"type":"fish"}), "cast_finished_observed");
+    mock_live_debug_send(
+        json!({"type":"craft","recipe":2330}),
+        "craft_finished_observed",
+    );
     mock_live_debug_send(json!({"type":"pet_follow","pet":2}), "transport_accepted");
 }
 
@@ -803,6 +807,7 @@ fn debug_action_schema_lists_typed_cast_and_recall_not_automatic_actions() {
             .unwrap(),
     );
     assert_eq!(response["actions"]["fish"], json!([]));
+    assert_eq!(response["actions"]["craft"], json!(["recipe"]));
     assert_eq!(response["actions"]["pet_follow"], json!(["pet"]));
     for operation in [
         "raw",
@@ -848,4 +853,57 @@ fn memory_inspect_only_exposes_scoped_reconnect_counters() {
             "scope":"session", "reconnect_scope":"same_worker_same_character", "death_risk_count":2
         })
     );
+}
+
+#[test]
+fn crafting_recipe_lookup_is_offline_reviewed_data() {
+    let fixture = Fixture::new();
+    let result = success(
+        fixture
+            .cli()
+            .args(["craft", "recipes", "2330", "--offline", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["source"], "stock_catalog");
+    assert_eq!(result["recipes"][0]["name"], "Minor Healing Potion");
+    assert_eq!(
+        result["recipes"][0]["reagents"],
+        json!([[2447, 1], [765, 1], [3371, 1]])
+    );
+}
+
+#[test]
+fn profession_view_reports_snapshot_evidence_offline_without_changing_skills_view() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+
+    let fixture = Fixture::new();
+    let path = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let skills = json!({"755":[1,75]});
+    let professions = json!({
+        "observed":true,"trained":[{"name":"jewelcrafting","skill":755,"rank":1,"max":75}],
+        "auto_training_enabled":true,"primary_selection":["jewelcrafting","mining"],
+        "opportunistic_first_aid":false
+    });
+    fs::write(
+        &path,
+        json!({"format_version":1,"run_id":"fixture-run","lane":7,"unix_ms":1,
+        "character":{"skills":skills,"professions":professions}})
+        .to_string(),
+    )
+    .unwrap();
+
+    for (op, expected) in [("professions", professions), ("skills", skills)] {
+        let result = success(
+            fixture
+                .cli()
+                .args(["character", op, "--lane", "7", "--offline", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["run_id"], "fixture-run");
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["data"], expected);
+    }
 }

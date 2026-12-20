@@ -16,6 +16,7 @@ pub(super) struct PendingDebugAction {
     player: EntityId,
     spell: Option<u32>,
     arrival: Option<WorldPosition>,
+    craft: Option<super::crafting::CraftEvidence>,
     observations: CastObservations,
     action_id: ActionId,
     task: TaskId,
@@ -32,6 +33,7 @@ struct PreparedDebugAction {
     command: GameplayCommand,
     spell: Option<u32>,
     arrival: Option<WorldPosition>,
+    craft: Option<super::crafting::CraftEvidence>,
 }
 
 #[derive(Default)]
@@ -96,7 +98,9 @@ impl LaneEngine {
             id,
             task,
             origin: match command {
-                GameplayCommand::PetFollow { .. } | GameplayCommand::Fish => PlanOrigin::Operator,
+                GameplayCommand::PetFollow { .. }
+                | GameplayCommand::Fish
+                | GameplayCommand::CraftRecipe { .. } => PlanOrigin::Operator,
                 _ => PlanOrigin::Llm,
             },
             stamp: self.state.stamp(),
@@ -234,6 +238,7 @@ impl LaneEngine {
             player,
             spell: prepared.spell,
             arrival: prepared.arrival,
+            craft: prepared.craft,
             observations: CastObservations::default(),
             action_id,
             task,
@@ -259,6 +264,23 @@ impl LaneEngine {
         }
         if self.observed_mounted() == Some(true) {
             return Err("dismount_required");
+        }
+        if let DebugGameplayAction::Craft { recipe } = *action {
+            if self.craft.pending() {
+                return Err("craft_already_pending");
+            }
+            let snapshot = Snapshot::from_state(state);
+            let verified = wow_policy::gathering::craft_action::ready(&snapshot, recipe)?;
+            return Ok(PreparedDebugAction {
+                command: GameplayCommand::CraftRecipe { recipe },
+                spell: Some(recipe),
+                arrival: None,
+                craft: Some(super::crafting::CraftEvidence::new(
+                    verified,
+                    player,
+                    &self.state,
+                )),
+            });
         }
         let (command, spell, arrival) = match *action {
             DebugGameplayAction::Fish => {
@@ -355,6 +377,7 @@ impl LaneEngine {
             command,
             spell,
             arrival,
+            craft: None,
         })
     }
 
@@ -403,6 +426,7 @@ impl LaneEngine {
                     return;
                 }
             };
+            pending.craft = prepared.craft;
             pending.sent_unix_ms = now;
             pending.until = Instant::now() + OBSERVATION_TIMEOUT;
             self.debug_status(
@@ -441,6 +465,15 @@ impl LaneEngine {
             || action.stamp.movement != stamp.movement
         {
             self.finish_debug_action("cancelled", "lane_authority_changed");
+        } else if let Some(craft) = &action.craft {
+            if let Some(result) = craft.result(&self.state) {
+                let status = if result == "craft_output_observed" {
+                    "craft_finished_observed"
+                } else {
+                    "craft_unconfirmed"
+                };
+                self.finish_debug_action(status, result);
+            }
         } else if Instant::now() >= action.until {
             self.finish_debug_action("timeout", "required_observation_missing");
         } else if action.arrival.is_none()
@@ -466,6 +499,12 @@ impl LaneEngine {
                     | ProtocolObservation::LeftWorld
             ) {
                 self.finish_debug_action("cancelled", "world_session_changed");
+            }
+            return;
+        }
+        if let Some(craft) = &mut action.craft {
+            if let Some(result) = craft.observe(observation) {
+                self.finish_debug_action("craft_unconfirmed", result);
             }
             return;
         }

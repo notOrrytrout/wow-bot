@@ -1,6 +1,7 @@
 use super::spatial;
 use wow_domain::time::Millis;
 use wow_domain::*;
+use wow_infra::config::runtime_data::ProfessionTrainingSelection;
 use wow_state::Snapshot;
 
 pub struct ValidationContext {
@@ -9,6 +10,7 @@ pub struct ValidationContext {
     pub permissions: PermissionSet,
     pub bank_keep_item_ids: Vec<u32>,
     pub auto_professions_enabled: bool,
+    pub professions: ProfessionTrainingSelection,
     pub battleground_pvp_authorized: bool,
     pub fresh_group_loot_rolls: Vec<(EntityId, u32)>,
 }
@@ -88,6 +90,16 @@ impl ActionValidator {
                 true,
             );
         }
+        if let GameplayCommand::SkinCorpse { spell, target } = action.command
+            && wow_policy::gathering::skinning::ready_skinning_spell(snapshot, target)
+                .is_none_or(|(observed, _)| observed != spell)
+        {
+            return reject(
+                "skinning_corpse_not_ready",
+                "skinning needs the current ready corpse, skill, spell, and tool",
+                true,
+            );
+        }
         if let Some(movement) = spatial::movement_requirement(snapshot, &action.command) {
             return ValidationOutcome::NeedsMovement(movement);
         }
@@ -99,7 +111,7 @@ impl ActionValidator {
             && matches!(
                 action.command,
                 GameplayCommand::TrainerBuy { trainer, .. }
-                    if wow_policy::gathering::professions::is_nearby_profession_trainer(
+                    if wow_policy::gathering::professions::is_current_profession_trainer(
                         snapshot, trainer
                     )
             )
@@ -116,6 +128,7 @@ impl ActionValidator {
             &action.command,
             context.battleground_pvp_authorized,
             &context.fresh_group_loot_rolls,
+            &context.professions,
         ) {
             return outcome;
         }
@@ -171,7 +184,7 @@ fn validate_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Result<(), ValidationOutcome> {
-    validate_command_with_battleground(snapshot, command, false, &[])
+    validate_command_with_battleground(snapshot, command, false, &[], &Default::default())
 }
 
 fn validate_command_with_battleground(
@@ -179,12 +192,13 @@ fn validate_command_with_battleground(
     command: &GameplayCommand,
     battleground_pvp_authorized: bool,
     fresh_group_loot_rolls: &[(EntityId, u32)],
+    professions: &ProfessionTrainingSelection,
 ) -> Result<(), ValidationOutcome> {
     validate_spatial_command(snapshot, command, battleground_pvp_authorized)?;
     validate_battleground_command(snapshot, command)?;
     validate_group_loot_command(snapshot, command, fresh_group_loot_rolls)?;
     validate_quest_command(snapshot, command)?;
-    validate_economy_command(snapshot, command)
+    validate_economy_command_for_selection(snapshot, command, professions)
 }
 
 fn validate_battleground_command(
@@ -384,6 +398,13 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::Cast { spell, target } => {
+            if wow_policy::gathering::crafting::craft_recipe(*spell).is_some() {
+                return Err(reject(
+                    "typed_craft_required",
+                    "production recipes use the typed craft command",
+                    false,
+                ));
+            }
             if !snapshot.state.capabilities.spells.contains(spell)
                 && !(*spell == 5019 && wow_policy::combat::selector::has_equipped_wand(snapshot))
             {
@@ -509,6 +530,15 @@ fn validate_spatial_command(
                 return Err(reject(
                     "spell_unavailable",
                     &format!("pet summon is not ready: {reason:?}"),
+                    true,
+                ));
+            }
+        }
+        GameplayCommand::CraftRecipe { recipe } => {
+            if let Err(code) = wow_policy::gathering::craft_action::ready(snapshot, *recipe) {
+                return Err(reject(
+                    code,
+                    "crafting requires the reviewed recipe, current skill, materials and a safe crafting location",
                     true,
                 ));
             }
@@ -686,9 +716,18 @@ fn validate_quest_command(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_economy_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
+) -> Result<(), ValidationOutcome> {
+    validate_economy_command_for_selection(snapshot, command, &Default::default())
+}
+
+fn validate_economy_command_for_selection(
+    snapshot: &Snapshot,
+    command: &GameplayCommand,
+    professions: &ProfessionTrainingSelection,
 ) -> Result<(), ValidationOutcome> {
     match command {
         GameplayCommand::SetAmmo { item } => {
@@ -811,7 +850,9 @@ fn validate_economy_command(
         GameplayCommand::TrainerList { trainer } => {
             if !is_nearby_class_trainer(snapshot, *trainer)
                 && !wow_policy::gathering::professions::is_nearby_profession_trainer(
-                    snapshot, *trainer,
+                    snapshot,
+                    *trainer,
+                    professions,
                 )
             {
                 return Err(reject(
@@ -843,11 +884,10 @@ fn validate_economy_command(
             });
             let class_trainer = snapshot.state.trainer.trainer_type == Some(0)
                 && is_nearby_class_trainer(snapshot, *trainer);
-            let profession_trainer = snapshot.state.trainer.trainer_type == Some(2)
-                && wow_policy::gathering::professions::is_nearby_profession_trainer(
+            let profession_trainer =
+                wow_policy::gathering::professions::is_current_profession_trainer(
                     snapshot, *trainer,
-                )
-                && wow_policy::gathering::professions::training_state_safe(snapshot);
+                ) && wow_policy::gathering::professions::training_state_safe(snapshot);
             let valid = snapshot.state.trainer.trainer == Some(*trainer)
                 && (class_trainer || profession_trainer)
                 && offer.is_some_and(|offer| {
@@ -865,6 +905,7 @@ fn validate_economy_command(
                             snapshot,
                             *trainer,
                             offer.spell,
+                            professions,
                         )
                         .is_some()
                     }));
@@ -1313,9 +1354,9 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::CastOnItem { .. } | GameplayCommand::UseItemOnItem { .. } => {
             PermissionSet::MAINTENANCE
         }
-        GameplayCommand::EquipItem { .. } | GameplayCommand::SetAmmo { .. } => {
-            PermissionSet::MAINTENANCE
-        }
+        GameplayCommand::CraftRecipe { .. }
+        | GameplayCommand::EquipItem { .. }
+        | GameplayCommand::SetAmmo { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::RepairEquipment { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::PetSetReaction { .. } | GameplayCommand::PetSetAutocast { .. } => {
             PermissionSet::MAINTENANCE
@@ -1323,9 +1364,9 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::Loot(_) => PermissionSet::LOOT,
         GameplayCommand::Gather(_) | GameplayCommand::Fish => PermissionSet::GATHER,
         // The matched loot window is automatically serviced by the proxy.
-        GameplayCommand::UseFishingBobber(_) | GameplayCommand::GatherResource { .. } => {
-            PermissionSet::GATHER | PermissionSet::LOOT
-        }
+        GameplayCommand::UseFishingBobber(_)
+        | GameplayCommand::GatherResource { .. }
+        | GameplayCommand::SkinCorpse { .. } => PermissionSet::GATHER | PermissionSet::LOOT,
         GameplayCommand::ExploreFrostmaneHold { .. }
         | GameplayCommand::QueryQuestGivers
         | GameplayCommand::QueryQuest { .. }
@@ -1611,6 +1652,7 @@ mod tests {
                     permissions: PermissionSet::COMBAT,
                     bank_keep_item_ids: Vec::new(),
                     auto_professions_enabled: true,
+                    professions: Default::default(),
                     battleground_pvp_authorized: false,
                     fresh_group_loot_rolls: Vec::new(),
                 },
@@ -1799,6 +1841,7 @@ mod tests {
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
             auto_professions_enabled: true,
+            professions: Default::default(),
             battleground_pvp_authorized,
             fresh_group_loot_rolls: Vec::new(),
             permissions: PermissionSet::COMBAT,
@@ -1862,6 +1905,7 @@ mod tests {
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
             auto_professions_enabled: true,
+            professions: Default::default(),
             battleground_pvp_authorized: false,
             fresh_group_loot_rolls,
             permissions: PermissionSet::GROUP,
@@ -2028,6 +2072,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
@@ -2060,6 +2105,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
@@ -2090,6 +2136,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
@@ -2293,6 +2340,7 @@ mod tests {
                 permissions: PermissionSet::MAINTENANCE,
                 bank_keep_item_ids: vec![2589],
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
             },
@@ -2327,6 +2375,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ECONOMY,
@@ -2345,6 +2394,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ECONOMY | PermissionSet::ASSET_TRANSFER,
@@ -2502,6 +2552,7 @@ mod tests {
                 permissions: PermissionSet::MAINTENANCE,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: false,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
             },
@@ -2517,6 +2568,68 @@ mod tests {
         state.trainer.offers[0].spell = mapping.spell;
         state.entities.0.get_mut(&trainer).unwrap().npc_flags = Some(0x40);
         assert!(validate_command(&Snapshot::from_state(&state), &command).is_err());
+
+        use wow_infra::config::runtime_data::PrimaryProfession::Jewelcrafting;
+        let (service, mapping) = catalog
+            .world()
+            .trainer_services
+            .iter()
+            .find_map(|service| {
+                service
+                    .spell_skills
+                    .iter()
+                    .find(|mapping| mapping.skill == Jewelcrafting.skill())
+                    .map(|mapping| (service, mapping))
+            })
+            .unwrap();
+        let entity = state.entities.0.get_mut(&trainer).unwrap();
+        entity.npc_flags = Some(0x50);
+        entity.entry = service.entry_id;
+        state.trainer.offers[0].spell = mapping.spell;
+        let command = GameplayCommand::TrainerBuy {
+            trainer,
+            spell: mapping.spell,
+        };
+        let permitted = ProfessionTrainingSelection {
+            primary: Some(vec![Jewelcrafting]),
+            first_aid: false,
+        };
+        let validate_purchase = |state: &AuthoritativeState, professions| {
+            ActionValidator::validate(
+                &Snapshot::from_state(state),
+                ValidationContext {
+                    current: base_stamp(),
+                    stage: ActivationStage::Maintain,
+                    permissions: PermissionSet::MAINTENANCE,
+                    bank_keep_item_ids: Vec::new(),
+                    auto_professions_enabled: true,
+                    professions,
+                    battleground_pvp_authorized: false,
+                    fresh_group_loot_rolls: Vec::new(),
+                },
+                ProposedAction {
+                    id: ActionId(31),
+                    task: TaskId(32),
+                    origin: PlanOrigin::SystemPolicy,
+                    stamp: base_stamp(),
+                    command: command.clone(),
+                },
+            )
+        };
+        assert!(matches!(
+            validate_purchase(&state, Default::default()),
+            ValidationOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            validate_purchase(&state, permitted.clone()),
+            ValidationOutcome::Sendable(_)
+        ));
+        state.professions.skills.insert(164, (1, 75));
+        state.professions.slots.insert(1, 186);
+        assert!(matches!(
+            validate_purchase(&state, permitted),
+            ValidationOutcome::Rejected(_)
+        ));
     }
 
     #[test]
@@ -2573,6 +2686,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::MAINTENANCE,
@@ -2611,6 +2725,7 @@ mod tests {
                     stage: ActivationStage::Act,
                     bank_keep_item_ids: Vec::new(),
                     auto_professions_enabled: true,
+                    professions: Default::default(),
                     battleground_pvp_authorized: false,
                     fresh_group_loot_rolls: Vec::new(),
                     permissions: PermissionSet::ALL,
@@ -2883,6 +2998,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::empty(),
@@ -2954,6 +3070,7 @@ mod tests {
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
                 auto_professions_enabled: true,
+                professions: Default::default(),
                 battleground_pvp_authorized: false,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
@@ -2996,6 +3113,7 @@ mod tests {
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
             auto_professions_enabled: true,
+            professions: Default::default(),
             battleground_pvp_authorized: false,
             fresh_group_loot_rolls: Vec::new(),
             permissions: PermissionSet::MOVE,
@@ -3008,6 +3126,7 @@ mod tests {
                     stage: ActivationStage::Act,
                     bank_keep_item_ids: Vec::new(),
                     auto_professions_enabled: true,
+                    professions: Default::default(),
                     battleground_pvp_authorized: false,
                     fresh_group_loot_rolls: Vec::new(),
                     permissions: PermissionSet::MOVE,

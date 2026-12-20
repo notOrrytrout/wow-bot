@@ -72,6 +72,9 @@ pub enum DebugGameplayAction {
     },
     /// Cast Fishing once; this does not click a bobber or collect loot.
     Fish,
+    Craft {
+        recipe: u32,
+    },
     CastSelf {
         spell: u32,
     },
@@ -291,6 +294,13 @@ pub enum GameplayCommand {
         body: Vec<u8>,
     },
     UseFishingBobber(EntityId),
+    CraftRecipe {
+        recipe: u32,
+    },
+    SkinCorpse {
+        spell: u32,
+        target: EntityId,
+    },
     /// Known profession open-lock cast for one observed resource node.
     GatherResource {
         spell: u32,
@@ -317,7 +327,9 @@ impl GameplayCommand {
                 | Self::ExploreFrostmaneHold { .. }
                 | Self::Fish
                 | Self::UseFishingBobber(_)
+                | Self::CraftRecipe { .. }
                 | Self::GatherResource { .. }
+                | Self::SkinCorpse { .. }
         )
     }
 }
@@ -328,7 +340,11 @@ impl PlanOrigin {
         match command {
             GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
             GameplayCommand::ExploreFrostmaneHold { .. }
+            | GameplayCommand::SkinCorpse { .. }
             | GameplayCommand::GatherResource { .. } => return self == Self::SystemPolicy,
+            GameplayCommand::CraftRecipe { .. } => {
+                return matches!(self, Self::SystemPolicy | Self::Operator);
+            }
             _ => {}
         }
         match self {

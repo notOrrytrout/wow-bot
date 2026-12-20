@@ -22,6 +22,7 @@ use wow_state::{ProtocolObservation, Snapshot, reduce};
 mod battleground_escort;
 mod combat_interrupt;
 mod companion_recovery;
+mod crafting;
 mod debug_action;
 mod fishing;
 mod frostmane;
@@ -159,9 +160,14 @@ fn nearby_class_trainer(snapshot: &Snapshot) -> Option<EntityId> {
     .map(|(trainer, _)| trainer)
 }
 
-fn has_nearby_profession_trainer(snapshot: &Snapshot) -> bool {
+fn has_nearby_profession_trainer(
+    snapshot: &Snapshot,
+    selection: &wow_infra::config::runtime_data::ProfessionTrainingSelection,
+) -> bool {
     snapshot.state.entities.0.values().any(|entity| {
-        wow_policy::gathering::professions::is_nearby_profession_trainer(snapshot, entity.id)
+        wow_policy::gathering::professions::is_nearby_profession_trainer(
+            snapshot, entity.id, selection,
+        )
     })
 }
 
@@ -498,6 +504,7 @@ pub struct LaneEngine {
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
     pending_debug: Option<PendingDebugAction>,
+    craft: crafting::CraftFlow,
     debug_request_history: Vec<(u64, u64)>,
     movement_controller: Option<wow_navigation::MovementController>,
     transport_routes: Option<wow_navigation::transports::ValidatedTransportRoutes>,
@@ -564,6 +571,7 @@ pub struct LaneEngine {
     pve_interrupts: combat_interrupt::PveInterrupts,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
+    attempted_skinning: BTreeSet<EntityId>,
     group_pull_delay: Option<GroupPullDelay>,
 }
 
@@ -611,6 +619,7 @@ impl LaneEngine {
             last_wait_reason: None,
             last_dispatch: DispatchOutcome::Rejected,
             pending_debug: None,
+            craft: Default::default(),
             debug_request_history: Vec::new(),
             movement_controller: None,
             transport_routes: None,
@@ -677,6 +686,7 @@ impl LaneEngine {
             pve_interrupts: Default::default(),
             fishing: Default::default(),
             gather_dispatched_until: None,
+            attempted_skinning: BTreeSet::new(),
             group_pull_delay: None,
         }
     }
@@ -731,6 +741,7 @@ impl LaneEngine {
                 | GameplayCommand::CastGameObject { .. }
                 | GameplayCommand::Gather(_)
                 | GameplayCommand::GatherResource { .. }
+                | GameplayCommand::SkinCorpse { .. }
                 | GameplayCommand::VendorList { .. }
                 | GameplayCommand::VendorBuy { .. }
                 | GameplayCommand::VendorSell { .. }
@@ -875,6 +886,7 @@ impl LaneEngine {
             MissionIntent::Idle => "idle",
             MissionIntent::Quest => "quest",
             MissionIntent::Gather { .. } => "gather",
+            MissionIntent::Craft { .. } => "craft",
             MissionIntent::Grind { .. } => "grind",
             MissionIntent::Battleground { .. } => "battleground",
             MissionIntent::Party { .. } => "party",
@@ -948,6 +960,25 @@ impl LaneEngine {
         })).collect::<Vec<_>>();
         let search = self.search_diagnostics();
         let blockers = Self::search_blockers(&search);
+        use wow_infra::config::runtime_data::PrimaryProfession;
+        use wow_policy::gathering::professions::{COOKING, FIRST_AID, FISHING};
+        let ranks = &state.professions.skills;
+        let maintenance = &self.runtime_tuning.maintenance;
+        let trained_professions = state.professions.known.then(|| {
+            PrimaryProfession::ALL
+                .into_iter()
+                .map(|profession| (json!(profession), profession.skill()))
+                .chain([
+                    (json!("cooking"), COOKING),
+                    (json!("fishing"), FISHING),
+                    (json!("first_aid"), FIRST_AID),
+                ])
+                .filter_map(|(name, skill)| {
+                    let &(rank, max) = ranks.get(&skill)?;
+                    (rank > 0).then(|| json!({"name":name,"skill":skill,"rank":rank,"max":max}))
+                })
+                .collect::<Vec<_>>()
+        });
         logger.snapshot(self.state.lane,json!({
             "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
             "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
@@ -968,6 +999,10 @@ impl LaneEngine {
                 "spells":caps.spells.iter().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
                 "talents":&caps.active_talents[..caps.active_talents.len().min(COLLECTION_LIMIT)],
                 "skills":state.professions.skills.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "professions":{"observed":state.professions.known,"trained":trained_professions,
+                    "auto_training_enabled":maintenance.auto_professions_enabled,
+                    "primary_selection":maintenance.professions.primary,
+                    "opportunistic_first_aid":maintenance.professions.first_aid},
                 "cooldowns":caps.spell_cooldowns.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
                 "buffs":id.map(|i|state.auras.spells(i).into_iter().take(COLLECTION_LIMIT).collect::<Vec<_>>()),
                 "collection_limit":COLLECTION_LIMIT},
@@ -1022,6 +1057,7 @@ impl LaneEngine {
         match msg {
             LaneMessage::Observation(o) => {
                 self.observe_debug_action(&o);
+                self.craft.observe(&o);
                 match &o {
                     ProtocolObservation::InventoryInstances { items } => {
                         let before = &self.state.authoritative.inventory.items;
@@ -1247,12 +1283,14 @@ impl LaneEngine {
                     {
                         self.loot_retry_after.remove(&entity.id);
                         self.looted_corpses.remove(&entity.id);
+                        self.attempted_skinning.remove(&entity.id);
                     }
                     ProtocolObservation::EntityRemoved { entity } => {
                         self.loot_retry_after.remove(entity);
                         self.los_attempts.remove(entity);
                         self.los_blocked.remove(entity);
                         self.looted_corpses.remove(entity);
+                        self.attempted_skinning.remove(entity);
                     }
                     _ => {}
                 }
@@ -1775,6 +1813,7 @@ impl LaneEngine {
                 }
             }
             LaneMessage::ReplaceMission(m) => {
+                self.craft = Default::default();
                 self.fishing = Default::default();
                 self.reset_local_searches();
                 self.quest_search_visited.clear();
@@ -2089,7 +2128,10 @@ impl LaneEngine {
             .as_ref()
             .is_some_and(|movement| movement.purpose == MovementPurpose::ProfessionTrainer)
             && (!self.profession_trainer_travel_allowed(&snapshot)
-                || has_nearby_profession_trainer(&snapshot))
+                || has_nearby_profession_trainer(
+                    &snapshot,
+                    &self.runtime_tuning.maintenance.professions,
+                ))
         {
             self.stop_active_movement_for_handoff(
                 "profession trainer detour is no longer safe or needed",
@@ -2108,6 +2150,9 @@ impl LaneEngine {
         }
         if self.pending_movement.is_some() {
             return true;
+        }
+        if let MissionIntent::Craft { recipe } = self.state.mission.intent {
+            return self.tick_craft(recipe).await;
         }
         if let Some(result) = self.tick_safe_warlock_companion_recovery(&snapshot).await {
             return result;
@@ -2140,11 +2185,14 @@ impl LaneEngine {
             MissionIntent::Gather { resource } => {
                 if resource.eq_ignore_ascii_case("fishing") {
                     self.tick_fishing().await
+                } else if resource.trim().eq_ignore_ascii_case("skinning") {
+                    self.tick_skinning().await
                 } else {
                     self.tick_gather(&resource).await
                 }
             }
             MissionIntent::Grind { creature } => self.tick_grind(&creature).await,
+            MissionIntent::Craft { recipe } => self.tick_craft(recipe).await,
             MissionIntent::Battleground { battleground } => {
                 self.tick_battleground(true, battleground.as_deref()).await
             }
@@ -2266,6 +2314,49 @@ impl LaneEngine {
             MovementPurpose::SearchArea,
         );
         Some(true)
+    }
+
+    fn skinning_mission(&self) -> bool {
+        matches!(&self.state.mission.intent, MissionIntent::Gather { resource }
+            if resource.trim().eq_ignore_ascii_case("skinning"))
+            && self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::GATHER | PermissionSet::LOOT)
+    }
+
+    async fn tick_skinning(&mut self) -> bool {
+        if !self.skinning_mission()
+            || self.attempted_skinning.len() >= 256
+            || self
+                .gather_dispatched_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return true;
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let Some((target, spell, _)) = snapshot
+            .state
+            .entities
+            .0
+            .keys()
+            .copied()
+            .filter(|target| !self.attempted_skinning.contains(target))
+            .filter_map(|target| {
+                let (spell, distance) =
+                    wow_policy::gathering::skinning::ready_skinning_spell(&snapshot, target)?;
+                Some((target, spell, distance))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
+        else {
+            self.waiting(
+                "skinning is waiting for an eligible ready corpse, known skill and tool".into(),
+            );
+            return true;
+        };
+        self.propose_command(GameplayCommand::SkinCorpse { spell, target }, false)
+            .await
     }
 
     async fn tick_gather(&mut self, resource: &str) -> bool {
@@ -2706,6 +2797,7 @@ impl LaneEngine {
             permissions: self.state.mission.permissions,
             bank_keep_item_ids: maintenance.bank_keep_item_ids.clone(),
             auto_professions_enabled: maintenance.auto_professions_enabled,
+            professions: maintenance.professions.clone(),
             battleground_pvp_authorized: self.battleground_pvp_authorized(),
             fresh_group_loot_rolls: self.fresh_group_loot_rolls(Instant::now()),
         }
@@ -3479,13 +3571,14 @@ impl LaneEngine {
 
     fn profession_trainer_travel_allowed(&self, snapshot: &Snapshot) -> bool {
         self.profession_training_service_allowed(snapshot)
-            && wow_policy::gathering::professions::actionable_missing_skills(snapshot)
-                .is_some_and(|skills| !skills.is_empty())
+            && wow_policy::gathering::professions::bootstrap_due(
+                snapshot,
+                &self.runtime_tuning.maintenance.professions,
+            )
     }
 
     fn profession_training_service_allowed(&self, snapshot: &Snapshot) -> bool {
         if !self.runtime_tuning.maintenance.auto_professions_enabled
-            || !wow_policy::gathering::professions::bootstrap_due(snapshot)
             || matches!(
                 self.state.mission.intent,
                 MissionIntent::Party { .. } | MissionIntent::Raid { .. }
@@ -3515,6 +3608,7 @@ impl LaneEngine {
             snapshot,
             &self.maintenance_retry_after,
             now,
+            &self.runtime_tuning.maintenance.professions,
         )? {
             wow_policy::maintenance::MaintenanceDecision::TrainerList { trainer } => {
                 self.last_maintenance_status =
@@ -3544,7 +3638,7 @@ impl LaneEngine {
 
     fn tick_profession_trainer_travel(&mut self, snapshot: &Snapshot) -> Option<bool> {
         if !self.profession_trainer_travel_allowed(snapshot)
-            || has_nearby_profession_trainer(snapshot)
+            || has_nearby_profession_trainer(snapshot, &self.runtime_tuning.maintenance.professions)
             || snapshot.state.control.mover.is_some()
             || snapshot.state.position.moving
             || self
@@ -3560,6 +3654,7 @@ impl LaneEngine {
         let (_, destination) = wow_policy::gathering::professions::trainer_destination(
             snapshot,
             wow_infra::world_knowledge::embedded_azerothcore_catalog(),
+            &self.runtime_tuning.maintenance.professions,
         )?;
         if destination.map != position.map
             || destination.point.distance(position.point) > PROFESSION_TRAINER_DETOUR_RADIUS_YARDS
@@ -8294,6 +8389,12 @@ impl LaneEngine {
             return true;
         }
         let original_command = action.command.clone();
+        if let GameplayCommand::SkinCorpse { target, .. } = original_command
+            && (!self.skinning_mission() || self.attempted_skinning.contains(&target))
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         let action_origin = action.origin;
         if Self::action_requires_on_foot(&original_command)
             && (self.travel_cleanup_required()
@@ -8601,7 +8702,12 @@ impl LaneEngine {
 
     async fn send_validated_action(&mut self, action: SendableAction) -> bool {
         let repair_request = matches!(action.command(), GameplayCommand::RepairEquipment { .. });
-        let gather_request = matches!(action.command(), GameplayCommand::GatherResource { .. });
+        let skin_target = match action.command() {
+            GameplayCommand::SkinCorpse { target, .. } => Some(*target),
+            _ => None,
+        };
+        let gather_request = skin_target.is_some()
+            || matches!(action.command(), GameplayCommand::GatherResource { .. });
         tracing::info!(lane=?self.state.lane, action=?action.id(), command=?action.command(), "validated gameplay action queued for proxy");
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
         self.last_dispatch = if sent {
@@ -8609,6 +8715,9 @@ impl LaneEngine {
         } else {
             DispatchOutcome::TransportClosed
         };
+        if sent && let Some(target) = skin_target {
+            self.attempted_skinning.insert(target);
+        }
         if sent && gather_request {
             // Preserve the stock cast/loot window; queuing never implies harvested loot.
             self.gather_dispatched_until = Some(Instant::now() + Duration::from_secs(6));
@@ -8704,6 +8813,7 @@ impl LaneEngine {
     fn reset_session_work(&mut self) {
         self.fishing = Default::default();
         self.gather_dispatched_until = None;
+        self.attempted_skinning.clear();
         self.group_pull_delay = None;
         self.last_quest_step = None;
         self.pending_accept = None;
@@ -13213,6 +13323,91 @@ mod tests {
                 target: Some(EntityId(1)),
                 cast_count: 0,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn skinning_mission_uses_a_live_ready_normal_corpse() {
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(1., 1., 1.),
+            orientation: 0.,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(position);
+        state.entities.0.insert(
+            EntityId(1),
+            wow_state::entities::EntityState {
+                id: EntityId(1),
+                kind: wow_state::entities::EntityKind::Player,
+                position: Some(position),
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                shapeshift_form: Some(0),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(2),
+            wow_state::entities::EntityState {
+                id: EntityId(2),
+                kind: wow_state::entities::EntityKind::Unit,
+                entry: 1125,
+                health: Some((0, 10)),
+                level: Some(7),
+                position: Some(WorldPosition {
+                    point: Vec3::new(3., 1., 1.),
+                    ..position
+                }),
+                unit_flags: Some(0x0400_0000),
+                ..Default::default()
+            },
+        );
+        state.professions.known = true;
+        state.professions.skills.insert(393, (75, 75));
+        state.capabilities.spells.insert(8613);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 7005);
+        let (mut engine, mut proxy) = test_engine(Mission::gather(MissionId(1), "Skinning"), state);
+        engine.state.mission = Mission::quest(MissionId(2));
+        assert!(
+            engine
+                .propose_command(
+                    GameplayCommand::SkinCorpse {
+                        spell: 8613,
+                        target: EntityId(2)
+                    },
+                    false
+                )
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "quest missions cannot send a Skinning action"
+        );
+        engine.state.mission = Mission::gather(MissionId(3), "Skinning");
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) = proxy
+            .try_recv()
+            .expect("a verified skinning corpse should dispatch")
+        else {
+            panic!("expected typed skinning action")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::SkinCorpse {
+                spell: 8613,
+                target: EntityId(2)
+            }
+        );
+        engine.gather_dispatched_until = None;
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "stale corpse readiness must not dispatch another attempt"
         );
     }
 

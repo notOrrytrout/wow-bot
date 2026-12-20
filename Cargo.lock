@@ -3260,6 +3260,7 @@ dependencies = [
  "wow-control-proto",
  "wow-domain",
  "wow-infra",
+ "wow-policy",
  "wow-state",
  "wow-tentacli-adapter",
  "wow_login_messages",
@@ -3352,6 +3353,7 @@ dependencies = [
  "wow-engine",
  "wow-infra",
  "wow-navigation",
+ "wow-policy",
  "wow-state",
 ]
 

@@ -12,6 +12,7 @@ wow-infra.workspace = true
 wow-domain.workspace = true
 wow-engine.workspace = true
 wow-state.workspace = true
+wow-policy.workspace = true
 wow-navigation.workspace = true
 wow-control-proto.workspace = true
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
