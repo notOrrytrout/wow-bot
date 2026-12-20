@@ -1085,6 +1085,7 @@ mod tests {
             point: Vec3::new(100.0, 200.0, 0.0),
             orientation: 0.0,
         });
+        state.control.mover = Some(EntityId(9));
         state.control.mover_position = Some(WorldPosition {
             map: 1,
             point: Vec3::new(50.0, 60.0, 2.0),

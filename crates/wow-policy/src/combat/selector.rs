@@ -633,7 +633,7 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
     {
         let offensive = match class_id {
             3 => &[19801][..], // Tranquilizing Shot
-            5 => &[976, 988],  // Dispel Magic
+            5 => &[988, 527],  // Dispel Magic
             7 => &[370, 8012], // Purge
             8 => &[30449],     // Spellsteal
             _ => &[],
@@ -668,85 +668,92 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
         }
     }
 
-    // The state feed does not include DBC dispel types. Use a deliberately
-    // small set of well-known dangerous debuffs and require authoritative,
-    // explicitly harmful aura state on the player or an online group member.
+    // Use only explicitly harmful, current auras from the reviewed shortlist.
+    // Their WotLK Spell.dbc Dispel fields distinguish magic, curse, and poison;
+    // a mechanic such as a stun does not by itself imply that it can be removed.
+    let player_map = snapshot.state.position.player.map(|position| position.map);
     let targets = std::iter::once(player).chain(crate::group::state::online_members_except(
         snapshot,
         Some(player),
     ));
     for member in targets {
+        if member != player
+            && player_map
+                .zip(
+                    snapshot
+                        .state
+                        .entities
+                        .0
+                        .get(&member)
+                        .and_then(|entity| entity.position)
+                        .map(|position| position.map),
+                )
+                .is_some_and(|(player_map, member_map)| player_map != member_map)
+        {
+            continue;
+        }
         let Some(auras) = snapshot.state.auras.by_entity.get(&member) else {
             continue;
         };
-        if auras.values().any(|aura| {
-            aura.positive == Some(false)
-                && aura
-                    .remaining_at(now_ms)
-                    .is_none_or(|remaining| remaining > 0)
-                && matches!(
-                    aura.spell,
-                    118 | 51514
-                        | 605
-                        | 710
-                        | 7922
-                        | 8643
-                        | 11719
-                        | 12355
-                        | 12824
-                        | 12825
-                        | 12826
-                        | 14308
-                        | 18469
-                        | 20066
-                        | 2094
-                        | 24394
-                        | 27068
-                        | 27223
-                        | 27224
-                        | 33786
-                        | 34490
-                        | 44572
-                        | 49203
-                        | 49206
-                        | 49231
-                        | 49233
-                        | 53308
-                        | 64803
-                        | 65809
-                        | 66054
-                        | 66058
-                        | 66060
-                        | 66061
-                        | 66062
-                        | 66063
-                        | 66064
-                        | 66065
-                )
-        }) {
-            let dispel = match class_id {
-                2 => &[4987, 53551][..],
-                5 => &[527, 988, 528][..],
-                7 => &[51886, 526][..],
-                8 => &[475, 2893][..],
-                11 => &[2782, 2893][..],
-                _ => &[],
-            };
-            if let Some(spell) = dispel.iter().copied().find(|spell| {
-                snapshot.state.capabilities.spells.contains(spell)
+        let harmful_types = auras
+            .values()
+            .filter(|aura| aura.positive == Some(false) && aura.remaining_at(now_ms) != Some(0))
+            .fold(0, |kinds, aura| {
+                kinds | reviewed_harmful_dispel_type(aura.spell)
+            });
+        if let Some(&(spell, _)) = friendly_dispels(class_id)
+            .iter()
+            .find(|&&(spell, removable)| {
+                harmful_types & removable != 0
+                    && snapshot.state.capabilities.spells.contains(&spell)
                     && crate::combat::readiness::check_spell_readiness(
                         snapshot,
-                        *spell,
+                        spell,
                         Some(member),
                         now_ms,
                     )
                     .is_ok()
-            }) {
-                return Some((spell, member));
-            }
+            })
+        {
+            return Some((spell, member));
         }
     }
     None
+}
+
+const DISPEL_MAGIC: u8 = 1;
+const DISPEL_CURSE: u8 = 2;
+const DISPEL_DISEASE: u8 = 4;
+const DISPEL_POISON: u8 = 8;
+
+fn reviewed_harmful_dispel_type(spell: u32) -> u8 {
+    // Reviewed against the client-build-12340 Dispel column. Unsupported,
+    // uncertain, and physically applied crowd control deliberately return zero.
+    match spell {
+        118 | 605 | 710 | 12824 | 12825 | 12826 | 14308 | 18469 | 20066 | 27223 | 34490 | 44572
+        | 49203 | 49233 | 53308 | 64803 | 65809 => DISPEL_MAGIC,
+        11719 | 27224 | 51514 | 66054 => DISPEL_CURSE,
+        27068 => DISPEL_POISON,
+        _ => 0,
+    }
+}
+
+fn friendly_dispels(class: u8) -> &'static [(u32, u8)] {
+    match class {
+        2 => &[(4987, DISPEL_MAGIC | DISPEL_DISEASE | DISPEL_POISON)],
+        5 => &[
+            (988, DISPEL_MAGIC),
+            (527, DISPEL_MAGIC),
+            (528, DISPEL_DISEASE),
+        ],
+        7 => &[
+            (51886, DISPEL_CURSE | DISPEL_DISEASE | DISPEL_POISON),
+            (526, DISPEL_DISEASE | DISPEL_POISON),
+        ],
+        8 => &[(475, DISPEL_CURSE)],
+        11 => &[(2782, DISPEL_CURSE), (2893, DISPEL_POISON)],
+        _ => &[],
+    }
 }
 
 fn cast_action(spell: u32, target: EntityId, cycle: std::time::Duration) -> CombatAction {
@@ -1235,6 +1242,69 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .caster = Some(EntityId(3));
+        assert_eq!(
+            select_combat_utility(&Snapshot::from_state(&state), target),
+            None
+        );
+    }
+
+    #[test]
+    fn friendly_dispels_must_match_the_aura_type_and_remaining_duration() {
+        let target = EntityId(9);
+        let mut state = state(8, 0, 0, 100, target);
+        state.capabilities.spells.insert(475); // Remove Curse
+        let player = EntityId(1);
+        let aura = wow_state::auras::AuraInstance {
+            slot: 0,
+            spell: 118,
+            positive: Some(false),
+            caster: None,
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        state
+            .auras
+            .by_entity
+            .entry(player)
+            .or_default()
+            .insert(0, aura);
+        assert_eq!(
+            select_combat_utility(&Snapshot::from_state(&state), target),
+            None
+        );
+        state
+            .auras
+            .by_entity
+            .get_mut(&player)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .spell = 7922; // physical stun
+        assert_eq!(
+            select_combat_utility(&Snapshot::from_state(&state), target),
+            None
+        );
+        state
+            .auras
+            .by_entity
+            .get_mut(&player)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .spell = 51514; // Hex is a curse
+        assert_eq!(
+            select_combat_utility(&Snapshot::from_state(&state), target),
+            Some((475, player))
+        );
+        state
+            .auras
+            .by_entity
+            .get_mut(&player)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .remaining_ms = Some(0);
         assert_eq!(
             select_combat_utility(&Snapshot::from_state(&state), target),
             None
