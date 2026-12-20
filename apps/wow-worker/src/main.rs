@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail};
 use std::{env, time::Duration};
-use tokio::{net::TcpStream, sync::mpsc};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::mpsc,
+};
 use tracing_subscriber::EnvFilter;
 use wow_control_proto::{
     ActionTransportResult, ProxyToWorker, SupervisorCommand, SupervisorWire, WorkerEvent,
@@ -120,51 +124,6 @@ async fn main() -> Result<()> {
             }),
         );
     }
-    let stream = match TcpStream::connect(&args.control).await {
-        Ok(stream) => {
-            diagnostics.record(
-                DiagnosticStream::Network,
-                args.lane,
-                "control_connected",
-                serde_json::json!({"generation": args.generation.get()}),
-            );
-            stream
-        }
-        Err(error) => {
-            diagnostics.record(
-                DiagnosticStream::Network,
-                args.lane,
-                "control_connect_failed",
-                serde_json::json!({"error_kind": format!("{:?}", error.kind())}),
-            );
-            diagnostics.flush();
-            return Err(error).with_context(|| {
-                format!("failed to connect worker control socket {}", args.control)
-            });
-        }
-    };
-    stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
-
-    write_frame(
-        &mut writer,
-        &WorkerWire::Hello {
-            lane: args.lane,
-            generation: args.generation,
-        },
-    )
-    .await?;
-    write_frame(
-        &mut writer,
-        &WorkerWire::Event(WorkerEvent::Ready {
-            lane: args.lane,
-            generation: args.generation,
-        }),
-    )
-    .await?;
-
-    let (lane_tx, lane_rx) = mpsc::channel(256);
-    let (proxy_tx, mut proxy_rx) = mpsc::channel(256);
     let terrain = wow_navigation::TerrainSampler::new(&args.maps_dir).map_err(|e| {
         anyhow::anyhow!(
             "failed to initialize terrain sampler at {}: {e:?}",
@@ -202,6 +161,51 @@ async fn main() -> Result<()> {
         tracing::info!(path=?args.transport_routes, "transport route catalog is missing; transport traversal is disabled");
         None
     };
+    let stream = match TcpStream::connect(&args.control).await {
+        Ok(stream) => {
+            diagnostics.record(
+                DiagnosticStream::Network,
+                args.lane,
+                "control_connected",
+                serde_json::json!({"generation": args.generation.get()}),
+            );
+            stream
+        }
+        Err(error) => {
+            diagnostics.record(
+                DiagnosticStream::Network,
+                args.lane,
+                "control_connect_failed",
+                serde_json::json!({"error_kind": format!("{:?}", error.kind())}),
+            );
+            diagnostics.flush();
+            return Err(error).with_context(|| {
+                format!("failed to connect worker control socket {}", args.control)
+            });
+        }
+    };
+    stream.set_nodelay(true)?;
+    let (reader, mut writer) = stream.into_split();
+
+    write_frame(
+        &mut writer,
+        &WorkerWire::Hello {
+            lane: args.lane,
+            generation: args.generation,
+        },
+    )
+    .await?;
+    write_frame(
+        &mut writer,
+        &WorkerWire::Event(WorkerEvent::Ready {
+            lane: args.lane,
+            generation: args.generation,
+        }),
+    )
+    .await?;
+
+    let (lane_tx, lane_rx) = mpsc::channel(256);
+    let (proxy_tx, proxy_rx) = mpsc::channel(256);
     let mut engine = LaneEngine::new(initial_state(&args), lane_rx, proxy_tx)
         .with_movement_controller(movement_controller)
         .with_runtime_tuning(args.runtime_tuning.clone())
@@ -209,11 +213,43 @@ async fn main() -> Result<()> {
     if let Some(routes) = transport_routes {
         engine = engine.with_transport_routes(routes);
     }
-    let engine_task = tokio::spawn(engine.run());
-
+    let mut engine_task = tokio::spawn(engine.run());
     let lane = args.lane;
     let generation = args.generation;
-    let writer_task = tokio::spawn(async move {
+    let (transport, engine_stopped) = tokio::select! {
+        result = run_transport(reader, writer, proxy_rx, &lane_tx, lane, generation, &diagnostics) => (result, false),
+        result = &mut engine_task => (result.context("worker engine task failed"), true),
+    };
+
+    diagnostics.record(
+        DiagnosticStream::Network,
+        lane,
+        "control_connection_closed",
+        serde_json::json!({"generation": generation.get()}),
+    );
+    let engine_result = if engine_stopped {
+        Ok(())
+    } else {
+        // run_transport has dropped its outgoing receiver. The engine cannot
+        // block waiting for a writer after the transport finishes.
+        let _ = lane_tx.send(LaneMessage::Shutdown).await;
+        engine_task.await.context("worker engine task failed")
+    };
+    diagnostics.flush();
+    transport?;
+    engine_result
+}
+
+async fn run_transport(
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    mut proxy_rx: mpsc::Receiver<wow_control_proto::WorkerToProxy>,
+    lane_tx: &mpsc::Sender<LaneMessage>,
+    lane: LaneId,
+    generation: WorkerGeneration,
+    diagnostics: &DiagnosticLogger,
+) -> Result<()> {
+    let outbound = async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
@@ -227,10 +263,31 @@ async fn main() -> Result<()> {
             }
         }
         Result::<()>::Ok(())
-    });
+    };
+    tokio::select! {
+        result = read_control(reader, lane_tx, lane, generation, diagnostics) => result,
+        result = outbound => result.context("write worker control frame"),
+    }
+}
 
+async fn read_control(
+    mut reader: impl AsyncRead + Unpin,
+    lane_tx: &mpsc::Sender<LaneMessage>,
+    lane: LaneId,
+    generation: WorkerGeneration,
+    diagnostics: &DiagnosticLogger,
+) -> Result<()> {
     let mut debug_transport_enabled = false;
-    while let Ok(message) = read_frame::<_, SupervisorWire>(&mut reader).await {
+    loop {
+        let message = match read_frame::<_, SupervisorWire>(&mut reader).await {
+            Ok(message) => message,
+            Err(wow_control_proto::net::NetCodecError::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(error).context("read worker control frame"),
+        };
         match message {
             SupervisorWire::Proxy(ProxyToWorker::Observation(observation)) => {
                 if lane_tx
@@ -374,7 +431,10 @@ async fn main() -> Result<()> {
             SupervisorWire::Command(SupervisorCommand::Shutdown) => break,
             SupervisorWire::Command(SupervisorCommand::StartLane(target)) if target == lane => {
                 let _ = lane_tx
-                    .send(LaneMessage::SetPause(PauseReasons::empty()))
+                    .send(LaneMessage::UpdatePause {
+                        set: PauseReasons::empty(),
+                        clear: PauseReasons::STARTUP_GATE,
+                    })
                     .await;
                 let _ = lane_tx
                     .send(LaneMessage::SetActivation(ActivationStage::Act))
@@ -383,16 +443,66 @@ async fn main() -> Result<()> {
             SupervisorWire::Command(_) => {}
         }
     }
-
-    diagnostics.record(
-        DiagnosticStream::Network,
-        lane,
-        "control_connection_closed",
-        serde_json::json!({"generation": generation.get()}),
-    );
-    let _ = lane_tx.send(LaneMessage::Shutdown).await;
-    engine_task.await?;
-    writer_task.abort();
-    diagnostics.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writer_failure_finishes_transport_while_reader_is_idle() {
+        let (_reader_peer, reader) = tokio::io::duplex(64);
+        let (writer, writer_peer) = tokio::io::duplex(64);
+        drop(writer_peer);
+        let (lane_tx, _lane_rx) = mpsc::channel(1);
+        let (_proxy_tx, proxy_rx) = mpsc::channel(1);
+        let diagnostics = DiagnosticLogger::new("test", []);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_transport(
+                reader,
+                writer,
+                proxy_rx,
+                &lane_tx,
+                LaneId(1),
+                WorkerGeneration(1),
+                &diagnostics,
+            ),
+        )
+        .await
+        .expect("write failure must not wait for the idle reader");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("write worker control frame")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_lane_removes_only_the_startup_pause() {
+        let (mut supervisor, reader) = tokio::io::duplex(512);
+        let lane = LaneId(1);
+        write_frame(
+            &mut supervisor,
+            &SupervisorWire::Command(SupervisorCommand::StartLane(lane)),
+        )
+        .await
+        .unwrap();
+        drop(supervisor);
+        let (lane_tx, mut lane_rx) = mpsc::channel(2);
+        let diagnostics = DiagnosticLogger::new("test", []);
+        read_control(reader, &lane_tx, lane, WorkerGeneration(1), &diagnostics)
+            .await
+            .unwrap();
+        assert!(matches!(
+            lane_rx.try_recv().unwrap(),
+            LaneMessage::UpdatePause { set, clear } if set.is_empty() && clear == PauseReasons::STARTUP_GATE
+        ));
+        assert!(matches!(
+            lane_rx.try_recv().unwrap(),
+            LaneMessage::SetActivation(ActivationStage::Act)
+        ));
+    }
 }
