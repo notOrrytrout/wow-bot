@@ -1,9 +1,8 @@
-use wow_domain::{EntityId, distance::Yards, percentage::whole_percent};
+use wow_domain::{EntityId, distance::Yards};
 use wow_state::{Snapshot, entities::EntityKind};
 
 /// Keep voluntary Grind pulls within the legacy bounded observation horizon.
 pub const GRIND_TARGET_MAX_DISTANCE_YARDS: f32 = 400.0;
-const CLUSTER_RADIUS_YARDS: f32 = 9.0;
 
 /// Select the nearest safe, exact-name hostile for a named Grind mission.
 ///
@@ -18,23 +17,12 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
     }
 
     let player_id = snapshot.state.session.character_guid.map(EntityId)?;
-    let player = snapshot.state.entities.0.get(&player_id)?;
+    snapshot.state.entities.0.get(&player_id)?;
     let player_position = snapshot
         .state
         .control
         .active_position(snapshot.state.position.player)?;
     if !player_position.point.is_finite() {
-        return None;
-    }
-
-    if player.health.is_some_and(|(health, max_health)| {
-        whole_percent(health, max_health).is_some_and(|percent| percent < 45)
-    }) {
-        return None;
-    }
-    if player_mana(player).is_some_and(|(mana, max_mana)| {
-        whole_percent(mana, max_mana).is_some_and(|percent| percent < 20)
-    }) {
         return None;
     }
 
@@ -62,10 +50,7 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
                 if distance > GRIND_TARGET_MAX_DISTANCE_YARDS {
                     return None;
                 }
-                if level_exceeds_safe_limit(player.level, target.level) {
-                    return None;
-                }
-                if !pull_is_safe(snapshot, player, target) {
+                if !crate::combat::pull::voluntary_pull_is_safe(snapshot, target.id) {
                     return None;
                 }
                 Some((target.id, distance))
@@ -80,69 +65,6 @@ fn player_is_engaged(snapshot: &Snapshot) -> bool {
         .and_then(wow_state::entities::EntityState::in_combat)
         == Some(true)
         || crate::combat::engagement::survival_attacker(snapshot).is_some()
-}
-
-fn player_mana(player: &wow_state::entities::EntityState) -> Option<(u32, u32)> {
-    if player.power_type == Some(0) {
-        player.power
-    } else {
-        None
-    }
-}
-
-fn level_exceeds_safe_limit(player_level: Option<u32>, target_level: Option<u32>) -> bool {
-    matches!((player_level, target_level), (Some(player), Some(target)) if target > player.saturating_add(2))
-}
-
-fn pull_is_safe(
-    snapshot: &Snapshot,
-    player: &wow_state::entities::EntityState,
-    target: &wow_state::entities::EntityState,
-) -> bool {
-    if crate::combat::engagement::is_attacking_player_or_group(snapshot, target.id) {
-        // A defensive target belongs to self-defense policy, not voluntary Grind.
-        return false;
-    }
-
-    let Some(target_position) = target.position else {
-        return false;
-    };
-    let clustered = snapshot
-        .state
-        .entities
-        .0
-        .values()
-        .filter(|other| {
-            if other.id == target.id
-                || other.kind != EntityKind::Unit
-                || !other.hostile
-                || other.is_dead()
-            {
-                return false;
-            }
-            let Some(position) = other.position else {
-                return false;
-            };
-            if position.map != target_position.map || !position.point.is_finite() {
-                return false;
-            }
-            position.point.distance(target_position.point) <= CLUSTER_RADIUS_YARDS
-        })
-        .count();
-    if clustered >= 3 {
-        return false;
-    }
-    if clustered == 0 {
-        return true;
-    }
-
-    let health_ok = player.health.is_none_or(|(health, max_health)| {
-        whole_percent(health, max_health).is_none_or(|percent| percent >= 75)
-    });
-    let mana_ok = player_mana(player).is_none_or(|(mana, max_mana)| {
-        whole_percent(mana, max_mana).is_none_or(|percent| percent >= 45)
-    });
-    health_ok && mana_ok
 }
 
 #[cfg(test)]

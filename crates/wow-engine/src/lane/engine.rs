@@ -21,6 +21,7 @@ use wow_state::{ProtocolObservation, Snapshot, reduce};
 
 mod debug_action;
 mod local_search;
+mod taming;
 use debug_action::PendingDebugAction;
 
 #[derive(Clone, Debug)]
@@ -469,6 +470,7 @@ pub struct LaneEngine {
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
     local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
     local_search_focus: Option<SearchKey>,
+    taming_lesson_attempts: BTreeSet<u32>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
     quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
@@ -578,6 +580,7 @@ impl LaneEngine {
             interaction_retry_after: BTreeMap::new(),
             local_search: BTreeMap::new(),
             local_search_focus: None,
+            taming_lesson_attempts: BTreeSet::new(),
             quest_start_search_attempts: BTreeSet::new(),
             quest_search_visited: BTreeMap::new(),
             quest_waypoint_retry_after: BTreeMap::new(),
@@ -919,6 +922,8 @@ impl LaneEngine {
         let objective_progress = state.quests.active.iter().take(COLLECTION_LIMIT).map(|(quest,progress)|json!({
             "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
         })).collect::<Vec<_>>();
+        let search = self.search_diagnostics();
+        let blockers = Self::search_blockers(&search);
         logger.snapshot(self.state.lane,json!({
             "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
             "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
@@ -951,7 +956,7 @@ impl LaneEngine {
             },
             "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
             "quest":{"active":&objective_progress,"objectives":&objective_progress,
-                "search":self.search_diagnostics(),"blockers":self.search_blockers(),
+                "search":search,"blockers":blockers,
                 "available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
                 "active_count":state.quests.active.len(),"available_count":state.quests.offers.len(),"completed_count":state.quests.completed.len()}
         }));
@@ -1060,6 +1065,7 @@ impl LaneEngine {
                         tracing::info!(lane=?self.state.lane, quest, "authoritative quest completion received");
                     }
                     ProtocolObservation::QuestRemoved { quest } => {
+                        self.taming_lesson_attempts.remove(quest);
                         self.clear_quest_search_history(*quest);
                         tracing::info!(lane=?self.state.lane, quest, "quest removed from authoritative journal");
                     }
@@ -5896,6 +5902,9 @@ impl LaneEngine {
                 .propose_command(GameplayCommand::QueryQuest { quest }, true)
                 .await;
         }
+        if let Some(lesson) = taming::TamingLesson::for_quest(quest) {
+            return self.tick_hunter_taming(quest, lesson).await;
+        }
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         let now = Instant::now();
         self.combat_target_retry_after
@@ -7463,6 +7472,26 @@ impl LaneEngine {
         command: GameplayCommand,
         pending: PendingQuestAction,
     ) -> bool {
+        if matches!(
+            self.state.mission.intent,
+            MissionIntent::Quest | MissionIntent::Goal { .. }
+        ) && let PendingQuestAction::Combat { target, .. } = &pending
+        {
+            // Recheck before dispatch as well as after any queued approach,
+            // facing change, or dismount. The existing validator still owns
+            // authority; an already observed attacker is not an optional pull.
+            let snapshot = Snapshot::from_state(&self.state.authoritative);
+            if !wow_policy::combat::engagement::is_attacking_player_or_group(&snapshot, *target)
+                && !wow_policy::combat::pull::voluntary_pull_is_safe(&snapshot, *target)
+            {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting(format!(
+                    "quest combat against {target} is waiting for safe voluntary pull evidence"
+                ));
+                return true;
+            }
+        }
+
         if let (GameplayCommand::Loot(target), PendingQuestAction::CorpseLoot { .. }) =
             (&command, &pending)
         {
@@ -8172,6 +8201,7 @@ impl LaneEngine {
         self.pending_facing = None;
         self.pending_quest_action = None;
         self.reset_local_searches();
+        self.taming_lesson_attempts.clear();
         self.quest_start_search_attempts.clear();
         self.quest_search_visited.clear();
         self.quest_waypoint_retry_after.clear();
@@ -11624,6 +11654,94 @@ mod tests {
         assert_eq!(survival_action.origin(), PlanOrigin::Recovery);
     }
 
+    fn voluntary_pull_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, proxy) = combat_engine();
+        let entities = &mut engine.state.authoritative.entities.0;
+        let player = entities.get_mut(&EntityId(1)).unwrap();
+        player.level = Some(10);
+        player.health = Some((60, 100));
+        let target = entities.get_mut(&EntityId(9)).unwrap();
+        target.level = Some(10);
+        target.name = Some("Wolf".into());
+        let mut neighbor = target.clone();
+        neighbor.id = EntityId(10);
+        neighbor.name = Some("Guard".into());
+        neighbor.position.as_mut().unwrap().point.x = 5.;
+        entities.insert(neighbor.id, neighbor);
+        (engine, proxy)
+    }
+
+    #[tokio::test]
+    async fn quest_voluntary_pull_matches_grind_safety_and_preserves_defense() {
+        let target = EntityId(9);
+        let (mut engine, mut proxy) = voluntary_pull_fixture();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            wow_policy::missions::grind::select_named_grind_target(&snapshot, "Wolf"),
+            None
+        );
+        assert!(engine.dispatch_combat_target(target, false).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "unsafe quest pull should not dispatch"
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.pending_quest_action.is_none());
+
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .target = Some(EntityId(1));
+        assert!(engine.dispatch_combat_target(target, true).await);
+        let WorkerToProxy::Action(defense) =
+            proxy.try_recv().expect("direct defense must dispatch")
+        else {
+            panic!("expected defense action");
+        };
+        assert_eq!(defense.command(), &GameplayCommand::Attack(target));
+        assert_eq!(defense.origin(), PlanOrigin::Recovery);
+    }
+
+    #[tokio::test]
+    async fn quest_voluntary_pull_rechecks_pack_risk_on_resume() {
+        let target = EntityId(9);
+        let (mut engine, mut proxy) = voluntary_pull_fixture();
+        let work = QuestWorkKey::CollectItem { quest: 1, item: 2 };
+        let command = GameplayCommand::Attack(target);
+        assert!(
+            engine
+                .dispatch_resumed_quest_action(command.clone(), &work)
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "resumed unsafe quest pull should not dispatch"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((85, 100));
+        assert!(
+            engine
+                .dispatch_resumed_quest_action(command.clone(), &work)
+                .await
+        );
+        let WorkerToProxy::Action(action) =
+            proxy.try_recv().expect("improved evidence permits pull")
+        else {
+            panic!("expected attack action");
+        };
+        assert_eq!(action.command(), &command);
+    }
+
     #[tokio::test]
     async fn emergency_non_potion_health_items_ignore_potion_lockout() {
         let target = EntityId(9);
@@ -12434,6 +12552,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hunter_taming_uses_only_the_observed_rod_and_waits_for_authoritative_completion() {
+        use wow_state::{
+            inventory::{InventoryItemInstance, ItemTemplateMetadata},
+            quests::{
+                QuestDefinition, QuestItemObjective, QuestProgress, QuestTurnInDialog,
+                QuestTurnInStage,
+            },
+        };
+        for (quest, item, spell, creature) in [
+            (6064, 15911, 19674, 1126),
+            (6084, 15913, 19687, 1201),
+            (6085, 15908, 19548, 1196),
+        ] {
+            let mut state = wow_state::AuthoritativeState::default();
+            let player = EntityId(1);
+            let rod = EntityId(90);
+            let victim = EntityId(93);
+            let position = WorldPosition {
+                map: 0,
+                point: Vec3::new(0., 0., 0.),
+                orientation: 0.,
+            };
+            state.session.in_world = true;
+            state.session.character_guid = Some(player.0);
+            state.position.player = Some(position);
+            state.capabilities.class_id = Some(3);
+            state.pet.control_known = true;
+            state.quests.active.insert(
+                quest,
+                QuestProgress {
+                    complete: false,
+                    objectives: vec![],
+                },
+            );
+            state.quests.definitions.insert(
+                quest,
+                QuestDefinition {
+                    quest,
+                    title: "Taming the Beast".into(),
+                    poi_map: None,
+                    poi_x: None,
+                    poi_y: None,
+                    targets: vec![],
+                    items: vec![QuestItemObjective { item, required: 1 }],
+                },
+            );
+            state.quests.turn_in.insert(
+                quest,
+                QuestTurnInDialog {
+                    giver: EntityId(500),
+                    stage: QuestTurnInStage::OfferReward {
+                        reward_items: vec![],
+                    },
+                },
+            );
+            state.inventory.instances_authoritative = true;
+            state.inventory.instances.insert(
+                rod,
+                InventoryItemInstance {
+                    item,
+                    guid: rod,
+                    backpack_slot: 23,
+                    count: 1,
+                },
+            );
+            state.inventory.item_metadata.insert(
+                item,
+                ItemTemplateMetadata {
+                    use_spell_id: spell + 1,
+                    ..Default::default()
+                },
+            );
+            state.entities.0.insert(
+                player,
+                wow_state::entities::EntityState {
+                    id: player,
+                    kind: wow_state::entities::EntityKind::Player,
+                    position: Some(position),
+                    health: Some((100, 100)),
+                    unit_flags: Some(0),
+                    mount_display_id: Some(0),
+                    ..Default::default()
+                },
+            );
+            state.entities.0.insert(
+                victim,
+                wow_state::entities::EntityState {
+                    id: victim,
+                    kind: wow_state::entities::EntityKind::Unit,
+                    entry: creature,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(4., 0., 0.),
+                        ..position
+                    }),
+                    health: Some((100, 100)),
+                    ..Default::default()
+                },
+            );
+            let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(93)), state);
+            assert!(engine.tick_incomplete_quest(quest).await);
+            assert!(
+                proxy.try_recv().is_err(),
+                "unexpected template must never cast"
+            );
+            engine
+                .state
+                .authoritative
+                .inventory
+                .item_metadata
+                .get_mut(&item)
+                .unwrap()
+                .use_spell_id = spell;
+            engine.state.authoritative.capabilities.class_id = Some(1);
+            assert!(engine.tick_incomplete_quest(quest).await);
+            assert!(proxy.try_recv().is_err(), "non-hunter cannot tame");
+            engine.state.authoritative.capabilities.class_id = Some(3);
+            engine.state.authoritative.pet.guid = Some(EntityId(89));
+            assert!(engine.tick_incomplete_quest(quest).await);
+            assert!(proxy.try_recv().is_err(), "must not replace a live pet");
+            engine.state.authoritative.pet.guid = None;
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&victim)
+                .unwrap()
+                .position
+                .as_mut()
+                .unwrap()
+                .map = 1;
+            assert!(engine.tick_incomplete_quest(quest).await);
+            assert!(proxy.try_recv().is_err(), "does not reach across maps");
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&victim)
+                .unwrap()
+                .position
+                .as_mut()
+                .unwrap()
+                .map = 0;
+            assert!(engine.tick_incomplete_quest(quest).await);
+            let Ok(WorkerToProxy::Action(action)) = proxy.try_recv() else {
+                panic!(
+                    "exact observed hunter, rod and living local target should allow the shared item-use action"
+                );
+            };
+            assert_eq!(
+                action.command(),
+                &GameplayCommand::UseItemInstance {
+                    item,
+                    item_guid: rod,
+                    backpack_slot: 23,
+                    spell,
+                    target: Some(victim),
+                    cast_count: 0,
+                }
+            );
+            assert!(!engine.state.authoritative.quests.active[&quest].complete);
+            assert!(
+                engine.state.authoritative.quests.active[&quest]
+                    .objectives
+                    .is_empty()
+            );
+            assert_eq!(engine.ready_quest_turn_in(), None);
+            assert!(engine.tick_incomplete_quest(quest).await);
+            assert!(
+                proxy.try_recv().is_err(),
+                "unchanged evidence must not repeat a taming cast"
+            );
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::QuestProgress {
+                            quest,
+                            complete: true,
+                            objectives: vec![],
+                        }
+                    ))
+                    .await
+            );
+            assert_eq!(engine.ready_quest_turn_in(), Some(quest));
+        }
+    }
+
+    #[tokio::test]
     async fn inoculation_waits_for_item_spell_metadata_before_shared_targeted_use() {
         use wow_state::{
             inventory::{InventoryItemInstance, ItemTemplateMetadata},
@@ -13063,6 +13370,50 @@ mod tests {
     }
 
     #[test]
+    fn search_diagnostics_identify_trusted_hint_before_exploration_has_an_origin() {
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(5., 0., 1.),
+            orientation: 0.,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.position.player = Some(position);
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let destination = WorldPosition {
+            point: Vec3::new(25., 0., 1.),
+            ..position
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 10,
+            objective: 1,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+
+        let search = engine.search_diagnostics();
+        assert_eq!(search["strategy"], "trusted_hint");
+        assert_eq!(
+            search["objective"],
+            serde_json::json!({"quest":10,"slot":1})
+        );
+        assert!(
+            search["origin"].is_null(),
+            "a pending hint is not a reached anchor"
+        );
+        assert_eq!(
+            search["next_action"]["destination"],
+            serde_json::json!(destination)
+        );
+    }
+
+    #[test]
     fn local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds() {
         let (mut engine, origin, work) = local_search_fixture();
         let creature = (218, 0, 0);
@@ -13088,7 +13439,7 @@ mod tests {
         assert!(!engine.try_local_exploration(creature, work));
         assert!(engine.pending_movement.is_none());
         assert_eq!(
-            engine.search_blockers()[0]["code"],
+            LaneEngine::search_blockers(&engine.search_diagnostics())[0]["code"],
             "local_search_navigation_unavailable"
         );
         engine.refresh_item_search_progress(item, 1);

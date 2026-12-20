@@ -106,6 +106,14 @@ fn search_objective((quest, slot, item): SearchKey) -> Value {
     }
 }
 
+fn diagnostic_waypoint((map, x, y, z): SearchWaypoint) -> WorldPosition {
+    WorldPosition {
+        map,
+        point: Vec3::new(f32::from_bits(x), f32::from_bits(y), f32::from_bits(z)),
+        orientation: 0.,
+    }
+}
+
 pub(super) fn movement_key(movement: &PendingMovement) -> Option<SearchKey> {
     if movement.purpose != MovementPurpose::LocalExploration {
         return None;
@@ -136,21 +144,63 @@ impl LaneEngine {
     }
 
     pub(super) fn search_diagnostics(&self) -> Value {
-        let Some(key) = self.local_search_focus else {
+        let trusted = self.pending_movement.as_ref().and_then(|movement| {
+            if movement.purpose != MovementPurpose::SearchArea {
+                return None;
+            }
+            let key = resource_search_key(&movement.work.key)
+                .or_else(|| quest_search_key(&movement.work.key))?;
+            Some((key, movement))
+        });
+        let Some(key) = trusted.map(|(key, _)| key).or(self.local_search_focus) else {
             return Value::Null;
         };
-        let Some(sweep) = self.local_search.get(&key) else {
-            return Value::Null;
+        let sweep = self.local_search.get(&key);
+        let mut result = match (trusted, sweep) {
+            (Some((_, movement)), _) => {
+                let (quest, slot, item) = key;
+                let progress = if item != 0 {
+                    Some(self.quest_item_count(item))
+                } else if slot != usize::MAX {
+                    self.state
+                        .authoritative
+                        .quests
+                        .active
+                        .get(&quest)
+                        .and_then(|active| active.objectives.get(slot))
+                        .copied()
+                } else {
+                    None
+                };
+                let visited = self
+                    .quest_search_visited
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .take(16)
+                    .map(|&point| diagnostic_waypoint(point))
+                    .collect::<Vec<_>>();
+                json!({
+                    "objective":search_objective(key),"strategy":"trusted_hint",
+                    "origin":sweep.map(|sweep| sweep.origin),
+                    "radius_yards":null,"visited_locations":visited,
+                    "remaining_candidates":movement.alternate_destinations.iter().take(16).collect::<Vec<_>>(),
+                    "last_confirmed_progress":progress,"exhausted":false,
+                    "status":"approaching_trusted_hint",
+                    "next_action":{"kind":"approach_trusted_hint","destination":movement.destination},
+                })
+            }
+            (_, Some(sweep)) => sweep.snapshot(key),
+            _ => return Value::Null,
         };
-        let mut result = sweep.snapshot(key);
         let now = Instant::now();
         result["failed_route_cooldowns"] = json!(
             self.quest_waypoint_retry_after
                 .iter()
                 .filter(|((other, _), deadline)| *other == key && **deadline > now)
                 .take(5)
-                .map(|(&(_, (map, x, y, z)), deadline)| json!({
-                    "map":map,"point":Vec3::new(f32::from_bits(x),f32::from_bits(y),f32::from_bits(z)),
+                .map(|(&(_, point), deadline)| json!({
+                    "waypoint":diagnostic_waypoint(point),
                     "remaining_ms":deadline.saturating_duration_since(now).as_millis()
                 }))
                 .collect::<Vec<_>>()
@@ -158,8 +208,7 @@ impl LaneEngine {
         result
     }
 
-    pub(super) fn search_blockers(&self) -> Value {
-        let search = self.search_diagnostics();
+    pub(super) fn search_blockers(search: &Value) -> Value {
         match search.get("status").and_then(Value::as_str) {
             Some("exhausted") => {
                 json!([{"code":"local_search_exhausted","objective":search["objective"],"resume_on":search["resume_on"]}])
