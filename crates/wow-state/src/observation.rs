@@ -90,6 +90,7 @@ pub enum ProtocolObservation {
     },
     /// Full carried counts, excluding equipped, bank and vendor buyback items.
     /// An empty replacement also revokes previous counts during incomplete hydration.
+    InventoryTotalsUnavailable,
     InventoryTotals {
         items: std::collections::BTreeMap<u32, u32>,
     },
@@ -104,6 +105,7 @@ pub enum ProtocolObservation {
     InventoryFreeSlots {
         count: u16,
     },
+    EquippedRangedItemUnavailable,
     EquippedRangedItem {
         item: Option<u32>,
     },
@@ -195,6 +197,8 @@ pub enum ProtocolObservation {
     },
     InitialSpellbook {
         spells: std::collections::BTreeSet<u32>,
+        #[serde(default)]
+        cooldowns: std::collections::BTreeMap<u32, u64>,
     },
     SpellForgotten {
         spell: u32,

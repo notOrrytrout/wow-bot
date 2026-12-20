@@ -106,11 +106,20 @@ fn init_logging(app_paths: &AppPaths) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Debug)]
+struct WorkerDisconnect {
+    lane: LaneId,
+    generation: WorkerGeneration,
+    message: String,
+}
+
 struct LaneIo {
     worker_to_proxy: mpsc::Sender<WorkerToProxy>,
+    worker_available: watch::Sender<bool>,
     proxy_to_worker: Mutex<Option<mpsc::Receiver<ProxyToWorker>>>,
     commands: Mutex<Option<mpsc::Receiver<SupervisorCommand>>>,
     command_tx: mpsc::Sender<SupervisorCommand>,
+    ready: AtomicBool,
     generation: WorkerGeneration,
 }
 
@@ -254,6 +263,7 @@ async fn main() -> Result<()> {
     let mut terminal_routes = HashMap::<String, Vec<TerminalRoute>>::new();
     for account in &config.accounts {
         let generation = WorkerGeneration(1);
+        let (worker_available, worker_available_rx) = watch::channel(account.enabled);
         let worker_channels = account.enabled.then(|| {
             let (w2p_tx, w2p_rx) = mpsc::channel(config.runtime.worker_queue);
             let (p2w_tx, p2w_rx) = mpsc::channel(config.runtime.worker_queue);
@@ -277,9 +287,11 @@ async fn main() -> Result<()> {
                     account.lane,
                     Arc::new(LaneIo {
                         worker_to_proxy: w2p_tx,
+                        worker_available,
                         proxy_to_worker: Mutex::new(Some(p2w_rx)),
                         commands: Mutex::new(Some(cmd_rx)),
                         command_tx: cmd_tx.clone(),
+                        ready: AtomicBool::new(false),
                         generation,
                     }),
                 );
@@ -303,6 +315,7 @@ async fn main() -> Result<()> {
             },
             worker_rx,
             worker_tx,
+            worker_available: worker_available_rx,
             supervisor_tx,
             terminal_commands: terminal_rx,
         });
@@ -399,7 +412,19 @@ async fn main() -> Result<()> {
         log_dir: app_paths.logs.clone(),
         run_id,
     };
-    let mut proxy_task = tokio::spawn(wow_proxy::runtime::run(proxy, managed));
+    let (proxy_ready_tx, mut proxy_ready_rx) = oneshot::channel();
+    let mut proxy_task = tokio::spawn(wow_proxy::runtime::run_with_readiness(
+        proxy,
+        managed,
+        Some(proxy_ready_tx),
+    ));
+    let mut proxy_ready = false;
+    let mut readiness_pending = true;
+    let readiness_path = app_paths.state.join("supervisor-ready");
+    #[cfg(unix)]
+    let operator_available = _operator.is_some();
+    #[cfg(not(unix))]
+    let operator_available = true;
 
     tracing::info!(accounts = routes.len(), "wow-bot runtime started");
     let terminal_task = if io::stdin().is_terminal() {
@@ -425,27 +450,62 @@ async fn main() -> Result<()> {
     worker_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown_signal = shutdown_signal();
     tokio::pin!(shutdown_signal);
+    let mut failed_workers = JoinSet::new();
     let stop_reason = loop {
         tokio::select! {
+            result = &mut proxy_ready_rx, if readiness_pending && !proxy_ready => {
+                proxy_ready = result.is_ok();
+                if !proxy_ready {
+                    readiness_pending = false;
+                }
+            }
             result = &mut proxy_task => break StopReason::Proxy(result),
             result = &mut accept_task => break StopReason::Accept(result),
             signal = &mut shutdown_signal => break StopReason::Signal(signal),
             message = worker_disconnect_rx.recv() => match message {
-                Some(message) => break StopReason::WorkerConnectionEnded(message),
+                Some(disconnect) => {
+                    if routes.get(&disconnect.lane).is_some_and(|route| route.generation == disconnect.generation)
+                        && retire_worker_lane(disconnect.lane, &routes, &mut children, &mut failed_workers).await
+                    {
+                        tracing::error!(lane=%disconnect.lane, detail=%disconnect.message, "worker connection lost; lane disabled");
+                        if children.is_empty() {
+                            break StopReason::WorkerConnectionEnded(disconnect.message);
+                        }
+                    }
+                },
                 None => break StopReason::WorkerMonitorFailed(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "worker disconnect monitor stopped",
                 )),
             },
+            _ = failed_workers.join_next(), if !failed_workers.is_empty() => {}
             _ = worker_check.tick() => match exited_worker(&mut children) {
-                Ok(Some((lane, status))) => break StopReason::WorkerExited(lane, status),
-                Ok(None) => {},
+                Ok(Some((lane, status))) => {
+                    retire_worker_lane(lane, &routes, &mut children, &mut failed_workers).await;
+                    tracing::error!(%lane, %status, "worker exited; lane disabled");
+                    if children.is_empty() {
+                        break StopReason::WorkerExited(lane, status);
+                    }
+                },
+                Ok(None) => {
+                    if readiness_pending && proxy_ready && operator_available
+                        && routes.values().all(|route| route.ready.load(Ordering::Acquire))
+                    {
+                        readiness_pending = false;
+                        if let Err(error) = std::fs::write(&readiness_path, format!("{}\n", std::process::id())) {
+                            tracing::warn!(%error, "could not publish supervisor readiness");
+                        }
+                    }
+                },
                 Err(error) => break StopReason::WorkerMonitorFailed(error),
             }
         }
     };
 
     worker_shutdown.store(true, Ordering::Release);
+    if !readiness_pending && proxy_ready {
+        let _ = std::fs::remove_file(&readiness_path);
+    }
     #[cfg(unix)]
     drop(_operator);
     if let Some(task) = terminal_task {
@@ -469,6 +529,7 @@ async fn main() -> Result<()> {
         cleanup_failed = true;
     }
     cleanup_failed |= !reap_workers(&mut children).await;
+    while failed_workers.join_next().await.is_some() {}
     worker_logs.shutdown().await;
 
     match stop_reason {
@@ -1073,7 +1134,7 @@ fn read_setup_line(input: &mut impl io::BufRead) -> Result<String> {
 async fn accept_workers(
     listener: TcpListener,
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
-    disconnect_tx: mpsc::UnboundedSender<String>,
+    disconnect_tx: mpsc::UnboundedSender<WorkerDisconnect>,
     shutting_down: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
     mut stop: oneshot::Receiver<()>,
@@ -1137,7 +1198,7 @@ fn is_worker_eof(error: &anyhow::Error) -> bool {
 async fn attach_worker(
     stream: TcpStream,
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
-    disconnect_tx: mpsc::UnboundedSender<String>,
+    disconnect_tx: mpsc::UnboundedSender<WorkerDisconnect>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
@@ -1149,7 +1210,7 @@ async fn supervise_connection(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     mut writer: impl tokio::io::AsyncWrite + Unpin,
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
-    disconnect_tx: mpsc::UnboundedSender<String>,
+    disconnect_tx: mpsc::UnboundedSender<WorkerDisconnect>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let hello: WorkerWire = read_frame(&mut reader).await?;
@@ -1224,7 +1285,14 @@ async fn supervise_connection(
                     .send(message)
                     .await
                     .map_err(|_| anyhow::anyhow!("proxy route closed"))?,
-                WorkerWire::Event(event) => log_worker_event(event),
+                WorkerWire::Event(event) => {
+                    if matches!(&event, WorkerEvent::Ready { lane: event_lane, generation: event_generation }
+                        if *event_lane == lane && *event_generation == generation)
+                    {
+                        route.ready.store(true, Ordering::Release);
+                    }
+                    log_worker_event(event);
+                }
                 WorkerWire::Hello { .. } => bail!("worker sent duplicate Hello"),
             }
         }
@@ -1235,7 +1303,11 @@ async fn supervise_connection(
     };
     result.map_err(|error| {
         let message = worker_disconnect_message(lane, generation, &error.to_string());
-        let _ = disconnect_tx.send(message.clone());
+        let _ = disconnect_tx.send(WorkerDisconnect {
+            lane,
+            generation,
+            message: message.clone(),
+        });
         error.context(message)
     })
 }
@@ -1346,6 +1418,31 @@ fn spawn_worker(
     Ok(child)
 }
 
+async fn retire_worker_lane(
+    lane: LaneId,
+    routes: &HashMap<LaneId, Arc<LaneIo>>,
+    children: &mut Vec<(LaneId, Child)>,
+    failed_workers: &mut JoinSet<()>,
+) -> bool {
+    let Some(index) = children.iter().position(|(id, _)| *id == lane) else {
+        return false;
+    };
+    let (_, mut child) = children.swap_remove(index);
+    if let Some(route) = routes.get(&lane) {
+        route.worker_available.send_replace(false);
+        // If the worker never attached, close the receiver halves held in
+        // the route. A finished transport has already dropped its halves.
+        route.commands.lock().await.take();
+        route.proxy_to_worker.lock().await.take();
+    }
+    failed_workers.spawn(async move {
+        if let Err(error) = terminate(&mut child).await {
+            tracing::error!(%lane, %error, "failed lane worker cleanup failed");
+        }
+    });
+    true
+}
+
 fn exited_worker(
     children: &mut [(LaneId, Child)],
 ) -> std::io::Result<Option<(LaneId, ExitStatus)>> {
@@ -1406,17 +1503,10 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
         candidates.push(parent.join(worker_name));
     }
 
-    for candidate in &candidates {
-        if candidate.is_file() {
-            tracing::info!(worker=%candidate.display(), "resolved worker binary");
-            return Ok(candidate.clone());
-        }
-    }
-
-    // In a source checkout, `cargo run -p wow-bot-supervisor` should be enough.
-    // Build only the missing worker package and then continue startup.
+    // In a source checkout ask Cargo to verify freshness, even if the target
+    // already contains a worker from an earlier protocol.
     if let Some(root) = workspace_root.as_ref() {
-        tracing::warn!(workspace=%root.display(), "worker binary is missing; building wow-bot-worker automatically");
+        tracing::warn!(workspace=%root.display(), "checking the source checkout worker build");
         let mut command = Command::new("cargo");
         command
             .current_dir(root)
@@ -1467,6 +1557,13 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
             return Ok(candidate);
         }
         bail!("Cargo built wow-bot-worker but did not report a usable executable");
+    }
+
+    for candidate in &candidates {
+        if candidate.is_file() {
+            tracing::info!(worker=%candidate.display(), "resolved worker binary");
+            return Ok(candidate.clone());
+        }
     }
 
     let searched = candidates
@@ -1728,6 +1825,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retiring_one_worker_leaves_the_other_lane_available() {
+        fn lane() -> Arc<LaneIo> {
+            let (_, proxy_to_worker) = mpsc::channel(1);
+            let (worker_to_proxy, _) = mpsc::channel(1);
+            let (command_tx, commands) = mpsc::channel(1);
+            Arc::new(LaneIo {
+                worker_to_proxy,
+                proxy_to_worker: Mutex::new(Some(proxy_to_worker)),
+                commands: Mutex::new(Some(commands)),
+                command_tx,
+                ready: AtomicBool::new(true),
+                worker_available: watch::channel(true).0,
+                generation: WorkerGeneration(1),
+            })
+        }
+        let spawn = || {
+            Command::new("/bin/sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let a = LaneId(1);
+        let b = LaneId(2);
+        let routes = HashMap::from([(a, lane()), (b, lane())]);
+        let mut children = vec![(a, spawn()), (b, spawn())];
+        let mut failed = JoinSet::new();
+
+        assert!(retire_worker_lane(a, &routes, &mut children, &mut failed).await);
+        assert!(!retire_worker_lane(a, &routes, &mut children, &mut failed).await);
+        assert!(!*routes[&a].worker_available.borrow());
+        assert!(routes[&a].command_tx.is_closed());
+        assert!(*routes[&b].worker_available.borrow());
+        assert!(!routes[&b].command_tx.is_closed());
+        assert_eq!(children[0].0, b);
+        assert!(children[0].1.try_wait().unwrap().is_none());
+
+        failed.join_next().await.unwrap().unwrap();
+        terminate(&mut children[0].1).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn latched_shutdown_bypasses_a_full_command_queue() {
         let lane = LaneId(4);
         let generation = WorkerGeneration(2);
@@ -1741,10 +1880,12 @@ mod tests {
             .try_send(SupervisorCommand::StartLane(lane))
             .unwrap();
         let route = Arc::new(LaneIo {
+            worker_available: watch::channel(true).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
+            ready: AtomicBool::new(false),
             generation,
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1825,10 +1966,12 @@ mod tests {
         let (worker_tx, _worker_rx) = mpsc::channel(1);
         let (command_tx, commands) = mpsc::channel(1);
         let route = Arc::new(LaneIo {
+            worker_available: watch::channel(true).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
+            ready: AtomicBool::new(false),
             generation,
         });
         let hello = WorkerWire::Hello {
@@ -1859,10 +2002,12 @@ mod tests {
         .expect("control loop stalled")
         .unwrap_err();
         let report = rx.try_recv().unwrap();
-        assert_eq!(report, error.to_string());
-        assert!(report.starts_with("lane 4 generation 2:"));
+        assert_eq!(report.message, error.to_string());
+        assert_eq!(report.lane, LaneId(4));
+        assert_eq!(report.generation, WorkerGeneration(2));
+        assert!(report.message.starts_with("lane 4 generation 2:"));
         if duplicate_hello {
-            assert!(report.contains("duplicate Hello"));
+            assert!(report.message.contains("duplicate Hello"));
         } else {
             assert!(error.chain().any(|e| {
                 e.downcast_ref::<io::Error>()

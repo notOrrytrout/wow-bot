@@ -15,6 +15,7 @@ pub enum PlayerEvent {
 #[derive(Clone, Debug)]
 pub struct PlayerPresence {
     connections: BTreeSet<u64>,
+    newest_connection: Option<u64>,
     pub last_movement: Option<Instant>,
     pub channel_block_until: Option<Instant>,
     pub idle_resume_armed: bool,
@@ -28,6 +29,7 @@ impl PlayerPresence {
     pub fn new(idle_window: Duration) -> Self {
         Self {
             connections: BTreeSet::new(),
+            newest_connection: None,
             last_movement: None,
             channel_block_until: None,
             idle_resume_armed: false,
@@ -40,9 +42,13 @@ impl PlayerPresence {
     }
     pub fn attach(&mut self, id: u64) {
         self.connections.insert(id);
+        self.newest_connection = Some(self.newest_connection.map_or(id, |current| current.max(id)));
     }
     pub fn detach(&mut self, id: u64) -> bool {
         self.connections.remove(&id) && self.connections.is_empty()
+    }
+    pub fn is_current(&self, id: u64) -> bool {
+        self.newest_connection == Some(id) && self.connections.contains(&id)
     }
     pub fn count(&self) -> usize {
         self.connections.len()

@@ -222,7 +222,7 @@ async fn abandon_bot_loot(account: &AccountRuntime, current: &mut Option<BotLoot
     }
 }
 
-async fn wait_loot_deadline(deadline: Option<tokio::time::Instant>) {
+async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending::<()>().await,
@@ -496,6 +496,7 @@ pub struct ManagedLane {
     pub worker_tx: Option<mpsc::Sender<ProxyToWorker>>,
     pub supervisor_tx: mpsc::Sender<SupervisorCommand>,
     pub terminal_commands: mpsc::Receiver<TerminalBotCommand>,
+    pub worker_available: watch::Receiver<bool>,
 }
 
 pub struct TerminalBotCommand {
@@ -668,9 +669,32 @@ impl Drop for AbortOnDrop {
 }
 
 #[derive(Clone)]
+struct SessionSender {
+    inner: mpsc::Sender<SessionMessage>,
+    attended: Option<u64>,
+}
+
+impl SessionSender {
+    async fn send(
+        &self,
+        event: SessionMessage,
+    ) -> Result<(), mpsc::error::SendError<SessionMessage>> {
+        let message = if let Some(connection) = self.attended {
+            SessionMessage::Attended {
+                connection,
+                event: Box::new(event),
+            }
+        } else {
+            event
+        };
+        self.inner.send(message).await
+    }
+}
+
+#[derive(Clone)]
 struct AccountRuntime {
     config: ProxyAccountConfig,
-    session_tx: mpsc::Sender<SessionMessage>,
+    session_tx: SessionSender,
     command_bus: broadcast::Sender<crate::configured_session::GameplayDispatch>,
     supervisor_tx: mpsc::Sender<SupervisorCommand>,
     mission_counter: Arc<AtomicU64>,
@@ -1173,6 +1197,14 @@ fn attended_only_never_selects_a_headless_worker() {
 }
 
 pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<()> {
+    run_with_readiness(config, lanes, None).await
+}
+
+pub async fn run_with_readiness(
+    config: ProxyRuntimeConfig,
+    lanes: Vec<ManagedLane>,
+    ready: Option<oneshot::Sender<()>>,
+) -> Result<()> {
     let diagnostic_files = lanes.iter().flat_map(|lane| {
         DiagnosticStream::PROXY.into_iter().map(|stream| {
             (
@@ -1228,12 +1260,22 @@ pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<
         ));
         if let Some(mut worker_rx) = lane.worker_rx {
             let session = session_tx.clone();
+            let mut available = lane.worker_available;
             tokio::spawn(async move {
-                while let Some(message) = worker_rx.recv().await {
+                loop {
+                    let message = tokio::select! {
+                        biased;
+                        _ = available.wait_for(|running| !*running) => break,
+                        message = worker_rx.recv() => match message {
+                            Some(message) => message,
+                            None => break,
+                        },
+                    };
                     if session.send(SessionMessage::Worker(message)).await.is_err() {
-                        break;
+                        return;
                     }
                 }
+                let _ = session.send(SessionMessage::WorkerUnavailable).await;
             });
         }
         let bus = command_bus.clone();
@@ -1247,7 +1289,10 @@ pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<
             account_key.clone(),
             AccountRuntime {
                 config: lane.config,
-                session_tx,
+                session_tx: SessionSender {
+                    inner: session_tx,
+                    attended: None,
+                },
                 command_bus,
                 supervisor_tx: supervisor_for_runtime,
                 mission_counter: Arc::new(AtomicU64::new(1)),
@@ -1316,6 +1361,9 @@ pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<
         attended_only = shared.config.attended_only,
         "all proxy listeners are ready"
     );
+    if let Some(ready) = ready {
+        let _ = ready.send(());
+    }
     let mut headless_tasks = Vec::new();
     for account in shared
         .accounts
@@ -1752,7 +1800,7 @@ async fn configured_world(
     .await
     .map_err(|_| anyhow::anyhow!("configured world auth session timed out"))??;
     let account_name = auth.username.to_uppercase();
-    let account = shared
+    let mut account = shared
         .accounts
         .get(&account_name)
         .with_context(|| format!("world account {account_name} is not configured"))?
@@ -1823,7 +1871,7 @@ async fn configured_world(
         .send(SessionMessage::PreparePlayerLogin { connection, ready })
         .await
         .context("configured session actor is unavailable during player login")?;
-    handoff.register_actor(account.session_tx.clone());
+    handoff.register_actor(account.session_tx.inner.clone());
     if !tokio::time::timeout_at(handshake_deadline, paused)
         .await
         .context("configured session actor handoff timed out")?
@@ -1831,6 +1879,9 @@ async fn configured_world(
     {
         bail!("failed to pause configured bot lane before player login");
     }
+    // Every observation and transition from this bridge is scoped to its
+    // registered attendance; raw detach still runs for superseded bridges.
+    account.session_tx.attended = Some(connection);
     CMSG_AUTH_SESSION {
         client_build: 12340,
         login_server_id: 0,
@@ -1909,7 +1960,7 @@ async fn configured_world(
     let result: Result<()> = loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         tokio::select! {
-            _ = wait_loot_deadline(loot_deadline) => {
+            _ = wait_optional_deadline(loot_deadline) => {
                 if let Err(error) = write_due_bot_loot!(bot_loot, account, shared, movement_world_generation, &mut uw, &mut up_enc) { break Err(error); }
             }
             client = client_frames.recv() => {
@@ -2326,6 +2377,8 @@ async fn configured_world(
                                     ).await;
                                     if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &report).await { break Err(e); }
                                 }
+                                let written_owner = *account.ownership_state.borrow();
+                                drop(movement_guard);
                                 if let Some((position, moving, flags, client_time)) = movement {
                                     // A set-facing packet is only a request. Keep the last
                                     // server-observed orientation until the upstream object
@@ -2346,10 +2399,10 @@ async fn configured_world(
                                         ).await;
                                         if controlled_mover.is_some() {
                                             controlled_position = Some(position);
-                                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags })).await;
+                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
                                         } else {
                                             canonical_position = Some(position);
-                                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition { position, moving, flags, client_time })).await;
+                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
                                         }
                                     }
                                     let visual_source = if let Some((_, _, _, world_generation)) = bot_visual_stamp
@@ -2397,7 +2450,6 @@ async fn configured_world(
                                         }
                                     }
                                 }
-                                drop(movement_guard);
                             }
                             Ok(None) => {}
                             Err(other) => tracing::warn!(account=%account_name, command=%other, "gameplay command has no WotLK encoder yet; command rejected before upstream write"),
@@ -2903,6 +2955,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
     let mut last_bot_command_sequence: Option<(u64, u64, u64)> = None;
     let (_server_reader, mut server_rx) = frame_reader!(read_server_frame(&mut reader, &mut dec));
     let ping_interval = Duration::from_secs(30);
+    let pong_timeout = Duration::from_secs(15);
     let mut next_ping = tokio::time::Instant::now() + ping_interval;
     let mut ping_sequence = 1_u32;
     let mut pending_ping: Option<(u32, tokio::time::Instant)> = None;
@@ -2916,8 +2969,12 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
 
     loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
+        let pong_deadline = pending_ping.map(|(_, sent)| sent + pong_timeout);
         tokio::select! {
-            _ = wait_loot_deadline(loot_deadline) => {
+            _ = wait_optional_deadline(pong_deadline) => {
+                bail!("headless world keepalive timed out");
+            }
+            _ = wait_optional_deadline(loot_deadline) => {
                 write_due_bot_loot!(bot_loot, account, shared, movement_world_generation, &mut writer, &mut enc)?;
             }
             command = commands.recv() => {
@@ -3016,6 +3073,8 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                                     write_client_frame(&mut writer, &mut enc, &report).await?;
                                     tracing::info!(account=%account.config.account_name, opcode=report.opcode, ?target, "headless bot game-object report-use packet transmitted");
                                 }
+                                let written_owner = *account.ownership_state.borrow();
+                                drop(movement_guard);
                                 if should_publish_movement_prediction(&command)
                                     && let Some((position, moving, flags, client_time)) = movement
                                 {
@@ -3030,14 +3089,13 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                                     ).await;
                                     if controlled_mover.is_some() {
                                         controlled_position = Some(position);
-                                        let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags })).await;
+                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
                                     } else {
                                         canonical_position = Some(position);
                                         canonical_flags = flags;
-                                        let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition { position, moving, flags, client_time })).await;
+                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
                                     }
                                 }
-                                drop(movement_guard);
                             }
                             Ok(None) => {}
                             Err(reason) => tracing::warn!(account=%account.config.account_name, command=?command, %reason, "headless gameplay command has no encoder"),
@@ -3220,7 +3278,8 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                 }
                 if opcode == 0x01DD {
                     if let Some(sequence) = parse_headless_pong(&frame.body) {
-                        if let Some((pending, sent_at)) = pending_ping.take().filter(|(pending, _)| *pending == sequence) {
+                        if let Some((pending, sent_at)) = pending_ping.filter(|(pending, _)| *pending == sequence) {
+                            pending_ping = None;
                             tracing::debug!(account=%account.config.account_name, sequence=pending, rtt_ms=sent_at.elapsed().as_millis(), "headless server keepalive pong received");
                         } else {
                             tracing::debug!(account=%account.config.account_name, sequence, "headless server pong did not match pending ping");
@@ -3815,6 +3874,22 @@ async fn forward_protocol_observations(
         let _ = account
             .session_tx
             .send(SessionMessage::Observation(observation))
+            .await;
+    }
+    if opcode == 0x01DE
+        && body.len() == 12
+        && wow_domain::binary::u64_le_at(body, 4).map(EntityId) == player
+        && player.is_some()
+        && let Some(spell) = wow_domain::binary::u32_le_at(body, 0).filter(|spell| *spell != 0)
+    {
+        let _ = account
+            .session_tx
+            .send(SessionMessage::Observation(
+                ProtocolObservation::SpellCooldown {
+                    spell,
+                    ready_at_ms: 0,
+                },
+            ))
             .await;
     }
     for observation in maintenance_observations(opcode, body) {
@@ -5051,9 +5126,9 @@ mod quest_protocol_tests {
         );
         spells.extend_from_slice(&0_u16.to_le_bytes());
         assert!(matches!(parse_initial_spells(&spells),
-            Some(ProtocolObservation::InitialSpellbook { spells }) if spells == [1243, 1459].into_iter().collect()));
+            Some(ProtocolObservation::InitialSpellbook { spells, .. }) if spells == [1243, 1459].into_iter().collect()));
         assert!(matches!(parse_initial_spells(&[0, 0, 0, 0, 0]),
-            Some(ProtocolObservation::InitialSpellbook { spells }) if spells.is_empty()));
+            Some(ProtocolObservation::InitialSpellbook { spells, .. }) if spells.is_empty()));
         assert!(matches!(
             maintenance_observations(0x0203, &1459_u32.to_le_bytes()).as_slice(),
             [ProtocolObservation::SpellForgotten { spell: 1459 }]

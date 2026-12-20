@@ -117,9 +117,10 @@ impl DiagnosticLogger {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let files: Vec<_> = files.into_iter().collect();
+        let writer_dropped = Arc::clone(&dropped);
         let sender = match std::thread::Builder::new()
             .name("wow-bot-diagnostics".into())
-            .spawn(move || writer_loop(receiver, files))
+            .spawn(move || writer_loop(receiver, files, &writer_dropped))
         {
             Ok(_) => Some(sender),
             Err(error) => {
@@ -300,7 +301,11 @@ fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
     result
 }
 
-fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, LaneId, PathBuf)>) {
+fn writer_loop(
+    receiver: mpsc::Receiver<Command>,
+    files: Vec<(DiagnosticStream, LaneId, PathBuf)>,
+    dropped: &AtomicU64,
+) {
     let mut snapshots = HashMap::new();
     let mut failed_snapshots = std::collections::HashSet::new();
     let mut writers = HashMap::new();
@@ -322,6 +327,7 @@ fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, 
             Command::Snapshot(lane, value) => {
                 if let Some(path) = snapshots.get(&lane) {
                     if let Err(error) = publish_snapshot(path, &value) {
+                        dropped.fetch_add(1, Ordering::Relaxed);
                         if failed_snapshots.insert(lane) {
                             tracing::warn!(%lane, %error, "snapshot publication failed; will retry");
                         }
@@ -336,12 +342,18 @@ fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, 
                 record_type,
                 fields,
             } => {
-                let Some(Some(writer)) = writers.get_mut(&(stream, lane)) else {
+                let Some(configured) = writers.get_mut(&(stream, lane)) else {
+                    // A stream omitted from config is not a delivery failure.
+                    continue;
+                };
+                let Some(writer) = configured else {
+                    dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 if let Err(error) = writer.write(&record_type, fields) {
+                    dropped.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(stream=?stream, lane=%lane, %error, "structured diagnostic stream disabled after write failure");
-                    writers.insert((stream, lane), None);
+                    *configured = None;
                 }
             }
             Command::Flush(done) => {
@@ -469,7 +481,13 @@ mod tests {
                 (DiagnosticStream::Network, lane, good.clone()),
             ],
         );
-        logger.record(DiagnosticStream::Navigation, lane, "ignored", json!({}));
+        logger.record(DiagnosticStream::Navigation, lane, "failed", json!({}));
+        logger.record(
+            DiagnosticStream::MovementHeartbeat,
+            lane,
+            "not_enabled",
+            json!({}),
+        );
         logger.record(
             DiagnosticStream::Network,
             lane,
@@ -479,6 +497,7 @@ mod tests {
         logger.flush();
         let written = std::fs::read_to_string(good).unwrap();
         assert!(written.contains("still_works"));
+        assert_eq!(logger.dropped_records(), 1);
         assert!(!written.contains("payload"));
         drop(logger);
         let _ = std::fs::remove_dir_all(root);
@@ -568,6 +587,7 @@ mod tests {
         logger.flush();
         let result: Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
         assert_eq!(result["revision"], 2);
+        assert_eq!(result["dropped_records"], 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

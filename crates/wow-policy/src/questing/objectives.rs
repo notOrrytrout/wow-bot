@@ -140,6 +140,7 @@ fn resolve_with_poi_preference(
 
     let mut scripted_slot = None;
     let mut search_fallback = None;
+    let mut empty_item_fallback = None;
     if let Some(rule) = static_hints::quest_item_use_rule(quest) {
         let kind: QuestTargetKind = rule.kind.into();
         if let Some(target_def) = definition
@@ -367,7 +368,7 @@ fn resolve_with_poi_preference(
             if search_fallback.is_some() {
                 continue;
             }
-            let destinations = player
+            let destinations: Vec<_> = player
                 .map(|player| {
                     static_hints::item_source_spawns(item.item, player.map, player.point)
                         .into_iter()
@@ -379,15 +380,25 @@ fn resolve_with_poi_preference(
                         .collect()
                 })
                 .unwrap_or_default();
-            search_fallback = Some(ObjectiveResolution::ItemCollection {
+            let usable = !destinations.is_empty();
+            let candidate = ObjectiveResolution::ItemCollection {
                 item: item.item,
                 required: item.required,
                 current,
                 destinations,
-            });
+            };
+            if usable {
+                search_fallback = Some(candidate);
+            } else if allow_poi && empty_item_fallback.is_none() {
+                // An already anchored item sweep may still be useful even
+                // after hints disappear. This is not a substitute for a POI.
+                empty_item_fallback = Some(candidate);
+            }
         }
     }
-    search_fallback.unwrap_or(ObjectiveResolution::NoSupportedObjective)
+    search_fallback
+        .or(empty_item_fallback)
+        .unwrap_or(ObjectiveResolution::NoSupportedObjective)
 }
 
 fn nearest_live_gameobject_entry<'a>(
@@ -587,6 +598,46 @@ mod tests {
         assert_eq!(
             resolve(&Snapshot::from_state(&state), 1),
             ObjectiveResolution::NoSupportedObjective
+        );
+    }
+
+    #[test]
+    fn audit_empty_collection_hint_does_not_mask_later_source() {
+        use wow_state::quests::QuestItemObjective;
+        let known = 2589;
+        let missing = u32::MAX;
+        let player = WorldPosition::default();
+        assert!(static_hints::item_source_spawns(missing, player.map, player.point).is_empty());
+        assert!(!static_hints::item_source_spawns(known, player.map, player.point).is_empty());
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(player);
+        state.quests.active.insert(3, QuestProgress::default());
+        state.quests.definitions.insert(
+            3,
+            QuestDefinition {
+                quest: 3,
+                title: String::new(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![
+                    QuestItemObjective {
+                        item: missing,
+                        required: 1,
+                    },
+                    QuestItemObjective {
+                        item: known,
+                        required: 1,
+                    },
+                ],
+            },
+        );
+        let result = resolve(&Snapshot::from_state(&state), 3);
+        assert!(
+            matches!(&result, ObjectiveResolution::ItemCollection {item, destinations, ..}
+                        if *item == known && !destinations.is_empty()),
+            "{result:?}"
         );
     }
 

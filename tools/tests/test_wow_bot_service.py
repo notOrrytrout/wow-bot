@@ -84,6 +84,10 @@ case "$1" in
       echo inactive > "$FAKE_LAUNCHCTL_STATE"
     else
       touch "$FAKE_LAUNCHCTL_STATE"
+      if [ "${FAKE_NOT_READY:-0}" != 1 ]; then
+        mkdir -p wow-bot-data/state
+        printf '%s\\n' "${FAKE_READY_PID:-4242}" > wow-bot-data/state/supervisor-ready
+      fi
     fi
     ;;
   bootout)
@@ -195,6 +199,17 @@ esac
         for name in ("wow-bot-supervisor", "wow-bot-worker"):
             self.assertIn(str(custom), (installed / name).read_text())
         self.assertEqual(list(installed.glob(".install-*")), [])
+
+    def test_live_pid_without_current_readiness_is_not_success(self):
+        for settings in ({"FAKE_NOT_READY": "1"}, {"FAKE_READY_PID": "4141"}):
+            with self.subTest(settings=settings):
+                marker = self.root / "wow-bot-data/state/supervisor-ready"
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("4242\n")
+                result = self.run_service("start", **settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("report readiness", result.stderr)
+                self.assertFalse(self.state_file.exists())
 
     def test_failed_start_unloads_keepalive_service(self):
         result = self.run_service("start", FAKE_START_INACTIVE="1")

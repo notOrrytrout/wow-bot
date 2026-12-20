@@ -376,12 +376,27 @@ mod tests {
     }
 
     #[test]
-    fn questgiver_complete_packet_does_not_confirm_quest_journal_completion() {
-        const SMSG_QUESTGIVER_QUEST_COMPLETE: u32 = 0x018F;
-        let observations =
-            quest_observations(SMSG_QUESTGIVER_QUEST_COMPLETE, &170_u32.to_le_bytes());
+    fn initial_spellbook_projects_stock_individual_and_category_cooldown() {
+        let before = wow_domain::time::Millis::wall_clock_now().0;
+        let mut stock = vec![0, 0, 0, 1, 0];
+        stock.extend(42_u32.to_le_bytes());
+        stock.extend([0; 4]);
+        stock.extend(2_000_u32.to_le_bytes());
+        stock.extend(3_000_u32.to_le_bytes());
+        assert!(matches!(parse_initial_spells(&stock),
+            Some(ProtocolObservation::InitialSpellbook { cooldowns, .. })
+              if cooldowns[&42] >= before + 3_000));
+    }
 
-        assert!(observations.is_empty());
+    #[test]
+    fn questgiver_reward_requires_complete_stock_payload() {
+        let mut reward = [0; 24];
+        reward[..4].copy_from_slice(&170_u32.to_le_bytes());
+        assert!(quest_observations(0x018F, &reward[..4]).is_empty());
+        assert!(matches!(
+            quest_observations(0x018F, &reward).as_slice(),
+            [ProtocolObservation::QuestCompleted { quest: 170 }]
+        ));
     }
 
     #[test]
@@ -1238,7 +1253,28 @@ pub(super) fn parse_initial_spells(body: &[u8]) -> Option<ProtocolObservation> {
         .chunks_exact(6)
         .filter_map(|row| u32_le_at(row, 0).filter(|spell| *spell != 0))
         .collect();
-    Some(ProtocolObservation::InitialSpellbook { spells })
+    let now = wow_domain::time::Millis::wall_clock_now().0;
+    let mut deadlines = std::collections::BTreeMap::<u32, u64>::new();
+    for row in body.get(spell_end + 2..)?.chunks_exact(16) {
+        let spell = u32_le_at(row, 0)?;
+        let spell_ms = u32_le_at(row, 8)?;
+        let category_ms = u32_le_at(row, 12)?;
+        let deadline = if spell_ms == 1 && category_ms == 0x8000_0000 {
+            u64::MAX // stock "on hold"; a later cooldown observation replaces it
+        } else {
+            now.saturating_add(u64::from(spell_ms.max(category_ms)))
+        };
+        if spell != 0 && deadline > now {
+            deadlines
+                .entry(spell)
+                .and_modify(|old| *old = (*old).max(deadline))
+                .or_insert(deadline);
+        }
+    }
+    Some(ProtocolObservation::InitialSpellbook {
+        spells,
+        cooldowns: deadlines,
+    })
 }
 
 pub(super) fn parse_aura_update(body: &[u8]) -> Option<ProtocolObservation> {
@@ -1349,10 +1385,12 @@ pub(super) fn quest_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObserv
         SMSG_GOSSIP_MESSAGE => parse_gossip_message(body),
         SMSG_QUESTGIVER_REQUEST_ITEMS => parse_quest_request_items(body).into_iter().collect(),
         SMSG_QUESTGIVER_OFFER_REWARD => parse_quest_offer_reward(body).into_iter().collect(),
-        // The questgiver completion packet is not enough to confirm that the
-        // quest left the active journal. The quest journal remains the source
-        // of truth for completed quests.
-        SMSG_QUESTGIVER_QUEST_COMPLETE => Vec::new(),
+        // Stock AzerothCore sends the complete 24-byte form from SendQuestReward.
+        SMSG_QUESTGIVER_QUEST_COMPLETE => u32_le_at(body, 0)
+            .filter(|quest| body.len() == 24 && *quest != 0)
+            .map(|quest| ProtocolObservation::QuestCompleted { quest })
+            .into_iter()
+            .collect(),
         SMSG_QUEST_QUERY_RESPONSE => parse_quest_query_response(body).into_iter().collect(),
         _ => Vec::new(),
     }

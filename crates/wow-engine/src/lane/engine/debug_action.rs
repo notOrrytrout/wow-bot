@@ -673,10 +673,7 @@ impl LaneEngine {
         }
         let terminal = match &action.evidence {
             DebugEvidence::Vendor(vendor) if vendor.corroborated(&self.state.authoritative) => {
-                Some((
-                    "vendor_delta_observed",
-                    "matching_backpack_and_copper_deltas",
-                ))
+                Some(("vendor_delta_observed", vendor.confirmation_reason()))
             }
             DebugEvidence::Vendor(_) if expired => {
                 Some(("vendor_unconfirmed", "required_vendor_observations_missing"))

@@ -8,6 +8,7 @@ pub(super) struct VendorEvidence {
     expected_copper: u64,
     sold_stack: Option<(EntityId, u32)>,
     observed_inventory: bool,
+    use_carried: bool,
     observed_money: bool,
 }
 
@@ -88,7 +89,12 @@ impl VendorEvidence {
         if inv.vendor != Some(vendor) {
             return Err("vendor_not_current_or_in_range");
         }
-        let current = Self::backpack_count(inv, item).ok_or("backpack_not_authoritative")?;
+        let carried = matches!(action, DebugGameplayAction::VendorBuy { .. })
+            .then(|| inv.carried_count(item))
+            .flatten();
+        let current = carried
+            .or_else(|| Self::backpack_count(inv, item))
+            .ok_or("backpack_not_authoritative")?;
         let (command, expected_items, expected_copper, sold_stack) = match *action {
             DebugGameplayAction::VendorBuy { slot, .. } => {
                 let list = inv
@@ -190,6 +196,7 @@ impl VendorEvidence {
                 expected_copper,
                 sold_stack,
                 observed_inventory: false,
+                use_carried: carried.is_some(),
                 observed_money: false,
             },
         ))
@@ -206,11 +213,24 @@ impl VendorEvidence {
             {
                 return false;
             }
-            ProtocolObservation::InventoryInstances { .. } => self.observed_inventory = true,
+            ProtocolObservation::InventoryInstances { .. } if !self.use_carried => {
+                self.observed_inventory = true
+            }
+            ProtocolObservation::InventoryTotals { .. } if self.use_carried => {
+                self.observed_inventory = true
+            }
             ProtocolObservation::Money { .. } => self.observed_money = true,
             _ => {}
         }
         true
+    }
+
+    pub(super) fn confirmation_reason(&self) -> &'static str {
+        if self.use_carried {
+            "matching_carried_and_copper_deltas"
+        } else {
+            "matching_backpack_and_copper_deltas"
+        }
     }
 
     pub(super) fn corroborated(&self, state: &wow_state::AuthoritativeState) -> bool {
@@ -218,13 +238,52 @@ impl VendorEvidence {
         self.observed_money
             && self.observed_inventory
             && inv.vendor == Some(self.vendor)
+            && inv.money_authoritative
             && inv.money == self.expected_copper
-            && Self::backpack_count(inv, self.item) == Some(self.expected_items)
+            && (if self.use_carried {
+                inv.carried_count(self.item)
+            } else {
+                Self::backpack_count(inv, self.item)
+            }) == Some(self.expected_items)
             && self
                 .sold_stack
                 .is_none_or(|(guid, expected)| match inv.instances.get(&guid) {
                     Some(stack) => stack.item == self.item && stack.count == expected,
                     None => expected == 0,
                 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buy_can_confirm_carried_gain_without_backpack_growth() {
+        let mut evidence = VendorEvidence {
+            vendor: EntityId(1),
+            item: 25,
+            expected_items: 5,
+            expected_copper: 250,
+            sold_stack: None,
+            observed_inventory: false,
+            observed_money: false,
+            use_carried: true,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.inventory.vendor = Some(EntityId(1));
+        for observation in [
+            ProtocolObservation::Money { copper: 250 },
+            ProtocolObservation::InventoryTotals {
+                items: [(25, 5)].into(),
+            },
+        ] {
+            assert!(evidence.observe(&observation));
+            wow_state::reduce(&mut state, observation);
+        }
+        assert!(!state.inventory.instances_authoritative);
+        assert!(evidence.corroborated(&state));
+        wow_state::reduce(&mut state, ProtocolObservation::InventoryTotalsUnavailable);
+        assert!(!evidence.corroborated(&state));
     }
 }

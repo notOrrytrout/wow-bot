@@ -131,6 +131,7 @@ pub(super) fn within_area(origin: Vec3, points: &[Vec3]) -> bool {
 impl LaneEngine {
     pub(super) fn reset_local_searches(&mut self) {
         self.local_search.clear();
+        self.exhausted_local_search.clear();
         self.local_search_focus = None;
     }
 
@@ -138,6 +139,7 @@ impl LaneEngine {
         let is_quest =
             |&(id, slot, item): &SearchKey| id == quest && (slot != usize::MAX || item != 0);
         self.local_search.retain(|key, _| !is_quest(key));
+        self.exhausted_local_search.retain(|key, _| !is_quest(key));
         if self.local_search_focus.is_some_and(|key| is_quest(&key)) {
             self.local_search_focus = None;
         }
@@ -235,9 +237,11 @@ impl LaneEngine {
         if self
             .local_search
             .get(&key)
+            .or_else(|| self.exhausted_local_search.get(&key))
             .is_some_and(|sweep| sweep.progress != current)
         {
             self.local_search.remove(&key);
+            self.exhausted_local_search.remove(&key);
             self.quest_search_visited.remove(&key);
             self.search_retry_after.remove(&key);
             self.quest_waypoint_retry_after
@@ -253,30 +257,63 @@ impl LaneEngine {
         progress: u32,
     ) {
         let player = self.active_mover_position();
-        if let Some(reached) = reached.filter(|p| {
+        let reached = reached.filter(|p| {
             p.point.is_finite()
                 && player.is_some_and(|mover| {
                     mover.map == p.map && (mover.point.z - p.point.z).abs() <= 3.0
                 })
-        }) && !self.local_search.contains_key(&key)
-            && self.local_search.len() < MAX_SWEEPS
-        {
-            self.local_search
-                .insert(key, LocalSweep::new(reached, progress));
+        });
+        let wider_evidence = |origin: WorldPosition| {
+            hints.iter().any(|p| {
+                (ARRIVAL..=OUTER_RADIUS).contains(&p.distance(origin.point))
+                    && (p.z - origin.point.z).abs() <= 6.0
+            })
+        };
+        if !self.local_search.contains_key(&key) {
+            let can_resume = self
+                .exhausted_local_search
+                .get(&key)
+                .is_some_and(|sweep| !sweep.wide && wider_evidence(sweep.origin));
+            if (can_resume
+                || (reached.is_some() && !self.exhausted_local_search.contains_key(&key)))
+                && self.make_room_for_local_search()
+            {
+                let sweep = self
+                    .exhausted_local_search
+                    .remove(&key)
+                    .or_else(|| reached.map(|origin| LocalSweep::new(origin, progress)));
+                if let Some(sweep) = sweep {
+                    self.local_search.insert(key, sweep);
+                }
+            }
         }
         if let Some(sweep) = self.local_search.get_mut(&key) {
-            // A wider sweep requires independent nearby spatial evidence.
             let previous = sweep.wide;
-            sweep.wide |= hints.iter().any(|p| {
-                let distance = p.distance(sweep.origin.point);
-                (ARRIVAL..=OUTER_RADIUS).contains(&distance)
-                    && (p.z - sweep.origin.point.z).abs() <= 6.0
-            });
+            sweep.wide |= wider_evidence(sweep.origin);
             self.local_search_focus = Some(key);
             if previous != sweep.wide && sweep.status == "exhausted" {
                 sweep.status = "ready";
             }
         }
+    }
+
+    fn make_room_for_local_search(&mut self) -> bool {
+        if self.local_search.len() < MAX_SWEEPS {
+            return true;
+        }
+        let candidate = self
+            .local_search
+            .iter()
+            .find_map(|(&key, sweep)| (sweep.status == "exhausted").then_some(key));
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        if let Some(mut sweep) = self.local_search.remove(&candidate) {
+            sweep.visited = Vec::new();
+            sweep.rejected = Vec::new();
+            self.exhausted_local_search.insert(candidate, sweep);
+        }
+        true
     }
 
     pub(super) fn try_local_exploration(&mut self, key: SearchKey, work: QuestWorkRuntime) -> bool {
@@ -501,5 +538,35 @@ mod tests {
             origin().point,
             &[Vec3::new(100., 25., f32::NAN)]
         ));
+    }
+}
+
+#[cfg(test)]
+mod audit_round2 {
+    use super::*;
+
+    #[test]
+    fn audit_exhausted_searches_do_not_block_new_valid_anchor() {
+        let (mut engine, origin, _) = super::super::tests::local_search_fixture();
+        for entry in 1..=64 {
+            let key = (entry, usize::MAX, 0);
+            engine.remember_search_anchor(key, Some(origin), &[], 0);
+            let sweep = engine.local_search.get_mut(&key).expect("valid anchor");
+            while let Some(point) = sweep.select() {
+                sweep.finish(point, None);
+            }
+            assert_eq!(sweep.status, "exhausted");
+        }
+        let new_key = (65, usize::MAX, 0);
+        engine.remember_search_anchor(new_key, Some(origin), &[], 0);
+        assert!(
+            engine.local_search.contains_key(&new_key),
+            "64 exhausted searches prevent admission of a fresh valid anchor"
+        );
+        let evicted = (1, usize::MAX, 0);
+        assert!(engine.exhausted_local_search.contains_key(&evicted));
+        engine.remember_search_anchor(evicted, Some(origin), &[], 0);
+        assert!(!engine.local_search.contains_key(&evicted));
+        assert_eq!(engine.local_search.len(), MAX_SWEEPS);
     }
 }

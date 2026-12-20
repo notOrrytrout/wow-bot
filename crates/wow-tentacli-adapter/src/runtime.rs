@@ -418,15 +418,21 @@ impl ObjectObservationRuntime {
                     });
                     self.known_backpack_free_slots = backpack_free_slots;
                 }
-                if let Some(item) = self
+                let ranged = self
                     .player_guid
                     .and_then(|player| map.get(&PackedGuid(player.0)))
-                    .and_then(|player| equipped_ranged_item_of(player, map))
-                    && (!self.equipment_observed || item != self.known_equipped_ranged_item)
+                    .and_then(|player| equipped_ranged_item_of(player, map));
+                if ranged
+                    != self
+                        .equipment_observed
+                        .then_some(self.known_equipped_ranged_item)
                 {
-                    observations.push(ProtocolObservation::EquippedRangedItem { item });
-                    self.known_equipped_ranged_item = item;
-                    self.equipment_observed = true;
+                    observations.push(match ranged {
+                        Some(item) => ProtocolObservation::EquippedRangedItem { item },
+                        None => ProtocolObservation::EquippedRangedItemUnavailable,
+                    });
+                    self.known_equipped_ranged_item = ranged.flatten();
+                    self.equipment_observed = ranged.is_some();
                 }
                 let equipment_condition = self
                     .player_guid
@@ -600,8 +606,11 @@ impl ObjectObservationRuntime {
                 }
             }
             if inventory != self.known_inventory {
-                observations.push(ProtocolObservation::InventoryTotals {
-                    items: inventory.clone().unwrap_or_default(),
+                observations.push(match &inventory {
+                    Some(items) => ProtocolObservation::InventoryTotals {
+                        items: items.clone(),
+                    },
+                    None => ProtocolObservation::InventoryTotalsUnavailable,
                 });
                 self.known_inventory = inventory;
             }

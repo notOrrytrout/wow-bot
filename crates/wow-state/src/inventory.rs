@@ -146,6 +146,8 @@ pub struct BankState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InventoryState {
+    #[serde(default)]
+    pub totals_authoritative: bool,
     pub items: BTreeMap<u32, u32>,
     pub instances: BTreeMap<EntityId, InventoryItemInstance>,
     #[serde(default)]
@@ -183,6 +185,10 @@ pub struct InventoryState {
 }
 
 impl InventoryState {
+    pub fn carried_count(&self, item: u32) -> Option<u32> {
+        self.totals_authoritative.then(|| self.count(item))
+    }
+
     pub fn count(&self, item: u32) -> u32 {
         self.items.get(&item).copied().unwrap_or_default()
     }

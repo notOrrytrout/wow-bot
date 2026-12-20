@@ -140,13 +140,22 @@ where
 }
 
 fn nearby_sell_vendor(snapshot: &Snapshot) -> Option<EntityId> {
+    nearby_sell_vendor_if(snapshot, |_| true)
+}
+
+fn nearby_sell_vendor_if(
+    snapshot: &Snapshot,
+    include: impl Fn(EntityId) -> bool,
+) -> Option<EntityId> {
     let position = snapshot
         .state
         .control
         .active_position(snapshot.state.position.player)?;
     let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
     nearest_interactable_unit(&snapshot.state.entities.0, position, Some(5.0), |entity| {
-        catalog.vendor_offers_service(entity.entry, wow_infra::world_knowledge::VendorKind::Sell)
+        include(entity.id)
+            && catalog
+                .vendor_offers_service(entity.entry, wow_infra::world_knowledge::VendorKind::Sell)
     })
     .map(|(vendor, _)| vendor)
 }
@@ -307,6 +316,18 @@ fn waiting_for_mail_observation(
     now: Instant,
 ) -> bool {
     pending_generation == current_generation && deadline > now
+}
+
+fn heal_positions_changed(
+    previous: (WorldPosition, WorldPosition),
+    current: (WorldPosition, WorldPosition),
+) -> bool {
+    [(previous.0, current.0), (previous.1, current.1)]
+        .into_iter()
+        .any(|(old, new)| {
+            old.map == new.map
+                && Yards::between(old.point, new.point).is_some_and(|distance| distance.0 >= 1.)
+        })
 }
 
 fn combat_item_retry_ready(retry_until: Option<Instant>, now: Instant) -> bool {
@@ -496,6 +517,7 @@ pub struct LaneEngine {
     pending_quest_action: Option<PendingQuestAction>,
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
     local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
+    exhausted_local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
     local_search_focus: Option<SearchKey>,
     taming_lesson_attempts: BTreeSet<u32>,
     frostmane_exploration_sent: bool,
@@ -522,7 +544,7 @@ pub struct LaneEngine {
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     bag_full_loot_targets: BTreeSet<EntityId>,
-    bag_relief_list_pending: bool,
+    bag_relief_list_pending: Option<(EntityId, Instant)>,
     bag_relief_sale_pending: Option<(EntityId, u32, Instant)>,
     bag_relief_rejected_sales: BTreeSet<EntityId>,
     queried_item_templates: BTreeSet<u32>,
@@ -530,6 +552,7 @@ pub struct LaneEngine {
     corpses_ready_to_loot: BTreeSet<EntityId>,
     los_blocked: BTreeSet<EntityId>,
     los_attempts: BTreeMap<EntityId, u8>,
+    heal_spatial_failures: BTreeMap<EntityId, (WorldPosition, WorldPosition)>,
     server_range_recovery: BTreeMap<EntityId, (crate::action::spatial::ServerRangeCorrection, u8)>,
     behind_reposition_pending: BTreeSet<(u32, EntityId)>,
     behind_retry_after: BTreeMap<(u32, EntityId), Instant>,
@@ -615,6 +638,7 @@ impl LaneEngine {
             pending_quest_action: None,
             interaction_retry_after: BTreeMap::new(),
             local_search: BTreeMap::new(),
+            exhausted_local_search: BTreeMap::new(),
             local_search_focus: None,
             taming_lesson_attempts: BTreeSet::new(),
             frostmane_exploration_sent: false,
@@ -641,7 +665,7 @@ impl LaneEngine {
             credited_quest_targets: BTreeSet::new(),
             loot_retry_after: BTreeMap::new(),
             bag_full_loot_targets: BTreeSet::new(),
-            bag_relief_list_pending: false,
+            bag_relief_list_pending: None,
             bag_relief_sale_pending: None,
             bag_relief_rejected_sales: BTreeSet::new(),
             queried_item_templates: BTreeSet::new(),
@@ -649,6 +673,7 @@ impl LaneEngine {
             corpses_ready_to_loot: BTreeSet::new(),
             los_blocked: BTreeSet::new(),
             los_attempts: BTreeMap::new(),
+            heal_spatial_failures: BTreeMap::new(),
             server_range_recovery: BTreeMap::new(),
             behind_reposition_pending: BTreeSet::new(),
             behind_retry_after: BTreeMap::new(),
@@ -1247,7 +1272,7 @@ impl LaneEngine {
                         if full_bag {
                             self.bag_full_loot_targets.insert(*target);
                             self.loot_retry_after.insert(*target, (u8::MAX, None));
-                            self.bag_relief_list_pending = false;
+                            self.bag_relief_list_pending = None;
                             self.bag_relief_sale_pending = None;
                             self.bag_relief_rejected_sales.clear();
                         }
@@ -1314,6 +1339,7 @@ impl LaneEngine {
                     ProtocolObservation::EntityRemoved { entity } => {
                         self.loot_retry_after.remove(entity);
                         self.los_attempts.remove(entity);
+                        self.heal_spatial_failures.remove(entity);
                         self.los_blocked.remove(entity);
                         self.looted_corpses.remove(entity);
                         self.attempted_skinning.remove(entity);
@@ -1326,7 +1352,7 @@ impl LaneEngine {
                     for target in std::mem::take(&mut self.bag_full_loot_targets) {
                         self.loot_retry_after.remove(&target);
                     }
-                    self.bag_relief_list_pending = false;
+                    self.bag_relief_list_pending = None;
                     self.bag_relief_sale_pending = None;
                     self.bag_relief_rejected_sales.clear();
                 }
@@ -1337,7 +1363,7 @@ impl LaneEngine {
                 };
                 if let Some(vendor) = vendor_listed {
                     self.maintenance_retry_after.remove(&(0, vendor));
-                    self.bag_relief_list_pending = false;
+                    self.bag_relief_list_pending = None;
                 }
                 if let ProtocolObservation::TrainerList { trainer, .. } = &o {
                     self.maintenance_retry_after.remove(&(0, *trainer));
@@ -1374,6 +1400,27 @@ impl LaneEngine {
                         };
                         self.maintenance_retry_after
                             .insert((*spell, *target), retry);
+                        if matches!(*reason, 47 | 97 | 128)
+                            && matches!(
+                                self.state.mission.intent,
+                                MissionIntent::Party {
+                                    role: GroupRole::Healer
+                                } | MissionIntent::Raid {
+                                    role: GroupRole::Healer
+                                }
+                            )
+                        {
+                            let state = &self.state.authoritative;
+                            if let Some(positions) = state.position.player.zip(
+                                state
+                                    .entities
+                                    .0
+                                    .get(target)
+                                    .and_then(|entity| entity.position),
+                            ) {
+                                self.heal_spatial_failures.insert(*target, positions);
+                            }
+                        }
                         match *reason {
                             47 => {
                                 self.los_blocked.insert(*target);
@@ -2005,6 +2052,7 @@ impl LaneEngine {
         self.corpses_ready_to_loot.clear();
         self.los_blocked.clear();
         self.los_attempts.clear();
+        self.heal_spatial_failures.clear();
         self.server_range_recovery.clear();
         self.behind_reposition_pending.clear();
         self.behind_retry_after.clear();
@@ -2117,7 +2165,7 @@ impl LaneEngine {
                 .get(&target)
                 .is_some_and(|enemy| enemy.target == Some(player))
             && let Some(running) = self
-                .try_combat_emergency_item(&snapshot, target, true)
+                .try_combat_emergency_item(&snapshot, target, true, true)
                 .await
         {
             // One ready item can save the player before escape takes over.
@@ -2318,6 +2366,11 @@ impl LaneEngine {
     }
 
     async fn tick_bag_relief(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        // Unknown quest needs must not authorize sales or starve quest hydration.
+        wow_policy::economy::inventory::protected_active_quest_items(&snapshot.state.quests)?;
+        if !snapshot.state.inventory.instances_authoritative {
+            return None;
+        }
         let Some(position) = self
             .state
             .authoritative
@@ -2349,13 +2402,28 @@ impl LaneEngine {
             })
         {
             if snapshot.state.inventory.vendor != Some(vendor) {
-                if !self.bag_relief_list_pending {
-                    self.bag_relief_list_pending = true;
-                    return Some(
-                        self.propose_command(GameplayCommand::VendorList { vendor }, false)
-                            .await,
-                    );
+                let now = Instant::now();
+                if self
+                    .bag_relief_list_pending
+                    .is_some_and(|(target, until)| target == vendor && now < until)
+                {
+                    return Some(true);
                 }
+                self.last_dispatch = DispatchOutcome::Rejected;
+                let running = self
+                    .propose_command(GameplayCommand::VendorList { vendor }, false)
+                    .await;
+                if !running {
+                    return Some(false);
+                }
+                self.bag_relief_list_pending = Some((
+                    vendor,
+                    now + Duration::from_secs(if self.last_dispatch == DispatchOutcome::Sent {
+                        5
+                    } else {
+                        1
+                    }),
+                ));
                 return Some(true);
             }
 
@@ -2379,6 +2447,7 @@ impl LaneEngine {
                 .into_iter()
                 .find(|candidate| !self.bag_relief_rejected_sales.contains(&candidate.guid))
             {
+                self.last_dispatch = DispatchOutcome::Rejected;
                 let sent = self
                     .propose_command(
                         GameplayCommand::VendorSell {
@@ -2390,7 +2459,7 @@ impl LaneEngine {
                         false,
                     )
                     .await;
-                if sent {
+                if self.last_dispatch == DispatchOutcome::Sent {
                     self.bag_relief_sale_pending =
                         Some((candidate.guid, candidate.count, Instant::now()));
                 }
@@ -3238,8 +3307,19 @@ impl LaneEngine {
                 spell,
                 target: Some(target),
             };
-            if self.los_blocked.contains(&target)
-                || self.server_range_recovery.contains_key(&target)
+            let ally = state
+                .entities
+                .0
+                .get(&target)
+                .and_then(|member| member.position);
+            let had_spatial_failure = self.los_blocked.contains(&target)
+                || self.server_range_recovery.contains_key(&target);
+            if (had_spatial_failure
+                && !ally.is_some_and(|ally| {
+                    self.heal_spatial_failures
+                        .get(&target)
+                        .is_some_and(|old| heal_positions_changed(*old, (player, ally)))
+                }))
                 || crate::action::spatial::movement_requirement(snapshot, &command).is_some()
             {
                 return false;
@@ -3254,17 +3334,26 @@ impl LaneEngine {
             if let ValidationOutcome::Sendable(action) =
                 finalize(snapshot, self.validation_context(), proposed)
             {
-                selected = Some(action);
+                selected = ally.map(|ally| {
+                    (
+                        action,
+                        target,
+                        had_spatial_failure.then_some((player, ally)),
+                    )
+                });
                 true
             } else {
                 false
             }
         })?;
-        let action = selected?;
+        let (action, target, retry_positions) = selected?;
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
         let running = self.send_validated_action(action).await;
         if running {
+            if let Some(positions) = retry_positions {
+                self.heal_spatial_failures.insert(target, positions);
+            }
             self.next_standalone_group_heal = Some(Instant::now() + Duration::from_millis(1_500));
         }
         Some(running)
@@ -5352,7 +5441,7 @@ impl LaneEngine {
                     crate::movement::transport::TransportProgress::default(),
                 ));
             }
-            let (mut traversal, mut progress) = movement
+            let (mut traversal, progress) = movement
                 .transport
                 .expect("transport traversal was selected");
             if traversal.transport == EntityId(0) {
@@ -5383,23 +5472,6 @@ impl LaneEngine {
                 });
                 if let Some(id) = matched_transport.or(visible_transport) {
                     traversal.transport = id;
-                } else if progress.phase
-                    == crate::movement::transport::TransportPhase::AwaitBoarding
-                {
-                    progress.observations = progress.observations.saturating_add(1);
-                    if progress.observations >= traversal.max_observations {
-                        return self
-                            .abandon_transport(
-                                &movement,
-                                "server did not identify the transport at the boarding point"
-                                    .into(),
-                            )
-                            .await;
-                    }
-                    movement.transport = Some((traversal, progress));
-                    self.waiting("at the authored boarding point; waiting for the server to identify the transport gameobject".into());
-                    self.pending_movement = Some(movement);
-                    return true;
                 }
             }
             let step = crate::movement::transport::advance_transport(
@@ -7933,6 +8005,7 @@ impl LaneEngine {
         snapshot: &Snapshot,
         target: EntityId,
         recovery: bool,
+        health_only: bool,
     ) -> Option<bool> {
         if let Some(command) = self.select_combat_healthstone(snapshot, target, recovery) {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "emergency healthstone selected");
@@ -7942,7 +8015,7 @@ impl LaneEngine {
                 return Some(running);
             }
         }
-        if let Some(command) = self.select_combat_potion(snapshot, target, recovery) {
+        if let Some(command) = self.select_combat_potion(snapshot, target, recovery, health_only) {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "critical combat potion selected");
             let running = self.propose_combat_item(command, recovery).await;
             if self.last_dispatch == DispatchOutcome::Sent {
@@ -7985,7 +8058,7 @@ impl LaneEngine {
     async fn dispatch_combat_target(&mut self, target: EntityId, recovery: bool) -> bool {
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         if let Some(running) = self
-            .try_combat_emergency_item(&snapshot, target, recovery)
+            .try_combat_emergency_item(&snapshot, target, recovery, false)
             .await
         {
             return running;
@@ -8094,6 +8167,7 @@ impl LaneEngine {
         snapshot: &Snapshot,
         target: EntityId,
         recovery: bool,
+        health_only: bool,
     ) -> Option<GameplayCommand> {
         let player = EntityId(snapshot.state.session.character_guid?);
         let confirmed_in_combat = recovery
@@ -8154,7 +8228,7 @@ impl LaneEngine {
             snapshot,
             target,
             health_percent.map(|_| (25, self_heal_available)),
-            Some((if healer { 20 } else { 15 }, active_mana_work)),
+            (!health_only).then_some((if healer { 20 } else { 15 }, active_mana_work)),
             shared_lockout_ready,
         )?;
         Some(combat_item_command(selection, player))
@@ -9094,6 +9168,7 @@ impl LaneEngine {
         self.corpses_ready_to_loot.clear();
         self.los_blocked.clear();
         self.los_attempts.clear();
+        self.heal_spatial_failures.clear();
         self.server_range_recovery.clear();
         self.behind_reposition_pending.clear();
         self.behind_retry_after.clear();
@@ -9981,6 +10056,53 @@ mod tests {
         assert!(
             proxy.try_recv().is_err(),
             "don't repeat while awaiting cast/GCD observation"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::CastFailed {
+                    spell: 2061,
+                    reason: 47,
+                    target: Some(tank),
+                }))
+                .await
+        );
+        engine.next_standalone_group_heal = None;
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "unchanged geometry must not retry the failed heal"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x += 2.;
+        assert!(engine.tick_group_encounter().await);
+        let WorkerToProxy::Action(retry) = proxy
+            .try_recv()
+            .expect("materially changed tank position permits a retry")
+        else {
+            panic!("expected friendly heal retry");
+        };
+        assert_eq!(
+            retry.command(),
+            &GameplayCommand::Cast {
+                spell: 2061,
+                target: Some(tank)
+            }
+        );
+        engine.next_standalone_group_heal = None;
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "same changed position gets only one bounded attempt"
         );
     }
 
@@ -11766,6 +11888,7 @@ mod tests {
             .expect("the catalog contains a sell vendor on this map");
         let mut authoritative = wow_state::AuthoritativeState::default();
         authoritative.session.in_world = true;
+        authoritative.inventory.instances_authoritative = true;
         authoritative.position.player = Some(WorldPosition {
             map: initial_spawn.1.map_id,
             point: origin,
@@ -11774,6 +11897,19 @@ mod tests {
         let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), authoritative);
         engine.bag_full_loot_targets.insert(EntityId(702));
 
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(777, Default::default());
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, None);
+        assert!(
+            engine.pending_movement.is_none(),
+            "unknown quest needs must unblock hydration without spending or walking"
+        );
+        engine.state.authoritative.quests.active.clear();
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
         assert!(proxy.try_recv().is_err());
@@ -13512,6 +13648,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn critical_escape_uses_health_item_instead_of_mana_potion() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        let player = EntityId(1);
+        let state = &mut engine.state.authoritative;
+        state.active_casts.clear();
+        state.entities.0.get_mut(&player).unwrap().power = Some((1, 100));
+        state.auras.by_entity.insert(player, Default::default());
+        state.inventory.instances.insert(
+            EntityId(12),
+            wow_state::inventory::InventoryItemInstance {
+                item: 2455,
+                guid: EntityId(12),
+                backpack_slot: 24,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            2455,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Minor Mana Potion".into(),
+                item_class: 0,
+                subclass: 1,
+                use_spell_id: 437,
+                ..Default::default()
+            },
+        );
+        state.entities.0.get_mut(&player).unwrap().health = Some((10, 100));
+        state.entities.0.get_mut(&target).unwrap().target = Some(player);
+        state.inventory.instances_authoritative = true;
+        let item_guid = EntityId(11);
+        state.inventory.instances.insert(
+            item_guid,
+            wow_state::inventory::InventoryItemInstance {
+                item: 11951,
+                guid: item_guid,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            11951,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Whipper Root Tuber".into(),
+                item_class: 0,
+                use_spell_id: 15668,
+                ..Default::default()
+            },
+        );
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        engine.last_survival_action = Some((target, Instant::now()));
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("ready critical health item")
+        else {
+            panic!("missing typed health item");
+        };
+        assert!(
+            matches!(action.command(), GameplayCommand::UseItemInstance {
+            item: 11951, item_guid: used, target: Some(owner), ..
+        } if *used == item_guid && *owner == player)
+        );
+        assert!(
+            engine.pending_movement.is_none(),
+            "first tick belongs to the ready instant item"
+        );
+        assert!(engine.combat_potion_lockout_until.is_none());
+    }
+
+    #[tokio::test]
     async fn grounded_enemy_cast_observation_wakes_interrupt_without_waiting_for_the_tick() {
         let (mut engine, mut proxy, target) = interrupt_fixture();
         engine.state.authoritative.active_casts.clear();
@@ -14194,7 +14401,8 @@ mod tests {
                 .select_combat_potion(
                     &Snapshot::from_state(&engine.state.authoritative),
                     EntityId(9),
-                    true
+                    true,
+                    false
                 )
                 .is_some()
         );
@@ -16725,7 +16933,7 @@ mod tests {
         );
     }
 
-    fn local_search_fixture() -> (LaneEngine, WorldPosition, QuestWorkRuntime) {
+    pub(super) fn local_search_fixture() -> (LaneEngine, WorldPosition, QuestWorkRuntime) {
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
         state.session.character_guid = Some(1);

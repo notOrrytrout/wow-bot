@@ -16,6 +16,7 @@ SERVICE_BIN_DIR="$TMP_ROOT/bin-$(id -u)"
 SERVICE_SUPERVISOR="$SERVICE_BIN_DIR/wow-bot-supervisor"
 SERVICE_WORKER="$SERVICE_BIN_DIR/wow-bot-worker"
 CONSOLE_LOG="$TMP_LOGS/supervisor-console.log"
+READY_MARKER="$DATA/state/supervisor-ready"
 STAGED_BINARIES=""
 
 mkdir -p "$LOGS" "$TMP_LOGS" "$SERVICE_DIR"
@@ -117,6 +118,7 @@ install_staged_binaries() {
 
 start_service() {
   if loaded && running; then
+    wait_for_startup || return 1
     print "wow-bot service is already running."
     status_service
     return
@@ -131,6 +133,7 @@ start_service() {
   install_staged_binaries
   write_plist
   cp "$PLIST" "$BOOTSTRAP_PLIST"
+  rm -f -- "$READY_MARKER"
   launchctl bootstrap "$DOMAIN" "$BOOTSTRAP_PLIST"
   if ! wait_for_startup; then
     # KeepAlive would otherwise retry indefinitely after reporting failure.
@@ -194,17 +197,15 @@ running() {
 }
 
 wait_for_startup() {
-  local attempt first second
-  for attempt in {1..20}; do
-    if first="$(running_pid)"; then
-      sleep 2
-      if second="$(running_pid)" && [[ "$first" == "$second" ]]; then
-        return 0
-      fi
+  local attempt pid ready_pid
+  for attempt in {1..60}; do
+    if pid="$(running_pid)" && [[ -f "$READY_MARKER" ]] \
+        && IFS= read -r ready_pid < "$READY_MARKER" && [[ "$ready_pid" == "$pid" ]]; then
+      return 0
     fi
     sleep 0.5
   done
-  print -u2 "wow-bot supervisor did not stay running; launchd status and console output follow."
+  print -u2 "wow-bot supervisor did not stay running and report readiness; launchd status and console output follow."
   status_service || true
   return 1
 }

@@ -266,32 +266,61 @@ pub fn failure(v: &Value) -> bool {
 
 pub fn summary(rows: &[Value]) -> Value {
     let mut counts = BTreeMap::new();
+    #[derive(Default)]
+    struct Movement {
+        distance: f32,
+        first: Option<wow_domain::Vec3>,
+        last: Option<wow_domain::Vec3>,
+        rejected: usize,
+    }
+    let mut movements = BTreeMap::<_, Movement>::new();
     let mut distance = 0.0;
-    let mut first = None;
-    let mut last = None;
-    let mut rejected = 0;
     for v in rows {
         let kind = v["record_type"].as_str().unwrap_or_default();
         *counts.entry(kind).or_insert(0usize) += 1;
-        if kind == "movement_step_rejected" {
-            rejected += 1
+        if !matches!(kind, "movement_step_rejected" | "movement_step_selected") {
+            continue;
         }
-        if kind == "movement_step_selected" {
+        let movement = v["movement_id"].as_u64().map(|movement_id| {
+            movements
+                .entry((v["run_id"].as_str(), v["lane"].as_u64(), movement_id))
+                .or_default()
+        });
+        if kind == "movement_step_rejected" {
+            if let Some(movement) = movement {
+                movement.rejected += 1;
+            }
+        } else {
             let from = serde_json::from_value::<wow_domain::Vec3>(v["from"].clone());
             let to = serde_json::from_value::<wow_domain::Vec3>(v["to"].clone());
-            if let (Ok(a), Ok(b)) = (from, to) {
-                first.get_or_insert(a);
-                last = Some(b);
-                distance += a.distance(b);
+            if let (Ok(from), Ok(to)) = (from, to) {
+                let step = from.distance(to);
+                if !step.is_finite() {
+                    continue;
+                }
+                distance += step;
+                if let Some(movement) = movement {
+                    movement.first.get_or_insert(from);
+                    movement.last = Some(to);
+                    movement.distance += step;
+                }
             }
         }
     }
-    let net = first.zip(last).map(|(a, b)| a.distance(b));
+    let nets = movements
+        .values()
+        .filter_map(|m| m.first.zip(m.last).map(|(a, b)| a.distance(b)));
+    let net = nets.reduce(|a, b| a + b);
     let mut findings = Vec::new();
-    if rejected >= 3 {
+    if movements.values().any(|m| m.rejected >= 3) {
         findings.push("NAV_REPEATED_REJECTION")
     }
-    if distance > 20. && net.is_some_and(|d| d < distance * 0.1) {
+    if movements.values().any(|m| {
+        m.distance > 20.
+            && m.first
+                .zip(m.last)
+                .is_some_and(|(a, b)| a.distance(b) < m.distance * 0.1)
+    }) {
         findings.push("LOW_NET_DISPLACEMENT")
     }
     json!({"counts":counts,"selected_distance_yards":distance,"selected_net_yards":net,"findings":findings,"last_failure":rows.iter().rev().find(|v|failure(v))})
@@ -537,6 +566,40 @@ mod tests {
             "sequence": seq,
             "lane": 2,
         })
+    }
+
+    #[test]
+    fn independently_completed_movements_do_not_look_stuck_together() {
+        let selected = |id, from, to| {
+            json!({
+                "run_id":"test","lane":7,"movement_id":id,"record_type":"movement_step_selected",
+                "from":{"x":from,"y":0,"z":0},"to":{"x":to,"y":0,"z":0},
+            })
+        };
+        let rejected = |id| {
+            json!({"run_id":"test","lane":7,"movement_id":id,
+            "record_type":"movement_step_rejected"})
+        };
+        let mut rows = vec![
+            selected(1, 0, 30),
+            selected(2, 30, 0),
+            rejected(1),
+            rejected(2),
+            rejected(3),
+        ];
+        let result = summary(&rows);
+        assert_eq!(result["findings"], json!([]));
+        assert_eq!(result["selected_net_yards"], json!(60.0));
+        rows.extend([
+            selected(4, 0, 15),
+            selected(4, 15, 0),
+            rejected(3),
+            rejected(3),
+        ]);
+        assert_eq!(
+            summary(&rows)["findings"],
+            json!(["NAV_REPEATED_REJECTION", "LOW_NET_DISPLACEMENT"])
+        );
     }
 
     #[test]

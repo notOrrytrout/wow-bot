@@ -78,9 +78,10 @@ pub fn advance_transport(
     // A matching authoritative attachment can resume an interrupted traversal
     // without re-approaching the boarding point on the wrong floor.
     if observed.attached == Some(true) {
-        if observed
-            .transport
-            .is_some_and(|id| id != traversal.transport)
+        if traversal.transport != EntityId(0)
+            && observed
+                .transport
+                .is_some_and(|id| id != traversal.transport)
         {
             progress.phase = TransportPhase::Blocked;
             return step(progress, TransportAction::Blocked);
@@ -100,7 +101,7 @@ pub fn advance_transport(
     }
 
     match progress.phase {
-        TransportPhase::ApproachBoardingPoint => {
+        TransportPhase::ApproachBoardingPoint | TransportPhase::AwaitBoarding => {
             let Some(position) = same_map_position(current, traversal.boarding_point) else {
                 progress.phase = TransportPhase::Blocked;
                 return step(progress, TransportAction::Blocked);
@@ -127,10 +128,10 @@ pub fn advance_transport(
                 progress.phase = TransportPhase::AwaitBoarding;
                 step(progress, TransportAction::WaitForBoarding)
             } else {
+                progress.phase = TransportPhase::ApproachBoardingPoint;
                 step(progress, TransportAction::MoveToBoardingPoint)
             }
         }
-        TransportPhase::AwaitBoarding => step(progress, TransportAction::WaitForBoarding),
         TransportPhase::Riding => {
             if observed.attached == Some(false) {
                 if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta)
@@ -261,6 +262,33 @@ mod tests {
         assert_eq!(exit.action, TransportAction::MoveToExitPoint);
         let done = advance_transport(spec, exit.progress, Some(pos(10.0, 0.0)), &off_transport);
         assert_eq!(done.action, TransportAction::Complete);
+    }
+
+    #[test]
+    fn boarding_wait_recovers_from_dock_displacement_without_attachment() {
+        let mut spec = traversal(8);
+        spec.transport = EntityId(0);
+        let waiting = advance_transport(
+            spec,
+            TransportProgress::default(),
+            Some(spec.boarding_point),
+            &TransportState::default(),
+        );
+        assert_eq!(waiting.action, TransportAction::WaitForBoarding);
+        let displaced = advance_transport(
+            spec,
+            waiting.progress,
+            Some(pos(14., 2.)),
+            &TransportState::default(),
+        );
+        assert_eq!(displaced.action, TransportAction::MoveToBoardingPoint);
+        let wrong_floor = advance_transport(
+            spec,
+            waiting.progress,
+            Some(pos(0., 20.)),
+            &TransportState::default(),
+        );
+        assert_eq!(wrong_floor.action, TransportAction::Blocked);
     }
 
     #[test]

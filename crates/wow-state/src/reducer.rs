@@ -78,6 +78,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.money_authoritative = false;
     state.inventory.money = 0;
     state.inventory.items.clear();
+    state.inventory.totals_authoritative = false;
     state.inventory.instances.clear();
     state.inventory.free_slots = 0;
     state.inventory.equipped_items.clear();
@@ -92,6 +93,17 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.auction = Default::default();
     state.inventory.mailbox = Default::default();
     state.inventory.bank = Default::default();
+}
+
+fn backpack_totals(
+    inventory: &crate::inventory::InventoryState,
+) -> std::collections::BTreeMap<u32, u32> {
+    let mut counts = std::collections::BTreeMap::new();
+    for stack in inventory.instances.values() {
+        let count = counts.entry(stack.item).or_insert(0u32);
+        *count = count.saturating_add(stack.count);
+    }
+    counts
 }
 
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
@@ -403,13 +415,22 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::InventoryTotalsUnavailable => {
+            state.inventory.totals_authoritative = false;
+            state.inventory.items = backpack_totals(&state.inventory);
+            delta.changed.push("inventory".into());
+        }
         ProtocolObservation::InventoryTotals { items } => {
+            state.inventory.totals_authoritative = true;
             state.inventory.items = items;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::InventoryInstancesUnavailable => {
             state.inventory.instances.clear();
             state.inventory.instances_authoritative = false;
+            if !state.inventory.totals_authoritative {
+                state.inventory.items.clear();
+            }
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::ItemTemplate { item, metadata } => {
@@ -422,6 +443,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 .map(|instance| (instance.guid, instance))
                 .collect();
             state.inventory.instances_authoritative = true;
+            if !state.inventory.totals_authoritative {
+                state.inventory.items = backpack_totals(&state.inventory);
+            }
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::OwnedItemPermanentEnchants { slots } => {
@@ -434,6 +458,11 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::InventoryFreeSlots { count } => {
             state.inventory.free_slots = count;
+            delta.changed.push("inventory".into());
+        }
+        ProtocolObservation::EquippedRangedItemUnavailable => {
+            state.inventory.equipped_ranged_item = None;
+            state.inventory.equipment_authoritative = false;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::EquippedRangedItem { item } => {
@@ -590,17 +619,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestRemoved { quest } => {
-            let was_turning_in = state.quests.turn_in.contains_key(&quest);
-            let was_complete = state
-                .quests
-                .active
-                .get(&quest)
-                .is_some_and(|progress| progress.complete);
             state.quests.active.remove(&quest);
             state.quests.turn_in.remove(&quest);
-            if was_turning_in && was_complete {
-                record_quest_completion(state, quest);
-            }
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestCompleted { quest } => {
@@ -615,11 +635,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 delta.changed.push("capabilities".into());
             }
         }
-        ProtocolObservation::InitialSpellbook { spells } => {
-            let old = std::mem::replace(&mut state.capabilities.spells, spells);
-            for forgotten in old.difference(&state.capabilities.spells) {
-                state.capabilities.spell_cooldowns.remove(forgotten);
-            }
+        ProtocolObservation::InitialSpellbook { spells, cooldowns } => {
+            state.capabilities.spells = spells;
+            state.capabilities.spell_cooldowns = cooldowns;
             delta.changed.push("capabilities".into());
         }
         ProtocolObservation::SpellForgotten { spell } => {
@@ -898,6 +916,7 @@ mod tests {
             &mut state,
             ProtocolObservation::InitialSpellbook {
                 spells: [8, 9].into_iter().collect(),
+                cooldowns: [(19, 100), (9, 600)].into_iter().collect(),
             },
         );
         assert_eq!(state.capabilities.spells, [8, 9].into_iter().collect());
@@ -1368,6 +1387,7 @@ mod tests {
         );
 
         reduce(&mut state, ProtocolObservation::QuestRemoved { quest: 42 });
+        assert!(state.quests.completed.is_empty());
         reduce(
             &mut state,
             ProtocolObservation::QuestCompleted { quest: 42 },
@@ -2143,4 +2163,42 @@ fn repeated_corpse_does_not_reset_attempts_and_next_death_retires_it() {
     );
     assert!(state.life.corpse.is_none());
     assert_eq!(state.life.recovery_generation, 2);
+}
+
+#[cfg(test)]
+mod carried_inventory_authority_tests {
+    use super::*;
+    use crate::inventory::InventoryItemInstance;
+
+    #[test]
+    fn unknown_carried_totals_preserve_current_backpack_lower_bound() {
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstances {
+                items: vec![InventoryItemInstance {
+                    item: 11,
+                    guid: EntityId(9),
+                    backpack_slot: 23,
+                    count: 2,
+                }],
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryTotals {
+                items: [(11, 5), (12, 3)].into(),
+            },
+        );
+        assert_eq!(state.inventory.carried_count(11), Some(5));
+        reduce(&mut state, ProtocolObservation::InventoryTotalsUnavailable);
+        assert_eq!(state.inventory.carried_count(11), None);
+        assert_eq!(state.inventory.count(11), 2);
+        assert_eq!(state.inventory.count(12), 0);
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstancesUnavailable,
+        );
+        assert_eq!(state.inventory.count(11), 0);
+    }
 }

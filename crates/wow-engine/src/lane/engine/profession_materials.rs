@@ -5,6 +5,7 @@ use wow_policy::gathering::{
 };
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
+const SELLER_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct Authority {
@@ -37,6 +38,7 @@ enum Phase {
     Buying {
         offer: MaterialOffer,
         before: u32,
+        carried_before: Option<u32>,
         money_before: u64,
         expires: Instant,
         ack: bool,
@@ -51,6 +53,7 @@ pub(super) struct MaterialFlow {
     authority: Option<Authority>,
     spent: u64,
     ambiguity_until: Option<Instant>,
+    seller_retry_after: BTreeMap<EntityId, Instant>,
 }
 
 impl MaterialFlow {
@@ -151,8 +154,13 @@ impl LaneEngine {
                 return None;
             }
             Phase::Listed(_) => Phase::Unavailable("craft_material_vendor_closed"),
-            Phase::Listing { expires, .. } if now >= expires => {
-                Phase::Unavailable("craft_material_list_unconfirmed")
+            Phase::Listing {
+                vendor, expires, ..
+            } if now >= expires => {
+                self.profession_materials
+                    .seller_retry_after
+                    .insert(vendor, now + SELLER_RETRY_DELAY);
+                Phase::Idle
             }
             Phase::Listing {
                 vendor,
@@ -187,6 +195,25 @@ impl LaneEngine {
             {
                 self.profession_materials.ambiguity_until = None;
                 Phase::Listed(offer.vendor)
+            }
+            Phase::Buying {
+                offer,
+                carried_before: Some(before),
+                money_before,
+                ack: true,
+                ..
+            } if snapshot.state.inventory.money_authoritative
+                && snapshot.state.inventory.money == money_before - offer.price
+                && snapshot
+                    .state
+                    .inventory
+                    .carried_count(offer.item)
+                    .is_some_and(|after| after.checked_sub(before) == Some(offer.units)) =>
+            {
+                self.profession_materials.ambiguity_until = None;
+                // Stock may fill an equipped bag. This purchase succeeded;
+                // do not buy it again while recipes require backpack stacks.
+                Phase::Stopped("craft_material_purchase_observed_in_carried_bag")
             }
             Phase::Buying {
                 offer,
@@ -252,12 +279,24 @@ impl LaneEngine {
         }
         match self.profession_materials.phase {
             Phase::Idle => {
+                let now = Instant::now();
+                self.profession_materials
+                    .seller_retry_after
+                    .retain(|_, deadline| *deadline > now);
+                let eligible = |vendor| {
+                    !self
+                        .profession_materials
+                        .seller_retry_after
+                        .contains_key(&vendor)
+                };
                 let vendor = snapshot
                     .state
                     .inventory
                     .vendor
-                    .filter(|vendor| materials::nearby_seller(&snapshot, *vendor))
-                    .or_else(|| nearby_sell_vendor(&snapshot));
+                    .filter(|vendor| {
+                        eligible(*vendor) && materials::nearby_seller(&snapshot, *vendor)
+                    })
+                    .or_else(|| nearby_sell_vendor_if(&snapshot, eligible));
                 let Some(vendor) = vendor else {
                     self.waiting("craft_material_no_nearby_vendor".into());
                     return true;
@@ -289,6 +328,26 @@ impl LaneEngine {
             Phase::Listed(vendor) => {
                 let Some(offer) = materials::shopping_plan(&snapshot, recipe, vendor, remaining)
                 else {
+                    // Missing copper evidence says nothing about this seller's stock.
+                    // Keep the grounded quote until the balance arrives. With no
+                    // alternate seller, also keep listening for amended quotes.
+                    let now = Instant::now();
+                    if snapshot.state.inventory.money_authoritative
+                        && nearby_sell_vendor_if(&snapshot, |candidate| {
+                            candidate != vendor
+                                && self
+                                    .profession_materials
+                                    .seller_retry_after
+                                    .get(&candidate)
+                                    .is_none_or(|deadline| *deadline <= now)
+                        })
+                        .is_some()
+                    {
+                        self.profession_materials
+                            .seller_retry_after
+                            .insert(vendor, now + SELLER_RETRY_DELAY);
+                        self.profession_materials.phase = Phase::Idle;
+                    }
                     self.waiting("craft_material_no_complete_affordable_vendor_supply".into());
                     return true;
                 };
@@ -308,6 +367,7 @@ impl LaneEngine {
                     self.profession_materials.phase = Phase::Buying {
                         offer,
                         before,
+                        carried_before: snapshot.state.inventory.carried_count(offer.item),
                         money_before: snapshot.state.inventory.money,
                         expires,
                         ack: false,

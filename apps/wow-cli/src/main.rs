@@ -819,7 +819,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
             if !batch.is_empty() {
                 history.truncated |= merge_history(&mut rows, batch, limit, HISTORY_OUTPUT_BUDGET)?;
             }
-            let stats = events::summary(&rows);
+            let stats = || events::summary(&rows);
             let active_movement = snap["navigation"]["movement"]["id"].as_u64();
             let quality = history.quality();
             match (group, op) {
@@ -849,17 +849,17 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 }
                 ("movement", "progress" | "stuck") => emit(
                     m,
-                    &json!({"metrics":stats,"quality":quality,"run_id":selected_run,
+                    &json!({"metrics":stats(),"quality":quality,"run_id":selected_run,
                         "navigation":events::navigation_evidence(&rows,active_movement)}),
                 )?,
                 ("metrics", _) | ("events", "count") => emit(
                     m,
-                    &json!({"metrics":stats,"quality":quality,"run_id":selected_run}),
+                    &json!({"metrics":stats(),"quality":quality,"run_id":selected_run}),
                 )?,
                 ("why", _) | (_, "explain") => {
                     return emit(
                         m,
-                        &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats,"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
+                        &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats(),"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
                         "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" }}),
                     );
                 }

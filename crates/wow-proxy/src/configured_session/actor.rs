@@ -14,7 +14,12 @@ use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
 use wow_state::ProtocolObservation;
 
 pub enum SessionMessage {
+    Attended {
+        connection: u64,
+        event: Box<SessionMessage>,
+    },
     Worker(WorkerToProxy),
+    WorkerUnavailable,
     PlayerAttached {
         connection: u64,
     },
@@ -52,6 +57,12 @@ pub enum SessionMessage {
         committed: tokio::sync::oneshot::Sender<(MovementEpoch, u64)>,
     },
     Observation(ProtocolObservation),
+    MovementPrediction {
+        owner: OwnershipGeneration,
+        epoch: MovementEpoch,
+        world: u64,
+        observation: ProtocolObservation,
+    },
     ForgetReconnectMemory {
         committed: tokio::sync::oneshot::Sender<bool>,
     },
@@ -200,7 +211,29 @@ impl ConfiguredSessionActor {
     }
 
     async fn handle(&mut self, msg: SessionMessage) -> bool {
+        let msg = match msg {
+            SessionMessage::Attended { connection, event } => {
+                if !self.state.player.is_current(connection) {
+                    return false;
+                }
+                *event
+            }
+            other => other,
+        };
         match msg {
+            SessionMessage::Attended { .. } => false,
+            SessionMessage::WorkerUnavailable => {
+                let _movement_guard = self.lock_movement_gate().await;
+                self.state.worker_running = false;
+                self.state.worker = None;
+                self.worker_tx = None;
+                self.state.player.enter_attended_manual();
+                let ticket = self.state.ownership.begin(ControlMode::Manual);
+                self.state.ownership.commit(ticket);
+                self.publish_ownership().await;
+                tracing::warn!(lane=?self.state.lane, "worker unavailable; bot control disabled");
+                false
+            }
             SessionMessage::Worker(msg) => self.handle_worker(msg).await,
             SessionMessage::PlayerAttached { connection } => {
                 self.attach_player(connection).await;
@@ -423,6 +456,23 @@ impl ConfiguredSessionActor {
                 let _ = committed.send((epoch, self.world_generation));
                 false
             }
+            SessionMessage::MovementPrediction {
+                owner,
+                epoch,
+                world,
+                observation,
+            } => {
+                let current = self.state.ownership.snapshot();
+                if owner == current.generation
+                    && epoch == current.movement_epoch
+                    && world == self.world_generation
+                    && !self.state.world_transfer_held
+                {
+                    self.send_worker(ProxyToWorker::Observation(observation))
+                        .await;
+                }
+                false
+            }
             SessionMessage::Observation(observation) => {
                 self.send_worker(ProxyToWorker::Observation(observation))
                     .await;
@@ -478,6 +528,10 @@ impl ConfiguredSessionActor {
     async fn attach_player(&mut self, connection: u64) -> bool {
         let _movement_guard = self.lock_movement_gate().await;
         self.state.player.attach(connection);
+        if !self.state.player.is_current(connection) {
+            self.state.player.detach(connection);
+            return false;
+        }
         let paused = self.update_player_pause(true).await.is_ok();
         let mut movement_stopped = false;
         if paused {
@@ -859,6 +913,17 @@ mod tests {
         ));
         actor.handle(SessionMessage::UpstreamConnected(true)).await;
         actor.handle(SessionMessage::WorldAuthoritative(true)).await;
+
+        actor
+            .handle(SessionMessage::Attended {
+                connection: 1,
+                event: Box::new(SessionMessage::WorldAuthoritative(false)),
+            })
+            .await;
+        assert!(
+            actor.state.world_authoritative,
+            "older bridge must not clear newer authority"
+        );
 
         actor
             .handle(SessionMessage::PlayerDetached { connection: 1 })
