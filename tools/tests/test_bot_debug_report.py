@@ -73,6 +73,36 @@ class BotDebugReportTests(unittest.TestCase):
         self.assertEqual(action["timeline_omitted"], 1)
         self.assertNotIn("SENSITIVE_NAME", result.stdout)
 
+    def test_timeline_keeps_earliest_packets_in_timestamp_order(self):
+        def packet(stamp, opcode):
+            return dict(event="packet", stream="world", direction="S2C",
+                        unix_ms=stamp, opcode=opcode, body_len=0)
+
+        capture = self.write_jsonl("capture", [
+            dict(event="start"), packet(105, 1), packet(100, 2),
+            packet(90, 3), packet(90, 4), dict(event="stop"),
+        ])
+        result = self.run_report(capture, "--timeline", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        action = json.loads(result.stdout)["action"]
+        self.assertEqual([(r["offset_ms"], r["opcode"]) for r in action["timeline"]],
+                         [(0, 3), (0, 4), (10, 2)])
+        self.assertEqual(action["timeline_omitted"], 1)
+
+    def test_interleaved_runs_do_not_hide_or_double_count_sequence_gaps(self):
+        capture = self.write_jsonl("capture", [dict(event="start"), dict(event="stop")])
+        diagnostics = self.write_jsonl("diagnostics", [
+            dict(format_version=1, unix_ms=100, sequence=seq, run_id=run)
+            for run, seq in [("PRIVATE_A", 1), ("PRIVATE_B", 1), ("PRIVATE_A", 3),
+                             ("PRIVATE_A", 2), ("PRIVATE_A", 4), ("PRIVATE_B", 2)]
+        ])
+        result = self.run_report(capture, "--diagnostic", str(diagnostics))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("PRIVATE", result.stdout)
+        diagnostic = json.loads(result.stdout)["diagnostics"][0]
+        self.assertEqual(diagnostic["sequence_gaps"], 1)
+        self.assertEqual(diagnostic["sequence_restarts"], 1)
+
     def test_missing_input_does_not_print_path(self):
         result = self.run_report(self.root / "SECRET_FILE")
         self.assertEqual(result.returncode, 1)

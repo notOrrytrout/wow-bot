@@ -3,12 +3,15 @@
 
 import argparse
 from collections import Counter
+import heapq
 import json
 from pathlib import Path
 import sys
 
 MAX_LINE_BYTES = 64 * 1024
 MAX_RECORDS = 500_000
+MAX_DIAGNOSTIC_RUNS = 4096
+MAX_RUN_ID_LENGTH = 256
 STREAMS = frozenset(("bot", "bot_mirror", "player", "world", "proxy", "headless"))
 DIRECTIONS = frozenset(("C2S", "S2C"))
 
@@ -72,9 +75,17 @@ def action_summary(path, timeline_limit):
             summary["first_ms"] = stamp if first is None else min(stamp, first)
             summary["last_ms"] = stamp if last is None else max(stamp, last)
             counts[stream, direction, opcode] += 1
-            if len(timeline) < timeline_limit:
-                timeline.append(dict(at_ms=stamp, stream=stream, direction=direction,
-                                     opcode=opcode, bytes=size))
+            if timeline_limit:
+                # Keep the earliest samples even when two capture writers
+                # record their packets out of timestamp order.
+                row_key = (-stamp, -summary["packets"])
+                if len(timeline) < timeline_limit or row_key > timeline[0][:2]:
+                    entry = (*row_key, dict(at_ms=stamp, stream=stream, direction=direction,
+                                           opcode=opcode, bytes=size))
+                    if len(timeline) < timeline_limit:
+                        heapq.heappush(timeline, entry)
+                    else:
+                        heapq.heapreplace(timeline, entry)
         else:
             summary["malformed"] += 1
     if started and stopped and not summary["malformed"]:
@@ -83,7 +94,7 @@ def action_summary(path, timeline_limit):
         dict(stream=key[0], direction=key[1], opcode=key[2], count=count)
         for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:25]
     ]
-    summary["timeline"] = timeline
+    summary["timeline"] = [entry[2] for entry in sorted(timeline, reverse=True)]
     summary["timeline_omitted"] = summary["packets"] - len(timeline)
     return summary
 
@@ -91,26 +102,34 @@ def action_summary(path, timeline_limit):
 def diagnostic_summary(path, first_ms, last_ms):
     summary = dict(records=0, within_packet_window=0, malformed=0, sequence_gaps=0,
                    sequence_restarts=0, run_starts=0)
-    previous = run = None
+    latest_by_run = {}
     for row in records(path):
         if not (row and type(row.get("format_version")) is int and row["format_version"] == 1
                 and uint(row.get("unix_ms"), (1 << 64) - 1)
                 and uint(row.get("sequence"), (1 << 64) - 1) and row["sequence"] > 0
-                and isinstance(row.get("run_id"), str)):
+                and isinstance(row.get("run_id"), str)
+                and 0 < len(row["run_id"]) <= MAX_RUN_ID_LENGTH):
             summary["malformed"] += 1
             continue
+        run = row["run_id"]
+        if run not in latest_by_run and len(latest_by_run) >= MAX_DIAGNOSTIC_RUNS:
+            raise ValueError("diagnostics exceed the run limit; select a shorter capture")
         summary["records"] += 1
         stamp, sequence = row["unix_ms"], row["sequence"]
         if first_ms is not None and first_ms <= stamp <= last_ms:
             summary["within_packet_window"] += 1
         if row.get("record_type") == "run_started":
             summary["run_starts"] += 1
-        if previous is not None and row["run_id"] == run:
-            if sequence > previous:
-                summary["sequence_gaps"] += sequence - previous - 1
-            else:
-                summary["sequence_restarts"] += 1
-        previous, run = sequence, row["run_id"]
+        previous = latest_by_run.get(run)
+        if previous is None:
+            latest_by_run[run] = sequence
+        elif sequence > previous:
+            summary["sequence_gaps"] += sequence - previous - 1
+            latest_by_run[run] = sequence
+        else:
+            # A late/duplicate row must not lower the high-water mark and
+            # make the next normal record count the same gap again.
+            summary["sequence_restarts"] += 1
     return summary
 
 
