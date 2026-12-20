@@ -2,6 +2,41 @@ use super::*;
 use serde_json::{Value, json};
 use wow_policy::combat::survival::{Encounter, assess, ring};
 
+const ESCAPE_FAILURE_TTL: Duration = Duration::from_secs(15);
+// The policy generates at most three 16-direction rings per attempt.
+const MAX_ESCAPE_FAILURES: usize = 48;
+const ESCAPE_FAILURE_RADIUS: f32 = 4.;
+
+#[derive(Default)]
+struct EscapeFailures(Vec<(WorldPosition, Instant)>);
+
+impl EscapeFailures {
+    fn blocked(&self, destination: WorldPosition, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|(failed, until)| now < *until && nearby_escape_exit(*failed, destination))
+    }
+
+    fn record(&mut self, destination: WorldPosition, now: Instant) {
+        if !destination.point.is_finite() {
+            return;
+        }
+        self.0.retain(|(old, until)| {
+            now < *until && !(old.map == destination.map && old.point == destination.point)
+        });
+        if self.0.len() >= MAX_ESCAPE_FAILURES {
+            self.0.remove(0);
+        }
+        self.0.push((destination, now + ESCAPE_FAILURE_TTL));
+    }
+}
+
+fn nearby_escape_exit(a: WorldPosition, b: WorldPosition) -> bool {
+    a.map == b.map
+        && (a.point.x - b.point.x).hypot(a.point.y - b.point.y) <= ESCAPE_FAILURE_RADIUS
+        && (a.point.z - b.point.z).abs() <= 5.
+}
+
 #[derive(Default)]
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
@@ -14,6 +49,7 @@ pub(super) struct Safety {
     ghost_since: Option<Instant>,
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
+    escape_failures: EscapeFailures,
     recent: Vec<u32>,
     mode: &'static str,
     last_event: Option<(&'static str, Option<EntityId>, usize, usize)>,
@@ -65,6 +101,7 @@ impl Safety {
                         .filter(|&entry| entry != 0)
                         .collect();
                     self.encounter = Encounter::default();
+                    self.escape_failures = EscapeFailures::default();
                     self.release = Retry::default();
                     self.query = Retry::default();
                     self.reset_route();
@@ -120,6 +157,18 @@ impl Safety {
     pub(super) fn status(&self) -> Value {
         let mut data = json!(self.encounter);
         data["mode"] = json!(self.mode);
+        let now = Instant::now();
+        data["failed_escape_exits"] = json!(
+            self.escape_failures
+                .0
+                .iter()
+                .filter(|(_, until)| now < *until)
+                .map(|(destination, until)| json!({
+                    "destination": destination,
+                    "remaining_ms": until.saturating_duration_since(now).as_millis(),
+                }))
+                .collect::<Vec<_>>()
+        );
         data["post_death_ms"] = json!(
             self.protection
                 .map(|t| t.saturating_duration_since(Instant::now()).as_millis())
@@ -129,6 +178,12 @@ impl Safety {
 }
 
 impl LaneEngine {
+    pub(super) fn record_failed_escape_exit(&mut self, destination: WorldPosition) {
+        self.safety
+            .escape_failures
+            .record(destination, Instant::now());
+    }
+
     pub(super) fn death_status(&self) -> Value {
         let life = &self.state.authoritative.life;
         json!({"state":format!("{:?}",self.player_life_status()),"generation":life.recovery_generation,
@@ -215,7 +270,23 @@ impl LaneEngine {
         if !protected {
             self.safety.recent.clear();
         }
-        let encounter = assess(snapshot, &self.safety.recent, protected);
+        let mut encounter = assess(snapshot, &self.safety.recent, protected);
+        if let Some(position) = snapshot
+            .state
+            .control
+            .active_position(snapshot.state.position.player)
+        {
+            encounter.escape_routes.retain(|&point| {
+                !self
+                    .safety
+                    .escape_failures
+                    .blocked(WorldPosition { point, ..position }, now)
+            });
+        }
+        let can_plan_escape = self
+            .movement_controller
+            .as_ref()
+            .is_some_and(|controller| controller.has_navigation_data());
         let active = self.pending_movement.as_ref().map(|m| m.purpose);
         let target = encounter.attackers.first().map(|e| e.id);
         let escaping = active == Some(MovementPurpose::Escape);
@@ -224,7 +295,7 @@ impl LaneEngine {
         } else if !escaping
             && encounter.decision == "flee"
             && encounter.player > 0
-            && (encounter.escape_routes.is_empty() || self.movement_controller.is_none())
+            && (encounter.escape_routes.is_empty() || !can_plan_escape)
         {
             "defend_no_exit"
         } else if target.is_some() && (escaping || encounter.decision == "flee" || protected) {
@@ -279,7 +350,7 @@ impl LaneEngine {
                 }
                 self.safety.escape_retry = Some(now + Duration::from_secs(2));
                 let routes = self.safety.encounter.escape_routes.clone();
-                if routes.is_empty() || self.movement_controller.is_none() {
+                if routes.is_empty() || !can_plan_escape {
                     self.waiting("no safer escape route available".into());
                     return self.safety.encounter.player == 0;
                 }
@@ -303,6 +374,28 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_escape_exit_cooldowns_are_local_timed_and_bounded() {
+        let mut failures = EscapeFailures::default();
+        let now = Instant::now();
+        let at = |map, x, z| WorldPosition {
+            map,
+            point: Vec3::new(x, 0., z),
+            ..Default::default()
+        };
+        failures.record(at(1, 0., 0.), now);
+        assert!(failures.blocked(at(1, 2., 4.), now));
+        assert!(!failures.blocked(at(1, 5., 0.), now));
+        assert!(!failures.blocked(at(2, 2., 0.), now));
+        assert!(!failures.blocked(at(1, 2., 6.), now));
+        assert!(!failures.blocked(at(1, 0., 0.), now + ESCAPE_FAILURE_TTL));
+        for i in 1..=MAX_ESCAPE_FAILURES {
+            failures.record(at(1, i as f32 * 8., 0.), now);
+        }
+        assert_eq!(failures.0.len(), MAX_ESCAPE_FAILURES);
+        assert!(!failures.blocked(at(1, 0., 0.), now));
+    }
+
     #[test]
     fn unanswered_reclaims_tighten_radius_with_bounded_retries() {
         let mut safety = Safety::default();

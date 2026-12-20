@@ -625,3 +625,136 @@ fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
     assert_eq!(actual["outcome"], "worker_reported");
     assert_eq!(actual["result"]["status"], "cast_finished_observed");
 }
+
+#[test]
+fn restoration_snapshot_queries_use_worker_evidence_without_connecting() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+
+    let fixture = Fixture::new();
+    let path = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    let active = json!([{"quest":287,"complete":false,"objectives":[2, 0]}]);
+    let search = json!({"objective":287,"radius_yards":25,"exhausted":false});
+    let blockers = json!([{"code":"route_unavailable"}]);
+    let snapshot = json!({
+        "format_version":1,"run_id":"fixture-run","lane":7,"unix_ms":1,
+        "quest":{"active":active,"search":search,"blockers":blockers},
+        "memory":{"scope":"session","remembered_class_trainers":4,"remembered_bankers":0,
+            "raw_text":"never_serialize_this"}
+    });
+    fs::write(&path, snapshot.to_string()).unwrap();
+
+    for (group, op, data) in [
+        ("quest", "search", search),
+        ("quest", "objectives", active),
+        ("quest", "blockers", blockers),
+        (
+            "memory",
+            "inspect",
+            json!({"scope":"session","remembered_class_trainers":4,"remembered_bankers":0}),
+        ),
+    ] {
+        let response = success(
+            fixture
+                .cli()
+                .args([group, op, "--lane", "7", "--offline", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(response["lane"], 7);
+        assert_eq!(response["run_id"], "fixture-run");
+        assert_eq!(response["stale"], true);
+        assert_eq!(response["offline"], true);
+        assert_eq!(response["evidence"], "recorded");
+        assert_eq!(response["data"], data);
+    }
+
+    let wrong_run = fixture
+        .cli()
+        .args([
+            "quest",
+            "search",
+            "--lane",
+            "7",
+            "--run",
+            "different",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_run.status.success());
+    assert!(String::from_utf8_lossy(&wrong_run.stderr).contains("snapshot_unavailable"));
+}
+
+#[test]
+fn restoration_snapshot_queries_distinguish_no_evidence_from_no_blockers() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+
+    let fixture = Fixture::new();
+    let path = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut snapshot = json!({
+        "format_version":1,"run_id":"fixture-run","lane":7,"unix_ms":1,
+        "quest":{"active":[]},
+        "memory":{"scope":"session","remembered_class_trainers":"not a count","raw_text":"private"}
+    });
+    fs::write(&path, snapshot.to_string()).unwrap();
+
+    let query = |group: &str, op: &str| {
+        success(
+            fixture
+                .cli()
+                .args([group, op, "--lane", "7", "--offline", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    for (group, op) in [
+        ("quest", "blockers"),
+        ("quest", "search"),
+        ("memory", "inspect"),
+    ] {
+        let response = query(group, op);
+        assert_eq!(response["evidence"], "not_recorded");
+        assert!(response["data"].is_null());
+    }
+    let objectives = query("quest", "objectives");
+    assert_eq!(objectives["evidence"], "recorded");
+    assert_eq!(objectives["data"], json!([]));
+
+    snapshot["quest"]["blockers"] = json!([]);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let blockers = query("quest", "blockers");
+    assert_eq!(blockers["evidence"], "recorded");
+    assert_eq!(blockers["data"], json!([]));
+}
+
+#[test]
+fn restoration_capabilities_distinguish_inspection_from_unsupported_operations() {
+    let fixture = Fixture::new();
+    let response = success(
+        fixture
+            .cli()
+            .args(["--lane", "7", "capabilities", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let views = response["snapshot_diagnostics"].as_array().unwrap();
+    for view in [
+        "quest search",
+        "quest objectives",
+        "quest blockers",
+        "memory inspect",
+    ] {
+        assert!(views.contains(&json!(view)));
+    }
+    let unsupported = response["not_supported"].as_array().unwrap();
+    for capability in [
+        "bulk goal submission",
+        "arbitrary goal replanning",
+        "raw memory store inspection",
+    ] {
+        assert!(unsupported.contains(&json!(capability)));
+    }
+}

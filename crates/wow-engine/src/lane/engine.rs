@@ -20,6 +20,7 @@ use wow_policy::questing::{
 use wow_state::{ProtocolObservation, Snapshot, reduce};
 
 mod debug_action;
+mod local_search;
 use debug_action::PendingDebugAction;
 
 #[derive(Clone, Debug)]
@@ -198,6 +199,7 @@ struct PendingTravelPreparation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MovementPurpose {
     SearchArea,
+    LocalExploration,
     ApproachGroundedTarget,
     SurvivalApproach,
     Escape,
@@ -465,7 +467,8 @@ pub struct LaneEngine {
     assumed_facing: Option<(EntityId, f32, Instant)>,
     pending_quest_action: Option<PendingQuestAction>,
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
-    search_attempts: BTreeMap<SearchKey, BTreeSet<(u32, u32, u32)>>,
+    local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
+    local_search_focus: Option<SearchKey>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
     quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
@@ -573,7 +576,8 @@ impl LaneEngine {
             assumed_facing: None,
             pending_quest_action: None,
             interaction_retry_after: BTreeMap::new(),
-            search_attempts: BTreeMap::new(),
+            local_search: BTreeMap::new(),
+            local_search_focus: None,
             quest_start_search_attempts: BTreeSet::new(),
             quest_search_visited: BTreeMap::new(),
             quest_waypoint_retry_after: BTreeMap::new(),
@@ -852,7 +856,7 @@ impl LaneEngine {
         }
     }
 
-    fn publish_observation(&self) {
+    fn publish_observation(&self, now: Instant) {
         let Some(logger) = &self.diagnostics else {
             return;
         };
@@ -906,6 +910,15 @@ impl LaneEngine {
         let inv = &state.inventory;
         let caps = &state.capabilities;
         let controller = self.movement_controller.as_ref();
+        let recent_count = |entries: &BTreeMap<u32, (WorldPosition, Instant)>, max_age| {
+            entries
+                .values()
+                .filter(|(_, observed_at)| now.saturating_duration_since(*observed_at) <= max_age)
+                .count()
+        };
+        let objective_progress = state.quests.active.iter().take(COLLECTION_LIMIT).map(|(quest,progress)|json!({
+            "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
+        })).collect::<Vec<_>>();
         logger.snapshot(self.state.lane,json!({
             "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
             "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
@@ -931,10 +944,15 @@ impl LaneEngine {
                 "collection_limit":COLLECTION_LIMIT},
             "death":self.death_status(),
             "survival":self.safety.status(),
+            "memory":{
+                "scope":"session",
+                "remembered_class_trainers":recent_count(&self.remembered_class_trainers, CLASS_TRAINER_MEMORY_MAX_AGE),
+                "remembered_bankers":recent_count(&self.remembered_bankers, BANKER_MEMORY_MAX_AGE),
+            },
             "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
-            "quest":{"active":state.quests.active.iter().take(COLLECTION_LIMIT).map(|(quest,progress)|json!({
-                "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
-            })).collect::<Vec<_>>(),"available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
+            "quest":{"active":&objective_progress,"objectives":&objective_progress,
+                "search":self.search_diagnostics(),"blockers":self.search_blockers(),
+                "available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
                 "active_count":state.quests.active.len(),"available_count":state.quests.offers.len(),"completed_count":state.quests.completed.len()}
         }));
     }
@@ -951,7 +969,7 @@ impl LaneEngine {
         movement_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = observe.tick() => self.publish_observation(),
+                _ = observe.tick() => self.publish_observation(Instant::now()),
                 _ = mission_tick.tick() => {
                     if !self.tick_mission().await { break; }
                 }
@@ -1606,6 +1624,10 @@ impl LaneEngine {
                 }
             }
             LaneMessage::ReplaceMission(m) => {
+                self.reset_local_searches();
+                self.quest_search_visited.clear();
+                self.quest_waypoint_retry_after.clear();
+                self.search_retry_after.clear();
                 self.state.mission = m;
                 self.state.mission_revision = self.state.mission_revision.next();
                 self.group_pull_delay = None;
@@ -2158,6 +2180,12 @@ impl LaneEngine {
                 .iter()
                 .copied()
                 .find(|point| quest_search_arrived(position.point, *point));
+            self.remember_search_anchor(
+                key,
+                reached.map(|point| WorldPosition { point, ..position }),
+                &candidates,
+                0,
+            );
             if let Some(destination) = self.next_search_destination(key, &candidates, reached) {
                 let work = self.set_work(QuestWorkKey::TravelToObjective {
                     quest: 0,
@@ -2171,6 +2199,18 @@ impl LaneEngine {
                 tracing::info!(lane=?self.state.lane, resource, entry=node.entry_id, x=destination.x, y=destination.y, z=destination.z, "gather mission traveling to a trusted local resource search hint");
                 self.queue_search_movement(destination, work).await;
                 return true;
+            }
+            if let Some(origin) = self.local_search.get(&key).map(|sweep| sweep.origin)
+                && self.static_search_hints_exhausted(key, position.map, &candidates)
+            {
+                let work = self.set_work(QuestWorkKey::TravelToObjective {
+                    quest: 0,
+                    objective: node.entry_id as usize,
+                    destination: origin,
+                });
+                if self.try_local_exploration(key, work) {
+                    return true;
+                }
             }
         }
         self.waiting(format!("waiting for an observed {resource} resource"));
@@ -3334,13 +3374,41 @@ impl LaneEngine {
             return None;
         }
         let now = Instant::now();
-        let destination =
-            remembered_class_trainer_destination(snapshot, &self.remembered_class_trainers, now)?;
         let position = snapshot
             .state
             .control
             .active_position(snapshot.state.position.player)?;
-        if destination.point.distance(position.point) <= 5.0 {
+        let destination =
+            remembered_class_trainer_destination(snapshot, &self.remembered_class_trainers, now)
+                .or_else(|| {
+                    let routes = self.transport_routes.as_ref()?;
+                    let player = snapshot.state.session.character_guid.map(EntityId)?;
+                    let entity = snapshot.state.entities.0.get(&player)?;
+                    if entity.in_combat() != Some(false)
+                        || entity.is_dead()
+                        || snapshot.state.control.mover.is_some()
+                    {
+                        return None;
+                    }
+                    self.remembered_class_trainers
+                        .values()
+                        .filter(|(trainer, observed_at)| {
+                            trainer.map != position.map
+                                && now.saturating_duration_since(*observed_at)
+                                    <= CLASS_TRAINER_MEMORY_MAX_AGE
+                        })
+                        .filter_map(|(trainer, _)| {
+                            let (legs, walk) = routes.short_detour_cost(
+                                position,
+                                *trainer,
+                                CLASS_TRAINER_DETOUR_RADIUS_YARDS,
+                            )?;
+                            Some((legs, walk, *trainer))
+                        })
+                        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+                        .map(|(_, _, trainer)| trainer)
+                })?;
+        if destination.map == position.map && destination.point.distance(position.point) <= 5.0 {
             self.class_trainer_travel_retry_after = Some(now + CLASS_TRAINER_TRAVEL_RETRY);
             return None;
         }
@@ -3361,8 +3429,9 @@ impl LaneEngine {
         tracing::info!(
             lane=?self.state.lane,
             map=destination.map,
-            distance_yards=position.point.distance(destination.point),
-            "class training selected a recent observed trainer for a short same-map detour"
+            cross_map=destination.map != position.map,
+            same_map_distance_yards=(destination.map == position.map).then(|| position.point.distance(destination.point)),
+            "class training selected a recent observed trainer for a bounded detour"
         );
         Some(true)
     }
@@ -4569,6 +4638,26 @@ impl LaneEngine {
             self.pending_movement = Some(movement);
             return true;
         };
+        if movement.purpose == MovementPurpose::LocalExploration {
+            let reason = if !wow_policy::combat::engagement::attackers(&Snapshot::from_state(
+                &self.state.authoritative,
+            ))
+            .is_empty()
+            {
+                Some("survival_combat_preempts_exploration")
+            } else if self.state.authoritative.control.mover.is_some()
+                || player.map != movement.destination.map
+            {
+                Some("mover_changed")
+            } else {
+                self.interrupt_local_exploration(&movement, player)
+            };
+            if let Some(reason) = reason {
+                self.pending_movement = Some(movement);
+                self.stop_active_movement_for_handoff(reason).await;
+                return true;
+            }
+        }
         if !movement.destination_map_known {
             movement.destination.map = player.map;
             movement.runtime.destination.map = player.map;
@@ -4761,7 +4850,16 @@ impl LaneEngine {
         };
         let locomotion =
             wow_navigation::LocomotionMode::from_server_flags(controlled_mover, movement_flags);
+        if movement.purpose == MovementPurpose::LocalExploration
+            && locomotion != wow_navigation::LocomotionMode::Ground
+        {
+            self.pending_movement = Some(movement);
+            self.stop_active_movement_for_handoff("local exploration requires a grounded mover")
+                .await;
+            return true;
+        }
         let use_3d_arrival = matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
+            || movement.purpose == MovementPurpose::LocalExploration
             || (movement.purpose == MovementPurpose::SearchArea
                 && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
@@ -4939,6 +5037,39 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
+                            if movement.purpose == MovementPurpose::Escape
+                                && !wow_policy::combat::survival::escape_route_is_safe(
+                                    player.point,
+                                    plan.points(),
+                                    &self.safety.encounter.escape_danger,
+                                )
+                            {
+                                movement.destination.point = destination;
+                                self.diagnostic(
+                                    DiagnosticStream::Navigation,
+                                    MOVEMENT_ROUTE_REJECTED,
+                                    serde_json::json!({
+                                        "movement_id": movement.runtime.id.0,
+                                        "reason": "escape_route_latest_threat_exposure",
+                                        "destination": destination,
+                                    }),
+                                );
+                                self.stop_owned_movement(movement.purpose).await;
+                                self.release_failed_route(&movement);
+                                return true;
+                            }
+                            if let Some(origin) = self.local_origin(&movement)
+                                && let Some(reason) = self.local_exploration_route_rejection(
+                                    origin,
+                                    player,
+                                    plan.points(),
+                                )
+                            {
+                                self.stop_owned_movement(movement.purpose).await;
+                                self.complete_local_candidate(&movement, Some(reason));
+                                self.waiting("bounded quest exploration rejected a route".into());
+                                return true;
+                            }
                             movement.destination.point = destination;
                             movement.runtime.destination.point = destination;
                             movement.alternate_destinations.clear();
@@ -4976,6 +5107,14 @@ impl LaneEngine {
                             }
                         }
                         Ok(Err(error)) => {
+                            if movement.purpose == MovementPurpose::LocalExploration {
+                                self.complete_local_candidate(
+                                    &movement,
+                                    Some(navigation_reason(&error)),
+                                );
+                                self.waiting("bounded quest exploration has no grounded route for this candidate".into());
+                                return true;
+                            }
                             movement.route_failures = movement.route_failures.saturating_add(1);
                             self.diagnostic(
                                 DiagnosticStream::Navigation,
@@ -4990,6 +5129,22 @@ impl LaneEngine {
                                     "planning_ms": job.started_at.elapsed().as_millis(),
                                 }),
                             );
+                            if movement.purpose == MovementPurpose::Escape
+                                && matches!(error, wow_navigation::NavigationError::RetryExhausted)
+                            {
+                                // The worker completed every candidate, rather than
+                                // being cancelled or timing out before reaching them.
+                                for &point in &movement.alternate_destinations {
+                                    self.record_failed_escape_exit(WorldPosition {
+                                        point,
+                                        ..movement.destination
+                                    });
+                                }
+                                self.stop_owned_movement(movement.purpose).await;
+                                self.release_failed_route(&movement);
+                                self.waiting("no safe escape route among available exits".into());
+                                return true;
+                            }
                             if movement.route_failures >= 3 {
                                 let deferred =
                                     self.record_unreachable_combat_approach(&movement, &error);
@@ -5091,7 +5246,9 @@ impl LaneEngine {
             let cancellation = crate::runtime::CancellationToken::new();
             let worker_token = cancellation.clone();
             let worker_controller = controller.clone();
-            let escape = movement.purpose == MovementPurpose::Escape;
+            let escape_danger = (movement.purpose == MovementPurpose::Escape)
+                .then(|| self.safety.encounter.escape_danger.clone());
+            let explore = movement.purpose == MovementPurpose::LocalExploration;
             let route_start = player;
             let mut route_destinations = vec![movement.destination.point];
             route_destinations.extend(movement.alternate_destinations.iter().copied());
@@ -5124,7 +5281,7 @@ impl LaneEngine {
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
-                    let destination = if escape {
+                    let destination = if escape_danger.is_some() || explore {
                         match worker_controller.project_grounded_waypoint(WorldPosition {
                             point: destination,
                             ..route_start
@@ -5132,6 +5289,10 @@ impl LaneEngine {
                             Ok(projected) if (projected.point.z - destination.z).abs() <= 5. => {
                                 projected.point
                             }
+                            Ok(_) if explore => {
+                                return Err(wow_navigation::NavigationError::ProjectionTooFar);
+                            }
+                            Err(error) if explore => return Err(error),
                             _ => continue,
                         }
                     } else {
@@ -5149,23 +5310,48 @@ impl LaneEngine {
                         logger.record(DiagnosticStream::Navigation,lane,"movement_route_profile",serde_json::json!({"movement_id":movement_id,"timings":timings,"success":result.is_ok()}));
                     }
                     match result {
-                        Ok(plan)
-                            if escape
-                                && plan
-                                    .points()
-                                    .windows(2)
-                                    .map(|p| p[0].distance(p[1]))
+                        Ok(plan) => {
+                            if let Some(danger) = &escape_danger {
+                                let points = plan.points();
+                                if std::iter::once(route_start.point)
+                                    .chain(points.iter().copied())
+                                    .zip(points.iter().copied())
+                                    .map(|(from, to)| from.distance(to))
                                     .sum::<f32>()
-                                    > 60. =>
-                        {
-                            continue;
+                                    > 60.
+                                {
+                                    continue;
+                                }
+                                if !wow_policy::combat::survival::escape_route_is_safe(
+                                    route_start.point,
+                                    points,
+                                    danger,
+                                ) {
+                                    if let Some(logger) = &diagnostics {
+                                        logger.record(
+                                            DiagnosticStream::Navigation,
+                                            lane,
+                                            MOVEMENT_ROUTE_REJECTED,
+                                            serde_json::json!({
+                                                "movement_id": movement_id,
+                                                "reason": "escape_route_threat_exposure",
+                                                "destination": destination,
+                                            }),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            return Ok((destination, plan));
                         }
-                        Ok(plan) => return Ok((destination, plan)),
                         Err(error) => last_error = Some(error),
                     }
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
+                }
+                if escape_danger.is_some() {
+                    return Err(wow_navigation::NavigationError::RetryExhausted);
                 }
                 Err(last_error.unwrap_or(wow_navigation::NavigationError::RoutePlanningCancelled))
             });
@@ -5207,6 +5393,28 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
+                if movement.purpose == MovementPurpose::Escape
+                    && !wow_policy::combat::survival::escape_route_is_safe(
+                        player.point,
+                        &[step.next],
+                        &self.safety.encounter.escape_danger,
+                    )
+                {
+                    self.diagnostic(
+                        DiagnosticStream::Navigation,
+                        MOVEMENT_STEP_REJECTED,
+                        serde_json::json!({
+                            "movement_id": movement.runtime.id.0,
+                            "reason": "escape_step_threat_exposure",
+                            "from": player.point,
+                            "to": step.next,
+                        }),
+                    );
+                    self.stop_owned_movement(movement.purpose).await;
+                    self.release_failed_route(&movement);
+                    return true;
+                }
+
                 self.diagnostic(
                     DiagnosticStream::Navigation,
                     "movement_step_selected",
@@ -5258,6 +5466,19 @@ impl LaneEngine {
                         "route":self.movement_controller.as_ref().and_then(|c|c.route_snapshot()),
                     }),
                 );
+                if genuine_path_failure && movement.purpose == MovementPurpose::LocalExploration {
+                    self.complete_local_candidate(&movement, Some(navigation_reason(&error)));
+                    self.stop_owned_movement(movement.purpose).await;
+                    return true;
+                }
+                if genuine_path_failure
+                    && movement.purpose == MovementPurpose::Escape
+                    && movement.route_failures >= 3
+                {
+                    self.stop_owned_movement(movement.purpose).await;
+                    self.release_failed_route(&movement);
+                    return true;
+                }
                 if genuine_path_failure
                     && movement.purpose == MovementPurpose::SearchArea
                     && movement.route_failures >= 3
@@ -5287,6 +5508,13 @@ impl LaneEngine {
                 return true;
             }
         };
+        if let Some(origin) = self.local_origin(&movement)
+            && let Some(reason) = self.local_exploration_route_rejection(origin, player, &[next])
+        {
+            self.complete_local_candidate(&movement, Some(reason));
+            self.stop_owned_movement(movement.purpose).await;
+            return true;
+        }
         movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
         let survival = movement.purpose.recovery();
@@ -5311,6 +5539,10 @@ impl LaneEngine {
     fn release_failed_route(&mut self, movement: &PendingMovement) {
         if movement.purpose == MovementPurpose::SearchArea {
             self.record_failed_search_destination(movement);
+        } else if movement.purpose == MovementPurpose::Escape {
+            self.record_failed_escape_exit(movement.destination);
+        } else if movement.purpose == MovementPurpose::LocalExploration {
+            self.complete_local_candidate(movement, Some("movement_failed"));
         }
         self.cancel_route_job();
         self.pending_movement = None;
@@ -5666,35 +5898,9 @@ impl LaneEngine {
         }
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         let now = Instant::now();
-        let mut excluded: BTreeSet<(usize, EntityId)> = self
-            .credited_quest_targets
-            .iter()
-            .filter_map(|(credited_quest, objective, target)| {
-                (*credited_quest == quest).then_some((*objective, *target))
-            })
-            .collect();
-        excluded.extend(
-            self.looted_corpses
-                .iter()
-                .map(|target| (usize::MAX, *target)),
-        );
-        excluded.extend(
-            self.loot_retry_after
-                .iter()
-                .filter_map(|(target, (_, retry_after))| {
-                    retry_after
-                        .is_none_or(|deadline| now < deadline)
-                        .then_some((usize::MAX, *target))
-                }),
-        );
         self.combat_target_retry_after
             .retain(|_, retry_after| *retry_after > now);
-        excluded.extend(
-            self.combat_target_retry_after
-                .keys()
-                .copied()
-                .map(|target| (usize::MAX, target)),
-        );
+        let excluded = self.quest_objective_exclusions(quest, now);
         match resolve_with_exclusions(&snapshot, quest, &excluded) {
             ObjectiveResolution::WaitingForDefinition => {
                 self.waiting(format!(
@@ -6036,12 +6242,37 @@ impl LaneEngine {
                     current_pos.unwrap_or(destination.point),
                     destination.point,
                 );
+                if !travel_only {
+                    let reached = current_pos.and_then(|point| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .find(|candidate| quest_search_arrived(point, *candidate))
+                    });
+                    self.remember_search_anchor(
+                        key,
+                        reached
+                            .or_else(|| arrived.then_some(destination.point))
+                            .map(|point| WorldPosition {
+                                point,
+                                ..destination
+                            }),
+                        &candidates,
+                        self.quest_objective_progress(quest, objective),
+                    );
+                }
                 let Some(destination) = self.next_quest_search_destination(
                     key,
                     destination.map,
                     &candidates,
                     arrived.then_some(destination.point),
                 ) else {
+                    if !travel_only
+                        && self.static_search_hints_exhausted(key, destination.map, &candidates)
+                        && self.try_local_exploration(key, work)
+                    {
+                        return true;
+                    }
                     let reason = if travel_only {
                         "is waiting to retry its distant waypoint"
                     } else {
@@ -6062,6 +6293,7 @@ impl LaneEngine {
             } => {
                 let work = self.set_work(QuestWorkKey::CollectItem { quest, item });
                 let key = (quest, usize::MAX, item);
+                self.refresh_item_search_progress(key, current);
                 let active_position = self.active_mover_position();
                 let current_pos = active_position.map(|position| position.point);
                 let candidates = bounded_candidates_within(
@@ -6082,6 +6314,14 @@ impl LaneEngine {
                         .filter(|point| quest_search_arrived(position, *point))
                         .min_by(|a, b| position.distance(*a).total_cmp(&position.distance(*b)))
                 });
+                self.remember_search_anchor(
+                    key,
+                    active_position
+                        .zip(reached_destination)
+                        .map(|(player, point)| WorldPosition { point, ..player }),
+                    &candidates,
+                    current,
+                );
                 let Some(destination) = active_position.and_then(|position| {
                     self.next_quest_search_destination(
                         key,
@@ -6090,6 +6330,12 @@ impl LaneEngine {
                         reached_destination,
                     )
                 }) else {
+                    if active_position.is_some_and(|position| {
+                        self.static_search_hints_exhausted(key, position.map, &candidates)
+                    }) && self.try_local_exploration(key, work)
+                    {
+                        return true;
+                    }
                     self.waiting(format!("quest {quest} item {item} has no new usable source hint; waiting for fresh evidence"));
                     return true;
                 };
@@ -6104,6 +6350,38 @@ impl LaneEngine {
                 true
             }
         }
+    }
+
+    fn quest_objective_exclusions(&self, quest: u32, now: Instant) -> BTreeSet<(usize, EntityId)> {
+        let mut excluded: BTreeSet<(usize, EntityId)> = self
+            .credited_quest_targets
+            .iter()
+            .filter_map(|(credited_quest, objective, target)| {
+                (*credited_quest == quest).then_some((*objective, *target))
+            })
+            .collect();
+        excluded.extend(
+            self.looted_corpses
+                .iter()
+                .map(|target| (usize::MAX, *target)),
+        );
+        excluded.extend(
+            self.loot_retry_after
+                .iter()
+                .filter_map(|(target, (_, retry_after))| {
+                    retry_after
+                        .is_none_or(|deadline| now < deadline)
+                        .then_some((usize::MAX, *target))
+                }),
+        );
+        excluded.extend(
+            self.combat_target_retry_after
+                .iter()
+                .filter_map(|(&target, &deadline)| {
+                    (deadline > now).then_some((usize::MAX, target))
+                }),
+        );
+        excluded
     }
 
     fn observed_quest_reward_giver(&self, quest: u32) -> Option<(EntityId, u8)> {
@@ -6342,6 +6620,10 @@ impl LaneEngine {
     }
 
     fn record_search_arrival(&mut self, movement: &PendingMovement) {
+        if movement.purpose == MovementPurpose::LocalExploration {
+            self.complete_local_candidate(movement, None);
+            return;
+        }
         if movement.purpose != MovementPurpose::SearchArea {
             return;
         }
@@ -6358,12 +6640,9 @@ impl LaneEngine {
             }
             return;
         }
-        if let Some(key) = resource_search_key(&movement.work.key) {
-            self.search_attempts
-                .entry(key)
-                .or_default()
-                .insert(search_point_key(movement.destination.point));
-        } else if let Some(key) = quest_search_key(&movement.work.key) {
+        if let Some(key) =
+            resource_search_key(&movement.work.key).or_else(|| quest_search_key(&movement.work.key))
+        {
             self.quest_search_visited
                 .entry(key)
                 .or_default()
@@ -6392,12 +6671,9 @@ impl LaneEngine {
                 ));
             return;
         }
-        if let Some(key) = resource_search_key(&movement.work.key) {
-            self.search_attempts
-                .entry(key)
-                .or_default()
-                .insert(search_point_key(movement.destination.point));
-        } else if let Some(key) = quest_search_key(&movement.work.key) {
+        if let Some(key) =
+            resource_search_key(&movement.work.key).or_else(|| quest_search_key(&movement.work.key))
+        {
             let now = Instant::now();
             let waypoint =
                 quest_start_search_point_key(movement.destination.map, movement.destination.point);
@@ -6489,6 +6765,7 @@ impl LaneEngine {
     }
 
     fn clear_quest_search_history(&mut self, quest: u32) {
+        self.clear_local_quest_search(quest);
         self.opportunistic_turn_in_after.remove(&quest);
         self.quest_search_visited
             .retain(|&(tracked, _, _), _| tracked != quest);
@@ -6536,37 +6813,30 @@ impl LaneEngine {
         next
     }
 
+    fn static_search_hints_exhausted(&self, key: SearchKey, map: u32, candidates: &[Vec3]) -> bool {
+        let now = Instant::now();
+        candidates.iter().take(5).all(|&point| {
+            let waypoint = quest_start_search_point_key(map, point);
+            self.quest_search_visited
+                .get(&key)
+                .is_some_and(|visited| visited.contains(&waypoint))
+                || self
+                    .quest_waypoint_retry_after
+                    .get(&(key, waypoint))
+                    .is_some_and(|&deadline| deadline > now)
+        })
+    }
+
     fn next_search_destination(
         &mut self,
         key: SearchKey,
         candidates: &[Vec3],
         reached: Option<Vec3>,
     ) -> Option<Vec3> {
-        let now = Instant::now();
-        if self
-            .search_retry_after
-            .get(&key)
-            .is_some_and(|deadline| *deadline > now)
-        {
-            return None;
-        }
-        self.search_retry_after.remove(&key);
-        let tried = self.search_attempts.entry(key).or_default();
-        if let Some(point) = reached {
-            tried.insert(search_point_key(point));
-        }
-        if let Some(point) = candidates
-            .iter()
-            .take(5)
-            .copied()
-            .find(|point| !tried.contains(&search_point_key(*point)))
-        {
-            return Some(point);
-        }
-        tried.clear();
-        self.search_retry_after
-            .insert(key, now + Duration::from_secs(5));
-        None
+        let map = self
+            .active_mover_position()
+            .map_or(0, |position| position.map);
+        self.next_quest_search_destination(key, map, candidates, reached)
     }
 
     fn pending_quest_action_blocks(&mut self) -> bool {
@@ -7901,7 +8171,7 @@ impl LaneEngine {
         self.pending_movement = None;
         self.pending_facing = None;
         self.pending_quest_action = None;
-        self.search_attempts.clear();
+        self.reset_local_searches();
         self.quest_start_search_attempts.clear();
         self.quest_search_visited.clear();
         self.quest_waypoint_retry_after.clear();
@@ -8283,11 +8553,13 @@ fn quest_tool_search_arrived(player: Vec3, destination: Vec3) -> bool {
     player.distance(destination) <= QUEST_TOOL_SEARCH_RANGE
 }
 fn is_quest_search_work(movement: &PendingMovement) -> bool {
-    movement.purpose == MovementPurpose::SearchArea
-        && matches!(
-            &movement.work.key,
-            QuestWorkKey::TravelToObjective { .. } | QuestWorkKey::CollectItem { .. }
-        )
+    matches!(
+        movement.purpose,
+        MovementPurpose::SearchArea | MovementPurpose::LocalExploration
+    ) && matches!(
+        &movement.work.key,
+        QuestWorkKey::TravelToObjective { .. } | QuestWorkKey::CollectItem { .. }
+    )
 }
 
 #[cfg(test)]
@@ -10378,6 +10650,53 @@ mod tests {
             .expect("full-bag relief should queue travel to a vendor");
         assert_eq!(movement.destination.point, destination);
         assert_eq!(movement.destination.map, initial_spawn.1.map_id);
+    }
+
+    #[test]
+    fn observation_reports_only_fresh_session_memory_counts() {
+        use wow_infra::logging::structured::{diagnostic_path, diagnostic_snapshot_path};
+
+        let root = std::env::temp_dir().join(format!("wow-memory-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (mut engine, _) = test_engine(
+            Mission::quest(MissionId(1)),
+            wow_state::AuthoritativeState::default(),
+        );
+        let lane = engine.state.lane;
+        let stream = DiagnosticStream::Transition;
+        let logger = DiagnosticLogger::new(
+            "test-memory",
+            [(stream, lane, diagnostic_path(&root, stream, lane))],
+        );
+        engine.diagnostics = Some(logger.clone());
+
+        let point = WorldPosition {
+            map: 1,
+            point: Vec3::new(1.0, 2.0, 3.0),
+            orientation: 0.0,
+        };
+        let oldest = Instant::now();
+        let now = oldest + CLASS_TRAINER_MEMORY_MAX_AGE + Duration::from_secs(1);
+        engine.remembered_class_trainers.insert(1, (point, now));
+        engine
+            .remembered_class_trainers
+            .insert(2, (WorldPosition { map: 2, ..point }, oldest));
+        engine.remembered_bankers.insert(1, (point, now));
+        engine.publish_observation(now);
+        logger.flush();
+        let observation: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(diagnostic_snapshot_path(&root, lane)).unwrap())
+                .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            observation["memory"],
+            serde_json::json!({
+                "scope": "session",
+                "remembered_class_trainers": 1,
+                "remembered_bankers": 1,
+            })
+        );
     }
 
     #[tokio::test]
@@ -12669,6 +12988,225 @@ mod tests {
         let retry_after = engine.search_retry_after[&key];
         assert!(retry_after > Instant::now());
         assert!(retry_after <= Instant::now() + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn exhausted_resource_search_does_not_repeat_after_cooldown() {
+        let (mut engine, _) =
+            test_engine(Mission::gather(MissionId(9), "Copper"), Default::default());
+        let key = (42, usize::MAX, 0);
+        let first = Vec3::new(10.0, 0.0, 0.0);
+        let second = Vec3::new(20.0, 0.0, 0.0);
+        let candidates = [first, second];
+        assert_eq!(
+            engine.next_search_destination(key, &candidates, Some(first)),
+            Some(second)
+        );
+        assert_eq!(
+            engine.next_search_destination(key, &candidates, Some(second)),
+            None
+        );
+        // Advancing the cooldown must not make the exact same evidence new.
+        engine.search_retry_after.insert(key, Instant::now());
+        assert_eq!(engine.next_search_destination(key, &candidates, None), None);
+        let fresh = Vec3::new(30.0, 0.0, 0.0);
+        engine.search_retry_after.insert(key, Instant::now());
+        assert_eq!(
+            engine.next_search_destination(key, &[second, fresh], None),
+            Some(fresh)
+        );
+    }
+
+    fn local_search_fixture() -> (LaneEngine, WorldPosition, QuestWorkRuntime) {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(100., 100., 10.),
+            orientation: 0.,
+        };
+        state.position.player = Some(origin);
+        state.quests.active.insert(
+            218,
+            wow_state::quests::QuestProgress {
+                complete: false,
+                objectives: vec![0],
+            },
+        );
+        state.quests.definitions.insert(
+            218,
+            wow_state::quests::QuestDefinition {
+                quest: 218,
+                title: "Test local exploration".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![wow_state::quests::QuestTargetObjective {
+                    slot: 0,
+                    kind: wow_state::quests::QuestTargetKind::Creature,
+                    entry: 7,
+                    required: 1,
+                    item_drop: 0,
+                    text: String::new(),
+                }],
+                items: vec![],
+            },
+        );
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 218,
+            objective: 0,
+            destination: origin,
+        });
+        (engine, origin, work)
+    }
+
+    #[test]
+    fn local_search_shares_anchor_rules_and_reset_with_all_supported_objective_kinds() {
+        let (mut engine, origin, work) = local_search_fixture();
+        let creature = (218, 0, 0);
+        let item = (218, usize::MAX, 38);
+        let resource = (418, usize::MAX, 0);
+        let farther = WorldPosition {
+            point: Vec3::new(120., 100., 10.),
+            ..origin
+        };
+        let wrong_floor = WorldPosition {
+            point: Vec3::new(100., 100., 22.),
+            ..origin
+        };
+        for key in [creature, item, resource] {
+            engine.remember_search_anchor(key, None, &[], 0);
+            engine.remember_search_anchor(key, Some(wrong_floor), &[], 0);
+            assert!(!engine.local_search.contains_key(&key));
+            engine.remember_search_anchor(key, Some(origin), &[origin.point], 0);
+            engine.remember_search_anchor(key, Some(farther), &[farther.point], 0);
+            assert_eq!(engine.local_search[&key].origin, origin);
+        }
+        // An anchor alone does not authorize movement without the existing nav meshes.
+        assert!(!engine.try_local_exploration(creature, work));
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(
+            engine.search_blockers()[0]["code"],
+            "local_search_navigation_unavailable"
+        );
+        engine.refresh_item_search_progress(item, 1);
+        assert!(!engine.local_search.contains_key(&item));
+        engine.clear_quest_search_history(218);
+        assert!(!engine.local_search.contains_key(&creature));
+        assert!(engine.local_search.contains_key(&resource));
+        engine.reset_local_searches();
+        assert!(engine.local_search.is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_same_floor_objective_and_survival_preempt_only_local_exploration() {
+        let (mut engine, origin, work) = local_search_fixture();
+        let key = (218, 0, 0);
+        engine.remember_search_anchor(key, Some(origin), &[origin.point], 0);
+        let mut target = wow_state::entities::EntityState {
+            id: EntityId(9),
+            entry: 7,
+            kind: wow_state::entities::EntityKind::Unit,
+            hostile: true,
+            health: Some((100, 100)),
+            position: Some(WorldPosition {
+                point: Vec3::new(105., 104., 19.),
+                ..origin
+            }),
+            ..Default::default()
+        };
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(target.id, target.clone());
+        let destination = WorldPosition {
+            point: Vec3::new(125., 100., 10.),
+            ..origin
+        };
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work.clone(),
+            MovementPurpose::LocalExploration,
+        );
+        let pending = engine.pending_movement.as_ref().unwrap().clone();
+        assert_eq!(engine.interrupt_local_exploration(&pending, origin), None);
+        target.position.as_mut().unwrap().point.z = 10.;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(target.id, target.clone());
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(
+            engine.search_diagnostics()["status"],
+            "live_objective_observed"
+        );
+        target.entry = 8; // a separate attacker, not quest target evidence
+        target.target = Some(EntityId(1));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(target.id, target);
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::LocalExploration,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+    }
+
+    #[test]
+    fn local_search_rejects_actual_route_exposure_between_safe_endpoints() {
+        let (mut engine, origin, _) = local_search_fixture();
+        let enemy = wow_state::entities::EntityState {
+            id: EntityId(9),
+            hostile: true,
+            kind: wow_state::entities::EntityKind::Unit,
+            health: Some((100, 100)),
+            position: Some(WorldPosition {
+                point: Vec3::new(125., 104., 10.),
+                ..origin
+            }),
+            ..Default::default()
+        };
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(enemy.id, enemy);
+        let endpoint = Vec3::new(148., 100., 10.);
+        assert_eq!(
+            engine.local_exploration_route_rejection(origin, origin, &[endpoint]),
+            Some("observed_hostile_route_exposure")
+        );
+        assert_eq!(
+            engine.local_exploration_route_rejection(
+                origin,
+                origin,
+                &[
+                    Vec3::new(116., 76., 10.),
+                    Vec3::new(135., 76., 10.),
+                    endpoint
+                ]
+            ),
+            None
+        );
     }
 
     #[test]

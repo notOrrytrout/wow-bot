@@ -119,6 +119,8 @@ pub fn resolve_with_exclusions(
         .control
         .active_position(snapshot.state.position.player);
 
+    let mut scripted_slot = None;
+    let mut search_fallback = None;
     if let Some(rule) = static_hints::quest_item_use_rule(quest) {
         let kind: QuestTargetKind = rule.kind.into();
         if let Some(target_def) = definition
@@ -127,6 +129,7 @@ pub fn resolve_with_exclusions(
             .find(|target| target.kind == kind && target.entry == rule.objective_entry)
         {
             let objective = target_def.slot;
+            scripted_slot = Some(objective);
             let current = progress
                 .objectives
                 .get(objective)
@@ -138,7 +141,9 @@ pub fn resolve_with_exclusions(
                     player,
                     target_def.kind,
                     rule.entry,
-                    true,
+                    |entity| {
+                        !entity.is_dead() && scripted_target_eligible(snapshot, quest, entity.id)
+                    },
                     objective,
                     excluded,
                 ) {
@@ -163,7 +168,7 @@ pub fn resolve_with_exclusions(
                             point: destination,
                             orientation: 0.0,
                         };
-                        return ObjectiveResolution::SearchArea {
+                        search_fallback = Some(ObjectiveResolution::SearchArea {
                             objective,
                             destination,
                             alternatives: alternatives
@@ -175,7 +180,7 @@ pub fn resolve_with_exclusions(
                                 })
                                 .collect(),
                             source: "scripted-item-target-spawn",
-                        };
+                        });
                     }
                 }
             }
@@ -212,9 +217,13 @@ pub fn resolve_with_exclusions(
 
     // A search hint for the first incomplete slot is a fallback, not a
     // reason to ignore an observed target for a later slot.
-    let mut search_fallback = None;
     for target in &definition.targets {
         let index = target.slot;
+        // A scripted item objective does not authorize an ordinary attack
+        // when no live eligible target was observed.
+        if scripted_slot == Some(index) {
+            continue;
+        }
         let current = progress.objectives.get(index).copied().unwrap_or_default();
         if current >= target.required {
             continue;
@@ -224,7 +233,7 @@ pub fn resolve_with_exclusions(
             player,
             target.kind,
             target.entry,
-            true,
+            |entity| !entity.is_dead(),
             index,
             excluded,
         ) {
@@ -372,12 +381,18 @@ fn nearest_live_gameobject_entry<'a>(
     })
 }
 
+fn scripted_target_eligible(snapshot: &Snapshot, quest: u32, target: EntityId) -> bool {
+    const LAZY_PEONS_QUEST: u32 = 5_441;
+    const PEON_SLEEPING_AURA: u32 = 17_743;
+    quest != LAZY_PEONS_QUEST || snapshot.state.auras.has_any(target, &[PEON_SLEEPING_AURA])
+}
+
 fn nearest_live_target<'a>(
     snapshot: &'a Snapshot,
     player: Option<WorldPosition>,
     kind: QuestTargetKind,
     entry: u32,
-    require_alive: bool,
+    eligible: impl Fn(&EntityState) -> bool,
     objective: usize,
     excluded: &BTreeSet<(usize, EntityId)>,
 ) -> Option<&'a EntityState> {
@@ -389,7 +404,7 @@ fn nearest_live_target<'a>(
             }
             && !excluded.contains(&(objective, entity.id))
             && !excluded.contains(&(usize::MAX, entity.id))
-            && (!require_alive || !entity.is_dead())
+            && eligible(entity)
     })
 }
 
@@ -797,6 +812,21 @@ mod tests {
         );
     }
 
+    fn observe_peon_sleep(state: &mut AuthoritativeState, target: EntityId) {
+        state.auras.by_entity.entry(target).or_default().insert(
+            0,
+            wow_state::auras::AuraInstance {
+                slot: 0,
+                spell: 17_743,
+                positive: None,
+                caster: None,
+                max_duration_ms: None,
+                remaining_ms: None,
+                observed_at_ms: None,
+            },
+        );
+    }
+
     #[test]
     fn lazy_peons_excludes_already_credited_target_guid() {
         let mut state = AuthoritativeState::default();
@@ -861,6 +891,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        observe_peon_sleep(&mut state, EntityId(55));
+        observe_peon_sleep(&mut state, EntityId(56));
         let snapshot = Snapshot::from_state(&state);
         let mut excluded = BTreeSet::new();
         excluded.insert((0, EntityId(55)));
@@ -915,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_peons_resolves_to_scripted_item_use_not_attack() {
+    fn lazy_peons_selects_only_live_observed_sleeping_target_never_attacks() {
         let mut state = AuthoritativeState::default();
         state.position.player = Some(WorldPosition {
             map: 1,
@@ -963,17 +995,28 @@ mod tests {
                 ..Default::default()
             },
         );
+        let mut asleep = state.entities.0[&EntityId(55)].clone();
+        asleep.id = EntityId(56);
+        asleep.position.as_mut().unwrap().point.x = 6.0;
+        state.entities.0.insert(asleep.id, asleep);
+        observe_peon_sleep(&mut state, EntityId(56));
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(
             resolve(&snapshot, 5441),
             ObjectiveResolution::GroundedScriptedItemUse {
                 objective: 0,
-                target: EntityId(55),
+                target: EntityId(56),
                 item: 16114,
                 spell: 19938,
                 cast_count: 1
             }
         );
+        state.auras.by_entity.clear();
+        assert!(!matches!(
+            resolve(&Snapshot::from_state(&state), 5441),
+            ObjectiveResolution::GroundedScriptedItemUse { .. }
+                | ObjectiveResolution::GroundedCreature { .. }
+        ));
     }
 
     #[test]

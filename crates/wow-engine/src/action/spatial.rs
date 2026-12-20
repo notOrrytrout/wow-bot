@@ -1205,6 +1205,43 @@ mod tests {
     }
 
     #[test]
+    fn rear_arc_reposition_targets_observed_facing_and_same_map() {
+        let (mover, target) = positions_at_x(12., 10.);
+        let rear = mob_behind_approach_requirement(mover, target).unwrap();
+        assert!(rear.destination.distance(Vec3::new(7., 0., target.point.z)) < 0.001);
+        assert!(
+            mob_behind_approach_requirement(
+                WorldPosition {
+                    point: rear.destination,
+                    ..mover
+                },
+                target,
+            )
+            .is_none()
+        );
+        assert!(
+            mob_behind_approach_requirement(
+                mover,
+                WorldPosition {
+                    map: target.map + 1,
+                    ..target
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            mob_behind_approach_requirement(
+                mover,
+                WorldPosition {
+                    orientation: f32::NAN,
+                    ..target
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn reposition_does_not_cross_a_nearby_target() {
         let (mover, target) = positions_at_x(0.0, 1.0);
         let closer =

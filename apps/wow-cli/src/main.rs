@@ -35,7 +35,11 @@ const GROUPS: &[(&str, &str)] = &[
         "character",
         "status position inventory equipment spells talents skills buffs cooldowns",
     ),
-    ("quest", "list progress available start"),
+    (
+        "quest",
+        "list progress available start search objectives blockers",
+    ),
+    ("memory", "inspect"),
     ("mission", "current history explain cancel"),
     ("decision", "current history rejected explain"),
     ("combat", "status history encounter attackers pet"),
@@ -297,6 +301,7 @@ fn schemas(selector: Option<&str>) -> Result<Value> {
             "world",
             "position",
             "quest",
+            "memory",
             "combat",
             "survival",
             "death",
@@ -345,6 +350,39 @@ fn snapshot_for_run(paths: &AppPaths, lane: u64, run: Option<&str>, offline: boo
     snap
 }
 
+/// Inspect only evidence published by the selected worker snapshot. A missing
+/// field is not evidence that the operation found zero objectives or blockers.
+fn restoration_snapshot_view(snap: &Value, group: &str, op: &str) -> Option<Value> {
+    let quest = &snap["quest"];
+    let recorded = match (group, op) {
+        ("quest", "search") => quest.get("search").filter(|value| value.is_object()),
+        ("quest", "objectives") => quest.get("active").filter(|value| value.is_array()),
+        ("quest", "blockers") => quest.get("blockers").filter(|value| value.is_array()),
+        ("memory", "inspect") => {
+            // This command never opens a memory backend or returns private records.
+            let memory = &snap["memory"];
+            if memory["scope"] != "session" {
+                return Some(Value::Null);
+            }
+            let mut summary = ["remembered_class_trainers", "remembered_bankers"]
+                .into_iter()
+                .filter_map(|key| {
+                    memory[key]
+                        .as_u64()
+                        .map(|count| (key.to_owned(), json!(count)))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            if summary.is_empty() {
+                return Some(Value::Null);
+            }
+            summary.insert("scope".into(), json!("session"));
+            return Some(Value::Object(summary));
+        }
+        _ => return None,
+    };
+    Some(recorded.cloned().unwrap_or_default())
+}
+
 fn create_bundle_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -388,8 +426,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 "offline_model_action_preview":true,
                 "offline_model_action_runner":true,
                 "controls":["pause","resume","auto","manual","quest start","mission cancel"],
+                "snapshot_diagnostics":["quest search","quest objectives","quest blockers","memory inspect"],
                 "not_supported":["start worker","stop worker","edit runtime configuration",
-                    "complete policy candidate traces","automatic flight recorder","full runtime replay"]
+                    "complete policy candidate traces","automatic flight recorder","full runtime replay",
+                    "bulk goal submission","arbitrary goal replanning","raw memory store inspection"]
             }),
         );
     }
@@ -494,6 +534,18 @@ fn execute(m: &ArgMatches) -> Result<()> {
     };
     let run = val(m, "run").or(status["run_id"].as_str());
     let mut snap = snapshot_for_run(&paths, lane, run, offline);
+    if let Some(data) = restoration_snapshot_view(&snap, group, op) {
+        anyhow::ensure!(!snap.is_null(), "snapshot_unavailable");
+        return emit(
+            m,
+            &json!({
+                "lane":lane,"run_id":snap["run_id"],"unix_ms":snap["unix_ms"],
+                "age_ms":snap["age_ms"],"stale":snap["stale"],"offline":snap["offline"],
+                "evidence":if data.is_null() {"not_recorded"} else {"recorded"},
+                "data":data,
+            }),
+        );
+    }
     let view = match (group, op) {
         ("bot", "snapshot") => Some(""),
         ("bot", "status") => Some(""),

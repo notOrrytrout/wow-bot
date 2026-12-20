@@ -1,4 +1,4 @@
-use wow_domain::{EntityId, GroupRole, Vec3, WorldPosition};
+use wow_domain::{EntityId, GroupRole, Vec3, WorldPosition, distance::Yards};
 use wow_state::Snapshot;
 
 pub const GROUP_FOLLOW_STOP_DISTANCE: f32 = 5.0;
@@ -13,28 +13,31 @@ pub fn role_stop_distance(role: GroupRole) -> f32 {
     }
 }
 
-/// Return the current observed position to follow, preferring the group leader.
-/// Positions from another map or absent entity state cannot guide movement.
+/// Follow an eligible observed leader, or the nearest eligible peer with
+/// a stable tie break. A roster entry alone is not a movement anchor.
 pub fn target_position(state: &Snapshot, player: EntityId) -> Option<WorldPosition> {
     let group = &state.state.group;
-    let player_map = state.state.position.player?.map;
+    let from = state.state.position.player?;
     if group.encounter_target.is_some() {
         return None;
     }
-    let candidates = group
-        .leader
-        .into_iter()
-        .chain(group.members.iter().map(|member| member.entity))
-        .filter(|id| *id != player)
-        .filter(|id| {
-            group
-                .members
-                .iter()
-                .any(|member| member.entity == *id && member.online)
-        });
-    candidates
-        .filter_map(|id| state.state.entities.0.get(&id)?.position)
-        .find(|position| position.map == player_map && position.point.is_finite())
+    super::state::online_members_except(state, Some(player))
+        .filter_map(|id| {
+            let member = state.state.entities.0.get(&id)?;
+            let position = member.position?;
+            if member.is_dead() || member.hostile || position.map != from.map {
+                return None;
+            }
+            let distance = Yards::between(from.point, position.point)?;
+            Some((id, distance.0, position))
+        })
+        .min_by(|(a, a_distance, _), (b, b_distance, _)| {
+            (Some(*a) != group.leader)
+                .cmp(&(Some(*b) != group.leader))
+                .then_with(|| a_distance.total_cmp(b_distance))
+                .then_with(|| a.cmp(b))
+        })
+        .map(|(_, _, position)| position)
 }
 
 /// Calculate a point on the line to the member, keeping the requested gap.
@@ -141,6 +144,73 @@ mod tests {
         assert_eq!(
             target_position(&Snapshot::from_state(&state), EntityId(1)),
             None
+        );
+    }
+
+    fn observed_group_with_anchors() -> AuthoritativeState {
+        use wow_state::entities::EntityState;
+
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(position(1, 0.0, 0.0));
+        state.group.leader = Some(EntityId(2));
+        for (id, member_position, health, hostile, online) in [
+            (2, position(1, 30.0, 0.0), 100, false, true),
+            (
+                3,
+                WorldPosition {
+                    point: Vec3::new(1.0, 0.0, 25.0),
+                    ..position(1, 1.0, 0.0)
+                },
+                100,
+                false,
+                true,
+            ),
+            (5, position(1, -9.0, 0.0), 100, false, true),
+            (4, position(1, 9.0, 0.0), 100, false, true),
+            (6, position(1, 2.0, 0.0), 100, true, true),
+            (7, position(1, 3.0, 0.0), 100, false, false),
+            (8, position(1, 4.0, 0.0), 0, false, true),
+        ] {
+            let id = EntityId(id);
+            state.group.members.push(GroupMember {
+                entity: id,
+                online,
+                ..Default::default()
+            });
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind: EntityKind::Player,
+                    position: Some(member_position),
+                    health: Some((health, 100)),
+                    hostile,
+                    ..Default::default()
+                },
+            );
+        }
+        state
+    }
+
+    #[test]
+    fn restores_follow_anchor_with_stable_nearest_peer_when_leader_is_ineligible() {
+        let mut state = observed_group_with_anchors();
+        let follow =
+            |state: &AuthoritativeState| target_position(&Snapshot::from_state(state), EntityId(1));
+        assert_eq!(follow(&state), Some(position(1, 30.0, 0.0)));
+        state.entities.0.get_mut(&EntityId(2)).unwrap().mark_dead();
+        assert_eq!(follow(&state), Some(position(1, 9.0, 0.0)));
+        state.group.members.reverse();
+        assert_eq!(follow(&state), Some(position(1, 9.0, 0.0)));
+    }
+
+    #[test]
+    fn restores_follow_anchor_without_offline_hostile_or_confirmed_dead_candidates() {
+        let mut state = observed_group_with_anchors();
+        state.group.members.retain(|member| member.entity.0 >= 6);
+        assert_eq!(
+            target_position(&Snapshot::from_state(&state), EntityId(1)),
+            None,
         );
     }
 

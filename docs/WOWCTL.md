@@ -44,6 +44,25 @@ Use the evidence and freshness fields rather than assuming every field is
 known. Policy candidate traces are not available. The `why` command gives
 recorded scheduler and decision evidence, not an inferred explanation.
 
+## Inspect quest and memory evidence
+
+```sh
+wowctl --lane 7 quest search --json
+wowctl --lane 7 quest objectives --json
+wowctl --lane 7 quest blockers --json
+wowctl --lane 7 memory inspect --json
+wowctl --offline --lane 7 --run RUN_ID quest search --json
+```
+
+These views read the selected lane and run's worker snapshot. Quest
+objectives are server-observed active quest progress. Search and blocker
+details appear only when the worker publishes them. Inspecting memory
+returns only session-scoped counts of remembered trainers and bankers.
+It never reads or changes a persistent memory store. Use `evidence` to distinguish `recorded` (which can have
+an empty array) from `not_recorded` (`data: null`). A missing snapshot or
+a different run is an error, not empty evidence. Offline evidence is
+reported as stale and cannot confirm current state.
+
 ## Read, follow, and wait
 
 ```sh

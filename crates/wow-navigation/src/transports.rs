@@ -169,6 +169,29 @@ impl ValidatedTransportRoutes {
         None
     }
 
+    /// Estimate a short maintenance detour through at most two validated
+    /// transport legs. The walking cost is a straight-line lower bound;
+    /// the movement controller still validates actual ground paths.
+    pub fn short_detour_cost(
+        &self,
+        start: WorldPosition,
+        destination: WorldPosition,
+        walking_budget: f32,
+    ) -> Option<(usize, f32)> {
+        let legs = self.route_for_maps(start.map, destination.map)?;
+        if legs.len() > 2 || !walking_budget.is_finite() || walking_budget < 0. {
+            return None;
+        }
+        let mut previous = start;
+        let mut walking = 0.;
+        for (_, leg) in &legs {
+            walking += wow_domain::distance::Yards::between(previous.point, leg.boarding.point)?.0;
+            previous = leg.exit;
+        }
+        walking += wow_domain::distance::Yards::between(previous.point, destination.point)?.0;
+        (walking <= walking_budget).then_some((legs.len(), walking))
+    }
+
     pub fn legs_for_maps(
         &self,
         from_map: u32,
@@ -206,5 +229,61 @@ impl ValidatedTransportRoutes {
 
     pub fn len(&self) -> usize {
         self.legs.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wow_domain::Vec3;
+
+    fn position(map: u32, x: f32) -> WorldPosition {
+        WorldPosition {
+            map,
+            point: Vec3::new(x, 0., 0.),
+            orientation: 0.,
+        }
+    }
+
+    fn add_leg(
+        routes: &mut ValidatedTransportRoutes,
+        entry: u32,
+        from: WorldPosition,
+        to: WorldPosition,
+    ) {
+        routes.legs.insert(
+            (entry, from.map, to.map),
+            AuthoredTransportLeg {
+                from_stop: from.map,
+                to_stop: to.map,
+                boarding: from,
+                exit: to,
+            },
+        );
+    }
+
+    #[test]
+    fn validated_routes_find_bounded_cross_map_trainer_paths() {
+        let mut routes = ValidatedTransportRoutes::default();
+        add_leg(&mut routes, 10, position(1, 5.), position(2, 10.));
+        add_leg(&mut routes, 20, position(2, 14.), position(3, 100.));
+        add_leg(&mut routes, 30, position(3, 102.), position(4, 200.));
+        let start = position(1, 0.);
+        let trainer = position(3, 104.);
+        let route = routes.route_for_maps(1, 3).expect("two-leg route");
+        assert_eq!(
+            route.iter().map(|(entry, _)| *entry).collect::<Vec<_>>(),
+            [10, 20]
+        );
+        assert_eq!(
+            routes.short_detour_cost(start, trainer, 30.),
+            Some((2, 13.))
+        );
+        assert_eq!(routes.short_detour_cost(start, trainer, 12.), None);
+        assert_eq!(
+            routes.short_detour_cost(start, position(4, 201.), 30.),
+            None
+        );
+        assert_eq!(routes.short_detour_cost(trainer, start, 30.), None);
     }
 }

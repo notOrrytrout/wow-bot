@@ -15,6 +15,8 @@ pub struct Encounter {
     pub decision: &'static str,
     pub reason: &'static str,
     pub escape_routes: Vec<Vec3>,
+    #[serde(skip)]
+    pub escape_danger: Vec<Vec3>,
 }
 #[derive(Debug, Serialize)]
 pub struct Threat {
@@ -25,6 +27,12 @@ pub struct Threat {
     pub distance: Option<f32>,
     pub position: Option<Vec3>,
 }
+/// Test an already planned route against the same nearby hostile observations
+/// used to select escape destinations.
+pub fn escape_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> bool {
+    crate::risk::routing::route_avoids_threats(start, points, danger, 18., 3.)
+}
+
 impl Encounter {
     /// Compare equal travel distances so a nearly finished escape does not
     /// continually restart just because the next endpoint is farther away.
@@ -78,10 +86,8 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
         reason: "no_attackers",
         ..Default::default()
     };
-    let origin = state
-        .control
-        .active_position(state.position.player)
-        .map(|p| p.point);
+    let position = state.control.active_position(state.position.player);
+    let origin = position.map(|p| p.point);
     let mut power = 0.;
     let mut danger = Vec::new();
     for id in super::engagement::attackers(s) {
@@ -103,17 +109,20 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
         } else {
             "group"
         };
-        let distance = origin.zip(e.position).map(|(p, q)| p.distance(q.point));
+        let position_on_map = position.zip(e.position).and_then(|(player, unit)| {
+            (player.map == unit.map && unit.point.is_finite()).then_some(unit.point)
+        });
+        let distance = origin.zip(position_on_map).map(|(p, q)| p.distance(q));
         out.attackers.push(Threat {
             id,
             entry: e.entry,
             target,
             victim,
             distance,
-            position: e.position.map(|p| p.point),
+            position: position_on_map,
         });
-        if let Some(pos) = e.position {
-            danger.push(pos.point);
+        if let Some(pos) = position_on_map {
+            danger.push(pos);
         }
         let enemy = e.level.map_or(level, |n| n as f32);
         let pressure = (1. + (enemy - level) * 0.12).clamp(0.25, 3.);
@@ -129,6 +138,28 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
     if count == 0 {
         return out;
     }
+    let bystanders: Vec<_> = state
+        .entities
+        .0
+        .values()
+        .filter(|e| {
+            e.kind == EntityKind::Unit
+                && !e.is_dead()
+                && (e.hostile
+                    || recent_enemies.contains(&e.entry)
+                    || out
+                        .attackers
+                        .iter()
+                        .any(|a| a.entry != 0 && a.entry == e.entry))
+                && !out.attackers.iter().any(|a| a.id == e.id)
+        })
+        .filter_map(|e| {
+            e.position
+                .filter(|p| p.point.is_finite() && Some(p.map) == position.map(|q| q.map))
+                .map(|p| p.point)
+        })
+        .collect();
+    out.escape_danger = danger.iter().chain(&bystanders).copied().collect();
     let hp = health.unwrap_or(0.5);
     out.ratio = power * (if ranged { 1.15 } else { 1. })
         / (level * (0.6 + 0.4 * hp) * (0.75 + 0.25 * mana.unwrap_or(1.))).max(1.);
@@ -164,27 +195,6 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
     };
     out.decision = "flee";
     out.reason = reason;
-    let bystanders: Vec<_> = state
-        .entities
-        .0
-        .values()
-        .filter(|e| {
-            e.kind == EntityKind::Unit
-                && !e.is_dead()
-                && (e.hostile
-                    || recent_enemies.contains(&e.entry)
-                    || out
-                        .attackers
-                        .iter()
-                        .any(|a| a.entry != 0 && a.entry == e.entry))
-                && !out.attackers.iter().any(|a| a.id == e.id)
-        })
-        .filter_map(|e| {
-            e.position
-                .filter(|p| Some(p.map) == state.position.player.map(|q| q.map))
-                .map(|p| p.point)
-        })
-        .collect();
     let score = |p: Vec3| {
         danger
             .iter()
@@ -204,15 +214,13 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
                 .copied()
                 .filter(|q| {
                     q.distance(start) > 18.
-                        && (1..=4).any(|i| {
-                            start.step_towards(end, i as f32 * radius / 4.).distance(*q) < 18.
-                        })
+                        && crate::risk::routing::segment_distance(*q, start, end)
+                            .is_some_and(|d| d < 18.)
                 })
                 .count();
-            // Prefer clear paths. In a pack, keep exits that still reduce total danger.
-            if exposed == 0 || out.player >= 2 {
-                routes.push((exposed, score(end), end));
-            }
+            // Direct exposure only ranks endpoints; an actual path can go
+            // around the threat. Validate the planned segments before use.
+            routes.push((exposed, score(end), end));
         }
     }
     routes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
@@ -223,6 +231,33 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_routes_to_the_same_endpoint_can_have_different_exposure() {
+        let start = Vec3::new(0., 0., 0.);
+        let end = Vec3::new(40., 0., 0.);
+        let danger = [Vec3::new(20., 0., 0.)];
+        assert!(!escape_route_is_safe(start, &[end], &danger));
+        assert!(escape_route_is_safe(
+            start,
+            &[Vec3::new(0., 24., 0.), Vec3::new(40., 24., 0.), end],
+            &danger
+        ));
+    }
+
+    #[test]
+    fn escape_does_not_reapproach_the_enemies_it_is_leaving() {
+        let start = Vec3::new(0., 0., 0.);
+        let end = Vec3::new(-20., 0., 0.);
+        let danger = [Vec3::new(12., 0., 0.)];
+        assert!(!escape_route_is_safe(
+            start,
+            &[Vec3::new(9., 0., 0.), end],
+            &danger
+        ));
+        assert!(escape_route_is_safe(start, &[end], &danger));
+    }
+
     use wow_state::{AuthoritativeState, entities::EntityState};
     fn pack(n: u64, level: u32) -> Snapshot {
         let mut s = AuthoritativeState::default();
