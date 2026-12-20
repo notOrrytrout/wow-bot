@@ -148,3 +148,7 @@ See [grounded movement, tactical, escort and worker verification](LEGACY_RESTORA
 ## Follow-up source and plan cross-check
 
 A [follow-up plan audit](LEGACY_RESTORATION_PLAN_AUDIT.md) at published `45c2f51` reconciles this inventory with both plans and identifies additional implementable gaps.
+
+## Combat follow-up
+
+See [combat recovery regression evidence](COMBAT_RECOVERY_REGRESSION.md) for prompt threat handoff, PvE interrupt scheduling, pet-targeted caster moves, and safe Warlock companion recovery. Coordinated group interrupts and active-pet recall remain outside this fix.
