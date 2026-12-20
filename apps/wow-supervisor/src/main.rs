@@ -126,6 +126,7 @@ struct Args {
     config: Option<PathBuf>,
     worker_bin: Option<PathBuf>,
     data_root: Option<PathBuf>,
+    attended_only: bool,
     #[cfg(unix)]
     enable_debug_actions: bool,
 }
@@ -133,6 +134,7 @@ fn args() -> Result<Args> {
     let mut config = None;
     let mut worker_bin = None;
     let mut data_root = None;
+    let mut attended_only = false;
     #[cfg(unix)]
     let mut enable_debug_actions = false;
     let mut it = env::args().skip(1);
@@ -153,6 +155,7 @@ fn args() -> Result<Args> {
                     it.next().context("--data-root requires a path")?,
                 ))
             }
+            "--attended-only" => attended_only = true,
             #[cfg(unix)]
             "--enable-debug-actions" => enable_debug_actions = true,
             "--help" | "-h" => {
@@ -163,6 +166,7 @@ fn args() -> Result<Args> {
                 println!(
                     "--enable-debug-actions allows typed commands on the local operator socket"
                 );
+                println!("--attended-only waits for a normal client login; no automatic bot login");
                 println!("default config and writable bot data are stored in <repo>/wow-bot-data");
                 println!("set WOW_BOT_HOME to override the repo-local bot-owned data directory");
                 std::process::exit(0);
@@ -174,6 +178,7 @@ fn args() -> Result<Args> {
         config,
         worker_bin,
         data_root,
+        attended_only,
         #[cfg(unix)]
         enable_debug_actions,
     })
@@ -382,6 +387,7 @@ async fn main() -> Result<()> {
     .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
     .ok();
     let proxy = ProxyRuntimeConfig {
+        attended_only: args.attended_only,
         auth_bind: config.proxy.auth_bind.clone(),
         world_bind: config.proxy.world_bind.clone(),
         transparent_world_bind: config.proxy.transparent_world_bind.clone(),

@@ -204,7 +204,10 @@ evidence of movement or a Hearthstone cast on a live realm.
 
 The supervisor must be started with `--enable-debug-actions`. This flag
 does not log in a worker or give it new gameplay permissions. It exposes
-one typed operator request through the existing private socket. The worker
+one typed operator request through the existing private socket. To wait
+for a normal client login instead of starting automatic bot sessions,
+also pass `--attended-only` to the supervisor. This leaves login and
+realm protection checks unchanged. The worker
 still requires an authorized in-world session and bot ownership. The CLI
 pins the request to a fresh run and worker snapshot. The worker rejects
 a paused lane, human control, or an existing cast it cannot safely interrupt.

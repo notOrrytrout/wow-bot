@@ -212,6 +212,8 @@ mod auth_registry_tests {
 
 #[derive(Clone, Debug)]
 pub struct ProxyRuntimeConfig {
+    /// Start listeners, but never spawn an autonomous session manager.
+    pub attended_only: bool,
     pub auth_bind: String,
     pub world_bind: String,
     pub transparent_world_bind: String,
@@ -847,6 +849,19 @@ struct SharedRuntime {
     action_logs: ActionLogManager,
 }
 
+fn should_start_headless(attended_only: bool, worker: Option<WorkerGeneration>) -> bool {
+    !attended_only && worker.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn attended_only_never_selects_a_headless_worker() {
+    assert!(!should_start_headless(true, Some(WorkerGeneration(1))));
+    assert!(!should_start_headless(true, None));
+    assert!(should_start_headless(false, Some(WorkerGeneration(1))));
+    assert!(!should_start_headless(false, None));
+}
+
 pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<()> {
     let diagnostic_files = lanes.iter().flat_map(|lane| {
         DiagnosticStream::PROXY.into_iter().map(|stream| {
@@ -987,12 +1002,15 @@ pub async fn run(config: ProxyRuntimeConfig, lanes: Vec<ManagedLane>) -> Result<
         diagnostics.flush();
         return Err(error);
     }
-    tracing::info!("all proxy listeners are ready");
+    tracing::info!(
+        attended_only = shared.config.attended_only,
+        "all proxy listeners are ready"
+    );
     let mut headless_tasks = Vec::new();
     for account in shared
         .accounts
         .values()
-        .filter(|account| account.config.worker.is_some())
+        .filter(|account| should_start_headless(shared.config.attended_only, account.config.worker))
         .cloned()
     {
         let shared_for_headless = shared.clone();
