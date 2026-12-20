@@ -1793,6 +1793,11 @@ impl LaneEngine {
         }
         let life_status = self.player_life_status();
         if self.last_logged_player_life_status != Some(life_status) {
+            if life_status == PlayerLifeStatus::Dead
+                && self.last_logged_player_life_status == Some(PlayerLifeStatus::Alive)
+            {
+                self.safety.record_death(&self.state.authoritative);
+            }
             self.safety
                 .transition(life_status, self.last_logged_player_life_status);
             self.diagnostic(
@@ -4607,6 +4612,12 @@ impl LaneEngine {
             return true;
         }
         if let Some(active) = self.pending_movement.as_ref() {
+            if !active.purpose.recovery() && self.collection_work_no_longer_needed(&active.work.key)
+            {
+                self.stop_active_movement_for_handoff("collection satisfied or no longer active")
+                    .await;
+                return true;
+            }
             let life = self.player_life_status();
             let stale = if active.purpose == MovementPurpose::CorpseRun {
                 life != PlayerLifeStatus::Ghost
@@ -4645,6 +4656,11 @@ impl LaneEngine {
             return true;
         };
         if movement.purpose == MovementPurpose::LocalExploration {
+            if self.state.authoritative.transport.attached == Some(true) {
+                return self
+                    .abandon_transport(&movement, "local exploration cannot use a transport".into())
+                    .await;
+            }
             let reason = if !wow_policy::combat::engagement::attackers(&Snapshot::from_state(
                 &self.state.authoritative,
             ))
@@ -4691,7 +4707,10 @@ impl LaneEngine {
                 tracing::info!(lane=?self.state.lane, ?target, destination=?refreshed_destination, "refreshed corpse approach from current target position");
             }
         }
-        if player.map != movement.destination.map || movement.transport.is_some() {
+        let local_passenger = player.map == movement.destination.map
+            && self.state.authoritative.transport.attached == Some(true);
+        if player.map != movement.destination.map || movement.transport.is_some() || local_passenger
+        {
             if movement.started_at.elapsed() >= TRANSPORT_LEG_TIMEOUT {
                 return self
                     .abandon_transport(&movement, "transport leg exceeded its time budget".into())
@@ -4699,29 +4718,61 @@ impl LaneEngine {
             }
             let Some(routes) = self.transport_routes.as_ref() else {
                 return self.abandon_transport(&movement, format!(
-                    "travel goal is on map {} while the player is on map {}; no validated transport catalog is available",
-                    movement.destination.map, player.map
+                    "transport travel from map {} to map {} has no validated transport catalog",
+                    player.map, movement.destination.map
                 )).await;
             };
             if movement.transport.is_none() {
-                let selected_leg = routes
-                    .route_for_maps(player.map, movement.destination.map)
-                    .and_then(|route| route.into_iter().next());
-                let Some((entry, leg)) = selected_leg else {
-                    return self.abandon_transport(&movement, format!(
-                        "no visible transport and no validated leg route connects map {} to map {}",
-                        player.map, movement.destination.map
-                    )).await;
+                let state = &self.state.authoritative;
+                let attached = state
+                    .transport
+                    .transport
+                    .filter(|&id| {
+                        state.control.mover.is_none()
+                            && state.transport.has_authoritative_attachment(id)
+                    })
+                    .and_then(|id| {
+                        let entity = state.entities.0.get(&id)?;
+                        (entity.kind == wow_state::entities::EntityKind::GameObject)
+                            .then_some((id, entity.entry))
+                    });
+                let selected_leg = if local_passenger {
+                    attached.and_then(|(_, entry)| {
+                        routes
+                            .same_map_exit(entry, movement.destination)
+                            .cloned()
+                            .map(|leg| (entry, leg))
+                    })
+                } else {
+                    routes
+                        .route_for_maps(player.map, movement.destination.map)
+                        .and_then(|route| route.into_iter().next())
                 };
-                let transport = nearest_visible_gameobject(
-                    &self.state.authoritative.entities.0,
-                    entry,
-                    player.map,
-                    player.point,
-                )
-                // A runtime transport object may enter visibility only near
-                // the authored terminal. Approach the grounded stop first.
-                .unwrap_or(EntityId(0));
+                let Some((entry, leg)) = selected_leg else {
+                    let reason = if local_passenger {
+                        "no unique authored exit for the observed same-map passenger; not issuing ground movement".to_owned()
+                    } else {
+                        format!(
+                            "no visible transport and no validated leg route connects map {} to map {}",
+                            player.map, movement.destination.map
+                        )
+                    };
+                    return self.abandon_transport(&movement, reason).await;
+                };
+                let transport = attached
+                    .filter(|(_, attached_entry)| *attached_entry == entry)
+                    .map(|(id, _)| id)
+                    .or_else(|| {
+                        nearest_visible_gameobject(
+                            &state.entities.0,
+                            entry,
+                            player.map,
+                            player.point,
+                        )
+                    })
+                    // A runtime transport object may enter visibility only near
+                    // the authored terminal. Approach the grounded stop first.
+                    .unwrap_or(EntityId(0));
                 movement.transport = Some((
                     crate::movement::transport::TransportTraversal {
                         transport,
@@ -4790,6 +4841,19 @@ impl LaneEngine {
                 Some(player),
                 &self.state.authoritative.transport,
             );
+            if progress.phase != step.progress.phase {
+                self.diagnostic(
+                    DiagnosticStream::Navigation,
+                    "transport_phase_changed",
+                    serde_json::json!({
+                        "movement_id":movement.runtime.id.0,
+                        "from":format!("{:?}", progress.phase),
+                        "to":format!("{:?}", step.progress.phase),
+                        "map":player.map,
+                        "destination_map":movement.destination.map,
+                    }),
+                );
+            }
             movement.transport = Some((traversal, step.progress));
             use crate::movement::transport::TransportAction;
             match step.action {
@@ -6355,6 +6419,12 @@ impl LaneEngine {
                 true
             }
             ObjectiveResolution::NoSupportedObjective => {
+                // Let another actionable quest run while this one waits for
+                // journal progress or evidence about an unsupported objective.
+                self.search_retry_after.insert(
+                    (quest, usize::MAX, 0),
+                    Instant::now() + QUEST_SEARCH_RETRY_DELAY,
+                );
                 self.waiting(format!("quest {quest} has no remaining supported objective in the authoritative definition"));
                 true
             }
@@ -6721,6 +6791,29 @@ impl LaneEngine {
             .unwrap_or_default()
     }
 
+    fn collection_work_no_longer_needed(&self, work: &QuestWorkKey) -> bool {
+        let QuestWorkKey::CollectItem { quest, item } = *work else {
+            return false;
+        };
+        let quests = &self.state.authoritative.quests;
+        let Some(progress) = quests.active.get(&quest) else {
+            return true;
+        };
+        progress.complete
+            || quests
+                .definitions
+                .get(&quest)
+                .and_then(|definition| {
+                    definition
+                        .items
+                        .iter()
+                        .filter(|objective| objective.item == item)
+                        .map(|objective| objective.required)
+                        .max()
+                })
+                .is_some_and(|required| self.quest_item_count(item) >= required)
+    }
+
     fn quest_item_count(&self, item: u32) -> u32 {
         self.state.authoritative.inventory.count(item)
     }
@@ -6854,6 +6947,19 @@ impl LaneEngine {
         };
         match pending {
             PendingQuestAction::CorpseLootDelay { target, arrived_at } => {
+                if self
+                    .post_combat_loot
+                    .as_ref()
+                    .is_none_or(|(queued, _, _)| *queued != target)
+                    && self
+                        .current_work
+                        .as_ref()
+                        .is_some_and(|work| self.collection_work_no_longer_needed(&work.key))
+                {
+                    self.pending_quest_action = None;
+                    self.corpses_ready_to_loot.remove(&target);
+                    return false;
+                }
                 if self.state.authoritative.inventory.current_loot == Some(target)
                     && matches!(
                         self.state.authoritative.inventory.current_loot_owner,
@@ -7381,6 +7487,9 @@ impl LaneEngine {
         command: GameplayCommand,
         work: &QuestWorkKey,
     ) -> bool {
+        if self.collection_work_no_longer_needed(work) {
+            return true;
+        }
         let pending = match command.clone() {
             GameplayCommand::Attack(target) => {
                 Some(self.combat_pending(target, Duration::from_secs(12)))
@@ -7492,6 +7601,24 @@ impl LaneEngine {
             }
         }
 
+        if let Some(work) = self.current_work.as_ref()
+            && let QuestWorkKey::CollectItem { quest, item } = work.key
+            && self.collection_work_no_longer_needed(&work.key)
+            && match &pending {
+                PendingQuestAction::Loot {
+                    item: pending_item, ..
+                } => *pending_item == item,
+                PendingQuestAction::QuestObjectUse {
+                    quest: pending_quest,
+                    item: Some(pending_item),
+                    ..
+                } => *pending_quest == quest && *pending_item == item,
+                _ => false,
+            }
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         if let (GameplayCommand::Loot(target), PendingQuestAction::CorpseLoot { .. }) =
             (&command, &pending)
         {
@@ -11191,6 +11318,152 @@ mod tests {
         assert!(!engine.looted_corpses.contains(&target));
     }
 
+    fn collection_threshold_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, WorldPosition)
+    {
+        let mut state = wow_state::AuthoritativeState::default();
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(50., 100., 10.),
+            orientation: 0.,
+        };
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(position);
+        state
+            .quests
+            .active
+            .insert(218, wow_state::quests::QuestProgress::default());
+        state.quests.definitions.insert(
+            218,
+            wow_state::quests::QuestDefinition {
+                quest: 218,
+                title: "Collection fixture".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![wow_state::quests::QuestItemObjective {
+                    item: 750,
+                    required: 3,
+                }],
+            },
+        );
+        state.entities.0.insert(
+            EntityId(78),
+            wow_state::entities::EntityState {
+                id: EntityId(78),
+                kind: wow_state::entities::EntityKind::Unit,
+                position: Some(position),
+                health: Some((0, 100)),
+                ..Default::default()
+            },
+        );
+        state.inventory.items.insert(750, 2);
+        let (engine, rx) = test_engine(Mission::quest(MissionId(1)), state);
+        (engine, rx, position)
+    }
+
+    #[tokio::test]
+    async fn collection_count_reaching_target_cancels_queued_acquisition_before_dispatch() {
+        let (mut engine, mut proxy, position) = collection_threshold_fixture();
+        let work = engine.set_work(QuestWorkKey::CollectItem {
+            quest: 218,
+            item: 750,
+        });
+        engine.queue_world_movement(
+            position,
+            3.,
+            Some(GameplayCommand::Loot(EntityId(78))),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::InventoryCount {
+                        item: 750,
+                        count: 3
+                    }
+                ))
+                .await
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            engine.pending_quest_action.is_none(),
+            "already satisfied collection must not resume corpse acquisition"
+        );
+        while let Ok(message) = proxy.try_recv() {
+            if let WorkerToProxy::Action(action) = message {
+                assert!(matches!(action.command(), GameplayCommand::StopMovement));
+            }
+        }
+        let work = QuestWorkKey::CollectItem {
+            quest: 218,
+            item: 750,
+        };
+        assert!(
+            engine
+                .dispatch_resumed_quest_action(GameplayCommand::Loot(EntityId(78)), &work)
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "a stale resumed collection must not dispatch"
+        );
+        assert!(!engine.state.authoritative.quests.active[&218].complete);
+        assert_eq!(engine.ready_quest_turn_in(), None);
+    }
+
+    #[tokio::test]
+    async fn removed_quest_does_not_resume_stale_item_acquisition() {
+        let (mut engine, mut proxy, _) = collection_threshold_fixture();
+        let work = QuestWorkKey::CollectItem {
+            quest: 218,
+            item: 750,
+        };
+        engine.set_work(work.clone());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestRemoved { quest: 218 }
+                ))
+                .await
+        );
+        assert!(!engine.state.authoritative.quests.active.contains_key(&218));
+        assert!(
+            engine
+                .dispatch_resumed_quest_action(GameplayCommand::Loot(EntityId(78)), &work)
+                .await
+        );
+        assert!(
+            engine.pending_quest_action.is_none(),
+            "an inactive quest cannot arm corpse loot"
+        );
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn satisfied_or_unsupported_focused_quest_yields_to_other_available_work() {
+        let (mut engine, _, _) = collection_threshold_fixture();
+        engine.state.authoritative.inventory.items.insert(750, 3);
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(500, Default::default());
+        engine.set_work(QuestWorkKey::CollectItem {
+            quest: 218,
+            item: 750,
+        });
+        assert_eq!(engine.next_incomplete_quest(), Some(218));
+        assert!(engine.tick_incomplete_quest(218).await);
+        assert_eq!(engine.next_incomplete_quest(), Some(500));
+        assert!(!engine.state.authoritative.quests.active[&218].complete);
+    }
+
     #[test]
     fn quest_loot_does_not_count_a_disappeared_corpse_as_item_progress() {
         let mut authoritative = wow_state::AuthoritativeState::default();
@@ -11710,6 +11983,23 @@ mod tests {
     async fn quest_voluntary_pull_rechecks_pack_risk_on_resume() {
         let target = EntityId(9);
         let (mut engine, mut proxy) = voluntary_pull_fixture();
+        let quests = &mut engine.state.authoritative.quests;
+        quests.active.insert(1, Default::default());
+        quests.definitions.insert(
+            1,
+            wow_state::quests::QuestDefinition {
+                quest: 1,
+                title: "Grounded pull fixture".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![wow_state::quests::QuestItemObjective {
+                    item: 2,
+                    required: 1,
+                }],
+            },
+        );
         let work = QuestWorkKey::CollectItem { quest: 1, item: 2 };
         let command = GameplayCommand::Attack(target);
         assert!(
@@ -12961,6 +13251,119 @@ mod tests {
         assert!(corpse_reclaim_is_safe(&entities, EntityId(1), corpse));
     }
 
+    fn death_risk_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, WorldPosition) {
+        use wow_state::entities::{EntityKind, EntityState};
+
+        let position = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(position);
+        for (id, kind, target, entry) in [
+            (EntityId(1), EntityKind::Player, None, 0),
+            (EntityId(2), EntityKind::Unit, Some(EntityId(1)), 587),
+        ] {
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    entry,
+                    kind,
+                    target,
+                    position: Some(position),
+                    health: Some((10, 10)),
+                    ..Default::default()
+                },
+            );
+        }
+        let (mut engine, proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.last_logged_player_life_status = Some(PlayerLifeStatus::Alive);
+        (engine, proxy, position)
+    }
+
+    #[tokio::test]
+    async fn death_risk_reclaim_does_not_leak_to_remote_spawns_of_the_same_entry() {
+        let (mut engine, _proxy, death) = death_risk_fixture();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        engine.tick_safety(&snapshot).await;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .mark_dead();
+        engine.tick_mission().await;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .target = None;
+
+        assert!(!engine.safe_reclaim_position(EntityId(1), death, death));
+        for nearby in [
+            WorldPosition {
+                point: Vec3::new(100.0, 0.0, 0.0),
+                ..death
+            },
+            WorldPosition {
+                point: Vec3::new(0.0, 0.0, 25.0),
+                ..death
+            },
+            WorldPosition { map: 2, ..death },
+        ] {
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&EntityId(2))
+                .unwrap()
+                .position = Some(nearby);
+            assert!(engine.safe_reclaim_position(EntityId(1), nearby, nearby));
+        }
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .position = Some(death);
+        engine.reset_session_work();
+        assert!(engine.safe_reclaim_position(EntityId(1), death, death));
+    }
+
+    #[tokio::test]
+    async fn death_risk_reclaim_uses_current_direct_attacker_even_without_a_prior_assessment() {
+        let (mut engine, _proxy, death) = death_risk_fixture();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .mark_dead();
+        engine.tick_mission().await;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .target = None;
+        assert!(!engine.safe_reclaim_position(EntityId(1), death, death));
+    }
+
     #[test]
     fn corpse_reclaim_attempts_are_bounded_and_reset_on_resurrection() {
         let (mut engine, _) = test_engine(
@@ -13224,6 +13627,52 @@ mod tests {
         );
         assert!(engine.pending_movement.is_none());
         assert!(engine.current_work.is_none());
+    }
+
+    #[tokio::test]
+    async fn attached_same_map_passenger_without_a_validated_exit_does_not_walk() {
+        let pos = WorldPosition {
+            map: 1,
+            point: Vec3::new(0., 0., 10.),
+            orientation: 0.,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(pos);
+        state.transport = wow_state::transport::TransportState {
+            attached: Some(true),
+            transport: Some(EntityId(7)),
+            relative_position: Some(Vec3::default()),
+            relative_orientation: Some(0.),
+            ..Default::default()
+        };
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let destination = WorldPosition {
+            point: Vec3::new(4., 0., 25.),
+            ..pos
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            1.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "missing authored exit must not enter the ground path"
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not issue movement or stop an attached passenger"
+        );
     }
 
     #[test]

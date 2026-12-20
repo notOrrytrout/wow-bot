@@ -37,6 +37,83 @@ fn nearby_escape_exit(a: WorldPosition, b: WorldPosition) -> bool {
         && (a.point.z - b.point.z).abs() <= 5.
 }
 
+// Local, session-only avoidance evidence; never persisted or logged.
+const DEATH_RISK_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_DEATH_RISKS: usize = 32;
+const DEATH_RISK_RADIUS: f32 = 24.;
+const DEATH_RISK_FLOOR_YARDS: f32 = 8.;
+
+struct DeathRisk {
+    entry: u32,
+    position: WorldPosition,
+    expires: Instant,
+}
+
+impl DeathRisk {
+    fn matches(&self, entry: u32, position: WorldPosition) -> bool {
+        self.entry == entry
+            && self.position.map == position.map
+            && position.point.is_finite()
+            && (self.position.point.x - position.point.x)
+                .hypot(self.position.point.y - position.point.y)
+                <= DEATH_RISK_RADIUS
+            && (self.position.point.z - position.point.z).abs() <= DEATH_RISK_FLOOR_YARDS
+    }
+}
+
+#[derive(Default)]
+struct DeathRisks {
+    owner: Option<EntityId>,
+    recent: Vec<DeathRisk>,
+}
+
+impl DeathRisks {
+    fn record(&mut self, owner: EntityId, entry: u32, position: WorldPosition, now: Instant) {
+        if entry == 0 || !position.point.is_finite() {
+            return;
+        }
+        if self.owner != Some(owner) {
+            self.recent.clear();
+            self.owner = Some(owner);
+        }
+        self.recent.retain(|risk| now < risk.expires);
+        let position = if let Some(index) = self
+            .recent
+            .iter()
+            .position(|risk| risk.matches(entry, position))
+        {
+            // Refresh a repeated death in this area without letting it drift.
+            self.recent.remove(index).position
+        } else {
+            position
+        };
+        if self.recent.len() >= MAX_DEATH_RISKS {
+            self.recent.remove(0);
+        }
+        self.recent.push(DeathRisk {
+            entry,
+            position,
+            expires: now + DEATH_RISK_TTL,
+        });
+    }
+
+    fn matches(
+        &self,
+        owner: Option<EntityId>,
+        entry: u32,
+        position: Option<WorldPosition>,
+        now: Instant,
+    ) -> bool {
+        owner.is_some()
+            && self.owner == owner
+            && position.is_some_and(|position| {
+                self.recent
+                    .iter()
+                    .any(|risk| now < risk.expires && risk.matches(entry, position))
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
@@ -50,7 +127,7 @@ pub(super) struct Safety {
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
     escape_failures: EscapeFailures,
-    recent: Vec<u32>,
+    death_risks: DeathRisks,
     mode: &'static str,
     last_event: Option<(&'static str, Option<EntityId>, usize, usize)>,
 }
@@ -84,6 +161,33 @@ impl MovementPurpose {
 }
 
 impl Safety {
+    pub(super) fn record_death(&mut self, state: &wow_state::AuthoritativeState) {
+        let Some((player, at)) = state
+            .session
+            .character_guid
+            .map(EntityId)
+            .zip(state.position.player)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        for enemy in state.entities.0.values().filter(|enemy| {
+            enemy.id != player
+                && enemy.kind == wow_state::entities::EntityKind::Unit
+                && !enemy.is_dead()
+                && enemy.target == Some(player)
+        }) {
+            if let Some(position) = enemy.position
+                && position.map == at.map
+                && (position.point.z - at.point.z).abs() <= DEATH_RISK_FLOOR_YARDS
+                && Yards::between(at.point, position.point)
+                    .is_some_and(|distance| distance.0 <= 40.)
+            {
+                self.death_risks.record(player, enemy.entry, position, now);
+            }
+        }
+    }
+
     pub(super) fn transition(
         &mut self,
         status: PlayerLifeStatus,
@@ -93,13 +197,6 @@ impl Safety {
         match status {
             PlayerLifeStatus::Dead | PlayerLifeStatus::Ghost => {
                 if !previous.is_some_and(PlayerLifeStatus::requires_recovery) {
-                    self.recent = self
-                        .encounter
-                        .attackers
-                        .iter()
-                        .map(|a| a.entry)
-                        .filter(|&entry| entry != 0)
-                        .collect();
                     self.encounter = Encounter::default();
                     self.escape_failures = EscapeFailures::default();
                     self.release = Retry::default();
@@ -215,12 +312,20 @@ impl LaneEngine {
         corpse: WorldPosition,
     ) -> bool {
         let entities = &self.state.authoritative.entities.0;
+        let now = Instant::now();
         position.map == corpse.map
             && position.point.distance(corpse.point) <= self.safety.reclaim_radius()
             && corpse_reclaim_is_safe(entities, player, position)
             && !entities.values().any(|e| {
                 !e.is_dead()
-                    && (e.target == Some(player) || self.safety.recent.contains(&e.entry))
+                    && (e.target == Some(player)
+                        || (e.kind == wow_state::entities::EntityKind::Unit
+                            && self.safety.death_risks.matches(
+                                Some(player),
+                                e.entry,
+                                e.position,
+                                now,
+                            )))
                     && e.position.is_some_and(|p| {
                         p.map == position.map
                             && p.point.distance(position.point) < CORPSE_HOSTILE_CLEARANCE_YARDS
@@ -267,10 +372,16 @@ impl LaneEngine {
     pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> bool {
         let now = Instant::now();
         let protected = self.safety.protection.is_some_and(|t| now < t);
-        if !protected {
-            self.safety.recent.clear();
-        }
-        let mut encounter = assess(snapshot, &self.safety.recent, protected);
+        let player = snapshot.state.session.character_guid.map(EntityId);
+        let mut encounter = assess(
+            snapshot,
+            |entry, position| {
+                self.safety
+                    .death_risks
+                    .matches(player, entry, position, now)
+            },
+            protected,
+        );
         if let Some(position) = snapshot
             .state
             .control
@@ -374,6 +485,37 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_death_risk_expires_and_remains_scoped_to_character_and_area() {
+        let mut risks = DeathRisks::default();
+        let now = Instant::now();
+        let owner = EntityId(1);
+        let position = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        risks.record(owner, 587, position, now);
+        let shifted = WorldPosition {
+            point: Vec3::new(20., 0., 0.),
+            ..position
+        };
+        let repeated = now + Duration::from_secs(60);
+        risks.record(owner, 587, shifted, repeated);
+        assert_eq!(risks.recent.len(), 1);
+        assert_eq!(risks.recent[0].position, position);
+        let active = now + DEATH_RISK_TTL;
+        assert!(risks.matches(Some(owner), 587, Some(position), active));
+        assert!(!risks.matches(Some(EntityId(2)), 587, Some(position), active));
+        assert!(!risks.matches(Some(owner), 588, Some(position), active));
+        assert!(!risks.matches(Some(owner), 587, None, active));
+        assert!(!risks.matches(Some(owner), 587, Some(position), repeated + DEATH_RISK_TTL));
+        for entry in 1..=MAX_DEATH_RISKS as u32 {
+            risks.record(owner, entry, position, repeated);
+        }
+        assert_eq!(risks.recent.len(), MAX_DEATH_RISKS);
+        assert!(!risks.matches(Some(owner), 587, Some(position), repeated));
+    }
+
     #[test]
     fn failed_escape_exit_cooldowns_are_local_timed_and_bounded() {
         let mut failures = EscapeFailures::default();

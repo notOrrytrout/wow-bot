@@ -847,4 +847,36 @@ mod tests {
             NegativeRouteKey::new(8, start, first)
         );
     }
+
+    #[test]
+    fn repeated_disconnected_route_reuses_only_fresh_exact_failure_evidence() {
+        // Exercise the existing cache directly: no terrain fixture, clock
+        // sleeps, or live movement are needed to test evidence lifetime.
+        let navigation = NavigationData::new(std::env::temp_dir()).unwrap();
+        let start = DetourPoint::from_wow(1.0, 1.0, 1.0).unwrap();
+        let blocked = DetourPoint::from_wow(2.1, 3.0, 4.0).unwrap();
+        let nearby = DetourPoint::from_wow(2.2, 3.0, 4.0).unwrap();
+        let exact = NegativeRouteKey::new(7, start, blocked);
+        let different_endpoint = NegativeRouteKey::new(7, start, nearby);
+        let different_floor_graph = NegativeRouteKey::new(8, start, blocked);
+
+        navigation.record_negative_route(exact, NavigationError::Cancelled);
+        assert_eq!(navigation.cached_negative_route(exact), None);
+
+        let failure = NavigationError::Disconnected { explored: Some(5) };
+        navigation.record_negative_route(exact, failure.clone());
+        assert_eq!(navigation.cached_negative_route(exact), Some(failure));
+        assert_eq!(navigation.cached_negative_route(different_endpoint), None);
+        assert_eq!(
+            navigation.cached_negative_route(different_floor_graph),
+            None
+        );
+
+        lock_recover(&navigation.negative_routes, "navigation negative routes")
+            .front_mut()
+            .unwrap()
+            .expires_at = Instant::now();
+        assert_eq!(navigation.cached_negative_route(exact), None);
+        assert!(lock_recover(&navigation.negative_routes, "navigation negative routes").is_empty());
+    }
 }

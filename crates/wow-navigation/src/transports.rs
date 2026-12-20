@@ -202,6 +202,31 @@ impl ValidatedTransportRoutes {
         })
     }
 
+    /// Identify a unique authored destination floor for a passenger already
+    /// attached to this transport. Never infer a platform or boarding action.
+    pub fn same_map_exit(
+        &self,
+        transport_entry: u32,
+        destination: WorldPosition,
+    ) -> Option<&AuthoredTransportLeg> {
+        const FLOOR_TOLERANCE: f32 = 3.;
+        const EXIT_HORIZON: f32 = 25.;
+        let mut candidates = self
+            .legs_for_maps(destination.map, destination.map)
+            .filter_map(|(entry, leg)| {
+                (entry == transport_entry
+                    && (leg.boarding.point.z - leg.exit.point.z).abs() > FLOOR_TOLERANCE
+                    && (destination.point.z - leg.exit.point.z).abs() <= FLOOR_TOLERANCE
+                    && wow_domain::distance::Yards::between(destination.point, leg.exit.point)
+                        .is_some_and(|distance| distance.0 <= EXIT_HORIZON))
+                .then_some(leg)
+            });
+        let selected = candidates.next()?;
+        candidates
+            .all(|other| other.exit == selected.exit)
+            .then_some(selected)
+    }
+
     pub fn leg_for_maps(
         &self,
         transport_entry: u32,
@@ -260,6 +285,45 @@ mod tests {
                 exit: to,
             },
         );
+    }
+
+    #[test]
+    fn same_map_passenger_requires_a_unique_nearby_authored_exit_on_the_destination_floor() {
+        let p = |x, z| WorldPosition {
+            point: Vec3::new(x, 0., z),
+            ..position(1, x)
+        };
+        let mut routes = ValidatedTransportRoutes::default();
+        for (entry, from, to, boarding, exit) in [
+            (7, 1, 2, p(0., 0.), p(0., 25.)),
+            (7, 2, 1, p(0., 25.), p(0., 0.)),
+            (8, 1, 2, p(5., 0.), p(5., 25.)),
+        ] {
+            routes.legs.insert(
+                (entry, from, to),
+                AuthoredTransportLeg {
+                    from_stop: from,
+                    to_stop: to,
+                    boarding,
+                    exit,
+                },
+            );
+        }
+        let leg = routes.same_map_exit(7, p(12., 25.)).unwrap();
+        assert_eq!(leg.to_stop, 2);
+        assert!(routes.same_map_exit(7, p(12., 18.)).is_none());
+        assert!(routes.same_map_exit(7, p(28., 25.)).is_none());
+        assert!(routes.same_map_exit(99, p(12., 25.)).is_none());
+        routes.legs.insert(
+            (7, 3, 4),
+            AuthoredTransportLeg {
+                from_stop: 3,
+                to_stop: 4,
+                boarding: p(9., 1.),
+                exit: p(9., 25.),
+            },
+        );
+        assert!(routes.same_map_exit(7, p(12., 25.)).is_none());
     }
 
     #[test]

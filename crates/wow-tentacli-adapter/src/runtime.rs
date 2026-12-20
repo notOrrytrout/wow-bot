@@ -263,16 +263,15 @@ impl ObjectObservationRuntime {
 
     pub async fn observe(&mut self, opcode: u16, body: &[u8]) -> Result<Vec<ProtocolObservation>> {
         let mut observations = Vec::new();
-        if opcode == 0x00dd
-            && let Some((id, movement)) = motion::parse(body)
-            && self
-                .known
-                .get(&id)
-                .is_some_and(|e| e.kind == wow_state::entities::EntityKind::Unit)
-            && Some(id) != self.known_controlled_mover
-        {
-            self.motion.insert(id, movement);
-        }
+        let mut incoming_motion = (opcode == 0x00dd)
+            .then(|| motion::parse(body))
+            .flatten()
+            .filter(|(id, _)| {
+                self.known
+                    .get(id)
+                    .is_some_and(|e| e.kind == wow_state::entities::EntityKind::Unit)
+                    && Some(*id) != self.known_controlled_mover
+            });
         if opcode == SMSG_BATTLEFIELD_STATUS
             && let Some(queue) = parse_battleground_status(body)
         {
@@ -312,6 +311,10 @@ impl ObjectObservationRuntime {
             .await?
         {
             self.apply_outputs(outputs).await;
+        } else {
+            // Without a completed processor handler, do not associate the
+            // frame header with a path retained from an older object update.
+            incoming_motion = None;
         }
 
         if opcode == SMSG_TALENTS_INFO
@@ -399,10 +402,20 @@ impl ObjectObservationRuntime {
                 }
                 for object in map.values() {
                     let mut entity = object_to_entity(object, names, self.map_id);
+                    if incoming_motion
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == entity.id)
+                        && let Some((id, mut movement)) = incoming_motion.take()
+                        && !entity.is_dead()
+                        && Some(id) != controlled_mover
+                    {
+                        movement.use_decoded_path(object);
+                        self.motion.insert(id, movement);
+                    }
                     if let Some(movement) = self.motion.get_mut(&entity.id) {
                         if entity.is_dead()
                             || Some(entity.id) == controlled_mover
-                            || !movement.apply(&mut entity.position, self.map_id)
+                            || !movement.apply(&mut entity.position, self.map_id, object.into())
                         {
                             self.motion.remove(&entity.id);
                         }

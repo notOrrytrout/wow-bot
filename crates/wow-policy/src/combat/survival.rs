@@ -1,6 +1,6 @@
 //! Adapted from ref-wow-bot-old's encounter power assessment and escape search.
 use serde::Serialize;
-use wow_domain::{EntityId, Vec3};
+use wow_domain::{EntityId, Vec3, WorldPosition};
 use wow_state::{Snapshot, entities::EntityKind};
 
 #[derive(Debug, Serialize, Default)]
@@ -67,7 +67,11 @@ pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
     })
 }
 
-pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounter {
+pub fn assess(
+    s: &Snapshot,
+    is_recent_enemy: impl Fn(u32, Option<WorldPosition>) -> bool,
+    protected: bool,
+) -> Encounter {
     let state = &s.state;
     let player = state.session.character_guid.map(EntityId);
     let me = player.and_then(|id| state.entities.0.get(&id));
@@ -126,7 +130,7 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
         }
         let enemy = e.level.map_or(level, |n| n as f32);
         let pressure = (1. + (enemy - level) * 0.12).clamp(0.25, 3.);
-        let recent = if recent_enemies.contains(&e.entry) {
+        let recent = if is_recent_enemy(e.entry, e.position) {
             1.25
         } else {
             1.
@@ -146,7 +150,7 @@ pub fn assess(s: &Snapshot, recent_enemies: &[u32], protected: bool) -> Encounte
             e.kind == EntityKind::Unit
                 && !e.is_dead()
                 && (e.hostile
-                    || recent_enemies.contains(&e.entry)
+                    || is_recent_enemy(e.entry, e.position)
                     || out
                         .attackers
                         .iter()
@@ -293,10 +297,16 @@ mod tests {
     }
     #[test]
     fn solo_caster_and_level_pressure() {
-        assert_eq!(assess(&pack(1, 7), &[], false).decision, "continue");
-        assert_eq!(assess(&pack(2, 7), &[], false).decision, "flee");
-        assert_eq!(assess(&pack(2, 70), &[], false).decision, "continue");
-        let e = assess(&pack(5, 7), &[], false);
+        assert_eq!(
+            assess(&pack(1, 7), |_, _| false, false).decision,
+            "continue"
+        );
+        assert_eq!(assess(&pack(2, 7), |_, _| false, false).decision, "flee");
+        assert_eq!(
+            assess(&pack(2, 70), |_, _| false, false).decision,
+            "continue"
+        );
+        let e = assess(&pack(5, 7), |_, _| false, false);
         assert_eq!(e.reason, "outnumbered");
         assert!(e.escape_routes[0].x < 0.);
         assert!(
@@ -309,14 +319,14 @@ mod tests {
     fn moving_pack_invalidates_active_escape() {
         let mut s = pack(5, 7);
         let origin = Vec3::new(0., 0., 0.);
-        let goal = assess(&s, &[], false).escape_routes[0];
-        assert!(!assess(&s, &[], false).redirect(origin, goal));
+        let goal = assess(&s, |_, _| false, false).escape_routes[0];
+        assert!(!assess(&s, |_, _| false, false).redirect(origin, goal));
         for e in s.state.entities.0.values_mut() {
             if let Some(p) = e.position.as_mut() {
                 p.point = Vec3::new(-10., 0., 0.);
             }
         }
-        let moved = assess(&s, &[], false);
+        let moved = assess(&s, |_, _| false, false);
         assert!(moved.redirect(origin, goal));
         assert!(!moved.redirect(origin, Vec3::new(-2., 0., 0.)));
     }
@@ -339,7 +349,7 @@ mod tests {
                 },
             );
         }
-        assert!(!assess(&s, &[], false).escape_routes.is_empty());
+        assert!(!assess(&s, |_, _| false, false).escape_routes.is_empty());
     }
     #[test]
     fn healthy_caster_assists_companion_against_one_stronger_enemy() {
@@ -349,12 +359,12 @@ mod tests {
         let enemy = s.state.entities.0.get_mut(&EntityId(2)).unwrap();
         enemy.target = s.state.pet.guid;
         enemy.level = Some(9);
-        assert_eq!(assess(&s, &[], false).reason, "defend_companion");
-        assert_eq!(assess(&s, &[], true).decision, "flee");
+        assert_eq!(assess(&s, |_, _| false, false).reason, "defend_companion");
+        assert_eq!(assess(&s, |_, _| false, true).decision, "flee");
     }
     #[test]
     fn recently_resurrected_player_avoids_even_one_attacker() {
-        let e = assess(&pack(1, 7), &[], true);
+        let e = assess(&pack(1, 7), |_, _| false, true);
         assert_eq!(e.reason, "post_resurrection");
         assert!(!e.escape_routes.is_empty());
     }
@@ -368,6 +378,6 @@ mod tests {
             .unwrap()
             .mark_dead();
         s.state.entities.0.get_mut(&EntityId(3)).unwrap().target = None;
-        assert!(assess(&s, &[], false).attackers.is_empty());
+        assert!(assess(&s, |_, _| false, false).attackers.is_empty());
     }
 }

@@ -74,6 +74,31 @@ pub fn advance_transport(
     }
     progress.observations = progress.observations.saturating_add(1);
 
+    // Never plan ground steps from a passenger attached to another platform.
+    // A matching authoritative attachment can resume an interrupted traversal
+    // without re-approaching the boarding point on the wrong floor.
+    if observed.attached == Some(true) {
+        if observed
+            .transport
+            .is_some_and(|id| id != traversal.transport)
+        {
+            progress.phase = TransportPhase::Blocked;
+            return step(progress, TransportAction::Blocked);
+        }
+        if observed.has_authoritative_attachment(traversal.transport) {
+            progress.phase = TransportPhase::Riding;
+            return step(progress, TransportAction::WaitForRide);
+        }
+        return step(
+            progress,
+            if progress.phase == TransportPhase::Riding || progress.phase == TransportPhase::Exit {
+                TransportAction::WaitForRide
+            } else {
+                TransportAction::WaitForBoarding
+            },
+        );
+    }
+
     match progress.phase {
         TransportPhase::ApproachBoardingPoint => {
             if !safe_local_waypoint(
@@ -91,18 +116,7 @@ pub fn advance_transport(
                 step(progress, TransportAction::MoveToBoardingPoint)
             }
         }
-        TransportPhase::AwaitBoarding => {
-            if observed.attached == Some(true) && observed.transport != Some(traversal.transport) {
-                progress.phase = TransportPhase::Blocked;
-                return step(progress, TransportAction::Blocked);
-            }
-            if observed.has_authoritative_attachment(traversal.transport) {
-                progress.phase = TransportPhase::Riding;
-                step(progress, TransportAction::WaitForRide)
-            } else {
-                step(progress, TransportAction::WaitForBoarding)
-            }
-        }
+        TransportPhase::AwaitBoarding => step(progress, TransportAction::WaitForBoarding),
         TransportPhase::Riding => {
             if observed.attached == Some(false) {
                 if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta)
@@ -117,14 +131,14 @@ pub fn advance_transport(
                     progress.phase = TransportPhase::Exit;
                     step(progress, TransportAction::MoveToExitPoint)
                 }
-            } else if observed.has_authoritative_attachment(traversal.transport) {
-                step(progress, TransportAction::WaitForRide)
             } else {
-                progress.phase = TransportPhase::Blocked;
-                step(progress, TransportAction::Blocked)
+                step(progress, TransportAction::WaitForRide)
             }
         }
         TransportPhase::Exit => {
+            if observed.attached != Some(false) {
+                return step(progress, TransportAction::WaitForRide);
+            }
             if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta) {
                 progress.phase = TransportPhase::Blocked;
                 return step(progress, TransportAction::Blocked);
@@ -265,6 +279,68 @@ mod tests {
             &no_relative_pose,
         );
         assert_eq!(blocked.action, TransportAction::Blocked);
+    }
+
+    #[test]
+    fn recovers_an_already_attached_elevator_passenger_and_waits_for_exit_floor() {
+        let mut spec = traversal(8);
+        spec.exit_point = pos(10., 20.);
+        let riding = TransportState {
+            attached: Some(true),
+            transport: Some(spec.transport),
+            relative_position: Some(Vec3::default()),
+            relative_orientation: Some(0.),
+            transport_time: Some(1),
+        };
+        let first = advance_transport(
+            spec,
+            TransportProgress::default(),
+            Some(pos(0., 10.)),
+            &riding,
+        );
+        assert_eq!(first.action, TransportAction::WaitForRide);
+        assert_eq!(first.progress.phase, TransportPhase::Riding);
+        let flicker = advance_transport(
+            spec,
+            first.progress,
+            Some(pos(0., 15.)),
+            &TransportState::default(),
+        );
+        assert_eq!(flicker.action, TransportAction::WaitForRide);
+        let detached = TransportState {
+            attached: Some(false),
+            ..Default::default()
+        };
+        let exit = advance_transport(spec, flicker.progress, Some(pos(8., 20.)), &detached);
+        assert_eq!(exit.action, TransportAction::MoveToExitPoint);
+        let done = advance_transport(spec, exit.progress, Some(pos(10., 20.)), &detached);
+        assert_eq!(done.action, TransportAction::Complete);
+    }
+
+    #[test]
+    fn will_not_complete_or_walk_an_elevator_exit_from_another_transport() {
+        let mut spec = traversal(6);
+        spec.exit_point = pos(10., 20.);
+        let exiting = TransportProgress {
+            phase: TransportPhase::Exit,
+            observations: 1,
+        };
+        let other = TransportState {
+            attached: Some(true),
+            transport: Some(EntityId(8)),
+            relative_position: Some(Vec3::default()),
+            relative_orientation: Some(0.),
+            ..Default::default()
+        };
+        let rejected = advance_transport(spec, exiting, Some(spec.exit_point), &other);
+        assert_eq!(rejected.action, TransportAction::Blocked);
+        let same = TransportState {
+            transport: Some(spec.transport),
+            ..other
+        };
+        let resume = advance_transport(spec, exiting, Some(spec.exit_point), &same);
+        assert_eq!(resume.action, TransportAction::WaitForRide);
+        assert_eq!(resume.progress.phase, TransportPhase::Riding);
     }
 
     #[test]
