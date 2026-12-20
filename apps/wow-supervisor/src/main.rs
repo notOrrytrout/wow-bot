@@ -193,13 +193,16 @@ async fn main() -> Result<()> {
     let run_id = format!("{}-{}", Millis::wall_clock_now().0, std::process::id());
     tracing::info!(runtime_log=%runtime_log.display(), action_logs=%app_paths.logs.display(), "logging initialized");
     let config_path = args.config.clone().unwrap_or_else(|| {
-        app_paths
-            .root
-            .parent()
-            .and_then(Path::parent)
-            .map(|root| root.join("config.toml"))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| app_paths.config.clone())
+        let workspace = env::current_dir()
+            .ok()
+            .as_deref()
+            .and_then(wow_infra::config::data_dir::find_workspace_root)
+            .or_else(|| {
+                let executable = env::current_exe().ok()?;
+                wow_infra::config::data_dir::find_workspace_root(executable.parent()?)
+            })
+            .or_else(|| wow_infra::config::data_dir::find_workspace_root(app_paths.root.parent()?));
+        default_config_path(&app_paths, workspace.as_deref())
     });
     let (mut config, created, persistence_path) = if config_path
         .extension()
@@ -240,7 +243,11 @@ async fn main() -> Result<()> {
                 config.runtime.control_bind
             )
         })?;
-    tracing::info!(bind=%config.runtime.control_bind, "worker control listener ready");
+    let actual_control_bind = listener
+        .local_addr()
+        .context("get worker listener address")?;
+    let worker_control_endpoint = local_worker_endpoint(actual_control_bind).to_string();
+    tracing::info!(bind=%actual_control_bind, "worker control listener ready");
 
     let (supervisor_tx, mut supervisor_rx) =
         mpsc::channel::<SupervisorCommand>(config.runtime.worker_queue);
@@ -288,11 +295,7 @@ async fn main() -> Result<()> {
                 lane: account.lane,
                 worker: account.enabled.then_some(generation),
                 account_name: account.account_name.clone(),
-                bot_id: if account.bot_id.trim().is_empty() {
-                    account.account_name.clone()
-                } else {
-                    account.bot_id.clone()
-                },
+                bot_id: effective_bot_id(account).to_owned(),
                 password: account.password.clone(),
                 character: (!account.character.trim().is_empty())
                     .then(|| account.character.clone()),
@@ -327,7 +330,7 @@ async fn main() -> Result<()> {
     let transport_routes = app_paths.root.join("transports.json");
     let launch = WorkerLaunch {
         path: &worker_bin,
-        control: &config.runtime.control_bind,
+        control: &worker_control_endpoint,
         maps_dir: &runtime_paths.maps,
         transport_routes: &transport_routes,
         runtime_tuning: &config.runtime.runtime_tuning,
@@ -514,6 +517,31 @@ async fn main() -> Result<()> {
         bail!("supervisor cleanup failed; see the preceding errors");
     }
     Ok(())
+}
+
+fn effective_bot_id(account: &AccountConfig) -> &str {
+    if account.bot_id.trim().is_empty() {
+        &account.account_name
+    } else {
+        &account.bot_id
+    }
+}
+
+fn default_config_path(paths: &AppPaths, workspace: Option<&Path>) -> PathBuf {
+    workspace
+        .and_then(Path::parent)
+        .map(|parent| parent.join("config.toml"))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| paths.config.clone())
+}
+
+fn local_worker_endpoint(bound: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match bound.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST, bound.port()).into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST, bound.port()).into(),
+        _ => bound,
+    }
 }
 
 // A pending stdin read cannot be cancelled. Keep it off the Tokio blocking
@@ -926,14 +954,8 @@ fn detect_reachable_local_ip() -> Option<String> {
 
 async fn check_upstream_services(config: &AppConfig) -> Result<()> {
     let timeout = Duration::from_secs(3);
-    let auth = format!(
-        "{}:{}",
-        config.upstream.auth_host, config.upstream.auth_port
-    );
-    let world = format!(
-        "{}:{}",
-        config.upstream.world_host, config.upstream.world_port
-    );
+    let auth = upstream_endpoint(&config.upstream.auth_host, config.upstream.auth_port);
+    let world = upstream_endpoint(&config.upstream.world_host, config.upstream.world_port);
 
     let mut failures = Vec::new();
     if let Err(reason) = probe_upstream("AzerothCore auth server", &auth, timeout).await {
@@ -963,6 +985,14 @@ async fn check_upstream_services(config: &AppConfig) -> Result<()> {
         auth,
         world,
     )
+}
+
+fn upstream_endpoint(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 async fn probe_upstream(
@@ -1001,14 +1031,16 @@ fn configure_first_account(config: &mut AppConfig) -> Result<()> {
         .map(|a| a.lane.get())
         .max()
         .unwrap_or(0)
-        + 1;
+        .checked_add(1)
+        .context("no lane IDs remain")?;
     let next_account = config
         .accounts
         .iter()
         .map(|a| a.account.get())
         .max()
         .unwrap_or(0)
-        + 1;
+        .checked_add(1)
+        .context("no account IDs remain")?;
     config.accounts.push(AccountConfig {
         lane: LaneId::new(next_lane),
         account: AccountId::new(next_account),
@@ -1055,8 +1087,14 @@ fn prompt_yes_no(label: &str, default: bool) -> Result<bool> {
 fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
+    read_setup_line(&mut io::stdin().lock())
+}
+
+fn read_setup_line(input: &mut impl io::BufRead) -> Result<String> {
     let mut value = String::new();
-    io::stdin().read_line(&mut value)?;
+    if input.read_line(&mut value)? == 0 {
+        bail!("first-run setup was cancelled because standard input closed");
+    }
     Ok(value)
 }
 
@@ -1299,7 +1337,9 @@ fn worker_disconnect_message(lane: LaneId, generation: WorkerGeneration, reason:
 async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         if path.is_file() {
-            return Ok(path);
+            return path
+                .canonicalize()
+                .context("resolve explicit worker binary path");
         }
         bail!("worker binary does not exist: {}", path.display());
     }
@@ -1353,16 +1393,35 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
         let mut command = Command::new("cargo");
         command
             .current_dir(root)
-            .arg("build")
-            .arg("-p")
-            .arg("wow-bot-worker");
+            .args([
+                "build",
+                "--locked",
+                "--message-format=json-render-diagnostics",
+                "-p",
+                "wow-bot-worker",
+            ])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR") {
+            // Keep relative overrides relative to the caller's directory even
+            // though Cargo itself is launched from the workspace root.
+            command.env("CARGO_TARGET_DIR", env::current_dir()?.join(target_dir));
+        }
         if profile == "release" {
             command.arg("--release");
         }
-        let status = command
-            .status()
-            .await
+        let mut child = command
+            .spawn()
             .context("run cargo to build wow-bot-worker")?;
+        let stdout = child.stdout.take().context("read worker build output")?;
+        let mut artifacts = BufReader::new(stdout).lines();
+        let mut built_worker = None;
+        while let Some(line) = artifacts.next_line().await? {
+            if let Some(path) = worker_build_artifact(&line) {
+                built_worker = Some(path);
+            }
+        }
+        let status = child.wait().await.context("wait for worker build")?;
         if !status.success() {
             bail!(
                 "automatic worker build failed with status {status}; run `cargo build -p wow-bot-worker{}` in {}",
@@ -1374,11 +1433,13 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
                 root.display()
             );
         }
-        let candidate = root.join("target").join(profile).join(worker_name);
-        if candidate.is_file() {
+        // Cargo knows the effective target directory (including configuration
+        // and target triples); guessing the default can select a stale binary.
+        if let Some(candidate) = built_worker.filter(|path| path.is_file()) {
             tracing::info!(worker=%candidate.display(), "built and resolved worker binary");
             return Ok(candidate);
         }
+        bail!("Cargo built wow-bot-worker but did not report a usable executable");
     }
 
     let searched = candidates
@@ -1389,6 +1450,20 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
     bail!(
         "wow-bot-worker was not found. Searched: {searched}. Run `cargo build -p wow-bot-worker`, install the worker beside the supervisor, or pass --worker-bin <path>"
     )
+}
+
+fn worker_build_artifact(line: &str) -> Option<PathBuf> {
+    let artifact: serde_json::Value = serde_json::from_str(line).ok()?;
+    if artifact["reason"] != "compiler-artifact"
+        || artifact["target"]["name"] != "wow-bot-worker"
+        || !artifact["target"]["kind"]
+            .as_array()?
+            .iter()
+            .any(|kind| kind == "bin")
+    {
+        return None;
+    }
+    artifact["executable"].as_str().map(PathBuf::from)
 }
 
 fn start_workers(
@@ -1652,6 +1727,81 @@ mod tests {
     #[tokio::test]
     async fn broken_writer_reports_disconnect_while_reader_is_idle() {
         check_worker_failure(false).await;
+    }
+
+    #[test]
+    fn worker_uses_the_bound_port_and_localhost_for_wildcard_listeners() {
+        assert_eq!(
+            local_worker_endpoint("0.0.0.0:54545".parse().unwrap()).to_string(),
+            "127.0.0.1:54545"
+        );
+        assert_eq!(
+            local_worker_endpoint("[::]:56565".parse().unwrap()).to_string(),
+            "[::1]:56565"
+        );
+        assert_eq!(
+            local_worker_endpoint("192.0.2.1:7878".parse().unwrap()).to_string(),
+            "192.0.2.1:7878"
+        );
+    }
+
+    #[test]
+    fn upstream_ipv6_endpoint_uses_socket_address_brackets() {
+        assert_eq!(upstream_endpoint("::1", 1234), "[::1]:1234");
+        assert_eq!(upstream_endpoint("[::1]", 1234), "[::1]:1234");
+        assert_eq!(upstream_endpoint("example.test", 1234), "example.test:1234");
+    }
+
+    #[test]
+    fn setup_eof_is_not_a_blank_answer() {
+        assert_eq!(read_setup_line(&mut &b"\n"[..]).unwrap(), "\n");
+        assert!(
+            read_setup_line(&mut &b""[..])
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    }
+
+    #[test]
+    fn data_home_override_cannot_select_an_unrelated_toml() {
+        let root = env::temp_dir().join(format!("wow-app-config-test-{}", std::process::id()));
+        let workspace = root.join("real").join("wow-bot");
+        let data_home = root.join("unrelated").join("some-dir").join("custom-home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&data_home).unwrap();
+        let wanted = workspace.parent().unwrap().join("config.toml");
+        let wrong = data_home
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("config.toml");
+        std::fs::write(&wanted, "").unwrap();
+        std::fs::write(&wrong, "").unwrap();
+        let paths = AppPaths::from_root(data_home);
+        assert_eq!(default_config_path(&paths, Some(&workspace)), wanted);
+        assert_eq!(default_config_path(&paths, None), paths.config);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_worker_build_uses_cargos_actual_binary_path() {
+        let line = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "wow-bot-worker", "kind": ["bin"]},
+            "executable": "/custom/aarch64-apple-darwin/release/wow-bot-worker"
+        });
+        assert_eq!(
+            worker_build_artifact(&line.to_string()),
+            Some(PathBuf::from(
+                "/custom/aarch64-apple-darwin/release/wow-bot-worker"
+            ))
+        );
+        let mut library = line;
+        library["target"]["kind"] = serde_json::json!(["lib"]);
+        assert!(worker_build_artifact(&library.to_string()).is_none());
+        assert!(worker_build_artifact("not an artifact").is_none());
     }
 
     #[test]

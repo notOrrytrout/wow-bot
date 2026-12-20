@@ -43,12 +43,9 @@ impl Operator {
                 json!({"error":"selector_required"})
             };
         };
+        let parsed_lane = key.parse::<u64>().ok();
         let mut matches = self.lanes.iter().filter(|(lane, bot)| {
-            if let Ok(number) = key.parse::<u64>() {
-                lane.get() == number
-            } else {
-                !key.is_empty() && bot.eq_ignore_ascii_case(&key)
-            }
+            parsed_lane == Some(lane.get()) || (!key.is_empty() && bot.eq_ignore_ascii_case(&key))
         });
         let Some((lane, _)) = matches.next() else {
             return json!({"error":"unknown_lane"});
@@ -228,7 +225,7 @@ pub fn listen(
         .accounts
         .iter()
         .filter(|a| a.enabled)
-        .map(|a| (a.lane, a.bot_id.clone()))
+        .map(|a| (a.lane, effective_bot_id(a).to_owned()))
         .collect::<Vec<_>>();
     let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"debug_actions_enabled":debug_actions_enabled,"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
         "config":{"worker_queue":config.runtime.worker_queue,"handshake_timeout_ms":config.runtime.handshake_timeout_ms,"tuning":config.runtime.runtime_tuning}});
@@ -329,6 +326,33 @@ mod tests {
             .unwrap(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn operator_handles_numeric_aliases_without_silently_selecting_the_wrong_lane() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let operator = Operator {
+            lanes: vec![(LaneId(2), "004".into()), (LaneId(3), "2".into())],
+            routes: Vec::new(),
+            tx,
+            status: json!({}),
+            debug_actions_enabled: false,
+        };
+        let pause = |selector: &str| OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: Op::Pause,
+            selector: Some(selector.into()),
+        };
+        assert_eq!(operator.handle(pause("2")).await["error"], "ambiguous_lane");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(operator.handle(pause("004")).await["lane"], 2);
+    }
+
+    #[test]
+    fn legacy_blank_bot_id_has_the_same_fallback_for_worker_and_operator() {
+        let mut config = config();
+        config.accounts[0].bot_id.clear();
+        assert_eq!(effective_bot_id(&config.accounts[0]), "synthetic");
     }
 
     #[tokio::test]
