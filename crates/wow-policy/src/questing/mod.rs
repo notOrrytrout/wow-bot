@@ -1,4 +1,5 @@
 pub mod bootstrap;
+pub mod frostmane;
 pub mod lifecycle;
 pub mod objectives;
 pub mod rewards;

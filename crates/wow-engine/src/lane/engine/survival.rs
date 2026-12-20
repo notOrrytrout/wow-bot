@@ -144,10 +144,17 @@ impl CasterEngagement {
 }
 
 #[derive(Default)]
+struct EscapePetRecall {
+    attempted: bool,
+    first_step: Option<(MovementId, WorldPosition, StateRevision)>,
+}
+
+#[derive(Default)]
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
     pub(super) corpse_target: Option<WorldPosition>,
     release: Retry,
+    self_resurrection_until: Option<Instant>,
     query: Retry,
     route: Retry,
     reclaim_stage: usize,
@@ -156,6 +163,7 @@ pub(super) struct Safety {
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
     escape_failures: EscapeFailures,
+    escape_pet_recall: EscapePetRecall,
     death_risks: DeathRisks,
     caster_engagement: CasterEngagement,
     mode: &'static str,
@@ -232,8 +240,10 @@ impl Safety {
                 if !previous.is_some_and(PlayerLifeStatus::requires_recovery) {
                     self.encounter = Encounter::default();
                     self.escape_failures = EscapeFailures::default();
+                    self.escape_pet_recall = EscapePetRecall::default();
                     self.caster_engagement = CasterEngagement::default();
                     self.release = Retry::default();
+                    self.self_resurrection_until = None;
                     self.query = Retry::default();
                     self.reset_route();
                     self.mode = "death_recovery";
@@ -274,6 +284,16 @@ impl Safety {
     }
     pub(super) fn reclaim_waiting(&self, now: Instant) -> bool {
         self.reclaim_after.is_some_and(|t| now < t)
+    }
+    pub(super) fn self_resurrection_untried(&self) -> bool {
+        self.release.attempts == 0 && self.self_resurrection_until.is_none()
+    }
+    pub(super) fn self_resurrection_waiting(&self, now: Instant) -> bool {
+        self.self_resurrection_until
+            .is_some_and(|deadline| now < deadline)
+    }
+    pub(super) fn note_self_resurrection(&mut self, now: Instant) {
+        self.self_resurrection_until = Some(now + Duration::from_secs(3));
     }
     pub(super) fn release_due(&mut self, now: Instant) -> bool {
         self.release.due(now, &[2, 5, 10])
@@ -433,6 +453,59 @@ impl LaneEngine {
         true
     }
 
+    pub(super) async fn maybe_recall_pet_after_escape_step(
+        &mut self,
+        position: WorldPosition,
+    ) -> bool {
+        if self.safety.escape_pet_recall.attempted {
+            return true;
+        }
+        let Some(movement) = self
+            .pending_movement
+            .as_ref()
+            .filter(|movement| movement.purpose == MovementPurpose::Escape)
+        else {
+            return true;
+        };
+        let id = movement.runtime.id;
+        let recorded = self.safety.escape_pet_recall.first_step;
+        let Some((earlier_id, start, revision)) = recorded else {
+            self.safety.escape_pet_recall.first_step =
+                Some((id, position, self.state.authoritative.revision));
+            return true;
+        };
+        if earlier_id != id {
+            self.safety.escape_pet_recall.first_step =
+                Some((id, position, self.state.authoritative.revision));
+            return true;
+        }
+        // Do not issue pet movement merely because a player move was queued:
+        // also require a newer, matching-mover position that progressed.
+        if movement
+            .progress_revision
+            .is_none_or(|actual| actual <= revision)
+            || start.map != position.map
+            || !Yards::between(start.point, position.point)
+                .is_some_and(|distance| distance.0 >= 0.35)
+        {
+            return true;
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let Some(pet) = wow_policy::combat::pets::escape_recall_pet(&snapshot) else {
+            return true;
+        };
+        self.safety.escape_pet_recall.attempted = true;
+        let running = self
+            .propose_command(GameplayCommand::PetFollow { pet }, false)
+            .await;
+        if running {
+            // Movement accounting belongs to the primary move, not the
+            // optional follow that follows it through the same fence.
+            self.last_dispatch = DispatchOutcome::Sent;
+        }
+        running
+    }
+
     pub(super) fn record_failed_escape_exit(&mut self, destination: WorldPosition) {
         self.safety
             .escape_failures
@@ -585,6 +658,15 @@ impl LaneEngine {
         };
         let event = (mode, target, encounter.player, encounter.companions);
         self.safety.caster_engagement.observe(target.is_some(), now);
+        if self
+            .safety
+            .caster_engagement
+            .quiet_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= TACTICAL_ENCOUNTER_QUIET)
+        {
+            self.safety.escape_pet_recall = EscapePetRecall::default();
+        }
+
         let tactical = active == Some(MovementPurpose::TacticalReposition);
         let keep_tactical = tactical && self.tactical_still_viable(snapshot, &encounter, now);
         self.safety.encounter = encounter;

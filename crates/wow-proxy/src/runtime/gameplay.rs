@@ -703,13 +703,45 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
-        GameplayCommand::UseGameObject(entity) => Ok(Some((
-            ClientFrame {
-                opcode: CMSG_GAMEOBJ_USE,
-                body: raw_guid_body(entity),
-            },
-            None,
-        ))),
+        GameplayCommand::ExploreFrostmaneHold { player } => {
+            if player_guid != Some(player)
+                || !current.is_some_and(wow_domain::is_inside_frostmane_hold_trigger)
+            {
+                return Err("Frostmane Hold interaction requires the current player inside its verified trigger".to_owned());
+            }
+            Ok(Some((
+                ClientFrame {
+                    opcode: 0x00B4,
+                    body: wow_domain::FROSTMANE_HOLD_TRIGGER_ID.to_le_bytes().to_vec(),
+                },
+                None,
+            )))
+        }
+        GameplayCommand::Fish => {
+            let player = player_guid
+                .filter(|guid| guid.0 != 0)
+                .ok_or("Fishing requires the current player GUID")?;
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_CAST_SPELL,
+                    body: encode_cast_spell(
+                        wow_domain::fishing::SPELL_ID,
+                        Some(player),
+                        0x0000_0002,
+                    ),
+                },
+                None,
+            )))
+        }
+        GameplayCommand::UseGameObject(entity) | GameplayCommand::UseFishingBobber(entity) => {
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_GAMEOBJ_USE,
+                    body: raw_guid_body(entity),
+                },
+                None,
+            )))
+        }
         GameplayCommand::CastGameObject { spell, target, .. } => Ok(Some((
             ClientFrame {
                 opcode: 0x012E,
@@ -901,6 +933,16 @@ pub(super) fn encode_gameplay_command(
                 None,
             )))
         }
+        GameplayCommand::PetFollow { pet } => {
+            let body = encode_pet_action(pet, 1, 0x07, EntityId(0));
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_PET_ACTION,
+                    body,
+                },
+                None,
+            )))
+        }
         GameplayCommand::PetAttack { pet, target } => {
             let body = encode_pet_action(pet, 2, 0x07, target);
             Ok(Some((
@@ -973,6 +1015,23 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
+        GameplayCommand::SelfResurrect {
+            player,
+            observed_spell,
+        } => {
+            if player_guid != Some(player) || observed_spell == 0 {
+                return Err("self-resurrection is not tied to the current player's offer".into());
+            }
+            // The stock handler uses the server's selected spell. No target
+            // or spell is serialized, and the server still decides the result.
+            Ok(Some((
+                ClientFrame {
+                    opcode: 0x02B3,
+                    body: Vec::new(),
+                },
+                None,
+            )))
+        }
         GameplayCommand::QueryCorpse => Ok(Some((
             ClientFrame {
                 opcode: 0x0216,
@@ -2035,6 +2094,23 @@ mod movement_clock_tests {
     }
 
     #[test]
+    fn self_resurrection_uses_stock_empty_request_for_the_current_player() {
+        let mut clock = MovementClock::default();
+        let action = GameplayCommand::SelfResurrect {
+            player: EntityId(7),
+            observed_spell: 20707,
+        };
+        let (frame, movement) =
+            encode_gameplay_command(action.clone(), Some(EntityId(7)), None, 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(frame.opcode, 0x02B3);
+        assert!(frame.body.is_empty());
+        assert!(movement.is_none());
+        assert!(encode_gameplay_command(action, Some(EntityId(8)), None, 0, &mut clock).is_err());
+    }
+
+    #[test]
     fn equipment_and_pet_maintenance_use_wrath_wire_layouts() {
         let mut clock = MovementClock::default();
         let (equip, _) = encode_gameplay_command(
@@ -2086,6 +2162,20 @@ mod movement_clock_tests {
         assert_eq!(&attack.body[8..12], &0x0700_0002_u32.to_le_bytes());
         assert_eq!(&attack.body[12..20], &10_u64.to_le_bytes());
 
+        let (follow, _) = encode_gameplay_command(
+            GameplayCommand::PetFollow { pet: EntityId(9) },
+            Some(EntityId(7)),
+            None,
+            0,
+            &mut clock,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(follow.opcode, 0x0175);
+        assert_eq!(&follow.body[..8], &9_u64.to_le_bytes());
+        assert_eq!(&follow.body[8..12], &0x0700_0001_u32.to_le_bytes());
+        assert_eq!(&follow.body[12..], &0_u64.to_le_bytes());
+
         let (autocast, _) = encode_gameplay_command(
             GameplayCommand::PetSetAutocast {
                 pet: EntityId(9),
@@ -2123,6 +2213,37 @@ mod movement_clock_tests {
         assert_eq!(frame.body, encode_cast_spell(688, None, 0x0000_0002));
         assert_eq!(frame.body.len(), 10);
         assert!(movement.is_none());
+    }
+
+    #[test]
+    fn frostmane_area_trigger_codec_is_fixed_and_requires_current_in_range_player() {
+        let player = EntityId(7);
+        let position = wow_domain::FROSTMANE_HOLD_TRIGGER;
+        let mut clock = MovementClock::default();
+        let action = GameplayCommand::ExploreFrostmaneHold { player };
+        let (frame, movement) =
+            encode_gameplay_command(action.clone(), Some(player), Some(position), 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(frame.opcode, 0x00B4);
+        assert_eq!(frame.body, [169, 0, 0, 0]);
+        assert!(movement.is_none());
+        for (mover, position) in [
+            (Some(EntityId(8)), Some(position)),
+            (Some(player), None),
+            (Some(player), Some(WorldPosition { map: 1, ..position })),
+            (
+                Some(player),
+                Some(WorldPosition {
+                    point: Vec3::new(position.point.x, position.point.y, position.point.z + 8.1),
+                    ..position
+                }),
+            ),
+        ] {
+            assert!(
+                encode_gameplay_command(action.clone(), mover, position, 0, &mut clock).is_err()
+            );
+        }
     }
 
     #[test]

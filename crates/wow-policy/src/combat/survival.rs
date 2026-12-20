@@ -56,7 +56,7 @@ pub fn caster_reposition_context<'a>(
     let directed_at_owned_pet = encounter.reason == "defend_companion"
         && encounter.player == 0
         && encounter.companions == 1
-        && confirmed_same_floor_pet(snapshot, player, position, threat.target);
+        && super::pets::confirmed_same_floor_pet(snapshot, player, position, threat.target);
     if !(directed_at_player || directed_at_owned_pet)
         || !matches!(state.capabilities.class_id, Some(5 | 8 | 9))
         || encounter.health.is_none_or(|health| health < 0.55)
@@ -83,30 +83,6 @@ pub fn caster_reposition_context<'a>(
         return None;
     }
     Some((position, threat))
-}
-
-fn confirmed_same_floor_pet(
-    snapshot: &Snapshot,
-    player: EntityId,
-    position: WorldPosition,
-    pet: EntityId,
-) -> bool {
-    let state = &snapshot.state;
-    pet != player
-        && state.pet.control_known
-        && state.pet.guid == Some(pet)
-        && state.entities.0.get(&pet).is_some_and(|entity| {
-            entity.kind == EntityKind::Unit
-                && entity.summoned_by.is_none_or(|owner| owner == player)
-                && entity
-                    .health
-                    .is_some_and(|(current, max)| current > 0 && max >= current)
-                && entity.position.is_some_and(|observed| {
-                    observed.map == position.map
-                        && observed.point.is_finite()
-                        && (observed.point.z - position.point.z).abs() <= TACTICAL_MAX_ELEVATION
-                })
-        })
 }
 
 /// Propose only a short move directly away from the one confirmed attacker,

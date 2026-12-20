@@ -1,7 +1,7 @@
 use tentacli::plugins::wow::wotlk::realm::object::{
     Object, ObjectNameRegistry, ObjectTypeId,
     types::movement::{MovementFlags, Point3D},
-    types::update_fields::{FieldValue, UnitField},
+    types::update_fields::{FieldValue, GameObjectField, UnitField},
 };
 use wow_domain::{EntityId, Vec3, WorldPosition};
 use wow_state::{
@@ -79,7 +79,31 @@ pub fn object_to_entity(
         Some(FieldValue::Long(value)) if *value != 0 => Some(EntityId(*value)),
         _ => None,
     };
+    let bobber = object.object_type_id() == ObjectTypeId::GameObject
+        && entry == wow_domain::fishing::BOBBER_ENTRY;
+    let bobber_owner = if bobber {
+        match object.game_object_fields.get(&GameObjectField::CreatedBy) {
+            Some(FieldValue::Long(owner)) if *owner != 0 => Some(EntityId(*owner)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let interactable = match object.object_type_id() {
+        ObjectTypeId::GameObject if bobber => object.as_game_object().is_some_and(|game_object| {
+            // Stock Use requires the ready/splash transition and owner. Bytes1
+            // projects GO state/type, and the server sets NODESPAWN on readiness.
+            const FISHING_NODE: u8 = 17;
+            const GO_STATE_ACTIVE: u8 = 0;
+            const GO_FLAG_NODESPAWN: u32 = 0x20;
+            const GO_FLAG_NOT_SELECTABLE: u32 = 0x10;
+            bobber_owner.is_some()
+                && game_object.game_object_type() == Some(FISHING_NODE)
+                && game_object.state() == Some(GO_STATE_ACTIVE)
+                && game_object.flags().is_some_and(|flags| {
+                    flags & (GO_FLAG_NODESPAWN | GO_FLAG_NOT_SELECTABLE) == GO_FLAG_NODESPAWN
+                })
+        }),
         ObjectTypeId::GameObject => true,
         ObjectTypeId::Unit | ObjectTypeId::Player => {
             object
@@ -117,10 +141,15 @@ pub fn object_to_entity(
         aura_state,
         unit_flags,
         mount_display_id,
+        self_resurrection_spell: None,
         npc_flags,
         movement_flags,
         target: unit_guid(UnitField::Target),
-        summoned_by: unit_guid(UnitField::SummonedBy),
+        summoned_by: if bobber {
+            bobber_owner
+        } else {
+            unit_guid(UnitField::SummonedBy)
+        },
         hostile: false,
         interactable,
     }
@@ -310,6 +339,40 @@ mod tests {
             dynamic_object_fields: BTreeMap::new(),
             corpse_fields: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn fishing_bobber_decodes_owner_and_waits_for_the_stock_ready_update() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::{
+            GameObjectField, ObjectField,
+        };
+        let mut bobber = object(ObjectTypeId::GameObject, None);
+        bobber
+            .object_fields
+            .insert(ObjectField::Entry, FieldValue::Integer(35_591));
+        bobber
+            .game_object_fields
+            .insert(GameObjectField::CreatedBy, FieldValue::Long(77));
+        bobber
+            .game_object_fields
+            .insert(GameObjectField::Bytes1, FieldValue::Bytes(17 << 8 | 1));
+        let spawned = object_to_entity(&bobber, None, 0);
+        assert_eq!(spawned.entry, 35_591);
+        assert_eq!(spawned.summoned_by, Some(wow_domain::EntityId(77)));
+        assert!(!spawned.interactable);
+
+        bobber
+            .game_object_fields
+            .insert(GameObjectField::Bytes1, FieldValue::Bytes(17 << 8));
+        assert!(!object_to_entity(&bobber, None, 0).interactable);
+        bobber
+            .game_object_fields
+            .insert(GameObjectField::Flags, FieldValue::Integer(0x20));
+        assert!(object_to_entity(&bobber, None, 0).interactable);
+        bobber
+            .game_object_fields
+            .insert(GameObjectField::Flags, FieldValue::Integer(0x30));
+        assert!(!object_to_entity(&bobber, None, 0).interactable);
     }
 
     #[test]

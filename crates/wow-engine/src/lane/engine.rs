@@ -23,6 +23,8 @@ mod battleground_escort;
 mod combat_interrupt;
 mod companion_recovery;
 mod debug_action;
+mod fishing;
+mod frostmane;
 mod local_search;
 mod taming;
 use debug_action::PendingDebugAction;
@@ -214,6 +216,7 @@ enum MovementPurpose {
     SearchArea,
     BattlegroundEscort(EntityId),
     LocalExploration,
+    FrostmaneExploration,
     ApproachGroundedTarget,
     SurvivalApproach,
     TacticalReposition,
@@ -485,6 +488,7 @@ pub struct LaneEngine {
     local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
     local_search_focus: Option<SearchKey>,
     taming_lesson_attempts: BTreeSet<u32>,
+    frostmane_exploration_sent: bool,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
     quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
@@ -558,8 +562,7 @@ pub struct LaneEngine {
     corpse_recovery_generation: u64,
     last_survival_action: Option<(EntityId, Instant)>,
     pve_interrupts: combat_interrupt::PveInterrupts,
-    fishing_cast_at: Option<Instant>,
-    fishing_retry_after: Option<Instant>,
+    fishing: fishing::FishingCycle,
     group_pull_delay: Option<GroupPullDelay>,
 }
 
@@ -597,6 +600,7 @@ impl LaneEngine {
             local_search: BTreeMap::new(),
             local_search_focus: None,
             taming_lesson_attempts: BTreeSet::new(),
+            frostmane_exploration_sent: false,
             quest_start_search_attempts: BTreeSet::new(),
             quest_search_visited: BTreeMap::new(),
             quest_waypoint_retry_after: BTreeMap::new(),
@@ -670,8 +674,7 @@ impl LaneEngine {
             corpse_recovery_generation,
             last_survival_action: None,
             pve_interrupts: Default::default(),
-            fishing_cast_at: None,
-            fishing_retry_after: None,
+            fishing: Default::default(),
             group_pull_delay: None,
         }
     }
@@ -1083,6 +1086,9 @@ impl LaneEngine {
                         tracing::info!(lane=?self.state.lane, quest, "authoritative quest completion received");
                     }
                     ProtocolObservation::QuestRemoved { quest } => {
+                        if *quest == FROSTMANE_HOLD_QUEST_ID {
+                            self.frostmane_exploration_sent = false;
+                        }
                         self.taming_lesson_attempts.remove(quest);
                         self.clear_quest_search_history(*quest);
                         tracing::info!(lane=?self.state.lane, quest, "quest removed from authoritative journal");
@@ -1145,6 +1151,7 @@ impl LaneEngine {
                     ProtocolObservation::EnteredWorld { .. }
                         | ProtocolObservation::WorldChanged { .. }
                 ) {
+                    self.fishing = Default::default();
                     self.group_pull_delay = None;
                 }
                 if matches!(&o, ProtocolObservation::LeftWorld) {
@@ -1729,6 +1736,7 @@ impl LaneEngine {
                 }
             }
             LaneMessage::ReplaceMission(m) => {
+                self.fishing = Default::default();
                 self.reset_local_searches();
                 self.quest_search_visited.clear();
                 self.quest_waypoint_retry_after.clear();
@@ -1816,6 +1824,7 @@ impl LaneEngine {
                 bot_allowed,
             } => {
                 if self.state.ownership != generation || self.state.movement_epoch != movement {
+                    self.fishing = Default::default();
                     self.cancel_route_job();
                 }
                 if self.state.movement_epoch != movement {
@@ -1923,12 +1932,19 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
+            self.fishing = Default::default();
             self.pending_dismount = None;
             self.active_player_recovery = None;
             return self.tick_death_recovery().await;
         }
         self.corpse_reclaim_attempts = 0;
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        if self.fishing.waiting_for_bobber()
+            && (wow_policy::gathering::fishing::stationary_angling_player(&snapshot).is_none()
+                || !wow_policy::combat::engagement::attackers(&snapshot).is_empty())
+        {
+            self.fishing = Default::default();
+        }
         if self.tick_active_player_recovery(&snapshot, Instant::now()) {
             return true;
         }
@@ -2264,9 +2280,10 @@ impl LaneEngine {
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
             .map(|(target, _)| target);
         if let Some(target) = target {
-            return self
-                .propose_command(GameplayCommand::Gather(target), false)
-                .await;
+            self.waiting(format!(
+                "gathering node {target} has no verified proxy action"
+            ));
+            return true;
         }
         if !matching_nodes.is_empty() && !self.state.authoritative.professions.known {
             self.waiting(format!(
@@ -2328,76 +2345,6 @@ impl LaneEngine {
         }
         self.waiting(format!("waiting for an observed {resource} resource"));
         true
-    }
-
-    async fn tick_fishing(&mut self) -> bool {
-        if !self
-            .state
-            .mission
-            .permissions
-            .contains(PermissionSet::GATHER)
-            || !self.state.authoritative.capabilities.can_fish
-        {
-            self.waiting(
-                "fishing is waiting for authoritative fishing permission and capability".into(),
-            );
-            return true;
-        }
-        let now = Instant::now();
-        let player = self
-            .state
-            .authoritative
-            .session
-            .character_guid
-            .map(EntityId);
-        if let Some(cast_at) = self.fishing_cast_at {
-            let bobber = player.and_then(|player| {
-                self.state.authoritative.entities.0.values().find(|entity| {
-                    entity.kind == wow_state::entities::EntityKind::GameObject
-                        && entity
-                            .name
-                            .as_deref()
-                            .is_some_and(|name| name.to_ascii_lowercase().contains("bobber"))
-                        && entity.target == Some(player)
-                })
-            });
-            if let Some(bobber) = bobber {
-                let running = self
-                    .propose_command(GameplayCommand::Gather(bobber.id), false)
-                    .await;
-                if self.last_dispatch == DispatchOutcome::Sent {
-                    self.fishing_cast_at = None;
-                    self.fishing_retry_after = Some(now + Duration::from_secs(3));
-                } else if now.saturating_duration_since(cast_at) >= Duration::from_secs(20) {
-                    self.fishing_cast_at = None;
-                    self.fishing_retry_after = Some(now + Duration::from_secs(5));
-                }
-                return running;
-            }
-            if now.duration_since(cast_at) >= Duration::from_secs(20) {
-                self.fishing_cast_at = None;
-                self.fishing_retry_after = Some(now + Duration::from_secs(5));
-                self.waiting("fishing attempt timed out; retry is delayed".into());
-            } else {
-                self.waiting("waiting for an owned fishing bobber".into());
-            }
-            return true;
-        }
-        if self.fishing_retry_after.is_some_and(|retry| now < retry) {
-            self.waiting("fishing attempt is in its retry delay".into());
-            return true;
-        }
-        if player.is_none() || self.state.authoritative.position.player.is_none() {
-            self.waiting(
-                "fishing is waiting for authoritative player identity and position".into(),
-            );
-            return true;
-        }
-        let running = self.propose_command(GameplayCommand::Fish, false).await;
-        if self.last_dispatch == DispatchOutcome::Sent {
-            self.fishing_cast_at = Some(now);
-        }
-        running
     }
 
     async fn tick_grind(&mut self, creature: &str) -> bool {
@@ -3143,6 +3090,36 @@ impl LaneEngine {
             return true;
         };
         if self.player_life_status() != PlayerLifeStatus::Ghost {
+            if self.safety.self_resurrection_waiting(now) {
+                self.waiting("waiting for authoritative self-resurrection outcome".into());
+                return true;
+            }
+            if self.safety.self_resurrection_untried()
+                && let Some(observed_spell) = wow_state::life::observed_self_resurrection(
+                    &self.state.authoritative,
+                    player_guid,
+                )
+                && self.safe_reclaim_position(player_guid, player_pos, player_pos)
+            {
+                let running = self
+                    .propose_recovery(GameplayCommand::SelfResurrect {
+                        player: player_guid,
+                        observed_spell,
+                    })
+                    .await;
+                if self.last_dispatch == DispatchOutcome::Sent {
+                    self.safety.note_self_resurrection(now);
+                    self.diagnostic(
+                        DiagnosticStream::Transition,
+                        "death_self_resurrection_requested",
+                        self.death_status(),
+                    );
+                    return running;
+                }
+                if !running {
+                    return false;
+                }
+            }
             if self.safety.release_due(now) {
                 self.diagnostic(
                     DiagnosticStream::Transition,
@@ -4739,6 +4716,15 @@ impl LaneEngine {
             return true;
         }
         if let Some(active) = self.pending_movement.as_ref() {
+            if active.purpose == MovementPurpose::FrostmaneExploration
+                && !self.frostmane_movement_is_current()
+            {
+                self.stop_active_movement_for_handoff(
+                    "Frostmane exploration prerequisites changed",
+                )
+                .await;
+                return true;
+            }
             if !self.battleground_escort_is_current(active) {
                 self.stop_active_movement_for_handoff("battleground flag escort evidence changed")
                     .await;
@@ -5128,6 +5114,7 @@ impl LaneEngine {
                 movement.purpose,
                 MovementPurpose::LocalExploration
                     | MovementPurpose::BattlegroundEscort(_)
+                    | MovementPurpose::FrostmaneExploration
                     | MovementPurpose::TacticalReposition
             )
             || (movement.purpose == MovementPurpose::SearchArea
@@ -5762,6 +5749,14 @@ impl LaneEngine {
                     return true;
                 }
                 if genuine_path_failure
+                    && movement.purpose == MovementPurpose::FrostmaneExploration
+                    && movement.route_failures >= 3
+                {
+                    self.stop_owned_movement(movement.purpose).await;
+                    self.release_failed_route(&movement);
+                    return true;
+                }
+                if genuine_path_failure
                     && movement.purpose == MovementPurpose::SearchArea
                     && movement.route_failures >= 3
                 {
@@ -5815,6 +5810,9 @@ impl LaneEngine {
             active.awaiting_progress = true;
             active.last_progress_at = Instant::now();
         }
+        if running && self.last_dispatch == DispatchOutcome::Sent {
+            return self.maybe_recall_pet_after_escape_step(player).await;
+        }
         running
     }
 
@@ -5825,6 +5823,8 @@ impl LaneEngine {
             self.record_failed_escape_exit(movement.destination);
         } else if movement.purpose == MovementPurpose::LocalExploration {
             self.complete_local_candidate(movement, Some("movement_failed"));
+        } else if movement.purpose == MovementPurpose::FrostmaneExploration {
+            self.defer_frostmane_exploration();
         }
         self.cancel_route_job();
         self.pending_movement = None;
@@ -6187,6 +6187,11 @@ impl LaneEngine {
             return self.tick_hunter_taming(quest, lesson).await;
         }
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        if quest == FROSTMANE_HOLD_QUEST_ID
+            && wow_policy::questing::frostmane::kills_confirmed(&snapshot)
+        {
+            return self.tick_frostmane_exploration(&snapshot).await;
+        }
         let now = Instant::now();
         self.combat_target_retry_after
             .retain(|_, retry_after| *retry_after > now);
@@ -8106,6 +8111,7 @@ impl LaneEngine {
         let task = action.task;
         let (kind, spell) = match &action.command {
             GameplayCommand::Attack(_) => ("attack", None),
+            GameplayCommand::PetFollow { .. } => ("pet_follow", None),
             GameplayCommand::Cast { spell, .. } => ("cast", Some(*spell)),
             GameplayCommand::MoveTo(_) => ("move_to", None),
             GameplayCommand::StopMovement => ("stop_movement", None),
@@ -8113,6 +8119,7 @@ impl LaneEngine {
             GameplayCommand::Interact(_) => ("interact", None),
             GameplayCommand::Gather(_) => ("gather", None),
             GameplayCommand::Fish => ("fish", None),
+            GameplayCommand::UseFishingBobber(_) => ("use_fishing_bobber", None),
             GameplayCommand::UseItem { .. } => ("use_item", None),
             _ => ("other", None),
         };
@@ -8539,6 +8546,7 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.fishing = Default::default();
         self.group_pull_delay = None;
         self.last_quest_step = None;
         self.pending_accept = None;
@@ -8555,6 +8563,7 @@ impl LaneEngine {
         self.pending_quest_action = None;
         self.reset_local_searches();
         self.taming_lesson_attempts.clear();
+        self.frostmane_exploration_sent = false;
         self.quest_start_search_attempts.clear();
         self.quest_search_visited.clear();
         self.quest_waypoint_retry_after.clear();
@@ -11385,6 +11394,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pet_follow_requires_observed_escape_progress_and_does_not_interrupt_owner_defense() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut proxy) = combat_engine();
+        let owner = EntityId(1);
+        let enemy = EntityId(9);
+        let pet = EntityId(10);
+        let start = engine.state.authoritative.position.player.unwrap();
+        {
+            let state = &mut engine.state.authoritative;
+            state.entities.0.get_mut(&owner).unwrap().health = Some((100, 100));
+            state.pet.control_known = true;
+            state.pet.guid = Some(pet);
+            state.entities.0.get_mut(&enemy).unwrap().target = Some(pet);
+            state.entities.0.insert(
+                pet,
+                EntityState {
+                    id: pet,
+                    kind: EntityKind::Unit,
+                    summoned_by: Some(owner),
+                    target: Some(enemy),
+                    position: Some(start),
+                    health: Some((100, 100)),
+                    ..Default::default()
+                },
+            );
+        }
+        let destination = WorldPosition {
+            point: Vec3::new(-12., 0., 0.),
+            ..start
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::Recovery,
+            work,
+            MovementPurpose::Escape,
+        );
+
+        assert!(engine.maybe_recall_pet_after_escape_step(start).await);
+        assert!(engine.maybe_recall_pet_after_escape_step(start).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "queued movement alone does not recall"
+        );
+
+        let moved = WorldPosition {
+            point: Vec3::new(-1., 0., 0.),
+            ..start
+        };
+        engine.state.authoritative.revision = StateRevision(1);
+        engine.state.authoritative.position.player = Some(moved);
+        engine.observe_movement_position("player", moved, Some(1), 0, StateRevision(1));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&enemy)
+            .unwrap()
+            .target = Some(owner);
+        assert!(engine.maybe_recall_pet_after_escape_step(moved).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not recall a pet defending its owner"
+        );
+
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&enemy)
+            .unwrap()
+            .target = Some(pet);
+        assert!(engine.maybe_recall_pet_after_escape_step(moved).await);
+        let WorkerToProxy::Action(recall) = proxy
+            .try_recv()
+            .expect("one recall after actual escape movement")
+        else {
+            panic!("expected typed pet follow");
+        };
+        assert_eq!(recall.command(), &GameplayCommand::PetFollow { pet });
+        assert_eq!(recall.origin(), PlanOrigin::SystemPolicy);
+        assert!(engine.maybe_recall_pet_after_escape_step(moved).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not repeat an unacknowledged recall"
+        );
+    }
+
+    #[tokio::test]
     async fn observed_new_attacker_preempts_quest_movement_without_waiting_for_mission_tick() {
         let (mut engine, mut proxy) = combat_engine();
         engine
@@ -12788,7 +12894,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gather_prefers_the_nearest_observed_node_on_the_current_map() {
+    async fn unsupported_gather_holds_at_the_nearest_observed_node_without_dispatch() {
         use wow_state::entities::{EntityKind, EntityState};
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
@@ -12832,7 +12938,20 @@ mod tests {
         let (mut engine, mut rx) = test_engine(Mission::gather(MissionId(1), "Audit Node"), state);
         assert!(engine.tick_gather("Audit Node").await);
         assert!(
-            matches!(rx.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Gather(EntityId(4)))
+            rx.try_recv().is_err(),
+            "a visible node does not prove dispatch support"
+        );
+        assert!(
+            engine
+                .last_wait_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("gathering node")
+                    && reason.contains("no verified proxy action"))
+        );
+        assert!(engine.tick_gather("Audit Node").await);
+        assert!(
+            rx.try_recv().is_err(),
+            "an unsupported visible node must not enqueue again"
         );
     }
 
@@ -13078,24 +13197,231 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rejected_fishing_cast_does_not_wait_for_a_bobber() {
+    fn ready_fishing_state() -> wow_state::AuthoritativeState {
+        use wow_state::{
+            entities::{EntityKind, EntityState},
+            inventory::ItemTemplateMetadata,
+        };
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
         state.session.character_guid = Some(1);
         state.position.player = Some(WorldPosition::default());
         state.capabilities.can_fish = true;
-        let (mut engine, mut proxy) = test_engine(Mission::gather(MissionId(1), "Fishing"), state);
+        state
+            .capabilities
+            .spells
+            .insert(wow_domain::fishing::SPELL_ID);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 6256);
+        state.inventory.item_metadata.insert(
+            6256,
+            ItemTemplateMetadata {
+                item_class: 2,
+                subclass: 20,
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                shapeshift_form: Some(0),
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn rejected_fishing_cast_does_not_wait_for_a_bobber() {
+        let (mut engine, mut proxy) = test_engine(
+            Mission::gather(MissionId(1), "Fishing"),
+            ready_fishing_state(),
+        );
         engine.state.pause = PauseReasons::OPERATOR;
         assert!(engine.tick_fishing().await);
-        assert!(engine.fishing_cast_at.is_none());
+        assert!(!engine.fishing.waiting_for_bobber());
         assert!(proxy.try_recv().is_err());
         engine.state.pause = PauseReasons::empty();
         assert!(engine.tick_fishing().await);
-        assert!(engine.fishing_cast_at.is_some());
+        assert!(engine.fishing.waiting_for_bobber());
         assert!(
             matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Fish)
         );
+    }
+
+    #[tokio::test]
+    async fn frostmane_exploration_uses_grounded_position_only_after_kills_and_waits_for_journal() {
+        use wow_state::{
+            entities::{EntityKind, EntityState},
+            quests::{
+                QuestDefinition, QuestProgress, QuestTargetKind, QuestTargetObjective,
+                QuestTurnInDialog, QuestTurnInStage,
+            },
+        };
+        let player = EntityId(7);
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5_586.46, 679.298, 384.955),
+            orientation: 0.,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(position);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.quests.active.insert(
+            287,
+            QuestProgress {
+                complete: false,
+                objectives: vec![5],
+            },
+        );
+        state.quests.definitions.insert(
+            287,
+            QuestDefinition {
+                quest: 287,
+                title: "Frostmane Hold".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![QuestTargetObjective {
+                    slot: 0,
+                    kind: QuestTargetKind::Creature,
+                    entry: 1123,
+                    required: 5,
+                    item_drop: 0,
+                    text: String::new(),
+                }],
+                items: vec![],
+            },
+        );
+        state.quests.turn_in.insert(
+            287,
+            QuestTurnInDialog {
+                giver: EntityId(8),
+                stage: QuestTurnInStage::OfferReward {
+                    reward_items: vec![],
+                },
+            },
+        );
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine
+            .state
+            .authoritative
+            .position
+            .player
+            .as_mut()
+            .unwrap()
+            .map = 1;
+        assert!(engine.tick_incomplete_quest(287).await);
+        assert!(proxy.try_recv().is_err(), "wrong map is not eligible");
+        engine.state.authoritative.position.player = Some(position);
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .get_mut(&287)
+            .unwrap()
+            .objectives[0] = 4;
+        assert!(engine.tick_incomplete_quest(287).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "four kills cannot authorize the location objective"
+        );
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .get_mut(&287)
+            .unwrap()
+            .objectives[0] = 5;
+        engine
+            .state
+            .authoritative
+            .position
+            .player
+            .as_mut()
+            .unwrap()
+            .point
+            .z += 8.5;
+        assert!(engine.tick_incomplete_quest(287).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "same-map position one floor away does not prove entry"
+        );
+        engine.state.authoritative.position.player = Some(position);
+        engine.state.authoritative.position.moving = true;
+        assert!(engine.tick_incomplete_quest(287).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "a moving player has not settled at the trigger"
+        );
+        engine.state.authoritative.position.moving = false;
+        let current = engine.state.stamp();
+        assert!(
+            engine
+                .submit(ProposedAction {
+                    id: ActionId(42),
+                    task: TaskId(42),
+                    origin: PlanOrigin::Operator,
+                    stamp: current,
+                    command: GameplayCommand::ExploreFrostmaneHold { player },
+                })
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "only this quest's deterministic system policy may report the trigger"
+        );
+        engine.pending_movement = None;
+        engine.search_retry_after.clear();
+        assert!(engine.tick_incomplete_quest(287).await);
+        let Ok(WorkerToProxy::Action(action)) = proxy.try_recv() else {
+            panic!(
+                "expected a typed area interaction after five confirmed kills and verified location"
+            );
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::ExploreFrostmaneHold { player }
+        );
+        assert!(!engine.state.authoritative.quests.active[&287].complete);
+        assert_eq!(engine.ready_quest_turn_in(), None);
+        assert!(engine.tick_incomplete_quest(287).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "the same arrived evidence cannot resend while waiting"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestProgress {
+                        quest: 287,
+                        objectives: vec![5],
+                        complete: true,
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.ready_quest_turn_in(), Some(287));
     }
 
     #[test]
@@ -13170,7 +13496,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gather_and_grind_dispatch_only_matching_authorized_observations() {
+    async fn unsupported_gather_does_not_disable_matching_authorized_grind() {
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
         let origin = WorldPosition {
@@ -13198,10 +13524,7 @@ mod tests {
             state.clone(),
         );
         assert!(engine.tick_mission().await);
-        let WorkerToProxy::Action(action) = rx.recv().await.unwrap() else {
-            panic!("expected gather action")
-        };
-        assert_eq!(action.command(), &GameplayCommand::Gather(EntityId(21)));
+        assert!(rx.try_recv().is_err(), "generic gathering is not encoded");
 
         state.entities.0.insert(
             EntityId(22),
@@ -13316,46 +13639,199 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gather_authority_and_fishing_capability_gates_prevent_actions() {
-        let mut state = wow_state::AuthoritativeState::default();
-        state.session.in_world = true;
-        let (mut engine, mut rx) =
-            test_engine(Mission::gather(MissionId(1), "Fishing"), state.clone());
-        engine.state.mission.permissions = PermissionSet::MOVE;
-        assert!(engine.tick_mission().await);
-        assert!(rx.try_recv().is_err());
-        engine.state.mission.permissions = PermissionSet::GATHER;
-        engine.state.authoritative.capabilities.can_fish = true;
-        engine.state.authoritative.session.character_guid = Some(1);
-        engine.state.authoritative.position.player = Some(WorldPosition {
-            map: 0,
-            point: Vec3::new(0.0, 0.0, 0.0),
-            orientation: 0.0,
-        });
-        assert!(engine.tick_mission().await);
-        let WorkerToProxy::Action(action) = rx.recv().await.unwrap() else {
-            panic!("expected fish cast")
-        };
-        assert_eq!(action.command(), &GameplayCommand::Fish);
+    async fn fishing_does_not_treat_generic_object_names_as_owned_ready_bobbers() {
+        let (mut engine, mut proxy) = test_engine(
+            Mission::gather(MissionId(1), "Fishing"),
+            ready_fishing_state(),
+        );
+        assert!(engine.tick_fishing().await);
+        let _ = proxy.try_recv().expect("starts fishing attempt");
         engine.state.authoritative.entities.0.insert(
-            EntityId(31),
+            EntityId(3),
             wow_state::entities::EntityState {
-                id: EntityId(31),
+                id: EntityId(3),
                 kind: wow_state::entities::EntityKind::GameObject,
                 name: Some("Fishing Bobber".into()),
+                position: Some(WorldPosition::default()),
                 target: Some(EntityId(1)),
                 ..Default::default()
             },
         );
-        // The owned bobber is used after the cast attempt enters its wait phase.
-        engine.fishing_cast_at = Some(Instant::now() - Duration::from_secs(1));
-        assert!(engine.tick_mission().await);
-        let WorkerToProxy::Action(action) = rx.recv().await.unwrap() else {
-            panic!("expected owned bobber use")
-        };
-        assert_eq!(action.command(), &GameplayCommand::Gather(EntityId(31)));
+        assert!(engine.tick_fishing().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "a name or old unit target is not stock object ownership/ready evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn gather_authority_and_fishing_capability_gates_prevent_actions() {
+        let mut state = ready_fishing_state();
+        state.capabilities.can_fish = false;
+        let (mut engine, mut rx) = test_engine(Mission::gather(MissionId(1), "Fishing"), state);
+        engine.state.mission.permissions = PermissionSet::MOVE;
         assert!(engine.tick_mission().await);
         assert!(rx.try_recv().is_err());
+        engine.state.mission.permissions = PermissionSet::GATHER | PermissionSet::LOOT;
+        assert!(engine.tick_mission().await);
+        assert!(rx.try_recv().is_err(), "no profession capability");
+        engine.state.authoritative.capabilities.can_fish = true;
+        engine
+            .state
+            .authoritative
+            .inventory
+            .equipment_slots_authoritative = false;
+        assert!(engine.tick_mission().await);
+        assert!(rx.try_recv().is_err(), "unknown equipped pole");
+        engine
+            .state
+            .authoritative
+            .inventory
+            .equipment_slots_authoritative = true;
+
+        let bobber = |id, owner, ready| wow_state::entities::EntityState {
+            id: EntityId(id),
+            entry: wow_domain::fishing::BOBBER_ENTRY,
+            kind: wow_state::entities::EntityKind::GameObject,
+            summoned_by: Some(EntityId(owner)),
+            position: Some(WorldPosition::default()),
+            interactable: ready,
+            ..Default::default()
+        };
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(EntityId(30), bobber(30, 1, true));
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command() == &GameplayCommand::Fish)
+        );
+
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(EntityId(31), bobber(31, 99, true));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(EntityId(32), bobber(32, 1, false));
+        assert!(engine.tick_mission().await);
+        assert!(
+            rx.try_recv().is_err(),
+            "reject prior, foreign, and unready bobbers"
+        );
+
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(EntityId(32), bobber(32, 1, true));
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command() == &GameplayCommand::UseFishingBobber(EntityId(32)))
+        );
+        assert!(engine.tick_mission().await);
+        assert!(rx.try_recv().is_err(), "only use the new owned bobber once");
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation, 0,
+            "no catch is inferred from a send"
+        );
+    }
+
+    #[tokio::test]
+    async fn fishing_revalidates_current_observed_bobber_and_gather_permission_at_send() {
+        let (mut engine, mut rx) = test_engine(
+            Mission::gather(MissionId(1), "Fishing"),
+            ready_fishing_state(),
+        );
+        let target = EntityId(31);
+        engine.state.authoritative.entities.0.insert(
+            target,
+            wow_state::entities::EntityState {
+                id: target,
+                entry: wow_domain::fishing::BOBBER_ENTRY,
+                kind: wow_state::entities::EntityKind::GameObject,
+                summoned_by: Some(EntityId(99)),
+                position: Some(WorldPosition::default()),
+                interactable: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            engine
+                .propose_command(GameplayCommand::UseFishingBobber(target), false)
+                .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cannot use another character's ready bobber"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .summoned_by = Some(EntityId(1));
+        engine.state.mission.permissions = PermissionSet::QUEST;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::UseFishingBobber(target), false)
+                .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "quest permission does not authorize fishing"
+        );
+        engine.state.mission.permissions = PermissionSet::GATHER;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::UseFishingBobber(target), false)
+                .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "opening bot-serviced loot also requires LOOT permission"
+        );
+        engine.state.mission.permissions = PermissionSet::GATHER | PermissionSet::LOOT;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::UseGameObject(target), false)
+                .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "generic game-object actions cannot bypass the bobber grant"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .map = 2;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::UseFishingBobber(target), false)
+                .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a bobber on another map is not actionable"
+        );
     }
 
     #[tokio::test]
@@ -14399,6 +14875,53 @@ mod tests {
             .unwrap()
             .target = None;
         assert!(!engine.safe_reclaim_position(EntityId(1), death, death));
+    }
+
+    #[tokio::test]
+    async fn a_server_selected_self_resurrection_precedes_normal_release() {
+        let (mut engine, mut proxy) = combat_engine();
+        engine.state.authoritative.entities.0.remove(&EntityId(9));
+        let player = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap();
+        player.health = Some((0, 100));
+        player.self_resurrection_spell = Some(20707);
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) = proxy
+            .try_recv()
+            .expect("known safe recovery must take a step")
+        else {
+            panic!("expected a validated recovery action");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::SelfResurrect {
+                player: EntityId(1),
+                observed_spell: 20707
+            }
+        );
+        engine.last_recovery_action = None;
+        assert!(engine.tick_death_recovery().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "wait for authoritative recovery without repeats"
+        );
+        engine
+            .safety
+            .note_self_resurrection(Instant::now() - Duration::from_secs(4));
+        engine.last_recovery_action = None;
+        assert!(engine.tick_death_recovery().await);
+        let WorkerToProxy::Action(action) = proxy
+            .try_recv()
+            .expect("expired attempt falls back to normal release")
+        else {
+            panic!("expected a validated release action");
+        };
+        assert_eq!(action.command(), &GameplayCommand::ReleaseSpirit);
     }
 
     #[test]

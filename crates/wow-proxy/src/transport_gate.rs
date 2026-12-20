@@ -1,5 +1,5 @@
 use crate::ownership::{ClientKind, OwnershipSnapshot};
-use wow_domain::{GameplayCommand, SendableAction, WorkerGeneration};
+use wow_domain::{SendableAction, WorkerGeneration};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GateRejection {
@@ -24,13 +24,7 @@ pub fn authorize(
     if !owner.permits(ClientKind::Bot) {
         return Err(GateRejection::SourceNotPermitted);
     }
-    if matches!(
-        action.command(),
-        GameplayCommand::MoveTo(_)
-            | GameplayCommand::FaceDirection { .. }
-            | GameplayCommand::StopMovement
-    ) && stamp.movement != owner.movement_epoch
-    {
+    if action.command().requires_movement_fence() && stamp.movement != owner.movement_epoch {
         return Err(GateRejection::StaleMovement);
     }
     Ok(())
@@ -41,8 +35,8 @@ mod tests {
     use super::*;
     use crate::ownership::{AccountOwnership, ControlMode};
     use wow_domain::{
-        ActionId, MovementEpoch, OwnershipGeneration, PlanOrigin, TaskId, ValidatedAction,
-        ValidityStamp, Vec3,
+        ActionId, GameplayCommand, MovementEpoch, OwnershipGeneration, PlanOrigin, TaskId,
+        ValidatedAction, ValidityStamp, Vec3,
     };
 
     fn action(stamp: ValidityStamp, command: GameplayCommand) -> SendableAction {
@@ -71,6 +65,29 @@ mod tests {
                 owner
             ),
             Err(GateRejection::StaleOwnership)
+        );
+    }
+
+    #[test]
+    fn pet_follow_cannot_cross_a_movement_epoch() {
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let mut stamp = ValidityStamp {
+            worker: WorkerGeneration(1),
+            ownership: owner.generation,
+            movement: owner.movement_epoch,
+            ..ValidityStamp::default()
+        };
+        let recall = GameplayCommand::PetFollow {
+            pet: wow_domain::EntityId(9),
+        };
+        assert_eq!(
+            authorize(&action(stamp, recall.clone()), stamp.worker, owner),
+            Ok(())
+        );
+        stamp.movement = MovementEpoch(owner.movement_epoch.0.wrapping_add(1));
+        assert_eq!(
+            authorize(&action(stamp, recall), stamp.worker, owner),
+            Err(GateRejection::StaleMovement)
         );
     }
 

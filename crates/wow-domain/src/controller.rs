@@ -184,6 +184,7 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         | GameplayCommand::UseGameObject(target)
         | GameplayCommand::Loot(target)
         | GameplayCommand::Gather(target)
+        | GameplayCommand::UseFishingBobber(target)
         | GameplayCommand::EnterVehicle(target)
         | GameplayCommand::AcceptQuest { giver: target, .. }
         | GameplayCommand::TurnInQuest { giver: target, .. }
@@ -215,6 +216,9 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
             ..
         }
         | GameplayCommand::ReclaimCorpse { player: target } => Some(*target),
+        GameplayCommand::SelfResurrect { .. }
+        | GameplayCommand::PetFollow { .. }
+        | GameplayCommand::ExploreFrostmaneHold { .. } => return false,
         GameplayCommand::MoveTo(point) => return point.is_finite(),
         GameplayCommand::FaceDirection { orientation } => return orientation.is_finite(),
         GameplayCommand::Cast { target: None, .. }

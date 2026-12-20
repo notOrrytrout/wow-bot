@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 
 /// Spell used by the captured WotLK client to open quest-item game objects.
 pub const QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID: u32 = 6_478;
+/// Verified Frostmane Hold area objective, not a generic trigger capability.
+pub const FROSTMANE_HOLD_QUEST_ID: u32 = 287;
+pub const FROSTMANE_HOLD_TRIGGER_ID: u32 = 169;
+pub const FROSTMANE_HOLD_TRIGGER: WorldPosition = WorldPosition {
+    map: 0,
+    point: Vec3::new(-5_586.46, 679.298, 384.955),
+    orientation: 0.0,
+};
+pub fn is_inside_frostmane_hold_trigger(position: WorldPosition) -> bool {
+    position.map == FROSTMANE_HOLD_TRIGGER.map
+        && position.point.is_finite()
+        && position.point.distance(FROSTMANE_HOLD_TRIGGER.point) <= 8.0
+}
+
 /// Keep this amount of copper after an automatic maintenance purchase.
 pub const MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER: u64 = 1_000;
 /// Limit each automatic vendor purchase to one server-defined lot.
@@ -78,6 +92,12 @@ pub enum GameplayCommand {
         spell: u32,
     },
     ReleaseSpirit,
+    /// Use the self-resurrection option currently offered by the server.
+    /// The spell is validation evidence; the client request does not choose it.
+    SelfResurrect {
+        player: EntityId,
+        observed_spell: u32,
+    },
     QueryCorpse,
     ReclaimCorpse {
         player: EntityId,
@@ -85,6 +105,10 @@ pub enum GameplayCommand {
     Attack(EntityId),
     Interact(EntityId),
     UseGameObject(EntityId),
+    /// Signal entry for one verified quest location; no arbitrary trigger IDs.
+    ExploreFrostmaneHold {
+        player: EntityId,
+    },
     CastGameObject {
         spell: u32,
         target: EntityId,
@@ -113,6 +137,10 @@ pub enum GameplayCommand {
     PetSetReaction {
         pet: EntityId,
         reaction: u8,
+    },
+    /// Recall the confirmed owned pet to its owner without targeting another unit.
+    PetFollow {
+        pet: EntityId,
     },
     PetAttack {
         pet: EntityId,
@@ -256,6 +284,7 @@ pub enum GameplayCommand {
         opcode: u32,
         body: Vec<u8>,
     },
+    UseFishingBobber(EntityId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -264,17 +293,42 @@ pub enum MailTakeTarget {
     Attachment { low_guid: u32 },
 }
 
+impl GameplayCommand {
+    /// Commands tied to the current movement owner, epoch, and world.
+    pub fn requires_movement_fence(&self) -> bool {
+        matches!(
+            self,
+            Self::MoveTo(_)
+                | Self::FaceDirection { .. }
+                | Self::StopMovement
+                | Self::PetFollow { .. }
+                | Self::SelfResurrect { .. }
+                | Self::ExploreFrostmaneHold { .. }
+                | Self::Fish
+                | Self::UseFishingBobber(_)
+        )
+    }
+}
+
 impl PlanOrigin {
     /// Check command classes that are forbidden to an action origin.
     pub fn permits(self, command: &GameplayCommand) -> bool {
+        match command {
+            GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
+            GameplayCommand::ExploreFrostmaneHold { .. } => return self == Self::SystemPolicy,
+            _ => {}
+        }
         match self {
             Self::Dialogue => matches!(command, GameplayCommand::Chat { .. }),
             Self::Llm => !matches!(
                 command,
                 GameplayCommand::Raw { .. }
                     | GameplayCommand::Chat { .. }
+                    | GameplayCommand::UseFishingBobber(_)
+                    | GameplayCommand::Fish
                     | GameplayCommand::CancelMount
                     | GameplayCommand::CancelAura { .. }
+                    | GameplayCommand::PetFollow { .. }
                     | GameplayCommand::TradeAccept { .. }
                     | GameplayCommand::AuctionBuy { .. }
                     | GameplayCommand::MailTake { .. }

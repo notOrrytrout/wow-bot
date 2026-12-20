@@ -460,12 +460,7 @@ impl ConfiguredSessionActor {
                     Ok(()) => {
                         let movement_epoch = action.stamp().movement;
                         let command = action.into_command();
-                        let dispatch = if matches!(
-                            &command,
-                            GameplayCommand::MoveTo(_)
-                                | GameplayCommand::FaceDirection { .. }
-                                | GameplayCommand::StopMovement
-                        ) {
+                        let dispatch = if command.requires_movement_fence() {
                             let sequence = self.next_movement_sequence();
                             GameplayDispatch::BotMovement {
                                 command,

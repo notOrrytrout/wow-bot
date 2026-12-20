@@ -466,6 +466,10 @@ impl ObjectObservationRuntime {
                         }
                     }
                     if self.player_guid == Some(entity.id) {
+                        entity.self_resurrection_spell = observed_self_resurrection_field(
+                            entity.is_dead(),
+                            object.player_fields.get(&PlayerField::SelfResSpell),
+                        );
                         if let Some((skills, slots)) = object
                             .player_fields
                             .get(&PlayerField::SkillInfo)
@@ -872,6 +876,13 @@ fn field_u32(value: &FieldValue) -> Option<u32> {
         FieldValue::Integer(value) => u32::try_from(*value).ok(),
         _ => None,
     }
+}
+
+fn observed_self_resurrection_field(dead: bool, field: Option<&FieldValue>) -> Option<u32> {
+    if !dead {
+        return None;
+    }
+    field.and_then(field_u32).filter(|spell| *spell != 0)
 }
 
 fn player_money(object: &tentacli::plugins::wow::wotlk::realm::object::Object) -> Option<u64> {
@@ -1416,6 +1427,22 @@ mod tests {
         assert!(!runtime.known.contains_key(&EntityId(99)));
         assert!(runtime.known_inventory.is_empty());
         assert!(runtime.last_player_position.is_some_and(|pos| pos.map == 2));
+    }
+
+    #[test]
+    fn self_resurrection_option_requires_death_and_explicit_nonzero_server_field() {
+        let offered = FieldValue::Integer(20707);
+        let cleared = FieldValue::Integer(0);
+        assert_eq!(
+            observed_self_resurrection_field(true, Some(&offered)),
+            Some(20707)
+        );
+        assert_eq!(
+            observed_self_resurrection_field(false, Some(&offered)),
+            None
+        );
+        assert_eq!(observed_self_resurrection_field(true, Some(&cleared)), None);
+        assert_eq!(observed_self_resurrection_field(true, None), None);
     }
 
     #[test]

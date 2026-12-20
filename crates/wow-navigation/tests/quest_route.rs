@@ -51,3 +51,45 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
     }
     panic!("did not reach the objective area from {p:?}, last position {cur:?}");
 }
+
+/// Offline-only fixture for the actual exploration sphere, not the kill area.
+#[test]
+#[ignore = "requires local WotLK maps and mmaps under WOW_TEST_DATA"]
+fn frostmane_ground_route_reaches_verified_trigger_volume() {
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").expect("set WOW_TEST_DATA"));
+    let terrain = TerrainSampler::new(dir.join("maps")).unwrap();
+    let controller = MovementController::new_with_mmaps(terrain, dir.join("mmaps")).unwrap();
+    let mut current = WorldPosition {
+        map: 0,
+        point: Vec3::new(-5_670.42, 687.54, 387.924),
+        orientation: 0.,
+    };
+    let trigger = wow_domain::FROSTMANE_HOLD_TRIGGER;
+    let destination = controller
+        .project_grounded_waypoint(trigger)
+        .expect("verified trigger must have an eligible nearby ground surface");
+    assert!(destination.point.distance(trigger.point) <= 2.0);
+    let route = controller
+        .plan_route_cancellable(current, destination.point, &|| false)
+        .expect("must have a ground route from the documented kill area to the trigger");
+    controller.install_route(route, current.point);
+    for _ in 0..1_000 {
+        if current.point.distance(destination.point) <= 3.0 {
+            assert!(wow_domain::is_inside_frostmane_hold_trigger(current));
+            return;
+        }
+        current.point = controller
+            .next_step_with_3d_arrival(
+                current,
+                destination.point,
+                3.0,
+                LocomotionMode::Ground,
+                true,
+            )
+            .expect("navigation step must respect the ground corridor")
+            .expect("movement ended outside the verified trigger volume")
+            .next;
+    }
+    panic!("offline route did not reach verified Frostmane Hold exploration volume");
+}

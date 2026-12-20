@@ -68,7 +68,9 @@ use wow_world_messages::wrath::{
 /// Game-object use can open a loot window just like a corpse loot request.
 fn bot_loot_target_for_command(command: &GameplayCommand) -> Option<EntityId> {
     match command {
-        GameplayCommand::Loot(target) | GameplayCommand::UseGameObject(target) => Some(*target),
+        GameplayCommand::Loot(target)
+        | GameplayCommand::UseGameObject(target)
+        | GameplayCommand::UseFishingBobber(target) => Some(*target),
         GameplayCommand::CastGameObject {
             spell,
             target,
@@ -4267,6 +4269,39 @@ mod quest_protocol_tests {
         );
         assert!(controlled_abilities_observation(0x0179, &body[..57]).is_none());
         assert!(controlled_abilities_observation(0x0179, &[0; 8]).is_none());
+    }
+
+    #[test]
+    fn fishing_uses_the_existing_typed_self_cast_wire_shape() {
+        let mut clock = MovementClock::default();
+        let player = EntityId(0x0102);
+        let (frame, movement) =
+            encode_gameplay_command(GameplayCommand::Fish, Some(player), None, 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(frame.opcode, 0x012F);
+        assert!(movement.is_none());
+        assert_eq!(frame.body, [0, 0xC4, 0x1D, 0, 0, 0, 2, 0, 0, 0, 3, 2, 1]);
+        assert!(encode_gameplay_command(GameplayCommand::Fish, None, None, 0, &mut clock).is_err());
+    }
+
+    #[test]
+    fn fishing_bobber_uses_stock_object_frame_and_exact_loot_correlation() {
+        let mut clock = MovementClock::default();
+        let target = EntityId(0xF110008B07000001);
+        let typed = GameplayCommand::UseFishingBobber(target);
+        let (frame, movement) = encode_gameplay_command(typed.clone(), None, None, 0, &mut clock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.opcode, 0x00B1);
+        assert_eq!(frame.body, target.0.to_le_bytes());
+        assert!(movement.is_none());
+        assert_eq!(bot_loot_target_for_command(&typed), Some(target));
+        assert_eq!(bot_loot_target_for_command(&GameplayCommand::Fish), None);
+        assert!(
+            encode_gameplay_command(GameplayCommand::Gather(target), None, None, 0, &mut clock)
+                .is_err()
+        );
     }
 
     #[test]

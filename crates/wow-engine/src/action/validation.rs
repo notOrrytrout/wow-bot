@@ -37,14 +37,7 @@ impl ActionValidator {
         if action.stamp.ownership != current.ownership {
             return reject("stale_ownership", "ownership generation changed", false);
         }
-        if action.stamp.movement != current.movement
-            && matches!(
-                action.command,
-                GameplayCommand::MoveTo(_)
-                    | GameplayCommand::FaceDirection { .. }
-                    | GameplayCommand::StopMovement
-            )
-        {
+        if action.stamp.movement != current.movement && action.command.requires_movement_fence() {
             return reject("stale_movement", "movement epoch changed", false);
         }
         if snapshot.state.desync.suspect {
@@ -79,6 +72,13 @@ impl ActionValidator {
             );
         }
 
+        if matches!(action.command, GameplayCommand::Gather(_)) {
+            return reject(
+                "gather_dispatch_unavailable",
+                "generic gathering has no verified proxy action",
+                false,
+            );
+        }
         if let Some(movement) = spatial::movement_requirement(snapshot, &action.command) {
             return ValidationOutcome::NeedsMovement(movement);
         }
@@ -109,6 +109,16 @@ impl ActionValidator {
             &context.fresh_group_loot_rolls,
         ) {
             return outcome;
+        }
+        if let GameplayCommand::PetFollow { pet } = &action.command
+            && action.origin == PlanOrigin::SystemPolicy
+            && wow_policy::combat::pets::escape_recall_pet(snapshot) != Some(*pet)
+        {
+            return reject(
+                "pet_follow_defense",
+                "automatic pet follow would interrupt unconfirmed or owner defense combat",
+                true,
+            );
         }
         if let Err(outcome) =
             validate_bank_keep_item_ids(snapshot, &action.command, &context.bank_keep_item_ids)
@@ -290,6 +300,20 @@ fn validate_spatial_command(
                 false,
             ));
         }
+        GameplayCommand::SelfResurrect {
+            player,
+            observed_spell,
+        } => {
+            if wow_state::life::observed_self_resurrection(&snapshot.state, *player)
+                != Some(*observed_spell)
+            {
+                return Err(reject(
+                    "self_resurrection_not_offered",
+                    "current dead player has no matching server-selected self-resurrection",
+                    true,
+                ));
+            }
+        }
         GameplayCommand::PetAttack { pet, target } => {
             if snapshot.state.pet.guid != Some(*pet)
                 || snapshot
@@ -314,6 +338,20 @@ fn validate_spatial_command(
                 ));
             }
         }
+        GameplayCommand::UseGameObject(target) | GameplayCommand::Gather(target)
+            if snapshot
+                .state
+                .entities
+                .0
+                .get(target)
+                .is_some_and(wow_policy::gathering::fishing::is_fishing_bobber) =>
+        {
+            return Err(reject(
+                "fishing_bobber_action_required",
+                "generic object interactions cannot use a fishing bobber",
+                false,
+            ));
+        }
         GameplayCommand::Interact(entity)
         | GameplayCommand::UseGameObject(entity)
         | GameplayCommand::CastGameObject { target: entity, .. }
@@ -326,6 +364,15 @@ fn validate_spatial_command(
                 "unknown_entity",
                 "target is not authoritative",
             )?;
+        }
+        GameplayCommand::ExploreFrostmaneHold { player } => {
+            if !wow_policy::questing::frostmane::can_activate(snapshot, *player) {
+                return Err(reject(
+                    "frostmane_location_not_authorized",
+                    "Frostmane Hold needs confirmed quest kills and the living stationary player inside the verified trigger",
+                    true,
+                ));
+            }
         }
         GameplayCommand::Cast { spell, target } => {
             if !snapshot.state.capabilities.spells.contains(spell)
@@ -457,12 +504,31 @@ fn validate_spatial_command(
                 ));
             }
         }
-        GameplayCommand::Fish if !snapshot.state.capabilities.can_fish => {
-            return Err(reject(
-                "cannot_fish",
-                "fishing capability is not authoritative",
-                false,
-            ));
+        GameplayCommand::Fish => {
+            if !wow_policy::gathering::fishing::stationary_angling_player(snapshot).is_some_and(
+                |(owner, _)| wow_policy::gathering::fishing::can_start_cast(snapshot, owner),
+            ) {
+                return Err(reject(
+                    "fishing_not_ready",
+                    "fishing requires a known spell, stationary player, and equipped fishing pole",
+                    true,
+                ));
+            }
+        }
+        GameplayCommand::UseFishingBobber(target) => {
+            let ready = wow_policy::gathering::fishing::stationary_angling_player(snapshot)
+                .is_some_and(|(owner, position)| {
+                    snapshot.state.entities.0.get(target).is_some_and(|bobber| {
+                        wow_policy::gathering::fishing::ready_owned_bobber(bobber, owner, position)
+                    })
+                });
+            if !ready {
+                return Err(reject(
+                    "fishing_bobber_not_ready",
+                    "fishing requires a nearby ready bobber owned by the current character",
+                    true,
+                ));
+            }
         }
         GameplayCommand::UseItem { item, target } => {
             if !snapshot.state.inventory.has(*item, 1) {
@@ -677,6 +743,15 @@ fn validate_economy_command(
                     "invalid_equipment_target",
                     "item cannot equip to the selected authoritative slot",
                     false,
+                ));
+            }
+        }
+        GameplayCommand::PetFollow { pet } => {
+            if !wow_policy::combat::pets::pet_follow_is_ready(snapshot, *pet) {
+                return Err(reject(
+                    "stale_pet_follow",
+                    "pet follow requires an observed living owned pet on the current floor",
+                    true,
                 ));
             }
         }
@@ -1214,10 +1289,12 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::CancelMount
         | GameplayCommand::CancelAura { .. } => PermissionSet::MOVE,
         GameplayCommand::ReleaseSpirit
+        | GameplayCommand::SelfResurrect { .. }
         | GameplayCommand::QueryCorpse
         | GameplayCommand::ReclaimCorpse { .. } => PermissionSet::empty(),
         GameplayCommand::Attack(_)
         | GameplayCommand::PetAttack { .. }
+        | GameplayCommand::PetFollow { .. }
         | GameplayCommand::Cast { .. }
         | GameplayCommand::EnterVehicle(_)
         | GameplayCommand::VehicleCast { .. } => PermissionSet::COMBAT,
@@ -1236,7 +1313,10 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         }
         GameplayCommand::Loot(_) => PermissionSet::LOOT,
         GameplayCommand::Gather(_) | GameplayCommand::Fish => PermissionSet::GATHER,
-        GameplayCommand::QueryQuestGivers
+        // The matched loot window is automatically serviced by the proxy.
+        GameplayCommand::UseFishingBobber(_) => PermissionSet::GATHER | PermissionSet::LOOT,
+        GameplayCommand::ExploreFrostmaneHold { .. }
+        | GameplayCommand::QueryQuestGivers
         | GameplayCommand::QueryQuest { .. }
         | GameplayCommand::AcceptQuest { .. }
         | GameplayCommand::TurnInQuest { .. }
@@ -1274,6 +1354,12 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
 fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
     if matches!(
         command,
+        GameplayCommand::Fish | GameplayCommand::UseFishingBobber(_)
+    ) {
+        return origin == PlanOrigin::SystemPolicy;
+    }
+    if matches!(
+        command,
         GameplayCommand::CancelMount
             | GameplayCommand::CancelAura { .. }
             | GameplayCommand::EquipItem { .. }
@@ -1297,6 +1383,7 @@ fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
             | GameplayCommand::BattlegroundLeave { .. }
             | GameplayCommand::LootRollVote { .. }
             | GameplayCommand::PetAttack { .. }
+            | GameplayCommand::PetFollow { .. }
     ) && !matches!(origin, PlanOrigin::SystemPolicy | PlanOrigin::Operator)
     {
         return false;
@@ -1469,6 +1556,108 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot::from_state(&in_world_state())
+    }
+
+    #[test]
+    fn pet_follow_final_validation_requires_live_owned_pet_and_preserves_defense() {
+        let mut state = in_world_state();
+        let owner = EntityId(1);
+        let pet = EntityId(2);
+        let enemy = EntityId(3);
+        let at = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        state.session.character_guid = Some(owner.0);
+        state.position.player = Some(at);
+        state.pet.control_known = true;
+        state.pet.guid = Some(pet);
+        for (id, kind, target) in [
+            (owner, EntityKind::Player, None),
+            (pet, EntityKind::Unit, Some(enemy)),
+            (enemy, EntityKind::Unit, Some(pet)),
+        ] {
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind,
+                    target,
+                    position: Some(at),
+                    health: Some((10, 10)),
+                    summoned_by: (id == pet).then_some(owner),
+                    ..Default::default()
+                },
+            );
+        }
+        let validate = |state: &AuthoritativeState, origin, target_pet| {
+            ActionValidator::validate(
+                &Snapshot::from_state(state),
+                ValidationContext {
+                    current: base_stamp(),
+                    stage: ActivationStage::Act,
+                    permissions: PermissionSet::COMBAT,
+                    bank_keep_item_ids: Vec::new(),
+                    auto_professions_enabled: true,
+                    battleground_pvp_authorized: false,
+                    fresh_group_loot_rolls: Vec::new(),
+                },
+                ProposedAction {
+                    id: ActionId(1),
+                    task: TaskId(1),
+                    origin,
+                    stamp: base_stamp(),
+                    command: GameplayCommand::PetFollow { pet: target_pet },
+                },
+            )
+        };
+
+        assert!(matches!(
+            validate(&state, PlanOrigin::SystemPolicy, pet),
+            ValidationOutcome::Sendable(_)
+        ));
+        assert!(
+            matches!(validate(&state, PlanOrigin::Llm, pet), ValidationOutcome::Rejected(failure)
+            if failure.code == "origin_forbidden")
+        );
+        assert!(
+            matches!(validate(&state, PlanOrigin::Operator, enemy), ValidationOutcome::Rejected(failure)
+            if failure.code == "stale_pet_follow")
+        );
+
+        let hostile_player = EntityId(4);
+        state.entities.0.insert(
+            hostile_player,
+            EntityState {
+                id: hostile_player,
+                kind: EntityKind::Player,
+                hostile: true,
+                target: Some(owner),
+                health: Some((10, 10)),
+                position: Some(at),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(validate(&state, PlanOrigin::SystemPolicy, pet), ValidationOutcome::Rejected(failure)
+            if failure.code == "pet_follow_defense")
+        );
+        state.entities.0.remove(&hostile_player);
+
+        state.entities.0.get_mut(&enemy).unwrap().target = Some(owner);
+        assert!(
+            matches!(validate(&state, PlanOrigin::SystemPolicy, pet), ValidationOutcome::Rejected(failure)
+            if failure.code == "pet_follow_defense")
+        );
+        assert!(matches!(
+            validate(&state, PlanOrigin::Operator, pet),
+            ValidationOutcome::Sendable(_)
+        ));
+        state.entities.0.get_mut(&pet).unwrap().mark_dead();
+        assert!(
+            matches!(validate(&state, PlanOrigin::Operator, pet), ValidationOutcome::Rejected(failure)
+            if failure.code == "stale_pet_follow")
+        );
     }
 
     fn battleground_snapshot(
