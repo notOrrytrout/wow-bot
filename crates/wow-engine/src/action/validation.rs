@@ -437,6 +437,13 @@ fn validate_spatial_command(
                     false,
                 ));
             }
+            if !wow_policy::maintenance::warlock_companion_recovery_is_safe(snapshot, *player) {
+                return Err(reject(
+                    "unsafe_companion_recovery",
+                    "demon summon requires confirmed absent or dead pet and calm stationary player",
+                    true,
+                ));
+            }
             if let Err(reason) = wow_policy::combat::readiness::check_spell_readiness(
                 snapshot,
                 *spell,

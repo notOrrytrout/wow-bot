@@ -470,10 +470,17 @@ fn player_level_is_authoritative(snapshot: &Snapshot) -> bool {
 
 /// Convert the policy decision to the one shared action shape used by every engine combat path.
 pub fn select_action(snapshot: &Snapshot, target: EntityId) -> Result<CombatAction, &'static str> {
-    if let Some(spell) = select_interrupt(snapshot, target) {
+    if let Some(spell) = select_interrupt(snapshot, target, Millis::wall_clock_now().0) {
         return Ok(cast_action(spell, target, CAST_POLL_INTERVAL));
     }
+    select_action_without_interrupt(snapshot, target)
+}
 
+/// Use the ordinary combat rotation after the caller has handled urgent casts.
+pub fn select_action_without_interrupt(
+    snapshot: &Snapshot,
+    target: EntityId,
+) -> Result<CombatAction, &'static str> {
     if let Some((spell, heal_target)) = select_heal(snapshot) {
         return Ok(cast_action(spell, heal_target, combat_cycle(snapshot)));
     }
@@ -774,14 +781,13 @@ fn fallback_cycle(cycle: std::time::Duration) -> std::time::Duration {
     }
 }
 
-fn select_interrupt(snapshot: &Snapshot, target: EntityId) -> Option<u32> {
+pub fn select_interrupt(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
     let target_state = snapshot.state.entities.0.get(&target)?;
     if !target_state.hostile || target_state.is_dead() {
         return None;
     }
-    let now_ms = Millis::wall_clock_now().0;
     let cast = snapshot.state.active_casts.get(&target)?;
-    if cast.ends_at_ms <= now_ms {
+    if cast.started_at_ms > now_ms || cast.ends_at_ms <= now_ms {
         return None;
     }
     let class_id = snapshot.state.capabilities.class_id?;

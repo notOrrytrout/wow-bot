@@ -51,9 +51,13 @@ pub fn caster_reposition_context<'a>(
         return None;
     };
     let enemy = threat.position?;
-    if encounter.reason != "defend"
-        || encounter.player != 1
-        || threat.target != player
+    let directed_at_player =
+        encounter.reason == "defend" && encounter.player == 1 && threat.target == player;
+    let directed_at_owned_pet = encounter.reason == "defend_companion"
+        && encounter.player == 0
+        && encounter.companions == 1
+        && confirmed_same_floor_pet(snapshot, player, position, threat.target);
+    if !(directed_at_player || directed_at_owned_pet)
         || !matches!(state.capabilities.class_id, Some(5 | 8 | 9))
         || encounter.health.is_none_or(|health| health < 0.55)
         || encounter.mana.is_none_or(|mana| mana < 0.35)
@@ -79,6 +83,30 @@ pub fn caster_reposition_context<'a>(
         return None;
     }
     Some((position, threat))
+}
+
+fn confirmed_same_floor_pet(
+    snapshot: &Snapshot,
+    player: EntityId,
+    position: WorldPosition,
+    pet: EntityId,
+) -> bool {
+    let state = &snapshot.state;
+    pet != player
+        && state.pet.control_known
+        && state.pet.guid == Some(pet)
+        && state.entities.0.get(&pet).is_some_and(|entity| {
+            entity.kind == EntityKind::Unit
+                && entity.summoned_by.is_none_or(|owner| owner == player)
+                && entity
+                    .health
+                    .is_some_and(|(current, max)| current > 0 && max >= current)
+                && entity.position.is_some_and(|observed| {
+                    observed.map == position.map
+                        && observed.point.is_finite()
+                        && (observed.point.z - position.point.z).abs() <= TACTICAL_MAX_ELEVATION
+                })
+        })
 }
 
 /// Propose only a short move directly away from the one confirmed attacker,
@@ -441,6 +469,103 @@ mod tests {
             evaluate(&snapshot, &cast).is_none(),
             "no pre-pull reposition"
         );
+    }
+
+    #[test]
+    fn caster_repositions_away_from_the_enemy_targeting_its_owned_pet() {
+        let mut snapshot = pack(1, 7);
+        let player = EntityId(1);
+        let enemy = EntityId(2);
+        let pet = EntityId(9);
+        let me = snapshot.state.entities.0.get_mut(&player).unwrap();
+        me.power_type = Some(0);
+        me.power = Some((90, 100));
+        snapshot.state.capabilities.spells.insert(686);
+        snapshot.state.pet.guid = Some(pet);
+        snapshot.state.pet.control_known = true;
+        snapshot.state.entities.0.insert(
+            pet,
+            EntityState {
+                id: pet,
+                kind: EntityKind::Unit,
+                summoned_by: Some(player),
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(7., 4., 0.),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let threat = snapshot.state.entities.0.get_mut(&enemy).unwrap();
+        threat.hostile = true;
+        threat.target = Some(pet);
+
+        let cast = GameplayCommand::Cast {
+            spell: 686,
+            target: Some(enemy),
+        };
+        let evaluate =
+            |s: &Snapshot| caster_reposition_destination(s, &assess(s, |_, _| false, false), &cast);
+        assert_eq!(
+            evaluate(&snapshot)
+                .expect("confirmed pet target admits the small move")
+                .point,
+            Vec3::new(-6., 0., 0.),
+            "the vector is away from the enemy, not its pet target",
+        );
+
+        let mut changed = snapshot.clone();
+        changed.state.pet.control_known = false;
+        assert!(evaluate(&changed).is_none());
+        let mut changed = snapshot.clone();
+        changed.state.entities.0.get_mut(&pet).unwrap().summoned_by = Some(EntityId(33));
+        assert!(evaluate(&changed).is_none());
+        let mut changed = snapshot.clone();
+        changed.state.entities.0.get_mut(&pet).unwrap().health = Some((0, 100));
+        assert!(evaluate(&changed).is_none());
+        let mut changed = snapshot.clone();
+        changed
+            .state
+            .entities
+            .0
+            .get_mut(&pet)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .map = 2;
+        assert!(evaluate(&changed).is_none());
+        let mut changed = snapshot.clone();
+        let enemy_without_target = changed.state.entities.0.get_mut(&enemy).unwrap();
+        enemy_without_target.target = None;
+        // The enemy and pet are diagonally separated by (4, 4).
+        enemy_without_target.position.as_mut().unwrap().orientation = std::f32::consts::FRAC_PI_4;
+        assert!(
+            evaluate(&changed).is_none(),
+            "heading alone does not prove an attack"
+        );
+        let mut changed = snapshot.clone();
+        changed
+            .state
+            .entities
+            .0
+            .get_mut(&enemy)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 35.;
+        assert!(
+            evaluate(&changed).is_none(),
+            "do not move away outside the cast envelope"
+        );
+        let mut changed = snapshot;
+        let mut second = changed.state.entities.0[&enemy].clone();
+        second.id = EntityId(8);
+        changed.state.entities.0.insert(second.id, second);
+        assert!(evaluate(&changed).is_none());
     }
 
     #[test]

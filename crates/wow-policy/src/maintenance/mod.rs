@@ -1997,6 +1997,61 @@ fn hunter_pet_care(
     })
 }
 
+/// Confirm a safe stationary window and missing (or visibly dead) demon.
+/// A pet GUID without a visible unit is not proof of death or absence.
+pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId) -> bool {
+    use wow_state::entities::EntityKind;
+
+    let state = &snapshot.state;
+    let Some(position) = state.position.player.filter(|p| p.point.is_finite()) else {
+        return false;
+    };
+    let Some(caster) = state.entities.0.get(&player) else {
+        return false;
+    };
+    state.session.in_world
+        && state.session.character_guid == Some(player.0)
+        && state.capabilities.class_id == Some(9)
+        && state.pet.has_active_pet(&state.entities) == Some(false)
+        && crate::safety::player_can_do_stationary_work(snapshot)
+        && caster.health.is_some_and(|(health, _)| health > 0)
+        && caster.in_combat() == Some(false)
+        && caster.mounted() == Some(false)
+        && !state
+            .auras
+            .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        && crate::combat::engagement::attackers(snapshot).is_empty()
+        && !state.entities.0.values().any(|entity| {
+            if entity.is_dead() {
+                return false;
+            }
+            // Independent observed ownership can contradict an empty pet bar.
+            if entity.kind == EntityKind::Unit && entity.summoned_by == Some(player) {
+                return true;
+            }
+            entity.hostile
+                && matches!(entity.kind, EntityKind::Unit | EntityKind::Player)
+                && entity.position.is_some_and(|enemy| {
+                    enemy.map == position.map && enemy.point.distance(position.point) <= 18.0
+                })
+        })
+}
+
+pub fn select_confirmed_warlock_summon(
+    snapshot: &Snapshot,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+) -> Option<(u32, EntityId)> {
+    let player = EntityId(snapshot.state.session.character_guid?);
+    if !warlock_companion_recovery_is_safe(snapshot, player) {
+        return None;
+    }
+    match warlock_pet_care(snapshot, 9, player, retry_after, now)? {
+        MaintenanceDecision::SummonPet { spell, player } => Some((spell, player)),
+        _ => None,
+    }
+}
+
 /// Restore an absent or dead Warlock demon before ordinary buffs.
 fn warlock_pet_care(
     snapshot: &Snapshot,

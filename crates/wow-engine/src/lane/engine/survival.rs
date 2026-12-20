@@ -121,7 +121,7 @@ const TACTICAL_ENCOUNTER_QUIET: Duration = Duration::from_secs(5);
 struct CasterEngagement {
     tried: bool,
     quiet_since: Option<Instant>,
-    active: Option<(EntityId, Instant)>,
+    active: Option<(EntityId, u32, Instant)>,
 }
 
 impl CasterEngagement {
@@ -137,9 +137,9 @@ impl CasterEngagement {
         }
     }
 
-    fn begin(&mut self, target: EntityId, now: Instant) {
+    fn begin(&mut self, target: EntityId, spell: u32, now: Instant) {
         self.tried = true;
-        self.active = Some((target, now + TACTICAL_REPOSITION_BUDGET));
+        self.active = Some((target, spell, now + TACTICAL_REPOSITION_BUDGET));
     }
 }
 
@@ -315,8 +315,16 @@ impl LaneEngine {
         target: EntityId,
         command: &GameplayCommand,
     ) -> bool {
+        let GameplayCommand::Cast {
+            spell,
+            target: Some(cast_target),
+        } = command
+        else {
+            return false;
+        };
         let now = Instant::now();
-        if self.safety.caster_engagement.tried
+        if *cast_target != target
+            || self.safety.caster_engagement.tried
             || self.pending_movement.is_some()
             || self.pending_facing.is_some()
             || self.pending_dismount.is_some()
@@ -336,7 +344,7 @@ impl LaneEngine {
         ) else {
             return false;
         };
-        self.safety.caster_engagement.begin(target, now);
+        self.safety.caster_engagement.begin(target, *spell, now);
         let work = self.set_work(QuestWorkKey::TravelToObjective {
             quest: 0,
             objective: 0,
@@ -367,10 +375,43 @@ impl LaneEngine {
         self.safety
             .caster_engagement
             .active
-            .is_some_and(|(target, deadline)| {
+            .is_some_and(|(target, _, deadline)| {
                 now < deadline
                     && wow_policy::combat::survival::caster_reposition_context(snapshot, encounter)
                         .is_some_and(|(_, threat)| threat.id == target)
+                    && self.pending_movement.as_ref().is_some_and(|movement| {
+                        self.tactical_cast_envelope_contains(
+                            movement.destination.map,
+                            &[movement.destination.point],
+                        )
+                    })
+            })
+    }
+
+    /// A target can move while its pet engagement is still valid. Keep the
+    /// committed route and each step within the selected cast's live envelope.
+    pub(super) fn tactical_cast_envelope_contains(&self, map: u32, points: &[Vec3]) -> bool {
+        let Some((target, spell, _)) = self.safety.caster_engagement.active else {
+            return false;
+        };
+        let Some(enemy) = self
+            .state
+            .authoritative
+            .entities
+            .0
+            .get(&target)
+            .and_then(|entity| entity.position)
+            .filter(|position| position.map == map && position.point.is_finite())
+        else {
+            return false;
+        };
+        let Some((minimum, maximum)) = wow_policy::combat::spells::range_for(spell, true) else {
+            return false;
+        };
+        !points.is_empty()
+            && points.iter().all(|point| {
+                let distance = point.distance(enemy.point);
+                distance >= minimum && distance <= maximum
             })
     }
 
@@ -526,6 +567,17 @@ impl LaneEngine {
             && (encounter.escape_routes.is_empty() || !can_plan_escape)
         {
             "defend_no_exit"
+        } else if !escaping
+            && encounter.player > 0
+            && (encounter.decision == "flee" || protected)
+            && self
+                .safety
+                .escape_retry
+                .is_some_and(|deadline| now < deadline)
+        {
+            // No escape step is available this tick, but the player is still
+            // under direct pressure. Let normal defense act while the route cools.
+            "defend_escape_cooldown"
         } else if target.is_some() && (escaping || encounter.decision == "flee" || protected) {
             "flee"
         } else {
@@ -617,10 +669,10 @@ mod tests {
     fn caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch() {
         let now = Instant::now();
         let mut engagement = CasterEngagement::default();
-        engagement.begin(EntityId(1), now);
+        engagement.begin(EntityId(1), 686, now);
         assert_eq!(
             engagement.active,
-            Some((EntityId(1), now + TACTICAL_REPOSITION_BUDGET))
+            Some((EntityId(1), 686, now + TACTICAL_REPOSITION_BUDGET))
         );
         engagement.observe(true, now + Duration::from_secs(8));
         assert!(engagement.tried);

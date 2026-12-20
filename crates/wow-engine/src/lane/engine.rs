@@ -20,6 +20,8 @@ use wow_policy::questing::{
 use wow_state::{ProtocolObservation, Snapshot, reduce};
 
 mod battleground_escort;
+mod combat_interrupt;
+mod companion_recovery;
 mod debug_action;
 mod local_search;
 mod taming;
@@ -555,6 +557,7 @@ pub struct LaneEngine {
     corpse_reclaim_attempts: u8,
     corpse_recovery_generation: u64,
     last_survival_action: Option<(EntityId, Instant)>,
+    pve_interrupts: combat_interrupt::PveInterrupts,
     fishing_cast_at: Option<Instant>,
     fishing_retry_after: Option<Instant>,
     group_pull_delay: Option<GroupPullDelay>,
@@ -666,6 +669,7 @@ impl LaneEngine {
             corpse_reclaim_attempts: 0,
             corpse_recovery_generation,
             last_survival_action: None,
+            pve_interrupts: Default::default(),
             fishing_cast_at: None,
             fishing_retry_after: None,
             group_pull_delay: None,
@@ -1446,6 +1450,36 @@ impl LaneEngine {
                     ProtocolObservation::EntityUpsert { entity } => Some(entity.id),
                     _ => None,
                 };
+                // A new, grounded unit targeting a protected entity can wake
+                // normal recovery immediately. Routine refreshes of the same
+                // target on the same map leave the existing combat pacing intact.
+                let newly_targeting_unit = match &o {
+                    ProtocolObservation::EntityUpsert { entity }
+                        if entity.kind == wow_state::entities::EntityKind::Unit
+                            && !entity.is_dead()
+                            && entity.target.is_some()
+                            && entity.position.is_some_and(|p| p.point.is_finite())
+                            && self
+                                .state
+                                .authoritative
+                                .entities
+                                .0
+                                .get(&entity.id)
+                                .is_none_or(|old| {
+                                    old.is_dead()
+                                        || old.target != entity.target
+                                        || old.position.map(|p| p.map)
+                                            != entity.position.map(|p| p.map)
+                                }) =>
+                    {
+                        Some(entity.id)
+                    }
+                    _ => None,
+                };
+                let enemy_cast_started = match &o {
+                    ProtocolObservation::CastStarted { caster, .. } => Some(*caster),
+                    _ => None,
+                };
                 let listed_trainer = match &o {
                     ProtocolObservation::TrainerList { trainer, .. } => Some(*trainer),
                     _ => None,
@@ -1643,6 +1677,55 @@ impl LaneEngine {
                             "domains": format!("{:?}", delta.changed),
                         }),
                     );
+                }
+                if let Some(attacker) = newly_targeting_unit
+                    && self.pending_debug.is_none()
+                    && self.state.runnable()
+                    && self.state.activation == ActivationStage::Act
+                    && self.state.authoritative.session.in_world
+                    && self.player_life_status() == PlayerLifeStatus::Alive
+                {
+                    let snapshot = Snapshot::from_state(&self.state.authoritative);
+                    if wow_policy::combat::engagement::is_attacking_player_or_group(
+                        &snapshot, attacker,
+                    ) {
+                        self.diagnostic(
+                            DiagnosticStream::Transition,
+                            "combat_threat_wakeup",
+                            serde_json::json!({"attacker":attacker,"revision":delta.revision.get()}),
+                        );
+                        return self.tick_mission().await;
+                    }
+                }
+                if let Some(target) = enemy_cast_started
+                    && self.state.runnable()
+                    && self.state.activation == ActivationStage::Act
+                    && self.state.authoritative.session.in_world
+                    && self
+                        .state
+                        .authoritative
+                        .entities
+                        .0
+                        .get(&target)
+                        .is_some_and(|entity| {
+                            entity.kind == wow_state::entities::EntityKind::Unit
+                                && entity.hostile
+                                && !entity.is_dead()
+                        })
+                {
+                    let snapshot = Snapshot::from_state(&self.state.authoritative);
+                    let recovery = wow_policy::combat::engagement::is_attacking_player_or_group(
+                        &snapshot, target,
+                    );
+                    let quest_combat = matches!(
+                        self.pending_quest_action,
+                        Some(PendingQuestAction::Combat { target: current, .. }) if current == target
+                    );
+                    if (recovery || quest_combat)
+                        && let Some(running) = self.try_pve_interrupt(target, recovery).await
+                    {
+                        return running;
+                    }
                 }
             }
             LaneMessage::ReplaceMission(m) => {
@@ -1952,6 +2035,9 @@ impl LaneEngine {
         }
         if self.pending_movement.is_some() {
             return true;
+        }
+        if let Some(result) = self.tick_safe_warlock_companion_recovery(&snapshot).await {
+            return result;
         }
         if !self.bag_full_loot_targets.is_empty()
             && let Some(result) = self.tick_bag_relief(&snapshot).await
@@ -2962,7 +3048,7 @@ impl LaneEngine {
         if self.last_survival_action.is_some_and(|(previous, at)| {
             previous == target && at.elapsed() < Duration::from_millis(2750)
         }) {
-            return true;
+            return self.try_pve_interrupt(target, true).await.unwrap_or(true);
         }
         self.dispatch_combat_target(target, true).await
     }
@@ -3877,6 +3963,11 @@ impl LaneEngine {
                 )
             }
             wow_policy::maintenance::MaintenanceDecision::SummonPet { spell, player } => {
+                if snapshot.state.capabilities.class_id == Some(9) {
+                    return self
+                        .dispatch_ready_companion_summon(&snapshot, spell, player, now)
+                        .await;
+                }
                 let status = format!("summon_pet:{spell}:{}", player.0);
                 if self.last_maintenance_status.as_deref() != Some(&status) {
                     tracing::info!(lane=?self.state.lane, spell, ?player, "class pet maintenance selected a summon");
@@ -5216,13 +5307,16 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
-                            if movement.purpose.checks_combat_route_risk()
+                            if (movement.purpose.checks_combat_route_risk()
                                 && !combat_movement_route_is_safe(
                                     movement.purpose,
                                     player.point,
                                     plan.points(),
                                     &self.safety.encounter.escape_danger,
-                                )
+                                ))
+                                || (movement.purpose == MovementPurpose::TacticalReposition
+                                    && !self
+                                        .tactical_cast_envelope_contains(player.map, plan.points()))
                             {
                                 movement.destination.point = destination;
                                 self.diagnostic(
@@ -5576,13 +5670,15 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
-                if movement.purpose.checks_combat_route_risk()
+                if (movement.purpose.checks_combat_route_risk()
                     && !combat_movement_route_is_safe(
                         movement.purpose,
                         player.point,
                         &[step.next],
                         &self.safety.encounter.escape_danger,
-                    )
+                    ))
+                    || (movement.purpose == MovementPurpose::TacticalReposition
+                        && !self.tactical_cast_envelope_contains(player.map, &[step.next]))
                 {
                     self.diagnostic(
                         DiagnosticStream::Navigation,
@@ -5860,6 +5956,11 @@ impl LaneEngine {
     }
 
     async fn tick_quest(&mut self) -> bool {
+        if let Some(PendingQuestAction::Combat { target, .. }) = self.pending_quest_action
+            && let Some(running) = self.try_pve_interrupt(target, false).await
+        {
+            return running;
+        }
         if self.pending_quest_action_blocks() {
             return true;
         }
@@ -7427,7 +7528,12 @@ impl LaneEngine {
             }
             return proposed;
         }
-        let selected = match wow_policy::combat::selector::select_action(&snapshot, target) {
+        if let Some(running) = self.try_pve_interrupt(target, recovery).await {
+            return running;
+        }
+        let selected = match wow_policy::combat::selector::select_action_without_interrupt(
+            &snapshot, target,
+        ) {
             Ok(selected) => selected,
             Err(reason) => {
                 let source = if recovery { "survival" } else { "quest" };
@@ -8286,25 +8392,7 @@ impl LaneEngine {
             return true;
         }
         match finalize(&snapshot, self.validation_context(), action) {
-            ValidationOutcome::Sendable(action) => {
-                let repair_request =
-                    matches!(original_command, GameplayCommand::RepairEquipment { .. });
-                tracing::info!(lane=?self.state.lane, action=?action.id(), command=?action.command(), "validated gameplay action queued for proxy");
-                let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
-                self.last_dispatch = if sent {
-                    DispatchOutcome::Sent
-                } else {
-                    DispatchOutcome::TransportClosed
-                };
-                if sent && repair_request {
-                    self.repair_pending = Some((
-                        self.state.authoritative.inventory.equipment_condition,
-                        Instant::now(),
-                    ));
-                    self.repair_retry_after = None;
-                }
-                sent
-            }
+            ValidationOutcome::Sendable(action) => self.send_validated_action(action).await,
             ValidationOutcome::NeedsMovement(requirement) => {
                 let Some(destination) = self.safe_npc_approach_destination(
                     &snapshot,
@@ -8351,6 +8439,25 @@ impl LaneEngine {
                 true
             }
         }
+    }
+
+    async fn send_validated_action(&mut self, action: SendableAction) -> bool {
+        let repair_request = matches!(action.command(), GameplayCommand::RepairEquipment { .. });
+        tracing::info!(lane=?self.state.lane, action=?action.id(), command=?action.command(), "validated gameplay action queued for proxy");
+        let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        self.last_dispatch = if sent {
+            DispatchOutcome::Sent
+        } else {
+            DispatchOutcome::TransportClosed
+        };
+        if sent && repair_request {
+            self.repair_pending = Some((
+                self.state.authoritative.inventory.equipment_condition,
+                Instant::now(),
+            ));
+            self.repair_retry_after = None;
+        }
+        sent
     }
 
     /// Turn the active mover toward the target before retrying its action.
@@ -8490,6 +8597,7 @@ impl LaneEngine {
         self.safety = Default::default();
         self.last_logged_player_life_status = None;
         self.last_survival_action = None;
+        self.pve_interrupts = Default::default();
     }
 }
 
@@ -11277,6 +11385,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observed_new_attacker_preempts_quest_movement_without_waiting_for_mission_tick() {
+        let (mut engine, mut proxy) = combat_engine();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((100, 100));
+        let destination = WorldPosition {
+            point: Vec3::new(20., 0., 0.),
+            ..engine.state.authoritative.position.player.unwrap()
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            2.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+
+        let mut threat = engine.state.authoritative.entities.0[&EntityId(9)].clone();
+        threat.target = Some(EntityId(1));
+        threat.position.as_mut().unwrap().map = 1;
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EntityUpsert {
+                        entity: threat.clone()
+                    }
+                ))
+                .await
+        );
+        assert!(
+            engine.pending_movement.is_some(),
+            "other-map observations must not preempt"
+        );
+        assert!(proxy.try_recv().is_err());
+
+        threat.position.as_mut().unwrap().map = 0;
+        // Losing and reacquiring contact on the active map is a new engagement,
+        // even if the older copy already named the same target.
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EntityUpsert {
+                        entity: threat.clone()
+                    }
+                ))
+                .await
+        );
+        assert!(
+            engine.pending_movement.is_none(),
+            "the same observation should stop the quest move"
+        );
+        let mut commands = Vec::new();
+        while let Ok(WorkerToProxy::Action(action)) = proxy.try_recv() {
+            commands.push(action.command().clone());
+        }
+        assert_eq!(commands.first(), Some(&GameplayCommand::StopMovement));
+        assert!(commands.contains(&GameplayCommand::Attack(EntityId(9))));
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EntityUpsert { entity: threat }
+                ))
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "refreshing the same threat is not a new wake"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_escape_does_not_idle_during_replan_cooldown_with_direct_attackers() {
+        let (mut engine, _proxy) = combat_engine();
+        let player = EntityId(1);
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(3);
+        let me = state.entities.0.get_mut(&player).unwrap();
+        me.health = Some((100, 100));
+        me.power_type = Some(0);
+        me.power = Some((90, 100));
+        me.level = Some(10);
+        let threat = state.entities.0.get_mut(&EntityId(9)).unwrap();
+        threat.position.as_mut().unwrap().point.x = 5.;
+        threat.target = Some(player);
+        threat.level = Some(10);
+        let mut second = threat.clone();
+        second.id = EntityId(10);
+        second.position.as_mut().unwrap().point.x = 7.;
+        state.entities.0.insert(second.id, second);
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_safety(&snapshot).await);
+        assert_eq!(
+            engine.pending_movement.take().map(|m| m.purpose),
+            Some(MovementPurpose::Escape)
+        );
+        assert!(
+            !engine.tick_safety(&snapshot).await,
+            "a route retry cooldown cannot suppress defense when no move remains and the attackers still target us"
+        );
+        assert!(
+            engine.pending_movement.is_none(),
+            "the route cooldown itself still applies"
+        );
+    }
+
+    #[tokio::test]
     async fn tactical_caster_reposition_yields_to_a_new_cast_and_does_not_restart() {
         let (mut engine, mut proxy) = combat_engine();
         let player = EntityId(1);
@@ -11339,6 +11569,80 @@ mod tests {
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         engine.state.authoritative.active_casts.clear();
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(!engine.try_caster_reposition(&snapshot, target, &selected));
+    }
+
+    #[tokio::test]
+    async fn tactical_caster_pet_reposition_yields_if_the_enemy_leaves_its_cast_envelope() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut proxy) = combat_engine();
+        let player = EntityId(1);
+        let target = EntityId(9);
+        let pet = EntityId(10);
+        {
+            let state = &mut engine.state.authoritative;
+            state.capabilities.class_id = Some(9);
+            state.capabilities.spells.insert(686);
+            let me = state.entities.0.get_mut(&player).unwrap();
+            me.health = Some((100, 100));
+            me.power = Some((90, 100));
+            me.power_type = Some(0);
+            me.level = Some(10);
+            let attacker = state.entities.0.get_mut(&target).unwrap();
+            attacker.target = Some(pet);
+            attacker.level = Some(10);
+            state.pet.control_known = true;
+            state.pet.guid = Some(pet);
+            state.entities.0.insert(
+                pet,
+                EntityState {
+                    id: pet,
+                    kind: EntityKind::Unit,
+                    summoned_by: Some(player),
+                    position: state.position.player,
+                    health: Some((100, 100)),
+                    ..Default::default()
+                },
+            );
+        }
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        let selected = GameplayCommand::Cast {
+            spell: 686,
+            target: Some(target),
+        };
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(!engine.tick_safety(&snapshot).await);
+        assert!(engine.try_caster_reposition(&snapshot, target, &selected));
+        assert!(engine.tick_safety(&snapshot).await);
+        let destination = engine.pending_movement.as_ref().unwrap().destination;
+        assert!(engine.tactical_cast_envelope_contains(destination.map, &[destination.point]));
+        let (_, maximum) = wow_policy::combat::spells::range_for(686, true).unwrap();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = maximum - 2.;
+
+        // The enemy still targets the owned pet, and is still in range at the
+        // player's current position, but it would be outside range at the exit.
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(!engine.tactical_cast_envelope_contains(destination.map, &[destination.point]));
+        assert!(!engine.tick_safety(&snapshot).await);
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = proxy.try_recv().expect("movement handoff stops") else {
+            panic!("expected a stop action");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         assert!(!engine.try_caster_reposition(&snapshot, target, &selected));
     }
 
@@ -12113,6 +12417,197 @@ mod tests {
         );
     }
 
+    fn interrupt_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, EntityId) {
+        let (mut engine, proxy) = combat_engine();
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(8);
+        state.capabilities.spells.insert(2139);
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.health = Some((100, 100));
+        player.power_type = Some(0);
+        player.power = Some((100, 100));
+        player.base_mana = Some(100);
+        player.power_cost_modifiers = Some([0; 7]);
+        player.power_cost_multipliers = Some([0.0; 7]);
+        player.shapeshift_form = Some(0);
+        player.aura_state = Some(0);
+        player.mount_display_id = Some(0);
+        let target = EntityId(9);
+        state.entities.0.get_mut(&target).unwrap().health = Some((100, 100));
+        let now = Millis::wall_clock_now().0;
+        state.active_casts.insert(
+            target,
+            wow_state::authoritative::ActiveCastState {
+                spell: 133,
+                started_at_ms: now.saturating_sub(100),
+                ends_at_ms: now + 5_000,
+            },
+        );
+        (engine, proxy, target)
+    }
+
+    fn assert_counterspell(
+        proxy: &mut mpsc::Receiver<WorkerToProxy>,
+        target: EntityId,
+        origin: PlanOrigin,
+    ) {
+        let WorkerToProxy::Action(action) = proxy
+            .try_recv()
+            .expect("ready observed interrupt needs to cut the ordinary combat wait")
+        else {
+            panic!("expected a validated combat action");
+        };
+        assert_eq!(action.origin(), origin);
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::Cast {
+                spell: 2139,
+                target: Some(target)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn grounded_enemy_cast_observation_wakes_interrupt_without_waiting_for_the_tick() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        engine.state.authoritative.active_casts.clear();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .target = Some(EntityId(1));
+        engine.last_survival_action = Some((target, Instant::now()));
+        let now = Millis::wall_clock_now().0;
+        let started = |ends_at_ms| {
+            LaneMessage::Observation(ProtocolObservation::CastStarted {
+                caster: target,
+                spell: 133,
+                started_at_ms: now,
+                ends_at_ms,
+            })
+        };
+        assert!(engine.handle(started(now + 500)).await);
+        assert_counterspell(&mut proxy, target, PlanOrigin::Recovery);
+        assert!(engine.handle(started(now + 700)).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "updated estimate is not a new enemy cast"
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_pve_interrupt_bypasses_the_recovery_combat_cooldown_once_per_cast() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .target = Some(EntityId(1));
+        engine.last_survival_action = Some((target, Instant::now()));
+
+        assert!(engine.tick_survival(target).await);
+        assert_counterspell(&mut proxy, target, PlanOrigin::Recovery);
+        let cast = engine
+            .state
+            .authoritative
+            .active_casts
+            .get_mut(&target)
+            .unwrap();
+        cast.ends_at_ms += 1_000; // timing update, not a new cast
+        assert!(engine.tick_survival(target).await);
+        assert!(proxy.try_recv().is_err());
+
+        engine
+            .state
+            .authoritative
+            .active_casts
+            .get_mut(&target)
+            .unwrap()
+            .started_at_ms += 1;
+        assert!(engine.tick_survival(target).await);
+        assert_counterspell(&mut proxy, target, PlanOrigin::Recovery);
+    }
+
+    #[tokio::test]
+    async fn observed_pve_interrupt_bypasses_pending_quest_combat_without_ending_its_task() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        engine.pending_quest_action = Some(engine.combat_pending(target, Duration::from_secs(3)));
+
+        assert!(engine.tick_quest().await);
+        assert_counterspell(&mut proxy, target, PlanOrigin::SystemPolicy);
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+        assert!(
+            matches!(engine.pending_quest_action, Some(PendingQuestAction::Combat { target: pending, .. }) if pending == target)
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_pve_interrupt_preserves_own_cast_and_never_chases_an_out_of_range_cast() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        engine.pending_quest_action = Some(engine.combat_pending(target, Duration::from_secs(3)));
+        let now = Millis::wall_clock_now().0;
+        engine.state.authoritative.active_casts.insert(
+            EntityId(1),
+            wow_state::ActiveCastState {
+                spell: 116,
+                started_at_ms: now,
+                ends_at_ms: now + 5_000,
+            },
+        );
+        assert!(engine.tick_quest().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not cancel the player's own cast"
+        );
+        engine.state.authoritative.active_casts.remove(&EntityId(1));
+
+        let position = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get(&target)
+            .unwrap()
+            .position
+            .unwrap();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 100.0;
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+        assert!(
+            engine.pending_movement.is_none(),
+            "enemy cast must not become a stale chase"
+        );
+
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(position);
+        assert!(engine.tick_quest().await);
+        assert_counterspell(&mut proxy, target, PlanOrigin::SystemPolicy);
+    }
+
     #[tokio::test]
     async fn quest_and_survival_combat_share_selection_and_action_validation() {
         let target = EntityId(9);
@@ -12426,6 +12921,161 @@ mod tests {
         assert!(engine.combat_potion_lockout_until.is_none());
         assert!(engine.combat_potion_retry_until.is_some());
         assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn calm_warlock_can_restore_missing_imp_before_recent_quest_throttle_expires() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut state = wow_state::AuthoritativeState::default();
+        let player = EntityId(7);
+        let wolf = EntityId(9);
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(position);
+        state.capabilities.class_id = Some(9);
+        state.capabilities.spells.insert(688);
+        state.auras.by_entity.entry(player).or_default();
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(position),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                health: Some((500, 500)),
+                power_type: Some(0),
+                power: Some((500, 500)),
+                base_health: Some(500),
+                base_mana: Some(500),
+                power_cost_modifiers: Some([0; 7]),
+                power_cost_multipliers: Some([0.0; 7]),
+                shapeshift_form: Some(0),
+                aura_state: Some(0),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            wolf,
+            EntityState {
+                id: wolf,
+                kind: EntityKind::Unit,
+                health: Some((100, 100)),
+                hostile: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(5., 0., 0.),
+                    ..position
+                }),
+                ..Default::default()
+            },
+        );
+        state.pet.control_known = true;
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.last_quest_step = Some(Instant::now());
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "don't summon beside a live hostile"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&wolf)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 30.;
+        engine.state.authoritative.pet.control_known = false;
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "unconfirmed pet state is not confirmed absence"
+        );
+        engine.state.authoritative.pet.control_known = true;
+        let missing = EntityId(8);
+        engine.state.authoritative.pet.guid = Some(missing);
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "an unobserved pet GUID does not prove death"
+        );
+        engine.state.authoritative.entities.0.insert(
+            missing,
+            EntityState {
+                id: missing,
+                kind: EntityKind::Unit,
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        assert!(engine.tick_mission().await);
+        assert!(proxy.try_recv().is_err(), "do not replace a living demon");
+        engine.state.authoritative.pet.guid = None;
+        engine.state.authoritative.entities.0.remove(&missing);
+        // The final typed action gate must also reject a new request while
+        // the last observed wolf is still within the safety envelope.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&wolf)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 5.;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::SummonPet { spell: 688, player }, false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(proxy.try_recv().is_err());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&wolf)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 30.;
+        engine.state.authoritative.position.moving = true;
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "no summon while the server still reports movement"
+        );
+        engine.state.authoritative.position.moving = false;
+        assert!(engine.tick_mission().await);
+        let Ok(WorkerToProxy::Action(action)) = proxy.try_recv() else {
+            panic!(
+                "known imp should be summoned after the stationary, calm recovery window is confirmed"
+            );
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::SummonPet { spell: 688, player }
+        );
+        assert!(engine.tick_mission().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "await pet evidence under the existing bounded retry"
+        );
     }
 
     #[tokio::test]
