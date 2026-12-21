@@ -395,34 +395,50 @@ pub(super) fn plan_alternate(
         return Err(NavigationError::InvalidCoordinate);
     }
     let started_at = Instant::now();
-    let cancelled = || cancelled() || started_at.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let interruption = || flank_planning_interruption(started_at, cancelled);
+    let route_cancelled = || interruption().is_some();
     // The normal path can become useful once the original danger is cleared.
     // Try it in only one profile so a physically interrupted route is not
     // immediately repeated under the names of the other flank profiles.
     if batch == 0
         && attempt.remembered.iter().all(|old| !danger.contains(old))
-        && let Ok(plan) = controller.plan_route_cancellable(start, destination, &cancelled)
+        && let Ok(plan) = controller.plan_route_cancellable(start, destination, &route_cancelled)
         && checked_arrival(&plan, start.point, destination, danger)
     {
-        return Ok(plan);
+        return interruption().map_or(Ok(plan), Err);
     }
     let (ahead, offsets) = FLANKS[batch];
     for offset in offsets {
-        if cancelled() {
-            return Err(NavigationError::RoutePlanningCancelled);
+        if let Some(cause) = interruption() {
+            return Err(cause);
         }
         let waypoint = Vec3::new(
             anchor.x + (dx * ahead - dy * offset) / span,
             anchor.y + (dy * ahead + dx * offset) / span,
             anchor.z,
         );
-        if let Ok(plan) = controller.plan_ground_route_via(start, waypoint, destination, &cancelled)
+        if let Ok(plan) =
+            controller.plan_ground_route_via(start, waypoint, destination, &route_cancelled)
             && checked_arrival(&plan, start.point, destination, danger)
         {
-            return Ok(plan);
+            return interruption().map_or(Ok(plan), Err);
         }
     }
-    Err(NavigationError::RetryExhausted)
+    // A candidate can hit the batch limit during the final planner call.
+    Err(interruption().unwrap_or(NavigationError::RetryExhausted))
+}
+
+fn flank_planning_interruption(
+    started_at: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<NavigationError> {
+    if cancelled() {
+        Some(NavigationError::RoutePlanningCancelled)
+    } else if started_at.elapsed() >= ROUTE_PLAN_DEADLINE {
+        Some(NavigationError::RoutePlanningDeadlineExceeded)
+    } else {
+        None
+    }
 }
 
 fn checked_arrival(plan: &PlannedRoute, from: Vec3, to: Vec3, danger: &[Vec3]) -> bool {
@@ -442,6 +458,48 @@ mod tests {
             point: Vec3::new(x, y, 0.),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn flank_budget_distinguishes_deadline_from_external_cancellation() {
+        let expired = Instant::now() - ROUTE_PLAN_DEADLINE;
+        assert_eq!(
+            flank_planning_interruption(expired, &|| false),
+            Some(NavigationError::RoutePlanningDeadlineExceeded)
+        );
+        assert_eq!(
+            flank_planning_interruption(expired, &|| true),
+            Some(NavigationError::RoutePlanningCancelled)
+        );
+    }
+
+    #[test]
+    fn cancellation_at_the_end_of_a_flank_batch_is_not_exhaustion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // All flank plans fail deterministically without navigation data.
+        let terrain = wow_navigation::TerrainSampler::new(std::env::temp_dir()).unwrap();
+        let controller = MovementController::new(terrain);
+        let start = pos(0., 0.);
+        let goal = pos(300., 0.).point;
+        let attempt = TurnInAttempt {
+            mode: DetourMode::Flank(1),
+            remembered: vec![pos(60., 0.).point],
+        };
+        let checks = AtomicUsize::new(0);
+        let result = plan_alternate(&controller, start, goal, &attempt, &[], &|| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert!(matches!(result, Err(NavigationError::RetryExhausted)));
+        let last_check = checks.swap(0, Ordering::Relaxed) - 1;
+        let result = plan_alternate(&controller, start, goal, &attempt, &[], &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= last_check
+        });
+        assert!(matches!(
+            result,
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
     }
 
     #[test]

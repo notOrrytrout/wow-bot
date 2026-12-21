@@ -322,6 +322,14 @@ impl MovementController {
         &self,
         position: WorldPosition,
     ) -> Result<WorldPosition, NavigationError> {
+        self.project_grounded_waypoint_until(position, &|| false)
+    }
+
+    fn project_grounded_waypoint_until(
+        &self,
+        position: WorldPosition,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WorldPosition, NavigationError> {
         let navigation = self
             .navigation
             .as_ref()
@@ -333,14 +341,14 @@ impl MovementController {
             position.map,
             (position.point.x, position.point.y, position.point.z),
             false,
-            &|| false,
+            cancelled,
         )?;
         if (projected[0] - position.point.x).hypot(projected[1] - position.point.y) > 1.0 {
             return Err(NavigationError::ProjectionTooFar);
         }
         let sample = [[projected[0], projected[1], projected[2]]];
         let surface = navigation
-            .route_surfaces(position.map, &sample)
+            .route_surfaces_cancellable(position.map, &sample, cancelled)?
             .into_iter()
             .next()
             .flatten()
@@ -397,46 +405,48 @@ impl MovementController {
         path_straightness: f32,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<PlannedRoute, NavigationError> {
-        let started_at = Instant::now();
-        let navigation = self
-            .navigation
-            .as_ref()
-            .ok_or(NavigationError::MissingNavigationData)?;
-        let route_cancelled = || cancelled() || started_at.elapsed() >= ROUTE_PLANNING_DEADLINE;
-        let straightness = if path_straightness.is_finite() {
-            path_straightness.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if let Some(waypoints) = routine_route_waypoints(current.point, destination, straightness) {
-            // Choose a stable side for this route. If that side is not reachable,
-            // try the other side, then fall back to the direct route below.
-            let side = ((current.point.x.to_bits() ^ destination.y.to_bits()) & 1) as usize;
-            for waypoint in [waypoints[side], waypoints[1 - side]] {
-                if let Ok(plan) =
-                    self.plan_route_via_until(current, waypoint, destination, &route_cancelled)
-                {
-                    return Ok(plan);
+        within_route_planning_budget(cancelled, Instant::now(), |route_cancelled| {
+            let navigation = self
+                .navigation
+                .as_ref()
+                .ok_or(NavigationError::MissingNavigationData)?;
+            let straightness = if path_straightness.is_finite() {
+                path_straightness.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if let Some(waypoints) =
+                routine_route_waypoints(current.point, destination, straightness)
+            {
+                // Choose a stable side for this route. If that side is not reachable,
+                // try the other side, then fall back to the direct route below.
+                let side = ((current.point.x.to_bits() ^ destination.y.to_bits()) & 1) as usize;
+                for waypoint in [waypoints[side], waypoints[1 - side]] {
+                    if let Ok(plan) =
+                        self.plan_route_via_until(current, waypoint, destination, route_cancelled)
+                    {
+                        return Ok(plan);
+                    }
                 }
             }
-        }
-        let route_points = navigation
-            .route_cancellable(
+            let route_points = navigation.route_cancellable(
                 current.map,
                 (current.point.x, current.point.y, current.point.z),
                 (destination.x, destination.y, destination.z),
                 false,
-                &route_cancelled,
-            )
-            .map_err(|cause| route_planning_error(cancelled, started_at, cause))?;
-        let surfaces = navigation
-            .route_surfaces_cancellable(current.map, &route_points, &route_cancelled)
-            .map_err(|cause| route_planning_error(cancelled, started_at, cause))?;
-        let points: Vec<Vec3> = route_points
-            .into_iter()
-            .map(|point| Vec3::new(point[0], point[1], point[2]))
-            .collect();
-        planned_route(current.map, destination, points, surfaces)
+                route_cancelled,
+            )?;
+            let surfaces = navigation.route_surfaces_cancellable(
+                current.map,
+                &route_points,
+                route_cancelled,
+            )?;
+            let points: Vec<Vec3> = route_points
+                .into_iter()
+                .map(|point| Vec3::new(point[0], point[1], point[2]))
+                .collect();
+            planned_route(current.map, destination, points, surfaces)
+        })
     }
 
     /// Plan both legs through a caller-selected waypoint. The joined route
@@ -448,13 +458,16 @@ impl MovementController {
         destination: Vec3,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<PlannedRoute, NavigationError> {
-        let started_at = Instant::now();
-        let route_cancelled = || cancelled() || started_at.elapsed() >= ROUTE_PLANNING_DEADLINE;
-        let waypoint = self.project_grounded_waypoint(WorldPosition {
-            point: waypoint,
-            ..current
-        })?;
-        self.plan_route_via_until(current, waypoint.point, destination, &route_cancelled)
+        within_route_planning_budget(cancelled, Instant::now(), |route_cancelled| {
+            let waypoint = self.project_grounded_waypoint_until(
+                WorldPosition {
+                    point: waypoint,
+                    ..current
+                },
+                route_cancelled,
+            )?;
+            self.plan_route_via_until(current, waypoint.point, destination, route_cancelled)
+        })
     }
 
     fn plan_route_via_until(
@@ -867,17 +880,29 @@ impl MovementController {
     }
 }
 
-fn route_planning_error(
+fn within_route_planning_budget<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     started_at: Instant,
-    cause: anyhow::Error,
-) -> NavigationError {
-    if cancelled() {
-        NavigationError::RoutePlanningCancelled
-    } else if started_at.elapsed() >= ROUTE_PLANNING_DEADLINE {
-        NavigationError::RoutePlanningDeadlineExceeded
-    } else {
-        cause.into()
+    plan: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<T, NavigationError>,
+) -> Result<T, NavigationError> {
+    let interruption = || {
+        if cancelled() {
+            Some(NavigationError::RoutePlanningCancelled)
+        } else if started_at.elapsed() >= ROUTE_PLANNING_DEADLINE {
+            Some(NavigationError::RoutePlanningDeadlineExceeded)
+        } else {
+            None
+        }
+    };
+    if let Some(cause) = interruption() {
+        return Err(cause);
+    }
+    let result = plan(&|| interruption().is_some());
+    // Recheck after the last operation too: a completed search must not
+    // return a stale plan if its last phase exhausted the budget.
+    match interruption() {
+        Some(cause) => Err(cause),
+        None => result,
     }
 }
 
@@ -1161,6 +1186,49 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_via_route_does_not_project_the_waypoint() {
+        let scratch = std::env::temp_dir();
+        let controller =
+            MovementController::new_with_mmaps(TerrainSampler::new(&scratch).unwrap(), &scratch)
+                .unwrap();
+        let result = controller.plan_ground_route_via(
+            WorldPosition::default(),
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            &|| true,
+        );
+        assert!(matches!(
+            result,
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
+    }
+
+    #[test]
+    fn route_planning_deadline_precedes_work_without_sleeping() {
+        let started_at = Instant::now() - ROUTE_PLANNING_DEADLINE;
+        let result = within_route_planning_budget::<()>(&|| false, started_at, |_| {
+            panic!("expired route should not start work")
+        });
+        assert_eq!(result, Err(NavigationError::RoutePlanningDeadlineExceeded));
+    }
+
+    #[test]
+    fn cancellation_during_route_planning_rejects_even_a_successful_result() {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let result = within_route_planning_budget(
+            &|| cancelled.load(Ordering::Relaxed),
+            Instant::now(),
+            |route_cancelled| {
+                assert!(!route_cancelled());
+                cancelled.store(true, Ordering::Relaxed);
+                assert!(route_cancelled());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(NavigationError::RoutePlanningCancelled));
+    }
+
+    #[test]
     fn planner_preserves_wrapped_detour_causes() {
         use crate::detour::NavigationError as Cause;
         for cause in [
@@ -1175,8 +1243,10 @@ mod tests {
         ] {
             let error = anyhow::Error::new(cause.clone()).context("planning");
             assert_eq!(
-                route_planning_error(&|| false, Instant::now(), error),
-                NavigationError::Detour(cause)
+                within_route_planning_budget::<()>(&|| false, Instant::now(), |_| {
+                    Err(error.into())
+                }),
+                Err(NavigationError::Detour(cause))
             );
         }
     }
