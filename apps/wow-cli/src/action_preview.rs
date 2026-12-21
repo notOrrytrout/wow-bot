@@ -275,6 +275,7 @@ impl FixtureSession {
                 auto_professions_enabled: false,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                authorized_talent_tree: None,
                 fresh_group_loot_rolls: Vec::new(),
             },
             ProposedAction {
