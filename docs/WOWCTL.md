@@ -436,6 +436,26 @@ stream. They discard state-change rows after sequence checks. Check
 `quality` for truncation, missing streams and gaps. Counts describe observed
 events. An unmatched request can result from an incomplete window.
 A missing orientation classification or deadline summary is null.
-The keys in `after_minus_before` are JSON pointers into each report.
-Differences are raw values for the two windows. A missing operand gives null.
-Compare similar workloads and durations before attributing a change to code.
+`identity` uses retained worker startup records. The Git revision is the
+worker's build-time checkout HEAD, not proof of an unmodified tree. Old or
+clipped runs may not identify the build. The worker diagnostic schema and the
+CLI report format are versioned separately.
+
+Rates use the retained event span, not character uptime; percentages use the
+reported sample counts. Missing evidence or a zero denominator yields null.
+`mission_progress.latest_milestones` shows retained quest credit increases,
+quests newly ready to turn in, confirmed rewards, and giver responses, with
+age relative to the last retained event. A giver response is not a reward.
+Initial quest journal hydration and ordinary journal removal are not credit
+or reward evidence. Older captures cannot be retroactively filled in.
+
+`action_lifecycle` distinguishes worker dispatch from transport evidence; a
+transport acceptance does not establish a gameplay effect. New worker startup
+records identify the same worker across the transition and network streams,
+so a sent action can be matched to its own retained receipt even across
+worker restarts. Missing receipts do not imply failure. Debug terminal receipts
+are reported separately. Repeated failures
+are grouped by observed work ID (or movement ID), purpose, and classification.
+The keys in `after_minus_before` and `normalized_after_minus_before` are
+JSON pointers. A missing operand gives null. Compare similar workloads
+before attributing a change to code.

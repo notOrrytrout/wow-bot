@@ -115,6 +115,18 @@ fn initial_state(args: &Args) -> LaneState {
     }
 }
 
+// Version of the worker diagnostic event vocabulary, not the CLI report.
+const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+
+fn diagnostic_identity(generation: WorkerGeneration) -> serde_json::Value {
+    serde_json::json!({
+        "process_id": std::process::id(),
+        "worker_generation": generation,
+        "git_revision": option_env!("WOW_WORKER_GIT_REVISION"),
+        "diagnostic_schema_version": DIAGNOSTIC_SCHEMA_VERSION,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -130,9 +142,7 @@ async fn main() -> Result<()> {
             stream,
             args.lane,
             "run_started",
-            serde_json::json!({
-                "process_id": std::process::id(),
-            }),
+            diagnostic_identity(args.generation),
         );
     }
     let terrain = wow_navigation::TerrainSampler::new(&args.maps_dir).map_err(|e| {
@@ -492,6 +502,24 @@ async fn read_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_diagnostics_label_the_worker_build() {
+        let identity = diagnostic_identity(WorkerGeneration(1));
+        assert_eq!(identity["worker_generation"], 1);
+        assert_eq!(
+            identity["diagnostic_schema_version"],
+            DIAGNOSTIC_SCHEMA_VERSION
+        );
+        assert_eq!(
+            identity["git_revision"].as_str(),
+            option_env!("WOW_WORKER_GIT_REVISION")
+        );
+        if let Some(rev) = identity["git_revision"].as_str() {
+            assert!(matches!(rev.len(), 40 | 64));
+            assert!(rev.bytes().all(|ch| ch.is_ascii_hexdigit()));
+        }
+    }
 
     #[tokio::test]
     async fn writer_failure_finishes_transport_while_reader_is_idle() {

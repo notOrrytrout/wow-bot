@@ -38,6 +38,9 @@ struct Cursor {
     anchor: Vec<u8>,
     discarding: bool,
     sequence: Option<(String, u64)>,
+    summary_worker_epoch: u64,
+    summary_started_run: Option<String>,
+    summary_worker_instance: Option<(u64, u64)>,
 }
 
 impl Cursor {
@@ -252,8 +255,29 @@ impl History {
                     }
                     _ => cursor.sequence = Some((record_run.to_owned(), seq)),
                 }
-                if summary && v["record_type"] == "authoritative_state_changed" {
-                    continue;
+                if summary {
+                    if v["record_type"] == "authoritative_state_changed" {
+                        continue;
+                    }
+                    // Annotate in file order, before wall-clock sorting. Clipped
+                    // data before a retained start is explicitly unscoped.
+                    if v["record_type"] == "run_started" {
+                        cursor.summary_worker_epoch += 1;
+                        cursor.summary_started_run = Some(record_run.to_owned());
+                        cursor.summary_worker_instance = v["process_id"]
+                            .as_u64()
+                            .zip(v["worker_generation"].as_u64());
+                    }
+                    let epoch = (cursor.summary_started_run.as_deref() == Some(record_run))
+                        .then_some(cursor.summary_worker_epoch);
+                    v["_summary_worker_epoch"] = json!(epoch);
+                    if epoch.is_some()
+                        && let Some(worker) = cursor.summary_worker_instance
+                    {
+                        v["_summary_worker_instance"] = json!(worker);
+                    } else if let Some(fields) = v.as_object_mut() {
+                        fields.remove("_summary_worker_instance");
+                    }
                 }
                 v["stream"] = json!(name);
                 events.push(v);
@@ -593,7 +617,8 @@ pub fn shareable_record(record: &Value) -> Value {
             Some("movement_step_rejected" | "movement_route_rejected")
         )
     {
-        projection["reason_code"] = json!(record["reason"].as_str().and_then(reason_code));
+        projection["reason_code"] =
+            json!(record["reason"].as_str().and_then(navigation_reason_code));
         projection["attempt"] = json!(record["attempt"].as_u64());
         projection["movement_id"] = json!(record["movement_id"].as_u64());
     }
@@ -617,6 +642,8 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "facing_terminal",
     "quest_transport_rejected",
     "quest_turn_in_result",
+    "quest_progress_confirmed",
+    "quest_reward_confirmed",
     "quest_work_selected",
     "loot_close_timeout",
     "bot_movement_command",
@@ -653,7 +680,7 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "world_authority_changed",
 ];
 
-fn reason_code(reason: &str) -> Option<&'static str> {
+pub(crate) fn navigation_reason_code(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "InvalidCoordinate",
         "MissingNavigationData",

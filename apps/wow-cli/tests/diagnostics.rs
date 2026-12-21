@@ -1400,3 +1400,334 @@ fn diagnosis_compares_isolated_runs_and_preserves_missing_evidence() {
         }
     }
 }
+
+#[test]
+fn diagnosis_normalizes_retained_windows_and_does_not_invent_evidence() {
+    let fixture = Fixture::new();
+    let stream = |kind| diagnostic_path(&fixture.0.join("logs"), kind, LaneId(7));
+    let transitions = stream(DiagnosticStream::Transition);
+    let navigation = stream(DiagnosticStream::Navigation);
+    for path in [&transitions, &navigation] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    let event = |run: &str, seq: u64, time: u64, kind: &str, fields: serde_json::Value| {
+        let mut row = json!({"format_version":1,"run_id":run,"lane":7,"sequence":seq,"unix_ms":time,"record_type":kind});
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        format!("{row}\n")
+    };
+    fs::write(
+        &transitions,
+        [
+            event("old", 1, 1000, "run_started", json!({})),
+            event(
+                "old",
+                2,
+                31000,
+                "mission_installed",
+                json!({"mission_id":4}),
+            ),
+            event(
+                "new",
+                1,
+                1000,
+                "run_started",
+                json!({"git_revision":"a".repeat(40),"diagnostic_schema_version":1}),
+            ),
+            event("new", 2, 1100, "mission_installed", json!({"mission_id":4})),
+            event(
+                "new",
+                3,
+                1200,
+                "action_decision",
+                json!({"mission_id":4,"action_id":7,"result":"Sent"}),
+            ),
+            event(
+                "new",
+                4,
+                1300,
+                "quest_work_selected",
+                json!({"quest":91,"kind":"turn_in"}),
+            ),
+            event(
+                "new",
+                5,
+                1500,
+                "quest_turn_in_result",
+                json!({"quest":91,"confirmed":true}),
+            ),
+            event(
+                "new",
+                6,
+                61000,
+                "action_decision",
+                json!({"mission_id":4,"action_id":8,"result":"Rejected"}),
+            ),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let rejected = || json!({"work_id":3,"movement_id":8,"purpose":"Quest","reason":"NoRoute"});
+    fs::write(
+        navigation,
+        [
+            event(
+                "new",
+                1,
+                1500,
+                "movement_step_selected",
+                json!({"movement_id":8}),
+            ),
+            event("new", 2, 1600, "movement_step_rejected", rejected()),
+            event("new", 3, 1700, "movement_step_rejected", rejected()),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let output = success(
+        fixture
+            .cli()
+            .args([
+                "--lane", "7", "compare", "--before", "old", "--after", "new", "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(output["before"]["navigation"]["selected_steps"].is_null());
+    assert_eq!(output["before"]["action_lifecycle"]["decision_records"], 0);
+    assert!(output["before"]["action_lifecycle"]["sent_percent"].is_null());
+    assert_eq!(output["before"]["identity"]["evidence"], "not_observed");
+    assert_eq!(output["after"]["identity"]["git_revision"], "a".repeat(40));
+    assert_eq!(output["after"]["navigation"]["rejected_per_minute"], 2.0);
+    assert_eq!(
+        output["after"]["navigation"]["repeated_failure_groups"][0]["work_id"],
+        3
+    );
+    assert_eq!(output["after"]["action_lifecycle"]["sent_percent"], 50.0);
+    assert_eq!(
+        output["after"]["mission_progress"]["installation_to_first_sent_action_ms"]["median_ms"],
+        100
+    );
+    assert_eq!(
+        output["after"]["mission_progress"]["turn_in_selection_to_confirmed_response_ms"]["p95_ms"],
+        200
+    );
+    assert!(output["normalized_after_minus_before"]["/navigation/rejected_per_minute"].is_null());
+    assert_eq!(
+        output["normalized_after_minus_before"]["/action_lifecycle/sent_per_minute"],
+        1.0
+    );
+}
+
+#[test]
+fn diagnosis_partitions_receipts_at_worker_start_and_keeps_partial_identity() {
+    let fixture = Fixture::new();
+    let streams = [DiagnosticStream::Network, DiagnosticStream::Transition];
+    let event = |seq: u64, kind: &str, fields: serde_json::Value| {
+        let mut row = json!({"format_version":1,"lane":7,"run_id":"receipt-fixture","sequence":seq,"unix_ms":seq,"record_type":kind});
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        format!("{row}\n")
+    };
+    let network = [
+        event(
+            1,
+            "action_transport_result",
+            json!({"action_id":2,"accepted":true}),
+        ),
+        event(
+            2,
+            "run_started",
+            json!({"process_id":11,"worker_generation":2,"git_revision":"a".repeat(64),"diagnostic_schema_version":1}),
+        ),
+        event(
+            3,
+            "action_transport_result",
+            json!({"action_id":1,"accepted":true}),
+        ),
+        event(
+            4,
+            "action_transport_result",
+            json!({"action_id":1,"accepted":true}),
+        ),
+        // The wall clock moved backwards after restart; file order still owns receipt IDs.
+        event(5, "run_started", json!({"process_id":12,"worker_generation":3,"unix_ms":1})),
+        event(
+            6,
+            "action_transport_result",
+            json!({"action_id":1,"accepted":false}),
+        ),
+    ]
+    .concat();
+    let transitions = [
+        event(
+            1,
+            "run_started",
+            json!({"process_id":11,"worker_generation":2,"git_revision":"a".repeat(64),"diagnostic_schema_version":1}),
+        ),
+        event(
+            2,
+            "facing_terminal",
+            json!({"outcome":"timeout_fallback","elapsed_ms":1001}),
+        ),
+        event(
+            3,
+            "facing_terminal",
+            json!({"outcome":"observed","elapsed_ms":20}),
+        ),
+        event(
+            4,
+            "debug_action_status",
+            json!({"request_id":7,"status":"vendor_quote_observed","terminal":true}),
+        ),
+        event(5, "action_decision", json!({"action_id":1,"result":"Sent"})),
+        event(6, "run_started", json!({"process_id":12,"worker_generation":3})),
+        event(
+            7,
+            "debug_action_status",
+            json!({"request_id":7,"status":"cancelled","terminal":true}),
+        ),
+        event(8, "action_decision", json!({"action_id":1,"result":"Sent"})),
+        event(9, "action_decision", json!({"action_id":2,"result":"Sent"})),
+    ]
+    .concat();
+    for (stream, content) in streams.into_iter().zip([network, transitions]) {
+        let path = diagnostic_path(&fixture.0.join("logs"), stream, LaneId(7));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let report = success(
+        fixture
+            .cli()
+            .args([
+                "diagnose",
+                "--offline",
+                "--lane",
+                "7",
+                "--run",
+                "receipt-fixture",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["identity"]["evidence"], "partial");
+    assert_eq!(report["identity"]["git_revisions"], json!(["a".repeat(64)]));
+    assert_eq!(report["facing"]["terminal_sample_count"], 2);
+    assert_eq!(report["facing"]["timeout_percent"], 50.0);
+    assert_eq!(
+        report["action_lifecycle"]["sent_transport_correlation"],
+        json!({
+            "scoped_sent_actions":3,"matching_acceptances":1,"matching_rejections":1,
+            "conflicting_matches":0,"no_retained_receipt":1,
+        })
+    );
+    assert_eq!(
+        report["action_lifecycle"]["general_transport"]["sample_count"],
+        2
+    );
+    assert_eq!(
+        report["action_lifecycle"]["general_transport"]["accepted_percent"],
+        50.0
+    );
+    assert_eq!(
+        report["action_lifecycle"]["general_transport"]["unscoped_records"],
+        1
+    );
+    assert_eq!(
+        report["action_lifecycle"]["debug_receipts"]["terminal_status_counts"]["vendor_quote_observed"],
+        1
+    );
+    assert_eq!(
+        report["action_lifecycle"]["debug_receipts"]["terminal_status_counts"]["cancelled"],
+        1
+    );
+}
+
+#[test]
+fn diagnosis_reports_only_retained_authoritative_milestone_ages() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(7),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let row = |sequence, unix_ms, run, record_type, quest, credit_increased, became_complete| {
+        json!({"format_version":1,"run_id":run,"lane":7,"sequence":sequence,
+            "unix_ms":unix_ms,"record_type":record_type,"quest":quest,
+            "credit_increased":credit_increased,"became_complete":became_complete})
+    };
+    let rows = [
+        row(1, 1000, "run", "quest_list_confirmed", None, false, false),
+        row(
+            2,
+            2000,
+            "run",
+            "quest_progress_confirmed",
+            Some(380),
+            true,
+            false,
+        ),
+        row(
+            3,
+            3000,
+            "run",
+            "quest_progress_confirmed",
+            Some(380),
+            false,
+            true,
+        ),
+        row(
+            4,
+            4000,
+            "run",
+            "quest_turn_in_result",
+            Some(380),
+            false,
+            false,
+        ),
+        row(
+            5,
+            5000,
+            "run",
+            "quest_reward_confirmed",
+            Some(380),
+            false,
+            false,
+        ),
+        row(6, 8000, "run", "scheduler_waiting", None, false, false),
+        row(
+            1,
+            9000,
+            "other",
+            "quest_reward_confirmed",
+            Some(3096),
+            false,
+            false,
+        ),
+    ];
+    fs::write(
+        path,
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let report = success(
+        fixture
+            .cli()
+            .args(["--lane", "7", "diagnose", "--run", "run", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        report["mission_progress"]["latest_milestones"],
+        json!({
+            "last_credit_increase":{"quest":380,"unix_ms":2000,"age_at_window_end_ms":6000},
+            "last_became_complete":{"quest":380,"unix_ms":3000,"age_at_window_end_ms":5000},
+            "last_reward":{"quest":380,"unix_ms":5000,"age_at_window_end_ms":3000},
+            "last_giver_response":{"quest":null,"unix_ms":1000,"age_at_window_end_ms":7000},
+        })
+    );
+}

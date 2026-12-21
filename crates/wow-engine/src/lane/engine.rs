@@ -1290,21 +1290,40 @@ impl LaneEngine {
                         objectives,
                         complete,
                     } => {
-                        if self
-                            .state
-                            .authoritative
-                            .quests
-                            .active
-                            .get(quest)
-                            .is_none_or(|before| {
-                                before.objectives != *objectives || before.complete != *complete
-                            })
-                        {
+                        let previous = self.state.authoritative.quests.active.get(quest);
+                        if let Some(previous) = previous {
+                            let credit_increased = previous
+                                .objectives
+                                .iter()
+                                .zip(objectives)
+                                .any(|(before, after)| after > before);
+                            let became_complete = !previous.complete && *complete;
+                            if credit_increased || became_complete {
+                                self.diagnostic(
+                                    DiagnosticStream::Transition,
+                                    "quest_progress_confirmed",
+                                    serde_json::json!({
+                                        "quest": quest, "credit_increased": credit_increased,
+                                        "became_complete": became_complete,
+                                    }),
+                                );
+                            }
+                        }
+                        if previous.is_none_or(|before| {
+                            before.objectives != *objectives || before.complete != *complete
+                        }) {
                             self.clear_quest_search_history(*quest);
                         }
                         tracing::info!(lane=?self.state.lane, quest, ?objectives, complete, "authoritative quest progress updated");
                     }
                     ProtocolObservation::QuestCompleted { quest } => {
+                        if !self.state.authoritative.quests.completed.contains(quest) {
+                            self.diagnostic(
+                                DiagnosticStream::Transition,
+                                "quest_reward_confirmed",
+                                serde_json::json!({"quest": quest}),
+                            );
+                        }
                         self.clear_quest_search_history(*quest);
                         tracing::info!(lane=?self.state.lane, quest, "authoritative quest completion received");
                     }
@@ -12990,6 +13009,61 @@ mod tests {
                 "remembered_bankers": 1,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn quest_milestones_exclude_initial_journal_and_duplicate_observations() {
+        use wow_infra::logging::structured::diagnostic_path;
+
+        let root =
+            std::env::temp_dir().join(format!("wow-quest-milestones-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let lane = LaneId(1);
+        let stream = DiagnosticStream::Transition;
+        let path = diagnostic_path(&root, stream, lane);
+        let logger = DiagnosticLogger::new("synthetic-run", [(stream, lane, path.clone())]);
+        let (engine, _proxy) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let mut engine = engine.with_diagnostics(logger.clone());
+        let progress = |count, complete| ProtocolObservation::QuestProgress {
+            quest: 380,
+            objectives: vec![count],
+            complete,
+        };
+        for observation in [
+            progress(2, false),
+            progress(2, false),
+            progress(3, false),
+            progress(3, true),
+            progress(3, true),
+            ProtocolObservation::QuestRemoved { quest: 3096 },
+            ProtocolObservation::QuestCompleted { quest: 380 },
+            ProtocolObservation::QuestCompleted { quest: 380 },
+        ] {
+            assert!(engine.handle(LaneMessage::Observation(observation)).await);
+        }
+        logger.flush();
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| {
+                matches!(
+                    row["record_type"].as_str(),
+                    Some("quest_progress_confirmed" | "quest_reward_confirmed")
+                )
+            })
+            .collect();
+        drop(engine);
+        drop(logger);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["credit_increased"], true);
+        assert_eq!(rows[0]["became_complete"], false);
+        assert_eq!(rows[1]["credit_increased"], false);
+        assert_eq!(rows[1]["became_complete"], true);
+        assert_eq!(rows[2]["record_type"], "quest_reward_confirmed");
+        assert_eq!(rows[2]["quest"], 380);
     }
 
     #[tokio::test]
