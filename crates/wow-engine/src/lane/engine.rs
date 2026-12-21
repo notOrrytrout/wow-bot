@@ -338,6 +338,7 @@ enum MovementPurpose {
     SearchArea,
     BattlegroundEscort(EntityId),
     LocalExploration,
+    EmptyQuestField(EntityId),
     FrostmaneExploration,
     ApproachGroundedTarget,
     SurvivalApproach,
@@ -393,6 +394,10 @@ const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
 const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
 const QUEST_DEFINITION_ATTEMPTS: u8 = 3;
 const QUEST_EMPTY_PULL_INTERVAL: Duration = Duration::from_secs(45);
+const QUEST_EMPTY_FIELD_INTERVAL: Duration = Duration::from_secs(60);
+const QUEST_EMPTY_FIELD_HORIZON: f32 = 90.;
+const QUEST_EMPTY_FIELD_ROUTE_LIMIT: f32 = 120.;
+const QUEST_EMPTY_SERVICE_RADIUS: f32 = 45.;
 const QUEST_GIVER_FALLBACK_INTERVAL: Duration = Duration::from_secs(10);
 const QUEST_SEARCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -665,6 +670,7 @@ pub struct LaneEngine {
     quest_definition_retry: BTreeMap<u32, (u8, Instant)>,
     last_quest_giver_fallback: Option<Instant>,
     last_empty_quest_pull: Option<Instant>,
+    last_empty_quest_field: Option<Instant>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -803,6 +809,7 @@ impl LaneEngine {
             quest_definition_retry: BTreeMap::new(),
             last_quest_giver_fallback: None,
             last_empty_quest_pull: None,
+            last_empty_quest_field: None,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -5857,6 +5864,28 @@ impl LaneEngine {
                 .await;
                 return true;
             }
+            if let MovementPurpose::EmptyQuestField(target) = active.purpose
+                && (!self.empty_quest_fallback_allowed()
+                    || self.nearby_quest_discovery_giver(Instant::now()).is_some()
+                    || !self
+                        .state
+                        .authoritative
+                        .entities
+                        .0
+                        .get(&target)
+                        .is_some_and(|unit| {
+                            unit.hostile
+                                && !unit.is_dead()
+                                && unit.position.is_some_and(|position| {
+                                    position.map == active.destination.map
+                                        && position.point.distance(active.destination.point) <= 12.
+                                })
+                        }))
+            {
+                self.stop_active_movement_for_handoff("quest field move evidence changed")
+                    .await;
+                return true;
+            }
             if !self.battleground_escort_is_current(active) {
                 self.stop_active_movement_for_handoff("battleground flag escort evidence changed")
                     .await;
@@ -6246,6 +6275,7 @@ impl LaneEngine {
                 movement.purpose,
                 MovementPurpose::LocalExploration
                     | MovementPurpose::BattlegroundEscort(_)
+                    | MovementPurpose::EmptyQuestField(_)
                     | MovementPurpose::FrostmaneExploration
                     | MovementPurpose::TacticalReposition
             )
@@ -6501,6 +6531,18 @@ impl LaneEngine {
                                 .windows(2)
                                 .map(|pair| pair[0].distance(pair[1]))
                                 .sum();
+                            let field_move =
+                                matches!(movement.purpose, MovementPurpose::EmptyQuestField(_));
+                            if field_move
+                                && (!cost.is_finite() || cost > QUEST_EMPTY_FIELD_ROUTE_LIMIT)
+                            {
+                                self.stop_owned_movement(movement.purpose).await;
+                                self.release_failed_route(&movement);
+                                self.waiting(
+                                    "quest field route exceeded its local travel limit".into(),
+                                );
+                                return true;
+                            }
                             let route = wow_navigation::Route { points, cost };
                             if movement
                                 .runtime
@@ -6510,8 +6552,10 @@ impl LaneEngine {
                                 let install_start = Instant::now();
                                 controller.install_route(plan, player.point);
                                 let installation_us = install_start.elapsed().as_micros();
-                                movement.operation_budget =
-                                    movement.operation_budget.max(route_budget(cost));
+                                if !field_move {
+                                    movement.operation_budget =
+                                        movement.operation_budget.max(route_budget(cost));
+                                }
                                 movement.awaiting_progress = false;
                                 if matches!(movement.search_detour, SearchDetour::Direct) {
                                     movement.route_failures = 0;
@@ -7828,8 +7872,15 @@ impl LaneEngine {
                     )
                     .await;
             }
+            if self
+                .last_quest_giver_fallback
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
+                && self.try_empty_quest_field(now)
+            {
+                return true;
+            }
             self.waiting(
-                "no viable quest work; awaiting fresh objective, offer, or retry evidence".into(),
+                "no viable quest work or safe field target; awaiting fresh evidence".into(),
             );
             return true;
         }
@@ -7844,8 +7895,7 @@ impl LaneEngine {
         running
     }
 
-    fn empty_quest_pull_target(&self, now: Instant) -> Option<EntityId> {
-        use wow_state::entities::EntityKind;
+    fn empty_quest_fallback_allowed(&self) -> bool {
         let state = &self.state.authoritative;
         if !matches!(self.state.mission.intent, MissionIntent::Quest)
             || !self
@@ -7863,28 +7913,102 @@ impl LaneEngine {
             || !state.group.members.is_empty()
             || self.player_life_status() != PlayerLifeStatus::Alive
             || !self.player_is_on_foot()
-            || state.position.moving
             || state.control.mover.is_some()
             || state.transport.attached == Some(true)
+        {
+            return false;
+        }
+        self.authoritative_player_id()
+            .and_then(|id| state.entities.0.get(&id))
+            .is_some_and(|entity| entity.in_combat() == Some(false) && entity.level.is_some())
+    }
+
+    fn empty_quest_service_near(&self, position: WorldPosition, radius: f32) -> bool {
+        use wow_state::entities::EntityKind;
+        let state = &self.state.authoritative;
+        state.entities.0.values().any(|unit| {
+            !unit.hostile
+                && unit.kind == EntityKind::Unit
+                && (unit.npc_flags != Some(0) || state.quests.giver_status.contains_key(&unit.id))
+                && unit.position.is_some_and(|p| {
+                    p.map == position.map && position.point.distance(p.point) <= radius
+                })
+        })
+    }
+
+    fn try_empty_quest_field(&mut self, now: Instant) -> bool {
+        if !self.empty_quest_fallback_allowed()
+            || !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self.state.authoritative.position.moving
+            || self
+                .last_empty_quest_field
+                .is_some_and(|at| now.saturating_duration_since(at) < QUEST_EMPTY_FIELD_INTERVAL)
+        {
+            return false;
+        }
+        let Some(player) = self.active_mover_position() else {
+            return false;
+        };
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let target = wow_policy::missions::grind::select_grind_target(
+            &snapshot,
+            QUEST_EMPTY_FIELD_HORIZON,
+            |target| {
+                target.level.is_some()
+                    && target.health.is_some_and(|(health, _)| health > 0)
+                    && target.position.is_some_and(|position| {
+                        player.point.distance(position.point) > 4.
+                            && (position.point.z - player.point.z).abs() <= 12.
+                            && !self
+                                .empty_quest_service_near(position, QUEST_EMPTY_SERVICE_RADIUS + 4.)
+                    })
+            },
+        );
+        let Some((target, position)) = target.and_then(|id| {
+            self.state
+                .authoritative
+                .entities
+                .0
+                .get(&id)?
+                .position
+                .map(|p| (id, p))
+        }) else {
+            return false;
+        };
+        self.last_empty_quest_field = Some(now);
+        let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "quest_empty_journal_field_move",
+            serde_json::json!({"target":target,"destination":position,"reason":"local_quest_leads_exhausted"}),
+        );
+        // Only move into observation range. Never resume an attack from an old target snapshot.
+        self.queue_world_movement(
+            position,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::EmptyQuestField(target),
+        );
+        if let Some(movement) = self.pending_movement.as_mut() {
+            movement.operation_budget = Duration::from_secs(25);
+        }
+        true
+    }
+
+    fn empty_quest_pull_target(&self, now: Instant) -> Option<EntityId> {
+        let state = &self.state.authoritative;
+        if !self.empty_quest_fallback_allowed()
+            || state.position.moving
             || self
                 .last_empty_quest_pull
                 .is_some_and(|at| now.saturating_duration_since(at) < QUEST_EMPTY_PULL_INTERVAL)
         {
             return None;
         }
-        let entity = state.entities.0.get(&self.authoritative_player_id()?)?;
-        if entity.in_combat() != Some(false) || entity.level.is_none() {
-            return None;
-        }
         let player = self.active_mover_position()?;
-        if state.entities.0.values().any(|unit| {
-            !unit.hostile
-                && unit.kind == EntityKind::Unit
-                && (unit.npc_flags != Some(0) || state.quests.giver_status.contains_key(&unit.id))
-                && unit
-                    .position
-                    .is_some_and(|p| p.map == player.map && player.point.distance(p.point) <= 45.)
-        }) {
+        if self.empty_quest_service_near(player, QUEST_EMPTY_SERVICE_RADIUS) {
             return None;
         }
 
@@ -11260,6 +11384,7 @@ impl LaneEngine {
         self.acceptance_trace = None;
         self.last_quest_giver_fallback = None;
         self.last_empty_quest_pull = None;
+        self.last_empty_quest_field = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
@@ -15000,6 +15125,75 @@ mod tests {
             if action.command() == &GameplayCommand::Attack(EntityId(9))));
         assert_eq!(engine.empty_quest_pull_target(now), None);
         assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_journal_field_move_requires_safe_observed_target_and_yields_to_quests() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut proxy) = combat_engine();
+        let player = WorldPosition {
+            map: 9999,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let target = WorldPosition {
+            point: Vec3::new(65., 0., 0.),
+            ..player
+        };
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(player);
+        state.quests.journal_authoritative = true;
+        for (id, position, level) in [(EntityId(1), player, 6), (EntityId(9), target, 10)] {
+            let unit = state.entities.0.get_mut(&id).unwrap();
+            unit.health = Some((100, 100));
+            unit.level = Some(level);
+            unit.unit_flags = Some(0);
+            unit.mount_display_id = Some(0);
+            unit.position = Some(position);
+        }
+        state.entities.0.insert(
+            EntityId(22),
+            EntityState {
+                id: EntityId(22),
+                kind: EntityKind::Unit,
+                position: Some(player),
+                npc_flags: Some(0x80),
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(4));
+        assert!(!engine.try_empty_quest_field(now), "overlevel target");
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap()
+            .level = Some(6);
+        assert!(engine.tick_quest().await);
+        let movement = engine.pending_movement.as_ref().expect("field move");
+        assert_eq!(
+            movement.purpose,
+            MovementPurpose::EmptyQuestField(EntityId(9))
+        );
+        assert_eq!(movement.destination, target);
+        assert!(movement.resume.is_none());
+        assert!(
+            proxy.try_recv().is_err(),
+            "must not attack from stale state"
+        );
+        assert!(
+            !engine.try_empty_quest_field(Instant::now()),
+            "bounded retry"
+        );
+        engine.state.authoritative.quests.journal_authoritative = false;
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "yield when journal evidence changes"
+        );
     }
 
     #[tokio::test]
