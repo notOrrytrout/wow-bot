@@ -305,6 +305,10 @@ pub enum GameplayCommand {
         item_guid: EntityId,
         backpack_slot: u8,
     },
+    TradeRespond {
+        generation: u64,
+        open: bool,
+    },
     TradeAccept {
         generation: u64,
         gift_only: bool,
@@ -393,6 +397,8 @@ impl GameplayCommand {
                 | Self::GatherResource { .. }
                 | Self::SkinCorpse { .. }
                 | Self::ProcessProfessionItem { .. }
+                | Self::TradeRespond { .. }
+                | Self::TradeAccept { .. }
         )
     }
 }
@@ -401,6 +407,13 @@ impl PlanOrigin {
     /// Check command classes that are forbidden to an action origin.
     pub fn permits(self, command: &GameplayCommand) -> bool {
         match command {
+            GameplayCommand::TradeRespond { .. }
+            | GameplayCommand::TradeAccept {
+                gift_only: true, ..
+            } => return self == Self::SystemPolicy,
+            GameplayCommand::TradeAccept {
+                gift_only: false, ..
+            } => return false,
             GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
             GameplayCommand::ExploreFrostmaneHold { .. }
             | GameplayCommand::SkinCorpse { .. }

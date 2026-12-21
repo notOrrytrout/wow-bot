@@ -1,3 +1,4 @@
+mod gift_trade;
 mod progress_watchdog;
 mod scheduler_timing;
 mod social_chat;
@@ -622,6 +623,7 @@ pub struct LaneEngine {
     next_task: u64,
     next_work: u64,
     progress_watchdog: ProgressWatchdog,
+    gift_trade: gift_trade::GiftTrade,
     last_quest_step: Option<Instant>,
     last_social_reply: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
@@ -757,6 +759,7 @@ impl LaneEngine {
             next_task: 1,
             next_work: 1,
             progress_watchdog: ProgressWatchdog::default(),
+            gift_trade: Default::default(),
             last_quest_step: None,
             last_social_reply: None,
             pending_accept: None,
@@ -1497,6 +1500,12 @@ impl LaneEngine {
                     self.fishing = Default::default();
                     self.group_pull_delay = None;
                 }
+                if let ProtocolObservation::Trade(trade) = &o
+                    && (trade.partner.is_none()
+                        || self.state.authoritative.inventory.trade.partner != trade.partner)
+                {
+                    self.gift_trade = Default::default();
+                }
                 match &o {
                     ProtocolObservation::LeftWorld => self.reset_session_work(),
                     ProtocolObservation::EnteredWorld { character_guid, .. }
@@ -2012,6 +2021,9 @@ impl LaneEngine {
                     ProtocolObservation::VendorInventory { vendor, .. } => Some(*vendor),
                     _ => None,
                 };
+                if let ProtocolObservation::PlayerPosition { moving, .. } = &o {
+                    self.observe_gift_trade_motion(*moving);
+                }
                 let delta = reduce(&mut self.state.authoritative, o);
                 self.refresh_debug_vendor_quote(new_vendor, Instant::now());
                 let active_roll_items: std::collections::BTreeSet<_> = self
@@ -2356,6 +2368,9 @@ impl LaneEngine {
                     self.pending_movement = None;
                     self.pending_quest_action = None;
                 }
+                if self.state.ownership != generation || !bot_allowed {
+                    self.gift_trade = Default::default();
+                }
                 self.state.ownership = generation;
                 self.state.movement_epoch = movement;
                 if bot_allowed {
@@ -2441,6 +2456,7 @@ impl LaneEngine {
     fn install_mission(&mut self, m: Mission) {
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
+        self.gift_trade = Default::default();
         if let Some(character) = self.state.authoritative.session.character_guid {
             self.mission_character = Some(character);
         }
@@ -2545,6 +2561,7 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
+            self.cancel_owned_gift_trade().await;
             self.debug_vendor_quote = None;
             self.finish_debug_action("cancelled", "death_recovery");
             self.finish_pending_facing("cancelled", "death_recovery");
@@ -2558,6 +2575,29 @@ impl LaneEngine {
         }
         self.corpse_reclaim_attempts = 0;
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let trade_urgent = life_status != PlayerLifeStatus::Alive
+            || self.authoritative_player_id().and_then(|player| {
+                snapshot
+                    .state
+                    .entities
+                    .0
+                    .get(&player)
+                    .and_then(|entity| entity.in_combat())
+            }) == Some(true)
+            || !wow_policy::combat::engagement::attackers(&snapshot).is_empty()
+            || matches!(
+                self.pending_quest_action,
+                Some(PendingQuestAction::Combat { .. })
+            )
+            || self.pending_movement.as_ref().is_some_and(|movement| {
+                matches!(
+                    movement.purpose,
+                    MovementPurpose::Escape | MovementPurpose::SurvivalApproach
+                )
+            });
+        if trade_urgent {
+            self.cancel_owned_gift_trade().await;
+        }
         // An optional debug wait may not keep ownership of a lane already
         // facing a directly observed threat, even without a fresh threat wake.
         if self.pending_debug.is_some()
@@ -2676,6 +2716,9 @@ impl LaneEngine {
         }
         if self.pending_dismount.is_some() {
             return true;
+        }
+        if !trade_urgent && let Some(running) = self.tick_gift_trade().await {
+            return running;
         }
         if let Some(running) = self.service_quest_facing().await {
             return running;
@@ -11021,6 +11064,7 @@ impl LaneEngine {
     fn reset_session_work(&mut self) {
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
+        self.gift_trade = Default::default();
         self.finish_debug_action("cancelled", "session_work_reset");
         self.debug_vendor_quote = None;
         self.fishing = Default::default();

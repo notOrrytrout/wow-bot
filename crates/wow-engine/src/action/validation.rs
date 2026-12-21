@@ -128,7 +128,18 @@ impl ActionValidator {
                 false,
             );
         }
-        let required = if debug_vendor || policy_gray_sale {
+        let gift_policy = action.origin == PlanOrigin::SystemPolicy
+            && matches!(
+                action.command,
+                GameplayCommand::TradeRespond { .. }
+                    | GameplayCommand::TradeAccept {
+                        gift_only: true,
+                        ..
+                    }
+            );
+        let required = if gift_policy {
+            PermissionSet::empty()
+        } else if debug_vendor || policy_gray_sale {
             // User-authorized, one-shot stock copper transaction. Do not grant
             // economy permissions to other actions or the active mission.
             PermissionSet::MAINTENANCE
@@ -1258,6 +1269,26 @@ fn validate_economy_command_for_selection(
                 ));
             }
         }
+        GameplayCommand::TradeRespond { generation, open }
+            if snapshot.state.inventory.trade.generation != *generation
+                || snapshot.state.inventory.trade.partner.is_none()
+                || (*open
+                    && (snapshot.state.inventory.trade.open
+                        || !snapshot
+                            .state
+                            .inventory
+                            .trade
+                            .partner
+                            .is_some_and(|partner| {
+                                wow_policy::economy::trade::partner_nearby(snapshot, partner)
+                            }))) =>
+        {
+            return Err(reject(
+                "stale_trade",
+                "trade response is no longer current or in range",
+                true,
+            ));
+        }
         GameplayCommand::TradeAccept { generation, .. }
             if snapshot.state.inventory.trade.generation != *generation
                 || !snapshot.state.inventory.trade.open =>
@@ -1265,13 +1296,20 @@ fn validate_economy_command_for_selection(
             return Err(reject("stale_trade", "trade generation changed", true));
         }
         GameplayCommand::TradeAccept {
-            gift_only: true, ..
-        } if !snapshot.state.inventory.trade.our_items.is_empty()
-            || snapshot.state.inventory.trade.our_money != 0 =>
+            generation,
+            gift_only: true,
+        } if !snapshot
+            .state
+            .inventory
+            .trade
+            .partner
+            .is_some_and(|partner| {
+                wow_policy::economy::trade::clear_gift_acceptable(snapshot, *generation, partner)
+            }) =>
         {
             return Err(reject(
                 "not_clear_gift",
-                "gift acceptance would send reciprocal assets",
+                "trade is not a current, confirmed, safe gift",
                 false,
             ));
         }
@@ -1508,7 +1546,8 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::TrainerList { .. }
         | GameplayCommand::TrainerBuy { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::VendorSell { .. } => PermissionSet::ECONOMY,
-        GameplayCommand::TradeAccept { .. }
+        GameplayCommand::TradeRespond { .. }
+        | GameplayCommand::TradeAccept { .. }
         | GameplayCommand::AuctionBuy { .. }
         | GameplayCommand::MailTake { .. } => {
             PermissionSet::ECONOMY | PermissionSet::ASSET_TRANSFER

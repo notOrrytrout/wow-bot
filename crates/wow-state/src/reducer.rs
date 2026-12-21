@@ -81,6 +81,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.totals_authoritative = false;
     state.inventory.instances.clear();
     state.inventory.free_slots = 0;
+    state.inventory.free_slots_authoritative = false;
     state.inventory.equipped_items.clear();
     state.inventory.equipped_item_instances.clear();
     state.inventory.equipped_ranged_item = None;
@@ -459,6 +460,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::InventoryFreeSlots { count } => {
             state.inventory.free_slots = count;
+            state.inventory.free_slots_authoritative = true;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::EquippedRangedItemUnavailable => {

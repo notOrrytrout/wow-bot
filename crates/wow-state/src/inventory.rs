@@ -95,6 +95,12 @@ pub struct TradeState {
     pub their_items: BTreeMap<u32, u32>,
     pub our_money: u64,
     pub their_money: u64,
+    #[serde(default)]
+    pub partner_accepted: bool,
+    #[serde(default)]
+    pub offer_authoritative: bool,
+    #[serde(default)]
+    pub nontraded_item: bool,
     pub open: bool,
 }
 
@@ -155,6 +161,8 @@ pub struct InventoryState {
     #[serde(default)]
     pub item_metadata: BTreeMap<u32, ItemTemplateMetadata>,
     pub free_slots: u16,
+    #[serde(default)]
+    pub free_slots_authoritative: bool,
     pub equipped_ranged_item: Option<u32>,
     pub equipped_items: BTreeMap<u8, u32>,
     #[serde(default)]

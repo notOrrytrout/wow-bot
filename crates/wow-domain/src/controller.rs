@@ -242,6 +242,7 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         | GameplayCommand::CancelAura { .. }
         | GameplayCommand::ReleaseSpirit
         | GameplayCommand::QueryCorpse
+        | GameplayCommand::TradeRespond { .. }
         | GameplayCommand::TradeAccept { .. }
         | GameplayCommand::AuctionBuy { .. }
         | GameplayCommand::QueryQuestGivers
