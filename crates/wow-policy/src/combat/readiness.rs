@@ -404,37 +404,50 @@ fn check_form(
     player: &EntityState,
     spell: &crate::combat::spells::SpellMetadata,
 ) -> Result<(), SpellUnavailableReason> {
+    const NOT_SHAPESHIFTED: u32 = 0x0001_0000;
+    const ALLOW_WHILE_NOT_SHAPESHIFTED: u32 = 0x0008_0000;
+    const FORM_IS_STANCE: u32 = 0x1;
+    const FORM_ONLY_CASTS_OWN_SPELLS: u32 = 0x400;
     let req = &spell.requirements;
-    let not_shapeshifted = req.attributes & 0x00010000 != 0;
-    let can_cast_unshifted = req.attributes_ex2 & 0x00080000 != 0;
-    if req.stance_mask == 0 && req.stance_exclude == 0 && !not_shapeshifted {
-        return Ok(());
-    }
-    let form = player
-        .shapeshift_form
-        .ok_or(SpellUnavailableReason::UnknownState)?;
+    let not_shapeshifted = req.attributes & NOT_SHAPESHIFTED != 0;
+    let has_restrictions = req.stance_mask != 0 || req.stance_exclude != 0 || not_shapeshifted;
+    let Some(form) = player.shapeshift_form else {
+        return if has_restrictions {
+            Err(SpellUnavailableReason::UnknownState)
+        } else {
+            Ok(())
+        };
+    };
     let form_mask = if (1..=32).contains(&form) {
         1u32 << (form - 1)
     } else {
         0
     };
-    if form_mask & req.stance_exclude != 0
-        || (form != 0 && not_shapeshifted && form_mask & req.stance_mask == 0)
-        || (form == 0 && req.stance_mask != 0 && !can_cast_unshifted)
-        || (form != 0
-            && req.stance_mask != 0
-            && form_mask & req.stance_mask == 0
-            && !can_cast_unshifted)
-    {
+    if form_mask & req.stance_exclude != 0 {
         return Err(SpellUnavailableReason::RequirementNotMet);
     }
-    if form != 0
-        && crate::combat::spells::shapeshift_form_metadata(form)
-            .ok_or(SpellUnavailableReason::UnknownMetadata)?
-            .flags
-            & 0x00000400
-            != 0
-        && form_mask & req.stance_mask == 0
+    if form_mask & req.stance_mask != 0 {
+        return Ok(());
+    }
+
+    // Match AzerothCore CheckShapeshift: a nonzero form with the stance
+    // flag (such as Battle Stance) still counts as unshifted for spell use.
+    let flags = if form == 0 {
+        FORM_IS_STANCE
+    } else if let Some(form) = crate::combat::spells::shapeshift_form_metadata(form) {
+        form.flags
+    } else {
+        return if has_restrictions {
+            Err(SpellUnavailableReason::UnknownMetadata)
+        } else {
+            Ok(())
+        };
+    };
+    let treated_as_shifted = flags & FORM_IS_STANCE == 0;
+    let allow_unshifted = req.attributes_ex2 & ALLOW_WHILE_NOT_SHAPESHIFTED != 0;
+    if (treated_as_shifted && (not_shapeshifted || req.stance_mask != 0))
+        || (!treated_as_shifted && req.stance_mask != 0 && !allow_unshifted)
+        || flags & FORM_ONLY_CASTS_OWN_SPELLS != 0
     {
         return Err(SpellUnavailableReason::RequirementNotMet);
     }

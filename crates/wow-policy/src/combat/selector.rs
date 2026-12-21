@@ -1532,6 +1532,50 @@ mod tests {
     }
 
     #[test]
+    fn warrior_heroic_strike_respects_stances_shapeshifts_and_rage() {
+        let target = EntityId(9);
+        let mut warrior = state(1, 0, 1, 400, target);
+        warrior.capabilities.specialization_tree = None;
+        warrior.capabilities.spells.insert(78);
+        warrior.inventory.equipment_slots_authoritative = true;
+        warrior.inventory.equipped_items.insert(15, 12282);
+        let player_id = EntityId(1);
+        warrior.entities.0.get_mut(&player_id).unwrap().level = Some(2);
+        for form in [0, 17, 18, 19] {
+            warrior
+                .entities
+                .0
+                .get_mut(&player_id)
+                .unwrap()
+                .shapeshift_form = Some(form);
+            assert_eq!(
+                select(&Snapshot::from_state(&warrior), target),
+                CombatDecision::Cast { spell: 78, target },
+                "form {form}"
+            );
+        }
+        for form in [None, Some(1)] {
+            warrior
+                .entities
+                .0
+                .get_mut(&player_id)
+                .unwrap()
+                .shapeshift_form = form;
+            assert_eq!(
+                select(&Snapshot::from_state(&warrior), target),
+                CombatDecision::Melee { target }
+            );
+        }
+        let player = warrior.entities.0.get_mut(&player_id).unwrap();
+        player.shapeshift_form = Some(17);
+        player.power = Some((149, 1000));
+        assert_eq!(
+            select(&Snapshot::from_state(&warrior), target),
+            CombatDecision::Melee { target }
+        );
+    }
+
+    #[test]
     fn specialization_resource_and_spell_readiness_fail_closed() {
         let target = EntityId(9);
         let mut no_tree = state(8, 0, 0, 100, target);
