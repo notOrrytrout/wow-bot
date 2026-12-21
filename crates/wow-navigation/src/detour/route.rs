@@ -746,6 +746,50 @@ pub(super) fn funnel_corridor_surface_route(
     Ok(route)
 }
 
+// Drop only intermediate points on a straight 3D segment. In particular,
+// an extra portal near a bend must not artificially limit the turn radius.
+// Keep vertical transitions, changes in grade and reversals. Both callers
+// still sample the resulting chords and verify polygon traversal.
+fn straight_run_corners(corners: &[DetourPoint]) -> Vec<DetourPoint> {
+    if corners.len() <= 2 {
+        return corners.to_vec();
+    }
+    let mut result = Vec::with_capacity(corners.len());
+    result.push(corners[0]);
+    for triple in corners.windows(3) {
+        let [a, b, c] = [triple[0], triple[1], triple[2]];
+        // Widen before subtraction to preserve small offsets at map scale.
+        let delta = |u: f32, v: f32| f64::from(v) - f64::from(u);
+        let (dx, dy, dz) = (delta(a.x, b.x), delta(a.y, b.y), delta(a.z, b.z));
+        let (ex, ey, ez) = (delta(b.x, c.x), delta(b.y, c.y), delta(b.z, c.z));
+        if dx * ex + dz * ez > 0.0 && dx * ez == dz * ex && dx * ey == dy * ex && dz * ey == dy * ez
+        {
+            continue;
+        }
+        result.push(b);
+    }
+    result.push(corners[corners.len() - 1]);
+    result
+}
+
+#[test]
+fn straight_runs_keep_grade_changes_reversals_and_stacked_floors() {
+    let point = |x, y| DetourPoint { x, y, z: 0.0 };
+    let a = point(0.0, 0.0);
+    let b = point(1.0, 0.5);
+    let c = point(2.0, 1.0);
+    let d = point(3.0, 1.5);
+    assert_eq!(rounded_funnel_points(&[a, b, c, d]), [a, d]);
+    for route in [
+        [a, b, a],
+        [a, c, b],
+        [a, b, point(2.0, 2.0)],
+        [a, point(0.0, 6.5), c],
+    ] {
+        assert_eq!(straight_run_corners(&route), route);
+    }
+}
+
 /// Convert exact funnel corners into a short corner-cutting polyline.
 ///
 /// The control point remains the original Detour corner, but the emitted path
@@ -759,10 +803,10 @@ pub(super) fn rounded_funnel_points(corners: &[DetourPoint]) -> Vec<DetourPoint>
     const CURVE_SAMPLE_YARDS: f32 = 0.35;
     const MIN_TURN_RADIANS: f32 = 8.0 * std::f32::consts::PI / 180.0;
 
+    let corners = straight_run_corners(corners);
     if corners.len() <= 2 {
-        return corners.to_vec();
+        return corners;
     }
-
     let mut points = Vec::with_capacity(corners.len() * 3);
     points.push(corners[0]);
 
