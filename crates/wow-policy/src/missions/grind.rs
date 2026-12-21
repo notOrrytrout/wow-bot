@@ -12,7 +12,23 @@ pub const GRIND_TARGET_MAX_DISTANCE_YARDS: f32 = 400.0;
 /// caller's action validation remains responsible for rechecking current state.
 pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<EntityId> {
     let creature = creature.trim();
-    if creature.is_empty() || player_is_engaged(snapshot) {
+    if creature.is_empty() {
+        return None;
+    }
+    select_grind_target(snapshot, GRIND_TARGET_MAX_DISTANCE_YARDS, |entity| {
+        entity.name.as_deref().is_some_and(|name| {
+            !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(creature)
+        })
+    })
+}
+
+/// Reuse the same observed-hostile and voluntary-pull checks within a caller's local envelope.
+pub fn select_grind_target(
+    snapshot: &Snapshot,
+    max_distance: f32,
+    eligible: impl Fn(&wow_state::entities::EntityState) -> bool,
+) -> Option<EntityId> {
+    if !max_distance.is_finite() || max_distance < 0. || player_is_engaged(snapshot) {
         return None;
     }
 
@@ -37,9 +53,7 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
                     && entity.kind == EntityKind::Unit
                     && entity.hostile
                     && !entity.is_dead()
-                    && entity.name.as_deref().is_some_and(|name| {
-                        !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(creature)
-                    })
+                    && eligible(entity)
             })
             .filter_map(|target| {
                 let position = target.position?;
@@ -47,7 +61,7 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
                     return None;
                 }
                 let Yards(distance) = Yards::between(player_position.point, position.point)?;
-                if distance > GRIND_TARGET_MAX_DISTANCE_YARDS {
+                if distance > max_distance {
                     return None;
                 }
                 if !crate::combat::pull::voluntary_pull_is_safe(snapshot, target.id) {

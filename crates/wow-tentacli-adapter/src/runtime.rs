@@ -184,6 +184,7 @@ pub struct ObjectObservationRuntime {
     motion: BTreeMap<EntityId, motion::Motion>,
     known: BTreeMap<EntityId, wow_state::entities::EntityState>,
     known_quest_slots: QuestSlots,
+    quest_journal_observed: bool,
     known_inventory: Option<BTreeMap<u32, u32>>,
     known_inventory_instances: Option<Vec<InventoryItemInstance>>,
     known_backpack_free_slots: Option<u16>,
@@ -224,6 +225,7 @@ impl ObjectObservationRuntime {
             motion: BTreeMap::new(),
             known: BTreeMap::new(),
             known_quest_slots: BTreeMap::new(),
+            quest_journal_observed: false,
             known_inventory: None,
             known_inventory_instances: None,
             known_backpack_free_slots: None,
@@ -313,6 +315,7 @@ impl ObjectObservationRuntime {
 
     fn apply_world_position(&mut self, position: WorldPosition, player_guid: Option<EntityId>) {
         if player_guid.is_some() {
+            self.quest_journal_observed = false;
             self.profession_skill_info_observed = false;
             self.known_profession_skills = None;
             self.last_transport = None;
@@ -329,6 +332,7 @@ impl ObjectObservationRuntime {
     pub fn set_player_guid(&mut self, player_guid: EntityId) {
         if self.player_guid != Some(player_guid) {
             self.known_quest_slots.clear();
+            self.quest_journal_observed = false;
         }
         self.player_guid = Some(player_guid);
     }
@@ -660,14 +664,52 @@ impl ObjectObservationRuntime {
                             self.last_transport = Some(transport);
                             self.transport_observed = true;
                         }
-                        if let Some(FieldValue::CustomArray(rows)) =
-                            object.player_fields.get(&PlayerField::QuestLog)
+                        let full_journal =
+                            !self.quest_journal_observed && full_own_player_object(object);
+                        match object.player_fields.get(&PlayerField::QuestLog) {
+                            Some(FieldValue::CustomArray(rows)) => {
+                                if full_journal {
+                                    // On CREATE, absent slot IDs are stock zero fields, not delta omissions.
+                                    let mut full_rows = rows.clone();
+                                    full_rows.resize(25, Vec::new());
+                                    for row in &mut full_rows {
+                                        if row.first().is_none_or(Option::is_none) {
+                                            if row.is_empty() {
+                                                row.push(None);
+                                            }
+                                            row[0] = Some(FieldValue::Integer(0));
+                                        }
+                                    }
+                                    update_quest_journal(
+                                        &full_rows,
+                                        &mut self.known_quest_slots,
+                                        &mut observations,
+                                    );
+                                } else {
+                                    update_quest_journal(
+                                        rows,
+                                        &mut self.known_quest_slots,
+                                        &mut observations,
+                                    );
+                                }
+                            }
+                            None if full_journal => {
+                                for (quest, _, _) in self.known_quest_slots.values() {
+                                    observations
+                                        .push(ProtocolObservation::QuestRemoved { quest: *quest });
+                                }
+                                self.known_quest_slots.clear();
+                            }
+                            _ => {}
+                        }
+                        if full_journal
+                            && matches!(
+                                object.player_fields.get(&PlayerField::QuestLog),
+                                None | Some(FieldValue::CustomArray(_))
+                            )
                         {
-                            update_quest_journal(
-                                rows,
-                                &mut self.known_quest_slots,
-                                &mut observations,
-                            );
+                            observations.push(ProtocolObservation::QuestJournalObserved);
+                            self.quest_journal_observed = true;
                         }
                         if let Some(money) = player_money(object) {
                             if self.last_money != Some(money) {
@@ -1554,6 +1596,54 @@ mod tests {
             observations.first(),
             Some(ProtocolObservation::PetControl { pet: None, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn empty_quest_journal_is_observed_only_from_full_self_object() {
+        use tentacli::plugins::wow::wotlk::realm::object::{
+            objects_mut, types::movement::Movement,
+        };
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let player = EntityId(42);
+        adapter.set_player_guid(player);
+        {
+            let mut context = adapter.context.write().await;
+            let map = objects_mut(&mut context).unwrap();
+            let owner = inventory_object(player.0, ObjectTypeId::Player);
+            map.insert(owner.guid, owner);
+        }
+        assert!(
+            !adapter
+                .observe(0, &[])
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row, ProtocolObservation::QuestJournalObserved))
+        );
+        {
+            let mut context = adapter.context.write().await;
+            let map = objects_mut(&mut context).unwrap();
+            map.get_mut(&PackedGuid(player.0)).unwrap().movement = Some(Movement {
+                object_update_flags: ObjectUpdateFlags::SELF,
+                ..Default::default()
+            });
+        }
+        assert!(
+            adapter
+                .observe(0, &[])
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row, ProtocolObservation::QuestJournalObserved))
+        );
+        assert!(
+            !adapter
+                .observe(0, &[])
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row, ProtocolObservation::QuestJournalObserved))
+        );
     }
 
     #[tokio::test]

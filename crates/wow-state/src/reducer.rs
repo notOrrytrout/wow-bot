@@ -68,6 +68,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.trainer = Default::default();
     state.active_casts.clear();
     state.group.clear_observed_roster();
+    state.quests.journal_authoritative = false;
     state.quests.giver_status.clear();
     state.quests.offers.clear();
     state.quests.turn_in.clear();
@@ -604,6 +605,10 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::QuestTurnInDialog { quest, dialog } => {
             state.quests.turn_in.insert(quest, dialog);
+            delta.changed.push("quests".into());
+        }
+        ProtocolObservation::QuestJournalObserved => {
+            state.quests.journal_authoritative = true;
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestProgress {

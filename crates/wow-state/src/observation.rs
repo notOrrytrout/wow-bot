@@ -188,6 +188,7 @@ pub enum ProtocolObservation {
         quest: u32,
         dialog: crate::quests::QuestTurnInDialog,
     },
+    QuestJournalObserved,
     QuestProgress {
         quest: u32,
         objectives: Vec<u32>,

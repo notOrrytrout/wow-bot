@@ -392,6 +392,7 @@ const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
 const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
 const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
 const QUEST_DEFINITION_ATTEMPTS: u8 = 3;
+const QUEST_EMPTY_PULL_INTERVAL: Duration = Duration::from_secs(45);
 const QUEST_GIVER_FALLBACK_INTERVAL: Duration = Duration::from_secs(10);
 const QUEST_SEARCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -663,6 +664,7 @@ pub struct LaneEngine {
     acceptance_trace: Option<(ActionId, u32, EntityId, Instant)>,
     quest_definition_retry: BTreeMap<u32, (u8, Instant)>,
     last_quest_giver_fallback: Option<Instant>,
+    last_empty_quest_pull: Option<Instant>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -800,6 +802,7 @@ impl LaneEngine {
             acceptance_trace: None,
             quest_definition_retry: BTreeMap::new(),
             last_quest_giver_fallback: None,
+            last_empty_quest_pull: None,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -7804,16 +7807,100 @@ impl LaneEngine {
             .last_quest_giver_fallback
             .is_some_and(|last| now.saturating_duration_since(last) < QUEST_GIVER_FALLBACK_INTERVAL)
         {
+            if self
+                .last_quest_giver_fallback
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
+                && let Some(target) = self.empty_quest_pull_target(now)
+            {
+                self.last_empty_quest_pull = Some(now);
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "quest_empty_journal_pull",
+                    serde_json::json!({
+                        "target": target, "reason": "safe_melee_contact_after_discovery",
+                        "cooldown_ms": QUEST_EMPTY_PULL_INTERVAL.as_millis(),
+                    }),
+                );
+                return self
+                    .dispatch_quest_semantic(
+                        GameplayCommand::Attack(target),
+                        self.combat_pending(target, Duration::from_secs(8)),
+                    )
+                    .await;
+            }
             self.waiting(
                 "no viable quest work; awaiting fresh objective, offer, or retry evidence".into(),
             );
             return true;
         }
         self.set_work(QuestWorkKey::AcquireQuest { quest: None });
-        self.last_quest_giver_fallback = Some(now);
         tracing::debug!(lane=?self.state.lane, "quest scheduler requesting quest-giver statuses");
-        self.propose_command(GameplayCommand::QueryQuestGivers, true)
-            .await
+        let running = self
+            .propose_command(GameplayCommand::QueryQuestGivers, true)
+            .await;
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.last_quest_giver_fallback = Some(now);
+        }
+        running
+    }
+
+    fn empty_quest_pull_target(&self, now: Instant) -> Option<EntityId> {
+        use wow_state::entities::EntityKind;
+        let state = &self.state.authoritative;
+        if !matches!(self.state.mission.intent, MissionIntent::Quest)
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::COMBAT)
+            || !state.session.in_world
+            || !state.quests.journal_authoritative
+            || !state.quests.active.is_empty()
+            || !state.quests.turn_in.is_empty()
+            || !state.quests.offers.is_empty()
+            || state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
+            || state.group.roster_identity.is_some()
+            || !state.group.members.is_empty()
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || !self.player_is_on_foot()
+            || state.position.moving
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || self
+                .last_empty_quest_pull
+                .is_some_and(|at| now.saturating_duration_since(at) < QUEST_EMPTY_PULL_INTERVAL)
+        {
+            return None;
+        }
+        let entity = state.entities.0.get(&self.authoritative_player_id()?)?;
+        if entity.in_combat() != Some(false) || entity.level.is_none() {
+            return None;
+        }
+        let player = self.active_mover_position()?;
+        if state.entities.0.values().any(|unit| {
+            !unit.hostile
+                && unit.kind == EntityKind::Unit
+                && (unit.npc_flags != Some(0) || state.quests.giver_status.contains_key(&unit.id))
+                && unit
+                    .position
+                    .is_some_and(|p| p.map == player.map && player.point.distance(p.point) <= 45.)
+        }) {
+            return None;
+        }
+
+        let snapshot = Snapshot::from_state(state);
+        wow_policy::missions::grind::select_grind_target(&snapshot, 4., |target| {
+            let action = GameplayCommand::Attack(target.id);
+            target.level.is_some()
+                && target.health.is_some_and(|(current, _)| current > 0)
+                && target
+                    .position
+                    .is_some_and(|p| (p.point.z - player.point.z).abs() <= 1.5)
+                && !self.los_blocked.contains(&target.id)
+                && crate::action::spatial::is_in_range(&snapshot, &action) == Some(true)
+                && crate::action::spatial::movement_requirement(&snapshot, &action).is_none()
+                && crate::action::spatial::facing_requirement(&snapshot, &action).is_none()
+        })
     }
 
     fn quest_discovery_giver_distance(&self, giver: EntityId) -> Option<f32> {
@@ -11172,6 +11259,7 @@ impl LaneEngine {
         self.post_reward_offer = None;
         self.acceptance_trace = None;
         self.last_quest_giver_fallback = None;
+        self.last_empty_quest_pull = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
@@ -14867,6 +14955,51 @@ mod tests {
             },
         );
         test_engine(Mission::quest(MissionId(9)), authoritative)
+    }
+
+    #[tokio::test]
+    async fn empty_journal_fallback_uses_one_local_pull_after_discovery() {
+        let (mut engine, mut proxy) = combat_engine();
+        let state = &mut engine.state.authoritative;
+        for id in [EntityId(1), EntityId(9)] {
+            let entity = state.entities.0.get_mut(&id).unwrap();
+            entity.health = Some((100, 100));
+            entity.level = Some(6);
+            entity.unit_flags = Some(0);
+            entity.mount_display_id = Some(0);
+            entity.position.as_mut().unwrap().map = 9999;
+        }
+        state.position.player.as_mut().unwrap().map = 9999;
+        let now = Instant::now();
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(4));
+        assert_eq!(engine.empty_quest_pull_target(now), None);
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestJournalObserved
+                ))
+                .await
+        );
+        let service = EntityId(22);
+        let position = engine.state.authoritative.position.player;
+        engine.state.authoritative.entities.0.insert(
+            service,
+            wow_state::entities::EntityState {
+                id: service,
+                kind: wow_state::entities::EntityKind::Unit,
+                position,
+                npc_flags: Some(0x80),
+                ..Default::default()
+            },
+        );
+        assert_eq!(engine.empty_quest_pull_target(now), None);
+        engine.state.authoritative.entities.0.remove(&service);
+        assert_eq!(engine.empty_quest_pull_target(now), Some(EntityId(9)));
+        assert!(engine.tick_quest().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Attack(EntityId(9))));
+        assert_eq!(engine.empty_quest_pull_target(now), None);
+        assert!(engine.pending_movement.is_none());
     }
 
     #[tokio::test]

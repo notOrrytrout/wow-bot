@@ -71,6 +71,8 @@ pub struct QuestDefinition {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuestState {
+    #[serde(default)]
+    pub journal_authoritative: bool,
     pub active: BTreeMap<u32, QuestProgress>,
     pub completed: Vec<u32>,
     pub giver_status: BTreeMap<EntityId, u8>,
