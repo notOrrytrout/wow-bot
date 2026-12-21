@@ -332,6 +332,33 @@ pub fn summary(rows: &[Value]) -> Value {
     json!({"counts":counts,"selected_distance_yards":distance,"selected_net_yards":net,"findings":findings,"last_failure":rows.iter().rev().find(|v|failure(v))})
 }
 
+/// Historical evidence, never an inferred list of alternative work.
+pub fn quest_work_view(
+    rows: &[Value],
+    op: &str,
+    quest: Option<u32>,
+    lane: u64,
+    run_id: Option<&str>,
+    quality: Value,
+) -> Value {
+    let valid = |row: &&Value| {
+        row["quest"]
+            .as_u64()
+            .is_some_and(|id| id > 0 && u32::try_from(id).is_ok())
+    };
+    let observed = rows.iter().filter(valid).collect::<Vec<_>>();
+    let data = match op {
+        "plan" => observed.last().map_or(Value::Null, |row| json!(row)),
+        _ => json!(observed),
+    };
+    json!({
+        "lane":lane,"run_id":run_id,"quest":quest,
+        "evidence":if observed.is_empty() {"not_observed"} else {"recorded"},
+        "scope":"retained_selection_evidence","data":data,"quality":quality,
+        "unattributed_records":rows.len() - observed.len(),
+    })
+}
+
 pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Value {
     use wow_infra::logging::structured::{MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED};
 
@@ -437,8 +464,10 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "quest_direct_dialog_confirmed",
     "quest_facing_resumed",
     "facing_request",
+    "facing_terminal",
     "quest_transport_rejected",
     "quest_turn_in_result",
+    "quest_work_selected",
     "loot_close_timeout",
     "bot_movement_command",
     "bot_movement_resumed",

@@ -390,3 +390,14 @@ never exceed the normal two-primary limit. Cooking and Fishing keep their
 existing behavior. First Aid is opt-in and can only use an already-observed,
 eligible trainer offer; it never initiates a trainer-list request or a detour.
 Trainer availability and prerequisites still depend on the observed game state.
+
+### Recorded quest priorities and decisions
+
+`wowctl quest priorities --lane 7` lists recorded work selections.
+`wowctl quest plan --lane 7` shows the latest recorded selection, not a
+prediction or proof the worker is still executing it. `wowctl quest turn-ins
+--lane 7` adds recorded turn-in outcomes when the worker attributed them to
+a quest. `wowctl quest explain 81 --lane 7` filters the retained evidence to
+quest 81. Each view accepts `--offline --run <id>`, reports diagnostic quality,
+and uses `not_observed` when the retained history cannot answer the question.
+The CLI does not rerun quest selection or infer unrecorded alternatives.

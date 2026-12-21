@@ -244,6 +244,12 @@ impl QuestTurnInStep {
 
 #[derive(Clone, Debug)]
 struct PendingFacing {
+    facing_action_id: ActionId,
+    blocked_action_id: ActionId,
+    origin: PlanOrigin,
+    target: Option<EntityId>,
+    target_at_dispatch: Option<WorldPosition>,
+    needs_living_target: bool,
     mover: Option<EntityId>,
     orientation: f32,
     tolerance: f32,
@@ -1125,6 +1131,7 @@ impl LaneEngine {
                 }
             }
         }
+        self.finish_pending_facing("cancelled", "worker_shutdown");
         self.finish_debug_action("cancelled", "worker_shutdown");
     }
 
@@ -1140,6 +1147,31 @@ impl LaneEngine {
                         serde_json::to_value(report).unwrap_or_default(),
                     );
                     return true;
+                }
+                if let Some(pending) = self.pending_facing.as_ref() {
+                    let invalidated = match &o {
+                        ProtocolObservation::EntityRemoved { entity }
+                            if pending.target == Some(*entity) =>
+                        {
+                            Some("target_removed")
+                        }
+                        ProtocolObservation::CreatureKilled { victim, .. }
+                            if pending.needs_living_target && pending.target == Some(*victim) =>
+                        {
+                            Some("target_died")
+                        }
+                        ProtocolObservation::EntityUpsert { entity }
+                            if pending.needs_living_target
+                                && pending.target == Some(entity.id)
+                                && entity.is_dead() =>
+                        {
+                            Some("target_died")
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = invalidated {
+                        self.finish_pending_facing("cancelled", reason);
+                    }
                 }
                 self.loot_lifecycle.observe(
                     &self.state.authoritative.inventory,
@@ -1632,7 +1664,7 @@ impl LaneEngine {
                     if let Some(confirmed) = terminal {
                         self.pending_turn_in = None;
                         self.diagnostic(DiagnosticStream::Transition, "quest_turn_in_result",
-                            serde_json::json!({"confirmed": confirmed, "wait_ms": started.elapsed().as_millis()}));
+                            serde_json::json!({"quest": quest, "confirmed": confirmed, "wait_ms": started.elapsed().as_millis()}));
                     }
                 }
                 let facing_observation = match &o {
@@ -1903,10 +1935,9 @@ impl LaneEngine {
                         <= pending.tolerance
                 {
                     tracing::info!(lane=?self.state.lane, orientation, "authoritative facing update confirmed; targeted action may be retried");
-                    if pending.quest.is_some() {
-                        pending.confirmed = true;
-                    } else {
-                        self.pending_facing = None;
+                    pending.confirmed = true;
+                    if pending.quest.is_none() {
+                        self.finish_pending_facing("observed", "authoritative_orientation");
                     }
                 }
                 if facing_observation.is_some_and(|(mover, _)| {
@@ -2013,7 +2044,7 @@ impl LaneEngine {
                 if self.state.pause != p {
                     self.state.pause = p;
                     if !self.state.runnable() {
-                        self.pending_facing = None;
+                        self.finish_pending_facing("cancelled", "paused");
                     }
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2028,7 +2059,7 @@ impl LaneEngine {
                 self.state.pause.remove(clear);
                 if self.state.pause != previous {
                     if !self.state.runnable() {
-                        self.pending_facing = None;
+                        self.finish_pending_facing("cancelled", "paused");
                     }
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2152,7 +2183,7 @@ impl LaneEngine {
         self.reward_metadata_waiting = None;
         self.cancel_route_job();
         self.pending_movement = None;
-        self.pending_facing = None;
+        self.finish_pending_facing("cancelled", "mission_replaced");
         self.assumed_facing = None;
         self.pending_quest_action = None;
         self.current_work = None;
@@ -2187,19 +2218,19 @@ impl LaneEngine {
             return true;
         }
         if !self.state.runnable() {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "paused");
             self.pending_dismount = None;
             self.waiting(format!("lane paused by {:?}", self.state.pause));
             return true;
         }
         if self.state.activation != ActivationStage::Act {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "activation_changed");
             self.pending_dismount = None;
             self.waiting(format!("activation stage is {:?}", self.state.activation));
             return true;
         }
         if !self.state.authoritative.session.in_world {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "session_not_in_world");
             self.pending_dismount = None;
             self.waiting("configured world session is not yet authoritative".to_owned());
             return true;
@@ -2237,7 +2268,7 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "death_recovery");
             self.fishing = Default::default();
             self.pending_dismount = None;
             self.active_player_recovery = None;
@@ -2285,10 +2316,11 @@ impl LaneEngine {
         {
             // One ready item can save the player before escape takes over.
             // A rejected use does not delay escape or block regular defense.
+            self.finish_pending_facing("cancelled", "emergency_item");
             return running;
         }
         if self.tick_safety(&snapshot).await {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "survival_took_control");
             return true;
         }
         if let Some(attacker) = self
@@ -2323,7 +2355,9 @@ impl LaneEngine {
                 self.stop_active_movement_for_handoff("survival combat preemption")
                     .await;
             }
-            self.pending_facing = None;
+            // Repeated survival ticks must not refresh the deadline for the
+            // same recovery turn. A different target or voluntary work yields.
+            self.preempt_facing_for_survival(attacker);
             self.pending_quest_action = None;
             return self.tick_survival(attacker).await;
         }
@@ -3761,7 +3795,7 @@ impl LaneEngine {
         tracing::info!(lane=?self.state.lane, reason, "stopped active movement for control handoff");
         self.cancel_route_job();
         self.pending_movement = None;
-        self.pending_facing = None;
+        self.finish_pending_facing("cancelled", "movement_handoff");
         self.current_work = None;
         self.propose_recovery(GameplayCommand::StopMovement).await;
         true
@@ -6514,6 +6548,7 @@ impl LaneEngine {
         })
     }
 
+    #[cfg(test)]
     fn ready_quest_turn_in(&self) -> Option<u32> {
         use wow_state::quests::QuestTurnInStage;
         let quests = &self.state.authoritative.quests;
@@ -6531,32 +6566,181 @@ impl LaneEngine {
         })
     }
 
-    fn next_opportunistic_turn_in(&mut self, now: Instant) -> Option<u32> {
-        let active = &self.state.authoritative.quests.active;
-        if !self
-            .search_retry_after
+    fn nearby_quest_turn_in(
+        &self,
+        now: Instant,
+        competing_walk: Option<f32>,
+    ) -> Option<(u32, EntityId, &'static str, f32)> {
+        use wow_state::quests::QuestTurnInStage;
+        let player = self.active_mover_position()?;
+        let state = &self.state.authoritative;
+        // A longer estimate is a lower bound only; all actual movement
+        // remains subject to the existing asynchronous route and risk checks.
+        let snapshot = std::cell::OnceCell::new();
+        state
+            .quests
+            .active
             .iter()
-            .any(|(&(quest, _, _), &until)| {
-                until > now
-                    && active
-                        .get(&quest)
-                        .is_some_and(|progress| !progress.complete)
+            .filter_map(|(&quest, progress)| {
+                if !progress.complete {
+                    return None;
+                }
+                let handoff = self.last_turn_in_search_query.is_some_and(|(q, at)| {
+                    q == quest && now.saturating_duration_since(at) <= Duration::from_secs(5)
+                });
+                let (giver, command, reason, priority) = match state.quests.turn_in.get(&quest) {
+                    Some(dialog) => match dialog.stage {
+                        QuestTurnInStage::RequestItems {
+                            can_complete: false,
+                        } => return None,
+                        QuestTurnInStage::RequestItems { can_complete: true } => (
+                            dialog.giver,
+                            GameplayCommand::RequestQuestReward {
+                                quest,
+                                giver: dialog.giver,
+                            },
+                            "nearby_ready_dialog",
+                            0,
+                        ),
+                        QuestTurnInStage::OfferReward { .. } => (
+                            dialog.giver,
+                            GameplayCommand::ChooseQuestReward {
+                                quest,
+                                giver: dialog.giver,
+                                reward: 0,
+                            },
+                            "nearby_ready_dialog",
+                            0,
+                        ),
+                    },
+                    None => {
+                        if !handoff
+                            && self
+                                .opportunistic_turn_in_after
+                                .get(&quest)
+                                .is_some_and(|&until| until > now)
+                        {
+                            return None;
+                        }
+                        let (giver, _) = self.quest_reward_giver(quest, false)?;
+                        (
+                            giver,
+                            GameplayCommand::TurnInQuest { quest, giver },
+                            "nearby_verified_giver",
+                            1,
+                        )
+                    }
+                };
+                if self
+                    .interaction_retry_after
+                    .get(&(quest, giver))
+                    .is_some_and(|(_, until)| *until > now)
+                {
+                    return None;
+                }
+                let target = state.entities.0.get(&giver)?;
+                let position = target.position?;
+                let range = position.point.distance(player.point);
+                if position.map != player.map
+                    || !range.is_finite()
+                    || range > 40.
+                    || (position.point.z - player.point.z).abs() > 2.
+                    || self.los_blocked.contains(&giver)
+                {
+                    return None;
+                }
+                let snapshot = snapshot.get_or_init(|| Snapshot::from_state(state));
+                let in_envelope = crate::action::spatial::is_in_range(snapshot, &command)
+                    == Some(true)
+                    && crate::action::spatial::movement_requirement(snapshot, &command).is_none();
+                if in_envelope {
+                    Some((
+                        quest,
+                        giver,
+                        if handoff {
+                            "turn_in_search_handoff"
+                        } else {
+                            reason
+                        },
+                        priority,
+                        range,
+                        0.,
+                    ))
+                } else if self
+                    .movement_controller
+                    .as_ref()
+                    .is_some_and(|c| c.has_navigation_data())
+                    && ((handoff && range <= 10.)
+                        || competing_walk.is_some_and(|other| range + 12.0 < other * 0.5))
+                {
+                    Some((
+                        quest,
+                        giver,
+                        if handoff {
+                            "turn_in_search_handoff"
+                        } else {
+                            "shorter_verified_giver_approach"
+                        },
+                        priority + 2,
+                        range,
+                        range,
+                    ))
+                } else {
+                    None
+                }
             })
-        {
-            return None;
-        }
-        let (&quest, _) = active.iter().find(|(quest, progress)| {
-            progress.complete
-                && self
-                    .opportunistic_turn_in_after
-                    .get(quest)
-                    .is_none_or(|&until| until <= now)
-        })?;
-        // Try a completed quest during a search pause without letting an
-        // unavailable turn-in giver starve other runnable objectives.
-        self.opportunistic_turn_in_after
-            .insert(quest, now + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
-        Some(quest)
+            .min_by(|left, right| {
+                left.3
+                    .cmp(&right.3)
+                    .then_with(|| left.4.total_cmp(&right.4))
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.0.cmp(&right.0))
+            })
+            .map(|(quest, giver, reason, _, _, walk)| (quest, giver, reason, walk))
+    }
+
+    fn quest_work_selection(
+        &self,
+        quest: u32,
+        kind: &'static str,
+        reason: &'static str,
+        estimated_walk_yards: Option<f32>,
+        competing_walk_yards: Option<f32>,
+        giver: Option<EntityId>,
+    ) {
+        let player = self.active_mover_position();
+        let state = &self.state.authoritative;
+        let now = Instant::now();
+        let alternatives = state.quests.active.iter()
+            .filter(|(id, progress)| **id != quest && progress.complete)
+            .take(8)
+            .map(|(&id, _)| {
+                let dialog = state.quests.turn_in.get(&id);
+                let live = dialog.map(|dialog| dialog.giver)
+                    .or_else(|| self.quest_reward_giver(id, false).map(|(giver, _)| giver));
+                let live_position = live.and_then(|g| state.entities.0.get(&g)).and_then(|e| e.position);
+                let verified = player.zip(live_position).filter(|(p, l)| p.map == l.map);
+                let distance = verified.and_then(|(p, l)| Yards::between(p.point,l.point))
+                    .or_else(|| player.and_then(|p| wow_policy::questing::static_hints::nearest_turn_in(id,p.map,p.point).and_then(|hint| Yards::between(p.point,hint))));
+                let reason = if dialog.is_some_and(|d| matches!(d.stage, wow_state::quests::QuestTurnInStage::RequestItems { can_complete: false })) {
+                    "requirements_unmet"
+                } else if self.opportunistic_turn_in_after.get(&id).is_some_and(|&until| until > now)
+                    || live.is_some_and(|giver| self.interaction_retry_after.get(&(id,giver)).is_some_and(|(_,until)| *until > now)) {
+                    "retry_backoff"
+                } else if verified.is_none() {
+                    "unverified_destination"
+                } else if distance.is_some_and(|distance| distance.0 > 40.) {
+                    "outside_short_approach_budget"
+                } else {
+                    "not_selected"
+                };
+                serde_json::json!({"quest":id,"kind":"turn_in","ready":true,"npc_verified":verified.is_some(),
+                    "straight_line_yards":distance.map(|d| d.0),"reason":reason})
+            }).collect::<Vec<_>>();
+        self.diagnostic(DiagnosticStream::Transition, "quest_work_selected", serde_json::json!({
+            "quest": quest, "kind": kind, "reason": reason, "estimated_walk_yards": estimated_walk_yards,
+            "competing_walk_yards": competing_walk_yards, "giver": giver, "alternatives": alternatives,
+        }));
     }
 
     async fn tick_quest(&mut self) -> bool {
@@ -6646,13 +6830,16 @@ impl LaneEngine {
             tracing::warn!(lane=?self.state.lane, quest, ?giver, "quest accept confirmation timed out; allowing bounded retry");
             self.pending_accept = None;
         }
-        if let Some((quest, _, at, step)) = self.pending_turn_in {
+        if let Some((quest, giver, at, step)) = self.pending_turn_in {
             if quest_confirmation_waiting(at, Instant::now()) {
                 self.waiting(format!("awaiting authoritative server confirmation for quest {quest} turn-in step {step:?}"));
                 return true;
             }
             tracing::warn!(lane=?self.state.lane, quest, ?step, "quest turn-in confirmation timed out; allowing bounded retry");
             self.pending_turn_in = None;
+            self.defer_quest_interaction(quest, giver);
+            self.opportunistic_turn_in_after
+                .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
         }
         if let Some((giver, at)) = self.pending_giver_interaction {
             if quest_confirmation_waiting(at, Instant::now()) {
@@ -6671,10 +6858,66 @@ impl LaneEngine {
             self.pending_giver_interaction = None;
         }
 
-        if let Some(quest) = self
-            .ready_quest_turn_in()
-            .or_else(|| self.next_opportunistic_turn_in(Instant::now()))
+        let incomplete_quest = self.next_incomplete_quest();
+        let mut competing_walk = self.current_work.as_ref().and_then(|work| match &work.key {
+            QuestWorkKey::TravelToObjective {
+                quest, destination, ..
+            } if Some(*quest) == incomplete_quest => {
+                let player = self.active_mover_position()?;
+                (player.map == destination.map).then_some(())?;
+                Yards::between(player.point, destination.point).map(|distance| distance.0)
+            }
+            _ => None,
+        });
+        let now = Instant::now();
+        let mut turn_in = self.nearby_quest_turn_in(now, competing_walk);
+        if turn_in.is_none()
+            && competing_walk.is_none()
+            && let Some(quest) = incomplete_quest
+            && self.nearby_quest_turn_in(now, Some(f32::MAX)).is_some()
         {
+            // Resolve only the competing quest and only when a short giver
+            // approach exists that could change the decision.
+            let snapshot = Snapshot::from_state(&self.state.authoritative);
+            let player = self.active_mover_position();
+            let destination = match resolve_objective(&snapshot, quest) {
+                ObjectiveResolution::SearchArea {
+                    destination,
+                    source,
+                    ..
+                } if source != "server-poi" => Some(destination),
+                ObjectiveResolution::QuestToolSearch { destination } => Some(destination),
+                ObjectiveResolution::ItemCollection { destinations, .. } => {
+                    destinations.into_iter().next()
+                }
+                _ => None,
+            };
+            competing_walk = player.zip(destination).and_then(|(player, destination)| {
+                (player.map == destination.map).then_some(())?;
+                Yards::between(player.point, destination.point).map(|distance| distance.0)
+            });
+            turn_in = self.nearby_quest_turn_in(now, competing_walk);
+        }
+        if let Some((quest, giver, reason, walk)) = turn_in {
+            if reason == "turn_in_search_handoff" {
+                self.last_turn_in_search_query = None;
+            }
+            if !self
+                .current_work
+                .as_ref()
+                .is_some_and(|work| work.key == (QuestWorkKey::TurnIn { quest }))
+            {
+                self.quest_work_selection(
+                    quest,
+                    "turn_in",
+                    reason,
+                    Some(walk),
+                    competing_walk,
+                    Some(giver),
+                );
+            }
+            self.opportunistic_turn_in_after
+                .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
             return self.tick_complete_quest(quest).await;
         }
 
@@ -6753,8 +6996,22 @@ impl LaneEngine {
             }
         }
 
-        let incomplete_quest = self.next_incomplete_quest();
         if let Some(quest) = incomplete_quest {
+            if self.current_work.as_ref().is_none_or(|work| {
+                matches!(
+                    work.key,
+                    QuestWorkKey::TurnIn { .. } | QuestWorkKey::AcquireQuest { .. }
+                )
+            }) {
+                self.quest_work_selection(
+                    quest,
+                    "objective",
+                    "no_verified_turn_in_in_interaction_range",
+                    None,
+                    None,
+                    None,
+                );
+            }
             return self.tick_incomplete_quest(quest).await;
         }
 
@@ -6764,9 +7021,32 @@ impl LaneEngine {
             .quests
             .active
             .iter()
-            .find(|(_, progress)| progress.complete)
+            .find(|(quest, progress)| {
+                progress.complete
+                    && !self
+                        .state
+                        .authoritative
+                        .quests
+                        .turn_in
+                        .get(quest)
+                        .is_some_and(|dialog| {
+                            matches!(
+                                dialog.stage,
+                                wow_state::quests::QuestTurnInStage::RequestItems {
+                                    can_complete: false
+                                }
+                            )
+                        })
+                    && self
+                        .opportunistic_turn_in_after
+                        .get(quest)
+                        .is_none_or(|&until| until <= Instant::now())
+            })
             .map(|(&quest, _)| quest);
         if let Some(quest) = complete_quest {
+            self.quest_work_selection(quest, "turn_in", "no_runnable_objective", None, None, None);
+            self.opportunistic_turn_in_after
+                .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
             return self.tick_complete_quest(quest).await;
         }
 
@@ -7331,6 +7611,10 @@ impl LaneEngine {
     }
 
     fn observed_quest_reward_giver(&self, quest: u32) -> Option<(EntityId, u8)> {
+        self.quest_reward_giver(quest, true)
+    }
+
+    fn quest_reward_giver(&self, quest: u32, allow_custom_hint: bool) -> Option<(EntityId, u8)> {
         use wow_infra::world_knowledge::KnowledgeEntityKind;
         use wow_state::entities::EntityKind;
 
@@ -7344,6 +7628,9 @@ impl LaneEngine {
             .filter(|giver| giver.quest_id == quest)
             .peekable();
         let catalog_knows_quest = known_turn_ins.peek().is_some();
+        if !catalog_knows_quest && !allow_custom_hint {
+            return None;
+        }
         let mut nearby = quests.giver_status.iter().filter_map(|(&guid, &status)| {
             if !wow_state::quests::quest_giver_has_reward(status) {
                 return None;
@@ -7388,6 +7675,9 @@ impl LaneEngine {
     async fn tick_complete_quest(&mut self, quest: u32) -> bool {
         self.set_work(QuestWorkKey::TurnIn { quest });
         if let Some(dialog) = self.state.authoritative.quests.turn_in.get(&quest).cloned() {
+            if !self.interaction_ready(quest, dialog.giver) {
+                return true;
+            }
             match dialog.stage {
                 wow_state::quests::QuestTurnInStage::RequestItems { can_complete: true } => {
                     tracing::info!(lane=?self.state.lane, quest, giver=?dialog.giver, "quest turn-in requesting reward after required-items confirmation");
@@ -7462,6 +7752,9 @@ impl LaneEngine {
         }
         let reward_giver = self.observed_quest_reward_giver(quest);
         if let Some((giver, status)) = reward_giver {
+            if !self.interaction_ready(quest, giver) {
+                return true;
+            }
             tracing::info!(lane=?self.state.lane, quest, ?giver, status, "quest scheduler opening authoritative turn-in giver");
             return self
                 .propose_command(GameplayCommand::TurnInQuest { quest, giver }, true)
@@ -8165,6 +8458,7 @@ impl LaneEngine {
     ) -> Option<bool> {
         if let Some(command) = self.select_combat_healthstone(snapshot, target, recovery) {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "emergency healthstone selected");
+            self.finish_pending_facing("cancelled", "emergency_item");
             let running = self.propose_combat_item(command, recovery).await;
             self.combat_healthstone_retry_until = Some(Instant::now() + COMBAT_HEALTHSTONE_RETRY);
             if !running || self.last_dispatch != DispatchOutcome::Rejected {
@@ -8173,6 +8467,7 @@ impl LaneEngine {
         }
         if let Some(command) = self.select_combat_potion(snapshot, target, recovery, health_only) {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "critical combat potion selected");
+            self.finish_pending_facing("cancelled", "emergency_item");
             let running = self.propose_combat_item(command, recovery).await;
             if self.last_dispatch == DispatchOutcome::Sent {
                 self.combat_potion_lockout_until =
@@ -8187,6 +8482,7 @@ impl LaneEngine {
         if let Some(command) = self.select_combat_emergency_health_item(snapshot, target, recovery)
         {
             tracing::info!(lane=?self.state.lane, ?target, ?command, "emergency health item selected");
+            self.finish_pending_facing("cancelled", "emergency_item");
             let running = self.propose_combat_item(command, recovery).await;
             self.combat_emergency_health_item_retry_until =
                 Some(Instant::now() + COMBAT_EMERGENCY_HEALTH_ITEM_RETRY);
@@ -8413,6 +8709,15 @@ impl LaneEngine {
     ) -> bool {
         if self.collection_work_no_longer_needed(work) {
             return true;
+        }
+        if matches!(command, GameplayCommand::QueryQuestGivers)
+            && let QuestWorkKey::TurnIn { quest } = work
+        {
+            let running = self.propose_command(command, true).await;
+            if self.last_dispatch == DispatchOutcome::Sent {
+                self.last_turn_in_search_query = Some((*quest, Instant::now()));
+            }
+            return running;
         }
         let pending = match command.clone() {
             GameplayCommand::Attack(target) => {
@@ -8925,7 +9230,7 @@ impl LaneEngine {
                 .as_ref()
                 .is_some_and(|pending| pending.quest.is_some())
         {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "recovery_action");
         }
         if crate::action::spatial::profile(&original_command).is_some() {
             if let Some(pending) = self.pending_facing.as_ref() {
@@ -8945,7 +9250,7 @@ impl LaneEngine {
                         Instant::now() + Duration::from_secs(30),
                     ));
                 }
-                self.pending_facing = None;
+                self.finish_pending_facing("timeout_fallback", "timeout");
             }
             if let (Some((mover, orientation, expires_at)), Some(player)) =
                 (self.assumed_facing, snapshot.state.position.player.as_mut())
@@ -9151,6 +9456,7 @@ impl LaneEngine {
             );
             return true;
         }
+        let blocked_action_id = action.id;
         match finalize(&snapshot, self.validation_context(), action) {
             ValidationOutcome::Sendable(action) => self.send_validated_action(action).await,
             ValidationOutcome::NeedsMovement(requirement) => {
@@ -9180,6 +9486,7 @@ impl LaneEngine {
                     requirement,
                     action_origin,
                     &original_command,
+                    blocked_action_id,
                 )
                 .await
             }
@@ -9248,6 +9555,47 @@ impl LaneEngine {
         }
     }
 
+    fn preempt_facing_for_survival(&mut self, attacker: EntityId) {
+        if self.pending_facing.as_ref().is_some_and(|pending| {
+            pending.origin != PlanOrigin::Recovery || pending.target != Some(attacker)
+        }) {
+            self.finish_pending_facing("cancelled", "survival_combat");
+        }
+    }
+
+    fn finish_pending_facing(&mut self, outcome: &'static str, reason: &'static str) {
+        if let Some(pending) = self.pending_facing.take() {
+            self.report_facing_terminal(&pending, outcome, reason);
+        }
+    }
+
+    fn report_facing_terminal(&self, pending: &PendingFacing, outcome: &str, reason: &str) {
+        let current = pending
+            .target
+            .and_then(|target| self.state.authoritative.entities.0.get(&target))
+            .and_then(|e| e.position);
+        let target_movement_yards =
+            pending
+                .target_at_dispatch
+                .zip(current)
+                .and_then(|(start, end)| {
+                    (start.map == end.map)
+                        .then(|| Yards::between(start.point, end.point))
+                        .flatten()
+                        .map(|yards| yards.0)
+                });
+        self.diagnostic(DiagnosticStream::Transition, "facing_terminal", serde_json::json!({
+            "facing_action_id": pending.facing_action_id,
+            "blocked_action_id": pending.blocked_action_id,
+            "target": pending.target, "mover": pending.mover,
+            "outcome": outcome, "reason": reason,
+            "elapsed_ms": pending.started_at.elapsed().as_millis() as u64,
+            "authoritatively_confirmed": pending.confirmed,
+            "target_movement_yards": target_movement_yards,
+            "target_map_changed": pending.target_at_dispatch.zip(current).map(|(a,b)| a.map != b.map),
+        }));
+    }
+
     async fn service_quest_facing(&mut self) -> Option<bool> {
         let pending = self.pending_facing.as_ref()?;
         let (command, stamp, position) = pending.quest.as_ref()?;
@@ -9286,7 +9634,7 @@ impl LaneEngine {
             })
             || self.pending_movement.is_some()
         {
-            self.pending_facing = None;
+            self.finish_pending_facing("cancelled", "quest_prerequisite_changed");
             return None;
         }
         if !pending.confirmed && pending.started_at.elapsed() < Duration::from_secs(1) {
@@ -9296,6 +9644,19 @@ impl LaneEngine {
             .pending_facing
             .take()
             .expect("checked facing prerequisite");
+        self.report_facing_terminal(
+            &pending,
+            if pending.confirmed {
+                "observed"
+            } else {
+                "timeout_fallback"
+            },
+            if pending.confirmed {
+                "authoritative_orientation"
+            } else {
+                "timeout"
+            },
+        );
         let (command, _, _) = pending.quest.expect("checked quest prerequisite");
         if !pending.confirmed
             && let Some(mover) = pending.mover
@@ -9350,6 +9711,9 @@ impl LaneEngine {
                     .is_some_and(|(q, g, _, s)| q == quest && g == giver && s == step) =>
             {
                 self.pending_turn_in = None;
+                self.defer_quest_interaction(quest, giver);
+                self.opportunistic_turn_in_after
+                    .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
                 self.last_quest_step = Some(Instant::now());
             }
             _ => return,
@@ -9424,6 +9788,7 @@ impl LaneEngine {
         requirement: FacingRequirement,
         action_origin: PlanOrigin,
         original_command: &GameplayCommand,
+        blocked_action_id: ActionId,
     ) -> bool {
         let face = ProposedAction {
             id: ActionId(self.next_action),
@@ -9440,14 +9805,28 @@ impl LaneEngine {
         match finalize(snapshot, self.validation_context(), face) {
             ValidationOutcome::Sendable(face) => {
                 tracing::info!(lane=?self.state.lane, orientation=requirement.orientation, tolerance=requirement.tolerance, resume=?original_command, "shared facing precondition queued before targeted action");
+                let facing_action_id = face.id();
                 let sent = self.proxy.send(WorkerToProxy::Action(face)).await.is_ok();
                 if sent {
-                    self.diagnostic(
-                        DiagnosticStream::Transition,
-                        "facing_request",
-                        serde_json::json!({}),
-                    );
+                    self.finish_pending_facing("cancelled", "superseded");
+                    let target =
+                        crate::action::spatial::profile(original_command).map(|p| p.target);
                     self.pending_facing = Some(PendingFacing {
+                        facing_action_id,
+                        blocked_action_id,
+                        origin: action_origin,
+                        target,
+                        needs_living_target: matches!(
+                            original_command,
+                            GameplayCommand::Attack(_)
+                                | GameplayCommand::PetAttack { .. }
+                                | GameplayCommand::Cast { .. }
+                        ) && target
+                            .and_then(|id| self.state.authoritative.entities.0.get(&id))
+                            .is_some_and(|entity| !entity.is_dead()),
+                        target_at_dispatch: target
+                            .and_then(|target| self.state.authoritative.entities.0.get(&target))
+                            .and_then(|e| e.position),
                         mover: self.state.authoritative.control.mover.or_else(|| {
                             self.state
                                 .authoritative
@@ -9467,6 +9846,11 @@ impl LaneEngine {
                             }),
                         started_at: Instant::now(),
                     });
+                    self.diagnostic(DiagnosticStream::Transition, "facing_request", serde_json::json!({
+                        "facing_action_id": facing_action_id, "blocked_action_id": blocked_action_id,
+                        "target": target, "origin": format!("{action_origin:?}"), "fallback_ms": 1000,
+                        "requested_orientation": requirement.orientation, "tolerance": requirement.tolerance,
+                    }));
                 }
                 self.last_dispatch = if sent {
                     DispatchOutcome::DeferredSpatial
@@ -9526,7 +9910,7 @@ impl LaneEngine {
         self.opportunistic_turn_in_after.clear();
         self.cancel_route_job();
         self.pending_movement = None;
-        self.pending_facing = None;
+        self.finish_pending_facing("cancelled", "session_reset");
         self.pending_quest_action = None;
         self.reset_local_searches();
         self.taming_lesson_attempts.clear();
@@ -14219,6 +14603,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_attacker_recovery_facing_keeps_the_original_deadline() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: 1.,
+                        tolerance: 0.1
+                    },
+                    PlanOrigin::Recovery,
+                    &GameplayCommand::Attack(target),
+                    ActionId(777),
+                )
+                .await
+        );
+        let started = engine.pending_facing.as_ref().unwrap().started_at;
+        engine.preempt_facing_for_survival(target);
+        assert_eq!(engine.pending_facing.as_ref().unwrap().started_at, started);
+        assert!(proxy.try_recv().is_ok());
+        assert!(proxy.try_recv().is_err());
+        engine.preempt_facing_for_survival(EntityId(target.0 + 1));
+        assert!(engine.pending_facing.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_kill_retires_targeted_facing_before_other_actions() {
+        let (mut engine, _proxy, target) = interrupt_fixture();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: 1.,
+                        tolerance: 0.1,
+                    },
+                    PlanOrigin::Recovery,
+                    &GameplayCommand::Attack(target),
+                    ActionId(778)
+                )
+                .await
+        );
+        assert!(engine.pending_facing.is_some());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CreatureKilled {
+                        killer: EntityId(1),
+                        victim: target,
+                    }
+                ))
+                .await
+        );
+        assert!(engine.pending_facing.is_none());
+    }
+
+    #[tokio::test]
     async fn ready_healthstone_preempts_escape_planning_and_a_recent_defense() {
         let (mut engine, mut proxy, target) = interrupt_fixture();
         let player = EntityId(1);
@@ -14251,7 +14694,31 @@ mod tests {
         engine.movement_controller =
             Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
         engine.last_survival_action = Some((target, Instant::now()));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: 1.,
+                        tolerance: 0.1
+                    },
+                    PlanOrigin::SystemPolicy,
+                    &GameplayCommand::Attack(target),
+                    ActionId(777),
+                )
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(request))
+            if matches!(request.command(), GameplayCommand::FaceDirection { .. }))
+        );
+        assert!(engine.pending_facing.is_some());
         assert!(engine.tick_mission().await);
+        assert!(
+            engine.pending_facing.is_none(),
+            "emergency item cancels the pending facing wait"
+        );
         let WorkerToProxy::Action(action) = proxy.try_recv().expect("ready critical healthstone")
         else {
             panic!("missing typed healthstone");
@@ -15482,6 +15949,62 @@ mod tests {
             engine.observed_quest_reward_giver(400),
             Some((EntityId(4), 6))
         );
+    }
+
+    #[test]
+    fn reached_turn_in_hint_prefers_verified_local_giver_but_never_distant_giver() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut state = wow_state::AuthoritativeState::default();
+        let start = WorldPosition::default();
+        state.position.player = Some(start);
+        state.quests.active.insert(
+            287,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        state.quests.active.insert(3901, Default::default());
+        let giver = EntityId(22);
+        state.quests.giver_status.insert(giver, 6);
+        state.entities.0.insert(
+            giver,
+            EntityState {
+                id: giver,
+                entry: 1252,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition {
+                    point: Vec3::new(-3., 0., 0.),
+                    ..start
+                }),
+                ..Default::default()
+            },
+        );
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let now = Instant::now();
+        engine
+            .opportunistic_turn_in_after
+            .insert(287, now + Duration::from_secs(30));
+        assert_eq!(engine.nearby_quest_turn_in(now, Some(217.5)), None);
+        engine.last_turn_in_search_query = Some((287, now));
+        assert_eq!(
+            engine.nearby_quest_turn_in(now, Some(217.5)),
+            Some((287, giver, "turn_in_search_handoff", 0.))
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&giver)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = -335.8;
+        assert_eq!(engine.nearby_quest_turn_in(now, Some(217.5)), None);
+        assert_eq!(engine.next_incomplete_quest(), Some(3901));
     }
 
     #[tokio::test]
@@ -18313,7 +18836,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_objective_gives_completed_quest_a_turn_without_starving_other_objectives() {
+    fn deferred_objective_does_not_promote_unverified_turn_in_over_other_objectives() {
         let mut authoritative = wow_state::AuthoritativeState::default();
         authoritative.quests.active.insert(287, Default::default());
         authoritative.quests.active.insert(
@@ -18326,12 +18849,11 @@ mod tests {
         authoritative.quests.active.insert(412, Default::default());
         let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(11)), authoritative);
         let now = Instant::now();
-        assert_eq!(engine.next_opportunistic_turn_in(now), None);
+        assert_eq!(engine.nearby_quest_turn_in(now, None), None);
         engine
             .search_retry_after
             .insert((287, 0, 0), now + QUEST_SEARCH_RETRY_DELAY);
-        assert_eq!(engine.next_opportunistic_turn_in(now), Some(400));
-        assert_eq!(engine.next_opportunistic_turn_in(now), None);
+        assert_eq!(engine.nearby_quest_turn_in(now, None), None);
         assert_eq!(engine.next_incomplete_quest(), Some(412));
     }
 

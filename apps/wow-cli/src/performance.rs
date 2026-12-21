@@ -33,9 +33,24 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
     let mut cancellations = BTreeMap::<String, u64>::new();
     let mut last_steps = BTreeMap::new();
     let mut projection = None;
+    let scope = |row: &Value| {
+        (
+            row["run_id"].as_str().map(str::to_owned),
+            row["lane"].as_u64(),
+        )
+    };
+    let canonical: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|row| {
+            row["record_type"] == "facing_terminal"
+                || (row["record_type"] == "facing_request" && row["facing_action_id"].is_u64())
+        })
+        .map(scope)
+        .collect();
     for row in rows {
         let event = row["record_type"].as_str().unwrap_or_default();
         let metric = match event {
+            "quest_work_selected" => "quest_work_selections",
             "quest_interaction_dispatched" => "quest_interactions_dispatched",
             "facing_request" => "facing_requests",
             "quest_transport_rejected" => "quest_transport_rejections",
@@ -48,9 +63,21 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
                 confirmation.extend(row["wait_ms"].as_u64());
                 "quest_direct_responses"
             }
-            "quest_facing_resumed" => {
+            "facing_terminal" => {
                 facing.extend(row["elapsed_ms"].as_u64());
+                match row["outcome"].as_str() {
+                    Some("observed") => "facing_confirmations",
+                    Some("timeout_fallback") => "facing_timeouts",
+                    Some("cancelled") => "facing_cancellations",
+                    _ => continue,
+                }
+            }
+            "quest_facing_resumed" => {
                 *counts.entry("facing_preparations_resumed").or_insert(0u64) += 1;
+                if canonical.contains(&scope(row)) {
+                    continue;
+                }
+                facing.extend(row["elapsed_ms"].as_u64());
                 match row["confirmed"].as_bool() {
                     Some(true) => "facing_confirmations",
                     Some(false) => "facing_timeouts",
@@ -122,6 +149,23 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn facing_terminals_count_once_and_keep_historical_resume_fallback() {
+        let rows = [
+            json!({"run_id":"new","lane":2,"record_type":"facing_request","facing_action_id":12}),
+            json!({"run_id":"new","lane":2,"record_type":"facing_terminal","outcome":"observed","elapsed_ms":37}),
+            json!({"run_id":"new","lane":2,"record_type":"quest_facing_resumed","confirmed":true,"elapsed_ms":40}),
+            json!({"run_id":"old","lane":2,"record_type":"quest_facing_resumed","confirmed":false,"elapsed_ms":1000}),
+            json!({"run_id":"new","lane":2,"record_type":"facing_terminal","outcome":"cancelled","elapsed_ms":6}),
+        ];
+        let result = read(&rows, "actions");
+        assert_eq!(result["counts"]["facing_confirmations"], 1);
+        assert_eq!(result["counts"]["facing_timeouts"], 1);
+        assert_eq!(result["counts"]["facing_cancellations"], 1);
+        assert_eq!(result["counts"]["facing_preparations_resumed"], 2);
+        assert_eq!(result["facing_wait_ms"]["count"], 3);
+    }
+
     #[test]
     fn movement_intervals_do_not_cross_routes_and_missing_projection_is_unknown() {
         let event = |route, time| json!({"record_type":"movement_step_selected","run_id":"r","lane":2,"movement_id":route,"unix_ms":time});

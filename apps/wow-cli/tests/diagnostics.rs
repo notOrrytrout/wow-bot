@@ -1124,3 +1124,92 @@ fn capture_deadline_reads_final_records_and_preserves_bundle_projection() {
     assert!(!projected.contains("not shareable"));
     assert!(!projected.contains("\"to\""));
 }
+
+#[test]
+fn quest_work_views_replay_only_attributed_observed_selections() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(7),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let event = |seq: u64, ty: &str, quest: Option<u32>, kind: &str| {
+        json!({
+            "format_version":1,"run_id":"quest-fixture","lane":7,"unix_ms":seq,
+            "sequence":seq,"record_type":ty,"quest":quest,"kind":kind,
+            "reason":"synthetic","estimated_walk_yards":8.0
+        })
+    };
+    let mut objective = event(1, "quest_work_selected", Some(81), "objective");
+    objective["alternatives"] =
+        json!([{"quest":93,"kind":"turn_in","reason":"unverified_destination"}]);
+    let rows = [
+        objective,
+        event(2, "quest_work_selected", Some(91), "turn_in"),
+        event(3, "quest_turn_in_result", None, ""),
+        event(4, "quest_turn_in_result", Some(91), ""),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let view = |args: &[&str]| {
+        success(
+            fixture
+                .cli()
+                .arg("quest")
+                .args(args)
+                .args([
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--run",
+                    "quest-fixture",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(view(&["priorities"])["data"].as_array().unwrap().len(), 2);
+    assert_eq!(view(&["plan"])["data"]["quest"], 91);
+    let outcomes = view(&["turn-ins"]);
+    assert_eq!(outcomes["data"].as_array().unwrap().len(), 2);
+    assert_eq!(outcomes["unattributed_records"], 1);
+    assert_eq!(
+        view(&["explain", "81"])["data"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        view(&["explain", "93"])["data"][0]["alternatives"][0]["reason"],
+        "unverified_destination"
+    );
+    assert_eq!(view(&["explain", "999"])["evidence"], "not_observed");
+    let output = fixture.0.join("shareable");
+    success(
+        fixture
+            .cli()
+            .args([
+                "debug",
+                "bundle",
+                "--offline",
+                "--lane",
+                "7",
+                "--run",
+                "quest-fixture",
+                "--output",
+                output.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let exported = fs::read_to_string(output.join("events.jsonl")).unwrap();
+    assert!(exported.contains("quest_work_selected"));
+    assert!(!exported.contains("estimated_walk_yards"));
+    assert!(!exported.contains("synthetic"));
+}

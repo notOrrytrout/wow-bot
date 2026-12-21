@@ -42,7 +42,7 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "quest",
-        "list progress available start search objectives blockers",
+        "list progress available start search objectives blockers priorities explain turn-ins plan",
     ),
     ("memory", "inspect"),
     ("craft", "recipes"),
@@ -447,7 +447,23 @@ fn compare_effective_config(
 fn execute(m: &ArgMatches) -> Result<()> {
     let (group, g) = m.subcommand().unwrap();
     let (op, args) = g.subcommand().unwrap_or(("", g));
-    let selector = val(args, "selector").or(val(m, "bot")).or(val(m, "lane"));
+    let explain_quest = if (group, op) == ("quest", "explain") {
+        Some(
+            val(args, "selector")
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| *value != 0)
+                .context("invalid_arguments")?,
+        )
+    } else {
+        None
+    };
+    let selector = (if explain_quest.is_some() {
+        None
+    } else {
+        val(args, "selector")
+    })
+    .or(val(m, "bot"))
+    .or(val(m, "lane"));
     let capture = (group, op) == ("debug", "capture");
     let poll_override = val(m, "poll-ms")
         .map(str::parse::<u64>)
@@ -707,6 +723,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         ("death", "status") => Some("death"),
         ("death", "corpse") => Some("death.corpse"),
         ("quest", "available") => Some("quest.available"),
+        ("quest", "priorities" | "explain" | "turn-ins" | "plan") => None,
         ("quest", _) => Some("quest"),
         ("world", "nearby") => Some("world.nearby"),
         ("world", _) => Some("world"),
@@ -842,6 +859,24 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     ("debug", "errors") | ("decision", "rejected") => events::failure(v),
                     ("navigation", _) => stream == "navigation",
                     ("movement", _) => stream.contains("movement") || stream == "navigation",
+                    ("quest", "priorities" | "plan") => {
+                        stream == "transitions" && t == "quest_work_selected"
+                    }
+                    ("quest", "turn-ins") => {
+                        stream == "transitions"
+                            && (t == "quest_turn_in_result"
+                                || (t == "quest_work_selected" && v["kind"] == "turn_in"))
+                    }
+                    ("quest", "explain") => {
+                        stream == "transitions"
+                            && matches!(t, "quest_work_selected" | "quest_turn_in_result")
+                            && (v["quest"].as_u64() == explain_quest.map(u64::from)
+                                || v["alternatives"].as_array().is_some_and(|alternatives| {
+                                    alternatives.iter().any(|entry| {
+                                        entry["quest"].as_u64() == explain_quest.map(u64::from)
+                                    })
+                                }))
+                    }
                     ("mission", "history") => t.contains("mission") || t.contains("scheduler"),
                     ("decision", "history") => stream == "transitions",
                     ("death", "history") => t.starts_with("death_"),
@@ -959,6 +994,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
                         m,
                         &json!({"metrics":stats(),"quality":quality,"run_id":selected_run}),
                     )?,
+                    ("quest", "priorities" | "explain" | "turn-ins" | "plan") => {
+                        return emit(
+                            m,
+                            &events::quest_work_view(
+                                &rows,
+                                op,
+                                explain_quest,
+                                lane,
+                                selected_run.as_deref(),
+                                quality,
+                            ),
+                        );
+                    }
                     ("why", _) | (_, "explain") => {
                         return emit(
                             m,

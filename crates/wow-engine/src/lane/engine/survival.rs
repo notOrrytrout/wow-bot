@@ -768,7 +768,7 @@ impl LaneEngine {
         match mode {
             "flee" => {
                 self.pending_quest_action = None;
-                self.pending_facing = None;
+                self.finish_pending_facing("cancelled", "escape");
                 if self.safety.escape_retry.is_some_and(|t| now < t) {
                     return true;
                 }
