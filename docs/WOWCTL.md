@@ -485,6 +485,18 @@ Historical feature classifications are in
 
 ### Retained movement and watchdog evidence
 
+See the [movement guide](MOVEMENT_QUALITY.md) for units, limits and observer checks. Use a numeric lane with saved evidence. Windows selects the file reader automatically for these reports, facing, navigation evidence, scheduler, watchdog, survival, quest explain and progress reports. Other file queries can require `--offline`. Unix live controls require an active supervisor. On Windows use the [supervisor terminal](WINDOWS.md). The CLI reports `local_controls_unsupported` for socket requests.
+
+```sh
+wowctl --offline --lane 1 movement quality --json
+wowctl --offline --lane 1 movement transitions --json
+wowctl --offline --lane 1 movement turns --json
+wowctl --offline --lane 1 movement terrain --json
+wowctl --offline --lane 1 movement interruptions --json
+```
+
+Old runs can lack stop reasons and surface height fields. A selected step does not confirm arrival.
+
 All commands accept `--offline --lane <lane> --run <run> --json` and the
 standard retained-row limit. They read existing local diagnostics only.
 

@@ -4,6 +4,18 @@ A Rust-based World of Warcraft bot project for AzerothCore, with quest automatio
 
 The project targets the Wrath of the Lich King protocol through Tentacli. It uses server observations to track game state and validate bot actions.
 
+**Windows testers** can start with the [Windows x64 guide](docs/WINDOWS.md). It covers the downloadable build, PowerShell setup and offline checks.
+
+## Current guides
+
+| Task | Guide |
+| --- | --- |
+| Set up a private test | [Running](RUNNING.md) and [configuration](docs/CONFIGURATION.md) |
+| Check login, turning, stops and ground height | [Movement quality](docs/MOVEMENT_QUALITY.md) |
+| Review quest credit, turn-ins and exploration | [Quest capabilities](docs/QUEST_CAPABILITY_MATRIX.md) |
+| Inspect survival, watchdog, facing and scheduler decisions | [CLI reference](docs/WOWCTL.md) |
+| Run regression checks | [Testing](docs/TESTING.md) |
+
 ## Project status
 
 This project is under development. See [Project details](docs/PROJECT_DETAILS.md) for the runtime design, implemented paths, and known gaps.
@@ -24,11 +36,11 @@ Cargo fetches the Tentacli Git revision specified in `Cargo.toml` and the other 
 Keep `config.toml` and `bots.toml` beside the `wow-bot/` directory. The supervisor reads the TOML files directly; it does not require users to edit JSON.
 See [runtime behavior settings](docs/CONFIGURATION.md) for group loot vote defaults and opt-in choices.
 
-Run these commands from the repository root:
+Start with [config.example.toml](config.example.toml) and [bots.example.toml](bots.example.toml). Follow the [first run instructions](RUNNING.md#first-run) to set paths and account details. For macOS or Linux, run these commands from the repository root after setup.
 
 ```sh
-cargo build --workspace --all-targets
-cargo run -p wow-bot-supervisor -- --config ../config.toml
+cargo build --release --locked -p wow-bot-supervisor -p wow-bot-worker -p wowctl
+./target/release/wow-bot-supervisor --config ../config.toml
 ```
 
 `config.toml` selects the roster with `bots.roster_file`. A relative roster path is resolved from the directory that contains `config.toml`. Each enabled `[[bots]]` entry starts one account session, and its account name and password come from the matching `[[accounts]]` entry in `bots.toml`.

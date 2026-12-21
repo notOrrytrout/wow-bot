@@ -2,6 +2,20 @@
 
 The supervisor reads `config.toml`. The `runtime_tuning` section controls bounded movement, maintenance, and group behavior.
 
+## First account
+
+Use [config.example.toml](../config.example.toml) and [bots.example.toml](../bots.example.toml) together. Rename the copies to config.toml and bots.toml. The supervisor resolves the roster and relative data paths from the config file's directory. Set data_dir to the directory that contains the four runtime asset folders. Check the upstream realm name and addresses.
+
+Replace CHANGE_ME and Example with the dedicated account name and existing character. The first account in this example uses lane 1. The bot ID is first. Keep the matching account references. Set WOW_TEST_PASSWORD in the supervisor environment. In Bash, use the following commands before startup.
+
+```bash
+read -r -s -p 'Test account password: ' WOW_TEST_PASSWORD
+echo
+export WOW_TEST_PASSWORD
+```
+
+Run `unset WOW_TEST_PASSWORD` after the supervisor exits. For PowerShell see [Windows setup](WINDOWS.md). Keep local configuration, passwords, logs and game data out of Git. The example files contain no credentials.
+
 ## Group loot
 
 The bot votes only during a Party or Raid mission. It needs a fresh server roll request, a supported Group Loot or Need Before Greed method, and a choice that the server allows. By default, it passes each roll once.

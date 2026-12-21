@@ -2,19 +2,17 @@
 
 ## First run
 
-Build the workspace:
+On Windows, follow the [Windows guide](docs/WINDOWS.md). For macOS and Linux, build the three programs together. Run these commands from the repository root. The copy commands preserve existing files.
 
 ```sh
-cargo build --workspace --all-targets
+cargo build --release --locked -p wow-bot-supervisor -p wow-bot-worker -p wowctl
+cp -n config.example.toml ../config.toml
+cp -n bots.example.toml ../bots.toml
 ```
 
-Start the supervisor:
+Edit the copies before startup. Follow the [configuration guide](docs/CONFIGURATION.md).
 
-```sh
-cargo run -p wow-bot-supervisor
-```
-
-The supervisor reads user settings from `config.toml` and account data from `bots.toml`. Keep both files beside the `wow-bot/` directory. The `bots.roster_file` path in `config.toml` can be relative to that file. Users do not need to edit JSON. The TOML files are restricted to owner access when the supervisor reads them.
+The supervisor reads user settings from `config.toml` and account data from `bots.toml`. Keep both files beside the `wow-bot/` directory. The `bots.roster_file` path in `config.toml` can be relative to that file. Users do not need to edit JSON. On Unix, the supervisor restricts the TOML files to owner access. On Windows, store them in a private user folder.
 
 The supervisor stores its writable files in the repository by default:
 
@@ -57,7 +55,7 @@ The bot's writable root remains `<repo>/wow-bot-data` even when `--config` point
 ## Normal startup
 
 ```sh
-RUST_LOG=info cargo run -p wow-bot-supervisor
+RUST_LOG=info ./target/release/wow-bot-supervisor --config ../config.toml
 ```
 
 The supervisor binds the worker-control socket, starts one worker process per enabled account, starts player auth/world listeners, starts the transparent-world listener, and clears worker startup gates after routing is ready.

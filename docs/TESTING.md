@@ -1,12 +1,14 @@
 # Local verification
 
+The [Windows workflow](../.github/workflows/windows.yml) checks native compilation, TOML decoding, the example roster, a saved movement report and release CLI startup. It packages only the three programs, example settings, a revision file and the [Windows guide](WINDOWS.md). It does not connect to a realm. For an observer test see [movement quality](MOVEMENT_QUALITY.md).
+
 Run the checks below after source or dependency changes. A successful build does not prove gameplay behavior against a live AzerothCore server.
 
 Run these commands from the repository root:
 
 ```sh
-cargo check --workspace --all-targets
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
 cargo clippy --workspace --all-targets
 tools/check-binrw-future-compat.sh
 python3 -m unittest discover -s tools/tests -v

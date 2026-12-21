@@ -1,0 +1,43 @@
+name: Windows x64
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      WOW_BOT_HOME: ${{ runner.temp }}\wow-bot-data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check all Windows targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Check Windows text decoding
+        run: cargo test --locked -p wow-infra windows_settings_preserve
+      - name: Check the two example files
+        run: cargo test --locked -p wow-infra first_run_templates
+      - name: Test saved reports without a supervisor
+        run: cargo test --locked -p wowctl --test diagnostics portable_movement_report
+      - name: Build matching programs
+        run: cargo build --release --locked -p wow-bot-supervisor -p wow-bot-worker -p wowctl
+      - name: Check the release CLI without a realm
+        run: |
+          $caps = .\target\release\wowctl.exe capabilities --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $caps.local_ipc -ne $false) { throw 'Unexpected CLI capabilities' }
+          New-Item -ItemType Directory -Path package
+          Copy-Item -Path target/release/wowctl.exe,target/release/wow-bot-supervisor.exe,target/release/wow-bot-worker.exe,config.example.toml,bots.example.toml,docs/WINDOWS.md -Destination package
+          Set-Content -Path package/REVISION.txt -Value $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wow-bot-windows-x64
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
