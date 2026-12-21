@@ -706,6 +706,7 @@ pub struct LaneEngine {
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
+    empty_quest_givers: BTreeSet<EntityId>,
     pending_turn_in: Option<(u32, EntityId, Instant, QuestTurnInStep)>,
     reward_metadata_waiting: Option<(u32, Instant)>,
     last_turn_in_search_query: Option<(u32, Instant)>,
@@ -855,6 +856,7 @@ impl LaneEngine {
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
+            empty_quest_givers: BTreeSet::new(),
             pending_turn_in: None,
             reward_metadata_waiting: None,
             last_turn_in_search_query: None,
@@ -1622,6 +1624,7 @@ impl LaneEngine {
                 ) {
                     self.fishing = Default::default();
                     self.group_pull_delay = None;
+                    self.empty_quest_givers.clear();
                 }
                 if let ProtocolObservation::Trade(trade) = &o
                     && (trade.partner.is_none()
@@ -1892,6 +1895,14 @@ impl LaneEngine {
                     {
                         self.giver_retry_after.remove(giver);
                     }
+                    // A changed available marker or a real offer can supersede
+                    // an empty list. Repeating the same icon is weaker evidence.
+                    if wow_state::quests::quest_giver_has_available_quest(*status)
+                        && self.state.authoritative.quests.giver_status.get(giver) != Some(status)
+                    {
+                        self.empty_quest_givers.remove(giver);
+                        self.giver_retry_after.remove(giver);
+                    }
                     if self
                         .pending_accept
                         .is_some_and(|(_, pending_giver, _)| pending_giver == *giver)
@@ -1905,10 +1916,11 @@ impl LaneEngine {
                     self.cancel_follow_up(*giver);
                     self.confirm_quest_giver(*giver, "quest_list_confirmed", *offer_count > 0);
                     if *offer_count == 0 {
-                        // A real reply without an offer is not a transport failure,
-                        // but repeatedly reopening this NPC is not productive.
+                        // A completed empty reply is stronger than its icon.
+                        self.empty_quest_givers.insert(*giver);
                         self.defer_quest_giver(*giver);
                     } else {
+                        self.empty_quest_givers.remove(giver);
                         self.giver_retry_after
                             .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
                     }
@@ -1916,6 +1928,7 @@ impl LaneEngine {
                 }
                 match &o {
                     ProtocolObservation::QuestOffer { quest, giver, .. } => {
+                        self.empty_quest_givers.remove(giver);
                         if let Some(reward) = self.post_reward_offer.as_mut()
                             && reward.giver == *giver
                             && reward.rewarded_quest != *quest
@@ -1948,6 +1961,8 @@ impl LaneEngine {
                     _ => {}
                 }
                 if let ProtocolObservation::EntityRemoved { entity } = &o {
+                    self.empty_quest_givers.remove(entity);
+                    self.giver_retry_after.remove(entity);
                     self.cancel_follow_up(*entity);
                     if self
                         .pending_giver_interaction
@@ -6208,9 +6223,7 @@ impl LaneEngine {
             });
             let unavailable_giver = matches!(active.work.key, QuestWorkKey::AcquireQuest { .. })
                 && matches!(active.resume, Some(GameplayCommand::Interact(giver))
-                if self.state.authoritative.quests.giver_status.get(&giver).is_some_and(
-                    |&status| status <= 10 && !wow_state::quests::quest_giver_has_available_quest(status),
-                ));
+                if self.quest_discovery_giver_has_no_offer(giver));
             if exhausted_hint || unavailable_giver {
                 self.stop_active_movement_for_handoff(
                     "quest giver no longer has an available quest",
@@ -8657,27 +8670,35 @@ impl LaneEngine {
             {
                 continue;
             }
-            if state
-                .quests
-                .giver_status
-                .get(&entity.id)
-                .is_none_or(|&status| {
-                    status > 10 || wow_state::quests::quest_giver_has_available_quest(status)
-                })
-            {
+            if !self.quest_discovery_giver_has_no_offer(entity.id) {
                 return true;
             }
         }
         !matched
     }
 
+    fn quest_discovery_giver_has_no_offer(&self, giver: EntityId) -> bool {
+        self.empty_quest_givers.contains(&giver)
+            || self
+                .state
+                .authoritative
+                .quests
+                .giver_status
+                .get(&giver)
+                .is_some_and(|&status| {
+                    status <= 10 && !wow_state::quests::quest_giver_has_available_quest(status)
+                })
+    }
+
     fn quest_discovery_giver_is_available(&self, giver: EntityId, now: Instant) -> bool {
-        self.state
-            .authoritative
-            .quests
-            .giver_status
-            .get(&giver)
-            .is_some_and(|&status| wow_state::quests::quest_giver_has_available_quest(status))
+        !self.quest_discovery_giver_has_no_offer(giver)
+            && self
+                .state
+                .authoritative
+                .quests
+                .giver_status
+                .get(&giver)
+                .is_some_and(|&status| wow_state::quests::quest_giver_has_available_quest(status))
             && !self
                 .giver_retry_after
                 .get(&giver)
@@ -10625,16 +10646,7 @@ impl LaneEngine {
         if let GameplayCommand::Interact(giver) = command
             && matches!(work, QuestWorkKey::AcquireQuest { .. })
         {
-            if self
-                .state
-                .authoritative
-                .quests
-                .giver_status
-                .get(&giver)
-                .is_some_and(|&status| {
-                    status <= 10 && !wow_state::quests::quest_giver_has_available_quest(status)
-                })
-            {
+            if self.quest_discovery_giver_has_no_offer(giver) {
                 return true;
             }
             // Arrival releases the old movement work. Restore its narrow
@@ -12109,6 +12121,7 @@ impl LaneEngine {
         self.empty_quest_checked_hubs.clear();
         self.empty_quest_discovery_trips = 0;
         self.giver_retry_after.clear();
+        self.empty_quest_givers.clear();
         self.last_turn_in_search_query = None;
         self.turn_in_search_failures.clear();
         self.opportunistic_turn_in_after.clear();
@@ -17653,6 +17666,94 @@ mod tests {
             assert!(matches!(message, WorkerToProxy::Action(action)
                 if action.command() == &GameplayCommand::StopMovement));
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_skips_an_empty_giver_until_new_positive_evidence() {
+        let giver = EntityId(44);
+        let location = Vec3::new(64., 0., 0.);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        state.entities.0.insert(
+            giver,
+            wow_state::entities::EntityState {
+                id: giver,
+                kind: wow_state::entities::EntityKind::Unit,
+                entry: 123,
+                interactable: true,
+                npc_flags: Some(2),
+                position: Some(WorldPosition {
+                    point: location,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        state.quests.giver_status.insert(giver, 8);
+        let hint = wow_policy::questing::static_hints::QuestStartLocation {
+            quest_id: 7,
+            giver_entry_id: 123,
+            giver_kind: wow_infra::world_knowledge::KnowledgeEntityKind::Creature,
+            giver_name: None,
+            location,
+            distance: 64.,
+        };
+        let (mut engine, mut outgoing) = test_engine(Mission::quest(MissionId(1)), state);
+        assert!(engine.tick_quest().await);
+        assert_eq!(
+            engine
+                .pending_movement
+                .as_ref()
+                .and_then(|m| m.resume.as_ref()),
+            Some(&GameplayCommand::Interact(giver))
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestGiverListReceived {
+                        giver,
+                        offer_count: 0
+                    },
+                ))
+                .await
+        );
+        // Expiration of the interaction delay does not erase authoritative
+        // negative evidence from the reply.
+        engine.giver_retry_after.clear();
+        let now = Instant::now();
+        assert_eq!(engine.quest_discovery_giver_within(now, 100.), None);
+        assert!(!engine.quest_starter_hint_is_eligible(0, &hint, now));
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        while let Ok(message) = outgoing.try_recv() {
+            assert!(matches!(message, WorkerToProxy::Action(action)
+                if action.command() == &GameplayCommand::StopMovement));
+        }
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestGiverStatus { giver, status: 8 },
+                ))
+                .await
+        );
+        assert_eq!(engine.quest_discovery_giver_within(now, 100.), None);
+        for status in [0, 8] {
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::QuestGiverStatus { giver, status },
+                    ))
+                    .await
+            );
+        }
+        assert_eq!(
+            engine.quest_discovery_giver_within(now, 100.),
+            Some((giver, 8))
+        );
+        assert!(engine.quest_starter_hint_is_eligible(0, &hint, now));
     }
 
     #[test]
