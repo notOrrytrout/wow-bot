@@ -43,6 +43,37 @@ binary, supply the stock DBC/SQL input and output paths explicitly. Generation
 happens only when requested; the bot ships the existing catalog data.
 The `service-files` subcommands are only for the macOS launchd script.
 
+## Real-client captures and in-game controls
+
+On macOS or Linux, the CLI can manage the same per-account trace as the
+in-game `.log` commands through the owner-only operator socket. Use a numeric
+lane or bot alias. This requires a supervisor with capture control support.
+
+```sh
+wowctl log start 1 --label npc-visibility
+wowctl log mark 1 --label npcs-missing
+wowctl log status 1
+wowctl log stop 1
+```
+
+Start replaces any active capture for that account. Stop flushes the trace
+and reports the file location or any incomplete write. Traces can contain
+limited packet bodies and positions. Keep the raw files private. A world
+packet in the trace means it reached the proxy, not that the client rendered it.
+
+```sh
+wowctl chat list
+wowctl chat run 1 '.bot status'
+wowctl chat run 1 '.bot gather "Copper Vein"' --dry-run
+```
+
+`chat run` uses the same parser and handlers as in-game chat. It accepts only
+recognized local `.bot` and `.log` commands, not ordinary chat or realm GM
+commands. Gameplay commands require an attached real client in attended-only
+mode. `--dry-run` validates the syntax without contacting the supervisor.
+`.bot forget` additionally requires `--confirm-forget` and still honors
+the existing debug authorization. These commands never start a supervisor.
+
 ## Check the player connection
 
 ```sh

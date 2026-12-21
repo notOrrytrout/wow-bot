@@ -34,6 +34,8 @@ const GROUPS: &[(&str, &str)] = &[
         "status weapons proficiencies candidates rejected history explain recovery",
     ),
     ("bot", "list status snapshot pause resume auto manual"),
+    ("log", "start mark status stop"),
+    ("chat", "run list"),
     ("events", "query tail wait count export"),
     ("benchmark", "capture"),
     (
@@ -97,6 +99,12 @@ fn cli() -> Command {
         .subcommand_required(true);
     for (group, ops) in GROUPS {
         let mut cmd = Command::new(*group).subcommand_required(true);
+        if *group == "chat" {
+            cmd = cmd.about("Use the existing in-game commands from the local CLI");
+        }
+        if *group == "log" {
+            cmd = cmd.about("Control a real-client packet and movement capture");
+        }
         for op in ops.split_whitespace() {
             if (*group, op) == ("benchmark", "capture") {
                 cmd = cmd.subcommand(capture_benchmark::command());
@@ -117,6 +125,20 @@ fn cli() -> Command {
             if (*group, op) == ("debug", "action-status") {
                 subcommand =
                     subcommand.arg(Arg::new("request-id").long("request-id").required(true));
+            }
+            if (*group, op) == ("chat", "run") {
+                subcommand = subcommand
+                    .about("Run a recognized local command; use --dry-run to validate only")
+                    .mut_arg("selector", |arg| arg.required(true))
+                    .arg(Arg::new("command").required(true))
+                    .arg(
+                        Arg::new("confirm-forget")
+                            .long("confirm-forget")
+                            .action(ArgAction::SetTrue),
+                    );
+            }
+            if *group == "log" && matches!(op, "start" | "mark") {
+                subcommand = subcommand.arg(Arg::new("label").long("label"));
             }
             cmd = cmd.subcommand(subcommand);
         }
@@ -233,7 +255,13 @@ fn request(root: &Path, operation: Op, selector: Option<&str>) -> Result<Value> 
     conn.shutdown(std::net::Shutdown::Write)?;
     let reply: Value = serde_json::from_reader(conn.take(1024 * 1024))?;
     if let Some(e) = reply.get("error") {
-        bail!("{}", e.as_str().unwrap_or("invalid_operator_reply"))
+        let code = e.as_str().unwrap_or("invalid_operator_reply");
+        if code == "local_command_failed"
+            && let Some(detail) = reply["detail"].as_str()
+        {
+            bail!("{code}: {detail}");
+        }
+        bail!("{code}")
     }
     Ok(reply)
 }
@@ -359,7 +387,7 @@ fn main() {
     if let Err(e) = execute(&m) {
         let reason = e.to_string();
         let code = match reason.as_str() {
-            "invalid_arguments" | "unknown_schema" => 2,
+            "invalid_arguments" | "unknown_schema" | "confirmation_required" => 2,
             "timeout" => 5,
             "supervisor_unavailable"
             | "unsafe_operator_endpoint"
@@ -367,6 +395,7 @@ fn main() {
             "unknown_lane" | "ambiguous_lane" | "character_unavailable" => 4,
             "snapshot_unavailable" | "field_unavailable" => 6,
             "command_rejected" | "dispatch_unavailable" => 7,
+            _ if reason.starts_with("local_command_failed:") => 7,
             "assertion_failed" => 9,
             _ => 1,
         };
@@ -586,6 +615,40 @@ fn execute(m: &ArgMatches) -> Result<()> {
         return service_files::run(g);
     }
     let (op, args) = g.subcommand().unwrap_or(("", g));
+    let preview_chat = if group == "chat" {
+        use wow_policy::chat_commands::{self, LocalCommand, bot::BotCommand};
+        anyhow::ensure!(
+            !m.get_flag("execute") && !m.get_flag("follow"),
+            "invalid_arguments"
+        );
+        if op == "list" {
+            return emit(m, &json!({"commands": chat_commands::bot::HELP_LINES}));
+        }
+        let text = need(args, "command")?;
+        anyhow::ensure!(
+            text.len() <= 640 && !text.chars().any(char::is_control),
+            "invalid_arguments"
+        );
+        let parsed = chat_commands::parse(text, wow_domain::MissionId(0))
+            .map_err(|detail| anyhow::anyhow!("local_command_failed: {detail}"))?
+            .context("invalid_arguments")?;
+        let destructive = matches!(parsed, LocalCommand::Bot(BotCommand::Forget));
+        let confirm_forget = args.get_flag("confirm-forget");
+        if m.get_flag("dry-run") {
+            return emit(
+                m,
+                &json!({"recognized":true,"dispatched":false,"requires_confirmation":destructive}),
+            );
+        }
+        anyhow::ensure!(!destructive || confirm_forget, "confirmation_required");
+        anyhow::ensure!(!confirm_forget || destructive, "invalid_arguments");
+        Some(Op::AttendedChat {
+            command: text.to_owned(),
+            confirm_forget,
+        })
+    } else {
+        None
+    };
     if group == "quest" && matches!(op, "chain" | "prerequisites" | "prereqs" | "capabilities") {
         anyhow::ensure!(!m.get_flag("dry-run"), "invalid_arguments");
         let quest = if op == "capabilities" {
@@ -784,6 +847,41 @@ fn execute(m: &ArgMatches) -> Result<()> {
             .parse::<u64>()
             .context("invalid_arguments")?;
         return connection::status(m, &paths, lane, offline);
+    }
+    if let Some(operation) = preview_chat {
+        anyhow::ensure!(!offline, "invalid_arguments");
+        let selector = selector.context("invalid_arguments")?;
+        return emit(m, &request(&paths.root, operation, Some(selector))?);
+    }
+    if group == "log" {
+        anyhow::ensure!(
+            !offline && !m.get_flag("dry-run") && !m.get_flag("follow"),
+            "invalid_arguments"
+        );
+        let selector = selector.context("invalid_arguments")?;
+        let operation = match op {
+            "start" | "mark" => {
+                let label = val(args, "label");
+                anyhow::ensure!(
+                    label.is_none_or(wow_control_proto::valid_capture_label),
+                    "invalid_arguments"
+                );
+                if op == "start" {
+                    Op::CaptureStart {
+                        label: label.map(str::to_owned),
+                    }
+                } else {
+                    Op::CaptureMark {
+                        label: label.map(str::to_owned),
+                    }
+                }
+            }
+            "status" => Op::CaptureStatus,
+            "stop" => Op::CaptureStop,
+            _ => bail!("invalid_arguments"),
+        };
+        let result = request(&paths.root, operation, Some(selector))?;
+        return emit(m, &result);
     }
     if (group, op) == ("debug", "action-submit") {
         return live_action::run(m, &paths, selector, offline, val(args, "action-json"));

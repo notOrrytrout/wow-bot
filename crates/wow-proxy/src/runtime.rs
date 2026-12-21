@@ -503,6 +503,7 @@ pub struct ManagedLane {
 
 pub struct TerminalBotCommand {
     pub text: String,
+    pub attended_only: bool,
     pub reply: oneshot::Sender<Result<Vec<String>, String>>,
 }
 
@@ -1324,9 +1325,22 @@ pub async fn run_with_readiness(
     let mut terminal_tasks = Vec::new();
     for (account_key, mut receiver) in terminal_command_receivers {
         let account = shared.accounts[&account_key].clone();
+        let logs = shared.action_logs.clone();
+        let attended_mode = shared.config.attended_only;
         terminal_tasks.push(tokio::spawn(async move {
             while let Some(request) = receiver.recv().await {
-                let reply = execute_terminal_bot_command(&account, &request.text).await;
+                let reply = if let Some(command) = crate::commands::log::parse(&request.text) {
+                    handle_log_command(&logs, &account.config.account_name, command)
+                        .await
+                        .map(|notice| vec![notice])
+                } else if request.attended_only
+                    && (!attended_mode || account.ownership_state.borrow().attendance
+                        != crate::ownership::AccountAttendance::PlayerPresent)
+                {
+                    Err("chat gameplay controls require an attached real client in attended-only mode".into())
+                } else {
+                    execute_terminal_bot_command(&account, &request.text).await
+                };
                 let _ = request.reply.send(reply);
             }
         }));
@@ -2216,7 +2230,9 @@ async fn configured_world(
                             }
                             Ok(Some(crate::commands::LocalCommand::Log(log))) => {
                                 let notice =
-                                    handle_log_command(&shared.action_logs, &account_name, log).await;
+                                    handle_log_command(&shared.action_logs, &account_name, log)
+                                        .await
+                                        .unwrap_or_else(|notice| notice);
                                 let _ = write_bot_notice(&mut dw, &mut down_enc, &notice).await;
                                 continue;
                             }
@@ -4278,81 +4294,89 @@ async fn handle_log_command(
     logs: &ActionLogManager,
     account: &str,
     command: crate::commands::log::LogCommand,
-) -> String {
+) -> Result<String, String> {
     use crate::commands::log::LogCommand;
     match command {
         LogCommand::Start(label) => match logs.start(account, label.as_deref()).await {
             Ok(path) => {
                 tracing::info!(account=%account, path=%path.display(), "action logging started");
-                format!(
+                Ok(format!(
                     "[wow-bot] action and movement-position logging started: {}",
                     path.display()
-                )
+                ))
             }
             Err(error) => {
                 tracing::error!(account=%account, %error, "failed to start action logging");
-                format!("[wow-bot] failed to start action logging: {error}")
+                Err(format!("[wow-bot] failed to start action logging: {error}"))
             }
         },
         LogCommand::Stop => match logs.stop(account).await {
             Ok(Some((path, failure))) => {
                 tracing::info!(account=%account, path=%path.display(), "action logging stopped");
                 match failure {
-                    Some(error) => format!(
+                    Some(error) => Err(format!(
                         "[wow-bot] action logging stopped INCOMPLETE: {} ({error})",
                         path.display()
-                    ),
-                    None => format!("[wow-bot] action logging stopped: {}", path.display()),
+                    )),
+                    None => Ok(format!(
+                        "[wow-bot] action logging stopped: {}",
+                        path.display()
+                    )),
                 }
             }
             Ok(None) => {
                 tracing::info!(account=%account, "action logging is not active");
-                "[wow-bot] action logging is not active".to_string()
+                Ok("[wow-bot] action logging is not active".to_string())
             }
             Err(error) => {
                 tracing::error!(account=%account, %error, "failed to stop action logging");
-                format!("[wow-bot] failed to stop action logging: {error}")
+                Err(format!("[wow-bot] failed to stop action logging: {error}"))
             }
         },
         LogCommand::Status => match logs.status(account).await {
             Some((path, Some(error))) => {
                 tracing::warn!(account=%account, path=%path.display(), %error, "action logging is incomplete");
-                format!(
+                Err(format!(
                     "[wow-bot] action logging is INCOMPLETE: {} ({error})",
                     path.display()
-                )
+                ))
             }
             Some((path, None)) => {
                 tracing::info!(account=%account, path=%path.display(), "action logging is active");
-                format!("[wow-bot] action logging is active: {}", path.display())
+                Ok(format!(
+                    "[wow-bot] action logging is active: {}",
+                    path.display()
+                ))
             }
             None => {
                 tracing::info!(account=%account, "action logging is inactive");
-                "[wow-bot] action logging is inactive".to_string()
+                Ok("[wow-bot] action logging is inactive".to_string())
             }
         },
         LogCommand::Mark(label) => match logs.mark(account, label.as_deref()).await {
             Ok(true) => {
                 tracing::info!(account=%account, ?label, "action log marker written");
-                "[wow-bot] action log marker written".to_string()
+                Ok("[wow-bot] action log marker written".to_string())
             }
             Ok(false) => {
                 tracing::info!(account=%account, "action logging is not active; marker ignored");
-                "[wow-bot] action logging is not active; marker ignored".to_string()
+                Err("[wow-bot] action logging is not active; marker ignored".to_string())
             }
             Err(error) => {
                 tracing::error!(account=%account, %error, "failed to write action log marker");
-                format!("[wow-bot] failed to write action log marker: {error}")
+                Err(format!(
+                    "[wow-bot] failed to write action log marker: {error}"
+                ))
             }
         },
-        LogCommand::Help => crate::commands::bot::HELP_LINES
+        LogCommand::Help => Ok(crate::commands::bot::HELP_LINES
             .iter()
             .find(|line| line.starts_with(".log"))
             .copied()
             .unwrap_or(
                 ".log start [label] | .log mark [label] | .log status | .log stop | .log help",
             )
-            .to_owned(),
+            .to_owned()),
     }
 }
 

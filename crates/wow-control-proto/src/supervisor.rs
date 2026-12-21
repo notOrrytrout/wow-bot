@@ -63,8 +63,34 @@ pub enum OperatorOperation {
     Quest,
     Clear,
     DebugAction(DebugGameplayRequest),
-    ActionStatus { request_id: u64 },
-    ActionHistory { limit: usize },
+    ActionStatus {
+        request_id: u64,
+    },
+    ActionHistory {
+        limit: usize,
+    },
+    CaptureStart {
+        label: Option<String>,
+    },
+    CaptureMark {
+        label: Option<String>,
+    },
+    CaptureStatus,
+    CaptureStop,
+    AttendedChat {
+        command: String,
+        confirm_forget: bool,
+    },
+}
+
+/// Labels are bounded, single-line operator annotations, never chat commands.
+pub fn valid_capture_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 96
+        && label == label.trim()
+        && !label.starts_with('"')
+        && !label.ends_with('"')
+        && !label.chars().any(char::is_control)
 }
 
 #[cfg(test)]

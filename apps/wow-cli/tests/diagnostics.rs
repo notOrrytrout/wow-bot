@@ -2157,3 +2157,122 @@ fn equipment_views_distinguish_missing_evidence_from_rejected_gear() {
     fs::write(log,json!({"format_version":1,"lane":7,"run_id":"gear","unix_ms":1,"sequence":1,"record_type":"equipment_observed","slots":{"15":101}}).to_string()+"\n").unwrap();
     assert_eq!(view(&["history"])["data"][0]["slots"]["15"], 101);
 }
+
+#[test]
+fn chat_preview_uses_the_ingame_grammar_without_a_supervisor() {
+    let root = Fixture::new();
+    let commands = [
+        ".bot on",
+        ".bot off",
+        ".bot auto",
+        ".bot clear",
+        ".bot status",
+        ".bot help",
+        ".bot quest",
+        ".bot gather Copper Vein",
+        ".bot grind Wolf",
+        ".bot pvp bg",
+        ".bot goal explore",
+        ".bot party healer",
+        ".bot raid tank",
+        ".bot craft 2330",
+        ".bot profession-level 2330 115 12",
+        ".bot levelcraft 2330 115 12",
+        ".log start npc-visibility",
+        ".log mark npcs-missing",
+        ".log status",
+        ".log stop",
+        ".log help",
+    ];
+    for text in commands {
+        let out = success(
+            root.cli()
+                .args(["chat", "run", "1", text, "--dry-run", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(out["recognized"], true, "{text}");
+        assert_eq!(out["dispatched"], false, "{text}");
+    }
+    let out = success(
+        root.cli()
+            .args(["chat", "run", "1", ".bot forget", "--dry-run", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(out["requires_confirmation"], true);
+    assert_eq!(
+        root.cli()
+            .args(["chat", "run", "1", ".bot forget"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        root.cli()
+            .args(["chat", "run", "1", ".unban account nobody", "--dry-run"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        root.cli()
+            .args(["chat", "run", "1", ".bot quest", "--dry-run", "--execute"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_cli_uses_the_private_operator_socket_for_each_operation() {
+    use std::io::{Read, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let root = Fixture::new();
+    let dir = root.0.join("state/operator");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(dir.join("ctl")).unwrap();
+    let expected = [
+        json!({"capture_start":{"label":"npc-visibility"}}),
+        json!({"capture_mark":{"label":"npcs-missing"}}),
+        json!("capture_status"),
+        json!("capture_stop"),
+        json!({"attended_chat":{"command":".bot gather Copper Vein","confirm_forget":false}}),
+    ];
+    let server = std::thread::spawn(move || {
+        for operation in expected {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request).unwrap(),
+                json!({"version":1,"operation":operation,"selector":"1"})
+            );
+            stream
+                .write_all(
+                    br#"{"version":1,"lane":1,"outcome":"accepted","message":"synthetic receipt"}"#,
+                )
+                .unwrap();
+        }
+    });
+    let commands: &[&[&str]] = &[
+        &["log", "start", "1", "--label", "npc-visibility"],
+        &["log", "mark", "1", "--label", "npcs-missing"],
+        &["log", "status", "1"],
+        &["log", "stop", "1"],
+        &["chat", "run", "1", ".bot gather Copper Vein"],
+    ];
+    for command in commands {
+        let out = success(root.cli().args(*command).arg("--json").output().unwrap());
+        assert_eq!(out["message"], "synthetic receipt");
+    }
+    server.join().unwrap();
+}

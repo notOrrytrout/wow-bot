@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod battleground;
+pub mod chat_commands;
 pub mod combat;
 pub mod dialogue;
 pub mod economy;

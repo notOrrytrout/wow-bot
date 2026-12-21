@@ -1,12 +1,6 @@
-pub mod bot;
 pub mod chat;
-pub mod log;
 use wow_domain::MissionId;
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LocalCommand {
-    Bot(bot::BotCommand),
-    Log(log::LogCommand),
-}
+pub use wow_policy::chat_commands::{LocalCommand, bot, log, parse};
 pub fn parse_local(
     text: &str,
     family: chat::ChatFamily,
@@ -16,13 +10,7 @@ pub fn parse_local(
     if !configured_account || !family.supports_local_commands() {
         return Ok(None);
     }
-    if let Some(c) = log::parse(text) {
-        return Ok(Some(LocalCommand::Log(c)));
-    }
-    if let Some(c) = bot::parse(text, mission_id)? {
-        return Ok(Some(LocalCommand::Bot(c)));
-    }
-    Ok(None)
+    parse(text, mission_id)
 }
 
 #[cfg(test)]

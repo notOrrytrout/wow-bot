@@ -139,7 +139,7 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
             .filter(|id| *id != 0)
             .ok_or(USAGE)?;
         let budget = material_budget(arguments, USAGE)?;
-        if wow_policy::gathering::crafting::craft_recipe(recipe).is_none() {
+        if crate::gathering::crafting::craft_recipe(recipe).is_none() {
             return Err("recipe is not in the reviewed profession catalog".into());
         }
         return Ok(Some(BotCommand::Mission(
@@ -168,7 +168,7 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
         if !wow_domain::missions::valid_profession_level_bounds(target_rank, max_crafts) {
             return Err(usage.into());
         }
-        if wow_policy::gathering::crafting::craft_recipe(recipe).is_none() {
+        if crate::gathering::crafting::craft_recipe(recipe).is_none() {
             return Err("recipe is not in the reviewed profession catalog".into());
         }
         return Ok(Some(BotCommand::Mission(

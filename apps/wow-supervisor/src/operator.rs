@@ -98,15 +98,50 @@ impl Operator {
                 }
                 json!({"queued":true,"lane":lane})
             }
-            Op::Auto => self.terminal(lane, ".bot on").await,
-            Op::Manual => self.terminal(lane, ".bot off").await,
-            Op::Quest => self.terminal(lane, ".bot quest").await,
-            Op::Clear => self.terminal(lane, ".bot clear").await,
+            Op::Auto => self.terminal(lane, ".bot on", false, false).await,
+            Op::Manual => self.terminal(lane, ".bot off", false, false).await,
+            Op::Quest => self.terminal(lane, ".bot quest", false, false).await,
+            Op::Clear => self.terminal(lane, ".bot clear", false, false).await,
             Op::ActionStatus { request_id } => {
                 json!({"receipt":self.receipts.query(lane, Some(request_id), 1).into_iter().next()})
             }
             Op::ActionHistory { limit } => {
                 json!({"receipts":self.receipts.query(lane, None, limit)})
+            }
+            Op::CaptureStart { label } => self.capture(lane, ".log start", label).await,
+            Op::CaptureMark { label } => self.capture(lane, ".log mark", label).await,
+            Op::CaptureStatus => self.capture(lane, ".log status", None).await,
+            Op::CaptureStop => self.capture(lane, ".log stop", None).await,
+            Op::AttendedChat {
+                command,
+                confirm_forget,
+            } => {
+                use wow_proxy::commands::{
+                    self as chat_commands, LocalCommand, bot::BotCommand, log::LogCommand,
+                };
+                if command.len() > 640 || command.chars().any(char::is_control) {
+                    return json!({"error":"invalid_arguments"});
+                }
+                match chat_commands::parse(&command, wow_domain::MissionId(0)) {
+                    Ok(Some(LocalCommand::Bot(BotCommand::Forget))) if !confirm_forget => {
+                        json!({"error":"confirmation_required"})
+                    }
+                    Ok(Some(LocalCommand::Bot(_))) => {
+                        self.terminal(lane, &command, true, true).await
+                    }
+                    Ok(Some(LocalCommand::Log(log))) => {
+                        let (text, label) = match log {
+                            LogCommand::Start(label) => (".log start", label),
+                            LogCommand::Mark(label) => (".log mark", label),
+                            LogCommand::Status => (".log status", None),
+                            LogCommand::Stop => (".log stop", None),
+                            LogCommand::Help => (".log help", None),
+                        };
+                        self.capture(lane, text, label).await
+                    }
+                    Ok(None) => json!({"error":"invalid_arguments"}),
+                    Err(detail) => json!({"error":"local_command_failed","detail":detail}),
+                }
             }
             Op::DebugAction(request) => {
                 if !self.debug_actions_enabled {
@@ -138,7 +173,27 @@ impl Operator {
         }
     }
 
-    async fn terminal(&self, lane: LaneId, text: &'static str) -> Value {
+    async fn capture(&self, lane: LaneId, command: &str, label: Option<String>) -> Value {
+        if label
+            .as_deref()
+            .is_some_and(|label| !wow_control_proto::valid_capture_label(label))
+        {
+            return json!({"error":"invalid_arguments"});
+        }
+        let text = match label {
+            Some(label) => format!("{command} {label}"),
+            None => command.to_owned(),
+        };
+        self.terminal(lane, &text, true, false).await
+    }
+
+    async fn terminal(
+        &self,
+        lane: LaneId,
+        text: &str,
+        detailed: bool,
+        attended_only: bool,
+    ) -> Value {
         let Some(route) = self.routes.iter().find(|r| r.lane == lane) else {
             return json!({"error":"character_unavailable"});
         };
@@ -147,6 +202,7 @@ impl Operator {
             .sender
             .try_send(TerminalBotCommand {
                 text: text.into(),
+                attended_only,
                 reply,
             })
             .is_err()
@@ -154,6 +210,12 @@ impl Operator {
             return json!({"error":"dispatch_unavailable"});
         }
         match timeout(ACK_DEADLINE, response).await {
+            Ok(Ok(Ok(messages))) if detailed => {
+                json!({"queued":true,"outcome":"accepted","lane":lane,"message":messages.join("\n")})
+            }
+            Ok(Ok(Err(message))) if detailed => {
+                json!({"error":"local_command_failed","lane":lane,"detail":message})
+            }
             Ok(Ok(Ok(_))) => json!({"queued":true,"outcome":"accepted","lane":lane}),
             Ok(Ok(Err(_))) => json!({"error":"command_rejected","lane":lane}),
             // A dropped or delayed reply does not cancel a command already in the queue.

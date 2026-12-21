@@ -689,7 +689,11 @@ async fn run_terminal_commands(routes: HashMap<String, Vec<TerminalRoute>>) -> R
                 let (reply, response) = oneshot::channel();
                 if route
                     .sender
-                    .send(TerminalBotCommand { text, reply })
+                    .send(TerminalBotCommand {
+                        text,
+                        reply,
+                        attended_only: false,
+                    })
                     .await
                     .is_err()
                 {
