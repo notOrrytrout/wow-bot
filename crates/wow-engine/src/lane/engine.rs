@@ -354,6 +354,37 @@ enum MovementPurpose {
 const TURN_IN_SEARCH_RANGE: f32 = 5.0;
 const TURN_IN_SEARCH_RETRY_DISTANCE: f32 = 50.0;
 const QUEST_START_ARRIVAL_RANGE: f32 = 5.0;
+const QUEST_DISCOVERY_STATUS_RADIUS: f32 = 15.0;
+const QUEST_DISCOVERY_SWEEP_RADIUS: f32 = 18.0;
+const QUEST_DISCOVERY_SWEEP_TIME: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct QuestDiscoverySweep {
+    from: WorldPosition,
+    toward: Vec3,
+    since: Instant,
+}
+
+impl QuestDiscoverySweep {
+    fn rank(self, player: WorldPosition, candidate: Vec3, now: Instant) -> u8 {
+        u8::from(!self.prefers(player, candidate, now))
+    }
+
+    fn prefers(self, player: WorldPosition, candidate: Vec3, now: Instant) -> bool {
+        let heading_x = self.toward.x - self.from.point.x;
+        let heading_y = self.toward.y - self.from.point.y;
+        player.map == self.from.map
+            && now.saturating_duration_since(self.since) < QUEST_DISCOVERY_SWEEP_TIME
+            && player.point.distance(self.toward) <= QUEST_DISCOVERY_SWEEP_RADIUS
+            && candidate.distance(player.point) <= QUEST_DISCOVERY_SWEEP_RADIUS
+            && (candidate.z - player.point.z).abs() <= 3.0
+            && heading_x.hypot(heading_y) > 0.5
+            && heading_x * (candidate.x - player.point.x)
+                + heading_y * (candidate.y - player.point.y)
+                >= 0.
+    }
+}
+
 const QUEST_START_EMPTY_LOG_RADIUS_YARDS: f32 = 200.0;
 const QUEST_START_HUB_SWEEP_RADIUS_YARDS: f32 = 40.0;
 const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -655,6 +686,7 @@ pub struct LaneEngine {
     local_search_focus: Option<SearchKey>,
     taming_lesson_attempts: BTreeSet<u32>,
     frostmane_exploration_sent: bool,
+    quest_discovery_sweep: Option<QuestDiscoverySweep>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
     quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
@@ -791,6 +823,7 @@ impl LaneEngine {
             local_search_focus: None,
             taming_lesson_attempts: BTreeSet::new(),
             frostmane_exploration_sent: false,
+            quest_discovery_sweep: None,
             quest_start_search_attempts: BTreeSet::new(),
             quest_search_visited: BTreeMap::new(),
             quest_waypoint_retry_after: BTreeMap::new(),
@@ -2454,6 +2487,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, m: Mission) {
+        self.quest_discovery_sweep = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
@@ -6199,6 +6233,12 @@ impl LaneEngine {
             return true;
         }
         let use_3d_arrival = matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
+            || (movement.purpose == MovementPurpose::SearchArea
+                && matches!(
+                    movement.work.key,
+                    QuestWorkKey::AcquireQuest { quest: None }
+                )
+                && matches!(movement.resume, Some(GameplayCommand::QueryQuestGivers)))
             || matches!(
                 movement.purpose,
                 MovementPurpose::LocalExploration
@@ -7620,9 +7660,19 @@ impl LaneEngine {
             .quests
             .offers
             .iter()
-            .find(|(quest, _)| {
+            .filter(|(quest, _)| {
                 !self.state.authoritative.quests.active.contains_key(quest)
                     && !self.state.authoritative.quests.completed.contains(quest)
+            })
+            .min_by(|(left, a), (right, b)| {
+                self.quest_discovery_giver_distance(a.giver)
+                    .unwrap_or(f32::INFINITY)
+                    .total_cmp(
+                        &self
+                            .quest_discovery_giver_distance(b.giver)
+                            .unwrap_or(f32::INFINITY),
+                    )
+                    .then_with(|| left.cmp(right))
             })
             .map(|(&quest, offer)| (quest, offer.giver));
         if let Some((quest, giver)) = offer {
@@ -7668,20 +7718,7 @@ impl LaneEngine {
             return self.tick_complete_quest(quest).await;
         }
 
-        let available_giver = self
-            .state
-            .authoritative
-            .quests
-            .giver_status
-            .iter()
-            .find(|(giver, status)| {
-                wow_state::quests::quest_giver_has_available_quest(**status)
-                    && self
-                        .giver_retry_after
-                        .get(giver)
-                        .is_none_or(|(_, until)| *until <= Instant::now())
-            })
-            .map(|(&giver, &status)| (giver, status));
+        let available_giver = self.nearby_quest_discovery_giver(now);
         if let Some((giver, status)) = available_giver {
             self.set_work(QuestWorkKey::AcquireQuest { quest: None });
             tracing::info!(lane=?self.state.lane, ?giver, status, "quest scheduler opening authoritative quest giver");
@@ -7705,11 +7742,49 @@ impl LaneEngine {
                 radius,
             )
             .into_iter()
-            .find(|start| {
+            .filter(|start| {
                 !self
                     .quest_start_search_attempts
                     .contains(&quest_start_search_point_key(player.map, start.location))
+                    && !self.giver_retry_after.iter().any(|(giver, (_, until))| {
+                        *until > now
+                            && self.state.authoritative.entities.0.get(giver).is_some_and(
+                                |entity| {
+                                    let same_kind = match start.giver_kind {
+                                wow_infra::world_knowledge::KnowledgeEntityKind::Creature =>
+                                    entity.kind == wow_state::entities::EntityKind::Unit,
+                                wow_infra::world_knowledge::KnowledgeEntityKind::GameObject =>
+                                    entity.kind == wow_state::entities::EntityKind::GameObject,
+                            };
+                                    same_kind
+                                        && entity.entry == start.giver_entry_id
+                                        && entity.position.is_some_and(|position| {
+                                            position.map == player.map
+                                                && position.point.distance(start.location) <= 4.
+                                        })
+                                },
+                            )
+                    })
+            })
+            .min_by(|a, b| {
+                let prefers = |point| {
+                    self.quest_discovery_sweep
+                        .map_or(1, |sweep| sweep.rank(player, point, now))
+                };
+                prefers(a.location)
+                    .cmp(&prefers(b.location))
+                    .then_with(|| a.distance.total_cmp(&b.distance))
             }) {
+                if !self
+                    .quest_discovery_sweep
+                    .is_some_and(|sweep| sweep.prefers(player, start.location, now))
+                {
+                    self.quest_discovery_sweep = Some(QuestDiscoverySweep {
+                        from: player,
+                        toward: start.location,
+                        since: now,
+                    });
+                }
                 let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
                 tracing::info!(lane=?self.state.lane, work_id=?work.id, quest=start.quest_id, giver_entry=start.giver_entry_id, ?start.giver_kind, ?start.giver_name, x=start.location.x, y=start.location.y, distance=start.distance, radius, "quest scheduler searching static quest starter location");
                 self.queue_movement(
@@ -7739,6 +7814,46 @@ impl LaneEngine {
         tracing::debug!(lane=?self.state.lane, "quest scheduler requesting quest-giver statuses");
         self.propose_command(GameplayCommand::QueryQuestGivers, true)
             .await
+    }
+
+    fn quest_discovery_giver_distance(&self, giver: EntityId) -> Option<f32> {
+        let player = self.active_mover_position()?;
+        let position = self.state.authoritative.entities.0.get(&giver)?.position?;
+        let distance = Yards::between(player.point, position.point)?.0;
+        (position.map == player.map && (position.point.z - player.point.z).abs() <= 3.)
+            .then_some(distance)
+    }
+
+    fn nearby_quest_discovery_giver(&self, now: Instant) -> Option<(EntityId, u8)> {
+        let player = self.active_mover_position()?;
+        self.state
+            .authoritative
+            .quests
+            .giver_status
+            .iter()
+            .filter_map(|(&giver, &status)| {
+                if !wow_state::quests::quest_giver_has_available_quest(status)
+                    || self
+                        .giver_retry_after
+                        .get(&giver)
+                        .is_some_and(|(_, until)| *until > now)
+                {
+                    return None;
+                }
+                let distance = self.quest_discovery_giver_distance(giver)?;
+                let position = self.state.authoritative.entities.0.get(&giver)?.position?;
+                let rank = self
+                    .quest_discovery_sweep
+                    .map_or(1, |sweep| sweep.rank(player, position.point, now));
+                (distance <= QUEST_DISCOVERY_STATUS_RADIUS)
+                    .then_some((giver, status, distance, rank))
+            })
+            .min_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+            .map(|(giver, status, _, _)| (giver, status))
     }
 
     fn quest_definition_deferred(&self, quest: u32, now: Instant) -> bool {
@@ -11088,6 +11203,7 @@ impl LaneEngine {
         self.taming_lesson_attempts.clear();
         self.frostmane_exploration_sent = false;
         self.quest_start_search_attempts.clear();
+        self.quest_discovery_sweep = None;
         self.quest_search_visited.clear();
         self.quest_waypoint_retry_after.clear();
         self.search_retry_after.clear();
@@ -15717,6 +15833,103 @@ mod tests {
         assert!(engine.pending_quest_action.is_none());
         assert!(engine.post_combat_loot.is_none());
         assert!(!engine.looted_corpses.contains(&target));
+    }
+
+    #[test]
+    fn quest_discovery_sweep_finishes_same_side_before_reversing() {
+        let start = WorldPosition::default();
+        let now = Instant::now();
+        let point = |x| Vec3::new(x, 0., 0.);
+        let sweep = QuestDiscoverySweep {
+            from: start,
+            toward: point(6.),
+            since: now,
+        };
+        let player = WorldPosition {
+            point: point(6.),
+            ..start
+        };
+        let pick = |at| {
+            [point(3.), point(13.)].into_iter().min_by(|a, b| {
+                sweep
+                    .rank(player, *a, at)
+                    .cmp(&sweep.rank(player, *b, at))
+                    .then_with(|| {
+                        player
+                            .point
+                            .distance(*a)
+                            .total_cmp(&player.point.distance(*b))
+                    })
+            })
+        };
+        assert_eq!(pick(now), Some(point(13.)));
+        assert_eq!(pick(now + QUEST_DISCOVERY_SWEEP_TIME), Some(point(3.)));
+    }
+
+    #[test]
+    fn quest_discovery_status_is_nearby_same_floor_and_respects_defer() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        for (id, x, z) in [(1, 30., 0.), (2, 9., 0.), (3, 2., 6.57), (4, 4., 0.)] {
+            let id = EntityId(id);
+            state.quests.giver_status.insert(id, 8);
+            state.entities.0.insert(
+                id,
+                wow_state::entities::EntityState {
+                    id,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(x, 0., z),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let now = Instant::now();
+        assert_eq!(
+            engine.nearby_quest_discovery_giver(now),
+            Some((EntityId(4), 8))
+        );
+        engine.defer_quest_giver(EntityId(4));
+        assert_eq!(
+            engine.nearby_quest_discovery_giver(now),
+            Some((EntityId(2), 8))
+        );
+        engine.defer_quest_giver(EntityId(2));
+        assert_eq!(engine.nearby_quest_discovery_giver(now), None);
+    }
+
+    #[tokio::test]
+    async fn quest_discovery_static_starter_does_not_arrive_on_inn_floor_above() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(WorldPosition {
+            point: Vec3::new(4.35, 0., 399.097),
+            ..Default::default()
+        });
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        let destination = Vec3::new(0., 0., 392.53);
+        engine.queue_movement(
+            destination,
+            QUEST_START_ARRIVAL_RANGE,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(
+            !engine
+                .quest_start_search_attempts
+                .contains(&quest_start_search_point_key(0, destination))
+        );
+        while let Ok(message) = proxy.try_recv() {
+            assert!(
+                !matches!(message, WorkerToProxy::Action(action) if action.command() == &GameplayCommand::QueryQuestGivers)
+            );
+        }
     }
 
     #[tokio::test]
