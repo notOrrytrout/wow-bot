@@ -298,6 +298,7 @@ fn route_between_loaded_polygons(
         start.1,
         end.1,
         tuning.terrain_sample_spacing_yards,
+        cancelled,
     )?;
     tracing::debug!(
         corridor_polygons = corridor.len(),
@@ -424,6 +425,7 @@ fn route_to_off_mesh_transition_entry(
                         start.1,
                         entry.1,
                         tuning.terrain_sample_spacing_yards,
+                        cancelled,
                     ) {
                         Ok(route) => route,
                         Err(_) => continue,
@@ -605,6 +607,7 @@ pub(super) fn corridor_surface_route(
     start: DetourPoint,
     end: DetourPoint,
     sample_spacing: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<DetourPoint>> {
     match funnel_corridor_surface_route(tiles, graph, corridor, start, end, sample_spacing, true) {
         Ok(route) => Ok(route),
@@ -632,6 +635,7 @@ pub(super) fn corridor_surface_route(
                         start,
                         end,
                         sample_spacing,
+                        cancelled,
                     );
                     if fallback.is_ok() {
                         tracing::debug!(
@@ -849,6 +853,7 @@ pub(super) fn corridor_midpoint_surface_route(
     start: DetourPoint,
     end: DetourPoint,
     sample_spacing: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<DetourPoint>> {
     let first = *corridor.first().context("navigation corridor is empty")?;
     let mut route = Vec::new();
@@ -954,7 +959,7 @@ pub(super) fn corridor_midpoint_surface_route(
     }
 
     if let Some((smoothed, patched_bends)) =
-        smooth_local_corridor_zigzags(tiles, graph, corridor, &route, &sample_polygons)
+        smooth_local_corridor_zigzags(tiles, graph, corridor, &route, &sample_polygons, cancelled)?
     {
         tracing::info!(
             corridor_polygons = corridor.len(),
@@ -984,7 +989,8 @@ fn smooth_local_corridor_zigzags(
     corridor: &[PolygonRef],
     route: &[DetourPoint],
     sample_polygons: &[usize],
-) -> Option<(Vec<DetourPoint>, usize)> {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<(Vec<DetourPoint>, usize)>> {
     const MAX_BEND_PROBES: usize = 12;
     const MAX_LOCAL_POLYGONS: usize = 5;
     const MAX_CHORD_YARDS: f32 = 4.0;
@@ -993,15 +999,24 @@ fn smooth_local_corridor_zigzags(
     const PROBE_SPACING_YARDS: f32 = 0.25;
 
     if route.len() < 6 || route.len() != sample_polygons.len() {
-        return None;
+        return Ok(None);
     }
     let turns: Vec<f32> = route
         .windows(3)
         .map(|w| signed_horizontal_turn(w[0], w[1], w[2]))
         .collect();
     let bends = bounded_opposing_bends(route, &turns, MAX_BEND_PROBES);
-    let mut patches: Vec<(usize, usize, Vec<DetourPoint>)> = Vec::new();
+    let mut patches = connected_same_floor_hairpins(
+        tiles,
+        graph,
+        corridor,
+        route,
+        sample_polygons,
+        &turns,
+        cancelled,
+    )?;
     for bend in bends {
+        ensure_route_not_cancelled(cancelled)?;
         let mut best = None;
         let mut best_gain = 15.0_f32;
         // Exactly 3 possible entry samples × 4 exit samples per bend, with
@@ -1099,7 +1114,7 @@ fn smooth_local_corridor_zigzags(
         }
     }
     if patches.is_empty() {
-        return None;
+        return Ok(None);
     }
     patches.sort_unstable_by_key(|(first, _, _)| *first);
     let mut smoothed = Vec::with_capacity(route.len());
@@ -1111,17 +1126,145 @@ fn smooth_local_corridor_zigzags(
         cursor = last + 1;
     }
     smoothed.extend_from_slice(&route[cursor..]);
-    Some((smoothed, patched_bends))
+    Ok(Some((smoothed, patched_bends)))
+}
+
+type SurfacePatch = (usize, usize, Vec<DetourPoint>);
+
+/// Some center-cost corridors walk past the same upper-floor landing twice.
+/// Unlike a wider corner cut, bypassing one of those loops may need a
+/// different polygon. Reuse the connected-surface validator, which samples
+/// each chord and checks real portal crossings and endpoint polygon. This
+/// extra fallback is reserved for same-floor, switchback-sized reversals;
+/// necessary staircase/floor changes stay in the original corridor.
+fn connected_same_floor_hairpins(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    corridor: &[PolygonRef],
+    route: &[DetourPoint],
+    sample_polygons: &[usize],
+    turns: &[f32],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<SurfacePatch>> {
+    const MAX_HAIRPINS: usize = 4;
+    const MAX_WINDOW_SAMPLES_PER_SIDE: usize = 8;
+    const MAX_CHORD_YARDS: f32 = 8.0;
+    const MAX_ORIGINAL_WINDOW_YARDS: f32 = 15.0;
+    const MAX_ORIGINAL_HEIGHT_SPAN: f32 = 0.75;
+    const MAX_ENDPOINT_HEIGHT_SPAN: f32 = 0.5;
+    const MAX_FLOOR_ERROR: f32 = 0.75;
+    const MIN_DISTANCE_GAIN: f32 = 1.0;
+    const MIN_TURN_GAIN: f32 = 40.0;
+    const MAX_NEW_TURN: f32 = 125.0;
+    const SPACING_YARDS: f32 = 0.25;
+
+    let bends = bounded_strongest_bends(turns, MAX_HAIRPINS, |bend, degrees| {
+        degrees.abs() >= 140.0
+            && (route[bend - 1].y - route[bend].y).abs() <= 0.25
+            && (route[bend].y - route[bend + 1].y).abs() <= 0.25
+    });
+    let mut patches: Vec<SurfacePatch> = Vec::new();
+    for bend in bends {
+        let mut best = None;
+        let mut best_gain = MIN_DISTANCE_GAIN;
+        for first in bend.saturating_sub(MAX_WINDOW_SAMPLES_PER_SIDE)..bend {
+            for last in bend + 1..=(bend + MAX_WINDOW_SAMPLES_PER_SIDE).min(route.len() - 2) {
+                ensure_route_not_cancelled(cancelled)?;
+                if patches.iter().any(|&(a, b, _)| first <= b && last >= a) {
+                    continue;
+                }
+                let start = route[first];
+                let end = route[last];
+                let chord = (end.x - start.x).hypot(end.z - start.z);
+                if !(0.25..=MAX_CHORD_YARDS).contains(&chord)
+                    || (end.y - start.y).abs() > MAX_ENDPOINT_HEIGHT_SPAN
+                    || route[first..=last].iter().any(|p| {
+                        (p.y - start.y).abs().max((p.y - end.y).abs()) > MAX_ORIGINAL_HEIGHT_SPAN
+                    })
+                {
+                    continue;
+                }
+                let length = route[first..=last]
+                    .windows(2)
+                    .map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z))
+                    .sum::<f32>();
+                let gain = length - chord;
+                if length > MAX_ORIGINAL_WINDOW_YARDS || gain <= best_gain {
+                    continue;
+                }
+                let old_peak = turns[first.saturating_sub(1)..last]
+                    .iter()
+                    .map(|t| t.abs())
+                    .fold(0., f32::max);
+                // A shorter chord isn't useful if it just moves the reversal
+                // to one of the two joins. Check these before sampling too.
+                let joins = first
+                    .checked_sub(1)
+                    .map(|before| signed_horizontal_turn(route[before], start, end).abs())
+                    .unwrap_or_default()
+                    .max(signed_horizontal_turn(start, end, route[last + 1]).abs());
+                if joins > MAX_NEW_TURN || old_peak - joins < MIN_TURN_GAIN {
+                    continue;
+                }
+                let Some(path) = connected_direct_surface_route(
+                    tiles,
+                    graph,
+                    (corridor[sample_polygons[first]], start),
+                    (corridor[sample_polygons[last]], end),
+                    SPACING_YARDS,
+                    cancelled,
+                )?
+                else {
+                    continue;
+                };
+                if path
+                    .iter()
+                    .any(|p| (p.y - start.y).abs().max((p.y - end.y).abs()) > MAX_FLOOR_ERROR)
+                    || path
+                        .windows(2)
+                        .any(|w| (w[1].y - w[0].y).abs() > MAX_FLOOR_ERROR)
+                {
+                    continue;
+                }
+                let comparison: Vec<_> = first
+                    .checked_sub(1)
+                    .map(|before| route[before])
+                    .into_iter()
+                    .chain(path.iter().copied())
+                    .chain(std::iter::once(route[last + 1]))
+                    .collect();
+                let new_peak = comparison
+                    .windows(3)
+                    .map(|w| signed_horizontal_turn(w[0], w[1], w[2]).abs())
+                    .fold(0., f32::max);
+                let measured_gain = length
+                    - path
+                        .windows(2)
+                        .map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z))
+                        .sum::<f32>();
+                if measured_gain > best_gain
+                    && new_peak <= MAX_NEW_TURN
+                    && old_peak - new_peak >= MIN_TURN_GAIN
+                {
+                    best_gain = measured_gain;
+                    best = Some((first, last, path));
+                }
+            }
+        }
+        if let Some(patch) = best {
+            patches.push(patch);
+        }
+    }
+    Ok(patches)
 }
 
 fn bounded_opposing_bends(route: &[DetourPoint], turns: &[f32], limit: usize) -> Vec<usize> {
-    let mut strongest = Vec::with_capacity(limit);
-    for (index, &turn) in turns.iter().enumerate() {
+    bounded_strongest_bends(turns, limit, |bend, turn| {
         if turn.abs() < 42.0 {
-            continue;
+            return false;
         }
-        let bend = index + 1;
-        if !turns
+        let index = bend - 1;
+        turns
             .iter()
             .enumerate()
             .skip(index.saturating_sub(3))
@@ -1137,7 +1280,18 @@ fn bounded_opposing_bends(route: &[DetourPoint], turns: &[f32], limit: usize) ->
                         .sum::<f32>()
                         <= 2.0
             })
-        {
+    })
+}
+
+fn bounded_strongest_bends(
+    turns: &[f32],
+    limit: usize,
+    eligible: impl Fn(usize, f32) -> bool,
+) -> Vec<usize> {
+    let mut strongest = Vec::with_capacity(limit);
+    for (index, &turn) in turns.iter().enumerate() {
+        let bend = index + 1;
+        if !eligible(bend, turn) {
             continue;
         }
         // Top-L bounded insertion retains stable ranking for equal turns.
