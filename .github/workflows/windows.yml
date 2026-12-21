@@ -13,7 +13,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
-      WOW_BOT_HOME: ${{ runner.temp }}\wow-bot-data
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +28,8 @@ jobs:
       - name: Build matching programs
         run: cargo build --release --locked -p wow-bot-supervisor -p wow-bot-worker -p wowctl
       - name: Check the release CLI without a realm
+        env:
+          WOW_BOT_HOME: ${{ runner.temp }}\wow-bot-data
         run: |
           $caps = .\target\release\wowctl.exe capabilities --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $caps.local_ipc -ne $false) { throw 'Unexpected CLI capabilities' }
