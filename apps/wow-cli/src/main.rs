@@ -27,9 +27,11 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "navigation",
-        "status route waypoints geometry history export replay",
+        "status route waypoints geometry history export replay failures explain",
     ),
     ("movement", "progress history stuck"),
+    ("facing", "summary history explain"),
+    ("scheduler", "deadlines latency"),
     ("metrics", "summary counters watch"),
     (
         "performance",
@@ -457,7 +459,21 @@ fn execute(m: &ArgMatches) -> Result<()> {
     } else {
         None
     };
-    let selector = (if explain_quest.is_some() {
+    let evidence_view = matches!(
+        (group, op),
+        ("facing", _) | ("scheduler", _) | ("navigation", "failures" | "explain")
+    );
+    let evidence_id = if matches!((group, op), ("facing" | "navigation", "explain")) {
+        Some(
+            val(args, "selector")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| *value != 0)
+                .context("invalid_arguments")?,
+        )
+    } else {
+        None
+    };
+    let selector = (if explain_quest.is_some() || evidence_id.is_some() {
         None
     } else {
         val(args, "selector")
@@ -856,6 +872,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 })
                 && val(m, "category").is_none_or(|c| c.split(',').any(|name| name == stream))
                 && match (group, op) {
+                    _ if evidence_view => {
+                        events::matches_operational_evidence(v, group, op, evidence_id)
+                    }
                     ("debug", "errors") | ("decision", "rejected") => events::failure(v),
                     ("navigation", _) => stream == "navigation",
                     ("movement", _) => stream.contains("movement") || stream == "navigation",
@@ -1001,6 +1020,20 @@ fn execute(m: &ArgMatches) -> Result<()> {
                                 &rows,
                                 op,
                                 explain_quest,
+                                lane,
+                                selected_run.as_deref(),
+                                quality,
+                            ),
+                        );
+                    }
+                    _ if evidence_view => {
+                        return emit(
+                            m,
+                            &events::operational_evidence(
+                                &rows,
+                                group,
+                                op,
+                                evidence_id,
                                 lane,
                                 selected_run.as_deref(),
                                 quality,

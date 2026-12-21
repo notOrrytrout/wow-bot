@@ -1,0 +1,3 @@
+- [x] Preserve the two local map routes that reproduce six floor rejections.
+- [x] Verify facing, deadline, and CLI fixtures offline.
+- [ ] Verify new diagnostics on a later separately authorized live test.

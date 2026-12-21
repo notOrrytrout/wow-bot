@@ -401,3 +401,19 @@ a quest. `wowctl quest explain 81 --lane 7` filters the retained evidence to
 quest 81. Each view accepts `--offline --run <id>`, reports diagnostic quality,
 and uses `not_observed` when the retained history cannot answer the question.
 The CLI does not rerun quest selection or infer unrecorded alternatives.
+
+### Facing, scheduler, and route evidence
+
+`wowctl facing summary` counts recorded terminal outcomes; `facing history`
+shows the retained events. `facing explain <id>` matches a facing action ID
+or the recorded blocked action ID and includes any explicitly linked retry.
+Orientation counts describe worker-projected samples, not all movement packets.
+
+`wowctl scheduler deadlines` shows recorded deadline observations and their
+wake sources. `scheduler latency` summarizes recorded overshoot by gate; it
+does not claim a lane had no delays when the retained window has no samples.
+
+`wowctl navigation failures` shows recorded failures and route deferrals;
+`navigation explain <movement-id>` selects only evidence for that movement.
+These commands accept the usual lane and historical run selection. For example:
+`wowctl facing explain 17 --offline --lane 7 --run RUN_ID --json`.

@@ -359,6 +359,128 @@ pub fn quest_work_view(
     })
 }
 
+pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Option<u64>) -> bool {
+    let event = row["record_type"].as_str().unwrap_or_default();
+    let stream = row["stream"].as_str().unwrap_or_default();
+    match group {
+        "facing" => {
+            stream == "transitions"
+                && (matches!(
+                    event,
+                    "facing_request"
+                        | "facing_terminal"
+                        | "quest_facing_resumed"
+                        | "facing_action_transport"
+                ) || (op == "explain" && id.is_some() && event == "action_decision"))
+                && id.is_none_or(|id| {
+                    row["facing_action_id"].as_u64() == Some(id)
+                        || row["blocked_action_id"].as_u64() == Some(id)
+                })
+        }
+        "scheduler" => stream == "transitions" && event == "scheduler_deadline_observed",
+        "navigation" => {
+            stream == "navigation"
+                && (matches!(
+                    event,
+                    "movement_step_rejected"
+                        | "movement_route_rejected"
+                        | "movement_route_deadline_exceeded"
+                        | "movement_route_discarded_stale"
+                        | "movement_route_admission_deferred"
+                        | "movement_recovery"
+                ) || (op == "explain"
+                    && matches!(
+                        event,
+                        "movement_route_requested"
+                            | "movement_route_installed"
+                            | "movement_route_profile"
+                            | "movement_step_selected"
+                            | "movement_progress"
+                    )))
+                && id.is_none_or(|id| row["movement_id"].as_u64() == Some(id))
+        }
+        _ => false,
+    }
+}
+
+pub fn operational_evidence(
+    rows: &[Value],
+    group: &str,
+    op: &str,
+    id: Option<u64>,
+    lane: u64,
+    run_id: Option<&str>,
+    quality: Value,
+) -> Value {
+    let data = match (group, op) {
+        ("facing", "summary") => crate::performance::read(rows, "actions"),
+        ("scheduler", "latency") => {
+            let mut groups = BTreeMap::<&str, Vec<u64>>::new();
+            for row in rows {
+                if let (Some(gate), Some(ms)) = (row["gate"].as_str(), row["overshoot_ms"].as_u64()) {
+                    groups.entry(gate).or_default().push(ms);
+                }
+            }
+            json!(groups.into_iter().map(|(gate, mut ms)| {
+                ms.sort_unstable();
+                let n = ms.len();
+                (gate, json!({"count":n,"min_ms":ms[0],"median_ms":ms[n.div_ceil(2)-1],
+                    "p95_ms":ms[(95*n).div_ceil(100)-1],"max_ms":ms[n-1]}))
+            }).collect::<BTreeMap<_, _>>())
+        }
+        _ => json!(rows.iter().map(|row| {
+            let fields: &[&str] = match group {
+                "facing" => &["facing_action_id","blocked_action_id","outcome","reason","fallback_ms",
+                    "elapsed_ms","authoritatively_confirmed","confirmed","target_movement_yards","target_map_changed",
+                    "observation_scope","stale_samples","result","duration_us","action_id","orientation_evidence","transport_accepted"],
+                "scheduler" => &["gate","configured_wait_ms","elapsed_ms","overshoot_ms","wake_source"],
+                _ => &["movement_id","work_id","purpose","reason","status","source","planning_ms",
+                    "elapsed_ms","deadline_ms","remaining","revision","attempt","attempts","outcome"],
+            };
+            let mut evidence = json!({"type":row["record_type"],"unix_ms":row["unix_ms"],"sequence":row["sequence"]});
+            for field in fields {
+                if let Some(value) = row.get(*field).filter(|v| !v.is_object() && !v.is_array()) {
+                    evidence[*field] = value.clone();
+                }
+            }
+            if group == "facing" && let Some(samples) = row["orientation_samples"].as_object() {
+                let mut counters = serde_json::Map::new();
+                for key in ["total","matching_mover","other_mover","unchanged","within_tolerance",
+                    "outside_tolerance","invalid_angle","last_orientation"] {
+                    if let Some(value) = samples.get(key).filter(|v| v.is_number() || v.is_null()) {
+                        counters.insert(key.to_owned(), value.clone());
+                    }
+                }
+                evidence["orientation_samples"] = Value::Object(counters);
+            }
+            if group == "facing" {
+                for (object, keys) in [
+                    ("orientation", &["requested_rad", "initial_rad", "latest_rad", "error_rad", "tolerance_rad"][..]),
+                    ("blocked_action", &["kind", "spell"][..]),
+                ] {
+                    if let Some(value) = row[object].as_object() {
+                        let safe: serde_json::Map<_,_> = keys.iter().filter_map(|&key| {
+                            let field = value.get(key)?;
+                            (field.is_number() || field.is_null()
+                                || (key == "kind" && field.as_str().is_some_and(|kind| matches!(kind, "cast" | "attack" | "loot" | "interact" | "other"))))
+                                .then(|| (key.to_owned(),field.clone()))
+                        }).collect();
+                        evidence[object] = Value::Object(safe);
+                    }
+                }
+            }
+            evidence
+        }).collect::<Vec<_>>()),
+    };
+    let observed = if (group, op) == ("scheduler", "latency") {
+        data.as_object().is_some_and(|v| !v.is_empty())
+    } else {
+        !rows.is_empty()
+    };
+    json!({"lane":lane,"run_id":run_id,"id":id,"scope":"retained_event_window",
+        "evidence":if observed {"recorded"} else {"not_observed"},"data":data,"quality":quality})
+}
+
 pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Value {
     use wow_infra::logging::structured::{MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED};
 
@@ -493,6 +615,9 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "player_detached",
     "player_movement_takeover",
     "scheduler_waiting",
+    "scheduler_deadline_observed",
+    "movement_recovery",
+    "facing_action_transport",
     "session_state_published",
     "session_state_received",
     "upstream_connection_changed",

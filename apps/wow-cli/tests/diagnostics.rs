@@ -1213,3 +1213,114 @@ fn quest_work_views_replay_only_attributed_observed_selections() {
     assert!(!exported.contains("estimated_walk_yards"));
     assert!(!exported.contains("synthetic"));
 }
+
+#[test]
+fn operational_evidence_is_scoped_and_bundle_stays_metadata_only() {
+    let fixture = Fixture::new();
+    let event = |seq: u64, kind: &str, data: serde_json::Value| {
+        let mut record = json!({"format_version":1,"lane":7,"run_id":"evidence-fixture",
+            "unix_ms":seq,"sequence":seq,"record_type":kind});
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(data.as_object().unwrap().clone());
+        record.to_string() + "\n"
+    };
+    let transition = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(7),
+    );
+    let navigation = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Navigation,
+        LaneId(7),
+    );
+    for path in [&transition, &navigation] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(transition, [
+        event(1, "facing_request", json!({"facing_action_id":17,"blocked_action_id":16})),
+        event(2, "facing_terminal", json!({"facing_action_id":17,"blocked_action_id":16,
+            "outcome":"observed","elapsed_ms":25,"orientation_samples":{"total":3,"raw_location":"secret"}})),
+        event(3, "action_decision", json!({"facing_action_id":17,"action_id":19,"result":"Sent"})),
+        event(4, "scheduler_deadline_observed", json!({"gate":"facing","overshoot_ms":5,"wake_source":"mission_tick"})),
+        event(5, "scheduler_deadline_observed", json!({"gate":"facing","overshoot_ms":9})),
+    ].concat()).unwrap();
+    fs::write(
+        navigation,
+        [
+            event(
+                1,
+                "movement_step_rejected",
+                json!({"movement_id":81,"reason":"no_route","destination":{"x":123}}),
+            ),
+            event(2, "movement_route_installed", json!({"movement_id":82})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let read = |args: &[&str]| {
+        success(
+            fixture
+                .cli()
+                .args(args)
+                .args([
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--run",
+                    "evidence-fixture",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let facing = read(&["facing", "explain", "16"]);
+    assert_eq!(facing["data"].as_array().unwrap().len(), 2);
+    assert_eq!(facing["data"][1]["orientation_samples"], json!({"total":3}));
+    assert_eq!(
+        read(&["facing", "explain", "17"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        read(&["facing", "summary"])["data"]["counts"]["facing_confirmations"],
+        1
+    );
+    assert_eq!(
+        read(&["scheduler", "deadlines"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        read(&["scheduler", "latency"])["data"]["facing"]["p95_ms"],
+        9
+    );
+    assert_eq!(
+        read(&["navigation", "failures"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let nav = read(&["navigation", "explain", "81"]);
+    assert_eq!(nav["data"][0]["movement_id"], 81);
+    assert!(nav["data"][0].get("destination").is_none());
+    assert_eq!(
+        read(&["navigation", "explain", "99"])["evidence"],
+        "not_observed"
+    );
+    let output = fixture.0.join("bundle");
+    read(&["debug", "bundle", "--output", output.to_str().unwrap()]);
+    let bundle = fs::read_to_string(output.join("events.jsonl")).unwrap();
+    assert!(bundle.contains("scheduler_deadline_observed"));
+    assert!(!bundle.contains("orientation_samples"));
+    assert!(!bundle.contains("overshoot_ms"));
+    assert!(!bundle.contains("destination"));
+}
