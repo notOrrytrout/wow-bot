@@ -56,3 +56,33 @@ counts matched with and without instrumentation. There is no evidence here for
 the alternative live CPU-share threshold, and the larger fixtures did not
 consistently establish the 3% instrumentation-overhead target. No selective
 projection rewrite or movement pacing changes were made.
+
+## Release CLI capture comparison
+
+Three 30-second runs per optimized binary at 83 emitted records/s on the
+synthetic Test4-rate fixture. Timings include capture output, and are not a
+retest of the live 3.04 s measurement.
+
+| Measure | 733a10d baseline | Candidate |
+|---|---:|---:|
+| Median CPU (user + system) | 0.372 s | 0.101 s |
+| Median per-run peak RSS | 14.70 MiB | 10.28 MiB |
+| Median completion delay | 54.6 ms | 31.8 ms |
+| Records retained per run | 2,452 of 2,452 | 2,452 of 2,452 |
+
+About 73% less CPU. A separate full-duration paired run matched all 2,452
+canonical projected records in order and the quality report. JSON member order
+differed between builds and is not part of the record schema. The harness
+reports canonical and raw hashes separately. There were no sequence gaps or
+unreported truncation.
+
+One-pass smoke workloads also matched retained counts and quality: idle 92,
+light 741, busy 7,379, stress 10,000 of 29,504, and five-minute sustained 10,000
+of 29,954. Both intentionally capped workloads explicitly reported truncated
+history. Those smoke runs checked bounded retention under load, not controlled
+CPU comparisons.
+
+Verification: 860 workspace Rust tests, three additional map fixtures, one
+optimized replay fixture, 48 Python tests, and the worker/supervisor/CLI
+builds passed. Clippy completed with warnings. Test4, proxy source, and remote
+branches remain untouched.

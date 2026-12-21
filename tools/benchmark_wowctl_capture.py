@@ -87,10 +87,18 @@ def run(binary, rate, duration):
                  "rss_bytes": usage_sample.ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
         usage["completion_delay_ms"] = max(0., (time.monotonic() - start - duration) * 1000)
         report = json.loads(stdout)
+        raw = (output / "events.jsonl").read_bytes()
+        # JSON object member ordering is not part of the CLI schema. Compare
+        # canonical record bytes without reordering the sequence of records.
+        canonical = b"".join(
+            json.dumps(json.loads(line), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            for line in raw.splitlines()
+        )
         return {"usage": usage, "sent": index, "retained": report["records"],
                 "counters": report.get("capture_performance"),
                 "quality": json.loads((output / "quality.json").read_text()),
-                "digest": hashlib.sha256((output / "events.jsonl").read_bytes()).hexdigest()}
+                "digest": hashlib.sha256(canonical).hexdigest(),
+                "raw_digest": hashlib.sha256(raw).hexdigest()}
 
 
 def main():
