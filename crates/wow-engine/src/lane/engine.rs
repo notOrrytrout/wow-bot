@@ -1744,8 +1744,14 @@ impl LaneEngine {
                 if let ProtocolObservation::QuestGiverListReceived { giver, offer_count } = &o {
                     self.cancel_follow_up(*giver);
                     self.confirm_quest_giver(*giver, "quest_list_confirmed", *offer_count > 0);
-                    self.giver_retry_after
-                        .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
+                    if *offer_count == 0 {
+                        // A real reply without an offer is not a transport failure,
+                        // but repeatedly reopening this NPC is not productive.
+                        self.defer_quest_giver(*giver);
+                    } else {
+                        self.giver_retry_after
+                            .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
+                    }
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
                 }
                 match &o {
@@ -7344,62 +7350,8 @@ impl LaneEngine {
                 .await;
         }
 
-        let available_giver = self
-            .state
-            .authoritative
-            .quests
-            .giver_status
-            .iter()
-            .find(|(giver, status)| {
-                wow_state::quests::quest_giver_has_available_quest(**status)
-                    && self
-                        .giver_retry_after
-                        .get(giver)
-                        .is_none_or(|(_, until)| *until <= Instant::now())
-            })
-            .map(|(&giver, &status)| (giver, status));
-        if let Some((giver, status)) = available_giver {
-            self.set_work(QuestWorkKey::AcquireQuest { quest: None });
-            tracing::info!(lane=?self.state.lane, ?giver, status, "quest scheduler opening authoritative quest giver");
-            return self
-                .propose_command(GameplayCommand::Interact(giver), true)
-                .await;
-        }
-
-        if let Some(player) = self.active_mover_position() {
-            let active_quests = &self.state.authoritative.quests.active;
-            let radius = if active_quests.is_empty() {
-                QUEST_START_EMPTY_LOG_RADIUS_YARDS
-            } else {
-                QUEST_START_HUB_SWEEP_RADIUS_YARDS
-            };
-            let class_id = self.state.authoritative.capabilities.class_id;
-            if let Some(start) = wow_policy::questing::static_hints::nearby_quest_starts(
-                player.map,
-                player.point,
-                class_id,
-                radius,
-            )
-            .into_iter()
-            .find(|start| {
-                !self
-                    .quest_start_search_attempts
-                    .contains(&quest_start_search_point_key(player.map, start.location))
-            }) {
-                let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
-                tracing::info!(lane=?self.state.lane, work_id=?work.id, quest=start.quest_id, giver_entry=start.giver_entry_id, ?start.giver_kind, ?start.giver_name, x=start.location.x, y=start.location.y, distance=start.distance, radius, "quest scheduler searching static quest starter location");
-                self.queue_movement(
-                    start.location,
-                    QUEST_START_ARRIVAL_RANGE,
-                    Some(GameplayCommand::QueryQuestGivers),
-                    PlanOrigin::SystemPolicy,
-                    work,
-                    MovementPurpose::SearchArea,
-                );
-                return true;
-            }
-        }
-
+        // Status icons and static starters are discovery hints. Do not chase
+        // them ahead of work already authorized by the active quest journal.
         if let Some((quest, source)) = selection {
             if self.current_work.as_ref().is_none_or(|work| {
                 matches!(
@@ -7456,6 +7408,62 @@ impl LaneEngine {
             self.opportunistic_turn_in_after
                 .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
             return self.tick_complete_quest(quest).await;
+        }
+
+        let available_giver = self
+            .state
+            .authoritative
+            .quests
+            .giver_status
+            .iter()
+            .find(|(giver, status)| {
+                wow_state::quests::quest_giver_has_available_quest(**status)
+                    && self
+                        .giver_retry_after
+                        .get(giver)
+                        .is_none_or(|(_, until)| *until <= Instant::now())
+            })
+            .map(|(&giver, &status)| (giver, status));
+        if let Some((giver, status)) = available_giver {
+            self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+            tracing::info!(lane=?self.state.lane, ?giver, status, "quest scheduler opening authoritative quest giver");
+            return self
+                .propose_command(GameplayCommand::Interact(giver), true)
+                .await;
+        }
+
+        if let Some(player) = self.active_mover_position() {
+            let active_quests = &self.state.authoritative.quests.active;
+            let radius = if active_quests.is_empty() {
+                QUEST_START_EMPTY_LOG_RADIUS_YARDS
+            } else {
+                QUEST_START_HUB_SWEEP_RADIUS_YARDS
+            };
+            let class_id = self.state.authoritative.capabilities.class_id;
+            if let Some(start) = wow_policy::questing::static_hints::nearby_quest_starts(
+                player.map,
+                player.point,
+                class_id,
+                radius,
+            )
+            .into_iter()
+            .find(|start| {
+                !self
+                    .quest_start_search_attempts
+                    .contains(&quest_start_search_point_key(player.map, start.location))
+            }) {
+                let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+                tracing::info!(lane=?self.state.lane, work_id=?work.id, quest=start.quest_id, giver_entry=start.giver_entry_id, ?start.giver_kind, ?start.giver_name, x=start.location.x, y=start.location.y, distance=start.distance, radius, "quest scheduler searching static quest starter location");
+                self.queue_movement(
+                    start.location,
+                    QUEST_START_ARRIVAL_RANGE,
+                    Some(GameplayCommand::QueryQuestGivers),
+                    PlanOrigin::SystemPolicy,
+                    work,
+                    MovementPurpose::SearchArea,
+                );
+                return true;
+            }
         }
 
         let now = Instant::now();
@@ -9217,6 +9225,14 @@ impl LaneEngine {
     ) -> bool {
         if self.collection_work_no_longer_needed(work) {
             return true;
+        }
+        if matches!(command, GameplayCommand::Interact(_))
+            && matches!(work, QuestWorkKey::AcquireQuest { .. })
+        {
+            // Arrival releases the old movement work. Restore its narrow
+            // acquisition context so the actual send owns the giver response.
+            self.set_work(work.clone());
+            return self.propose_command(command, true).await;
         }
         if matches!(command, GameplayCommand::QueryQuestGivers)
             && let QuestWorkKey::TurnIn { quest } = work
@@ -14998,10 +15014,16 @@ mod tests {
             let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(17)), authoritative);
 
             assert!(engine.tick_quest().await);
-            let movement = engine
-                .pending_movement
-                .as_ref()
-                .expect("the quest scheduler should search the nearby static starter");
+            if active_quest {
+                assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                    if *action.command() == GameplayCommand::QueryQuest { quest: 7 }));
+                engine.last_quest_step = None;
+                // The outstanding definition wait does not prevent other work.
+                assert!(engine.tick_quest().await);
+            }
+            let movement = engine.pending_movement.as_ref().expect(
+                "the quest scheduler should search a nearby starter when journal work yields",
+            );
             assert_eq!(movement.purpose, MovementPurpose::SearchArea);
             assert_eq!(movement.destination.point, location);
             assert_eq!(movement.resume, Some(GameplayCommand::QueryQuestGivers));
@@ -15154,6 +15176,95 @@ mod tests {
             engine.current_work.as_ref().map(|work| &work.key),
             Some(QuestWorkKey::AcquireQuest { quest: Some(8000) })
         ));
+    }
+
+    #[tokio::test]
+    async fn empty_and_incomplete_givers_yield_to_active_quest_after_walk() {
+        use wow_state::{
+            entities::{EntityKind, EntityState},
+            quests::{QuestTurnInDialog, QuestTurnInStage},
+        };
+        let empty = EntityId(8);
+        let incomplete = EntityId(9);
+        let quest = 170;
+        let player = WorldPosition::default();
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(player);
+        state.quests.active.insert(quest, Default::default());
+        for giver in [empty, incomplete] {
+            state.quests.giver_status.insert(giver, 8);
+            state.entities.0.insert(
+                giver,
+                EntityState {
+                    id: giver,
+                    kind: EntityKind::Unit,
+                    interactable: true,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(crate::action::spatial::NPC_FRONT_STANDOFF, 0., 0.),
+                        orientation: std::f32::consts::PI,
+                        ..player
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let (mut engine, mut output) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = QuestWorkKey::AcquireQuest { quest: None };
+        assert!(
+            engine
+                .dispatch_resumed_quest_action(GameplayCommand::Interact(incomplete), &work)
+                .await
+        );
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if *action.command() == GameplayCommand::Interact(incomplete))
+        );
+        assert!(engine.pending_quest_action.is_none());
+        assert!(
+            engine
+                .pending_giver_interaction
+                .is_some_and(|(id, _)| id == incomplete)
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestTurnInDialog {
+                        quest,
+                        dialog: QuestTurnInDialog {
+                            giver: incomplete,
+                            stage: QuestTurnInStage::RequestItems {
+                                can_complete: false
+                            }
+                        }
+                    }
+                ))
+                .await
+        );
+        assert!(engine.giver_retry_after.contains_key(&incomplete));
+        engine.pending_giver_interaction = Some((empty, Instant::now()));
+        for _ in 0..2 {
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::QuestGiverListReceived {
+                            giver: empty,
+                            offer_count: 0
+                        }
+                    ))
+                    .await
+            );
+        }
+        assert_eq!(engine.giver_retry_after[&empty].0, 2);
+        // Even if both discovery delays have expired, journal work wins.
+        engine.giver_retry_after.clear();
+        engine.last_quest_step = None;
+        assert!(engine.tick_quest().await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if *action.command() == GameplayCommand::QueryQuest {quest})
+        );
     }
 
     #[tokio::test]
