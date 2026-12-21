@@ -2629,10 +2629,12 @@ impl LaneEngine {
                     .and_then(|entity| entity.in_combat())
             }) == Some(true)
             || !wow_policy::combat::engagement::attackers(&snapshot).is_empty()
-            || matches!(
+            || (matches!(
                 self.pending_quest_action,
                 Some(PendingQuestAction::Combat { .. })
-            )
+            ) && !self
+                .gift_trade
+                .owns_open_window(&snapshot.state.inventory.trade))
             || self.pending_movement.as_ref().is_some_and(|movement| {
                 matches!(
                     movement.purpose,
