@@ -1288,6 +1288,10 @@ mod tests {
     #[test]
     fn debug_vendor_buy_needs_matching_stock_copper_and_backpack_result() {
         let (mut engine, mut output) = vendor_fixture();
+        engine.state.authoritative.inventory.money = 29;
+        engine.start_debug_action(request(3, vendor_buy(30)));
+        assert!(output.try_recv().is_err(), "insufficient copper cannot buy");
+        engine.state.authoritative.inventory.money = 192;
         engine.start_debug_action(request(1, vendor_buy(29)));
         assert!(output.try_recv().is_err());
         engine.start_debug_action(request(2, vendor_buy(30)));
@@ -1309,7 +1313,7 @@ mod tests {
             engine.pending_debug.is_some(),
             "transport is not confirmation"
         );
-        observe_vendor_result(&mut engine, ProtocolObservation::Money { copper: 1_470 });
+        observe_vendor_result(&mut engine, ProtocolObservation::Money { copper: 162 });
         assert!(engine.pending_debug.is_some());
         let mut item = engine.state.authoritative.inventory.instances[&EntityId(9)].clone();
         item.count += 2;

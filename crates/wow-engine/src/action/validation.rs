@@ -229,7 +229,13 @@ impl ActionValidator {
             context.battleground_pvp_authorized,
             &context.fresh_group_loot_rolls,
             &context.professions,
-            craft_material || debug_vendor,
+            if debug_vendor {
+                VendorPurchaseSource::Operator
+            } else if craft_material {
+                VendorPurchaseSource::Craft
+            } else {
+                VendorPurchaseSource::Maintenance
+            },
         ) {
             return outcome;
         }
@@ -280,12 +286,38 @@ fn validate_bank_keep_item_ids(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VendorPurchaseSource {
+    Maintenance,
+    Craft,
+    Operator,
+}
+
+impl VendorPurchaseSource {
+    fn copper_reserve(self) -> u64 {
+        if self == Self::Operator {
+            // The typed operator request already validates a fresh quote and
+            // an explicit max_total_copper for one stock lot.
+            0
+        } else {
+            wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER
+        }
+    }
+}
+
 #[cfg(test)]
 fn validate_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Result<(), ValidationOutcome> {
-    validate_command_with_battleground(snapshot, command, false, &[], &Default::default(), false)
+    validate_command_with_battleground(
+        snapshot,
+        command,
+        false,
+        &[],
+        &Default::default(),
+        VendorPurchaseSource::Maintenance,
+    )
 }
 
 fn validate_command_with_battleground(
@@ -294,13 +326,13 @@ fn validate_command_with_battleground(
     battleground_pvp_authorized: bool,
     fresh_group_loot_rolls: &[(EntityId, u32)],
     professions: &ProfessionTrainingSelection,
-    craft_material: bool,
+    vendor_purchase_source: VendorPurchaseSource,
 ) -> Result<(), ValidationOutcome> {
     validate_spatial_command(snapshot, command, battleground_pvp_authorized)?;
     validate_battleground_command(snapshot, command)?;
     validate_group_loot_command(snapshot, command, fresh_group_loot_rolls)?;
     validate_quest_command(snapshot, command)?;
-    validate_economy_command_for_selection(snapshot, command, professions, craft_material)
+    validate_economy_command_for_selection(snapshot, command, professions, vendor_purchase_source)
 }
 
 fn validate_battleground_command(
@@ -856,14 +888,19 @@ fn validate_economy_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Result<(), ValidationOutcome> {
-    validate_economy_command_for_selection(snapshot, command, &Default::default(), false)
+    validate_economy_command_for_selection(
+        snapshot,
+        command,
+        &Default::default(),
+        VendorPurchaseSource::Maintenance,
+    )
 }
 
 fn validate_economy_command_for_selection(
     snapshot: &Snapshot,
     command: &GameplayCommand,
     professions: &ProfessionTrainingSelection,
-    craft_material: bool,
+    vendor_purchase_source: VendorPurchaseSource,
 ) -> Result<(), ValidationOutcome> {
     match command {
         GameplayCommand::SetAmmo { item } => {
@@ -1079,7 +1116,7 @@ fn validate_economy_command_for_selection(
                     })
                     && u64::from(offer.price_copper)
                         .saturating_mul(u64::from(*count))
-                        .saturating_add(MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
+                        .saturating_add(vendor_purchase_source.copper_reserve())
                         <= snapshot.state.inventory.money
             });
             let metadata = snapshot.state.inventory.item_metadata.get(item);
@@ -1148,9 +1185,17 @@ fn validate_economy_command_for_selection(
                         wow_infra::world_knowledge::VendorKind::Sell,
                     )
             });
+            let needs_maintenance_category =
+                vendor_purchase_source == VendorPurchaseSource::Maintenance;
             if !valid
-                || (!craft_material && !poison && !recovery_supply && !ranged_ammo && !vendor_gear)
-                || (!craft_material && poison && snapshot.state.capabilities.class_id != Some(4))
+                || (needs_maintenance_category
+                    && !poison
+                    && !recovery_supply
+                    && !ranged_ammo
+                    && !vendor_gear)
+                || (needs_maintenance_category
+                    && poison
+                    && snapshot.state.capabilities.class_id != Some(4))
                 || !trusted_seller
             {
                 return Err(reject(

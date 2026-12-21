@@ -117,9 +117,11 @@ impl VendorEvidence {
                     || cost > guard
                     || offer.extended_cost != 0
                     || offer.stock.is_some_and(|stock| stock < units)
-                    || inv.money < cost.saturating_add(MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
                 {
                     return Err("vendor_price_stock_or_budget_mismatch");
+                }
+                if inv.money < cost {
+                    return Err("vendor_insufficient_copper");
                 }
                 (
                     GameplayCommand::VendorBuy {
