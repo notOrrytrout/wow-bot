@@ -439,6 +439,25 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
                     && matches!(op, "explain" | "continuity" | "reconciliation"))
                     || (stream == "navigation"
                         && match op {
+                            "interruptions" => matches!(
+                                event,
+                                "movement_stop_requested"
+                                    | "movement_progress_stalled"
+                                    | "movement_recovery"
+                                    | "movement_route_rejected"
+                                    | "movement_step_rejected"
+                                    | "movement_route_discarded_stale"
+                            ),
+                            "terrain" => {
+                                matches!(event, "movement_step_selected" | "movement_step_rejected")
+                            }
+                            "turns" => {
+                                matches!(event, "movement_step_selected" | "movement_turn_selected")
+                            }
+                            "transitions" => matches!(
+                                event,
+                                "movement_step_selected" | "movement_route_installed"
+                            ),
                             "stalls" => {
                                 matches!(event, "movement_progress_stalled" | "movement_recovery")
                             }
@@ -464,7 +483,8 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
                             }
                             _ => matches!(
                                 event,
-                                "movement_lifecycle"
+                                "movement_stop_requested"
+                                    | "movement_lifecycle"
                                     | "movement_arrived"
                                     | "movement_progress_stalled"
                                     | "movement_recovery"
@@ -534,6 +554,7 @@ pub fn operational_evidence(
     quality: Value,
 ) -> Value {
     let data = match (group, op) {
+        ("movement", "quality" | "transitions" | "turns" | "terrain" | "interruptions") => crate::movement_quality::report(rows,op),
         ("facing", "summary") => crate::performance::read(rows, "actions"),
         ("scheduler", "latency") => {
             let mut groups = BTreeMap::<&str, Vec<u64>>::new();

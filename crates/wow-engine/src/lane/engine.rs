@@ -5668,6 +5668,26 @@ impl LaneEngine {
     }
 
     async fn queue_search_movement(&mut self, destination: Vec3, work: QuestWorkRuntime) {
+        // A repeated policy decision must not cancel the planner, restart the
+        // initial turn, or extend the original route's time budget.
+        if let Some(active) = &self.pending_movement
+            && active.purpose == MovementPurpose::SearchArea
+            && active.work.id == work.id
+            && active.work.key == work.key
+            && active.runtime.epoch == self.state.movement_epoch
+            && active.resume_origin == PlanOrigin::SystemPolicy
+            && active.resume.is_none()
+            && active.resume_pending.is_none()
+            && active.acceptable_range == QUEST_SEARCH_ARRIVAL_RANGE
+            && active.destination_map_known
+            && self
+                .active_mover_position()
+                .is_some_and(|p| p.map == active.destination.map)
+            && active.destination.point == destination
+        {
+            return;
+        }
+
         if let Some(pending) = self.pending_travel_preparation {
             if pending.destination != self.local_world_position(destination)
                 || pending.work_id != work.id
@@ -6371,7 +6391,7 @@ impl LaneEngine {
         );
         if movement_failure == Some(MovementFailure::TimedOut) {
             tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, key=?movement.work.key, ?locomotion, remaining=distance, "movement operation timed out");
-            self.stop_owned_movement(movement.purpose).await;
+            self.stop_owned_movement(&movement, "timeout").await;
             self.release_failed_route(&movement);
             self.waiting(format!(
                 "movement for {:?} timed out; waiting for authoritative state before retry",
@@ -6398,7 +6418,7 @@ impl LaneEngine {
                     "reason": reason,
                 }),
             );
-            self.stop_owned_movement(movement.purpose).await;
+            self.stop_owned_movement(&movement, reason).await;
             self.release_failed_route(&movement);
             self.waiting(format!(
                 "movement for {:?} stalled; scheduler will re-ground before retry",
@@ -6443,7 +6463,7 @@ impl LaneEngine {
             }
             self.diagnostic(DiagnosticStream::Navigation,"movement_arrived",serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"remaining":distance,"position":player,"destination":movement.destination}));
             self.record_search_arrival(&movement);
-            self.stop_owned_movement(movement.purpose).await;
+            self.stop_owned_movement(&movement, "arrival").await;
             // Keep the quest focus after reaching a search point. Reaching a
             // hint is not a reason to abandon that quest: the next scheduler
             // pass must continue searching this objective until it finds a
@@ -6562,7 +6582,7 @@ impl LaneEngine {
                                         "destination": destination,
                                     }),
                                 );
-                                self.stop_owned_movement(movement.purpose).await;
+                                self.stop_owned_movement(&movement, "route_risk").await;
                                 self.release_failed_route(&movement);
                                 return true;
                             }
@@ -6573,7 +6593,7 @@ impl LaneEngine {
                                     plan.points(),
                                 )
                             {
-                                self.stop_owned_movement(movement.purpose).await;
+                                self.stop_owned_movement(&movement, reason).await;
                                 self.complete_local_candidate(&movement, Some(reason));
                                 self.waiting("bounded quest exploration rejected a route".into());
                                 return true;
@@ -6595,7 +6615,8 @@ impl LaneEngine {
                             if field_move
                                 && (!cost.is_finite() || cost > QUEST_EMPTY_FIELD_ROUTE_LIMIT)
                             {
-                                self.stop_owned_movement(movement.purpose).await;
+                                self.stop_owned_movement(&movement, "field_route_cost")
+                                    .await;
                                 self.release_failed_route(&movement);
                                 self.waiting(
                                     "quest field route exceeded its local travel limit".into(),
@@ -6668,7 +6689,8 @@ impl LaneEngine {
                                 }),
                             );
                             if movement.purpose == MovementPurpose::TacticalReposition {
-                                self.stop_owned_movement(movement.purpose).await;
+                                self.stop_owned_movement(&movement, "tactical_route_failed")
+                                    .await;
                                 self.release_failed_route(&movement);
                                 return true;
                             }
@@ -6683,7 +6705,8 @@ impl LaneEngine {
                                         ..movement.destination
                                     });
                                 }
-                                self.stop_owned_movement(movement.purpose).await;
+                                self.stop_owned_movement(&movement, "escape_route_failed")
+                                    .await;
                                 self.release_failed_route(&movement);
                                 self.waiting("no safe escape route among available exits".into());
                                 return true;
@@ -7010,7 +7033,7 @@ impl LaneEngine {
                             "to": step.next,
                         }),
                     );
-                    self.stop_owned_movement(movement.purpose).await;
+                    self.stop_owned_movement(&movement, "step_risk").await;
                     self.release_failed_route(&movement);
                     return true;
                 }
@@ -7047,6 +7070,8 @@ impl LaneEngine {
                         "maximum_step": maximum_step,
                         "purpose": format!("{:?}", movement.purpose),
                         "step_remaining": step.remaining,
+                        "route_z": step.ground_heights.map(|h| h.0),
+                        "contact_z": step.ground_heights.map(|h| h.1),
                         "from": {
                             "x": player.point.x,
                             "y": player.point.y,
@@ -7100,14 +7125,16 @@ impl LaneEngine {
                 }
                 if genuine_path_failure && movement.purpose == MovementPurpose::LocalExploration {
                     self.complete_local_candidate(&movement, Some(navigation_reason(&error)));
-                    self.stop_owned_movement(movement.purpose).await;
+                    self.stop_owned_movement(&movement, navigation_reason(&error))
+                        .await;
                     return true;
                 }
                 if genuine_path_failure
                     && movement.purpose == MovementPurpose::Escape
                     && movement.route_failures >= 3
                 {
-                    self.stop_owned_movement(movement.purpose).await;
+                    self.stop_owned_movement(&movement, navigation_reason(&error))
+                        .await;
                     self.release_failed_route(&movement);
                     return true;
                 }
@@ -7115,7 +7142,8 @@ impl LaneEngine {
                     && movement.purpose == MovementPurpose::FrostmaneExploration
                     && movement.route_failures >= 3
                 {
-                    self.stop_owned_movement(movement.purpose).await;
+                    self.stop_owned_movement(&movement, navigation_reason(&error))
+                        .await;
                     self.release_failed_route(&movement);
                     return true;
                 }
@@ -7129,7 +7157,8 @@ impl LaneEngine {
                     } else {
                         tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, key=?movement.work.key, x=movement.destination.point.x, y=movement.destination.point.y, attempt=movement.route_failures, reason=?error, "search destination path failed after three step attempts; trying another destination");
                     }
-                    self.stop_owned_movement(movement.purpose).await;
+                    self.stop_owned_movement(&movement, navigation_reason(&error))
+                        .await;
                     self.clear_quest_search_focus(movement.work.id);
                     return true;
                 }
@@ -7153,7 +7182,7 @@ impl LaneEngine {
             && let Some(reason) = self.local_exploration_route_rejection(origin, player, &[next])
         {
             self.complete_local_candidate(&movement, Some(reason));
-            self.stop_owned_movement(movement.purpose).await;
+            self.stop_owned_movement(&movement, reason).await;
             return true;
         }
         if !movement.lifecycle.selected {
@@ -7232,7 +7261,8 @@ impl LaneEngine {
             serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,
                 "reason":"attack_approach_without_step","outcome":"target_deferred"}),
         );
-        self.stop_owned_movement(movement.purpose).await;
+        self.stop_owned_movement(&movement, "attack_approach_without_step")
+            .await;
         self.release_failed_route(&movement);
         self.waiting("attack approach produced no step after replanning; target deferred".into());
         true
@@ -7248,7 +7278,7 @@ impl LaneEngine {
             "quest_turn_in_alternate_blocked",
             serde_json::json!({"movement_id":movement.runtime.id.0,"destination":movement.destination,"reason":reason}),
         );
-        self.stop_owned_movement(movement.purpose).await;
+        self.stop_owned_movement(movement, reason).await;
         self.release_failed_route(movement);
         self.waiting(
             "quest turn-in detour has no clear grounded route around observed hostiles".into(),
@@ -7276,13 +7306,18 @@ impl LaneEngine {
         // Do not send a stop command to a passenger still attached to a transport.
         if movement.transport.is_some() && self.state.authoritative.transport.attached != Some(true)
         {
-            self.stop_owned_movement(movement.purpose).await;
+            self.stop_owned_movement(movement, "transport_abandoned")
+                .await;
         }
         self.waiting(reason);
         true
     }
 
-    async fn stop_owned_movement(&mut self, purpose: MovementPurpose) {
+    async fn stop_owned_movement(&mut self, movement: &PendingMovement, reason: &str) {
+        let purpose = movement.purpose;
+        self.diagnostic(DiagnosticStream::Navigation, "movement_stop_requested", serde_json::json!({
+            "movement_id": movement.runtime.id.0, "reason": reason, "purpose": format!("{purpose:?}")
+        }));
         if purpose.recovery() {
             let _ = self.propose_recovery(GameplayCommand::StopMovement).await;
         } else {
@@ -14773,6 +14808,36 @@ mod tests {
         assert_eq!(rows[1]["became_complete"], true);
         assert_eq!(rows[2]["record_type"], "quest_reward_confirmed");
         assert_eq!(rows[2]["quest"], 380);
+    }
+
+    #[tokio::test]
+    async fn repeated_search_preserves_route_until_destination_or_work_changes() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(WorldPosition {
+            map: 1,
+            ..Default::default()
+        });
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let mut work = QuestWorkRuntime {
+            id: QuestWorkId(7),
+            key: QuestWorkKey::AcquireQuest { quest: None },
+        };
+        let first = Vec3::new(10.0, 2.0, 3.0);
+        let second = Vec3::new(10.0, 3.0, 3.0);
+        engine.queue_search_movement(first, work.clone()).await;
+        let id = engine.pending_movement.as_ref().unwrap().runtime.id;
+        engine.queue_search_movement(first, work.clone()).await;
+        assert_eq!(engine.pending_movement.as_ref().unwrap().runtime.id, id);
+        engine.queue_search_movement(second, work.clone()).await;
+        let replacement = engine.pending_movement.as_ref().unwrap().runtime.id;
+        assert_ne!(replacement, id);
+        work.id = QuestWorkId(8);
+        engine.queue_search_movement(second, work).await;
+        assert_ne!(
+            engine.pending_movement.as_ref().unwrap().runtime.id,
+            replacement
+        );
     }
 
     #[tokio::test]

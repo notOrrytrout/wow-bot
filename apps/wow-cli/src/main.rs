@@ -16,6 +16,7 @@ mod action_preview;
 mod diagnosis;
 mod events;
 mod live_action;
+mod movement_quality;
 mod performance;
 mod quest_intelligence;
 mod replay;
@@ -33,7 +34,7 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "movement",
-        "progress history stuck explain continuity reconciliation stalls",
+        "progress history stuck explain continuity reconciliation stalls quality transitions turns terrain interruptions",
     ),
     ("watchdog", "status history"),
     ("facing", "summary history explain"),
@@ -509,7 +510,15 @@ fn execute(m: &ArgMatches) -> Result<()> {
             )
             | (
                 "movement",
-                "explain" | "continuity" | "reconciliation" | "stalls"
+                "explain"
+                    | "continuity"
+                    | "reconciliation"
+                    | "stalls"
+                    | "quality"
+                    | "transitions"
+                    | "turns"
+                    | "terrain"
+                    | "interruptions"
             )
     );
     let evidence_id = if matches!(

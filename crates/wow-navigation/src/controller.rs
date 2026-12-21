@@ -69,6 +69,8 @@ impl LocomotionMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovementStep {
     pub next: Vec3,
+    /// Route surface and contact height before distance limiting.
+    pub ground_heights: Option<(f32, f32)>,
     pub remaining: f32,
 }
 
@@ -727,6 +729,7 @@ impl MovementController {
             self.record_ground_contact_discontinuity(current, probe, height);
             return Err(NavigationError::FloorDiscontinuity);
         }
+        step.ground_heights = Some((probe.z, height));
         step.next.z = height;
         step.next = current.point.step_towards(step.next, self.maximum_step);
         Ok(())
@@ -1078,6 +1081,7 @@ pub fn next_step_with_3d_arrival(
         },
     );
     Ok(Some(MovementStep {
+        ground_heights: None,
         next,
         remaining: distance as f32,
     }))
