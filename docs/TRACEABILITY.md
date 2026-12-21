@@ -45,7 +45,7 @@ Statuses are conservative. This is the initial capability inventory, not a claim
 
 ### Open acceptance questions
 
-- [Economy and inventory](../openspec/specs/economy-inventory/spec.md) calls for the strongest eligible upgrade. Current policy ranks a usable main-hand weapon ahead of higher-scoring armor for an unarmed warrior. Confirm this exception in a specification review. The implementation also uses a strict greater-than threshold. Test the exact 1% boundary against the baseline wording.
+- [Economy and inventory](../openspec/specs/economy-inventory/spec.md) calls for the strongest eligible upgrade. Current policy ranks a usable main-hand weapon ahead of higher-scoring armor for an unarmed warrior. Confirm this exception in a specification review. The [offline reliability audit](OFFLINE_RELIABILITY_AUDIT_2026-12-21.md#confirmed-findings-and-implemented-changes) verifies the exact 1% boundary for backpack equipment.
 - [State authority](../openspec/specs/state-authority/spec.md) requires observed state. Verify a fresh character's initial skills and slot 15 against the server. The synthetic item 49778 fixture cannot establish why the original character lacked a usable sword.
 - [Questing](../openspec/specs/questing/spec.md) requires live evidence for interactions. Verify that a checked hub is skipped during the session and a new offer produces a journal entry. Do not count arrival as quest credit.
 

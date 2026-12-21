@@ -31,7 +31,7 @@ When the empty-journal fallback is allowed, the worker can look for a nearby gro
 
 1. [Static hints](../crates/wow-policy/src/questing/static_hints.rs) search the same map within 800 yards. A candidate must be more than 75 yards away and have at least three distinct creature giver entries within 75 yards of it.
 2. The [lane engine](../crates/wow-engine/src/lane/engine.rs) checks movement permission and the current movement state. A qualifying combat encounter can interrupt travel. The worker can then resume the same goal.
-3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. After a hub search ends, the worker waits at least 60 seconds before another hub attempt. Session reset clears the list.
+3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. After a hub search ends, the worker waits at least 60 seconds before another hub attempt. Mission replacement and death clear the current approach, not the checked-hub list or cooldown. A session reset clears both.
 
 A cluster is a search hint. Arrival does not establish that an NPC offers an eligible quest. Check [quest evidence](WOWCTL.md) for a live offer and a matching journal change. These rules do not establish quest-chain prerequisites or generic exploration credit.
 

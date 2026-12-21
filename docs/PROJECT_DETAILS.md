@@ -34,7 +34,7 @@ Keep rules that apply across policies in the state types that own the data. `Ent
 | Select | [Maintenance](../crates/wow-policy/src/maintenance/mod.rs) | Check backpack upgrades before spending. Within each source, a warrior with an empty main hand prioritizes an eligible main-hand weapon. Bag expansion retains precedence. |
 | Validate and observe | [Action validation](../crates/wow-engine/src/action/validation.rs) and [lane engine](../crates/wow-engine/src/lane/engine.rs) | Recheck the action against current state. Compare the selected item with the later slot observation. |
 
-Maintenance uses a 1% comparison threshold for backpack gear and 5% for vendor gear. The [spending and retry rules](WOWCTL.md#equipment-and-unarmed-warrior-recovery) apply separately. These choices do not grant skills or start a trip to a weapon trainer. A warrior with no usable weapon can remain unarmed.
+Maintenance requires at least a 1% improvement for backpack gear and at least 5% for vendor gear. Exactly meeting either threshold qualifies, provided the score increases. The [spending and retry rules](WOWCTL.md#equipment-and-unarmed-warrior-recovery) apply separately. These choices do not grant skills or start a trip to a weapon trainer. A warrior with no usable weapon can remain unarmed.
 
 ## Quest discovery
 
