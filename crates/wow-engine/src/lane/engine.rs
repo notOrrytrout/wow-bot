@@ -1115,6 +1115,17 @@ impl LaneEngine {
                 })
                 .collect::<Vec<_>>()
         });
+        let mut survival = self.safety.status();
+        survival["player_recovery"] = json!({
+            "active": self.active_player_recovery.is_some(),
+            "kind": self.active_player_recovery.as_ref().map(|recovery| match recovery.selection.kind {
+                wow_policy::maintenance::PlayerRecoveryKind::Food => "food",
+                wow_policy::maintenance::PlayerRecoveryKind::Drink => "drink",
+            }),
+            "remaining_ms": self.active_player_recovery.as_ref().map(|recovery| {
+                recovery.deadline.saturating_duration_since(now).as_millis()
+            }),
+        });
         logger.snapshot(self.state.lane,json!({
             "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
             "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
@@ -1144,7 +1155,7 @@ impl LaneEngine {
                 "buffs":id.map(|i|state.auras.spells(i).into_iter().take(COLLECTION_LIMIT).collect::<Vec<_>>()),
                 "collection_limit":COLLECTION_LIMIT},
             "death":self.death_status(),
-            "survival":self.safety.status(),
+            "survival":survival,
             "memory":{
                 "scope":"session",
                 "reconnect_scope":"same_worker_same_character",
@@ -2285,11 +2296,7 @@ impl LaneEngine {
         self.next_standalone_group_heal = None;
         self.reset_battleground_timers();
         self.last_quest_step = None;
-        self.pending_giver_interaction = None;
-        self.pending_accept = None;
-        self.follow_up = None;
-        self.pending_turn_in = None;
-        self.reward_metadata_waiting = None;
+        self.clear_pending_quest_interactions();
         self.cancel_route_job();
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "mission_replaced");
@@ -2323,23 +2330,22 @@ impl LaneEngine {
 
     async fn tick_mission(&mut self) -> bool {
         self.expire_bot_loot(Instant::now());
-        self.update_debug_action();
-        if self.pending_debug.is_some() {
-            return true;
-        }
         if !self.state.runnable() {
+            self.finish_debug_action("cancelled", "paused");
             self.finish_pending_facing("cancelled", "paused");
             self.pending_dismount = None;
             self.waiting(format!("lane paused by {:?}", self.state.pause));
             return true;
         }
         if self.state.activation != ActivationStage::Act {
+            self.finish_debug_action("cancelled", "activation_changed");
             self.finish_pending_facing("cancelled", "activation_changed");
             self.pending_dismount = None;
             self.waiting(format!("activation stage is {:?}", self.state.activation));
             return true;
         }
         if !self.state.authoritative.session.in_world {
+            self.finish_debug_action("cancelled", "session_not_in_world");
             self.finish_pending_facing("cancelled", "session_not_in_world");
             self.pending_dismount = None;
             self.waiting("configured world session is not yet authoritative".to_owned());
@@ -2378,7 +2384,12 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
+            self.debug_vendor_quote = None;
+            self.finish_debug_action("cancelled", "death_recovery");
             self.finish_pending_facing("cancelled", "death_recovery");
+            self.clear_pending_quest_interactions();
+            self.pending_quest_action = None;
+            self.post_combat_loot = None;
             self.fishing = Default::default();
             self.pending_dismount = None;
             self.active_player_recovery = None;
@@ -2386,6 +2397,25 @@ impl LaneEngine {
         }
         self.corpse_reclaim_attempts = 0;
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        // An optional debug wait may not keep ownership of a lane already
+        // facing a directly observed threat, even without a fresh threat wake.
+        if self.pending_debug.is_some()
+            && life_status == PlayerLifeStatus::Alive
+            && let Some(player) = snapshot.state.session.character_guid.map(EntityId)
+            && let Some(attacker) = wow_policy::combat::engagement::survival_attacker(&snapshot)
+            && snapshot
+                .state
+                .entities
+                .0
+                .get(&attacker)
+                .is_some_and(|enemy| enemy.target == Some(player))
+        {
+            self.finish_debug_action("cancelled", "urgent_combat_takeover");
+        }
+        self.update_debug_action();
+        if self.pending_debug.is_some() {
+            return true;
+        }
         if self.fishing.waiting_for_bobber()
             && (wow_policy::gathering::fishing::stationary_angling_player(&snapshot).is_none()
                 || !wow_policy::combat::engagement::attackers(&snapshot).is_empty())
@@ -3767,8 +3797,6 @@ impl LaneEngine {
             return true;
         }
         self.last_recovery_action = Some(now);
-        self.pending_quest_action = None;
-        self.post_combat_loot = None;
         if self
             .pending_movement
             .as_ref()
@@ -10195,20 +10223,26 @@ impl LaneEngine {
         }
     }
 
+    fn clear_pending_quest_interactions(&mut self) {
+        self.pending_accept = None;
+        self.pending_giver_interaction = None;
+        self.pending_quest_transport = None;
+        self.follow_up = None;
+        self.pending_turn_in = None;
+        self.reward_metadata_waiting = None;
+    }
+
     fn reset_session_work(&mut self) {
+        self.finish_debug_action("cancelled", "session_work_reset");
+        self.debug_vendor_quote = None;
         self.fishing = Default::default();
         self.gather_dispatched_until = None;
         self.attempted_skinning.clear();
         self.group_pull_delay = None;
         self.next_standalone_group_heal = None;
         self.last_quest_step = None;
-        self.pending_accept = None;
-        self.pending_giver_interaction = None;
-        self.pending_quest_transport = None;
+        self.clear_pending_quest_interactions();
         self.giver_retry_after.clear();
-        self.follow_up = None;
-        self.pending_turn_in = None;
-        self.reward_metadata_waiting = None;
         self.last_turn_in_search_query = None;
         self.turn_in_search_failures.clear();
         self.opportunistic_turn_in_after.clear();
@@ -13299,6 +13333,98 @@ mod tests {
             StateRevision(3),
         );
         assert!(engine.pending_movement.as_ref().unwrap().last_progress_at > stalled_since);
+    }
+
+    #[tokio::test]
+    async fn movement_ack_and_inactive_player_pose_do_not_confirm_active_mover_arrival() {
+        let start = WorldPosition {
+            map: 1,
+            point: Vec3::new(1.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        let destination = WorldPosition {
+            point: Vec3::new(21.0, 0.0, 0.0),
+            ..start
+        };
+        let mover = EntityId(7);
+        let (mut engine, mut out) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::ControlledMover {
+                        mover: Some(mover),
+                        position: Some(start),
+                        flags: 0,
+                    }
+                ))
+                .await
+        );
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 380,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            1.0,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let initial_revision = engine.pending_movement.as_ref().unwrap().progress_revision;
+        assert!(initial_revision.is_some());
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: ActionId(1),
+                    accepted: true,
+                })
+                .await
+        );
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().progress_revision,
+            initial_revision
+        );
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::PlayerPosition {
+                        position: destination,
+                        moving: false,
+                        flags: 0,
+                        client_time: 5,
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.active_mover_position(), Some(start));
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().progress_revision,
+            initial_revision
+        );
+        assert!(out.try_recv().is_err());
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::ControlledMover {
+                        mover: Some(mover),
+                        position: Some(destination),
+                        flags: 0,
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.active_mover_position(), Some(destination));
+        assert!(engine.pending_movement.as_ref().unwrap().progress_revision > initial_revision);
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().progress_source,
+            Some("controlled_mover")
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
     }
 
     #[tokio::test]
@@ -18475,6 +18601,54 @@ mod tests {
         };
         assert_eq!(validated.command(), &GameplayCommand::Attack(EntityId(9)));
         assert_eq!(validated.origin(), PlanOrigin::Llm);
+    }
+
+    #[tokio::test]
+    async fn death_discards_quest_attempts_but_preserves_authoritative_progress() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition {
+            map: 1,
+            ..Default::default()
+        });
+        state.entities.0.insert(
+            EntityId(1),
+            wow_state::entities::EntityState {
+                id: EntityId(1),
+                health: Some((0, 100)),
+                ..Default::default()
+            },
+        );
+        state.quests.active.insert(
+            380,
+            wow_state::quests::QuestProgress {
+                objectives: vec![8, 2],
+                complete: false,
+            },
+        );
+        let (mut engine, mut out) = test_engine(Mission::quest(MissionId(9)), state);
+        let now = Instant::now();
+        let giver = EntityId(7);
+        engine.pending_quest_action = Some(PendingQuestAction::CorpseLoot {
+            target: EntityId(4),
+            baseline_generation: 0,
+            started: now,
+        });
+        engine.post_combat_loot = Some((EntityId(4), now, None));
+        engine.pending_accept = Some((3901, giver, now));
+        engine.pending_giver_interaction = Some((giver, now));
+
+        assert!(engine.tick_mission().await);
+        assert!(engine.pending_quest_action.is_none() && engine.post_combat_loot.is_none());
+        assert!(engine.pending_accept.is_none() && engine.pending_giver_interaction.is_none());
+        assert_eq!(engine.state.mission.id, MissionId(9));
+        assert_eq!(
+            engine.state.authoritative.quests.active[&380].objectives,
+            [8, 2]
+        );
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::ReleaseSpirit));
     }
 
     #[tokio::test]

@@ -175,6 +175,7 @@ pub(super) struct Safety {
     death_risks: DeathRisks,
     caster_engagement: CasterEngagement,
     mode: &'static str,
+    last_assessed: Option<Instant>,
     last_event: Option<(&'static str, Option<EntityId>, usize, usize)>,
 }
 
@@ -279,6 +280,7 @@ impl Safety {
             PlayerLifeStatus::Dead | PlayerLifeStatus::Ghost => {
                 if !previous.is_some_and(PlayerLifeStatus::requires_recovery) {
                     self.encounter = Encounter::default();
+                    self.last_assessed = None;
                     self.escape_failures = EscapeFailures::default();
                     self.escape_pet_recall = EscapePetRecall::default();
                     self.caster_engagement = CasterEngagement::default();
@@ -349,6 +351,10 @@ impl Safety {
         let mut data = json!(self.encounter);
         data["mode"] = json!(self.mode);
         let now = Instant::now();
+        data["assessment_age_ms"] = json!(
+            self.last_assessed
+                .map(|at| now.saturating_duration_since(at).as_millis())
+        );
         data["failed_escape_exits"] = json!(
             self.escape_failures
                 .0
@@ -702,7 +708,11 @@ impl LaneEngine {
             // No escape step is available this tick, but the player is still
             // under direct pressure. Let normal defense act while the route cools.
             "defend_escape_cooldown"
-        } else if target.is_some() && (escaping || encounter.decision == "flee" || protected) {
+        } else if target.is_some()
+            && (encounter.decision == "flee"
+                || protected
+                || (escaping && !encounter.can_end_escape_with_attackers(snapshot)))
+        {
             "flee"
         } else {
             encounter.decision
@@ -722,6 +732,7 @@ impl LaneEngine {
         let keep_tactical = tactical && self.tactical_still_viable(snapshot, &encounter, now);
         self.safety.encounter = encounter;
         self.safety.mode = mode;
+        self.safety.last_assessed = Some(now);
         if self.safety.last_event != Some(event) {
             self.safety.last_event = Some(event);
             self.diagnostic(
@@ -798,6 +809,135 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn active_escape_reassesses_new_opponents_and_yields_once_danger_clears() {
+        use wow_state::entities::{EntityKind, EntityState};
+
+        let player = EntityId(1);
+        let start = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let enemy = |id, x| EntityState {
+            id: EntityId(id),
+            kind: EntityKind::Unit,
+            hostile: true,
+            target: Some(player),
+            unit_flags: Some(0x0008_0000),
+            health: Some((100, 100)),
+            level: Some(10),
+            position: Some(WorldPosition {
+                point: Vec3::new(x, 0., 0.),
+                ..start
+            }),
+            ..Default::default()
+        };
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.session.in_world = true;
+        authoritative.session.character_guid = Some(player.0);
+        authoritative.position.player = Some(start);
+        authoritative.capabilities.class_id = Some(3);
+        authoritative.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(start),
+                health: Some((100, 100)),
+                level: Some(10),
+                power_type: Some(0),
+                power: Some((90, 100)),
+                ..Default::default()
+            },
+        );
+        authoritative.entities.0.insert(EntityId(9), enemy(9, 5.));
+        let (_, rx) = mpsc::channel(1);
+        let (tx, mut output) = mpsc::channel(8);
+        let mut engine = LaneEngine::new(
+            LaneState {
+                lane: LaneId(1),
+                worker: WorkerGeneration(1),
+                ownership: OwnershipGeneration::ZERO,
+                movement_epoch: MovementEpoch::ZERO,
+                mission: Mission::quest(MissionId(1)),
+                mission_revision: MissionRevision::ZERO,
+                permission_revision: PermissionRevision::ZERO,
+                pause: PauseReasons::empty(),
+                activation: ActivationStage::Act,
+                authoritative,
+                activity: crate::activity::ActivityArbiter::default(),
+            },
+            rx,
+            tx,
+        );
+        let destination = WorldPosition {
+            point: Vec3::new(-15., 0., 0.),
+            ..start
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::Recovery,
+            work,
+            MovementPurpose::Escape,
+        );
+        // Missing resource evidence must not drop an existing escape lease.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .power = None;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_safety(&snapshot).await);
+        assert!(engine.pending_movement.is_some());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .power = Some((90, 100));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(EntityId(10), enemy(10, 8.));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_safety(&snapshot).await);
+        assert_eq!(engine.safety.encounter.attackers.len(), 2);
+        assert!(engine.pending_movement.is_some());
+        // The second creature switches away. The remaining observed opponent
+        // warrants defense, not a continued retreat toward a now-stale goal.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(10))
+            .unwrap()
+            .target = Some(EntityId(99));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(!engine.tick_safety(&snapshot).await);
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.safety.encounter.attackers.len(), 1);
+        assert_eq!(engine.safety.encounter.decision, "continue");
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::StopMovement)
+        );
+    }
+
     #[test]
     fn caster_reposition_attempt_is_not_rearmed_by_deadline_or_target_switch() {
         let now = Instant::now();

@@ -154,6 +154,36 @@ pub fn tactical_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> 
 }
 
 impl Encounter {
+    /// A fresh continue decision may release an owned escape only when the
+    /// values used to assess the remaining pressure were actually observed.
+    pub fn can_end_escape_with_attackers(&self, snapshot: &Snapshot) -> bool {
+        let state = &snapshot.state;
+        let player = state
+            .session
+            .character_guid
+            .map(EntityId)
+            .and_then(|id| state.entities.0.get(&id));
+        self.decision == "continue"
+            && !self.attackers.is_empty()
+            && self.health.is_some()
+            && player.is_some_and(|player| {
+                player.level.is_some_and(|level| level > 0)
+                    && match player.power_type {
+                        Some(0) => self.mana.is_some(),
+                        Some(_) => true,
+                        None => false,
+                    }
+            })
+            && self.attackers.iter().all(|attacker| {
+                attacker.position.is_some()
+                    && state
+                        .entities
+                        .0
+                        .get(&attacker.id)
+                        .is_some_and(|enemy| enemy.level.is_some_and(|level| level > 0))
+            })
+    }
+
     /// Compare equal travel distances so a nearly finished escape does not
     /// continually restart just because the next endpoint is farther away.
     pub fn redirect(&self, from: Vec3, destination: Vec3) -> bool {

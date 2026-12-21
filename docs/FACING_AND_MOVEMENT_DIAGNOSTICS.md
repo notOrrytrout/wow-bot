@@ -44,3 +44,15 @@ nanoseconds per observation respectively (nine paired runs, one million
 iterations each). This measures the predicate plus counters, not the full
 game loop, diagnostic writes, or live CPU. No projected observation is
 written as a standalone diagnostic event.
+
+## Survival and Recovery baseline
+
+On the `8dd6a7c` baseline the offline scope is limited to verifying movement
+correctness: local geometry enforces the existing checks, and a synthetic
+worker replay distinguishes a transport acknowledgment, the inactive player
+pose, and a fresh active-mover observation. The acknowledgment and inactive
+pose cannot establish active-mover arrival. The worker can only validate the
+position samples available to it; the retained runs are not a continuous,
+independent authoritative server trajectory. No cause is attributed to the
+unresolved live server alert, and no movement timing, geometry validation,
+proxy, or protection settings were changed.

@@ -963,6 +963,52 @@ mod tests {
         (engine, output)
     }
 
+    #[tokio::test]
+    async fn confirmed_death_drops_optional_debug_but_respects_lane_pause() {
+        let (mut engine, mut output) = fixture(8, false);
+        engine.start_debug_action(request(70, DebugGameplayAction::CastSelf { spell: 7 }));
+        assert!(engine.pending_debug.is_some());
+        assert!(
+            output.try_recv().is_ok(),
+            "debug cast was queued while alive"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((0, 100));
+        engine.state.pause.insert(PauseReasons::OPERATOR);
+        engine.tick_mission().await;
+        assert!(engine.pending_debug.is_none());
+        assert!(
+            output.try_recv().is_err(),
+            "pause must suppress death actions"
+        );
+
+        // Exercise the unpaused case independently with a fresh in-flight
+        // request, rather than relying on the pause to have cleared it first.
+        let (mut engine, mut output) = fixture(8, false);
+        engine.start_debug_action(request(71, DebugGameplayAction::CastSelf { spell: 7 }));
+        assert!(engine.pending_debug.is_some());
+        assert!(output.try_recv().is_ok());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((0, 100));
+        engine.tick_mission().await;
+        assert!(engine.pending_debug.is_none());
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::ReleaseSpirit)
+        );
+    }
+
     fn request(id: u64, action: DebugGameplayAction) -> DebugGameplayRequest {
         DebugGameplayRequest {
             request_id: id,
