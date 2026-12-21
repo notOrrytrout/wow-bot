@@ -113,7 +113,7 @@ impl ActionValidator {
                             entity.entry,
                             wow_infra::world_knowledge::VendorKind::Sell,
                         )
-            }) || !wow_policy::economy::vendor::safe_gray_item_sales(snapshot)
+            }) || !wow_policy::economy::vendor::safe_bag_relief_sales(snapshot)
                 .iter()
                 .any(|candidate| {
                     candidate.guid == *item_guid
@@ -124,7 +124,7 @@ impl ActionValidator {
         {
             return reject(
                 "unsafe_gray_sale",
-                "automatic sales require a known vendor and unprotected gray backpack items",
+                "automatic sales require a known vendor and proven safe backpack items",
                 false,
             );
         }

@@ -138,6 +138,20 @@ If equivalent behavior is implemented twice, treat the path as incomplete until 
 When a live quest target is already grounded but out of range, `NeedsMovement` creates `ApproachGroundedTarget` work. The live-target takeover rule applies only to static `SearchArea` movement. The approach movement must continue until the interaction envelope is reached or another real fence/preemption occurs.
 
 
+## Quest discovery distance and full bags
+
+The offline quest-giver fixture checks that a visible NPC with confirmed quest
+status at 64 yards is approached, not interacted with remotely. The approach
+range is 80 yards; the nearby interaction and same-floor checks are unchanged.
+
+The full-bag fixtures verify that authoritative zero free slots can trigger
+cleanup before a loot error. A known usable bag goes into an empty bag slot
+first. If space is still needed, ordinary junk comes first, then confirmed
+class-incompatible, unenchanted common or uncommon gear. Active quest items,
+unknown items, rare gear, and items usable after leveling or training stay out
+of the latter sale category. No sale or inventory change is needed on a realm
+to run these tests.
+
 ## Quest loot regression
 For bot-owned loot tests, start `.log start` before `.bot on` so the action capture contains bot traffic. Verify one CMSG_LOOT opens the window, followed by CMSG_AUTOSTORE_LOOT_ITEM for returned slots and CMSG_LOOT_RELEASE, with no repeated CMSG_LOOT each scheduler tick.
 

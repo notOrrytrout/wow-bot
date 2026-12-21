@@ -379,6 +379,7 @@ const TURN_IN_SEARCH_RANGE: f32 = 5.0;
 const TURN_IN_SEARCH_RETRY_DISTANCE: f32 = 50.0;
 const QUEST_START_ARRIVAL_RANGE: f32 = 5.0;
 const QUEST_DISCOVERY_STATUS_RADIUS: f32 = 15.0;
+const QUEST_DISCOVERY_APPROACH_RADIUS: f32 = 80.0;
 const QUEST_DISCOVERY_SWEEP_RADIUS: f32 = 18.0;
 const QUEST_DISCOVERY_SWEEP_TIME: Duration = Duration::from_secs(30);
 
@@ -750,6 +751,7 @@ pub struct LaneEngine {
     loot_lifecycle: loot_lifecycle::LootLifecycle,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     bag_full_loot_targets: BTreeSet<EntityId>,
+    bag_relief_equip_pending: Option<Instant>,
     bag_relief_list_pending: Option<(EntityId, Instant)>,
     bag_relief_sale_pending: Option<(EntityId, u32, Instant, Option<u64>)>,
     bag_relief_rejected_sales: BTreeSet<EntityId>,
@@ -896,6 +898,7 @@ impl LaneEngine {
             loot_lifecycle: Default::default(),
             loot_retry_after: BTreeMap::new(),
             bag_full_loot_targets: BTreeSet::new(),
+            bag_relief_equip_pending: None,
             bag_relief_list_pending: None,
             bag_relief_sale_pending: None,
             bag_relief_rejected_sales: BTreeSet::new(),
@@ -1705,6 +1708,7 @@ impl LaneEngine {
                 if let ProtocolObservation::InventoryFreeSlots { count } = &o
                     && *count > 0
                 {
+                    self.bag_relief_equip_pending = None;
                     for target in std::mem::take(&mut self.bag_full_loot_targets) {
                         self.loot_retry_after.remove(&target);
                     }
@@ -2989,9 +2993,7 @@ impl LaneEngine {
         if let Some(result) = self.tick_safe_warlock_companion_recovery(&snapshot).await {
             return result;
         }
-        if !self.bag_full_loot_targets.is_empty()
-            && let Some(result) = self.tick_bag_relief(&snapshot).await
-        {
+        if let Some(result) = self.tick_bag_relief(&snapshot).await {
             return result;
         }
         if self.maintenance_eligible() {
@@ -3074,14 +3076,104 @@ impl LaneEngine {
             return None;
         }
         let shortfall = self.class_training_shortfall(snapshot)?;
-        self.tick_gray_vendor_sales(snapshot, Some(shortfall)).await
+        self.tick_vendor_sales(snapshot, Some(shortfall)).await
+    }
+
+    fn bag_relief_needed(&self) -> bool {
+        let inventory = &self.state.authoritative.inventory;
+        // Quest items and rewards can be blocked before any corpse loot error.
+        (inventory.free_slots_authoritative && inventory.free_slots == 0)
+            || !self.bag_full_loot_targets.is_empty()
+    }
+
+    async fn dispatch_maintenance_equip(
+        &mut self,
+        snapshot: &Snapshot,
+        item: u32,
+        item_guid: EntityId,
+        destination_slot: u8,
+        player: EntityId,
+        now: Instant,
+    ) -> bool {
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let delay = if destination_slot == 15 && wow_policy::gear::unarmed_warrior(&snapshot.state)
+        {
+            self.main_hand_recovery.delay(item)
+        } else {
+            Duration::from_secs(15)
+        };
+        self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "equipment_selected",
+                    serde_json::json!({"item":item,"slot":destination_slot,"retry_after_secs":delay.as_secs()}),
+                );
+        let status = format!("equip:{item}:{destination_slot}");
+        if self.last_maintenance_status.as_deref() != Some(&status) {
+            tracing::info!(lane=?self.state.lane, item, ?item_guid, destination_slot, "gear maintenance selected an inventory upgrade");
+            self.last_maintenance_status = Some(status);
+        }
+        self.maintenance_retry_after
+            .insert((item, player), now + delay);
+        self.propose_command(
+            GameplayCommand::EquipItem {
+                item_guid,
+                destination_slot,
+            },
+            false,
+        )
+        .await
     }
 
     async fn tick_bag_relief(&mut self, snapshot: &Snapshot) -> Option<bool> {
-        self.tick_gray_vendor_sales(snapshot, None).await
+        if !self.bag_relief_needed()
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::MAINTENANCE)
+            || snapshot.state.inventory.trade.open
+        {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(deadline) = self.bag_relief_equip_pending {
+            if now < deadline {
+                self.waiting("waiting for inventory space after equipping a bag".into());
+                return Some(true);
+            }
+            self.bag_relief_equip_pending = None;
+        }
+        if self.bag_relief_sale_pending.is_none()
+            && let Some(wow_policy::maintenance::MaintenanceDecision::EquipItem {
+                item,
+                item_guid,
+                destination_slot,
+                player,
+            }) = wow_policy::maintenance::empty_bag_slot_upgrade(
+                snapshot,
+                &self.maintenance_retry_after,
+                now,
+            )
+        {
+            let running = self
+                .dispatch_maintenance_equip(
+                    snapshot,
+                    item,
+                    item_guid,
+                    destination_slot,
+                    player,
+                    now,
+                )
+                .await;
+            if self.last_dispatch == DispatchOutcome::Sent {
+                self.bag_relief_equip_pending = Some(now + Duration::from_secs(3));
+            }
+            return Some(running);
+        }
+        self.tick_vendor_sales(snapshot, None).await
     }
 
-    async fn tick_gray_vendor_sales(
+    async fn tick_vendor_sales(
         &mut self,
         snapshot: &Snapshot,
         shortfall: Option<u64>,
@@ -3123,7 +3215,11 @@ impl LaneEngine {
                 }
             }
         }
-        let candidates = wow_policy::economy::vendor::safe_gray_item_sales(snapshot);
+        let candidates = if shortfall.is_none() {
+            wow_policy::economy::vendor::safe_bag_relief_sales(snapshot)
+        } else {
+            wow_policy::economy::vendor::safe_gray_item_sales(snapshot)
+        };
         let candidates = || {
             candidates
                 .iter()
@@ -3136,7 +3232,14 @@ impl LaneEngine {
         }) {
             return None;
         }
-        let candidate = candidates().next().copied();
+        let Some(candidate) = candidates().next().copied() else {
+            if shortfall.is_none() {
+                self.last_maintenance_status = Some("bag_relief_no_safe_items".into());
+            }
+            // An empty sale plan must not consume every quest tick or send us
+            // to a vendor that can't free a slot.
+            return None;
+        };
         let Some(position) = self
             .state
             .authoritative
@@ -3202,31 +3305,27 @@ impl LaneEngine {
                 return Some(true);
             }
 
-            if let Some(candidate) = candidate {
-                let count = shortfall.map_or(candidate.count, |shortfall| {
-                    shortfall
-                        .div_ceil(u64::from(candidate.unit_sell_price))
-                        .min(u64::from(candidate.count)) as u32
-                });
-                self.last_dispatch = DispatchOutcome::Rejected;
-                let sent = self
-                    .propose_command(
-                        GameplayCommand::VendorSell {
-                            vendor,
-                            item: candidate.item,
-                            item_guid: candidate.guid,
-                            count,
-                        },
-                        false,
-                    )
-                    .await;
-                if shortfall.is_some() && self.last_dispatch == DispatchOutcome::Rejected {
-                    self.class_training_funding = None;
-                }
-                return Some(sent);
+            let count = shortfall.map_or(candidate.count, |shortfall| {
+                shortfall
+                    .div_ceil(u64::from(candidate.unit_sell_price))
+                    .min(u64::from(candidate.count)) as u32
+            });
+            self.last_dispatch = DispatchOutcome::Rejected;
+            let sent = self
+                .propose_command(
+                    GameplayCommand::VendorSell {
+                        vendor,
+                        item: candidate.item,
+                        item_guid: candidate.guid,
+                        count,
+                    },
+                    false,
+                )
+                .await;
+            if shortfall.is_some() && self.last_dispatch == DispatchOutcome::Rejected {
+                self.class_training_funding = None;
             }
-            self.waiting("inventory is full; vendor visit found no safe gray items to sell".into());
-            return Some(true);
+            return Some(sent);
         }
 
         if position.point.distance(destination) <= 5.0 {
@@ -5234,37 +5333,17 @@ impl LaneEngine {
                 item_guid,
                 destination_slot,
                 player,
-            } => {
-                let delay = if destination_slot == 15
-                    && wow_policy::gear::unarmed_warrior(&snapshot.state)
-                {
-                    self.main_hand_recovery.delay(item)
-                } else {
-                    Duration::from_secs(15)
-                };
-                self.diagnostic(
-                    DiagnosticStream::Transition,
-                    "equipment_selected",
-                    serde_json::json!({"item":item,"slot":destination_slot,"retry_after_secs":delay.as_secs()}),
-                );
-                let status = format!("equip:{item}:{destination_slot}");
-                if self.last_maintenance_status.as_deref() != Some(&status) {
-                    tracing::info!(lane=?self.state.lane, item, ?item_guid, destination_slot, "gear maintenance selected an inventory upgrade");
-                    self.last_maintenance_status = Some(status);
-                }
-                self.maintenance_retry_after
-                    .insert((item, player), now + delay);
-                Some(
-                    self.propose_command(
-                        GameplayCommand::EquipItem {
-                            item_guid,
-                            destination_slot,
-                        },
-                        false,
-                    )
-                    .await,
+            } => Some(
+                self.dispatch_maintenance_equip(
+                    &snapshot,
+                    item,
+                    item_guid,
+                    destination_slot,
+                    player,
+                    now,
                 )
-            }
+                .await,
+            ),
             wow_policy::maintenance::MaintenanceDecision::UseItemInstance {
                 item,
                 item_guid,
@@ -8062,7 +8141,7 @@ impl LaneEngine {
 
         if self.state.mission.permissions.contains(PermissionSet::MOVE)
             && let Some((giver, _)) =
-                self.quest_discovery_giver_within(now, QUEST_START_HUB_SWEEP_RADIUS_YARDS)
+                self.quest_discovery_giver_within(now, QUEST_DISCOVERY_APPROACH_RADIUS)
             && let Some(destination) = self.state.authoritative.entities.0[&giver].position
         {
             let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
@@ -11070,7 +11149,7 @@ impl LaneEngine {
 
         if action_origin == PlanOrigin::SystemPolicy
             && let GameplayCommand::VendorSell { item, count, .. } = &original_command
-            && self.bag_full_loot_targets.is_empty()
+            && !self.bag_relief_needed()
         {
             // A deferred approach can finish after money, danger or quest priorities changed.
             let price = snapshot
@@ -11680,7 +11759,7 @@ impl LaneEngine {
         {
             let inventory = &self.state.authoritative.inventory;
             inventory.instances.get(item_guid).map(|instance| {
-                let expected_money = if self.bag_full_loot_targets.is_empty() {
+                let expected_money = if !self.bag_relief_needed() {
                     inventory.item_metadata.get(item).map(|metadata| {
                         inventory
                             .money
@@ -11941,6 +12020,7 @@ impl LaneEngine {
         self.credited_quest_targets.clear();
         self.loot_retry_after.clear();
         self.bag_full_loot_targets.clear();
+        self.bag_relief_equip_pending = None;
         self.bag_relief_list_pending = None;
         self.bag_relief_sale_pending = None;
         self.bag_relief_rejected_sales.clear();
@@ -14969,7 +15049,48 @@ mod tests {
             orientation: 0.0,
         });
         let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), authoritative);
-        engine.bag_full_loot_targets.insert(EntityId(702));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_bag_relief(&snapshot).await,
+            None,
+            "unknown free slots are not proof of full bags"
+        );
+        engine
+            .state
+            .authoritative
+            .inventory
+            .free_slots_authoritative = true;
+        assert!(
+            engine.bag_full_loot_targets.is_empty(),
+            "no loot rejection precedes this test"
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_bag_relief(&snapshot).await,
+            None,
+            "do not travel without safe junk"
+        );
+        use wow_state::inventory::{InventoryItemInstance, ItemTemplateMetadata};
+        let item_guid = EntityId(703);
+        engine.state.authoritative.inventory.instances.insert(
+            item_guid,
+            InventoryItemInstance {
+                item: 39,
+                guid: item_guid,
+                count: 1,
+                backpack_slot: 23,
+            },
+        );
+        engine.state.authoritative.inventory.item_metadata.insert(
+            39,
+            ItemTemplateMetadata {
+                name: "Recruit's Pants".into(),
+                item_class: 4,
+                quality: 0,
+                sell_price: 1,
+                ..Default::default()
+            },
+        );
 
         engine
             .state
@@ -14993,6 +15114,193 @@ mod tests {
             .expect("full-bag relief should queue travel to a vendor");
         assert_eq!(movement.destination.point, destination);
         assert_eq!(movement.destination.map, initial_spawn.1.map_id);
+    }
+
+    #[tokio::test]
+    async fn full_bag_vendor_relief_equips_a_bag_before_travel_or_sale() {
+        use wow_state::entities::{EntityKind, EntityState};
+        use wow_state::inventory::{InventoryItemInstance, ItemTemplateMetadata};
+        let player = EntityId(1);
+        let bag = EntityId(10);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                level: Some(8),
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.instances_authoritative = true;
+        state.inventory.free_slots_authoritative = true;
+        for (guid, item, metadata) in [
+            (
+                bag,
+                5571,
+                ItemTemplateMetadata {
+                    item_class: 1,
+                    inventory_type: 18,
+                    container_slots: 6,
+                    ..Default::default()
+                },
+            ),
+            (
+                EntityId(11),
+                39,
+                ItemTemplateMetadata {
+                    item_class: 4,
+                    sell_price: 1,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            state.inventory.instances.insert(
+                guid,
+                InventoryItemInstance {
+                    item,
+                    guid,
+                    count: 1,
+                    backpack_slot: 23 + (guid == EntityId(11)) as u8,
+                },
+            );
+            state.inventory.item_metadata.insert(item, metadata);
+        }
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if
+            action.command() == &GameplayCommand::EquipItem { item_guid: bag, destination_slot: 19 })
+        );
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "wait for bag confirmation before considering a sale"
+        );
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::InventoryFreeSlots { count: 6 },
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, None);
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn full_bag_vendor_relief_sells_without_a_loot_error_and_stops_when_space_opens() {
+        use wow_state::entities::{EntityKind, EntityState};
+        use wow_state::inventory::{InventoryItemInstance, ItemTemplateMetadata};
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let (entry, spawn) = catalog
+            .world()
+            .vendor_services
+            .iter()
+            .find_map(|service| {
+                service
+                    .can_sell
+                    .then(|| service.spawns.first())
+                    .flatten()
+                    .map(|spawn| (service.entry_id, spawn))
+            })
+            .unwrap();
+        let vendor = EntityId(20);
+        let item_guid = EntityId(21);
+        let position = WorldPosition {
+            map: spawn.map_id,
+            point: Vec3::new(spawn.x, spawn.y, spawn.z),
+            orientation: 0.0,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition {
+            point: Vec3::new(
+                spawn.x + crate::action::spatial::NPC_FRONT_STANDOFF,
+                spawn.y,
+                spawn.z,
+            ),
+            orientation: std::f32::consts::PI,
+            ..position
+        });
+        state.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            vendor,
+            EntityState {
+                id: vendor,
+                entry,
+                kind: EntityKind::Unit,
+                interactable: true,
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.inventory.instances_authoritative = true;
+        state.inventory.free_slots_authoritative = true;
+        state.inventory.vendor = Some(vendor);
+        state.inventory.instances.insert(
+            item_guid,
+            InventoryItemInstance {
+                item: 39,
+                guid: item_guid,
+                count: 1,
+                backpack_slot: 23,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            39,
+            ItemTemplateMetadata {
+                item_class: 4,
+                quality: 0,
+                sell_price: 1,
+                ..Default::default()
+            },
+        );
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        assert!(engine.bag_full_loot_targets.is_empty());
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if
+                action.command() == &GameplayCommand::VendorSell {
+                    vendor, item: 39, item_guid, count: 1,
+                }
+            )
+        );
+        assert!(
+            matches!(engine.bag_relief_sale_pending, Some((guid, 1, _, None)) if guid == item_guid)
+        );
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "wait for inventory confirmation before retry"
+        );
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::InventoryFreeSlots { count: 1 },
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, None);
+        assert!(proxy.try_recv().is_err(), "do not sell after a slot opens");
     }
 
     #[tokio::test]
@@ -17116,7 +17424,7 @@ mod tests {
                 kind: wow_state::entities::EntityKind::Unit,
                 interactable: true,
                 position: Some(WorldPosition {
-                    point: Vec3::new(30., 0., 0.),
+                    point: Vec3::new(64., 0., 0.),
                     ..Default::default()
                 }),
                 npc_flags: Some(2),

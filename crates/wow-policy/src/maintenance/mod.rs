@@ -1724,16 +1724,21 @@ fn equipment_decision(
     gear_vendor_upgrade(snapshot, player, retry, now, vendor)
 }
 
-fn gear_upgrade(
+/// Reused for regular equipment maintenance and urgent full-bag relief.
+pub fn empty_bag_slot_upgrade(
     snapshot: &Snapshot,
-    player: EntityId,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
     now: Instant,
 ) -> Option<MaintenanceDecision> {
     let inventory = &snapshot.state.inventory;
-    if !inventory.equipment_slots_authoritative {
+    if !snapshot.state.session.in_world
+        || !inventory.instances_authoritative
+        || !inventory.equipment_slots_authoritative
+        || !crate::safety::player_can_do_stationary_work(snapshot)
+    {
         return None;
     }
+    let player = EntityId(snapshot.state.session.character_guid?);
     let level = snapshot.state.entities.0.get(&player)?.level?;
     let class = snapshot.state.capabilities.class_id?;
     if let Some(destination_slot) = (19u8..=22).find(|slot| {
@@ -1764,6 +1769,24 @@ fn gear_upgrade(
             destination_slot,
             player,
         });
+    }
+    None
+}
+
+fn gear_upgrade(
+    snapshot: &Snapshot,
+    player: EntityId,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+) -> Option<MaintenanceDecision> {
+    let inventory = &snapshot.state.inventory;
+    if !inventory.equipment_slots_authoritative {
+        return None;
+    }
+    snapshot.state.entities.0.get(&player)?.level?;
+    snapshot.state.capabilities.class_id?;
+    if let Some(bag) = empty_bag_slot_upgrade(snapshot, retry_after, now) {
+        return Some(bag);
     }
     let mut best: Option<(f32, u32, EntityId, u8)> = None;
     for instance in inventory

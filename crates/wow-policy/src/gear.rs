@@ -169,6 +169,29 @@ fn player_meets_item_requirements(metadata: &ItemTemplateMetadata, class: u8, le
             || (class > 0 && class <= 32 && metadata.allowable_class & (1u32 << (class - 1)) != 0))
 }
 
+/// Separate permanent class restrictions from level gates and trainable skills.
+pub fn permanently_unusable_equipment(metadata: &ItemTemplateMetadata, class: u8) -> bool {
+    if !matches!(class, 1..=9 | 11)
+        || !matches!(metadata.item_class, 2 | 4)
+        || destination_slots(metadata).is_empty()
+    {
+        return false;
+    }
+    if metadata.allowable_class != 0
+        && metadata.allowable_class != u32::MAX
+        && metadata.allowable_class & (1u32 << (class - 1)) == 0
+    {
+        return true;
+    }
+    match metadata.item_class {
+        2 if weapon_skill(metadata).is_some() => !weapon_subclass_allowed(class, metadata.subclass),
+        4 if matches!(metadata.subclass, 1..=4 | 6..=10) => {
+            !armor_subclass_allowed(class, u8::MAX, metadata.subclass)
+        }
+        _ => false,
+    }
+}
+
 fn armor_subclass_allowed(class: u8, level: u8, subclass: u32) -> bool {
     match subclass {
         0 | 1 => true, // misc / cloth
