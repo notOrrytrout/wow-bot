@@ -53,7 +53,12 @@ over an optional local pull or a field trip. An empty journal is not evidence
 of a level requirement. If no hub route is available, the existing bounded
 field fallback uses currently observed level-appropriate targets, not a
 guess about why a quest was unavailable. The bot still reevaluates newly
-observed quest evidence.
+observed quest evidence. It budgets three speculative starter or hub trips
+during an empty-journal search. Once spent, it continues querying nearby
+givers but stops routing to unconfirmed hints and tries the field fallback
+when safe. An observed new quest, a level gain, or a new world session
+renews the budget, not the passage of time. Checked hubs are not re-entered
+merely because the player happens to be within their radius.
 
 A cluster is a search hint. Arrival does not establish that an NPC offers an eligible quest. Check [quest evidence](WOWCTL.md) for a live offer and a matching journal change. These rules do not establish quest-chain prerequisites or generic exploration credit.
 

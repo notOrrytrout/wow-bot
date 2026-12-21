@@ -410,6 +410,7 @@ impl QuestDiscoverySweep {
 }
 
 const QUEST_START_EMPTY_LOG_RADIUS_YARDS: f32 = 200.0;
+const EMPTY_QUEST_DISCOVERY_TRIP_LIMIT: u8 = 3;
 const QUEST_START_HUB_SWEEP_RADIUS_YARDS: f32 = 40.0;
 const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -698,6 +699,7 @@ pub struct LaneEngine {
     empty_quest_hub_pull_until: Option<Instant>,
     last_empty_quest_hub_end: Option<Instant>,
     empty_quest_checked_hubs: Vec<WorldPosition>,
+    empty_quest_discovery_trips: u8,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -843,6 +845,7 @@ impl LaneEngine {
             empty_quest_hub_pull_until: None,
             last_empty_quest_hub_end: None,
             empty_quest_checked_hubs: Vec::new(),
+            empty_quest_discovery_trips: 0,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -1483,6 +1486,9 @@ impl LaneEngine {
                         complete,
                     } => {
                         let previous = self.state.authoritative.quests.active.get(quest);
+                        if self.state.authoritative.quests.active.is_empty() {
+                            self.empty_quest_discovery_trips = 0;
+                        }
                         if let Some(previous) = previous {
                             let credit_increased = previous
                                 .objectives
@@ -2191,6 +2197,12 @@ impl LaneEngine {
                     if baseline.is_none_or(|previous| level > previous) {
                         self.class_training_due = true;
                         self.class_trainer_travel_retry_after = None;
+                    }
+                    if baseline.is_some_and(|previous| level > previous) {
+                        self.empty_quest_discovery_trips = 0;
+                        self.empty_quest_checked_hubs.clear();
+                        self.quest_start_search_attempts.clear();
+                        self.quest_discovery_sweep = None;
                     }
                     self.last_player_level = Some(level);
                 }
@@ -8087,12 +8099,8 @@ impl LaneEngine {
                     .quest_start_search_attempts
                     .contains(&quest_start_search_point_key(player.map, start.location))
                     && (!active_quests.is_empty()
-                        || !self.empty_quest_checked_hubs.iter().any(|hub| {
-                            let radius = wow_policy::questing::static_hints::QUEST_HUB_RADIUS_YARDS;
-                            hub.map == player.map
-                                && hub.point.distance(player.point) > radius
-                                && hub.point.distance(start.location) <= radius
-                        }))
+                        || (self.empty_quest_discovery_trips < EMPTY_QUEST_DISCOVERY_TRIP_LIMIT
+                            && !self.empty_quest_hub_was_checked(player.map, start.location)))
                     && self.quest_starter_hint_is_eligible(player.map, start, now)
             })
             .min_by(|a, b| {
@@ -8113,6 +8121,9 @@ impl LaneEngine {
                         toward: start.location,
                         since: now,
                     });
+                }
+                if active_quests.is_empty() {
+                    self.record_empty_quest_discovery_trip();
                 }
                 let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
                 tracing::info!(lane=?self.state.lane, work_id=?work.id, quest=start.quest_id, giver_entry=start.giver_entry_id, ?start.giver_kind, ?start.giver_name, x=start.location.x, y=start.location.y, distance=start.distance, radius, "quest scheduler searching static quest starter location");
@@ -8191,6 +8202,17 @@ impl LaneEngine {
         running
     }
 
+    fn record_empty_quest_discovery_trip(&mut self) {
+        self.empty_quest_discovery_trips = self.empty_quest_discovery_trips.saturating_add(1);
+        if self.empty_quest_discovery_trips == EMPTY_QUEST_DISCOVERY_TRIP_LIMIT {
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "quest_empty_journal_discovery_budget_spent",
+                serde_json::json!({"trips": self.empty_quest_discovery_trips}),
+            );
+        }
+    }
+
     fn finish_empty_quest_hub(&mut self, destination: WorldPosition) {
         let goal = self.empty_quest_hub_goal.take().unwrap_or(destination);
         self.quest_start_search_attempts
@@ -8233,6 +8255,9 @@ impl LaneEngine {
             .empty_quest_hub_goal
             .filter(|goal| goal.map == player.map);
         let Some(goal) = goal.or_else(|| {
+            if self.empty_quest_discovery_trips >= EMPTY_QUEST_DISCOVERY_TRIP_LIMIT {
+                return None;
+            }
             let state = &self.state.authoritative;
             let hint = wow_policy::questing::static_hints::nearby_quest_hub(
                 player.map, player.point, state.capabilities.class_id, |hint| {
@@ -8243,6 +8268,9 @@ impl LaneEngine {
             tracing::info!(lane=?self.state.lane, giver=?hint.giver_name, distance=hint.distance, "empty quest journal selected a mapped quest hub");
             Some(WorldPosition { point: hint.location, orientation: 0., ..player })
         }) else { return false };
+        if self.empty_quest_hub_goal != Some(goal) {
+            self.record_empty_quest_discovery_trip();
+        }
         self.empty_quest_hub_goal = Some(goal);
         let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
         self.queue_world_movement(
@@ -9520,7 +9548,10 @@ impl LaneEngine {
                 self.quest_start_search_attempts
                     .insert(quest_start_search_point_key(
                         player.map,
-                        movement.destination.point,
+                        movement
+                            .quest_starter_hint
+                            .as_ref()
+                            .map_or(movement.destination.point, |hint| hint.location),
                     ));
             }
             return;
@@ -9533,7 +9564,10 @@ impl LaneEngine {
                 .or_default()
                 .insert(quest_start_search_point_key(
                     movement.destination.map,
-                    movement.destination.point,
+                    movement
+                        .quest_starter_hint
+                        .as_ref()
+                        .map_or(movement.destination.point, |hint| hint.location),
                 ));
         }
     }
@@ -11883,6 +11917,7 @@ impl LaneEngine {
         // A new session forgets checked hubs; replacing a mission or dying does not.
         self.last_empty_quest_hub_end = None;
         self.empty_quest_checked_hubs.clear();
+        self.empty_quest_discovery_trips = 0;
         self.giver_retry_after.clear();
         self.last_turn_in_search_query = None;
         self.turn_in_search_failures.clear();
@@ -15753,6 +15788,39 @@ mod tests {
             proxy.try_recv().is_err(),
             "do not initiate a pull instead of traveling"
         );
+
+        assert_eq!(engine.empty_quest_discovery_trips, 1);
+        // After three fruitless trips, even an unchecked cluster or static
+        // hint must not outrank an observed, safe, level-appropriate pull.
+        engine.pending_movement = None;
+        engine.empty_quest_hub_goal = None;
+        engine.quest_start_search_attempts.clear();
+        for _ in 1..EMPTY_QUEST_DISCOVERY_TRIP_LIMIT {
+            engine.record_empty_quest_discovery_trip();
+        }
+        assert!(!engine.try_empty_quest_hub(now));
+        assert!(engine.tick_quest().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Attack(EntityId(9))));
+
+        // Merely waiting or fighting does not renew the speculative budget.
+        assert_eq!(
+            engine.empty_quest_discovery_trips,
+            EMPTY_QUEST_DISCOVERY_TRIP_LIMIT
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestProgress {
+                        quest: 1234,
+                        objectives: vec![0],
+                        complete: false,
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.empty_quest_discovery_trips, 0);
     }
 
     #[tokio::test]
