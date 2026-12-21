@@ -406,55 +406,16 @@ impl MovementController {
         } else {
             1.0
         };
-        let distance = (destination.x - current.point.x).hypot(destination.y - current.point.y);
         if let Some(waypoints) = routine_route_waypoints(current.point, destination, straightness) {
             // Choose a stable side for this route. If that side is not reachable,
             // try the other side, then fall back to the direct route below.
             let side = ((current.point.x.to_bits() ^ destination.y.to_bits()) & 1) as usize;
             for waypoint in [waypoints[side], waypoints[1 - side]] {
-                let Ok(first) = navigation.route_cancellable(
-                    current.map,
-                    (current.point.x, current.point.y, current.point.z),
-                    (waypoint.x, waypoint.y, waypoint.z),
-                    false,
-                    &route_cancelled,
-                ) else {
-                    continue;
-                };
-                let Some(first_endpoint) = first.last().copied() else {
-                    continue;
-                };
-                let Ok(second) = navigation.route_cancellable(
-                    current.map,
-                    (first_endpoint[0], first_endpoint[1], first_endpoint[2]),
-                    (destination.x, destination.y, destination.z),
-                    false,
-                    &route_cancelled,
-                ) else {
-                    continue;
-                };
-                let Some(second_start) = second.first().copied() else {
-                    continue;
-                };
-                if route_length(&[first_endpoint, second_start]) > 0.25 {
-                    continue;
+                if let Ok(plan) =
+                    self.plan_route_via_until(current, waypoint, destination, &route_cancelled)
+                {
+                    return Ok(plan);
                 }
-                let mut points = first;
-                points.extend(second.into_iter().skip(1));
-                let length = route_length(&points);
-                if !length.is_finite() || length > distance * 2.0 + 40.0 {
-                    continue;
-                }
-                let Ok(surfaces) =
-                    navigation.route_surfaces_cancellable(current.map, &points, &route_cancelled)
-                else {
-                    continue;
-                };
-                let points = points
-                    .into_iter()
-                    .map(|point| Vec3::new(point[0], point[1], point[2]))
-                    .collect();
-                return planned_route(current.map, destination, points, surfaces);
             }
         }
         let route_points = navigation
@@ -472,6 +433,69 @@ impl MovementController {
         let points: Vec<Vec3> = route_points
             .into_iter()
             .map(|point| Vec3::new(point[0], point[1], point[2]))
+            .collect();
+        planned_route(current.map, destination, points, surfaces)
+    }
+
+    /// Plan both legs through a caller-selected waypoint. The joined route
+    /// keeps the original destination and carries ground surfaces throughout.
+    pub fn plan_ground_route_via(
+        &self,
+        current: WorldPosition,
+        waypoint: Vec3,
+        destination: Vec3,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PlannedRoute, NavigationError> {
+        let started_at = Instant::now();
+        let route_cancelled = || cancelled() || started_at.elapsed() >= ROUTE_PLANNING_DEADLINE;
+        let waypoint = self.project_grounded_waypoint(WorldPosition {
+            point: waypoint,
+            ..current
+        })?;
+        self.plan_route_via_until(current, waypoint.point, destination, &route_cancelled)
+    }
+
+    fn plan_route_via_until(
+        &self,
+        current: WorldPosition,
+        waypoint: Vec3,
+        destination: Vec3,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PlannedRoute, NavigationError> {
+        let nav = self
+            .navigation
+            .as_ref()
+            .ok_or(NavigationError::MissingNavigationData)?;
+        let as_xyz = |v: Vec3| (v.x, v.y, v.z);
+        let mut points = nav.route_cancellable(
+            current.map,
+            as_xyz(current.point),
+            as_xyz(waypoint),
+            false,
+            cancelled,
+        )?;
+        let &[x, y, z] = points.last().ok_or(NavigationError::EmptyRoute)?;
+        let second = nav.route_cancellable(
+            current.map,
+            (x, y, z),
+            as_xyz(destination),
+            false,
+            cancelled,
+        )?;
+        let second_start = *second.first().ok_or(NavigationError::EmptyRoute)?;
+        if route_length(&[[x, y, z], second_start]) > 0.25 {
+            return Err(NavigationError::RouteCursorMissing);
+        }
+        points.extend(second.into_iter().skip(1));
+        let length = route_length(&points);
+        let distance = (destination.x - current.point.x).hypot(destination.y - current.point.y);
+        if !length.is_finite() || length > distance * 2.0 + 40.0 {
+            return Err(NavigationError::RetryExhausted);
+        }
+        let surfaces = nav.route_surfaces_cancellable(current.map, &points, cancelled)?;
+        let points = points
+            .into_iter()
+            .map(|[x, y, z]| Vec3::new(x, y, z))
             .collect();
         planned_route(current.map, destination, points, surfaces)
     }
