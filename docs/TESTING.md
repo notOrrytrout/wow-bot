@@ -206,3 +206,9 @@ The cave turn-in regression that motivated this check previously selected a vali
 Run `cargo test --locked -p wow-policy -p wow-engine -p wowctl -- unarmed_ equipment_views` offline. The synthetic case starts with empty slot 15, sword 49778 and skill 43. It checks missing skill evidence, confirmed absence, owned gear, vendor alternatives, the spending reserve, delayed equipment, unrelated missing metadata and an update to skill 55. The history fixture distinguishes selection from slot evidence. No realm is needed.
 
 For an approved private test, record the initial equipment and proficiency views before changing the character. If an eligible backpack sword exists, check the later slot 15 observation. With an empty wallet, verify that gear selection does not request a purchase. Do not infer training or equipment success from a command receipt.
+
+## Player movement handoff
+
+On an approved private realm, use a second observer near a populated area. Start a short route with the player attached. Take control during a turn and stop moving. Check that nearby NPCs remain visible and that the next bot spline starts from the updated position. Repeat across a server correction and a map transfer. Check that NPC motion does not cancel the player spline.
+
+Compare server player position observations with the observer and the local view. A bot prediction or successful write does not confirm arrival. AzerothCore normally excludes the mover from ordinary movement broadcasts. Record missing confirmations as unknown.

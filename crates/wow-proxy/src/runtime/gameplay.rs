@@ -104,6 +104,28 @@ impl ServerMotionProjection {
         self.visual = None;
     }
 
+    /// End a conflicting client spline only for a stationary server observation.
+    pub(super) fn reconcile_stationary(
+        &mut self,
+        mover: EntityId,
+        position: WorldPosition,
+        client_time: u32,
+    ) -> Option<ServerFrame> {
+        let conflict = self
+            .last
+            .is_some_and(|(id, previous, _)| id == mover && previous.map == position.map)
+            && self.visual.is_some_and(|segment| {
+                position.point.is_finite()
+                    && segment.destination.point.distance(position.point) > 0.001
+            });
+        self.reset_to(mover, position, client_time);
+        if conflict {
+            self.stop(mover, position)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn project(
         &mut self,
         mover: EntityId,
@@ -2604,6 +2626,25 @@ mod movement_clock_tests {
         assert!(projection.project(id, at(1.2, 1.), 43400, true).is_some());
         assert!(projection.stop(id, at(1.2, 1.)).is_some());
         assert!(projection.visual.is_none());
+    }
+
+    #[test]
+    fn corrected_position_replaces_an_unfinished_spline_before_resume() {
+        let mut projection = ServerMotionProjection::default();
+        let id = EntityId(7);
+        let at = |x| WorldPosition {
+            point: Vec3::new(x, 0., 0.),
+            ..Default::default()
+        };
+        projection.reset_to(id, at(0.), 100);
+        assert!(projection.project(id, at(0.5), 200, true).is_some());
+        let correction = projection.reconcile_stationary(id, at(4.), 225).unwrap();
+        assert_eq!(correction.opcode, 0x00DD);
+        assert_eq!(&correction.body[3..7], &4f32.to_le_bytes());
+        assert_eq!(correction.body.last(), Some(&1));
+        assert!(projection.reconcile_stationary(id, at(4.), 226).is_none());
+        assert!(projection.project(id, at(4.5), 325, true).is_some());
+        assert_eq!(projection.visual.unwrap().start.point, at(4.).point);
     }
 
     #[test]
