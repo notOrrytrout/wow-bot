@@ -1,5 +1,5 @@
 use super::static_hints;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use wow_domain::{EntityId, Vec3, WorldPosition};
 use wow_state::{
     Snapshot,
@@ -96,6 +96,106 @@ pub fn item_use_metadata_status(
     }
 }
 
+/// Rank observed sources by distinct eligible quests, distance, then stable ID.
+pub fn shared_source(
+    state: &wow_state::AuthoritativeState,
+    quests: impl Iterator<Item = u32>,
+    exclusions: impl Fn(u32) -> BTreeSet<(usize, EntityId)>,
+) -> Option<(u32, EntityId)> {
+    let player = state.control.active_position(state.position.player)?;
+    let mut sources = BTreeMap::new();
+    for quest in quests {
+        let Some(progress) = state.quests.active.get(&quest) else {
+            continue;
+        };
+        let Some(def) = state.quests.definitions.get(&quest) else {
+            continue;
+        };
+        if progress.complete
+            || static_hints::quest_item_use_rule(quest).is_some()
+            || !static_hints::quest_tool_entries(quest).is_empty()
+        {
+            continue;
+        }
+        let mut add = |kind, entry, slot| {
+            sources
+                .entry((kind == QuestTargetKind::Creature, entry))
+                .or_insert_with(Vec::new)
+                .push((quest, slot));
+        };
+        for target in &def.targets {
+            if progress
+                .objectives
+                .get(target.slot)
+                .copied()
+                .unwrap_or_default()
+                < target.required
+                && static_hints::quest_spell_rule(quest, target.kind, target.entry).is_none()
+            {
+                add(target.kind, target.entry, target.slot);
+            }
+        }
+        for item in &def.items {
+            if state.inventory.count(item.item) < item.required {
+                for (kind, entry) in static_hints::item_source_entries(item.item) {
+                    add(kind, entry, usize::MAX);
+                }
+            }
+        }
+    }
+    sources.retain(|_, slots| {
+        slots
+            .first()
+            .zip(slots.last())
+            .is_some_and(|(a, b)| a.0 != b.0)
+    });
+    if sources.is_empty() {
+        return None;
+    }
+    let mut blocked = BTreeMap::new();
+    state
+        .entities
+        .0
+        .values()
+        .filter_map(|entity| {
+            let unit = match entity.kind {
+                EntityKind::Unit => true,
+                EntityKind::GameObject => false,
+                _ => return None,
+            };
+            let slots = sources.get(&(unit, entity.entry))?;
+            let position = entity.position?;
+            let distance = position.point.distance(player.point);
+            if position.map != player.map || !distance.is_finite() {
+                return None;
+            }
+            let eligible: BTreeSet<_> = slots
+                .iter()
+                .filter_map(|&(quest, slot)| {
+                    let excluded = blocked.entry(quest).or_insert_with(|| exclusions(quest));
+                    ((slot == usize::MAX || !entity.is_dead())
+                        && !excluded.contains(&(slot, entity.id))
+                        && !excluded.contains(&(usize::MAX, entity.id)))
+                    .then_some(quest)
+                })
+                .collect();
+            (eligible.len() > 1).then(|| {
+                (
+                    eligible.len(),
+                    distance,
+                    entity.id,
+                    eligible.first().copied().unwrap(),
+                )
+            })
+        })
+        .min_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        })
+        .map(|(_, _, id, quest)| (quest, id))
+}
+
 pub fn resolve(snapshot: &Snapshot, quest: u32) -> ObjectiveResolution {
     resolve_with_exclusions(snapshot, quest, &BTreeSet::new())
 }
@@ -105,7 +205,16 @@ pub fn resolve_with_exclusions(
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
 ) -> ObjectiveResolution {
-    resolve_with_poi_preference(snapshot, quest, excluded, true)
+    resolve_for_source(snapshot, quest, excluded, None)
+}
+
+pub fn resolve_for_source(
+    snapshot: &Snapshot,
+    quest: u32,
+    excluded: &BTreeSet<(usize, EntityId)>,
+    source: Option<EntityId>,
+) -> ObjectiveResolution {
+    resolve_with_poi_preference(snapshot, quest, excluded, true, source)
 }
 
 /// Retry resolution using only observed targets and authored static hints.
@@ -115,7 +224,7 @@ pub fn resolve_without_poi(
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
 ) -> ObjectiveResolution {
-    resolve_with_poi_preference(snapshot, quest, excluded, false)
+    resolve_with_poi_preference(snapshot, quest, excluded, false, None)
 }
 
 fn resolve_with_poi_preference(
@@ -123,6 +232,7 @@ fn resolve_with_poi_preference(
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
     allow_poi: bool,
+    source: Option<EntityId>,
 ) -> ObjectiveResolution {
     let Some(progress) = snapshot.state.quests.active.get(&quest) else {
         return ObjectiveResolution::NoSupportedObjective;
@@ -253,7 +363,7 @@ fn resolve_with_poi_preference(
             player,
             target.kind,
             target.entry,
-            |entity| !entity.is_dead(),
+            |entity| !entity.is_dead() && source.is_none_or(|id| id == entity.id),
             index,
             excluded,
         ) {
@@ -342,7 +452,8 @@ fn resolve_with_poi_preference(
         if current < item.required {
             let source_entries = static_hints::item_source_entries(item.item);
             if let Some(entity) = nearest_live_entity(snapshot, player, |entity| {
-                !excluded.contains(&(usize::MAX, entity.id))
+                source.is_none_or(|id| id == entity.id)
+                    && !excluded.contains(&(usize::MAX, entity.id))
                     && source_entries.iter().any(|&(kind, entry)| {
                         entry == entity.entry
                             && entity.kind
@@ -689,6 +800,45 @@ mod tests {
                 ..
             }
         ));
+        // Only the farther source also serves a target objective.
+        let (kind, entry) = entries[0];
+        let mut second = state.quests.definitions[&3].clone();
+        second.quest = 4;
+        second.items.clear();
+        second.targets.push(QuestTargetObjective {
+            slot: 0,
+            kind,
+            entry,
+            required: 1,
+            item_drop: 0,
+            text: String::new(),
+        });
+        state.quests.definitions.insert(4, second);
+        state.quests.active.insert(4, Default::default());
+        let choice = shared_source(&state, [3, 4].into_iter(), |_| BTreeSet::new());
+        assert_eq!(choice, Some((3, EntityId(10))));
+        assert!(matches!(
+            resolve_for_source(
+                &Snapshot::from_state(&state),
+                3,
+                &BTreeSet::new(),
+                choice.map(|(_, id)| id)
+            ),
+            ObjectiveResolution::GroundedItemCreature {
+                target: EntityId(10),
+                ..
+            } | ObjectiveResolution::GroundedItemGameObject {
+                target: EntityId(10),
+                ..
+            }
+        ));
+        assert_eq!(
+            shared_source(&state, [3, 4].into_iter(), |_| BTreeSet::from([(
+                usize::MAX,
+                EntityId(10)
+            )])),
+            None
+        );
     }
 
     #[test]

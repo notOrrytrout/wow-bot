@@ -16,7 +16,10 @@ use wow_infra::logging::structured::{
     DiagnosticLogger, DiagnosticStream, MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED,
 };
 use wow_policy::questing::{
-    objectives::{ObjectiveResolution, resolve as resolve_objective, resolve_with_exclusions},
+    objectives::{
+        ObjectiveResolution, resolve as resolve_objective, resolve_for_source,
+        resolve_with_exclusions,
+    },
     tasks::{QuestWorkId, QuestWorkKey, QuestWorkRuntime},
 };
 use wow_state::{ProtocolObservation, Snapshot, reduce};
@@ -581,6 +584,7 @@ pub struct LaneEngine {
     next_work: u64,
     last_quest_step: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
+    follow_up: Option<(EntityId, Instant)>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -708,6 +712,7 @@ impl LaneEngine {
             next_work: 1,
             last_quest_step: None,
             pending_accept: None,
+            follow_up: None,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -1671,6 +1676,7 @@ impl LaneEngine {
                     }
                 }
                 if let ProtocolObservation::QuestGiverListReceived { giver, offer_count } = &o {
+                    self.cancel_follow_up(*giver);
                     self.confirm_quest_giver(*giver, "quest_list_confirmed");
                     self.giver_retry_after
                         .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
@@ -1678,6 +1684,7 @@ impl LaneEngine {
                 }
                 match &o {
                     ProtocolObservation::QuestOffer { giver, .. } => {
+                        self.cancel_follow_up(*giver);
                         self.confirm_quest_giver(*giver, "quest_direct_offer_confirmed");
                     }
                     ProtocolObservation::QuestTurnInDialog { dialog, .. } => {
@@ -1699,6 +1706,7 @@ impl LaneEngine {
                     _ => {}
                 }
                 if let ProtocolObservation::EntityRemoved { entity } = &o {
+                    self.cancel_follow_up(*entity);
                     if self
                         .pending_giver_interaction
                         .is_some_and(|(giver, _)| giver == *entity)
@@ -1726,6 +1734,12 @@ impl LaneEngine {
                         ProtocolObservation::QuestCompleted { quest: q }
                             if *q == quest && step == QuestTurnInStep::ChooseReward =>
                         {
+                            self.follow_up = Some((giver, Instant::now()));
+                            self.state
+                                .authoritative
+                                .quests
+                                .offers
+                                .retain(|_, offer| offer.giver != giver);
                             Some(true)
                         }
                         ProtocolObservation::QuestRemoved { quest: q } if *q == quest => {
@@ -2273,6 +2287,7 @@ impl LaneEngine {
         self.last_quest_step = None;
         self.pending_giver_interaction = None;
         self.pending_accept = None;
+        self.follow_up = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
         self.cancel_route_job();
@@ -6628,7 +6643,12 @@ impl LaneEngine {
         true
     }
 
+    #[cfg(test)]
     fn next_incomplete_quest(&self) -> Option<u32> {
+        self.select_incomplete_quest().map(|(quest, _)| quest)
+    }
+
+    fn select_incomplete_quest(&self) -> Option<(u32, Option<EntityId>)> {
         let now = Instant::now();
         let active = &self.state.authoritative.quests.active;
         let focused_quest = self.current_work.as_ref().and_then(|work| match &work.key {
@@ -6647,12 +6667,26 @@ impl LaneEngine {
                     retry_quest == quest && retry_after > now
                 })
         };
-        focused_quest.filter(|&quest| ready(quest)).or_else(|| {
-            active
-                .iter()
-                .find(|(quest, progress)| !progress.complete && ready(**quest))
-                .map(|(&quest, _)| quest)
-        })
+        if let Some(quest) = focused_quest.filter(|&quest| ready(quest)) {
+            return Some((quest, None));
+        }
+        let mut candidates = active
+            .iter()
+            .filter_map(|(&quest, progress)| (!progress.complete && ready(quest)).then_some(quest));
+        let first = candidates.next()?;
+        if let Some(second) = candidates.next()
+            && let Some((quest, source)) = wow_policy::questing::objectives::shared_source(
+                &self.state.authoritative,
+                [first, second]
+                    .into_iter()
+                    .chain(candidates)
+                    .filter(|&q| taming::TamingLesson::for_quest(q).is_none()),
+                |quest| self.quest_objective_exclusions(quest, now),
+            )
+        {
+            return Some((quest, Some(source)));
+        }
+        Some((first, None))
     }
 
     #[cfg(test)]
@@ -6757,10 +6791,7 @@ impl LaneEngine {
                     return None;
                 }
                 let snapshot = snapshot.get_or_init(|| Snapshot::from_state(state));
-                let in_envelope = crate::action::spatial::is_in_range(snapshot, &command)
-                    == Some(true)
-                    && crate::action::spatial::movement_requirement(snapshot, &command).is_none();
-                if in_envelope {
+                if Self::can_interact_here(snapshot, &command) {
                     Some((
                         quest,
                         giver,
@@ -6965,7 +6996,20 @@ impl LaneEngine {
             self.pending_giver_interaction = None;
         }
 
-        let incomplete_quest = self.next_incomplete_quest();
+        if let Some(giver) = self.take_nearby_follow_up() {
+            self.defer_quest_giver(giver);
+            self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "quest_follow_up_probe",
+                serde_json::json!({"giver":giver}),
+            );
+            return self
+                .propose_command(GameplayCommand::Interact(giver), true)
+                .await;
+        }
+        let selection = self.select_incomplete_quest();
+        let incomplete_quest = selection.map(|(quest, _)| quest);
         let mut competing_walk = self.current_work.as_ref().and_then(|work| match &work.key {
             QuestWorkKey::TravelToObjective {
                 quest, destination, ..
@@ -7103,7 +7147,7 @@ impl LaneEngine {
             }
         }
 
-        if let Some(quest) = incomplete_quest {
+        if let Some((quest, source)) = selection {
             if self.current_work.as_ref().is_none_or(|work| {
                 matches!(
                     work.key,
@@ -7113,13 +7157,17 @@ impl LaneEngine {
                 self.quest_work_selection(
                     quest,
                     "objective",
-                    "no_verified_turn_in_in_interaction_range",
+                    if source.is_some() {
+                        "shared_objective"
+                    } else {
+                        "no_verified_turn_in_in_interaction_range"
+                    },
                     None,
                     None,
                     None,
                 );
             }
-            return self.tick_incomplete_quest(quest).await;
+            return self.tick_selected_quest(quest, source).await;
         }
 
         let complete_quest = self
@@ -7163,7 +7211,12 @@ impl LaneEngine {
             .await
     }
 
+    #[cfg(test)]
     async fn tick_incomplete_quest(&mut self, quest: u32) -> bool {
+        self.tick_selected_quest(quest, None).await
+    }
+
+    async fn tick_selected_quest(&mut self, quest: u32, source: Option<EntityId>) -> bool {
         if !self
             .state
             .authoritative
@@ -7193,7 +7246,7 @@ impl LaneEngine {
         self.combat_target_retry_after
             .retain(|_, retry_after| *retry_after > now);
         let excluded = self.quest_objective_exclusions(quest, now);
-        let mut resolution = resolve_with_exclusions(&snapshot, quest, &excluded);
+        let mut resolution = resolve_for_source(&snapshot, quest, &excluded, source);
         if let ObjectiveResolution::SearchArea {
             objective,
             destination,
@@ -9688,6 +9741,27 @@ impl LaneEngine {
         })
     }
 
+    fn cancel_follow_up(&mut self, giver: EntityId) {
+        if self.follow_up.is_some_and(|(pending, _)| pending == giver) {
+            self.follow_up = None;
+        }
+    }
+
+    fn take_nearby_follow_up(&mut self) -> Option<EntityId> {
+        let (giver, at) = self.follow_up.take()?;
+        if at.elapsed() > Duration::from_secs(5) || self.los_blocked.contains(&giver) {
+            return None;
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let command = GameplayCommand::Interact(giver);
+        Self::can_interact_here(&snapshot, &command).then_some(giver)
+    }
+
+    fn can_interact_here(snapshot: &Snapshot, command: &GameplayCommand) -> bool {
+        crate::action::spatial::is_in_range(snapshot, command) == Some(true)
+            && crate::action::spatial::movement_requirement(snapshot, command).is_none()
+    }
+
     fn confirm_quest_giver(&mut self, giver: EntityId, response: &'static str) {
         if let Some((pending, started)) = self.pending_giver_interaction
             && pending == giver
@@ -10132,6 +10206,7 @@ impl LaneEngine {
         self.pending_giver_interaction = None;
         self.pending_quest_transport = None;
         self.giver_retry_after.clear();
+        self.follow_up = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
         self.last_turn_in_search_query = None;
@@ -14589,6 +14664,166 @@ mod tests {
             interaction.command(),
             &GameplayCommand::UseGameObject(target)
         );
+    }
+
+    #[tokio::test]
+    async fn confirmed_reward_checks_nearby_giver_once_and_accepts_fresh_offer() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        let giver = EntityId(41);
+        state.entities.0.insert(
+            giver,
+            EntityState {
+                id: giver,
+                kind: EntityKind::Unit,
+                interactable: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(crate::action::spatial::NPC_FRONT_STANDOFF, 0., 0.),
+                    orientation: std::f32::consts::PI,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        state
+            .quests
+            .offers
+            .insert(99, wow_state::quests::QuestOffer { giver, icon: 0 });
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.pending_turn_in = Some((287, giver, Instant::now(), QuestTurnInStep::ChooseReward));
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::QuestCompleted { quest: 288 },
+            ))
+            .await;
+        assert!(engine.follow_up.is_none());
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::QuestCompleted { quest: 287 },
+            ))
+            .await;
+        assert!(engine.state.authoritative.quests.offers.is_empty());
+        assert!(engine.tick_quest().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(action.command(), &GameplayCommand::Interact(giver));
+        assert!(engine.follow_up.is_none());
+        engine.last_quest_step = None;
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::QuestOffer {
+                giver,
+                quest: 300,
+                icon: 0,
+            }))
+            .await;
+        assert!(engine.tick_quest().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::AcceptQuest { quest: 300, giver }
+        );
+        engine.follow_up = Some((giver, Instant::now()));
+        engine
+            .state
+            .authoritative
+            .position
+            .player
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 100.;
+        assert_eq!(engine.take_nearby_follow_up(), None);
+    }
+
+    #[test]
+    fn shared_source_counts_distinct_ready_quests_before_distance() {
+        use wow_state::{
+            entities::{EntityKind, EntityState},
+            quests::{QuestDefinition, QuestTargetKind, QuestTargetObjective},
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        for (quest, entry) in [(10, 1), (11, 1), (12, 2), (13, 2), (14, 2)] {
+            state.quests.active.insert(quest, Default::default());
+            state.quests.definitions.insert(
+                quest,
+                QuestDefinition {
+                    quest,
+                    title: String::new(),
+                    poi_map: None,
+                    poi_x: None,
+                    poi_y: None,
+                    targets: (0..2)
+                        .map(|slot| QuestTargetObjective {
+                            slot,
+                            kind: QuestTargetKind::Creature,
+                            entry,
+                            required: 1,
+                            item_drop: 0,
+                            text: String::new(),
+                        })
+                        .collect(),
+                    items: vec![],
+                },
+            );
+        }
+        for (entry, x) in [(1, 2.), (2, 8.)] {
+            let id = EntityId(entry as u64);
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    entry,
+                    kind: EntityKind::Unit,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(x, 0., 0.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        assert_eq!(
+            engine.select_incomplete_quest(),
+            Some((12, Some(EntityId(2))))
+        );
+        engine
+            .search_retry_after
+            .insert((14, 0, 0), Instant::now() + Duration::from_secs(10));
+        assert_eq!(
+            engine.select_incomplete_quest(),
+            Some((10, Some(EntityId(1))))
+        );
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .get_mut(&11)
+            .unwrap()
+            .complete = true;
+        assert_eq!(
+            engine.select_incomplete_quest(),
+            Some((12, Some(EntityId(2))))
+        );
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .get_mut(&13)
+            .unwrap()
+            .objectives = vec![1, 1];
+        assert_eq!(engine.select_incomplete_quest(), Some((10, None)));
     }
 
     #[tokio::test]

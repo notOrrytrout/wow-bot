@@ -22,7 +22,16 @@ Legacy files below are relative to `bot/src/plugin`.
 | Repair priority | Present, different timing | Current observed broken/low durability, bounded retries and active-group guard (`engine.rs:4951`, tests `12012–12106)). Legacy had more explicit urgency rules for interruptible quest travel, group preparation and a nearby repair stop (`player_needs.rs:60–108`, tests `1095–1144`). |
 | Food, drink and recovery | Partial | Current guarded food/drink, regeneration targets, threat preemption and observed restocking are present (`engine.rs:3915,10675–10840`; `wow-policy/src/maintenance/mod.rs`). Legacy also selected First Aid, bounded bandage use in limited combat situations, and paused/resumed a route for recovery (`recovery.rs:83–126,248–299,541–630`, tests `654,717`). Stocking bandages is not equivalent to the missing selection/channel. |
 
-Low-risk next candidates to evaluate independently: shared objective ranking
-and bounded same-giver refresh after authoritative reward confirmation. Test
-danger reassessment and debug-versus-death priority before porting more
-survival behavior. Keep existing outcome authority and retry safeguards.
+## Offline changes after the audit
+
+When the scheduler selects new work, it ranks observed sources by the number
+of distinct ready quests they serve, then by distance. It keeps existing
+travel and collection focus. Static search hints alone do not qualify.
+
+After a matching reward confirmation, the scheduler can check the same giver
+once within five seconds if no movement is necessary. A new list or offer
+cancels the check. Acceptance requires an observed offer. These checks have
+offline coverage. Live quest credit and follow-up behavior remain unverified.
+
+Test danger reassessment and debug-versus-death priority before porting
+more survival behavior.
