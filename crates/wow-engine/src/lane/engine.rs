@@ -16191,6 +16191,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dwarf_warrior_can_start_quest_loot_combat_without_rage_and_keeps_pull_guard() {
+        let target = EntityId(9);
+        let (mut engine, mut proxy) = voluntary_pull_fixture();
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(1);
+        state.capabilities.specialization_tree = None;
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power = None;
+        player.power_type = Some(1);
+        player.level = Some(1);
+        let wolf = state.entities.0.get_mut(&target).unwrap();
+        wolf.entry = 705;
+        wolf.level = Some(1);
+        state.quests.active.insert(179, Default::default());
+        state.quests.definitions.insert(
+            179,
+            wow_state::quests::QuestDefinition {
+                quest: 179,
+                title: "Dwarven Outfitters".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![wow_state::quests::QuestItemObjective {
+                    item: 750,
+                    required: 8,
+                }],
+            },
+        );
+
+        assert!(engine.tick_selected_quest(179, None).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "unsafe crowded pull remains blocked"
+        );
+        engine.state.authoritative.entities.0.remove(&EntityId(10));
+        assert!(engine.tick_selected_quest(179, None).await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Attack(target)));
+        assert_eq!(engine.state.authoritative.inventory.count(750), 0);
+    }
+
+    #[tokio::test]
     async fn quest_voluntary_pull_rechecks_pack_risk_on_resume() {
         let target = EntityId(9);
         let (mut engine, mut proxy) = voluntary_pull_fixture();

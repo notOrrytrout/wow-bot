@@ -67,6 +67,11 @@ pub struct CombatAction {
 pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
     let (class_id, tree, priorities) = match rotation_profile(snapshot) {
         Ok(profile) => profile,
+        // A warrior can start auto-attacking before the first rage sample.
+        // Do not fabricate resource state or enter the spell rotation.
+        Err("combat_resource_state_unknown") if warrior_can_basic_attack_without_rage(snapshot) => {
+            return CombatDecision::Melee { target };
+        }
         Err(reason) => return deferred(reason),
     };
 
@@ -118,6 +123,24 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
     } else {
         deferred("no_safe_offensive_fallback")
     }
+}
+
+fn warrior_can_basic_attack_without_rage(snapshot: &Snapshot) -> bool {
+    let state = &snapshot.state;
+    state.capabilities.class_id == Some(1)
+        && state.session.in_world
+        && state.control.mover.is_none()
+        && state
+            .session
+            .character_guid
+            .and_then(|id| state.entities.0.get(&EntityId(id)))
+            .is_some_and(|player| {
+                player
+                    .health
+                    .is_some_and(|(health, max)| health > 0 && max > 0)
+                    && player.level.is_some_and(|level| level > 0)
+                    && matches!(player.power_type, None | Some(1))
+            })
 }
 
 fn rotation_profile(snapshot: &Snapshot) -> Result<(u8, Option<u8>, Vec<u32>), &'static str> {
@@ -1473,6 +1496,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warrior_without_rage_sample_uses_only_dry_melee() {
+        let target = EntityId(9);
+        let mut warrior = state(1, 0, 1, 0, target);
+        warrior.capabilities.specialization_tree = None;
+        warrior.capabilities.spells.extend([78, 100]);
+        let player = warrior.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power = None;
+        player.level = Some(1);
+        for power_type in [Some(1), None] {
+            warrior.entities.0.get_mut(&EntityId(1)).unwrap().power_type = power_type;
+            let snapshot = Snapshot::from_state(&warrior);
+            assert_eq!(
+                select_action_without_interrupt(&snapshot, target)
+                    .unwrap()
+                    .command,
+                GameplayCommand::Attack(target)
+            );
+        }
+        warrior.entities.0.get_mut(&EntityId(1)).unwrap().power_type = Some(0);
+        assert_eq!(
+            select(&Snapshot::from_state(&warrior), target),
+            deferred("combat_resource_state_unknown")
+        );
+        let player = warrior.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power_type = Some(1);
+        player.health = None;
+        assert_eq!(
+            select(&Snapshot::from_state(&warrior), target),
+            deferred("combat_resource_state_unknown")
+        );
     }
 
     #[test]
