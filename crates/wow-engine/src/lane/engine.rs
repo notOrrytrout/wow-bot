@@ -8160,12 +8160,17 @@ impl LaneEngine {
                 .last_quest_giver_fallback
                 .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
             {
+                // An empty journal is not proof of a level gate. Exhaust a
+                // viable new hub before choosing optional local combat.
+                if self.try_empty_quest_hub(now) {
+                    return true;
+                }
                 if let Some(target) = self.empty_quest_pull_target(now) {
                     return self
                         .start_empty_quest_pull(target, now, "safe_melee_contact_after_discovery")
                         .await;
                 }
-                if self.try_empty_quest_hub(now) || self.try_empty_quest_field(now) {
+                if self.try_empty_quest_field(now) {
                     return true;
                 }
             }
@@ -15700,6 +15705,54 @@ mod tests {
             },
         );
         test_engine(Mission::quest(MissionId(9)), authoritative)
+    }
+
+    #[tokio::test]
+    async fn empty_journal_prefers_an_unchecked_hub_over_a_local_pull() {
+        let (mut engine, mut proxy) = combat_engine();
+        let player = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6011.8286, -210.90208, 408.8002),
+            orientation: 0.,
+        };
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(player);
+        state.quests.journal_authoritative = true;
+        for (id, dx) in [(EntityId(1), 0.), (EntityId(9), 2.)] {
+            let entity = state.entities.0.get_mut(&id).unwrap();
+            entity.health = Some((100, 100));
+            entity.level = Some(6);
+            entity.unit_flags = Some(0);
+            entity.mount_display_id = Some(0);
+            entity.position = Some(WorldPosition {
+                point: Vec3::new(player.point.x + dx, player.point.y, player.point.z),
+                ..player
+            });
+        }
+        for hint in wow_policy::questing::static_hints::nearby_quest_starts(
+            player.map,
+            player.point,
+            Some(1),
+            QUEST_START_EMPTY_LOG_RADIUS_YARDS,
+        ) {
+            engine
+                .quest_start_search_attempts
+                .insert(quest_start_search_point_key(player.map, hint.location));
+        }
+        let now = Instant::now();
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(4));
+        assert_eq!(engine.empty_quest_pull_target(now), Some(EntityId(9)));
+        assert!(engine.tick_quest().await);
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("prefer traveling to the hub");
+        assert_eq!(movement.purpose, MovementPurpose::EmptyQuestHub);
+        assert_eq!(movement.resume, Some(GameplayCommand::QueryQuestGivers));
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not initiate a pull instead of traveling"
+        );
     }
 
     #[tokio::test]

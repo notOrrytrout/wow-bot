@@ -48,6 +48,13 @@ When the empty-journal fallback is allowed, the worker can look for a nearby gro
 2. The [lane engine](../crates/wow-engine/src/lane/engine.rs) checks movement permission and the current movement state. A qualifying combat encounter can interrupt travel. The worker can then resume the same goal.
 3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. After a hub search ends, the worker waits at least 60 seconds before another hub attempt. Mission replacement and death clear the current approach, not the checked-hub list or cooldown. A session reset clears both.
 
+After the local quest-status check, a viable unchecked hub takes priority
+over an optional local pull or a field trip. An empty journal is not evidence
+of a level requirement. If no hub route is available, the existing bounded
+field fallback uses currently observed level-appropriate targets, not a
+guess about why a quest was unavailable. The bot still reevaluates newly
+observed quest evidence.
+
 A cluster is a search hint. Arrival does not establish that an NPC offers an eligible quest. Check [quest evidence](WOWCTL.md) for a live offer and a matching journal change. These rules do not establish quest-chain prerequisites or generic exploration credit.
 
 ## Search and ranking audit
