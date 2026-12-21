@@ -97,7 +97,38 @@ impl ActionValidator {
                 action.command,
                 GameplayCommand::VendorBuy { .. } | GameplayCommand::VendorSell { .. }
             );
-        let required = if debug_vendor {
+        let policy_gray_sale = action.origin == PlanOrigin::SystemPolicy
+            && matches!(&action.command, GameplayCommand::VendorSell { .. });
+        if policy_gray_sale
+            && let GameplayCommand::VendorSell {
+                vendor,
+                item,
+                item_guid,
+                count,
+            } = &action.command
+            && (!snapshot.state.entities.0.get(vendor).is_some_and(|entity| {
+                entity.interactable
+                    && wow_infra::world_knowledge::embedded_azerothcore_catalog()
+                        .vendor_offers_service(
+                            entity.entry,
+                            wow_infra::world_knowledge::VendorKind::Sell,
+                        )
+            }) || !wow_policy::economy::vendor::safe_gray_item_sales(snapshot)
+                .iter()
+                .any(|candidate| {
+                    candidate.guid == *item_guid
+                        && candidate.item == *item
+                        && *count > 0
+                        && *count <= candidate.count
+                }))
+        {
+            return reject(
+                "unsafe_gray_sale",
+                "automatic sales require a known vendor and unprotected gray backpack items",
+                false,
+            );
+        }
+        let required = if debug_vendor || policy_gray_sale {
             // User-authorized, one-shot stock copper transaction. Do not grant
             // economy permissions to other actions or the active mission.
             PermissionSet::MAINTENANCE

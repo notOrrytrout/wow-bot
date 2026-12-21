@@ -537,16 +537,27 @@ pub fn class_training_has_eligible_offer(snapshot: &Snapshot) -> bool {
 }
 
 pub fn class_training_has_affordable_offer(snapshot: &Snapshot) -> bool {
-    let Some(player_level) = class_training_player_level(snapshot) else {
-        return false;
-    };
-    snapshot.state.trainer.trainer_type == Some(0)
-        && snapshot.state.trainer.offers.iter().any(|offer| {
-            class_training_offer_is_eligible(snapshot, offer, player_level)
-                && u64::from(offer.cost_copper)
-                    .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-                    <= snapshot.state.inventory.money
+    class_training_minimum_budget(snapshot)
+        .is_some_and(|budget| budget <= snapshot.state.inventory.money)
+}
+
+/// Cheapest currently learnable class spell, including the existing cash reserve.
+pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
+    if snapshot.state.trainer.trainer_type != Some(0) {
+        return None;
+    }
+    let player_level = class_training_player_level(snapshot)?;
+    snapshot
+        .state
+        .trainer
+        .offers
+        .iter()
+        .filter(|offer| class_training_offer_is_eligible(snapshot, offer, player_level))
+        .map(|offer| {
+            u64::from(offer.cost_copper)
+                .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
         })
+        .min()
 }
 
 fn class_training_player_level(snapshot: &Snapshot) -> Option<u32> {

@@ -340,6 +340,7 @@ enum MovementPurpose {
     CorpseRun,
     RepairVendor,
     ClassTrainer,
+    ClassTrainingVendor,
     ProfessionTrainer,
     Banker,
 }
@@ -386,6 +387,8 @@ const ROUTE_PLAN_DEADLINE: Duration = wow_navigation::ROUTE_PLANNING_DEADLINE;
 const CLASS_TRAINER_DETOUR_RADIUS_YARDS: f32 = 30.0;
 const CLASS_TRAINER_MEMORY_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 const CLASS_TRAINER_TRAVEL_RETRY: Duration = Duration::from_secs(5 * 60);
+const CLASS_TRAINING_VENDOR_WINDOW: Duration = Duration::from_secs(60);
+const CLASS_TRAINING_VENDOR_RADIUS: f32 = 120.0;
 const BANKER_DETOUR_RADIUS_YARDS: f32 = 30.0;
 const BANKER_MEMORY_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 const BANKER_TRAVEL_RETRY: Duration = Duration::from_secs(5 * 60);
@@ -671,7 +674,7 @@ pub struct LaneEngine {
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     bag_full_loot_targets: BTreeSet<EntityId>,
     bag_relief_list_pending: Option<(EntityId, Instant)>,
-    bag_relief_sale_pending: Option<(EntityId, u32, Instant)>,
+    bag_relief_sale_pending: Option<(EntityId, u32, Instant, Option<u64>)>,
     bag_relief_rejected_sales: BTreeSet<EntityId>,
     queried_item_templates: BTreeSet<u32>,
     looted_corpses: BTreeSet<EntityId>,
@@ -697,6 +700,7 @@ pub struct LaneEngine {
     class_training_character: Option<u64>,
     last_player_level: Option<u32>,
     class_training_due: bool,
+    class_training_funding: Option<(u64, Instant)>,
     class_trainer_travel_retry_after: Option<Instant>,
     profession_trainer_travel_retry_after: Option<Instant>,
     mailbox_list_pending: Option<(EntityId, u64, Instant)>,
@@ -830,6 +834,7 @@ impl LaneEngine {
             class_training_character: None,
             last_player_level: None,
             class_training_due: false,
+            class_training_funding: None,
             class_trainer_travel_retry_after: None,
             profession_trainer_travel_retry_after: None,
             mailbox_list_pending: None,
@@ -1581,7 +1586,12 @@ impl LaneEngine {
                         self.loot_retry_after.remove(&target);
                     }
                     self.bag_relief_list_pending = None;
-                    self.bag_relief_sale_pending = None;
+                    if self
+                        .bag_relief_sale_pending
+                        .is_some_and(|(_, _, _, money)| money.is_none())
+                    {
+                        self.bag_relief_sale_pending = None;
+                    }
                     self.bag_relief_rejected_sales.clear();
                 }
                 let vendor_listed = match &o {
@@ -2036,6 +2046,7 @@ impl LaneEngine {
                     self.class_training_character = character;
                     self.last_player_level = None;
                     self.class_training_due = false;
+                    self.class_training_funding = None;
                     self.class_trainer_travel_retry_after = None;
                     if character_changed {
                         self.remembered_class_trainers.clear();
@@ -2064,16 +2075,24 @@ impl LaneEngine {
                     if snapshot.state.trainer.trainer == Some(trainer)
                         && snapshot.state.trainer.trainer_type == Some(0)
                     {
-                        if !wow_policy::maintenance::class_training_has_eligible_offer(&snapshot) {
-                            self.class_training_due = false;
-                            self.class_trainer_travel_retry_after = None;
-                        } else if wow_policy::maintenance::class_training_has_affordable_offer(
-                            &snapshot,
-                        ) {
-                            self.class_trainer_travel_retry_after = None;
-                        } else {
-                            self.class_trainer_travel_retry_after =
-                                Some(Instant::now() + CLASS_TRAINER_TRAVEL_RETRY);
+                        self.class_training_funding = None;
+                        match wow_policy::maintenance::class_training_minimum_budget(&snapshot) {
+                            None => {
+                                self.class_training_due = false;
+                                self.class_trainer_travel_retry_after = None;
+                            }
+                            Some(budget) if budget <= snapshot.state.inventory.money => {
+                                self.class_trainer_travel_retry_after = None;
+                            }
+                            Some(budget) => {
+                                let now = Instant::now();
+                                self.class_trainer_travel_retry_after =
+                                    Some(now + CLASS_TRAINER_TRAVEL_RETRY);
+                                if self.class_training_due {
+                                    self.class_training_funding =
+                                        Some((budget, now + CLASS_TRAINING_VENDOR_WINDOW));
+                                }
+                            }
                         }
                     }
                 }
@@ -2090,6 +2109,7 @@ impl LaneEngine {
                     let snapshot = Snapshot::from_state(&self.state.authoritative);
                     if !wow_policy::maintenance::class_training_has_eligible_offer(&snapshot) {
                         self.class_training_due = false;
+                        self.class_training_funding = None;
                         self.class_trainer_travel_retry_after = None;
                     }
                 }
@@ -2665,6 +2685,15 @@ impl LaneEngine {
         if self
             .pending_movement
             .as_ref()
+            .is_some_and(|movement| movement.purpose == MovementPurpose::ClassTrainingVendor)
+            && self.class_training_shortfall(&snapshot).is_none()
+        {
+            self.stop_active_movement_for_handoff("training funding detour is no longer needed")
+                .await;
+        }
+        if self
+            .pending_movement
+            .as_ref()
             .is_some_and(|movement| movement.purpose == MovementPurpose::ClassTrainer)
             && (!self.class_trainer_travel_allowed(&snapshot)
                 || nearby_class_trainer(&snapshot).is_some())
@@ -2738,6 +2767,9 @@ impl LaneEngine {
             if let Some(result) = self.tick_mailbox(&snapshot).await {
                 return result;
             }
+            if let Some(result) = self.tick_class_training_funding(&snapshot).await {
+                return result;
+            }
             if let Some(result) = self.tick_class_trainer_travel(&snapshot) {
                 return result;
             }
@@ -2781,12 +2813,93 @@ impl LaneEngine {
         }
     }
 
-    async fn tick_bag_relief(&mut self, snapshot: &Snapshot) -> Option<bool> {
-        // Unknown quest needs must not authorize sales or starve quest hydration.
-        wow_policy::economy::inventory::protected_active_quest_items(&snapshot.state.quests)?;
-        if !snapshot.state.inventory.instances_authoritative {
+    fn class_training_shortfall(&self, snapshot: &Snapshot) -> Option<u64> {
+        let (budget, deadline) = self.class_training_funding?;
+        let inventory = &snapshot.state.inventory;
+        (inventory.money_authoritative
+            && !inventory.trade.open
+            && Instant::now() < deadline
+            && budget > inventory.money
+            && self.class_trainer_detour_allowed(snapshot))
+        .then(|| budget - inventory.money)
+    }
+
+    async fn tick_class_training_funding(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        let (budget, deadline) = self.class_training_funding?;
+        if snapshot.state.inventory.money_authoritative && snapshot.state.inventory.money >= budget
+        {
+            self.class_training_funding = None;
+            self.class_trainer_travel_retry_after = None;
             return None;
         }
+        if Instant::now() >= deadline {
+            self.class_training_funding = None;
+            return None;
+        }
+        let shortfall = self.class_training_shortfall(snapshot)?;
+        self.tick_gray_vendor_sales(snapshot, Some(shortfall)).await
+    }
+
+    async fn tick_bag_relief(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        self.tick_gray_vendor_sales(snapshot, None).await
+    }
+
+    async fn tick_gray_vendor_sales(
+        &mut self,
+        snapshot: &Snapshot,
+        shortfall: Option<u64>,
+    ) -> Option<bool> {
+        // Unknown quest needs must not authorize sales or starve quest hydration.
+        wow_policy::economy::inventory::protected_active_quest_items(&snapshot.state.quests)?;
+        if !snapshot.state.inventory.instances_authoritative
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::MAINTENANCE)
+            || snapshot.state.inventory.trade.open
+        {
+            return None;
+        }
+        let pending = self.bag_relief_sale_pending;
+        if let Some((guid, baseline, started, expected_money)) = pending {
+            let count = snapshot
+                .state
+                .inventory
+                .instances
+                .get(&guid)
+                .map_or(0, |instance| instance.count);
+            let confirmed_income = expected_money.is_none_or(|expected| {
+                snapshot.state.inventory.money_authoritative
+                    && snapshot.state.inventory.money >= expected
+            });
+            if count < baseline && confirmed_income {
+                self.bag_relief_sale_pending = None;
+            } else if started.elapsed() < Duration::from_secs(5) {
+                return Some(true);
+            } else {
+                self.bag_relief_sale_pending = None;
+                self.bag_relief_rejected_sales.insert(guid);
+                if expected_money.is_some() {
+                    self.class_training_funding = None;
+                    return None;
+                }
+            }
+        }
+        let candidates = wow_policy::economy::vendor::safe_gray_item_sales(snapshot);
+        let candidates = || {
+            candidates
+                .iter()
+                .filter(|candidate| !self.bag_relief_rejected_sales.contains(&candidate.guid))
+        };
+        if shortfall.is_some_and(|shortfall| {
+            candidates().fold(0_u64, |total, item| {
+                total.saturating_add(u64::from(item.count) * u64::from(item.unit_sell_price))
+            }) < shortfall
+        }) {
+            return None;
+        }
+        let candidate = candidates().next().copied();
         let Some(position) = self
             .state
             .authoritative
@@ -2805,12 +2918,21 @@ impl LaneEngine {
             position.map,
             position.point,
         ) else {
+            if shortfall.is_some() {
+                return None;
+            }
             self.waiting(format!(
                 "inventory is full; no known sell vendor is available on map {}",
                 position.map
             ));
             return Some(true);
         };
+
+        if shortfall.is_some()
+            && position.point.distance(destination) > CLASS_TRAINING_VENDOR_RADIUS
+        {
+            return None;
+        }
 
         if let Some((vendor, _)) =
             nearest_interactable_unit(&snapshot.state.entities.0, position, Some(5.0), |entity| {
@@ -2843,26 +2965,12 @@ impl LaneEngine {
                 return Some(true);
             }
 
-            if let Some((guid, baseline, started)) = self.bag_relief_sale_pending {
-                let count = snapshot
-                    .state
-                    .inventory
-                    .instances
-                    .get(&guid)
-                    .map_or(0, |instance| instance.count);
-                if count < baseline {
-                    self.bag_relief_sale_pending = None;
-                } else if started.elapsed() < Duration::from_secs(5) {
-                    return Some(true);
-                } else {
-                    self.bag_relief_rejected_sales.insert(guid);
-                    self.bag_relief_sale_pending = None;
-                }
-            }
-            if let Some(candidate) = wow_policy::economy::vendor::safe_gray_item_sales(snapshot)
-                .into_iter()
-                .find(|candidate| !self.bag_relief_rejected_sales.contains(&candidate.guid))
-            {
+            if let Some(candidate) = candidate {
+                let count = shortfall.map_or(candidate.count, |shortfall| {
+                    shortfall
+                        .div_ceil(u64::from(candidate.unit_sell_price))
+                        .min(u64::from(candidate.count)) as u32
+                });
                 self.last_dispatch = DispatchOutcome::Rejected;
                 let sent = self
                     .propose_command(
@@ -2870,14 +2978,13 @@ impl LaneEngine {
                             vendor,
                             item: candidate.item,
                             item_guid: candidate.guid,
-                            count: candidate.count,
+                            count,
                         },
                         false,
                     )
                     .await;
-                if self.last_dispatch == DispatchOutcome::Sent {
-                    self.bag_relief_sale_pending =
-                        Some((candidate.guid, candidate.count, Instant::now()));
+                if shortfall.is_some() && self.last_dispatch == DispatchOutcome::Rejected {
+                    self.class_training_funding = None;
                 }
                 return Some(sent);
             }
@@ -2886,6 +2993,9 @@ impl LaneEngine {
         }
 
         if position.point.distance(destination) <= 5.0 {
+            if shortfall.is_some() {
+                return None;
+            }
             self.waiting(format!(
                 "inventory is full; waiting for vendor entry {vendor_entry} to become visible"
             ));
@@ -2910,7 +3020,11 @@ impl LaneEngine {
             None,
             PlanOrigin::SystemPolicy,
             work,
-            MovementPurpose::SearchArea,
+            if shortfall.is_some() {
+                MovementPurpose::ClassTrainingVendor
+            } else {
+                MovementPurpose::SearchArea
+            },
         );
         Some(true)
     }
@@ -4196,6 +4310,11 @@ impl LaneEngine {
     }
 
     fn class_trainer_travel_allowed(&self, snapshot: &Snapshot) -> bool {
+        snapshot.state.inventory.money > CLASS_TRAINER_MONEY_RESERVE_COPPER
+            && self.class_trainer_detour_allowed(snapshot)
+    }
+
+    fn class_trainer_detour_allowed(&self, snapshot: &Snapshot) -> bool {
         if !self.class_training_due
             || self.state.authoritative.group.lifecycle != wow_state::group::GroupLifecycle::Solo
             || matches!(
@@ -4207,7 +4326,6 @@ impl LaneEngine {
                 .mission
                 .permissions
                 .contains(PermissionSet::MAINTENANCE | PermissionSet::MOVE)
-            || snapshot.state.inventory.money <= CLASS_TRAINER_MONEY_RESERVE_COPPER
             || wow_policy::combat::engagement::survival_attacker(snapshot).is_some()
         {
             return false;
@@ -9825,6 +9943,28 @@ impl LaneEngine {
             snapshot = self.snapshot_with_post_combat_corpse(snapshot, *target);
         }
 
+        if action_origin == PlanOrigin::SystemPolicy
+            && let GameplayCommand::VendorSell { item, count, .. } = &original_command
+            && self.bag_full_loot_targets.is_empty()
+        {
+            // A deferred approach can finish after money, danger or quest priorities changed.
+            let price = snapshot
+                .state
+                .inventory
+                .item_metadata
+                .get(item)
+                .map_or(0, |metadata| u64::from(metadata.sell_price));
+            if self.bag_relief_sale_pending.is_some()
+                || price == 0
+                || self
+                    .class_training_shortfall(&snapshot)
+                    .is_none_or(|shortfall| u64::from(*count) > shortfall.div_ceil(price))
+            {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                return true;
+            }
+        }
+
         if let GameplayCommand::Cast { spell, .. } = &original_command
             && wow_policy::combat::spells::requires_stealth(*spell)
             && !wow_policy::combat::spells::player_has_stealth(&snapshot)
@@ -10405,7 +10545,34 @@ impl LaneEngine {
             GameplayCommand::MoveTo(position) => Some(*position),
             _ => None,
         };
+        let gray_sale = if action.origin() == PlanOrigin::SystemPolicy
+            && let GameplayCommand::VendorSell {
+                item,
+                item_guid,
+                count,
+                ..
+            } = action.command()
+        {
+            let inventory = &self.state.authoritative.inventory;
+            inventory.instances.get(item_guid).map(|instance| {
+                let expected_money = if self.bag_full_loot_targets.is_empty() {
+                    inventory.item_metadata.get(item).map(|metadata| {
+                        inventory
+                            .money
+                            .saturating_add(u64::from(metadata.sell_price) * u64::from(*count))
+                    })
+                } else {
+                    None
+                };
+                (*item_guid, instance.count, Instant::now(), expected_money)
+            })
+        } else {
+            None
+        };
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some(sale) = gray_sale {
+            self.bag_relief_sale_pending = Some(sale);
+        }
         if sent && let Some(position) = move_position {
             let revision = self.state.authoritative.revision;
             let fields = self.pending_movement.as_mut().and_then(|movement| {
@@ -10635,6 +10802,9 @@ impl LaneEngine {
         self.credited_quest_targets.clear();
         self.loot_retry_after.clear();
         self.bag_full_loot_targets.clear();
+        self.bag_relief_list_pending = None;
+        self.bag_relief_sale_pending = None;
+        self.bag_relief_rejected_sales.clear();
         self.queried_item_templates.clear();
         self.looted_corpses.clear();
         self.corpses_ready_to_loot.clear();
@@ -10659,6 +10829,7 @@ impl LaneEngine {
         self.class_training_character = None;
         self.last_player_level = None;
         self.class_training_due = false;
+        self.class_training_funding = None;
         self.class_trainer_travel_retry_after = None;
         self.last_maintenance_tick = None;
         self.last_maintenance_status = None;
@@ -13454,6 +13625,165 @@ mod tests {
             .expect("full-bag relief should queue travel to a vendor");
         assert_eq!(movement.destination.point, destination);
         assert_eq!(movement.destination.map, initial_spawn.1.map_id);
+    }
+
+    #[tokio::test]
+    async fn class_training_sells_only_enough_safe_junk_and_waits_for_copper() {
+        use wow_state::entities::{EntityKind, EntityState};
+        use wow_state::inventory::{InventoryItemInstance, ItemTemplateMetadata};
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let (entry, spawn) = catalog
+            .world()
+            .vendor_services
+            .iter()
+            .find_map(|service| {
+                service
+                    .can_sell
+                    .then(|| service.spawns.first())
+                    .flatten()
+                    .map(|spawn| (service.entry_id, spawn))
+            })
+            .unwrap();
+        let vendor = EntityId(2);
+        let trainer = EntityId(3);
+        let item_guid = EntityId(4);
+        let at = WorldPosition {
+            map: spawn.map_id,
+            point: Vec3::new(spawn.x, spawn.y, spawn.z),
+            orientation: 0.0,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        let player = EntityId(1);
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(WorldPosition {
+            point: Vec3::new(
+                spawn.x + crate::action::spatial::NPC_FRONT_STANDOFF,
+                spawn.y,
+                spawn.z,
+            ),
+            orientation: std::f32::consts::PI,
+            ..at
+        });
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                level: Some(8),
+                unit_flags: Some(0),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            vendor,
+            EntityState {
+                id: vendor,
+                entry,
+                kind: EntityKind::Unit,
+                interactable: true,
+                position: Some(at),
+                ..Default::default()
+            },
+        );
+        state.inventory.vendor = Some(vendor);
+        state.inventory.instances_authoritative = true;
+        state.inventory.instances.insert(
+            item_guid,
+            InventoryItemInstance {
+                item: 100,
+                guid: item_guid,
+                count: 6,
+                backpack_slot: 23,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            100,
+            ItemTemplateMetadata {
+                item_class: 2,
+                sell_price: 20,
+                ..Default::default()
+            },
+        );
+        let reserve = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        state.inventory.money = reserve + 5;
+        let (mut engine, mut output) = test_engine(Mission::quest(MissionId(1)), state);
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::TrainerList {
+                trainer,
+                trainer_type: 0,
+                offers: vec![wow_state::trainer::TrainerSpellOffer {
+                    spell: 101,
+                    cost_copper: 60,
+                    required_level: 8,
+                    ..Default::default()
+                }],
+            }))
+            .await;
+        assert_eq!(
+            engine.class_training_funding.map(|(budget, _)| budget),
+            Some(reserve + 60)
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_class_training_funding(&snapshot).await,
+            None,
+            "unknown copper must not authorize sales"
+        );
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::Money {
+                copper: reserve + 5,
+            }))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_class_training_funding(&snapshot).await,
+            Some(true)
+        );
+        let WorkerToProxy::Action(action) = output.try_recv().expect("safe junk sale") else {
+            panic!("unexpected output")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::VendorSell {
+                vendor,
+                item: 100,
+                item_guid,
+                count: 3
+            }
+        );
+        engine
+            .state
+            .authoritative
+            .inventory
+            .instances
+            .get_mut(&item_guid)
+            .unwrap()
+            .count = 3;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_class_training_funding(&snapshot).await,
+            Some(true)
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "inventory change alone cannot authorize another sale"
+        );
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::Money {
+                copper: reserve + 65,
+            }))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_class_training_funding(&snapshot).await, None);
+        assert!(engine.class_training_funding.is_none());
+        assert!(engine.class_trainer_travel_retry_after.is_none());
+        assert!(wow_policy::maintenance::class_training_has_affordable_offer(&snapshot));
+        assert_eq!(
+            engine.state.authoritative.inventory.instances[&item_guid].count,
+            3
+        );
     }
 
     #[test]
