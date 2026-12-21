@@ -47,6 +47,7 @@ struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
     destination: WorldPosition,
     alternate_destinations: Vec<Vec3>,
+    search_detour: SearchDetour,
     destination_map_known: bool,
     acceptable_range: f32,
     resume: Option<GameplayCommand>,
@@ -5042,6 +5043,7 @@ impl LaneEngine {
             },
             destination,
             alternate_destinations: Vec::new(),
+            search_detour: SearchDetour::Direct,
             destination_map_known: true,
             acceptable_range,
             resume,
@@ -5810,7 +5812,7 @@ impl LaneEngine {
         if locomotion == wow_navigation::LocomotionMode::Ground
             && let Some(controller) = self.movement_controller.clone()
             && controller.has_navigation_data()
-            && !controller.route_is_ready(player, movement.destination.point)
+            && !controller.route_is_ready(player, movement.route_target())
         {
             if let Some(job) = self.route_job.as_mut() {
                 let is_current = job.token
@@ -5906,8 +5908,12 @@ impl LaneEngine {
                                 self.waiting("bounded quest exploration rejected a route".into());
                                 return true;
                             }
-                            movement.destination.point = destination;
-                            movement.runtime.destination.point = destination;
+                            if matches!(movement.search_detour, SearchDetour::Requested) {
+                                movement.search_detour = SearchDetour::Planned(destination);
+                            } else if matches!(movement.search_detour, SearchDetour::Direct) {
+                                movement.destination.point = destination;
+                                movement.runtime.destination.point = destination;
+                            }
                             movement.alternate_destinations.clear();
                             let points = plan.points().to_vec();
                             let cost: f32 = points
@@ -5926,7 +5932,9 @@ impl LaneEngine {
                                 movement.operation_budget =
                                     movement.operation_budget.max(route_budget(cost));
                                 movement.awaiting_progress = false;
-                                movement.route_failures = 0;
+                                if matches!(movement.search_detour, SearchDetour::Direct) {
+                                    movement.route_failures = 0;
+                                }
                                 self.diagnostic(
                                     DiagnosticStream::Navigation,
                                     "movement_route_installed",
@@ -5937,6 +5945,7 @@ impl LaneEngine {
                                         "planning_ms": job.started_at.elapsed().as_millis(),
                                         "from": job.stamped.value,
                                         "destination": movement.destination,
+                                        "route_target": destination,
                                         "route": controller.route_snapshot(),
                                     }),
                                 );
@@ -6063,7 +6072,7 @@ impl LaneEngine {
             // A completed job may have installed the route on this tick.
             // Do not submit a duplicate job that outlives its movement.
             if self.route_job.is_some()
-                || controller.route_is_ready(player, movement.destination.point)
+                || controller.route_is_ready(player, movement.route_target())
             {
                 self.pending_movement = Some(movement);
                 return true;
@@ -6093,7 +6102,13 @@ impl LaneEngine {
                 .then(|| self.safety.encounter.escape_danger.clone());
             let explore = movement.purpose == MovementPurpose::LocalExploration;
             let route_start = player;
-            let mut route_destinations = vec![movement.destination.point];
+            let center = movement.destination.point;
+            let mut route_destinations = Vec::new();
+            if matches!(movement.search_detour, SearchDetour::Requested) {
+                route_destinations.extend(search_detour_candidates(center));
+            }
+            let detour_count = route_destinations.len();
+            route_destinations.push(movement.route_target());
             route_destinations.extend(movement.alternate_destinations.iter().copied());
             let path_straightness = self.runtime_tuning.movement.path_straightness;
             self.diagnostic(
@@ -6120,16 +6135,22 @@ impl LaneEngine {
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
                 let mut last_error = None;
-                for destination in route_destinations {
+                for (index, destination) in route_destinations.into_iter().enumerate() {
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
-                    let destination = if combat_danger.is_some() || explore {
+                    let detour = index < detour_count;
+                    let destination = if combat_danger.is_some() || explore || detour {
                         match worker_controller.project_grounded_waypoint(WorldPosition {
                             point: destination,
                             ..route_start
                         }) {
-                            Ok(projected) if (projected.point.z - destination.z).abs() <= 5. => {
+                            Ok(projected)
+                                if (projected.point.z - destination.z).abs() <= 5.
+                                    && (!detour
+                                        || projected.point.distance(center)
+                                            <= QUEST_SEARCH_ARRIVAL_RANGE - DETOUR_RANGE) =>
+                            {
                                 projected.point
                             }
                             Ok(_) if explore => {
@@ -6221,8 +6242,12 @@ impl LaneEngine {
                 .with_maximum_step(maximum_step)
                 .next_step_with_3d_arrival(
                     player,
-                    movement.destination.point,
-                    movement.acceptable_range,
+                    movement.route_target(),
+                    if movement.route_target() != movement.destination.point {
+                        DETOUR_RANGE
+                    } else {
+                        movement.acceptable_range
+                    },
                     locomotion,
                     use_3d_arrival,
                 ),
@@ -6308,6 +6333,12 @@ impl LaneEngine {
                         "route":self.movement_controller.as_ref().and_then(|c|c.route_snapshot()),
                     }),
                 );
+                if movement.request_search_detour(&error, locomotion) {
+                    if let Some(controller) = &self.movement_controller {
+                        controller.clear_route();
+                    }
+                    self.diagnostic(DiagnosticStream::Navigation,"quest_search_detour_requested",serde_json::json!({"movement_id":movement.runtime.id.0,"destination":movement.destination}));
+                }
                 if genuine_path_failure && movement.purpose == MovementPurpose::LocalExploration {
                     self.complete_local_candidate(&movement, Some(navigation_reason(&error)));
                     self.stop_owned_movement(movement.purpose).await;
@@ -9898,6 +9929,53 @@ fn quest_start_search_point_key(map: u32, point: Vec3) -> SearchWaypoint {
 fn turn_in_search_arrived(player: Vec3, destination: Vec3) -> bool {
     player.distance(destination) <= TURN_IN_SEARCH_RANGE
 }
+// The quest hint owns arrival, history and backoff. Only the route endpoint changes.
+#[derive(Clone, Copy, Debug, Default)]
+enum SearchDetour {
+    #[default]
+    Direct,
+    Requested,
+    Planned(Vec3),
+}
+
+const DETOUR_RANGE: f32 = 2.0;
+
+impl PendingMovement {
+    fn route_target(&self) -> Vec3 {
+        match self.search_detour {
+            SearchDetour::Planned(point) => point,
+            _ => self.destination.point,
+        }
+    }
+
+    fn request_search_detour(
+        &mut self,
+        error: &wow_navigation::NavigationError,
+        mode: wow_navigation::LocomotionMode,
+    ) -> bool {
+        if matches!(error, wow_navigation::NavigationError::LocalGeometryBlocked)
+            && mode == wow_navigation::LocomotionMode::Ground
+            && self.purpose == MovementPurpose::SearchArea
+            && quest_search_key(&self.work.key).is_some()
+            && self.acceptable_range == QUEST_SEARCH_ARRIVAL_RANGE
+            && matches!(self.search_detour, SearchDetour::Direct)
+            && self.route_failures < 3
+        {
+            self.search_detour = SearchDetour::Requested;
+            self.runtime.route = None;
+            self.runtime.waypoint = 0;
+            self.awaiting_progress = false;
+            return true;
+        }
+        false
+    }
+}
+
+fn search_detour_candidates(center: Vec3) -> [Vec3; 4] {
+    [(10., 0.), (-10., 0.), (0., 10.), (0., -10.)]
+        .map(|(x, y)| Vec3::new(center.x + x, center.y + y, center.z))
+}
+
 fn quest_search_arrived(player: Vec3, destination: Vec3) -> bool {
     player.distance(destination) <= QUEST_SEARCH_ARRIVAL_RANGE
 }
@@ -15404,6 +15482,119 @@ mod tests {
             engine.observed_quest_reward_giver(400),
             Some((EntityId(4), 6))
         );
+    }
+
+    #[tokio::test]
+    async fn quest_search_detour_is_bounded_and_ground_only() {
+        use wow_navigation::{LocomotionMode::*, NavigationError::*};
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let destination = WorldPosition::default();
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 380,
+            objective: 1,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let m = engine.pending_movement.as_mut().unwrap();
+        assert!(!m.request_search_detour(&LocalGeometryBlocked, Flight));
+        assert!(!m.request_search_detour(&MissingNavigationData, Ground));
+        m.acceptable_range = 2.;
+        assert!(!m.request_search_detour(&LocalGeometryBlocked, Ground));
+        m.acceptable_range = QUEST_SEARCH_ARRIVAL_RANGE;
+        assert!(m.request_search_detour(&LocalGeometryBlocked, Ground));
+        assert!(!m.request_search_detour(&LocalGeometryBlocked, Ground));
+        m.search_detour = SearchDetour::Planned(destination.point);
+        assert!(!m.request_search_detour(&LocalGeometryBlocked, Ground));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA with local maps and mmaps"]
+    async fn quest_search_380_blocked_step_reaches_original_radius() {
+        use wow_navigation::{LocomotionMode, MovementController, TerrainSampler};
+        let dir = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let ctrl = MovementController::new_with_mmaps(
+            TerrainSampler::new(dir.join("maps")).unwrap(),
+            dir.join("mmaps"),
+        )
+        .unwrap();
+        let mut player = WorldPosition {
+            map: 0,
+            point: Vec3::new(1900.2659, 1687.8843, 87.95065),
+            orientation: 0.9598704,
+        };
+        let destination = WorldPosition {
+            point: Vec3::new(2045.1, 1831.24, 107.879),
+            ..player
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(player);
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 380,
+            objective: 1,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        engine.movement_controller = Some(ctrl.clone());
+        ctrl.install_route(
+            ctrl.plan_route_cancellable(player, destination.point, &|| false)
+                .unwrap(),
+            player.point,
+        );
+        assert!(engine.tick_movement().await);
+        let m = engine.pending_movement.as_mut().unwrap();
+        assert!(matches!(m.search_detour, SearchDetour::Requested));
+        m.last_step = None;
+        assert!(engine.tick_movement().await);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !engine.route_job.as_ref().unwrap().task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine.tick_movement().await);
+        let m = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(m.destination, destination);
+        assert_eq!(m.route_failures, 1);
+        let target = m.route_target();
+        assert_ne!(target, destination.point);
+        assert!(target.distance(destination.point) + DETOUR_RANGE <= QUEST_SEARCH_ARRIVAL_RANGE);
+        for _ in 0..600 {
+            if quest_search_arrived(player.point, destination.point) {
+                return;
+            }
+            let step = ctrl
+                .clone()
+                .with_maximum_step(0.7)
+                .next_step_with_3d_arrival(
+                    player,
+                    target,
+                    DETOUR_RANGE,
+                    LocomotionMode::Ground,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(step.next.distance(player.point) <= 0.701);
+            player.point = step.next;
+        }
+        panic!("did not reach original quest search area");
     }
 
     #[tokio::test]
