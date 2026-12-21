@@ -481,6 +481,12 @@ pub(super) async fn write_bot_notice<W: tokio::io::AsyncWrite + Unpin>(
 
 const WOTLK_CMSG_CAST_SPELL: u32 = 0x012E;
 
+// Observe only a complete nonzero spell request from the real client.
+// This does not accept, reject, or modify the packet sent to the realm.
+pub(super) fn is_player_cast_request(opcode: u32, body: &[u8]) -> bool {
+    opcode == WOTLK_CMSG_CAST_SPELL && body.len() >= 10 && body[1..5].iter().any(|&byte| byte != 0)
+}
+
 pub(super) fn encode_gameplay_command(
     command: GameplayCommand,
     player_guid: Option<EntityId>,
@@ -1192,6 +1198,19 @@ fn stock_item_cast_frame(spell: u32, item_guid: EntityId) -> ClientFrame {
         opcode: WOTLK_CMSG_CAST_SPELL,
         body: encode_cast_spell(spell, Some(item_guid), 0x0000_0010),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn player_cast_activity_requires_a_real_spell_request() {
+    let spell = encode_cast_spell(78, None, 0);
+    assert!(is_player_cast_request(WOTLK_CMSG_CAST_SPELL, &spell));
+    assert!(!is_player_cast_request(WOTLK_CMSG_CAST_SPELL, &spell[..9]));
+    assert!(!is_player_cast_request(
+        WOTLK_CMSG_CAST_SPELL,
+        &encode_cast_spell(0, None, 0)
+    ));
+    assert!(!is_player_cast_request(0, &spell));
 }
 
 fn encode_cast_spell(spell: u32, target: Option<EntityId>, target_flag: u32) -> Vec<u8> {

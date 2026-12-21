@@ -2095,9 +2095,10 @@ async fn configured_world(
                         }
                         _ => false,
                     };
+                    let explicit_opcode = is_explicit_player_movement_intent(frame.opcode);
                     let mut invalid_player_position = false;
                     if let Some((_, _, _, point, _)) = decoded
-                        && !matching_bot_echo
+                        && (explicit_opcode || !matching_bot_echo)
                         && let Err(reason) = validate_movement_position(
                             canonical_position,
                             point,
@@ -2120,17 +2121,13 @@ async fn configured_world(
                         }
                     });
                     explicit_player_intent &= !invalid_player_position;
-                    let invalid_explicit_packet = is_explicit_player_movement_intent(frame.opcode)
-                        && !explicit_player_intent
-                        && !matching_bot_echo;
+                    let invalid_explicit_packet = explicit_opcode && !explicit_player_intent;
 
                     if invalid_explicit_packet {
                         suppress_client_movement_upstream = true;
-                    } else if should_suppress_bot_echo(matching_bot_echo) {
-                        suppress_client_movement_upstream = true;
-                        tracing::trace!(account=%account_name, source="bot", opcode=frame.opcode, sequence=movement_mirror_sequence, owner=?ownership_state.borrow().mode, session=movement_session_id, world_generation=movement_world_generation, movement_epoch=?ownership_state.borrow().movement_epoch, ownership_generation=?ownership_state.borrow().generation, reason="matched recent bot visual", "suppressed matching bot-authored movement/facing echo");
                     } else if explicit_player_intent {
-                        // Movement that does not match the bot's recent visual is player intent.
+                        // Explicit validated input wins even if its starting position
+                        // happens to match the most recent visual update.
                         tracing::info!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, owner=?ownership_state.borrow().mode, session=movement_session_id, world_generation=movement_world_generation, movement_epoch=?ownership_state.borrow().movement_epoch, ownership_generation=?ownership_state.borrow().generation, reason="validated explicit player intent", "accepted player movement takeover");
                         last_bot_visual = None;
                         invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
@@ -2143,6 +2140,9 @@ async fn configured_world(
                             tracing::warn!(account=%account_name, opcode=frame.opcode, reason="ownership handoff did not commit", "dropped player movement because ownership handoff did not complete");
                             continue;
                         }
+                    } else if should_suppress_bot_echo(matching_bot_echo) {
+                        suppress_client_movement_upstream = true;
+                        tracing::trace!(account=%account_name, source="bot", opcode=frame.opcode, sequence=movement_mirror_sequence, owner=?ownership_state.borrow().mode, session=movement_session_id, world_generation=movement_world_generation, movement_epoch=?ownership_state.borrow().movement_epoch, ownership_generation=?ownership_state.borrow().generation, reason="matched recent bot visual", "suppressed matching bot-authored movement/facing echo");
                     } else if bot_locomotion_recent {
                         // AzerothCore intentionally does not echo the mover's movement
                         // packet back to that same player. We mirror bot movement locally
@@ -2266,6 +2266,19 @@ async fn configured_world(
                 }
                 if suppress_client_movement_upstream {
                     continue;
+                }
+                if is_player_cast_request(frame.opcode, &frame.body) {
+                    let original_owner = ownership_state.borrow().generation;
+                    let (committed, receiver) = oneshot::channel();
+                    if account.session_tx.send(SessionMessage::PlayerCast {
+                        at: std::time::Instant::now(),
+                        committed,
+                    }).await.is_ok() && receiver.await.is_ok()
+                        && ownership_state.borrow().generation != original_owner
+                    {
+                        last_bot_visual = None;
+                        invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
+                    }
                 }
                 log_loot_wire_packet(&account_name, "client_to_server", u32::from(frame.opcode), &frame.body);
                 if matches!(frame.opcode, 0x015D | 0x015F | 0x00B1 | 0x012F | 0x00AB | 0x0481) {

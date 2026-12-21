@@ -34,6 +34,10 @@ pub enum SessionMessage {
         at: Instant,
         committed: tokio::sync::oneshot::Sender<()>,
     },
+    PlayerCast {
+        at: Instant,
+        committed: tokio::sync::oneshot::Sender<()>,
+    },
     PlayerMovementContinued {
         at: Instant,
         generation: OwnershipGeneration,
@@ -275,7 +279,16 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            SessionMessage::PlayerMovement { at, committed } => {
+            input @ (SessionMessage::PlayerMovement { .. } | SessionMessage::PlayerCast { .. }) => {
+                let (at, committed, event) = match input {
+                    SessionMessage::PlayerMovement { at, committed } => {
+                        (at, committed, "player_movement_takeover")
+                    }
+                    SessionMessage::PlayerCast { at, committed } => {
+                        (at, committed, "player_cast_takeover")
+                    }
+                    _ => unreachable!(),
+                };
                 let movement_guard = self.lock_movement_gate().await;
                 self.state.player.moved(at);
                 // A player login places the session in explicit manual-off
@@ -294,14 +307,14 @@ impl ConfiguredSessionActor {
                 }
                 self.state.ownership.player_movement_takeover();
                 let owner = self.state.ownership.snapshot();
-                tracing::info!(lane=?self.state.lane, generation=?owner.generation, movement_epoch=?owner.movement_epoch, idle_resume_ms=self.state.player.idle_window.as_millis(), "player movement temporarily took locomotion; bot resume armed");
+                tracing::info!(lane=?self.state.lane, generation=?owner.generation, movement_epoch=?owner.movement_epoch, idle_resume_ms=self.state.player.idle_window.as_millis(), source=event, "player input took control; bot resume armed");
                 self.publish_ownership().await;
                 let _ = committed.send(());
                 drop(movement_guard);
                 self.diagnostics.record(
                     DiagnosticStream::ProxyMovement,
                     self.state.lane,
-                    "player_movement_takeover",
+                    event,
                     serde_json::json!({
                         "generation": owner.generation.get(),
                         "movement_epoch": owner.movement_epoch.get(),
@@ -1140,9 +1153,27 @@ mod tests {
             "the bot must not resume while manual movement is fresh"
         );
         assert!(!actor.state.ownership.snapshot().bot_allowed());
+        let cast_at = activity_at + actor.state.player.idle_window / 2;
+        let (committed, result) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::PlayerCast {
+                at: cast_at,
+                committed,
+            })
+            .await;
+        result.await.expect("player cast priority must commit");
         actor
             .handle(SessionMessage::Tick(
                 activity_at + actor.state.player.idle_window,
+            ))
+            .await;
+        assert!(
+            supervisor_rx.try_recv().is_err(),
+            "cast must restart the same idle delay"
+        );
+        actor
+            .handle(SessionMessage::Tick(
+                cast_at + actor.state.player.idle_window,
             ))
             .await;
 
@@ -1412,7 +1443,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ownership_handoff_waits_for_inflight_movement_write_gate() {
+    async fn movement_and_cast_handoffs_wait_for_inflight_movement_write_gate() {
+        for cast in [false, true] {
+            assert_handoff_waits_for_inflight_write(cast).await;
+        }
+    }
+
+    async fn assert_handoff_waits_for_inflight_write(cast: bool) {
         let (_, rx) = mpsc::channel(8);
         let (worker_tx, _worker_rx) = mpsc::channel(8);
         let (upstream_tx, _upstream_rx) = mpsc::channel(8);
@@ -1441,12 +1478,13 @@ mod tests {
         let held_write = movement_gate.lock_owned().await;
         let (committed, mut receiver) = tokio::sync::oneshot::channel();
         let handoff = tokio::spawn(async move {
-            actor
-                .handle(SessionMessage::PlayerMovement {
-                    at: Instant::now(),
-                    committed,
-                })
-                .await;
+            let at = Instant::now();
+            let input = if cast {
+                SessionMessage::PlayerCast { at, committed }
+            } else {
+                SessionMessage::PlayerMovement { at, committed }
+            };
+            actor.handle(input).await;
             actor.state.ownership.snapshot()
         });
 
