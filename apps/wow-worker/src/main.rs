@@ -625,11 +625,24 @@ mod tests {
             result
         });
 
+        let position = wow_domain::WorldPosition::default();
+        let login = tokio::time::Instant::now();
         for frame in [
             SupervisorWire::Proxy(ProxyToWorker::Observation(
                 ProtocolObservation::EnteredWorld {
                     character_guid: 1,
-                    position: None,
+                    position: Some(position),
+                },
+            )),
+            SupervisorWire::Proxy(ProxyToWorker::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: wow_state::entities::EntityState {
+                        id: wow_domain::EntityId(1),
+                        kind: wow_state::entities::EntityKind::Player,
+                        position: Some(position),
+                        health: Some((10, 10)),
+                        ..Default::default()
+                    },
                 },
             )),
             SupervisorWire::Proxy(ProxyToWorker::Observation(
@@ -648,7 +661,7 @@ mod tests {
             write_frame(&mut supervisor, &frame).await.unwrap();
         }
 
-        let action = tokio::time::timeout(Duration::from_secs(2), async {
+        let action = tokio::time::timeout(Duration::from_secs(6), async {
             loop {
                 match read_frame::<_, WorkerWire>(&mut supervisor).await.unwrap() {
                     WorkerWire::Proxy(WorkerToProxy::Action(action)) => break action,
@@ -660,6 +673,7 @@ mod tests {
         .await
         .expect("a grounded quest action should not wait for a provider");
 
+        assert!(login.elapsed() >= Duration::from_secs(3));
         assert_eq!(action.command(), &GameplayCommand::QueryQuest { quest: 42 });
         assert_eq!(action.origin(), PlanOrigin::SystemPolicy);
 

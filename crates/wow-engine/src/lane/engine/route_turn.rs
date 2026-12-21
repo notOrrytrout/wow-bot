@@ -46,7 +46,12 @@ impl PendingMovement {
 impl RouteTurn {
     fn advance(&mut self, observed: f32, heading: f32, first: bool) -> Option<f32> {
         let (from, target) = match std::mem::replace(self, Self::Done) {
-            Self::Ready if first && angular_distance(observed, heading) >= FRAC_PI_4 => {
+            Self::Ready
+                if first
+                    && observed.is_finite()
+                    && heading.is_finite()
+                    && angular_distance(observed, heading) + 1e-6 >= FRAC_PI_4 =>
+            {
                 (observed, heading)
             }
             Self::Turning { requested, target } if angular_distance(target, heading) < 0.1 => {
@@ -62,7 +67,10 @@ impl RouteTurn {
         if delta.abs() <= limit + 1e-5 {
             return Some(target);
         }
-        let requested = (from + limit.copysign(delta)).rem_euclid(TAU);
+        // Distribute the remaining rotation evenly to avoid a small final
+        // correction that consumes a full movement interval.
+        let intervals = ((delta.abs() - 1e-5) / limit).ceil();
+        let requested = (from + delta / intervals).rem_euclid(TAU);
         *self = Self::Turning { requested, target };
         Some(requested)
     }
@@ -133,6 +141,20 @@ mod tests {
                 turn.advance(from.to_radians(), to.to_radians(), false),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn uneven_turns_have_no_short_final_correction() {
+        for degrees in [45_f32, 91., 179., -91.] {
+            let mut turn = RouteTurn::Ready;
+            let count = (degrees.abs() / 18.).ceil() as usize;
+            for tick in 1..=count {
+                let actual = turn.advance(0., degrees.to_radians(), tick == 1).unwrap();
+                let expected = degrees.to_radians() * tick as f32 / count as f32;
+                assert!(angular_distance(actual, expected) < 1e-5);
+            }
+            assert_eq!(turn.advance(0., degrees.to_radians(), false), None);
         }
     }
 
