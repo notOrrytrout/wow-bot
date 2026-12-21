@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use wow_domain::{LaneId, WorkerGeneration};
 
 /// Compatibility of the private worker/supervisor exchange, not the CLI protocol.
-pub const WORKER_PROTOCOL_VERSION: u16 = 3;
+pub const WORKER_PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WorkerWire {
@@ -17,6 +17,7 @@ pub enum WorkerWire {
     },
     Proxy(WorkerToProxy),
     Event(WorkerEvent),
+    DebugReceipt(DebugReceiptUpdate),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,4 +37,12 @@ mod tests {
         assert!(matches!(hello, WorkerWire::Hello { protocol: 0, .. }));
         assert_ne!(WORKER_PROTOCOL_VERSION, 0);
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DebugReceiptUpdate {
+    pub request_id: u64,
+    pub status: String,
+    pub reason: String,
+    pub terminal: bool,
 }

@@ -9,6 +9,7 @@ pub enum LootOwnership {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProtocolObservation {
+    ProjectionPerformance(Box<crate::diagnostic_performance::ProjectionPerformance>),
     Authenticated {
         realm: Option<String>,
     },

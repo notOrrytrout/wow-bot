@@ -30,6 +30,7 @@ mod debug_profession;
 mod fishing;
 mod frostmane;
 mod local_search;
+mod loot_lifecycle;
 mod profession_materials;
 mod taming;
 use debug_action::PendingDebugAction;
@@ -213,12 +214,41 @@ struct RoutePlanJob {
     task: JoinHandle<Result<(Vec3, wow_navigation::PlannedRoute), wow_navigation::NavigationError>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
+enum QuestLifecycleConfirmation {
+    Giver(EntityId),
+    Accept(u32, EntityId),
+    TurnIn(u32, EntityId, QuestTurnInStep),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestTurnInStep {
+    Open,
+    RequestReward,
+    ChooseReward,
+}
+
+impl QuestTurnInStep {
+    fn accepts_dialog(self, stage: &wow_state::quests::QuestTurnInStage) -> bool {
+        match self {
+            Self::Open => true,
+            Self::RequestReward => matches!(
+                stage,
+                wow_state::quests::QuestTurnInStage::OfferReward { .. }
+            ),
+            Self::ChooseReward => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct PendingFacing {
     mover: Option<EntityId>,
     orientation: f32,
     tolerance: f32,
     started_at: Instant,
+    confirmed: bool,
+    quest: Option<(GameplayCommand, ValidityStamp, WorldPosition)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -502,8 +532,9 @@ pub struct LaneEngine {
     last_quest_step: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
+    pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
-    pending_turn_in: Option<(u32, Instant, &'static str)>,
+    pending_turn_in: Option<(u32, EntityId, Instant, QuestTurnInStep)>,
     reward_metadata_waiting: Option<(u32, Instant)>,
     last_turn_in_search_query: Option<(u32, Instant)>,
     turn_in_search_failures: BTreeMap<u32, (u32, Vec3)>,
@@ -530,6 +561,7 @@ pub struct LaneEngine {
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
     mission_character: Option<u64>,
+    debug_receipts: Option<mpsc::Sender<wow_control_proto::DebugReceiptUpdate>>,
     pending_debug: Option<PendingDebugAction>,
     craft: crafting::CraftFlow,
     profession_materials: profession_materials::MaterialFlow,
@@ -542,6 +574,7 @@ pub struct LaneEngine {
     travel_preparation_skipped: Option<(QuestWorkId, WorldPosition)>,
     diagnostics: Option<DiagnosticLogger>,
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
+    loot_lifecycle: loot_lifecycle::LootLifecycle,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     bag_full_loot_targets: BTreeSet<EntityId>,
     bag_relief_list_pending: Option<(EntityId, Instant)>,
@@ -623,6 +656,7 @@ impl LaneEngine {
             last_quest_step: None,
             pending_accept: None,
             pending_giver_interaction: None,
+            pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
             pending_turn_in: None,
             reward_metadata_waiting: None,
@@ -651,6 +685,7 @@ impl LaneEngine {
             last_wait_reason: None,
             last_dispatch: DispatchOutcome::Rejected,
             mission_character: None,
+            debug_receipts: None,
             pending_debug: None,
             craft: Default::default(),
             profession_materials: Default::default(),
@@ -663,6 +698,7 @@ impl LaneEngine {
             travel_preparation_skipped: None,
             diagnostics: None,
             credited_quest_targets: BTreeSet::new(),
+            loot_lifecycle: Default::default(),
             loot_retry_after: BTreeMap::new(),
             bag_full_loot_targets: BTreeSet::new(),
             bag_relief_list_pending: None,
@@ -1096,6 +1132,19 @@ impl LaneEngine {
 
         match msg {
             LaneMessage::Observation(o) => {
+                if let ProtocolObservation::ProjectionPerformance(report) = &o {
+                    self.diagnostic(
+                        DiagnosticStream::Transition,
+                        "world_projection_performance",
+                        serde_json::to_value(report).unwrap_or_default(),
+                    );
+                    return true;
+                }
+                self.loot_lifecycle.observe(
+                    &self.state.authoritative.inventory,
+                    &o,
+                    Instant::now(),
+                );
                 self.observe_debug_action(&o);
                 self.craft.observe(&o);
                 self.profession_materials.observe(&o);
@@ -1514,10 +1563,27 @@ impl LaneEngine {
                     }
                 }
                 if let ProtocolObservation::QuestGiverListReceived { giver, offer_count } = &o {
-                    self.pending_giver_interaction = None;
+                    self.confirm_quest_giver(*giver);
                     self.giver_retry_after
                         .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
+                }
+                match &o {
+                    ProtocolObservation::QuestOffer { giver, .. } => {
+                        self.confirm_quest_giver(*giver)
+                    }
+                    ProtocolObservation::QuestTurnInDialog { dialog, .. } => {
+                        self.confirm_quest_giver(dialog.giver)
+                    }
+                    _ => {}
+                }
+                if let ProtocolObservation::EntityRemoved { entity } = &o {
+                    if self
+                        .pending_giver_interaction
+                        .is_some_and(|(giver, _)| giver == *entity)
+                    {
+                        self.pending_giver_interaction = None;
+                    }
                 }
                 if let ProtocolObservation::QuestProgress { quest, .. } = &o
                     && self
@@ -1527,15 +1593,33 @@ impl LaneEngine {
                     tracing::info!(lane=?self.state.lane, quest, "quest acceptance confirmed by authoritative quest journal");
                     self.pending_accept = None;
                 }
-                if let ProtocolObservation::QuestTurnInDialog { quest, .. }
-                | ProtocolObservation::QuestRemoved { quest }
-                | ProtocolObservation::QuestCompleted { quest } = &o
-                    && self
-                        .pending_turn_in
-                        .is_some_and(|(pending_quest, _, _)| pending_quest == *quest)
-                {
-                    tracing::info!(lane=?self.state.lane, quest, "quest turn-in step confirmed by authoritative server state");
-                    self.pending_turn_in = None;
+                if let Some((quest, giver, started, step)) = self.pending_turn_in {
+                    let terminal = match &o {
+                        ProtocolObservation::QuestTurnInDialog { quest: q, dialog }
+                            if *q == quest
+                                && dialog.giver == giver
+                                && step.accepts_dialog(&dialog.stage) =>
+                        {
+                            Some(true)
+                        }
+                        ProtocolObservation::QuestCompleted { quest: q }
+                            if *q == quest && step == QuestTurnInStep::ChooseReward =>
+                        {
+                            Some(true)
+                        }
+                        ProtocolObservation::QuestRemoved { quest: q } if *q == quest => {
+                            Some(false)
+                        }
+                        ProtocolObservation::EntityRemoved { entity } if *entity == giver => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    if let Some(confirmed) = terminal {
+                        self.pending_turn_in = None;
+                        self.diagnostic(DiagnosticStream::Transition, "quest_turn_in_result",
+                            serde_json::json!({"confirmed": confirmed, "wait_ms": started.elapsed().as_millis()}));
+                    }
                 }
                 let facing_observation = match &o {
                     ProtocolObservation::PlayerPosition { position, .. }
@@ -1799,13 +1883,17 @@ impl LaneEngine {
                     }
                 }
                 if let (Some(pending), Some((mover, orientation))) =
-                    (self.pending_facing, facing_observation)
+                    (self.pending_facing.as_mut(), facing_observation)
                     && pending.mover == mover
                     && crate::action::spatial::angular_distance(orientation, pending.orientation)
                         <= pending.tolerance
                 {
                     tracing::info!(lane=?self.state.lane, orientation, "authoritative facing update confirmed; targeted action may be retried");
-                    self.pending_facing = None;
+                    if pending.quest.is_some() {
+                        pending.confirmed = true;
+                    } else {
+                        self.pending_facing = None;
+                    }
                 }
                 if facing_observation.is_some_and(|(mover, _)| {
                     self.assumed_facing
@@ -1910,6 +1998,9 @@ impl LaneEngine {
             LaneMessage::SetPause(p) => {
                 if self.state.pause != p {
                     self.state.pause = p;
+                    if !self.state.runnable() {
+                        self.pending_facing = None;
+                    }
                     self.diagnostic(
                         DiagnosticStream::Transition,
                         "pause_reasons_changed",
@@ -1922,6 +2013,9 @@ impl LaneEngine {
                 self.state.pause.insert(set);
                 self.state.pause.remove(clear);
                 if self.state.pause != previous {
+                    if !self.state.runnable() {
+                        self.pending_facing = None;
+                    }
                     self.diagnostic(
                         DiagnosticStream::Transition,
                         "pause_reasons_changed",
@@ -2009,6 +2103,7 @@ impl LaneEngine {
             }
             LaneMessage::DebugAction(request) => self.start_debug_action(request),
             LaneMessage::DebugTransportResult { action, accepted } => {
+                self.quest_transport_result(action, accepted);
                 self.debug_transport_result(action, accepted);
             }
             LaneMessage::Shutdown => {
@@ -2037,6 +2132,7 @@ impl LaneEngine {
         self.next_standalone_group_heal = None;
         self.reset_battleground_timers();
         self.last_quest_step = None;
+        self.pending_giver_interaction = None;
         self.pending_accept = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
@@ -2071,21 +2167,25 @@ impl LaneEngine {
     }
 
     async fn tick_mission(&mut self) -> bool {
+        self.expire_bot_loot(Instant::now());
         self.update_debug_action();
         if self.pending_debug.is_some() {
             return true;
         }
         if !self.state.runnable() {
+            self.pending_facing = None;
             self.pending_dismount = None;
             self.waiting(format!("lane paused by {:?}", self.state.pause));
             return true;
         }
         if self.state.activation != ActivationStage::Act {
+            self.pending_facing = None;
             self.pending_dismount = None;
             self.waiting(format!("activation stage is {:?}", self.state.activation));
             return true;
         }
         if !self.state.authoritative.session.in_world {
+            self.pending_facing = None;
             self.pending_dismount = None;
             self.waiting("configured world session is not yet authoritative".to_owned());
             return true;
@@ -2123,6 +2223,7 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
+            self.pending_facing = None;
             self.fishing = Default::default();
             self.pending_dismount = None;
             self.active_player_recovery = None;
@@ -2173,6 +2274,7 @@ impl LaneEngine {
             return running;
         }
         if self.tick_safety(&snapshot).await {
+            self.pending_facing = None;
             return true;
         }
         if let Some(attacker) = self
@@ -2207,6 +2309,7 @@ impl LaneEngine {
                 self.stop_active_movement_for_handoff("survival combat preemption")
                     .await;
             }
+            self.pending_facing = None;
             self.pending_quest_action = None;
             return self.tick_survival(attacker).await;
         }
@@ -2224,6 +2327,9 @@ impl LaneEngine {
         }
         if self.pending_dismount.is_some() {
             return true;
+        }
+        if let Some(running) = self.service_quest_facing().await {
+            return running;
         }
         if self.tick_group_loot_rolls().await {
             return true;
@@ -6496,12 +6602,12 @@ impl LaneEngine {
             tracing::warn!(lane=?self.state.lane, quest, ?giver, "quest accept confirmation timed out; allowing bounded retry");
             self.pending_accept = None;
         }
-        if let Some((quest, at, step)) = self.pending_turn_in {
+        if let Some((quest, _, at, step)) = self.pending_turn_in {
             if quest_confirmation_waiting(at, Instant::now()) {
-                self.waiting(format!("awaiting authoritative server confirmation for quest {quest} turn-in step {step}"));
+                self.waiting(format!("awaiting authoritative server confirmation for quest {quest} turn-in step {step:?}"));
                 return true;
             }
-            tracing::warn!(lane=?self.state.lane, quest, step, "quest turn-in confirmation timed out; allowing bounded retry");
+            tracing::warn!(lane=?self.state.lane, quest, ?step, "quest turn-in confirmation timed out; allowing bounded retry");
             self.pending_turn_in = None;
         }
         if let Some((giver, at)) = self.pending_giver_interaction {
@@ -6512,6 +6618,11 @@ impl LaneEngine {
                 return true;
             }
             self.defer_quest_giver(giver);
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "quest_list_timeout",
+                serde_json::json!({"wait_ms": at.elapsed().as_millis()}),
+            );
             tracing::warn!(lane=?self.state.lane, ?giver, "quest giver did not return a quest list; delaying another interaction");
             self.pending_giver_interaction = None;
         }
@@ -6537,7 +6648,6 @@ impl LaneEngine {
         if let Some((quest, giver)) = offer {
             self.set_work(QuestWorkKey::AcquireQuest { quest: Some(quest) });
             tracing::info!(lane=?self.state.lane, quest, ?giver, "quest scheduler accepting authoritative quest offer");
-            self.pending_accept = Some((quest, giver, Instant::now()));
             return self
                 .propose_command(GameplayCommand::AcceptQuest { quest, giver }, true)
                 .await;
@@ -6560,7 +6670,6 @@ impl LaneEngine {
         if let Some((giver, status)) = available_giver {
             self.set_work(QuestWorkKey::AcquireQuest { quest: None });
             tracing::info!(lane=?self.state.lane, ?giver, status, "quest scheduler opening authoritative quest giver");
-            self.pending_giver_interaction = Some((giver, Instant::now()));
             return self
                 .propose_command(GameplayCommand::Interact(giver), true)
                 .await;
@@ -7238,7 +7347,6 @@ impl LaneEngine {
             match dialog.stage {
                 wow_state::quests::QuestTurnInStage::RequestItems { can_complete: true } => {
                     tracing::info!(lane=?self.state.lane, quest, giver=?dialog.giver, "quest turn-in requesting reward after required-items confirmation");
-                    self.pending_turn_in = Some((quest, Instant::now(), "request-reward"));
                     return self
                         .propose_command(
                             GameplayCommand::RequestQuestReward {
@@ -7295,7 +7403,6 @@ impl LaneEngine {
                         wow_policy::questing::rewards::best_reward_index(&snapshot, &reward_items);
                     tracing::info!(lane=?self.state.lane, quest, giver=?dialog.giver, reward, reward_items=?reward_items, "quest turn-in selected a reward from authoritative offer data");
                     self.reward_metadata_waiting = None;
-                    self.pending_turn_in = Some((quest, Instant::now(), "choose-reward"));
                     return self
                         .propose_command(
                             GameplayCommand::ChooseQuestReward {
@@ -7312,7 +7419,6 @@ impl LaneEngine {
         let reward_giver = self.observed_quest_reward_giver(quest);
         if let Some((giver, status)) = reward_giver {
             tracing::info!(lane=?self.state.lane, quest, ?giver, status, "quest scheduler opening authoritative turn-in giver");
-            self.pending_turn_in = Some((quest, Instant::now(), "complete-quest"));
             return self
                 .propose_command(GameplayCommand::TurnInQuest { quest, giver }, true)
                 .await;
@@ -7771,9 +7877,7 @@ impl LaneEngine {
                     self.post_combat_loot = None;
                     return false;
                 }
-                if generation.saturating_sub(baseline_generation) >= 2
-                    && self.state.authoritative.inventory.current_loot.is_none()
-                {
+                if self.loot_lifecycle.completed(target, baseline_generation) {
                     tracing::info!(lane=?self.state.lane, ?target, baseline_generation, generation, "authoritative bot-owned post-combat loot transaction completed");
                     self.looted_corpses.insert(target);
                     self.pending_quest_action = None;
@@ -7787,7 +7891,11 @@ impl LaneEngine {
                     self.post_combat_loot = None;
                     return false;
                 }
-                if started.elapsed() < Duration::from_secs(6) {
+                if self
+                    .loot_lifecycle
+                    .awaits_close(target, baseline_generation)
+                    || started.elapsed() < Duration::from_secs(6)
+                {
                     self.waiting(format!(
                         "post-combat loot on {target} is awaiting authoritative loot transaction"
                     ));
@@ -7819,8 +7927,8 @@ impl LaneEngine {
                     self.pending_quest_action = None;
                     return false;
                 }
-                let transaction_completed = generation.saturating_sub(baseline_generation) >= 2
-                    && self.state.authoritative.inventory.current_loot.is_none();
+                let transaction_completed =
+                    self.loot_lifecycle.completed(target, baseline_generation);
                 if current > baseline_count {
                     tracing::info!(lane=?self.state.lane, item, ?target, baseline_count, current, baseline_generation, generation, "authoritative quest item count increased after looting");
                     self.looted_corpses.insert(target);
@@ -7838,7 +7946,11 @@ impl LaneEngine {
                     self.pending_quest_action = None;
                     return false;
                 }
-                if started.elapsed() < Duration::from_secs(6) {
+                if self
+                    .loot_lifecycle
+                    .awaits_close(target, baseline_generation)
+                    || started.elapsed() < Duration::from_secs(6)
+                {
                     self.waiting(format!("loot action for item {item} on {target} is in progress; waiting for inventory/despawn evidence"));
                     return true;
                 }
@@ -8704,6 +8816,22 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if matches!(
+            action.command,
+            GameplayCommand::Loot(_)
+                | GameplayCommand::Gather(_)
+                | GameplayCommand::GatherResource { .. }
+                | GameplayCommand::SkinCorpse { .. }
+                | GameplayCommand::UseFishingBobber(_)
+                | GameplayCommand::ProcessProfessionItem { .. }
+        ) && self
+            .loot_lifecycle
+            .blocks_open(&self.state.authoritative.inventory)
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("loot_window_busy_or_closure_unconfirmed".into());
+            return true;
+        }
         if !self.state.runnable() {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
@@ -8747,9 +8875,18 @@ impl LaneEngine {
             return true;
         }
         let mut snapshot = Snapshot::from_state(&self.state.authoritative);
+        if action_origin == PlanOrigin::Recovery
+            && self
+                .pending_facing
+                .as_ref()
+                .is_some_and(|pending| pending.quest.is_some())
+        {
+            self.pending_facing = None;
+        }
         if crate::action::spatial::profile(&original_command).is_some() {
-            if let Some(pending) = self.pending_facing {
-                if pending.started_at.elapsed() < Duration::from_secs(1) {
+            if let Some(pending) = self.pending_facing.as_ref() {
+                if pending.quest.is_some() || pending.started_at.elapsed() < Duration::from_secs(1)
+                {
                     self.waiting(
                         "targeted action is waiting for authoritative facing confirmation".into(),
                     );
@@ -9020,7 +9157,170 @@ impl LaneEngine {
         }
     }
 
+    fn quest_lifecycle_confirmation(
+        &self,
+        command: &GameplayCommand,
+    ) -> Option<QuestLifecycleConfirmation> {
+        use GameplayCommand::*;
+        Some(match *command {
+            Interact(giver)
+                if matches!(self.state.mission.intent, MissionIntent::Quest)
+                    && self.current_work.as_ref().is_some_and(|work| {
+                        matches!(work.key, QuestWorkKey::AcquireQuest { .. })
+                    }) =>
+            {
+                QuestLifecycleConfirmation::Giver(giver)
+            }
+            AcceptQuest { quest, giver } => QuestLifecycleConfirmation::Accept(quest, giver),
+            TurnInQuest { quest, giver } => {
+                QuestLifecycleConfirmation::TurnIn(quest, giver, QuestTurnInStep::Open)
+            }
+            RequestQuestReward { quest, giver } => {
+                QuestLifecycleConfirmation::TurnIn(quest, giver, QuestTurnInStep::RequestReward)
+            }
+            ChooseQuestReward { quest, giver, .. } => {
+                QuestLifecycleConfirmation::TurnIn(quest, giver, QuestTurnInStep::ChooseReward)
+            }
+            _ => return None,
+        })
+    }
+
+    fn confirm_quest_giver(&mut self, giver: EntityId) {
+        if let Some((pending, started)) = self.pending_giver_interaction
+            && pending == giver
+        {
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "quest_list_confirmed",
+                serde_json::json!({"wait_ms": started.elapsed().as_millis()}),
+            );
+        }
+        if self.state.authoritative.session.in_world
+            && self
+                .pending_giver_interaction
+                .is_some_and(|(pending, _)| pending == giver)
+        {
+            self.pending_giver_interaction = None;
+        }
+    }
+
+    async fn service_quest_facing(&mut self) -> Option<bool> {
+        let pending = self.pending_facing.as_ref()?;
+        let (command, stamp, position) = pending.quest.as_ref()?;
+        let now = self.state.stamp();
+        let authority_unchanged = (
+            stamp.worker,
+            stamp.mission,
+            stamp.permission,
+            stamp.ownership,
+            stamp.movement,
+        ) == (
+            now.worker,
+            now.mission,
+            now.permission,
+            now.ownership,
+            now.movement,
+        );
+        let mover = self
+            .state
+            .authoritative
+            .control
+            .mover
+            .or_else(|| self.authoritative_player_id());
+        let present = crate::action::spatial::profile(command).is_some_and(|profile| {
+            self.state
+                .authoritative
+                .entities
+                .0
+                .contains_key(&profile.target)
+        });
+        if !authority_unchanged
+            || pending.mover != mover
+            || !present
+            || self.active_mover_position().is_none_or(|now| {
+                now.map != position.map || now.point.distance(position.point) > 0.75
+            })
+            || self.pending_movement.is_some()
+        {
+            self.pending_facing = None;
+            return None;
+        }
+        if !pending.confirmed && pending.started_at.elapsed() < Duration::from_secs(1) {
+            return Some(true);
+        }
+        let pending = self
+            .pending_facing
+            .take()
+            .expect("checked facing prerequisite");
+        let (command, _, _) = pending.quest.expect("checked quest prerequisite");
+        if !pending.confirmed
+            && let Some(mover) = pending.mover
+        {
+            self.assumed_facing = Some((
+                mover,
+                pending.orientation,
+                Instant::now() + Duration::from_secs(1),
+            ));
+        }
+        self.diagnostic(DiagnosticStream::Transition, "quest_facing_resumed", serde_json::json!({
+            "elapsed_ms": pending.started_at.elapsed().as_millis(), "confirmed": pending.confirmed,
+        }));
+        let running = self.propose_command(command, true).await;
+        if !pending.confirmed {
+            self.assumed_facing = None;
+        }
+        Some(running)
+    }
+
+    fn quest_transport_result(&mut self, action: ActionId, accepted: bool) {
+        let Some((pending, confirmation)) = self.pending_quest_transport else {
+            return;
+        };
+        if pending != action {
+            return;
+        }
+        self.pending_quest_transport = None;
+        if accepted {
+            return;
+        }
+        match confirmation {
+            QuestLifecycleConfirmation::Giver(giver)
+                if self
+                    .pending_giver_interaction
+                    .is_some_and(|(g, _)| g == giver) =>
+            {
+                self.pending_giver_interaction = None;
+                self.defer_quest_giver(giver);
+            }
+            QuestLifecycleConfirmation::Accept(quest, giver)
+                if self
+                    .pending_accept
+                    .is_some_and(|(q, g, _)| q == quest && g == giver) =>
+            {
+                self.pending_accept = None;
+                self.defer_quest_giver(giver);
+            }
+            QuestLifecycleConfirmation::TurnIn(quest, giver, step)
+                if self
+                    .pending_turn_in
+                    .is_some_and(|(q, g, _, s)| q == quest && g == giver && s == step) =>
+            {
+                self.pending_turn_in = None;
+                self.last_quest_step = Some(Instant::now());
+            }
+            _ => return,
+        }
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "quest_transport_rejected",
+            serde_json::json!({"action_id": action.get()}),
+        );
+    }
+
     async fn send_validated_action(&mut self, action: SendableAction) -> bool {
+        let quest_dispatch = (action.origin() == PlanOrigin::SystemPolicy)
+            .then(|| self.quest_lifecycle_confirmation(action.command()))
+            .flatten();
         let repair_request = matches!(action.command(), GameplayCommand::RepairEquipment { .. });
         let skin_target = match action.command() {
             GameplayCommand::SkinCorpse { target, .. } => Some(*target),
@@ -9029,12 +9329,33 @@ impl LaneEngine {
         let gather_request = skin_target.is_some()
             || matches!(action.command(), GameplayCommand::GatherResource { .. });
         tracing::info!(lane=?self.state.lane, action=?action.id(), command=?action.command(), "validated gameplay action queued for proxy");
+        let action_id = action.id();
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
         self.last_dispatch = if sent {
             DispatchOutcome::Sent
         } else {
             DispatchOutcome::TransportClosed
         };
+        if sent && let Some(confirmation) = quest_dispatch {
+            self.pending_quest_transport = Some((action_id, confirmation));
+            let now = Instant::now();
+            match confirmation {
+                QuestLifecycleConfirmation::Giver(giver) => {
+                    self.pending_giver_interaction = Some((giver, now))
+                }
+                QuestLifecycleConfirmation::Accept(quest, giver) => {
+                    self.pending_accept = Some((quest, giver, now))
+                }
+                QuestLifecycleConfirmation::TurnIn(quest, giver, step) => {
+                    self.pending_turn_in = Some((quest, giver, now, step))
+                }
+            }
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "quest_interaction_dispatched",
+                serde_json::json!({"confirmation_ms": QUEST_CONFIRMATION_TIMEOUT.as_millis()}),
+            );
+        }
         if sent && let Some(target) = skin_target {
             self.attempted_skinning.insert(target);
         }
@@ -9077,6 +9398,11 @@ impl LaneEngine {
                 tracing::info!(lane=?self.state.lane, orientation=requirement.orientation, tolerance=requirement.tolerance, resume=?original_command, "shared facing precondition queued before targeted action");
                 let sent = self.proxy.send(WorkerToProxy::Action(face)).await.is_ok();
                 if sent {
+                    self.diagnostic(
+                        DiagnosticStream::Transition,
+                        "facing_request",
+                        serde_json::json!({}),
+                    );
                     self.pending_facing = Some(PendingFacing {
                         mover: self.state.authoritative.control.mover.or_else(|| {
                             self.state
@@ -9087,6 +9413,14 @@ impl LaneEngine {
                         }),
                         orientation: requirement.orientation,
                         tolerance: requirement.tolerance,
+                        confirmed: false,
+                        quest: self
+                            .quest_lifecycle_confirmation(original_command)
+                            .and_then(|_| {
+                                self.active_mover_position().map(|position| {
+                                    (original_command.clone(), self.state.stamp(), position)
+                                })
+                            }),
                         started_at: Instant::now(),
                     });
                 }
@@ -9139,6 +9473,7 @@ impl LaneEngine {
         self.last_quest_step = None;
         self.pending_accept = None;
         self.pending_giver_interaction = None;
+        self.pending_quest_transport = None;
         self.giver_retry_after.clear();
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
@@ -13159,8 +13494,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn opened_and_closed_loot_marks_corpse_complete() {
+    #[tokio::test]
+    async fn opened_and_closed_loot_marks_corpse_complete() {
         let (mut engine, _proxy_rx) = test_engine(
             Mission::quest(MissionId(1)),
             wow_state::AuthoritativeState::default(),
@@ -13171,19 +13506,17 @@ mod tests {
             baseline_generation: 0,
             started: Instant::now(),
         });
-        reduce(
-            &mut engine.state.authoritative,
-            ProtocolObservation::LootOpened {
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LootOpened {
                 target,
                 ownership: wow_state::LootOwnership::Bot,
-            },
-        );
-        reduce(
-            &mut engine.state.authoritative,
-            ProtocolObservation::LootClosed {
+            }))
+            .await;
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LootClosed {
                 ownership: wow_state::LootOwnership::Bot,
-            },
-        );
+            }))
+            .await;
 
         assert!(!engine.pending_quest_action_blocks());
         assert!(engine.looted_corpses.contains(&target));
@@ -13435,6 +13768,143 @@ mod tests {
             interaction.command(),
             &GameplayCommand::UseGameObject(target)
         );
+    }
+
+    #[tokio::test]
+    async fn turn_in_evidence_requires_matching_giver_and_next_stage() {
+        use wow_state::quests::{QuestTurnInDialog, QuestTurnInStage};
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let giver = EntityId(41);
+        engine.pending_turn_in = Some((287, giver, Instant::now(), QuestTurnInStep::RequestReward));
+        for (other, stage, expected) in [
+            (
+                EntityId(42),
+                QuestTurnInStage::OfferReward {
+                    reward_items: vec![],
+                },
+                true,
+            ),
+            (
+                giver,
+                QuestTurnInStage::RequestItems { can_complete: true },
+                true,
+            ),
+            (
+                giver,
+                QuestTurnInStage::OfferReward {
+                    reward_items: vec![],
+                },
+                false,
+            ),
+        ] {
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestTurnInDialog {
+                        quest: 287,
+                        dialog: QuestTurnInDialog {
+                            giver: other,
+                            stage,
+                        },
+                    },
+                ))
+                .await;
+            assert_eq!(engine.pending_turn_in.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn rejected_quest_transport_only_clears_matching_dispatch() {
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let giver = EntityId(41);
+        engine.pending_giver_interaction = Some((giver, Instant::now()));
+        engine.pending_quest_transport =
+            Some((ActionId(4), QuestLifecycleConfirmation::Giver(giver)));
+        engine.quest_transport_result(ActionId(3), false);
+        assert!(engine.pending_giver_interaction.is_some());
+        engine.quest_transport_result(ActionId(4), false);
+        assert!(engine.pending_giver_interaction.is_none());
+        assert!(engine.giver_retry_after.contains_key(&giver));
+    }
+
+    #[tokio::test]
+    async fn quest_facing_preparation_never_arms_response_until_original_send() {
+        for confirmed in [true, false] {
+            let giver = EntityId(9);
+            let mut state = wow_state::AuthoritativeState::default();
+            state.session.in_world = true;
+            state.session.character_guid = Some(1);
+            let start = WorldPosition::default();
+            state.position.player = Some(start);
+            state.entities.0.insert(
+                giver,
+                wow_state::entities::EntityState {
+                    id: giver,
+                    kind: wow_state::entities::EntityKind::Unit,
+                    interactable: true,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(0., 3., 0.),
+                        orientation: -std::f32::consts::FRAC_PI_2,
+                        ..start
+                    }),
+                    ..Default::default()
+                },
+            );
+            let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(9)), state);
+            engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+            assert!(
+                engine
+                    .propose_command(GameplayCommand::Interact(giver), true)
+                    .await
+            );
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if matches!(action.command(), GameplayCommand::FaceDirection { .. })));
+            assert!(engine.pending_giver_interaction.is_none());
+            assert_eq!(engine.service_quest_facing().await, Some(true));
+            assert!(proxy.try_recv().is_err());
+            if confirmed {
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::PlayerPosition {
+                                position: WorldPosition {
+                                    orientation: std::f32::consts::FRAC_PI_2,
+                                    ..start
+                                },
+                                moving: false,
+                                flags: 0,
+                                client_time: 1,
+                            }
+                        ))
+                        .await
+                );
+            } else {
+                engine.pending_facing.as_mut().unwrap().started_at =
+                    Instant::now() - Duration::from_secs(1);
+            }
+            assert_eq!(engine.service_quest_facing().await, Some(true));
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::Interact(giver)));
+            assert!(
+                engine
+                    .pending_giver_interaction
+                    .is_some_and(|(target, _)| target == giver)
+            );
+            assert_eq!(engine.service_quest_facing().await, None);
+            assert!(proxy.try_recv().is_err());
+            for who in [EntityId(20), giver] {
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::QuestGiverListReceived {
+                                giver: who,
+                                offer_count: 0,
+                            }
+                        ))
+                        .await
+                );
+                assert_eq!(engine.pending_giver_interaction.is_none(), who == giver);
+            }
+        }
     }
 
     fn interrupt_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, EntityId) {

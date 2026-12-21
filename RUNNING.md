@@ -171,7 +171,7 @@ the first record and then in batches. Other streams flush every record.
 
 ### Worker binary discovery
 
-When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 3.
+When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 4.
 
 ## Project details and generated runtime data
 

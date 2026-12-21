@@ -6,6 +6,7 @@ pub mod capabilities;
 pub mod control;
 pub mod delta;
 pub mod desync;
+pub mod diagnostic_performance;
 pub mod entities;
 pub mod group;
 pub mod inventory;

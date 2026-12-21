@@ -31,6 +31,10 @@ impl ProcessingEvidence {
         }
     }
 
+    pub(super) fn matches_loot_target(&self, target: EntityId) -> bool {
+        self.selection.item_guid == target
+    }
+
     /// The stock proxy reports bot-owned loot only after matching GUID and
     /// profession loot type. Input consumption does not prove specific output.
     pub(super) fn observe(

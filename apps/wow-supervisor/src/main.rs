@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod operator;
+mod receipts;
 use anyhow::{Context, Result, bail};
 use local_ip_address::local_ip;
 #[cfg(not(target_os = "macos"))]
@@ -114,6 +115,7 @@ struct WorkerDisconnect {
 }
 
 struct LaneIo {
+    receipts: Arc<receipts::Receipts>,
     worker_to_proxy: mpsc::Sender<WorkerToProxy>,
     worker_available: watch::Sender<bool>,
     proxy_to_worker: Mutex<Option<mpsc::Receiver<ProxyToWorker>>>,
@@ -258,6 +260,7 @@ async fn main() -> Result<()> {
     let worker_control_endpoint = local_worker_endpoint(actual_control_bind).to_string();
     tracing::info!(bind=%actual_control_bind, "worker control listener ready");
 
+    let receipts = Arc::new(receipts::Receipts::default());
     let mut managed = Vec::new();
     let mut lane_io = HashMap::<LaneId, Arc<LaneIo>>::new();
     let mut terminal_routes = HashMap::<String, Vec<TerminalRoute>>::new();
@@ -286,6 +289,7 @@ async fn main() -> Result<()> {
                 lane_io.insert(
                     account.lane,
                     Arc::new(LaneIo {
+                        receipts: receipts.clone(),
                         worker_to_proxy: w2p_tx,
                         worker_available,
                         proxy_to_worker: Mutex::new(Some(p2w_rx)),
@@ -381,7 +385,7 @@ async fn main() -> Result<()> {
     }
 
     #[cfg(unix)]
-    let _operator = operator::listen(
+    let _operator = operator::listen_with_receipts(
         &app_paths.state,
         &run_id,
         &config,
@@ -391,6 +395,7 @@ async fn main() -> Result<()> {
             .map(|(&lane, route)| (lane, route.command_tx.clone()))
             .collect(),
         args.enable_debug_actions,
+        receipts,
     )
     .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
     .ok();
@@ -1293,6 +1298,7 @@ async fn supervise_connection(
                     }
                     log_worker_event(event);
                 }
+                WorkerWire::DebugReceipt(update) => route.receipts.update(lane, generation, update),
                 WorkerWire::Hello { .. } => bail!("worker sent duplicate Hello"),
             }
         }
@@ -1430,6 +1436,7 @@ async fn retire_worker_lane(
     let (_, mut child) = children.swap_remove(index);
     if let Some(route) = routes.get(&lane) {
         route.worker_available.send_replace(false);
+        route.receipts.lost(lane, route.generation);
         // If the worker never attached, close the receiver halves held in
         // the route. A finished transport has already dropped its halves.
         route.commands.lock().await.take();
@@ -1831,6 +1838,7 @@ mod tests {
             let (worker_to_proxy, _) = mpsc::channel(1);
             let (command_tx, commands) = mpsc::channel(1);
             Arc::new(LaneIo {
+                receipts: Default::default(),
                 worker_to_proxy,
                 proxy_to_worker: Mutex::new(Some(proxy_to_worker)),
                 commands: Mutex::new(Some(commands)),
@@ -1880,6 +1888,7 @@ mod tests {
             .try_send(SupervisorCommand::StartLane(lane))
             .unwrap();
         let route = Arc::new(LaneIo {
+            receipts: Default::default(),
             worker_available: watch::channel(true).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
@@ -1966,6 +1975,7 @@ mod tests {
         let (worker_tx, _worker_rx) = mpsc::channel(1);
         let (command_tx, commands) = mpsc::channel(1);
         let route = Arc::new(LaneIo {
+            receipts: Default::default(),
             worker_available: watch::channel(true).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),

@@ -213,7 +213,9 @@ async fn main() -> Result<()> {
 
     let (lane_tx, lane_rx) = mpsc::channel(256);
     let (proxy_tx, proxy_rx) = mpsc::channel(256);
+    let (receipt_tx, receipt_rx) = mpsc::channel(256);
     let mut engine = LaneEngine::new(initial_state(&args), lane_rx, proxy_tx)
+        .with_debug_receipts(receipt_tx)
         .with_movement_controller(movement_controller)
         .with_runtime_tuning(args.runtime_tuning.clone())
         .with_diagnostics(diagnostics.clone());
@@ -224,7 +226,7 @@ async fn main() -> Result<()> {
     let lane = args.lane;
     let generation = args.generation;
     let (transport, engine_stopped) = tokio::select! {
-        result = run_transport(reader, writer, proxy_rx, &lane_tx, lane, generation, &diagnostics) => (result, false),
+        result = run_transport(reader, writer, proxy_rx, Some(receipt_rx), &lane_tx, lane, generation, &diagnostics) => (result, false),
         result = &mut engine_task => (result.context("worker engine task failed"), true),
     };
 
@@ -251,6 +253,7 @@ async fn run_transport(
     reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     mut proxy_rx: mpsc::Receiver<wow_control_proto::WorkerToProxy>,
+    mut receipts: Option<mpsc::Receiver<wow_control_proto::DebugReceiptUpdate>>,
     lane_tx: &mpsc::Sender<LaneMessage>,
     lane: LaneId,
     generation: WorkerGeneration,
@@ -262,6 +265,18 @@ async fn run_transport(
             tokio::select! {
                 _ = heartbeat.tick() => {
                     write_frame(&mut writer, &WorkerWire::Event(WorkerEvent::Heartbeat { lane, generation })).await?;
+                }
+                receipt = async {
+                    match &mut receipts {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(receipt) = receipt {
+                        write_frame(&mut writer, &WorkerWire::DebugReceipt(receipt)).await?;
+                    } else {
+                        receipts = None;
+                    }
                 }
                 message = proxy_rx.recv() => {
                     let Some(message) = message else { break; };
@@ -284,7 +299,6 @@ async fn read_control(
     generation: WorkerGeneration,
     diagnostics: &DiagnosticLogger,
 ) -> Result<()> {
-    let mut debug_transport_enabled = false;
     loop {
         let message = match read_frame::<_, SupervisorWire>(&mut reader).await {
             Ok(message) => message,
@@ -369,11 +383,10 @@ async fn read_control(
                         "accepted": accepted,
                     }),
                 );
-                if debug_transport_enabled
-                    && lane_tx
-                        .send(LaneMessage::DebugTransportResult { action, accepted })
-                        .await
-                        .is_err()
+                if lane_tx
+                    .send(LaneMessage::DebugTransportResult { action, accepted })
+                    .await
+                    .is_err()
                 {
                     break;
                 }
@@ -449,7 +462,6 @@ async fn read_control(
             }) if target == lane => {
                 // The worker reader handles these frames in order. Start watching
                 // before the engine can send a request or its prerequisite stop.
-                debug_transport_enabled = true;
                 if lane_tx
                     .send(LaneMessage::DebugAction(request))
                     .await
@@ -495,6 +507,7 @@ mod tests {
                 reader,
                 writer,
                 proxy_rx,
+                None,
                 &lane_tx,
                 LaneId(1),
                 WorkerGeneration(1),
@@ -573,6 +586,7 @@ mod tests {
                 worker_reader,
                 worker_writer,
                 proxy_rx,
+                None,
                 &lane_tx,
                 lane,
                 generation,

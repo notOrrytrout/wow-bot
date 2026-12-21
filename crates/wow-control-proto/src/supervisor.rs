@@ -63,6 +63,8 @@ pub enum OperatorOperation {
     Quest,
     Clear,
     DebugAction(DebugGameplayRequest),
+    ActionStatus { request_id: u64 },
+    ActionHistory { limit: usize },
 }
 
 #[cfg(test)]

@@ -82,7 +82,23 @@ impl LaneEngine {
         }
     }
 
+    pub fn with_debug_receipts(
+        mut self,
+        sender: mpsc::Sender<wow_control_proto::DebugReceiptUpdate>,
+    ) -> Self {
+        self.debug_receipts = Some(sender);
+        self
+    }
+
     fn debug_status(&self, id: u64, status: &str, reason: &str, terminal: bool) {
+        if let Some(sender) = &self.debug_receipts {
+            let _ = sender.try_send(wow_control_proto::DebugReceiptUpdate {
+                request_id: id,
+                status: status.into(),
+                reason: reason.into(),
+                terminal,
+            });
+        }
         self.diagnostic(
             DiagnosticStream::Transition,
             "debug_action_status",
@@ -95,6 +111,14 @@ impl LaneEngine {
     pub(super) fn finish_debug_action(&mut self, status: &str, reason: &str) {
         if let Some(pending) = self.pending_debug.take() {
             self.debug_status(pending.id, status, reason, true);
+        }
+    }
+
+    pub(super) fn expire_debug_processing_loot(&mut self, target: EntityId) {
+        if self.pending_debug.as_ref().is_some_and(|pending| {
+            matches!(&pending.evidence, DebugEvidence::Processing(evidence) if evidence.matches_loot_target(target))
+        }) {
+            self.finish_debug_action("timeout", "processing_loot_close_unconfirmed");
         }
     }
 
@@ -131,6 +155,11 @@ impl LaneEngine {
         task: TaskId,
         command: GameplayCommand,
     ) -> Result<SendableAction, String> {
+        if matches!(&command, GameplayCommand::ProcessProfessionItem { .. })
+            && self.loot_lifecycle.blocks_open(&snapshot.state.inventory)
+        {
+            return Err("loot_window_busy_or_closure_unconfirmed".to_owned());
+        }
         let action = ProposedAction {
             id,
             task,
@@ -256,6 +285,12 @@ impl LaneEngine {
                 Ok(action) => action,
                 Err(reason) => return reject(self, &reason),
             };
+        self.debug_status(
+            request.request_id,
+            "validated",
+            "worker_validation_passed",
+            false,
+        );
         let Ok(permit) = self.proxy.clone().try_reserve_owned() else {
             return reject(self, "worker_transport_unavailable");
         };
@@ -645,6 +680,7 @@ impl LaneEngine {
                 true,
             );
         } else {
+            self.debug_status(pending.id, "dispatched", "proxy_transport_accepted", false);
             self.pending_debug = Some(pending);
         }
     }

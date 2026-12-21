@@ -24,6 +24,7 @@ const ACK_DEADLINE: Duration = Duration::from_secs(1);
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 
 struct Operator {
+    receipts: Arc<super::receipts::Receipts>,
     lanes: Vec<(LaneId, String)>,
     routes: Vec<TerminalRoute>,
     worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
@@ -37,10 +38,24 @@ impl Operator {
             return json!({"error":"unsupported_version"});
         }
         let Some(key) = request.selector else {
-            return if matches!(request.operation, Op::Status) {
-                self.status.clone()
-            } else {
-                json!({"error":"selector_required"})
+            return match request.operation {
+                Op::Status => self.status.clone(),
+                Op::ActionStatus { request_id } => {
+                    let matches: Vec<_> = self
+                        .lanes
+                        .iter()
+                        .flat_map(|(lane, _)| self.receipts.query(*lane, Some(request_id), 1))
+                        .collect();
+                    if matches.len() > 1 {
+                        json!({"error":"ambiguous_request"})
+                    } else {
+                        json!({"receipt":matches.into_iter().next()})
+                    }
+                }
+                Op::ActionHistory { limit } if self.lanes.len() == 1 => {
+                    json!({"receipts":self.receipts.query(self.lanes[0].0, None, limit)})
+                }
+                _ => json!({"error":"selector_required"}),
             };
         };
         let parsed_lane = key.parse::<u64>().ok();
@@ -87,6 +102,12 @@ impl Operator {
             Op::Manual => self.terminal(lane, ".bot off").await,
             Op::Quest => self.terminal(lane, ".bot quest").await,
             Op::Clear => self.terminal(lane, ".bot clear").await,
+            Op::ActionStatus { request_id } => {
+                json!({"receipt":self.receipts.query(lane, Some(request_id), 1).into_iter().next()})
+            }
+            Op::ActionHistory { limit } => {
+                json!({"receipts":self.receipts.query(lane, None, limit)})
+            }
             Op::DebugAction(request) => {
                 if !self.debug_actions_enabled {
                     return json!({"error":"debug_actions_disabled"});
@@ -94,20 +115,25 @@ impl Operator {
                 if Some(request.expected_run_id.as_str()) != self.status["run_id"].as_str() {
                     return json!({"error":"debug_session_changed"});
                 }
-                if request.expires_unix_ms <= Millis::wall_clock_now().0 {
+                if !(1..=60_000).contains(
+                    &request
+                        .expires_unix_ms
+                        .saturating_sub(Millis::wall_clock_now().0),
+                ) {
                     return json!({"error":"debug_action_expired"});
                 }
                 let request_id = request.request_id;
                 let Some(route) = self.worker_routes.get(&lane) else {
                     return json!({"error":"dispatch_unavailable"});
                 };
-                if route
-                    .try_send(SupervisorCommand::DebugAction { lane, request })
-                    .is_err()
-                {
+                let Ok(permit) = route.try_reserve() else {
                     return json!({"error":"dispatch_unavailable"});
+                };
+                if let Err(error) = self.receipts.queue(lane, &request) {
+                    return json!({"error":error});
                 }
-                json!({"queued":true,"applied":null,"lane":lane,"request_id":request_id,"run_id":self.status["run_id"]})
+                permit.send(SupervisorCommand::DebugAction { lane, request });
+                json!({"queued":true,"phase":"queued","applied":null,"lane":lane,"request_id":request_id,"run_id":self.status["run_id"]})
             }
         }
     }
@@ -188,6 +214,7 @@ fn remove_own_socket(path: &Path, device: u64, inode: u64) {
     }
 }
 
+#[cfg(test)]
 pub fn listen(
     state: &Path,
     run: &str,
@@ -195,6 +222,25 @@ pub fn listen(
     routes: &HashMap<String, Vec<TerminalRoute>>,
     worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
     debug_actions_enabled: bool,
+) -> io::Result<Endpoint> {
+    listen_with_receipts(
+        state,
+        run,
+        config,
+        routes,
+        worker_routes,
+        debug_actions_enabled,
+        Default::default(),
+    )
+}
+pub fn listen_with_receipts(
+    state: &Path,
+    run: &str,
+    config: &AppConfig,
+    routes: &HashMap<String, Vec<TerminalRoute>>,
+    worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
+    debug_actions_enabled: bool,
+    receipts: Arc<super::receipts::Receipts>,
 ) -> io::Result<Endpoint> {
     let dir = state.join("operator");
     wow_infra::security::paths::reject_symlink_path(&dir)?;
@@ -237,9 +283,10 @@ pub fn listen(
         .filter(|a| a.enabled)
         .map(|a| (a.lane, effective_bot_id(a).to_owned()))
         .collect::<Vec<_>>();
-    let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"debug_actions_enabled":debug_actions_enabled,"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
+    let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"debug_actions_enabled":debug_actions_enabled,"debug_receipts":true,"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
         "config":{"worker_queue":config.runtime.worker_queue,"handshake_timeout_ms":config.runtime.handshake_timeout_ms,"tuning":config.runtime.runtime_tuning}});
     let op = Arc::new(Operator {
+        receipts,
         lanes,
         status,
         routes: routes.values().flatten().cloned().collect(),
@@ -347,6 +394,7 @@ mod tests {
             worker_routes: HashMap::from([(LaneId(2), tx)]),
             status: json!({}),
             debug_actions_enabled: false,
+            receipts: Default::default(),
         };
         let pause = |selector: &str| OperatorRequest {
             version: PROTOCOL_VERSION,
@@ -378,6 +426,7 @@ mod tests {
             worker_routes: HashMap::from([(LaneId(1), blocked_tx), (LaneId(2), ready_tx)]),
             status: json!({}),
             debug_actions_enabled: false,
+            receipts: Default::default(),
         };
         let pause = |selector: &str| OperatorRequest {
             version: PROTOCOL_VERSION,
