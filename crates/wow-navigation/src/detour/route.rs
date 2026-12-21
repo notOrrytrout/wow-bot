@@ -1263,6 +1263,149 @@ pub(super) fn log_nearest_polygon_failure(
 mod tests {
     use super::*;
 
+    // Four-yard grid cells with explicit edge links. Identical XY cells on
+    // different levels are intentionally disconnected; only an authored ramp
+    // could join them. Detour uses y for vertical.
+    fn ordinary_surface_grid(cells: &[(i32, i32, i32)], rise_per_x: f32) -> DetourTile {
+        let mut vertices = Vec::new();
+        let mut polygons = Vec::new();
+        for &(x, z, floor) in cells {
+            let first = vertices.len() as u16;
+            let (x, z) = (4. * x as f32, 4. * z as f32);
+            for (dx, dz) in [(0., 0.), (4., 0.), (4., 4.), (0., 4.)] {
+                vertices.push([x + dx, floor as f32 + rise_per_x * (x + dx), z + dz]);
+            }
+            polygons.push([first, first + 1, first + 2, first + 3]);
+        }
+        let refs: Vec<&[u16]> = polygons.iter().map(|poly| poly.as_slice()).collect();
+        let mut tile = test_tile(vertices, &refs);
+        for (index, detail) in tile.detail_meshes.iter_mut().enumerate() {
+            detail.triangle_base = (2 * index) as u32;
+            detail.triangle_count = 2;
+            tile.detail_triangles.extend([[0, 1, 2, 0], [0, 2, 3, 0]]);
+        }
+        for (polygon, &(x, z, floor)) in tile.polygons.iter_mut().zip(cells) {
+            polygon.neighbors = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                .into_iter()
+                .map(|(dx, dz)| {
+                    cells
+                        .iter()
+                        .position(|&cell| cell == (x + dx, z + dz, floor))
+                        .map_or(0, |index| index as u16 + 1)
+                })
+                .collect();
+        }
+        tile
+    }
+
+    #[test]
+    fn ordinary_flat_and_slope_routes_stay_on_the_connected_surface() {
+        for rise in [0., 0.125] {
+            let tiles = [ordinary_surface_grid(
+                &[(0, 0, 0), (1, 0, 0), (2, 0, 0)],
+                rise,
+            )];
+            let start = DetourPoint {
+                x: 1.,
+                y: rise,
+                z: 2.,
+            };
+            let end = DetourPoint {
+                x: 11.,
+                y: 11. * rise,
+                z: 2.,
+            };
+            let route = route_loaded_tiles(&tiles, start, end, false, 64).unwrap();
+            assert_eq!(route.first(), Some(&start));
+            assert_eq!(route.last(), Some(&end));
+            assert!(route.windows(2).all(|points| points[0].x <= points[1].x));
+            assert!(
+                route
+                    .iter()
+                    .all(|point| (point.y - rise * point.x).abs() < 0.001)
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_switchback_uses_the_connected_end_instead_of_cutting_the_gap() {
+        let tiles = [ordinary_surface_grid(
+            &[
+                (0, 0, 0),
+                (1, 0, 0),
+                (2, 0, 0),
+                (2, 1, 0),
+                (2, 2, 0),
+                (1, 2, 0),
+                (0, 2, 0),
+            ],
+            0.,
+        )];
+        let start = DetourPoint {
+            x: 1.,
+            y: 0.,
+            z: 2.,
+        };
+        let end = DetourPoint {
+            x: 1.,
+            y: 0.,
+            z: 10.,
+        };
+        let route = route_loaded_tiles(&tiles, start, end, false, 64).unwrap();
+        assert_eq!(route.last(), Some(&end));
+        assert!(
+            route.iter().any(|point| point.x >= 8.),
+            "the passage connects only at the far end"
+        );
+        // Sample each straight segment inside the central gap, where no
+        // walkable cell exists until the rightmost column.
+        for pair in route.windows(2) {
+            for i in 0..=64 {
+                let t = i as f32 / 64.;
+                let x = pair[0].x + (pair[1].x - pair[0].x) * t;
+                let z = pair[0].z + (pair[1].z - pair[0].z) * t;
+                assert!(z <= 4.001 || z >= 7.999 || x >= 7.999);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_stacked_tunnel_ground_and_bridge_do_not_share_routes() {
+        let cells: Vec<_> = [0, 4, 8]
+            .into_iter()
+            .flat_map(|floor| [(0, 0, floor), (1, 0, floor), (2, 0, floor)])
+            .collect();
+        let tiles = [ordinary_surface_grid(&cells, 0.)];
+        for (floor, alternate) in [(0., 4.), (4., 8.), (8., 0.)] {
+            let start = DetourPoint {
+                x: 1.,
+                y: floor,
+                z: 2.,
+            };
+            let end = DetourPoint {
+                x: 11.,
+                y: floor,
+                z: 2.,
+            };
+            let route = route_loaded_tiles(&tiles, start, end, false, 64).unwrap();
+            assert_eq!(route.last(), Some(&end));
+            assert!(route.iter().all(|point| (point.y - floor).abs() < 0.001));
+            assert!(
+                route_loaded_tiles(
+                    &tiles,
+                    start,
+                    DetourPoint {
+                        y: alternate,
+                        ..end
+                    },
+                    false,
+                    64
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn direct_route_cannot_replace_its_last_point_with_an_unreached_stacked_floor() {
         let tile = test_tile(

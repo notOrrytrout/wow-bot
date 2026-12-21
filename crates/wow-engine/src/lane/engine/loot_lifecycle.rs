@@ -128,6 +128,7 @@ impl LaneEngine {
             self.post_combat_loot = None;
         }
         self.expire_debug_processing_loot(target);
+        self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
         self.diagnostic(DiagnosticStream::Transition, "loot_close_timeout",
             serde_json::json!({"target": target, "server_close_confirmed": false, "reopen_blocked": true}));
     }

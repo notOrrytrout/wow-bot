@@ -56,3 +56,35 @@ position samples available to it; the retained runs are not a continuous,
 independent authoritative server trajectory. No cause is attributed to the
 unresolved live server alert, and no movement timing, geometry validation,
 proxy, or protection settings were changed.
+
+## Movement lifecycle and watchdog
+
+Baseline: `a54f49a` (keep `8dd6a7c` for quest comparisons). The worker emits
+bounded ordinary-movement records: planned destination, first selected point,
+first enqueued command, its matching transport receipt, first newer active
+mover observation after dispatch, and arrival in the existing reach envelope.
+These are separate facts. The selected and dispatched sample need not be the
+same action if an earlier selection never dispatched. A newer worker position
+sample does not prove that one particular command caused it. The movement ID
+and epoch identify the observed worker operation, not a server-side action.
+The local geometry probes describe terrain support; they are not a substitute
+for authoritative position. Movement cadence, collision policy, route ownership,
+proxy behavior and server safeguards are unchanged.
+
+Synthetic map coverage includes flat and sloped paths, a connected switchback
+around an impassable gap, and three disconnected overlapping surfaces.
+Local real-map tunnel/approach, seam and Frostmane checks remain separate.
+This does not validate the visual appearance from another client, all bridge
+or cave entrances in the real world, or the live server discrepancy.
+
+The shared watchdog is observation-only, uses at most 64 keys per lane,
+and forgets inactive entries after two minutes or on mission/session reset.
+It records one warning on the third matching terminal failure, and one
+recovery notice if corresponding authoritative evidence subsequently arrives.
+The elapsed interval begins at the first counted terminal failure. A timeout,
+an incomplete quest response, a transport enqueue or a retry does not prove
+progress. A matched actionable giver response, inventory gain or the appropriate
+bot-owned loot closure, confirmed target facing, or a fresh observed movement
+arrival can end the corresponding failure streak. Movement keys use a rounded
+destination and purpose, so they represent a local cohort, not a unique route.
+Existing retry and safety policy alone decide whether to defer or replan.

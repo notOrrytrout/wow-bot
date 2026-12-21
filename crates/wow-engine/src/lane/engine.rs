@@ -1,7 +1,11 @@
+mod progress_watchdog;
 mod scheduler_timing;
 mod survival;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
+use progress_watchdog::{
+    Activity as ProgressActivity, Outcome as ProgressOutcome, ProgressWatchdog,
+};
 use scheduler_timing::WakeSource;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,6 +51,14 @@ struct AirborneGroundHold {
     observed_revision: Option<StateRevision>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct MovementLifecycleEvidence {
+    selected: bool,
+    first_dispatched_position: Option<Vec3>,
+    dispatched: Option<(ActionId, StateRevision)>,
+    transport: Option<bool>,
+    observed: Option<StateRevision>,
+}
 #[derive(Clone, Debug)]
 struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
@@ -69,6 +81,7 @@ struct PendingMovement {
     last_progress_log: Option<Instant>,
     progress_source: Option<&'static str>,
     progress_revision: Option<StateRevision>,
+    lifecycle: MovementLifecycleEvidence,
     progress_flags: u32,
     airborne_hold: Option<AirborneGroundHold>,
     last_player_client_time: Option<u32>,
@@ -582,6 +595,7 @@ pub struct LaneEngine {
     next_action: u64,
     next_task: u64,
     next_work: u64,
+    progress_watchdog: ProgressWatchdog,
     last_quest_step: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
     follow_up: Option<(EntityId, Instant)>,
@@ -710,6 +724,7 @@ impl LaneEngine {
             next_action: 1,
             next_task: 1,
             next_work: 1,
+            progress_watchdog: ProgressWatchdog::default(),
             last_quest_step: None,
             pending_accept: None,
             follow_up: None,
@@ -1473,6 +1488,11 @@ impl LaneEngine {
                         ) {
                             self.pending_quest_action = None;
                         }
+                        self.watch_progress(
+                            ProgressActivity::Loot,
+                            *target,
+                            ProgressOutcome::Unconfirmed,
+                        );
                         let (attempts, retry_after) = self.loot_retry_after[target];
                         if retry_after.is_none()
                             && self
@@ -1688,7 +1708,7 @@ impl LaneEngine {
                 }
                 if let ProtocolObservation::QuestGiverListReceived { giver, offer_count } = &o {
                     self.cancel_follow_up(*giver);
-                    self.confirm_quest_giver(*giver, "quest_list_confirmed");
+                    self.confirm_quest_giver(*giver, "quest_list_confirmed", *offer_count > 0);
                     self.giver_retry_after
                         .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
@@ -1696,21 +1716,24 @@ impl LaneEngine {
                 match &o {
                     ProtocolObservation::QuestOffer { giver, .. } => {
                         self.cancel_follow_up(*giver);
-                        self.confirm_quest_giver(*giver, "quest_direct_offer_confirmed");
+                        self.confirm_quest_giver(*giver, "quest_direct_offer_confirmed", true);
                     }
                     ProtocolObservation::QuestTurnInDialog { dialog, .. } => {
                         let was_giver_probe = self
                             .pending_giver_interaction
                             .is_some_and(|(giver, _)| giver == dialog.giver);
-                        self.confirm_quest_giver(dialog.giver, "quest_direct_dialog_confirmed");
-                        if was_giver_probe
-                            && matches!(
-                                dialog.stage,
-                                wow_state::quests::QuestTurnInStage::RequestItems {
-                                    can_complete: false
-                                }
-                            )
-                        {
+                        let actionable = !matches!(
+                            dialog.stage,
+                            wow_state::quests::QuestTurnInStage::RequestItems {
+                                can_complete: false
+                            }
+                        );
+                        self.confirm_quest_giver(
+                            dialog.giver,
+                            "quest_direct_dialog_confirmed",
+                            actionable,
+                        );
+                        if was_giver_probe && !actionable {
                             self.defer_quest_giver(dialog.giver);
                         }
                     }
@@ -2258,6 +2281,19 @@ impl LaneEngine {
             }
             LaneMessage::DebugAction(request) => self.start_debug_action(request),
             LaneMessage::DebugTransportResult { action, accepted } => {
+                let receipt = self.pending_movement.as_mut().and_then(|movement| {
+                    if movement.lifecycle.dispatched.map(|(id, _)| id) != Some(action)
+                        || movement.lifecycle.transport.is_some()
+                    {
+                        return None;
+                    }
+                    movement.lifecycle.transport = Some(accepted);
+                    Some(movement.lifecycle_fields("transport"))
+                });
+                if let Some(fields) = receipt {
+                    self.movement_lifecycle(fields);
+                }
+
                 if let Some((expected, facing, started)) = self.facing_transport_trace
                     && expected == action
                 {
@@ -2280,6 +2316,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, m: Mission) {
+        self.progress_watchdog = ProgressWatchdog::default();
         if let Some(character) = self.state.authoritative.session.character_guid {
             self.mission_character = Some(character);
         }
@@ -5232,6 +5269,7 @@ impl LaneEngine {
             last_progress_log: None,
             progress_source: initial_source,
             progress_revision: initial_position.map(|_| self.state.authoritative.revision),
+            lifecycle: MovementLifecycleEvidence::default(),
             progress_flags: self.active_movement_flags(),
             airborne_hold: None,
             last_player_client_time: initial_position
@@ -5240,6 +5278,15 @@ impl LaneEngine {
             route_failures: 0,
             transport: None,
         });
+        if self.diagnostics.is_some()
+            && let Some(movement) = self.pending_movement.as_ref()
+        {
+            self.movement_lifecycle(movement.lifecycle_fields("planned"));
+        }
+    }
+
+    fn movement_lifecycle(&self, fields: serde_json::Value) {
+        self.diagnostic(DiagnosticStream::Navigation, "movement_lifecycle", fields);
     }
 
     fn cancel_route_job(&self) {
@@ -5470,6 +5517,24 @@ impl LaneEngine {
         movement.progress_source = Some(source);
         movement.progress_revision = Some(revision);
         movement.progress_flags = flags;
+        let observation = if movement.lifecycle.observed.is_none()
+            && movement
+                .lifecycle
+                .dispatched
+                .is_some_and(|(_, sent_revision)| revision > sent_revision)
+        {
+            movement.lifecycle.observed = Some(revision);
+            self.diagnostics.is_some().then(|| {
+                let mut fields = movement.lifecycle_fields("observed");
+                fields["observed_position"] = serde_json::json!(position);
+                fields
+            })
+        } else {
+            None
+        };
+        if let Some(fields) = observation {
+            self.movement_lifecycle(fields);
+        }
     }
 
     async fn tick_movement(&mut self) -> bool {
@@ -5956,6 +6021,14 @@ impl LaneEngine {
             let mounted = self.observed_mounted() == Some(true);
             if mounted || !self.observed_travel_forms().is_empty() {
                 self.begin_travel_cleanup();
+            }
+            if self.diagnostics.is_some() {
+                let mut fields = movement.lifecycle_fields("arrival");
+                fields["observed_position"] = serde_json::json!(player);
+                self.movement_lifecycle(fields);
+            }
+            if movement.lifecycle.observed.is_some() {
+                self.watch_route_progress(&movement, ProgressOutcome::Confirmed);
             }
             self.diagnostic(DiagnosticStream::Navigation,"movement_arrived",serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"remaining":distance,"position":player,"destination":movement.destination}));
             self.record_search_arrival(&movement);
@@ -6550,6 +6623,7 @@ impl LaneEngine {
                     && movement.route_failures >= 3
                     && self.record_unreachable_combat_approach(&movement, &error)
                 {
+                    self.watch_route_progress(&movement, ProgressOutcome::Unconfirmed);
                     self.pending_movement = None;
                     self.current_work = None;
                     self.last_wait_reason = None;
@@ -6567,6 +6641,14 @@ impl LaneEngine {
             self.complete_local_candidate(&movement, Some(reason));
             self.stop_owned_movement(movement.purpose).await;
             return true;
+        }
+        if !movement.lifecycle.selected {
+            movement.lifecycle.selected = true;
+            if self.diagnostics.is_some() {
+                let mut fields = movement.lifecycle_fields("selected");
+                fields["requested_position"] = serde_json::json!(next);
+                self.movement_lifecycle(fields);
+            }
         }
         movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
@@ -6593,6 +6675,7 @@ impl LaneEngine {
     }
 
     fn release_failed_route(&mut self, movement: &PendingMovement) {
+        self.watch_route_progress(movement, ProgressOutcome::Unconfirmed);
         if movement.purpose == MovementPurpose::SearchArea {
             self.record_failed_search_destination(movement);
         } else if movement.purpose == MovementPurpose::Escape {
@@ -7015,6 +7098,11 @@ impl LaneEngine {
                 return true;
             }
             self.defer_quest_giver(giver);
+            self.watch_progress(
+                ProgressActivity::QuestInteraction,
+                giver,
+                ProgressOutcome::Unconfirmed,
+            );
             self.diagnostic(
                 DiagnosticStream::Transition,
                 "quest_list_timeout",
@@ -8409,6 +8497,7 @@ impl LaneEngine {
                     return false;
                 }
                 if self.loot_lifecycle.completed(target, baseline_generation) {
+                    self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Confirmed);
                     tracing::info!(lane=?self.state.lane, ?target, baseline_generation, generation, "authoritative bot-owned post-combat loot transaction completed");
                     self.looted_corpses.insert(target);
                     self.pending_quest_action = None;
@@ -8440,6 +8529,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 tracing::warn!(lane=?self.state.lane, ?target, baseline_generation, generation, "post-combat loot timed out; allowing quest scheduler to continue");
+                self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
                 self.pending_quest_action = None;
                 self.post_combat_loot = None;
                 false
@@ -8469,6 +8559,7 @@ impl LaneEngine {
                     self.loot_lifecycle.completed(target, baseline_generation);
                 if current > baseline_count {
                     tracing::info!(lane=?self.state.lane, item, ?target, baseline_count, current, baseline_generation, generation, "authoritative quest item count increased after looting");
+                    self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Confirmed);
                     self.looted_corpses.insert(target);
                     self.pending_quest_action = None;
                     return false;
@@ -8500,6 +8591,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 tracing::warn!(lane=?self.state.lane, item, ?target, "loot action timed out without authoritative inventory progress; allowing bounded retry");
+                self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
                 self.pending_quest_action = None;
                 false
             }
@@ -9790,10 +9882,19 @@ impl LaneEngine {
             && crate::action::spatial::movement_requirement(snapshot, command).is_none()
     }
 
-    fn confirm_quest_giver(&mut self, giver: EntityId, response: &'static str) {
+    fn confirm_quest_giver(&mut self, giver: EntityId, response: &'static str, actionable: bool) {
         if let Some((pending, started)) = self.pending_giver_interaction
             && pending == giver
         {
+            self.watch_progress(
+                ProgressActivity::QuestInteraction,
+                giver,
+                if actionable {
+                    ProgressOutcome::Confirmed
+                } else {
+                    ProgressOutcome::Unconfirmed
+                },
+            );
             self.diagnostic(
                 DiagnosticStream::Transition,
                 response,
@@ -9837,7 +9938,17 @@ impl LaneEngine {
         ));
     }
 
-    fn report_facing_terminal(&self, pending: &PendingFacing, outcome: &str, reason: &str) {
+    fn report_facing_terminal(&mut self, pending: &PendingFacing, outcome: &str, reason: &str) {
+        if let Some(target) = pending.target {
+            let result = match outcome {
+                "observed" => Some(ProgressOutcome::Confirmed),
+                "timeout_fallback" => Some(ProgressOutcome::Unconfirmed),
+                _ => None,
+            };
+            if let Some(result) = result {
+                self.watch_progress(ProgressActivity::Facing, target, result);
+            }
+        }
         let observed = Instant::now();
         let threshold = Duration::from_secs(1);
         if outcome == "timeout_fallback" {
@@ -10059,7 +10170,28 @@ impl LaneEngine {
             || matches!(action.command(), GameplayCommand::GatherResource { .. });
         tracing::info!(lane=?self.state.lane, action=?action.id(), command=?action.command(), "validated gameplay action queued for proxy");
         let action_id = action.id();
+        let move_position = match action.command() {
+            GameplayCommand::MoveTo(position) => Some(*position),
+            _ => None,
+        };
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some(position) = move_position {
+            let revision = self.state.authoritative.revision;
+            let fields = self.pending_movement.as_mut().and_then(|movement| {
+                if !movement.lifecycle.selected || movement.lifecycle.dispatched.is_some() {
+                    return None;
+                }
+                movement.lifecycle.dispatched = Some((action_id, revision));
+                movement.lifecycle.first_dispatched_position = Some(position);
+                self.diagnostics
+                    .is_some()
+                    .then(|| movement.lifecycle_fields("dispatched"))
+            });
+            if let Some(fields) = fields {
+                self.movement_lifecycle(fields);
+            }
+        }
+
         self.last_dispatch = if sent {
             DispatchOutcome::Sent
         } else {
@@ -10233,6 +10365,7 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.progress_watchdog = ProgressWatchdog::default();
         self.finish_debug_action("cancelled", "session_work_reset");
         self.debug_vendor_quote = None;
         self.fishing = Default::default();
@@ -10665,6 +10798,22 @@ enum SearchDetour {
 const DETOUR_RANGE: f32 = 2.0;
 
 impl PendingMovement {
+    fn lifecycle_fields(&self, phase: &'static str) -> serde_json::Value {
+        serde_json::json!({
+            "movement_id": self.runtime.id.0,
+            "work_id": self.work.id.0,
+            "movement_epoch": self.runtime.epoch.get(),
+            "phase": phase,
+            "planned_position": self.destination_map_known.then_some(self.destination),
+            "dispatched_position": self.lifecycle.first_dispatched_position,
+            "action_id": self.lifecycle.dispatched.map(|(id, _)| id.get()),
+            "transport_accepted": self.lifecycle.transport,
+            "source": self.progress_source,
+            "revision": self.progress_revision.map(StateRevision::get),
+            "observed_after_dispatch": self.lifecycle.observed.is_some(),
+        })
+    }
+
     fn route_target(&self) -> Vec3 {
         match self.search_detour {
             SearchDetour::Planned(point) => point,
@@ -13232,7 +13381,8 @@ mod tests {
         drop(logger);
         std::fs::remove_dir_all(root).unwrap();
         let row = row.expect("rejection was not visible while the logger was still running");
-        assert_eq!(row["sequence"], 3);
+        // Two fixture records plus the common planned lifecycle record.
+        assert_eq!(row["sequence"], 4);
         assert_eq!(row["reason"], "MissingNavigationData");
         assert_eq!(row["from"]["map"], 1);
         assert_eq!(row["destination"]["point"]["x"], 10.0);
@@ -13373,7 +13523,10 @@ mod tests {
             MovementPurpose::ApproachGroundedTarget,
         );
         let initial_revision = engine.pending_movement.as_ref().unwrap().progress_revision;
-        assert!(initial_revision.is_some());
+        let revision = initial_revision.expect("initial active mover");
+        let evidence = &mut engine.pending_movement.as_mut().unwrap().lifecycle;
+        evidence.selected = true;
+        evidence.dispatched = Some((ActionId(1), revision));
         assert!(
             engine
                 .handle(LaneMessage::DebugTransportResult {
@@ -13385,6 +13538,24 @@ mod tests {
         assert_eq!(
             engine.pending_movement.as_ref().unwrap().progress_revision,
             initial_revision
+        );
+        assert_eq!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .lifecycle
+                .transport,
+            Some(true)
+        );
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .lifecycle
+                .observed
+                .is_none()
         );
 
         assert!(
@@ -13405,6 +13576,15 @@ mod tests {
             initial_revision
         );
         assert!(out.try_recv().is_err());
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .lifecycle
+                .observed
+                .is_none()
+        );
 
         assert!(
             engine
@@ -13418,6 +13598,15 @@ mod tests {
                 .await
         );
         assert_eq!(engine.active_mover_position(), Some(destination));
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .lifecycle
+                .observed
+                .is_some_and(|observed| observed > revision)
+        );
         assert!(engine.pending_movement.as_ref().unwrap().progress_revision > initial_revision);
         assert_eq!(
             engine.pending_movement.as_ref().unwrap().progress_source,
@@ -13425,6 +13614,47 @@ mod tests {
         );
         assert!(engine.tick_movement().await);
         assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_movement_receipt_is_not_attributed_to_replanned_route() {
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let queue = |engine: &mut LaneEngine, id| {
+            engine.queue_movement(
+                Vec3::new(5., 0., 0.),
+                1.,
+                None,
+                PlanOrigin::SystemPolicy,
+                QuestWorkRuntime {
+                    id: QuestWorkId(id),
+                    key: QuestWorkKey::AcquireQuest { quest: None },
+                },
+                MovementPurpose::SearchArea,
+            );
+        };
+        queue(&mut engine, 1);
+        engine
+            .pending_movement
+            .as_mut()
+            .unwrap()
+            .lifecycle
+            .dispatched = Some((ActionId(4), StateRevision(0)));
+        engine
+            .handle(LaneMessage::MovementFence(MovementEpoch(6)))
+            .await;
+        assert!(engine.pending_movement.is_none());
+        queue(&mut engine, 2);
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: ActionId(4),
+                accepted: true,
+            })
+            .await;
+        let current = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(current.runtime.epoch, MovementEpoch(6));
+        assert!(current.lifecycle.dispatched.is_none());
+        assert!(current.lifecycle.transport.is_none());
+        assert!(current.lifecycle.observed.is_none());
     }
 
     #[tokio::test]
