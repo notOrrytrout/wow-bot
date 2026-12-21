@@ -73,6 +73,7 @@ struct PendingMovement {
     work: QuestWorkRuntime,
     last_step: Option<Instant>,
     awaiting_progress: bool,
+    replanned_step_free_attack: bool,
     operation_budget: Duration,
     purpose: MovementPurpose,
     started_at: Instant,
@@ -5339,6 +5340,7 @@ impl LaneEngine {
             work,
             last_step: None,
             awaiting_progress: false,
+            replanned_step_free_attack: false,
             operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
             started_at: now,
@@ -6632,10 +6634,7 @@ impl LaneEngine {
                 );
                 step.next
             }
-            Ok(None) => {
-                self.pending_movement = Some(movement);
-                return true;
-            }
+            Ok(None) => return self.handle_step_free_approach(movement).await,
             Err(error) => {
                 let genuine_path_failure = is_terminal_navigation_failure(&error);
                 if genuine_path_failure {
@@ -6750,6 +6749,56 @@ impl LaneEngine {
             return self.maybe_recall_pet_after_escape_step(player).await;
         }
         running
+    }
+
+    // The caller already ruled out observed arrival at the owned destination.
+    // A cache-matched older endpoint can still report no next step. Do not
+    // equate that with arrival or wait out the whole operation without moving.
+    async fn handle_step_free_approach(&mut self, mut movement: PendingMovement) -> bool {
+        let (
+            MovementPurpose::ApproachGroundedTarget,
+            PlanOrigin::SystemPolicy,
+            Some(GameplayCommand::Attack(target)),
+        ) = (
+            movement.purpose,
+            movement.resume_origin,
+            movement.resume.as_ref(),
+        )
+        else {
+            self.pending_movement = Some(movement);
+            return true;
+        };
+        let target = *target;
+        if !movement.replanned_step_free_attack {
+            movement.replanned_step_free_attack = true;
+            self.cancel_route_job();
+            if let Some(controller) = &self.movement_controller {
+                controller.clear_route();
+            }
+            movement.runtime.route = None;
+            movement.runtime.waypoint = 0;
+            movement.last_step = None;
+            self.diagnostic(
+                DiagnosticStream::Navigation,
+                "movement_recovery",
+                serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,
+                    "reason":"attack_approach_without_step","outcome":"replan"}),
+            );
+            self.pending_movement = Some(movement);
+            return true;
+        }
+
+        self.defer_combat_target(target);
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "movement_recovery",
+            serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,
+                "reason":"attack_approach_without_step","outcome":"target_deferred"}),
+        );
+        self.stop_owned_movement(movement.purpose).await;
+        self.release_failed_route(&movement);
+        self.waiting("attack approach produced no step after replanning; target deferred".into());
+        true
     }
 
     fn release_failed_route(&mut self, movement: &PendingMovement) {
@@ -16231,6 +16280,46 @@ mod tests {
         assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
             if action.command() == &GameplayCommand::Attack(target)));
         assert_eq!(engine.state.authoritative.inventory.count(750), 0);
+    }
+
+    #[tokio::test]
+    async fn step_free_quest_attack_approach_replans_once_then_defers_without_attacking() {
+        let (mut engine, mut output) = combat_engine();
+        let target = EntityId(9);
+        let destination = Vec3::new(10.0, 0.0, 0.0);
+        let work = engine.set_work(QuestWorkKey::CombatObjective {
+            quest: 179,
+            objective: 0,
+            target,
+        });
+        engine.queue_movement(
+            destination,
+            0.75,
+            Some(GameplayCommand::Attack(target)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+
+        let first = engine.pending_movement.take().unwrap();
+        let (id, started, budget) = (first.runtime.id, first.started_at, first.operation_budget);
+        assert!(engine.handle_step_free_approach(first).await);
+        let retry = engine.pending_movement.take().unwrap();
+        assert!(retry.replanned_step_free_attack);
+        assert_eq!(
+            (retry.runtime.id, retry.started_at, retry.operation_budget),
+            (id, started, budget)
+        );
+        assert_eq!(retry.acceptable_range, 0.75);
+        assert!(output.try_recv().is_err());
+
+        assert!(engine.handle_step_free_approach(retry).await);
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.combat_target_retry_after[&target] > Instant::now());
+        while let Ok(message) = output.try_recv() {
+            assert!(matches!(message, WorkerToProxy::Action(action)
+                if *action.command() == GameplayCommand::StopMovement));
+        }
     }
 
     #[tokio::test]
