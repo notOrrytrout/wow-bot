@@ -679,7 +679,8 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
         // The readiness gate already requires the observed target aura state
         // plus stance, weapon and rage. Do not infer availability from health %
         // or from a talent merely being learned.
-        1 => 5308, // Execute
+        1 => 5308,  // Execute
+        2 => 24239, // Hammer of Wrath; same observed execute aura gate
         4 if (4..=5).contains(state.capabilities.combo_points.get(&target)?) => {
             2098 // Eviscerate, on this target only
         }
@@ -693,15 +694,20 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
         _ => return None,
     };
     let spell = highest_known_rank(snapshot, family)?;
-    if family == 6789 {
-        // A defensive cast must not steer a low-health caster toward
-        // a distant target. Let the engine retain final spatial authority.
+    if matches!(family, 24239 | 6789) {
+        // Opportunistic ranged casts should not displace normal movement
+        // choices. Let the engine retain final spatial authority.
         let from = state.position.player?;
         let to = opponent.position?;
         let (min, max) = crate::combat::spells::range_for(spell, true)?;
         if from.map != to.map || !(min..=max).contains(&from.point.distance(to.point)) {
             return None;
         }
+    }
+    if family == 24239
+        && !rotation_reserve_preserved(snapshot, 2, state.capabilities.specialization_tree, spell)
+    {
+        return None;
     }
     crate::combat::readiness::check_spell_readiness(
         snapshot,
@@ -1840,6 +1846,54 @@ mod tests {
         player.shapeshift_form = Some(17);
         player.power = Some((0, 1000));
         assert_eq!(selected(&warrior), GameplayCommand::Attack(target));
+    }
+
+    #[test]
+    fn paladin_hammer_of_wrath_requires_observed_execute_window_and_reserve() {
+        use wow_domain::{Vec3, WorldPosition};
+        let target = EntityId(9);
+        let mut paladin = state(2, 0, 0, 100, target);
+        paladin.capabilities.spells.extend([20185, 24275]);
+        paladin.position.player = Some(WorldPosition::default());
+        let opponent = paladin.entities.0.get_mut(&target).unwrap();
+        opponent.hostile = true;
+        opponent.health = Some((10, 100));
+        opponent.position = Some(WorldPosition {
+            point: Vec3::new(20., 0., 0.),
+            ..Default::default()
+        });
+        let opportunity = |state: &AuthoritativeState| {
+            select_class_opportunity(&Snapshot::from_state(state), target)
+        };
+        assert_eq!(
+            opportunity(&paladin),
+            None,
+            "low health alone is not an execute window"
+        );
+        paladin.entities.0.get_mut(&target).unwrap().aura_state = Some(2);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&paladin), target)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: 24275,
+                target: Some(target)
+            }
+        );
+        paladin.entities.0.get_mut(&EntityId(1)).unwrap().power = Some((10, 100));
+        assert_eq!(opportunity(&paladin), None);
+        paladin.entities.0.get_mut(&EntityId(1)).unwrap().power = Some((100, 100));
+        paladin
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 31.;
+        assert_eq!(opportunity(&paladin), None);
     }
 
     #[test]
