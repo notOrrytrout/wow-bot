@@ -7,7 +7,7 @@ const INTERACTION_MAX_RANGE: f32 = 5.0;
 const INTERACTION_APPROACH_RANGE: f32 = 4.0;
 // Keep the corpse approach inside the server interaction limit.
 const CORPSE_LOOT_SAFE_RANGE: f32 = 2.5;
-pub const NPC_FRONT_STANDOFF: f32 = 3.0;
+pub const NPC_FRONT_STANDOFF: f32 = 2.0;
 const NPC_FRONT_TOLERANCE: f32 = 0.8;
 const MOB_REAR_STANDOFF: f32 = 3.0;
 const MOB_REAR_TOLERANCE: f32 = 1.0;
@@ -1065,11 +1065,11 @@ mod tests {
     }
 
     #[test]
-    fn npc_turn_in_approach_uses_eight_tenths_yard_tolerance() {
+    fn npc_turn_in_approach_targets_two_yards_with_eight_tenths_tolerance() {
         let s = snapshot(
             WorldPosition {
                 map: 1,
-                point: Vec3::new(10.0, 0.0, 0.0),
+                point: Vec3::new(3.0, 0.0, 0.0),
                 orientation: 0.0,
             },
             WorldPosition {
@@ -1087,7 +1087,7 @@ mod tests {
         )
         .expect("NPC front approach is required");
 
-        assert_eq!(requirement.destination, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(requirement.destination, Vec3::new(2.0, 0.0, 0.0));
         assert_eq!(requirement.acceptable_range, 0.8);
     }
 
@@ -1127,7 +1127,7 @@ mod tests {
         let mut s = snapshot(
             WorldPosition {
                 map: 1,
-                point: Vec3::new(3.0, 0.799_881_76, 2.5),
+                point: Vec3::new(NPC_FRONT_STANDOFF, 0.799_881_76, 2.5),
                 orientation: 0.0,
             },
             WorldPosition {

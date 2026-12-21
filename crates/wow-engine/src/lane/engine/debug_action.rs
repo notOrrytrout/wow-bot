@@ -1098,7 +1098,7 @@ mod tests {
                 kind: EntityKind::Unit,
                 position: Some(WorldPosition {
                     orientation: std::f32::consts::PI,
-                    ..position(1, 3.0)
+                    ..position(1, crate::action::spatial::NPC_FRONT_STANDOFF)
                 }),
                 entry,
                 interactable: true,

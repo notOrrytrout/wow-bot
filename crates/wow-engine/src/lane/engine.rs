@@ -15629,7 +15629,7 @@ mod tests {
                     kind: wow_state::entities::EntityKind::Unit,
                     interactable: true,
                     position: Some(WorldPosition {
-                        point: Vec3::new(0., 3., 0.),
+                        point: Vec3::new(0., crate::action::spatial::NPC_FRONT_STANDOFF, 0.),
                         orientation: -std::f32::consts::FRAC_PI_2,
                         ..start
                     }),
@@ -17384,7 +17384,7 @@ mod tests {
                 entry: 1252,
                 kind: EntityKind::Unit,
                 position: Some(WorldPosition {
-                    point: Vec3::new(-3., 0., 0.),
+                    point: Vec3::new(-crate::action::spatial::NPC_FRONT_STANDOFF, 0., 0.),
                     ..start
                 }),
                 ..Default::default()
