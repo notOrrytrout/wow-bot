@@ -75,6 +75,12 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
         Err(reason) => return deferred(reason),
     };
 
+    // Honor the established petless close-range fallback before trying a
+    // known shot, not only after the ranged priority list has failed.
+    if hunter_prefers_melee_weapon_attack(snapshot, class_id, target) {
+        return CombatDecision::Melee { target };
+    }
+
     for family_id in priorities {
         let Some(spell) = highest_known_rank(snapshot, family_id) else {
             continue;
@@ -103,17 +109,14 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
         }
     }
 
-    let hunter_melee = hunter_prefers_melee_weapon_attack(snapshot, class_id, target);
     let now_ms = Millis::wall_clock_now().0;
-    if !hunter_melee
-        && let Some(spell) = select_ranged_attack_fallback(snapshot, class_id, target, now_ms)
-    {
+    if let Some(spell) = select_ranged_attack_fallback(snapshot, class_id, target, now_ms) {
         return CombatDecision::Cast { spell, target };
     }
     if is_wand_caster(class_id) && has_equipped_wand(snapshot) {
         return CombatDecision::Wand { target };
     }
-    if melee_fallback_allowed(snapshot, class_id, tree, hunter_melee) {
+    if melee_fallback_allowed(snapshot, class_id, tree) {
         CombatDecision::Melee { target }
     } else {
         deferred("no_safe_offensive_fallback")
@@ -228,7 +231,17 @@ pub fn rotation_evidence(
                 None,
                 Some(target),
                 "action_selected",
-                Some("basic_attack"),
+                Some(
+                    if hunter_prefers_melee_weapon_attack(
+                        snapshot,
+                        snapshot.state.capabilities.class_id.unwrap_or_default(),
+                        target,
+                    ) {
+                        "hunter_petless_close_range"
+                    } else {
+                        "basic_attack"
+                    },
+                ),
             ),
             _ => ("other", None, None, "action_selected", None),
         },
@@ -296,6 +309,9 @@ fn ordinary_candidate_rejection(
     spell: u32,
     now_ms: u64,
 ) -> Option<String> {
+    if hunter_prefers_melee_weapon_attack(snapshot, class_id, target) {
+        return Some("hunter_petless_close_range".into());
+    }
     if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
         metadata.damage_over_time
             && owned_dot_is_active(
@@ -405,7 +421,7 @@ pub fn deferred_diagnostics(snapshot: &Snapshot, target: EntityId) -> String {
 
     let wand_equipped = is_wand_caster(class_id.unwrap_or_default()) && has_equipped_wand(snapshot);
     let melee_allowed =
-        class_id.is_some_and(|class_id| melee_fallback_allowed(snapshot, class_id, tree, false));
+        class_id.is_some_and(|class_id| melee_fallback_allowed(snapshot, class_id, tree));
     format!(
         "class={class_id:?} tree={tree:?} level={level:?} power={power:?} known_spell_count={} priority_candidates=[{}] missing_priority_families={missing_families:?} ranged_candidates=[{}] wand_equipped={wand_equipped} melee_fallback_allowed={melee_allowed}",
         snapshot.state.capabilities.spells.len(),
@@ -544,12 +560,7 @@ fn spell_rank(rank: &str) -> u32 {
         .unwrap_or_default()
 }
 
-fn melee_fallback_allowed(
-    snapshot: &Snapshot,
-    class_id: u8,
-    tree: Option<u8>,
-    hunter_melee: bool,
-) -> bool {
+fn melee_fallback_allowed(snapshot: &Snapshot, class_id: u8, tree: Option<u8>) -> bool {
     let player = snapshot.state.session.character_guid.map(EntityId);
     let assigned_tank = player.is_some_and(|player| {
         snapshot.state.group.members.iter().any(|member| {
@@ -558,7 +569,6 @@ fn melee_fallback_allowed(
     });
     assigned_tank
         || matches!(class_id, 1 | 4 | 6)
-        || (class_id == 3 && hunter_melee)
         || matches!(
             (class_id, tree),
             (2, Some(2)) | (7, Some(1)) | (11, Some(1))
@@ -670,6 +680,9 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
         // plus stance, weapon and rage. Do not infer availability from health %
         // or from a talent merely being learned.
         1 => 5308, // Execute
+        4 if (4..=5).contains(state.capabilities.combo_points.get(&target)?) => {
+            2098 // Eviscerate, on this target only
+        }
         9 => {
             let (hp, max) = player.health?;
             if hp == 0 || max == 0 || u64::from(hp) * 100 > u64::from(max) * 35 {
@@ -709,6 +722,9 @@ fn select_damage_over_time(snapshot: &Snapshot, target: EntityId) -> Option<u32>
     }
     let player = snapshot.state.session.character_guid.map(EntityId)?;
     let (class_id, tree, priorities) = rotation_profile(snapshot).ok()?;
+    if hunter_prefers_melee_weapon_attack(snapshot, class_id, target) {
+        return None;
+    }
     let now_ms = Millis::wall_clock_now().0;
 
     for family in priorities {
@@ -2133,6 +2149,76 @@ mod tests {
             select(&Snapshot::from_state(&state), target),
             CombatDecision::Melee { target }
         );
+    }
+
+    #[test]
+    fn hunter_close_fallback_precedes_even_a_ready_ranged_priority() {
+        use wow_domain::{Vec3, WorldPosition};
+        let target = EntityId(9);
+        let mut hunter = state(3, 0, 0, 100, target);
+        hunter.capabilities.spells.insert(34120);
+        hunter.inventory.equipment_slots_authoritative = true;
+        hunter.inventory.equipped_items.insert(17, 2504);
+        hunter.position.player = Some(WorldPosition::default());
+        let enemy = hunter.entities.0.get_mut(&target).unwrap();
+        enemy.hostile = true;
+        enemy.position = Some(WorldPosition {
+            point: Vec3::new(5.0, 0.0, 0.0),
+            ..Default::default()
+        });
+        hunter.pet.control_known = true;
+        assert_eq!(
+            select(&Snapshot::from_state(&hunter), target),
+            CombatDecision::Melee { target }
+        );
+        hunter
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 10.;
+        assert_eq!(
+            select(&Snapshot::from_state(&hunter), target),
+            CombatDecision::Cast {
+                spell: 34120,
+                target
+            }
+        );
+    }
+
+    #[test]
+    fn rogue_finisher_requires_points_on_the_current_target_and_enough_energy() {
+        let target = EntityId(9);
+        let mut rogue = state(4, 1, 3, 100, target);
+        rogue.capabilities.spells.extend([1752, 2098]);
+        rogue.inventory.equipment_slots_authoritative = true;
+        rogue.inventory.equipped_items.insert(15, 12282);
+        let enemy = rogue.entities.0.get_mut(&target).unwrap();
+        enemy.hostile = true;
+        enemy.health = Some((90, 100));
+        let pick = |state: &AuthoritativeState| {
+            select_class_opportunity(&Snapshot::from_state(state), target)
+        };
+        rogue.capabilities.combo_points.insert(EntityId(10), 5);
+        assert_eq!(pick(&rogue), None);
+        rogue.capabilities.combo_points.insert(target, 3);
+        assert_eq!(pick(&rogue), None);
+        rogue.capabilities.combo_points.insert(target, 4);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&rogue), target)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: 2098,
+                target: Some(target)
+            }
+        );
+        rogue.entities.0.get_mut(&EntityId(1)).unwrap().power = Some((34, 100));
+        assert_eq!(pick(&rogue), None);
     }
 
     #[test]
