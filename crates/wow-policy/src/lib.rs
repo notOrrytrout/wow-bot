@@ -16,3 +16,5 @@ pub(crate) mod safety;
 pub mod travel;
 
 pub(crate) mod selection;
+
+pub mod talents;

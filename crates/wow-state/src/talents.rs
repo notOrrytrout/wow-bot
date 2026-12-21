@@ -1,6 +1,9 @@
 use crate::capabilities::TalentRank;
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct TalentLocation {
@@ -35,7 +38,11 @@ pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
     }
     let definitions = &catalog().talents;
     let mut points = [0u32; 3];
+    let mut seen = BTreeSet::new();
     for talent in talents {
+        if !seen.insert(talent.talent_id) {
+            return None;
+        }
         let location = definitions.get(&talent.talent_id)?;
         if location.class_id != class_id || location.tree >= 3 || talent.rank >= 5 {
             return None;
@@ -55,6 +62,15 @@ pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_talent_rows_do_not_create_a_false_specialization() {
+        let rank = TalentRank {
+            talent_id: 74,
+            rank: 0,
+        };
+        assert_eq!(active_tree(Some(8), &[rank, rank]), None);
+    }
 
     #[test]
     fn resolves_a_unique_tree_and_rejects_unknown_or_ambiguous_data() {
