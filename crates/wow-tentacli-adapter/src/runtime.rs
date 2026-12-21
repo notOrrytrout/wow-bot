@@ -542,9 +542,14 @@ impl ObjectObservationRuntime {
                         self.motion.insert(id, movement);
                     }
                     if let Some(movement) = self.motion.get_mut(&entity.id) {
-                        if entity.is_dead()
-                            || Some(entity.id) == controlled_mover
-                            || !movement.apply(&mut entity.position, self.map_id, object.into())
+                        let dead = entity.is_dead();
+                        if Some(entity.id) == controlled_mover
+                            || !movement.apply_to_unit(
+                                &mut entity.position,
+                                self.map_id,
+                                object.into(),
+                                dead,
+                            )
                         {
                             self.motion.remove(&entity.id);
                         } else if measure {

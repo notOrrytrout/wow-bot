@@ -27,6 +27,7 @@ pub(super) struct Motion {
     path: Path,
     received: Instant,
     baseline: Option<(Option<WorldPosition>, MovementEvidence)>,
+    frozen_for_death: bool,
 }
 
 enum Path {
@@ -123,6 +124,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<(EntityId, Motion)> {
             path,
             received: Instant::now(),
             baseline: None,
+            frozen_for_death: false,
         },
     ))
 }
@@ -213,12 +215,17 @@ impl Motion {
         }
     }
 
-    pub(super) fn apply(
+    pub(super) fn apply_to_unit(
         &mut self,
         pos: &mut Option<WorldPosition>,
         map: u32,
         evidence: MovementEvidence,
+        dead: bool,
     ) -> bool {
+        if !dead && self.frozen_for_death {
+            // A reused unit GUID is not still at the previous corpse's pose.
+            return false;
+        }
         // Object updates can repeat the old spawn position on health changes.
         // A fresh object pose/timestamp or new spline identity takes precedence.
         if pos.is_some_and(|position| position.map != map)
@@ -229,6 +236,14 @@ impl Motion {
         let point = self.sample(self.received.elapsed().as_millis());
         if !point.is_finite() {
             return false;
+        }
+        if dead && !self.frozen_for_death {
+            // A health-only death update can still carry the old spawn pose.
+            // Keep the projected death-site without advancing a dead unit
+            // along the rest of its previous spline.
+            self.start = point;
+            self.path = Path::Stationary;
+            self.frozen_for_death = true;
         }
         *pos = Some(WorldPosition {
             point,
@@ -247,7 +262,11 @@ mod tests {
         use std::collections::BTreeMap;
         use tentacli::plugins::wow::wotlk::realm::object::{
             Object, ObjectMap, ObjectTypeId,
-            types::{packed_guid::PackedGuid, update_data::ObjectTypeMask},
+            types::{
+                packed_guid::PackedGuid,
+                update_data::ObjectTypeMask,
+                update_fields::{FieldValue, UnitField},
+            },
         };
         use wow_state::entities::{EntityKind, EntityState};
 
@@ -318,6 +337,43 @@ mod tests {
         runtime.observe(0x00dd, &fixture).await.unwrap();
         assert_eq!(runtime.motion[&entity].sample(500), Vec3::new(0., 15., 0.));
 
+        // A health-only object update has no fresh pose. The dead mob should
+        // stay at the end of its observed route, not return to the old spawn.
+        runtime.motion.get_mut(&entity).unwrap().received =
+            Instant::now() - std::time::Duration::from_secs(2);
+        {
+            let mut guard = runtime.context.write().await;
+            let object = guard
+                .get_mut::<ObjectMap>()
+                .unwrap()
+                .get_mut(&guid)
+                .unwrap();
+            object
+                .unit_fields
+                .insert(UnitField::Health, FieldValue::Integer(0));
+            object
+                .unit_fields
+                .insert(UnitField::MaxHealth, FieldValue::Integer(100));
+        }
+        runtime.observe(0x0001, &[]).await.unwrap();
+        assert!(runtime.known[&entity].is_dead());
+        let corpse = runtime.known[&entity].position.unwrap();
+        assert_eq!(corpse.point, Vec3::new(10., 20., 0.));
+        assert!(runtime.motion[&entity].frozen_for_death);
+        runtime.observe(0x0001, &[]).await.unwrap();
+        assert_eq!(runtime.known[&entity].position, Some(corpse));
+        {
+            let mut guard = runtime.context.write().await;
+            let object = guard
+                .get_mut::<ObjectMap>()
+                .unwrap()
+                .get_mut(&guid)
+                .unwrap();
+            object
+                .unit_fields
+                .insert(UnitField::Health, FieldValue::Integer(100));
+        }
+
         fixture.truncate(20);
         fixture[3..7].copy_from_slice(&10_f32.to_le_bytes());
         fixture[7..11].copy_from_slice(&6_f32.to_le_bytes());
@@ -346,15 +402,16 @@ mod tests {
             ..Default::default()
         };
         let mut first = base;
-        assert!(motion.apply(&mut first, 0, evidence));
+        assert!(motion.apply_to_unit(&mut first, 0, evidence, false));
         let mut fresh = base;
-        assert!(!motion.apply(
+        assert!(!motion.apply_to_unit(
             &mut fresh,
             0,
             MovementEvidence {
                 movement_time: Some(42),
                 ..evidence
-            }
+            },
+            false,
         ));
         assert_eq!(fresh, base);
     }
@@ -395,9 +452,9 @@ mod tests {
         body[19] = 1;
         let (_, mut stop) = parse(&body[..20]).unwrap();
         let mut pos = None;
-        assert!(stop.apply(&mut pos, 0, MovementEvidence::default()));
+        assert!(stop.apply_to_unit(&mut pos, 0, MovementEvidence::default(), false));
         assert_eq!(pos.unwrap().point.x, 0.);
         pos.as_mut().unwrap().point.x = 6.;
-        assert!(!stop.apply(&mut pos, 0, MovementEvidence::default()));
+        assert!(!stop.apply_to_unit(&mut pos, 0, MovementEvidence::default(), false));
     }
 }
