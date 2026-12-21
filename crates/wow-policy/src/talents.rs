@@ -563,6 +563,7 @@ mod tests {
             &mut state,
             ProtocolObservation::PlayerTalents {
                 unspent_points: None,
+                groups: None,
                 group_count: Some(1),
                 active_group: Some(0),
                 talents: vec![],

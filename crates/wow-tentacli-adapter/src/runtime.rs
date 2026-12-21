@@ -398,8 +398,14 @@ impl ObjectObservationRuntime {
         }
 
         if opcode == SMSG_TALENTS_INFO
-            && let Some((group_count, active_group, talents, glyph_properties, unspent_points)) =
-                parse_player_talents_info(body)
+            && let Some((
+                group_count,
+                active_group,
+                talents,
+                glyph_properties,
+                unspent_points,
+                groups,
+            )) = parse_player_talents_info(body)
         {
             observations.push(ProtocolObservation::PlayerTalents {
                 group_count,
@@ -407,6 +413,7 @@ impl ObjectObservationRuntime {
                 talents,
                 glyph_properties,
                 unspent_points,
+                groups,
             });
         }
         let mut current = BTreeMap::new();
@@ -1284,11 +1291,12 @@ fn parse_player_talents_info(
     Vec<TalentRank>,
     Option<Vec<u16>>,
     Option<u32>,
+    Option<Vec<wow_state::capabilities::TalentGroupSnapshot>>,
 )> {
     if body.first().copied()? != 0 {
         return None;
     }
-    let invalid = || Some((None, None, Vec::new(), None, None));
+    let invalid = || Some((None, None, Vec::new(), None, None, None));
     let mut reader = TalentPacketReader::new(&body[1..]);
     let Some(unspent_points) = reader.u32() else {
         return invalid();
@@ -1303,9 +1311,8 @@ fn parse_player_talents_info(
         return invalid();
     }
 
-    let mut active_talents = None;
-    let mut active_glyphs = None;
-    for group in 0..group_count {
+    let mut groups = Vec::with_capacity(usize::from(group_count));
+    for _ in 0..group_count {
         let Some(count) = reader.u8().map(usize::from) else {
             return invalid();
         };
@@ -1336,20 +1343,22 @@ fn parse_player_talents_info(
             };
             glyphs.push(glyph);
         }
-        if group == active_group {
-            active_talents = Some(talents);
-            active_glyphs = Some(glyphs);
-        }
+        groups.push(wow_state::capabilities::TalentGroupSnapshot {
+            talents,
+            glyph_properties: glyphs,
+        });
     }
     if !reader.is_empty() {
         return invalid();
     }
+    let active = &groups[usize::from(active_group)];
     Some((
         Some(group_count),
         Some(active_group),
-        active_talents.unwrap_or_default(),
-        active_glyphs,
+        active.talents.clone(),
+        Some(active.glyph_properties.clone()),
         Some(unspent_points),
+        Some(groups),
     ))
 }
 
@@ -2166,89 +2175,75 @@ mod tests {
 
     #[test]
     fn parses_active_talent_group_from_single_and_dual_spec_packets() {
-        let mut single = player_talents_packet(0, &[talent_group(&[(74, 2)], &[123, 456])]);
+        let mut single = player_talents_packet(0, &[talent_group(&[(74, 1)], &[123, 456])]);
         single[1..5].copy_from_slice(&12u32.to_le_bytes());
+        let (count, active, ranks, glyphs, points, groups) =
+            parse_player_talents_info(&single).unwrap();
+        assert_eq!((count, active, points), (Some(1), Some(0), Some(12)));
         assert_eq!(
-            parse_player_talents_info(&single),
-            Some((
-                Some(1),
-                Some(0),
-                vec![TalentRank {
-                    talent_id: 74,
-                    rank: 2,
-                }],
-                Some(vec![123, 456]),
-                Some(12)
-            ))
+            ranks,
+            [TalentRank {
+                talent_id: 74,
+                rank: 1
+            }]
         );
-
-        let dual = player_talents_packet(
-            1,
-            &[
-                talent_group(&[(74, 1)], &[]),
-                talent_group(&[(27, 3), (26, 0)], &[7]),
-            ],
-        );
-        let active_first = player_talents_packet(
-            0,
-            &[
-                talent_group(&[(74, 1)], &[]),
-                talent_group(&[(27, 3), (26, 0)], &[7]),
-            ],
-        );
-        assert_eq!(
-            parse_player_talents_info(&active_first),
-            Some((
-                Some(2),
-                Some(0),
-                vec![TalentRank {
-                    talent_id: 74,
-                    rank: 1,
-                }],
-                Some(Vec::new()),
-                Some(0)
-            ))
-        );
-        assert_eq!(
-            parse_player_talents_info(&dual),
-            Some((
-                Some(2),
-                Some(1),
-                vec![
-                    TalentRank {
-                        talent_id: 27,
-                        rank: 3,
-                    },
-                    TalentRank {
-                        talent_id: 26,
-                        rank: 0,
-                    }
+        assert_eq!(glyphs, Some(vec![123, 456]));
+        assert_eq!(groups.unwrap().len(), 1);
+        for active in [0, 1] {
+            let dual = player_talents_packet(
+                active,
+                &[
+                    talent_group(&[(74, 1)], &[33]),
+                    talent_group(&[(27, 0)], &[7]),
                 ],
-                Some(vec![7]),
-                Some(0)
-            ))
-        );
+            );
+            let (count, selected, ranks, glyphs, points, groups) =
+                parse_player_talents_info(&dual).unwrap();
+            assert_eq!((count, selected, points), (Some(2), Some(active), Some(0)));
+            let groups = groups.unwrap();
+            assert_eq!(
+                groups[0].talents,
+                [TalentRank {
+                    talent_id: 74,
+                    rank: 1
+                }]
+            );
+            assert_eq!(groups[0].glyph_properties, [33]);
+            assert_eq!(
+                groups[1].talents,
+                [TalentRank {
+                    talent_id: 27,
+                    rank: 0
+                }]
+            );
+            assert_eq!(groups[1].glyph_properties, [7]);
+            assert_eq!(ranks, groups[usize::from(active)].talents);
+            assert_eq!(
+                glyphs.unwrap(),
+                groups[usize::from(active)].glyph_properties
+            );
+        }
     }
 
     #[test]
     fn truncated_or_invalid_player_talents_are_reported_as_unknown() {
         assert_eq!(
             parse_player_talents_info(&[0]),
-            Some((None, None, Vec::new(), None, None))
+            Some((None, None, Vec::new(), None, None, None))
         );
         assert_eq!(
             parse_player_talents_info(&player_talents_packet(0, &[vec![1, 74, 0]])),
-            Some((None, None, Vec::new(), None, None))
+            Some((None, None, Vec::new(), None, None, None))
         );
         let mut invalid_active = player_talents_packet(2, &[talent_group(&[], &[])]);
         assert_eq!(
             parse_player_talents_info(&invalid_active),
-            Some((None, None, Vec::new(), None, None))
+            Some((None, None, Vec::new(), None, None, None))
         );
         invalid_active = player_talents_packet(0, &[talent_group(&[(0, 0)], &[])]);
         assert_eq!(
             parse_player_talents_info(&invalid_active),
-            Some((None, None, Vec::new(), None, None))
+            Some((None, None, Vec::new(), None, None, None))
         );
         assert_eq!(parse_player_talents_info(&[1, 0, 0, 0, 0]), None);
     }

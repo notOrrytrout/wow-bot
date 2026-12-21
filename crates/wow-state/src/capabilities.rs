@@ -8,6 +8,13 @@ pub struct TalentRank {
     pub rank: u8,
 }
 
+/// A read-only talent tab snapshot, indexed by its position in the group list.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TalentGroupSnapshot {
+    pub talents: Vec<TalentRank>,
+    pub glyph_properties: Vec<u16>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TalentObservationProvenance {
     pub character: EntityId,
@@ -30,6 +37,8 @@ pub struct CapabilityState {
     pub unspent_talent_points: Option<u32>,
     #[serde(default)]
     pub talent_observation: Option<TalentObservationProvenance>,
+    #[serde(default)]
+    pub talent_groups: Option<Vec<TalentGroupSnapshot>>,
     pub active_talents: Vec<TalentRank>,
     /// Active GlyphProperties.dbc IDs for the current talent group. `None` means unknown.
     #[serde(default)]

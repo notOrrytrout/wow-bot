@@ -147,6 +147,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.capabilities.active_talent_group = None;
             state.capabilities.unspent_talent_points = None;
             state.capabilities.talent_observation = None;
+            state.capabilities.talent_groups = None;
             state.capabilities.active_talents.clear();
             state.capabilities.active_glyph_properties = None;
             state.capabilities.specialization_tree = None;
@@ -711,6 +712,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::PlayerTalents {
             unspent_points,
+            groups,
             group_count,
             active_group,
             talents,
@@ -722,6 +724,26 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             let valid = valid
                 && talents.iter().all(|rank| {
                     rank.talent_id != 0 && rank.rank < 5 && seen.insert(rank.talent_id)
+                });
+            let valid = valid
+                && groups.as_ref().is_none_or(|groups| {
+                    group_count.map(usize::from) == Some(groups.len())
+                        && active_group
+                            .and_then(|index| groups.get(usize::from(index)))
+                            .is_some_and(|active| {
+                                active.talents == talents
+                                    && glyph_properties.as_ref() == Some(&active.glyph_properties)
+                            })
+                        && groups.iter().all(|group| {
+                            let mut seen = std::collections::BTreeSet::new();
+                            group.talents.len() <= 150
+                                && group.glyph_properties.len() <= 6
+                                && group.talents.iter().all(|rank| {
+                                    rank.talent_id != 0
+                                        && rank.rank < 5
+                                        && seen.insert(rank.talent_id)
+                                })
+                        })
                 });
             state.capabilities.talent_observation = if valid && state.session.in_world {
                 state
@@ -741,6 +763,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             };
             state.capabilities.unspent_talent_points =
                 state.capabilities.talent_observation.and(unspent_points);
+            state.capabilities.talent_groups = state.capabilities.talent_observation.and(groups);
             state.capabilities.talent_group_count = valid.then_some(group_count).flatten();
             state.capabilities.active_talent_group = valid.then_some(active_group).flatten();
             state.capabilities.active_talents = if valid { talents } else { Vec::new() };
@@ -2218,6 +2241,59 @@ mod tests {
     }
 
     #[test]
+    fn inactive_talent_groups_are_retained_for_diagnostics_but_not_specialization() {
+        use crate::capabilities::{TalentGroupSnapshot, TalentRank};
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: None,
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 8 });
+        let active = TalentGroupSnapshot {
+            talents: vec![TalentRank {
+                talent_id: 74,
+                rank: 0,
+            }],
+            glyph_properties: vec![1],
+        };
+        let inactive = TalentGroupSnapshot {
+            talents: vec![TalentRank {
+                talent_id: 27,
+                rank: 1,
+            }],
+            glyph_properties: vec![2],
+        };
+        let both = vec![active.clone(), inactive];
+        let observe = |groups| ProtocolObservation::PlayerTalents {
+            unspent_points: Some(1),
+            group_count: Some(2),
+            active_group: Some(0),
+            talents: active.talents.clone(),
+            glyph_properties: Some(active.glyph_properties.clone()),
+            groups,
+        };
+        reduce(&mut state, observe(Some(both.clone())));
+        assert_eq!(state.capabilities.talent_groups, Some(both.clone()));
+        assert_eq!(state.capabilities.active_talents, active.talents);
+        assert_eq!(state.capabilities.specialization_tree, Some(0));
+
+        let mut malformed = both;
+        let duplicate = malformed[1].talents[0];
+        malformed[1].talents.push(duplicate);
+        reduce(&mut state, observe(Some(malformed)));
+        assert!(state.capabilities.talent_groups.is_none());
+        assert!(state.capabilities.talent_observation.is_none());
+        assert!(state.capabilities.specialization_tree.is_none());
+
+        reduce(&mut state, observe(None));
+        assert!(state.capabilities.talent_groups.is_none());
+        assert_eq!(state.capabilities.specialization_tree, Some(0));
+    }
+
+    #[test]
     fn talent_points_are_scoped_to_a_valid_character_session() {
         let mut state = AuthoritativeState::default();
         let enter = || ProtocolObservation::EnteredWorld {
@@ -2228,6 +2304,7 @@ mod tests {
             group_count: Some(2),
             active_group: Some(1),
             unspent_points: points,
+            groups: None,
             talents: vec![],
             glyph_properties: Some(vec![]),
         };
@@ -2265,6 +2342,7 @@ mod tests {
             &mut state,
             ProtocolObservation::PlayerTalents {
                 unspent_points: None,
+                groups: None,
                 group_count: Some(2),
                 active_group: Some(1),
                 talents: vec![
@@ -2290,6 +2368,7 @@ mod tests {
             &mut state,
             ProtocolObservation::PlayerTalents {
                 unspent_points: None,
+                groups: None,
                 group_count: None,
                 active_group: None,
                 talents: Vec::new(),

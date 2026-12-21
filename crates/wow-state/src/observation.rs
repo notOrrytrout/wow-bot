@@ -232,6 +232,8 @@ pub enum ProtocolObservation {
     PlayerTalents {
         #[serde(default)]
         unspent_points: Option<u32>,
+        #[serde(default)]
+        groups: Option<Vec<crate::capabilities::TalentGroupSnapshot>>,
         group_count: Option<u8>,
         active_group: Option<u8>,
         talents: Vec<crate::capabilities::TalentRank>,
