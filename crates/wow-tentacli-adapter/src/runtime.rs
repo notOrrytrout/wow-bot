@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -106,6 +107,70 @@ fn new_processor_context() -> Result<(ObjectProcessor, Arc<RwLock<CtxMap>>)> {
 
 type QuestSlots = BTreeMap<usize, (u32, bool, Vec<u32>)>;
 
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+struct ProjectionMeter {
+    report: wow_state::diagnostic_performance::ProjectionPerformance,
+    published_at: Instant,
+    recent_started: Instant,
+    motion_at: Option<Instant>,
+}
+
+impl Default for ProjectionMeter {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            report: Default::default(),
+            published_at: now,
+            recent_started: now,
+            motion_at: None,
+        }
+    }
+}
+
+impl ProjectionMeter {
+    fn record(
+        &mut self,
+        unchanged: bool,
+        objects: Option<u64>,
+        started: Instant,
+        inventory_us: Option<u64>,
+        refreshed: u64,
+    ) -> Option<wow_state::diagnostic_performance::ProjectionPerformance> {
+        let elapsed = elapsed_us(started);
+        let now = Instant::now();
+        if now.duration_since(self.recent_started) >= Duration::from_secs(60) {
+            self.report.recent_projection_us = Default::default();
+            self.recent_started = now;
+        }
+        self.report.frames_received += 1;
+        self.report.frames_without_observation_changes += u64::from(unchanged);
+        if let Some(objects) = objects {
+            self.report.world_projection_count += 1;
+            self.report.world_projection_objects += objects;
+            self.report.world_projection_us.record(elapsed);
+            self.report.recent_projection_us.record(elapsed);
+            if let Some(us) = inventory_us {
+                self.report.inventory_projection_us.record(us);
+            }
+        }
+        if refreshed > 0 {
+            self.motion_at = Some(now);
+            self.report.motion_refresh_count += refreshed;
+        }
+        if now.duration_since(self.published_at) < Duration::from_secs(1) {
+            return None;
+        }
+        self.published_at = now;
+        self.report.motion_refresh_age_ms = self
+            .motion_at
+            .map(|t| u64::try_from(now.duration_since(t).as_millis()).unwrap_or(u64::MAX));
+        Some(self.report.clone())
+    }
+}
+
 /// Stateful bridge around Tentacli's WotLK ObjectProcessor.
 ///
 /// The proxy owns this adapter per configured WorldSession. Tentacli maintains
@@ -113,6 +178,7 @@ type QuestSlots = BTreeMap<usize, (u32, bool, Vec<u32>)>;
 /// ProtocolObservation values. The Tentacli context itself never becomes the
 /// bot's authoritative state.
 pub struct ObjectObservationRuntime {
+    performance: Option<ProjectionMeter>,
     processor: ObjectProcessor,
     context: Arc<RwLock<CtxMap>>,
     motion: BTreeMap<EntityId, motion::Motion>,
@@ -150,6 +216,9 @@ impl ObjectObservationRuntime {
     pub fn new() -> Result<Self> {
         let (processor, context) = new_processor_context()?;
         Ok(Self {
+            performance: std::env::var_os("WOW_BOT_DISABLE_PROJECTION_METRICS")
+                .is_none()
+                .then(ProjectionMeter::default),
             processor,
             context,
             motion: BTreeMap::new(),
@@ -265,6 +334,10 @@ impl ObjectObservationRuntime {
     }
 
     pub async fn observe(&mut self, opcode: u16, body: &[u8]) -> Result<Vec<ProtocolObservation>> {
+        let measure = self.performance.is_some();
+        let mut refreshed = 0u64;
+        let mut object_count = None;
+        let mut inventory_us = None;
         let mut observations = Vec::new();
         let mut incoming_motion = (opcode == 0x00dd)
             .then(|| motion::parse(body))
@@ -332,6 +405,7 @@ impl ObjectObservationRuntime {
             });
         }
         let mut current = BTreeMap::new();
+        let project_started = measure.then(Instant::now);
         {
             let guard = self.context.read().await;
             let mut inventory = None;
@@ -339,6 +413,8 @@ impl ObjectObservationRuntime {
             let mut backpack_free_slots = None;
             let mut permanent_enchants = BTreeMap::new();
             if let Some(map) = objects(&guard) {
+                object_count = Some(map.len() as u64);
+                let inventory_started = measure.then(Instant::now);
                 let names = object_names(&guard);
                 let player_faction = self
                     .player_guid
@@ -447,6 +523,7 @@ impl ObjectObservationRuntime {
                     observations.push(ProtocolObservation::EquipmentCondition(equipment_condition));
                     self.known_equipment_condition = Some(equipment_condition);
                 }
+                inventory_us = inventory_started.map(elapsed_us);
                 for object in map.values() {
                     let mut entity =
                         object_to_entity_for_player(object, names, self.map_id, player_faction);
@@ -466,6 +543,8 @@ impl ObjectObservationRuntime {
                             || !movement.apply(&mut entity.position, self.map_id, object.into())
                         {
                             self.motion.remove(&entity.id);
+                        } else if measure {
+                            refreshed += 1;
                         }
                     }
                     if self.player_guid == Some(entity.id)
@@ -636,6 +715,17 @@ impl ObjectObservationRuntime {
         }
         self.motion.retain(|id, _| current.contains_key(id));
         self.known = current;
+        if let (Some(sample), Some(started)) = (&mut self.performance, project_started) {
+            if let Some(report) = sample.record(
+                observations.is_empty(),
+                object_count,
+                started,
+                inventory_us,
+                refreshed,
+            ) {
+                observations.push(ProtocolObservation::ProjectionPerformance(Box::new(report)));
+            }
+        }
         Ok(observations)
     }
 
@@ -1464,6 +1554,161 @@ mod tests {
             observations.first(),
             Some(ProtocolObservation::PetControl { pet: None, .. })
         ));
+    }
+
+    /// Offline deterministic release replay through the actual adapter.
+    /// Measures total observation cost and checks observed signals. No sockets.
+    #[tokio::test]
+    #[ignore = "opt-in optimized projection replay"]
+    async fn optimized_projection_replay() {
+        use tentacli::plugins::wow::wotlk::realm::object::{
+            objects_mut,
+            types::movement::{Movement, MovementExtraFlags, OrientedPoint3D, Point3D},
+        };
+        for enabled in [false, true] {
+            for size in [100u64, 1000, 4000, 10_000] {
+                for scenario in [
+                    "unchanged",
+                    "one_moving",
+                    "many_moving",
+                    "inventory",
+                    "entity_churn",
+                    "mixed",
+                    "map_transition",
+                ] {
+                    let mut adapter = ObjectObservationRuntime::new().unwrap();
+                    adapter.performance = enabled.then(ProjectionMeter::default);
+                    {
+                        let mut context = adapter.context.write().await;
+                        let map = objects_mut(&mut context).unwrap();
+                        for guid in 1..=size {
+                            map.insert(
+                                PackedGuid(guid),
+                                inventory_object(guid, ObjectTypeId::Unit),
+                            );
+                        }
+                        let mut owner = inventory_object(size + 1, ObjectTypeId::Player);
+                        owner.movement = Some(Movement {
+                            object_update_flags: ObjectUpdateFlags::SELF,
+                            ..Default::default()
+                        });
+                        owner.player_fields.insert(
+                            PlayerField::PackSlot,
+                            FieldValue::LongArray(EMPTY_BACKPACK.to_vec()),
+                        );
+                        map.insert(owner.guid, owner);
+                    }
+                    adapter.set_player_guid(EntityId(size + 1));
+                    for _ in 0..8 {
+                        std::hint::black_box(adapter.observe(0, &[]).await.unwrap());
+                    }
+                    let mut samples = Vec::new();
+                    let mut observations = 0usize;
+                    for pass in 0..3 {
+                        for frame in 1..=40 {
+                            let i = pass * 40 + frame;
+                            if scenario == "map_transition" && i % 15 == 0 {
+                                let mut point = WorldPosition::default();
+                                point.map = (i / 15) as u32;
+                                adapter.apply_world_position(point, None);
+                            }
+                            if scenario != "unchanged" {
+                                let mut context = adapter.context.write().await;
+                                let map = objects_mut(&mut context).unwrap();
+                                let movers = match scenario {
+                                    "one_moving" => 1,
+                                    "many_moving" => size.min(30),
+                                    "mixed" => size.min(8),
+                                    _ => 0,
+                                };
+                                for guid in 1..=movers {
+                                    map.get_mut(&PackedGuid(guid)).unwrap().movement =
+                                        Some(Movement {
+                                            movement_info: Some(MovementInfo {
+                                                movement_flags: MovementFlags::FORWARD,
+                                                movement_extra_flags: MovementExtraFlags::default(),
+                                                time: i as u32 * 100,
+                                                location: OrientedPoint3D {
+                                                    point: Point3D {
+                                                        x: i as f32,
+                                                        y: guid as f32,
+                                                        z: 0.,
+                                                    },
+                                                    direction: 0.,
+                                                },
+                                                taxi_info: None,
+                                                fall_time: 0,
+                                                jump_info: None,
+                                            }),
+                                            ..Default::default()
+                                        });
+                                }
+                                if matches!(scenario, "entity_churn" | "mixed") {
+                                    if i % 2 == 0 {
+                                        map.remove(&PackedGuid(size));
+                                    } else {
+                                        map.insert(
+                                            PackedGuid(size),
+                                            inventory_object(size, ObjectTypeId::Unit),
+                                        );
+                                    }
+                                }
+                                if matches!(scenario, "inventory" | "mixed") {
+                                    let item = size + 2;
+                                    let owner = size + 1;
+                                    let mut slots = EMPTY_BACKPACK.to_vec();
+                                    if i % 2 == 0 {
+                                        let mut entry = inventory_object(item, ObjectTypeId::Item);
+                                        entry.object_fields.insert(tentacli::plugins::wow::wotlk::realm::object::types::update_fields::ObjectField::Entry, FieldValue::Integer(2589));
+                                        entry
+                                            .item_fields
+                                            .insert(ItemField::Owner, FieldValue::Long(owner));
+                                        entry
+                                            .item_fields
+                                            .insert(ItemField::StackCount, FieldValue::Integer(2));
+                                        map.insert(PackedGuid(item), entry);
+                                        slots[0] = Some(item);
+                                    } else {
+                                        map.remove(&PackedGuid(item));
+                                    }
+                                    map.get_mut(&PackedGuid(owner))
+                                        .unwrap()
+                                        .player_fields
+                                        .insert(
+                                            PlayerField::PackSlot,
+                                            FieldValue::LongArray(slots),
+                                        );
+                                }
+                            }
+                            let start = Instant::now();
+                            let rows = adapter.observe(0, &[]).await.unwrap();
+                            samples.push(elapsed_us(start));
+                            observations += rows
+                                .iter()
+                                .filter(|r| {
+                                    !matches!(r, ProtocolObservation::ProjectionPerformance(_))
+                                })
+                                .count();
+                            std::hint::black_box(rows);
+                        }
+                    }
+                    samples.sort_unstable();
+                    let (p50, p95) = (
+                        samples[samples.len() / 2],
+                        samples[(samples.len() * 95).div_ceil(100) - 1],
+                    );
+                    if scenario == "unchanged" {
+                        assert_eq!(observations, 0);
+                    }
+                    if matches!(scenario, "entity_churn" | "mixed") {
+                        assert!(observations > 0);
+                    }
+                    println!(
+                        "size={size} metrics={enabled} scenario={scenario} p50_us={p50} p95_us={p95} observations={observations}"
+                    );
+                }
+            }
+        }
     }
 
     fn inventory_object(guid: u64, kind: ObjectTypeId) -> Object {

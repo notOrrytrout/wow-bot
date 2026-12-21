@@ -15,6 +15,7 @@ use wow_infra::{
 mod action_preview;
 mod events;
 mod live_action;
+mod performance;
 mod replay;
 
 const GROUPS: &[(&str, &str)] = &[
@@ -22,7 +23,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("events", "query tail wait count export"),
     (
         "debug",
-        "errors timeline bundle capture explain action-preview action-run action-submit",
+        "errors timeline bundle capture explain action-preview action-run action-submit action-status action-history",
     ),
     (
         "navigation",
@@ -30,6 +31,10 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     ("movement", "progress history stuck"),
     ("metrics", "summary counters watch"),
+    (
+        "performance",
+        "summary actions world movement capture watch",
+    ),
     ("world", "state nearby"),
     (
         "character",
@@ -74,6 +79,10 @@ fn cli() -> Command {
                         .help("One explicitly typed JSON debug action; use instead of --input"),
                 );
             }
+            if (*group, op) == ("debug", "action-status") {
+                subcommand =
+                    subcommand.arg(Arg::new("request-id").long("request-id").required(true));
+            }
             cmd = cmd.subcommand(subcommand);
         }
         app = app.subcommand(cmd);
@@ -100,6 +109,8 @@ fn cli() -> Command {
         ("limit", "Maximum rows (1..10000)"),
         ("timeout", "Wait limit in seconds"),
         ("output", "New output file or bundle directory"),
+        ("profile", "Capture polling: low-impact or realtime"),
+        ("poll-ms", "Capture polling override (100–500 milliseconds)"),
         (
             "input",
             "JSON replay, baseline, model proposal or typed action file",
@@ -184,18 +195,18 @@ fn read_json(path: &Path) -> Result<Value> {
         fs::File::open(path)?.take(16 * 1024 * 1024),
     )?)
 }
-fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+fn create_output(path: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(bytes)?;
+    Ok(options.write(true).create_new(true).open(path)?)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    create_output(path)?.write_all(bytes)?;
     Ok(())
 }
 fn emit(m: &ArgMatches, v: &Value) -> Result<()> {
@@ -437,6 +448,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
     let (group, g) = m.subcommand().unwrap();
     let (op, args) = g.subcommand().unwrap_or(("", g));
     let selector = val(args, "selector").or(val(m, "bot")).or(val(m, "lane"));
+    let capture = (group, op) == ("debug", "capture");
+    let poll_override = val(m, "poll-ms")
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("invalid_arguments"))?;
+    let profile = val(m, "profile");
+    anyhow::ensure!(
+        (capture || (profile.is_none() && poll_override.is_none()))
+            && profile.is_none_or(|profile| matches!(profile, "low-impact" | "realtime"))
+            && poll_override.is_none_or(|ms| (100..=500).contains(&ms)),
+        "invalid_arguments"
+    );
+    let fixed_poll = poll_override.or_else(|| (profile == Some("realtime")).then_some(100));
     let offline = m.get_flag("offline") || val(m, "run").is_some();
     anyhow::ensure!(
         !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
@@ -516,6 +540,17 @@ fn execute(m: &ArgMatches) -> Result<()> {
     if group == "replay" || (group == "navigation" && op == "replay") {
         return replay::run(m, op);
     }
+    if (group, op) == ("performance", "capture")
+        && let Some(input) = val(m, "input")
+    {
+        let path = Path::new(input);
+        let value = read_json(&if path.is_dir() {
+            path.join("performance.json")
+        } else {
+            path.to_path_buf()
+        })?;
+        return emit(m, &value);
+    }
     let paths = match val(m, "home") {
         Some(p) => AppPaths::from_root(p),
         None => AppPaths::discover().map_err(anyhow::Error::msg)?,
@@ -523,6 +558,20 @@ fn execute(m: &ArgMatches) -> Result<()> {
     if (group, op) == ("debug", "action-submit") {
         return live_action::run(m, &paths, selector, offline, val(args, "action-json"));
     }
+    if group == "debug" && matches!(op, "action-status" | "action-history") {
+        anyhow::ensure!(!offline && !m.get_flag("dry-run"), "invalid_arguments");
+        let operation = if op == "action-status" {
+            Op::ActionStatus {
+                request_id: need(args, "request-id")?.parse()?,
+            }
+        } else {
+            let limit = val(m, "limit").unwrap_or("20").parse()?;
+            anyhow::ensure!((1..=256).contains(&limit), "invalid_arguments");
+            Op::ActionHistory { limit }
+        };
+        return emit(m, &request(&paths.root, operation, selector)?);
+    }
+
     if group == "config" && matches!(op, "validate" | "diff") {
         anyhow::ensure!(op != "diff" || !offline, "invalid_arguments");
         let (cfg, ignored) = wow_infra::config::source::load_toml_with_notices(need(m, "config")?)
@@ -621,7 +670,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
         status["lane"].as_u64().context("select --bot or --lane")?
     };
     let run = val(m, "run").or(status["run_id"].as_str());
-    let mut snap = snapshot_for_run(&paths, lane, run, offline);
+    let mut snap = if capture {
+        Value::Null
+    } else {
+        snapshot_for_run(&paths, lane, run, offline)
+    };
     if let Some(data) = restoration_snapshot_view(&snap, group, op) {
         anyhow::ensure!(!snap.is_null(), "snapshot_unavailable");
         return emit(
@@ -749,9 +802,14 @@ fn execute(m: &ArgMatches) -> Result<()> {
         anyhow::ensure!(val(m, "fields").is_none(), "invalid_arguments");
         need(m, "output")?;
     }
-    let mut rows = Vec::new();
+    let mut retained = RetainedHistory::default();
+    let mut poll_ms = 100;
+    let mut empty_polls = 0u8;
+    let mut polls = 0u64;
     let mut previous_quality = history.quality();
     loop {
+        let deadline_read = capture && start.elapsed() >= Duration::from_secs(timeout);
+        polls += 1;
         let mut batch = history.read(&paths.logs, lane, selected_run.as_deref())?;
         if selected_run.is_none() {
             selected_run = batch
@@ -765,7 +823,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 snap = Value::Null;
             }
         }
-        if follow && !offline && !initial {
+        let received = !batch.is_empty();
+        if !capture && follow && !offline && !initial {
             snap = snapshot_for_run(&paths, lane, selected_run.as_deref(), false);
         }
         batch.retain(|v| {
@@ -792,7 +851,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
         });
         // Use one deadline decision per iteration: a capture must never fall
         // through to the generic timeout exit before writing the output bundle.
-        let expired = timeout > 0 && start.elapsed() >= Duration::from_secs(timeout);
+        let expired = if capture {
+            deadline_read
+        } else {
+            timeout > 0 && start.elapsed() >= Duration::from_secs(timeout)
+        };
         if op == "wait" {
             if let Some(event) = batch.first() {
                 return emit(m, event);
@@ -817,65 +880,106 @@ fn execute(m: &ArgMatches) -> Result<()> {
             }
         } else {
             if !batch.is_empty() {
-                history.truncated |= merge_history(&mut rows, batch, limit, HISTORY_OUTPUT_BUDGET)?;
+                history.truncated |= retained.merge(batch, limit, HISTORY_OUTPUT_BUDGET)?;
             }
-            let stats = || events::summary(&rows);
-            let active_movement = snap["navigation"]["movement"]["id"].as_u64();
-            let quality = history.quality();
-            match (group, op) {
-                ("debug", "bundle" | "capture") if op == "bundle" || expired => {
-                    let path = Path::new(need(m, "output")?);
-                    create_bundle_dir(path)?;
-                    let projected: Vec<_> = rows.iter().map(events::shareable_record).collect();
-                    for (file, data) in [
-                        (
-                            "manifest.json",
-                            json!({"format_version":1,"build":env!("CARGO_PKG_VERSION"),
+            if !capture || expired {
+                let rows: Vec<_> = if matches!((group, op), ("debug", "bundle" | "capture")) {
+                    retained
+                        .entries
+                        .drain(..)
+                        .map(|entry| entry.value)
+                        .collect()
+                } else {
+                    retained
+                        .entries
+                        .iter()
+                        .map(|entry| entry.value.clone())
+                        .collect()
+                };
+                let stats = || events::summary(&rows);
+                let active_movement = snap["navigation"]["movement"]["id"].as_u64();
+                let quality = history.quality();
+                match (group, op) {
+                    ("debug", "bundle" | "capture") if op == "bundle" || expired => {
+                        let path = Path::new(need(m, "output")?);
+                        create_bundle_dir(path)?;
+                        for (file, data) in [
+                            (
+                                "manifest.json",
+                                json!({"format_version":1,"build":env!("CARGO_PKG_VERSION"),
                             "projection":"metadata_only","records":rows.len()}),
-                        ),
-                        ("summary.json", events::shareable_summary(&rows)),
-                        ("quality.json", quality),
-                    ] {
-                        save(&path.join(file), &serde_json::to_vec_pretty(&data)?)?;
-                    }
-                    save(&path.join("events.jsonl"), &lines(&projected)?)?;
-                    return emit(m, &json!({"saved":true,"records":rows.len()}));
-                }
-                ("debug", "capture") => {}
-                ("navigation", "export") => return replay::export(m, &rows),
-                ("events", "export") => {
-                    save(Path::new(need(m, "output")?), &lines(&rows)?)?;
-                    return emit(m, &json!({"records":rows.len()}));
-                }
-                ("movement", "progress" | "stuck") => emit(
-                    m,
-                    &json!({"metrics":stats(),"quality":quality,"run_id":selected_run,
-                        "navigation":events::navigation_evidence(&rows,active_movement)}),
-                )?,
-                ("metrics", _) | ("events", "count") => emit(
-                    m,
-                    &json!({"metrics":stats(),"quality":quality,"run_id":selected_run}),
-                )?,
-                ("why", _) | (_, "explain") => {
-                    return emit(
-                        m,
-                        &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats(),"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
-                        "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" }}),
-                    );
-                }
-                _ => {
-                    if m.get_flag("jsonl") {
-                        eprintln!(
-                            "{}",
-                            json!({"format_version":1,"type":"diagnostic_quality","quality":quality})
-                        );
-                        for e in &rows {
-                            emit(m, e)?
+                            ),
+                            ("summary.json", events::shareable_summary(&rows)),
+                            ("quality.json", quality),
+                        ] {
+                            save(&path.join(file), &serde_json::to_vec_pretty(&data)?)?;
                         }
-                    } else {
-                        emit(m, &json!({"events":rows,"quality":quality}))?
+                        let mut event_file =
+                            std::io::BufWriter::new(create_output(&path.join("events.jsonl"))?);
+                        for row in &rows {
+                            serde_json::to_writer(&mut event_file, &events::shareable_record(row))?;
+                            event_file.write_all(b"\n")?;
+                        }
+                        event_file.flush()?;
+                        let mut report = json!({"saved":true,"records":rows.len()});
+                        if capture {
+                            report["capture_performance"] = json!({
+                                "polls":polls,"snapshot_reads":0,"history_merges":retained.merges,
+                                "files_opened":history.files_opened,"record_bytes_parsed":history.record_bytes_parsed,
+                                "event_size_measurements":retained.measured,"retained_bytes":retained.bytes,
+                                "elapsed_ms":start.elapsed().as_millis(),
+                                "completion_delay_ms":start.elapsed().saturating_sub(Duration::from_secs(timeout)).as_millis(),
+                            });
+                            save(
+                                &path.join("performance.json"),
+                                &serde_json::to_vec_pretty(&report["capture_performance"])?,
+                            )?;
+                        }
+                        return emit(m, &report);
                     }
-                    return Ok(());
+                    ("debug", "capture") => {}
+                    ("navigation", "export") => return replay::export(m, &rows),
+                    ("events", "export") => {
+                        save(Path::new(need(m, "output")?), &lines(&rows)?)?;
+                        return emit(m, &json!({"records":rows.len()}));
+                    }
+                    ("movement", "progress" | "stuck") => emit(
+                        m,
+                        &json!({"metrics":stats(),"quality":quality,"run_id":selected_run,
+                        "navigation":events::navigation_evidence(&rows,active_movement)}),
+                    )?,
+                    ("performance", _) => {
+                        let selected = performance::read(&rows, op);
+                        emit(
+                            m,
+                            &json!({"performance":selected,"run_id":selected_run,"lane":lane,"quality":quality}),
+                        )?;
+                    }
+                    ("metrics", _) | ("events", "count") => emit(
+                        m,
+                        &json!({"metrics":stats(),"quality":quality,"run_id":selected_run}),
+                    )?,
+                    ("why", _) | (_, "explain") => {
+                        return emit(
+                            m,
+                            &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats(),"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
+                        "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" }}),
+                        );
+                    }
+                    _ => {
+                        if m.get_flag("jsonl") {
+                            eprintln!(
+                                "{}",
+                                json!({"format_version":1,"type":"diagnostic_quality","quality":quality})
+                            );
+                            for e in &rows {
+                                emit(m, e)?
+                            }
+                        } else {
+                            emit(m, &json!({"events":rows,"quality":quality}))?
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -889,46 +993,91 @@ fn execute(m: &ArgMatches) -> Result<()> {
             return Ok(());
         }
         initial = false;
-        std::thread::sleep(Duration::from_millis(if op == "watch" {
-            1000
+        let sleep = if capture {
+            empty_polls = if received {
+                0
+            } else {
+                empty_polls.saturating_add(1)
+            };
+            poll_ms = capture_poll(poll_ms, empty_polls, fixed_poll);
+            Duration::from_millis(poll_ms)
+                .min(Duration::from_secs(timeout).saturating_sub(start.elapsed()))
         } else {
-            100
-        }));
+            Duration::from_millis(if op == "watch" { 1000 } else { 100 })
+        };
+        std::thread::sleep(sleep);
     }
 }
 const HISTORY_OUTPUT_BUDGET: usize = 8 * 1024 * 1024;
 
-fn merge_history(
-    rows: &mut Vec<Value>,
-    batch: Vec<Value>,
-    max_rows: usize,
-    max_bytes: usize,
-) -> Result<bool> {
-    rows.extend(batch);
-    // Workers flush different streams independently. Receipt order across
-    // scans is not event order, so even a previously sorted batch can be late.
-    rows.sort_by_key(|row| row["unix_ms"].as_u64());
-    trim_history(rows, max_rows, max_bytes)
+fn capture_poll(previous: u64, empty_polls: u8, fixed: Option<u64>) -> u64 {
+    fixed.unwrap_or_else(|| {
+        if empty_polls < 2 {
+            100
+        } else {
+            (previous + 100).min(500)
+        }
+    })
 }
 
-/// Keep the most recent complete records. The byte limit is on serialized
-/// records (including the newline), independently of the row count limit.
-fn trim_history(rows: &mut Vec<Value>, max_rows: usize, max_bytes: usize) -> Result<bool> {
-    let mut size = 0usize;
-    let mut keep = 0usize;
-    let mut scratch = Vec::new();
-    for row in rows.iter().rev().take(max_rows) {
-        scratch.clear();
-        serde_json::to_writer(&mut scratch, row)?;
-        size = size.saturating_add(scratch.len() + 1);
-        if size > max_bytes {
-            break;
+struct RetainedEvent {
+    value: Value,
+    key: (Option<u64>, u64),
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct RetainedHistory {
+    entries: std::collections::VecDeque<RetainedEvent>,
+    bytes: usize,
+    measured: u64,
+    merges: u64,
+}
+
+impl RetainedHistory {
+    fn merge(&mut self, batch: Vec<Value>, max_rows: usize, max_bytes: usize) -> Result<bool> {
+        self.merges += 1;
+        let mut incoming = std::collections::VecDeque::with_capacity(batch.len());
+        let mut scratch = Vec::new();
+        for value in batch {
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, &value)?;
+            let bytes = scratch.len() + 1;
+            let key = (value["unix_ms"].as_u64(), self.measured);
+            self.measured += 1;
+            self.bytes += bytes;
+            incoming.push_back(RetainedEvent { value, key, bytes });
         }
-        keep += 1;
+        if !incoming.iter().map(|event| event.key).is_sorted() {
+            incoming
+                .make_contiguous()
+                .sort_unstable_by_key(|event| event.key);
+        }
+        if matches!((self.entries.back(), incoming.front()), (Some(last), Some(first)) if last.key > first.key)
+        {
+            let mut old = std::mem::take(&mut self.entries);
+            let mut merged = std::collections::VecDeque::with_capacity(old.len() + incoming.len());
+            while let (Some(left), Some(right)) = (old.front(), incoming.front()) {
+                let source = if left.key <= right.key {
+                    &mut old
+                } else {
+                    &mut incoming
+                };
+                merged.push_back(source.pop_front().unwrap());
+            }
+            merged.append(&mut old);
+            self.entries = merged;
+        }
+        self.entries.append(&mut incoming);
+        let mut truncated = false;
+        while self.entries.len() > max_rows || self.bytes > max_bytes {
+            if let Some(event) = self.entries.pop_front() {
+                self.bytes -= event.bytes;
+                truncated = true;
+            }
+        }
+        Ok(truncated)
     }
-    let remove = rows.len() - keep;
-    rows.drain(..remove);
-    Ok(remove != 0)
 }
 
 fn lines(rows: &[Value]) -> Result<Vec<u8>> {
@@ -961,27 +1110,58 @@ mod tests {
     }
 
     #[test]
-    fn retained_history_does_not_evict_new_evidence_for_a_late_flush() {
-        let mut rows = vec![json!({"unix_ms":10}), json!({"unix_ms":30})];
-        assert!(
-            merge_history(
-                &mut rows,
-                vec![json!({"unix_ms":5}), json!({"unix_ms":20})],
-                2,
+    fn retained_history_matches_stable_recent_suffix_for_late_and_equal_timestamps() {
+        let mut history = RetainedHistory::default();
+        history
+            .merge(
+                vec![json!({"unix_ms":10,"v":"first"}), json!({"unix_ms":30})],
+                3,
                 1024,
             )
-            .unwrap()
+            .unwrap();
+        assert!(
+            history
+                .merge(
+                    vec![
+                        json!({"unix_ms":5}),
+                        json!({"unix_ms":10,"v":"second"}),
+                        json!({"unix_ms":20})
+                    ],
+                    3,
+                    1024
+                )
+                .unwrap()
         );
-        assert_eq!(rows, vec![json!({"unix_ms":20}), json!({"unix_ms":30})]);
+        let rows: Vec<_> = history.entries.iter().map(|row| &row.value).collect();
+        assert_eq!(
+            rows,
+            vec![
+                &json!({"unix_ms":10,"v":"second"}),
+                &json!({"unix_ms":20}),
+                &json!({"unix_ms":30})
+            ]
+        );
+        assert_eq!(history.measured, 5);
+        let mut history = RetainedHistory::default();
+        assert!(
+            history
+                .merge(vec![json!("too much"), json!(1), json!(2)], 3, 4)
+                .unwrap()
+        );
+        assert_eq!(history.bytes, 4);
+        assert!(
+            history
+                .merge(vec![json!("oversized newest")], 3, 4)
+                .unwrap()
+        );
+        assert!(history.entries.is_empty());
     }
 
     #[test]
-    fn capture_budget_keeps_only_complete_recent_rows() {
-        let mut rows = vec![json!("too much"), json!(1), json!(2)];
-        assert!(trim_history(&mut rows, 3, 4).unwrap());
-        assert_eq!(rows, vec![json!(1), json!(2)]);
-        assert!(trim_history(&mut rows, 1, 4).unwrap());
-        assert_eq!(rows, vec![json!(2)]);
-        assert!(!trim_history(&mut rows, 1, 4).unwrap());
+    fn capture_profiles_back_off_and_reset() {
+        assert_eq!(capture_poll(100, 2, None), 200);
+        assert_eq!(capture_poll(500, 8, None), 500);
+        assert_eq!(capture_poll(500, 0, None), 100);
+        assert_eq!(capture_poll(100, 1, Some(250)), 250);
     }
 }

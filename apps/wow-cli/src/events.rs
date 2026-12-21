@@ -89,6 +89,8 @@ pub struct History {
     pub malformed: u64,
     pub gaps: u64,
     pub truncated: bool,
+    pub files_opened: u64,
+    pub record_bytes_parsed: u64,
     oversized: u64,
     resets: u64,
     sequence_regressions: u64,
@@ -129,7 +131,10 @@ impl History {
             let name = stream.directory();
             let path = diagnostic_path(logs, stream, LaneId(lane));
             let mut file = match File::open(path) {
-                Ok(f) => f,
+                Ok(f) => {
+                    self.files_opened += 1;
+                    f
+                }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     self.missing_streams.push(name);
                     continue;
@@ -190,6 +195,7 @@ impl History {
                     break;
                 }
                 cursor.offset += count;
+                self.record_bytes_parsed += count;
                 let Ok(mut v) = serde_json::from_slice::<Value>(&line) else {
                     self.malformed += 1;
                     continue;
@@ -423,6 +429,15 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "action_transport_result",
     "activation_stage_changed",
     "authoritative_state_changed",
+    "world_projection_performance",
+    "quest_interaction_dispatched",
+    "quest_list_timeout",
+    "quest_list_confirmed",
+    "quest_facing_resumed",
+    "facing_request",
+    "quest_transport_rejected",
+    "quest_turn_in_result",
+    "loot_close_timeout",
     "bot_movement_command",
     "bot_movement_resumed",
     "bot_stop_movement_command",

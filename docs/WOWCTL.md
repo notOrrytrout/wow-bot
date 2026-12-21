@@ -201,6 +201,19 @@ sanitized artifacts. Bundle and export commands refuse to overwrite an
 existing output. `debug capture` collects a bounded, timed CLI window. It
 is not an automatic background flight recorder.
 
+Capture defaults to `--profile low-impact`: it starts at 100 ms, backs
+off while no new records arrive (up to 500 ms), and returns to 100 ms
+when events arrive. Use `--profile realtime` for a fixed 100 ms
+interval or `--poll-ms 250` for an explicit 100–500 ms override.
+The final scan runs at the capture deadline; sampling cadence does not
+discard records. The existing bounded capture and redaction rules apply.
+The command result includes CLI-side polling and retained-history counters.
+
+Compare release binaries without a running bot using
+`python3 tools/benchmark_wowctl_capture.py --baseline OLD_WOWCTL --candidate NEW_WOWCTL --profile test4`.
+This runs synthetic streams; it does not read captured player data.
+
+
 To run a fresh ground step, provide a local rejection JSON object with
 `from`, `destination`, `locomotion`, `maximum_step`, `acceptable_range`
 and `use_3d_arrival`. The data root must have local `maps/` and `mmaps/`.

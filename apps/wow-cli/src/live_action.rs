@@ -233,7 +233,10 @@ pub fn run(
         .context("snapshot_unavailable")?;
     let mut history = events::History::default();
     // Start at the current end to avoid matching a previous request.
-    history.read(&paths.logs, lane, Some(run))?;
+    let structured = status["debug_receipts"] == true;
+    if !structured {
+        history.read(&paths.logs, lane, Some(run))?;
+    }
 
     let start_ms = now();
     let id = start_ms.wrapping_shl(22) | u64::from(std::process::id() & 0x3f_ffff);
@@ -262,6 +265,23 @@ pub fn run(
     }
     let deadline = Instant::now() + Duration::from_secs(timeout);
     while Instant::now() < deadline {
+        if structured {
+            if let Ok(result) = request(
+                &paths.root,
+                Op::ActionStatus { request_id: id },
+                Some(selector),
+            ) {
+                let receipt = &result["receipt"];
+                if receipt["run_id"] == run && receipt["terminal"] == true {
+                    return emit(
+                        args,
+                        &json!({"queued":true,"request_id":id,"outcome":"worker_reported","phase":receipt["phase"],"completion_evidence":receipt["completion_evidence"],"result":receipt}),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let batch = match history.read(&paths.logs, lane, Some(run)) {
             Ok(batch) => batch,
             Err(_) => {

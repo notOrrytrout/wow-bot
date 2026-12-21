@@ -1061,3 +1061,66 @@ fn navigation_export_does_not_draw_rejected_steps_or_join_movement_ids() {
         }
     }
 }
+
+#[test]
+fn capture_deadline_reads_final_records_and_preserves_bundle_projection() {
+    use std::io::Write;
+    let fixture = Fixture::new();
+    let log = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Navigation,
+        LaneId(7),
+    );
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    let mut write = |seq| {
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "format_version":1,"lane":7,"run_id":"capture-fixture",
+                "record_type":"movement_step_selected","unix_ms":seq,"sequence":seq,
+                "to":{"x":1,"y":2,"z":3},"raw_text":"not shareable"
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
+    };
+    write(1);
+    let output = fixture.0.join("capture-bundle");
+    let child = fixture
+        .cli()
+        .args([
+            "debug",
+            "capture",
+            "--offline",
+            "--lane",
+            "7",
+            "--run",
+            "capture-fixture",
+            "--timeout",
+            "1",
+            "--poll-ms",
+            "500",
+            "--output",
+            output.to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    write(2);
+    let report = success(child.wait_with_output().unwrap());
+    assert_eq!(report["records"], 2);
+    assert_eq!(report["capture_performance"]["snapshot_reads"], 0);
+    assert_eq!(report["capture_performance"]["event_size_measurements"], 2);
+    let projected = fs::read_to_string(output.join("events.jsonl")).unwrap();
+    assert_eq!(projected.lines().count(), 2);
+    assert!(!projected.contains("not shareable"));
+    assert!(!projected.contains("\"to\""));
+}
