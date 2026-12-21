@@ -905,6 +905,8 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "quest_transport_rejected",
     "quest_turn_in_result",
     "quest_progress_confirmed",
+    "quest_acceptance_confirmed",
+    "progress_recovery",
     "quest_reward_confirmed",
     "quest_work_selected",
     "loot_close_timeout",

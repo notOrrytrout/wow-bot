@@ -17,6 +17,7 @@ mod diagnosis;
 mod events;
 mod live_action;
 mod performance;
+mod quest_intelligence;
 mod replay;
 
 const GROUPS: &[(&str, &str)] = &[
@@ -49,8 +50,9 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "quest",
-        "list progress available start search objectives blockers priorities explain turn-ins plan",
+        "list progress available start search objectives blockers priorities explain turn-ins plan report candidates chain prerequisites prereqs capabilities",
     ),
+    ("progress", "report"),
     ("memory", "inspect"),
     ("craft", "recipes"),
     ("mission", "current history explain cancel"),
@@ -473,6 +475,21 @@ fn compare_effective_config(
 fn execute(m: &ArgMatches) -> Result<()> {
     let (group, g) = m.subcommand().unwrap();
     let (op, args) = g.subcommand().unwrap_or(("", g));
+    if group == "quest" && matches!(op, "chain" | "prerequisites" | "prereqs" | "capabilities") {
+        anyhow::ensure!(!m.get_flag("dry-run"), "invalid_arguments");
+        let quest = if op == "capabilities" {
+            None
+        } else {
+            Some(
+                val(args, "selector")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|value| *value != 0)
+                    .context("invalid_arguments")?,
+            )
+        };
+        return emit(m, &quest_intelligence::capability(op, quest));
+    }
+    let quest_report = matches!((group, op), ("progress" | "quest", "report"));
     let explain_quest = if (group, op) == ("quest", "explain") {
         Some(
             val(args, "selector")
@@ -802,7 +819,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         ("death", "status") => Some("death"),
         ("death", "corpse") => Some("death.corpse"),
         ("quest", "available") => Some("quest.available"),
-        ("quest", "priorities" | "explain" | "turn-ins" | "plan") => None,
+        ("quest", "priorities" | "explain" | "turn-ins" | "plan" | "report" | "candidates") => None,
         ("quest", _) => Some("quest"),
         ("world", "nearby") => Some("world.nearby"),
         ("world", _) => Some("world"),
@@ -941,7 +958,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     ("debug", "errors") | ("decision", "rejected") => events::failure(v),
                     ("navigation", _) => stream == "navigation",
                     ("movement", _) => stream.contains("movement") || stream == "navigation",
-                    ("quest", "priorities" | "plan") => {
+                    _ if quest_report => quest_intelligence::progress_record(v),
+                    ("quest", "priorities" | "plan" | "candidates") => {
                         stream == "transitions" && t == "quest_work_selected"
                     }
                     ("quest", "turn-ins") => {
@@ -1077,6 +1095,32 @@ fn execute(m: &ArgMatches) -> Result<()> {
                         m,
                         &json!({"metrics":stats(),"quality":quality,"run_id":selected_run}),
                     )?,
+                    _ if quest_report => {
+                        return emit(
+                            m,
+                            &quest_intelligence::progress(
+                                &rows,
+                                lane,
+                                selected_run.as_deref(),
+                                (val(m, "since").is_some()).then_some(since),
+                                quality,
+                                ["type", "level", "category"]
+                                    .into_iter()
+                                    .all(|key| val(m, key).is_none()),
+                            ),
+                        );
+                    }
+                    ("quest", "candidates") => {
+                        return emit(
+                            m,
+                            &quest_intelligence::candidates(
+                                &rows,
+                                lane,
+                                selected_run.as_deref(),
+                                quality,
+                            ),
+                        );
+                    }
                     ("quest", "priorities" | "explain" | "turn-ins" | "plan") => {
                         return emit(
                             m,

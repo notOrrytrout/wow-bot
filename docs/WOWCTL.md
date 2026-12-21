@@ -506,3 +506,31 @@ standard retained-row limit. They read existing local diagnostics only.
 The commands keep recorded evidence separate from unavailable evidence. Use
 `quality` to check truncated, missing or partial inputs. Bundles stay
 metadata-only; these local evidence payloads are not added to bundle exports.
+
+### Quest intelligence and progress report
+
+`wowctl --lane 7 progress report --json` (also `quest report`) reads retained
+quest evidence. Use `--offline --run <id>` for saved runs and `--since <seconds>`
+for a wall-clock lower bound. The report shows both the requested lower bound
+and actual retained quest-event bounds. Milestone ages are measured at the
+last retained quest event, not against the current clock. The time span is
+not time spent questing.
+
+Journal acceptance, objective credit and completion, and the stock reward
+confirmation are meaningful milestones. A giver response, selected action,
+or confirmed intermediate turn-in step is not itself a reward or meaningful
+quest progress. Same-giver acceptance after a reward, when recorded, is not
+proof of a quest-chain edge. Counts are retained records, not unique quests
+or full-run totals. Acceptance can show an observed zero in a clean,
+unfiltered schema-2 retained history; older or clipped histories without
+acceptance evidence show `null`. Check `quality` and the window before
+comparing runs. Unsupported or unobserved duration breakdowns also show
+`null`, not zero.
+
+`quest candidates` shows the latest retained selection and its recorded
+alternatives, not all authored quests. `quest blockers` still reports
+snapshot blockers and `quest available` shows observed offers.
+`quest capabilities` lists the evidence boundaries. `quest chain <id>` and
+`quest prerequisites <id>` report unavailable because the current catalog
+has no verified chain/prerequisite graph; quest IDs and common givers do
+not establish relationships.

@@ -1,5 +1,5 @@
 // Read-only summaries of the same bounded windows as the detailed CLI views.
-mod milestones;
+pub(crate) mod milestones;
 
 use super::{AppPaths, events, performance, snapshot_for_run};
 use anyhow::{Context, Result};

@@ -1978,3 +1978,118 @@ fn movement_watchdog_views_keep_retained_evidence_and_unavailable_distinct() {
     );
     assert!(absent["data"].is_null());
 }
+
+#[test]
+fn quest_intelligence_reports_only_retained_authoritative_evidence() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(7),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let write = |schema: u64, acceptance: bool| {
+        let mut records = vec![
+            ("run_started", json!({"diagnostic_schema_version":schema})),
+            (
+                "quest_work_selected",
+                json!({"quest":19,"kind":"objective","alternatives":[
+                {"quest":20,"reason":"requirements_unmet","ready":true,"raw_location":"private"}]}),
+            ),
+        ];
+        if acceptance {
+            records.push((
+                "quest_acceptance_confirmed",
+                json!({"quest":20,"follow_up":null,
+                "same_giver_after_reward":true}),
+            ));
+        }
+        records.extend([
+            (
+                "quest_progress_confirmed",
+                json!({"quest":20,"credit_increased":true,"became_complete":true}),
+            ),
+            (
+                "quest_turn_in_result",
+                json!({"quest":20,"confirmed":true,"wait_ms":500}),
+            ),
+            ("quest_list_confirmed", json!({"wait_ms":22})),
+        ]);
+        let lines: String = records
+            .into_iter()
+            .enumerate()
+            .map(|(index, (kind, fields))| {
+                let sequence = index + 1;
+                let mut row = json!({"format_version":1,"lane":7,"run_id":"quest-report",
+                "unix_ms":sequence*1000,"sequence":sequence,"record_type":kind});
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                row.to_string() + "\n"
+            })
+            .collect();
+        fs::write(&path, lines).unwrap();
+    };
+    let read = |args: &[&str]| {
+        success(
+            fixture
+                .cli()
+                .args([
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--run",
+                    "quest-report",
+                    "--json",
+                ])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    write(2, true);
+    let report = read(&["progress", "report"]);
+    assert_eq!(report["milestones"]["last_acceptance"]["records"], 1);
+    assert_eq!(
+        report["milestones"]["last_same_giver_after_reward_acceptance"]["records"],
+        1
+    );
+    assert_eq!(
+        report["milestones"]["last_credit_increase"]["latest"]["quest"],
+        20
+    );
+    assert_eq!(report["age_since_meaningful_progress_ms"], 2000);
+    assert_eq!(report["window"]["last_retained_quest_event_ms"], 6000);
+    assert_eq!(report["durations"]["list_response_wait"]["median_ms"], 22);
+    assert_eq!(report["durations"]["turn_in_step_wait"]["median_ms"], 500);
+    assert!(report["milestones"]["last_reward"]["records"].is_null());
+    assert!(report["counts"]["giver_timeouts"].is_null());
+    assert!(report["durations"]["quest_acceptance_to_reward"].is_null());
+    assert_eq!(read(&["quest", "report"]), report);
+    let candidates = read(&["quest", "candidates"]);
+    assert_eq!(candidates["data"]["selected"]["quest"], 19);
+    assert_eq!(candidates["data"]["alternatives"][0]["quest"], 20);
+    assert!(!candidates.to_string().contains("private"));
+    for op in ["chain", "prerequisites", "prereqs"] {
+        let unavailable = read(&["quest", op, "20"]);
+        assert_eq!(unavailable["quest"], 20);
+        assert_eq!(unavailable["evidence"], "unavailable");
+        assert!(unavailable["data"].is_null());
+    }
+    assert_eq!(
+        read(&["quest", "capabilities"])["supported"]["candidates"],
+        "retained_selection_only"
+    );
+
+    write(2, false);
+    assert_eq!(
+        read(&["progress", "report"])["milestones"]["last_acceptance"]["records"],
+        0
+    );
+    assert!(
+        read(&["progress", "report", "--limit", "1"])["milestones"]["last_acceptance"]["records"]
+            .is_null()
+    );
+    write(1, false);
+    assert!(read(&["progress", "report"])["milestones"]["last_acceptance"]["records"].is_null());
+}
