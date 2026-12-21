@@ -1566,22 +1566,20 @@ impl LaneEngine {
                     _ => Vec::new(),
                 };
                 if self.pending_debug.is_none() && !item_templates_to_query.is_empty() {
-                    let missing: Vec<u32> = item_templates_to_query
-                        .into_iter()
-                        .filter(|item| {
-                            *item != 0
-                                && !self
-                                    .state
-                                    .authoritative
-                                    .inventory
-                                    .item_metadata
-                                    .contains_key(item)
-                                && self.queried_item_templates.insert(*item)
-                        })
-                        .collect();
-                    for item in missing {
-                        self.propose_command(GameplayCommand::QueryItem { item }, false)
-                            .await;
+                    let mut seen_in_observation = BTreeSet::new();
+                    for item in item_templates_to_query {
+                        if item != 0
+                            && !self
+                                .state
+                                .authoritative
+                                .inventory
+                                .item_metadata
+                                .contains_key(&item)
+                            && !self.queried_item_templates.contains(&item)
+                            && seen_in_observation.insert(item)
+                        {
+                            self.query_item_template_once(item).await;
+                        }
                     }
                 }
                 if matches!(
@@ -8554,11 +8552,9 @@ impl LaneEngine {
                     &snapshot, item, spell,
                 ) {
                     wow_policy::questing::objectives::ItemUseMetadataStatus::Missing => {
-                        if self.queried_item_templates.insert(item) {
+                        if !self.queried_item_templates.contains(&item) {
                             tracing::info!(lane=?self.state.lane, quest, item, spell, "requesting item metadata before quest item use");
-                            return self
-                                .propose_command(GameplayCommand::QueryItem { item }, false)
-                                .await;
+                            return self.query_item_template_once(item).await;
                         }
                         self.waiting(format!("quest {quest} is waiting for authoritative metadata for item {item} before use"));
                         return true;
@@ -9081,12 +9077,10 @@ impl LaneEngine {
                         if let Some(item) = missing
                             .iter()
                             .copied()
-                            .find(|item| self.queried_item_templates.insert(*item))
+                            .find(|item| !self.queried_item_templates.contains(item))
                         {
                             tracing::debug!(lane=?self.state.lane, quest, item, "requesting item metadata to compare quest rewards");
-                            return self
-                                .propose_command(GameplayCommand::QueryItem { item }, false)
-                                .await;
+                            return self.query_item_template_once(item).await;
                         }
                         if !missing.is_empty() {
                             self.waiting(format!(
@@ -10560,6 +10554,20 @@ impl LaneEngine {
             _ => {}
         }
         true
+    }
+
+    async fn query_item_template_once(&mut self, item: u32) -> bool {
+        if self.queried_item_templates.contains(&item) {
+            return true;
+        }
+        let running = self
+            .propose_command(GameplayCommand::QueryItem { item }, false)
+            .await;
+        // Worker liveness does not mean the query passed action validation.
+        if running && self.last_dispatch == DispatchOutcome::Sent {
+            self.queried_item_templates.insert(item);
+        }
+        running
     }
 
     async fn propose_command(&mut self, command: GameplayCommand, quest_step: bool) -> bool {
@@ -14544,6 +14552,45 @@ mod tests {
         assert!(engine.service_pending_dismount().await);
         assert!(engine.pending_dismount.is_none());
         assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_item_template_query_can_send_once_after_activation() {
+        let (mut engine, mut out) = combat_engine();
+        let item = 1234;
+        let inventory = || {
+            LaneMessage::Observation(ProtocolObservation::InventoryInstances {
+                items: vec![wow_state::inventory::InventoryItemInstance {
+                    item,
+                    guid: EntityId(44),
+                    backpack_slot: 23,
+                    count: 1,
+                }],
+            })
+        };
+
+        assert!(
+            engine
+                .handle(LaneMessage::SetActivation(ActivationStage::Observe))
+                .await
+        );
+        assert!(engine.handle(inventory()).await);
+        assert!(out.try_recv().is_err());
+
+        assert!(
+            engine
+                .handle(LaneMessage::SetActivation(ActivationStage::Act))
+                .await
+        );
+        assert!(engine.handle(inventory()).await);
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::QueryItem { item }));
+
+        assert!(engine.handle(inventory()).await);
+        assert!(
+            out.try_recv().is_err(),
+            "an already sent query is deduplicated"
+        );
     }
 
     #[tokio::test]
