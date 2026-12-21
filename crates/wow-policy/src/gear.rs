@@ -46,6 +46,18 @@ pub fn player_can_use(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> 
     }
 }
 
+/// Check learned weapon proficiency, not just whether the class could learn it.
+pub fn has_weapon_proficiency(snapshot: &Snapshot, metadata: &ItemTemplateMetadata) -> bool {
+    // AzerothCore ItemTemplate::GetSkill, indexed by WotLK weapon subclass.
+    const SKILLS: [u32; 21] = [
+        44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356,
+    ];
+    metadata.item_class != 2
+        || SKILLS
+            .get(metadata.subclass as usize)
+            .is_some_and(|&skill| skill == 0 || snapshot.state.professions.skill(skill) > 0)
+}
+
 pub fn container_can_equip(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> bool {
     metadata.inventory_type == 18
         && metadata.container_slots > 0

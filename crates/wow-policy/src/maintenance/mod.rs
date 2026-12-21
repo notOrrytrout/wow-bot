@@ -1806,7 +1806,22 @@ pub fn vendor_gear_purchase_allowed(snapshot: &Snapshot, player: EntityId) -> bo
 /// Return the best valid equipment destination and score gain for a vendor item.
 pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option<(u8, f32)> {
     let player = snapshot.state.session.character_guid.map(EntityId)?;
-    let metadata = snapshot.state.inventory.item_metadata.get(&item)?;
+    let inventory = &snapshot.state.inventory;
+    // A failed or delayed equip must not turn a usable item already owned
+    // into another purchase. Manual purchases use their own explicit policy.
+    if inventory
+        .equipped_items
+        .values()
+        .any(|&equipped| equipped == item)
+        || inventory.items.get(&item).is_some_and(|&count| count > 0)
+        || inventory
+            .instances
+            .values()
+            .any(|row| row.item == item && row.count > 0)
+    {
+        return None;
+    }
+    let metadata = inventory.item_metadata.get(&item)?;
     best_gear_destination(snapshot, player, metadata, 0.05)
 }
 
@@ -1834,7 +1849,9 @@ fn best_gear_destination(
     }
     let class = snapshot.state.capabilities.class_id?;
     let level = snapshot.state.entities.0.get(&player)?.level?.min(255) as u8;
-    if !crate::gear::player_can_use(metadata, class, level) {
+    if !crate::gear::player_can_use(metadata, class, level)
+        || !crate::gear::has_weapon_proficiency(snapshot, metadata)
+    {
         return None;
     }
     let score = |item: &wow_state::inventory::ItemTemplateMetadata| {
@@ -1920,7 +1937,7 @@ fn gear_vendor_upgrade(
     };
     if let Some(offer) = offers.offers.iter().find(|offer| {
         offer.extended_cost == 0
-            && offer.buy_count > 0
+            && offer.buy_count == 1
             && offer.stock.is_none_or(|stock| stock >= offer.buy_count)
             && u64::from(offer.price_copper) <= budget
             && !inventory.item_metadata.contains_key(&offer.item)
@@ -1942,7 +1959,7 @@ fn gear_vendor_upgrade(
         .iter()
         .filter(|offer| {
             offer.extended_cost == 0
-                && offer.buy_count > 0
+                && offer.buy_count == 1
                 && offer.stock.is_none_or(|stock| stock >= offer.buy_count)
                 && u64::from(offer.price_copper) <= budget
         })
@@ -4087,6 +4104,89 @@ mod tests {
                 item: 100,
                 slot: 3,
             })
+        );
+    }
+
+    #[test]
+    fn vendor_gear_does_not_buy_a_weapon_before_training_or_buy_it_twice() {
+        use wow_state::inventory::InventoryItemInstance;
+
+        let (mut state, vendor, _) = gear_vendor_state();
+        state.capabilities.class_id = Some(1);
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        let gun = 2509;
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(gun, 1, 500)],
+        });
+        state.inventory.item_metadata.insert(
+            gun,
+            wow_state::inventory::ItemTemplateMetadata {
+                item_class: 2,
+                subclass: 3,
+                inventory_type: 26,
+                ..gear_metadata(10)
+            },
+        );
+        let now = Instant::now();
+        let decide = |state: &AuthoritativeState| {
+            gear_vendor_upgrade(
+                &Snapshot::from_state(state),
+                EntityId(7),
+                &BTreeMap::new(),
+                now,
+                Some(vendor),
+            )
+        };
+        assert_eq!(decide(&state), None);
+        state.professions.skills.insert(46, (1, 25));
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::GearVendorBuy { item: 2509, .. })
+        ));
+        state.inventory.items.insert(gun, 1);
+        assert_eq!(
+            decide(&state),
+            None,
+            "counts may arrive before item-instance details"
+        );
+        state.inventory.items.remove(&gun);
+        state.inventory.instances.insert(
+            EntityId(44),
+            InventoryItemInstance {
+                guid: EntityId(44),
+                item: gun,
+                count: 1,
+                backpack_slot: 23,
+            },
+        );
+        assert_eq!(
+            decide(&state),
+            None,
+            "keep an owned copy even if the equip never completed"
+        );
+        assert!(matches!(
+            gear_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &BTreeMap::new(),
+                now
+            ),
+            Some(MaintenanceDecision::EquipItem {
+                item: 2509,
+                destination_slot: 17,
+                ..
+            })
+        ));
+        state.professions.skills.remove(&46);
+        assert_eq!(
+            gear_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &BTreeMap::new(),
+                now
+            ),
+            None
         );
     }
 

@@ -955,6 +955,7 @@ fn validate_economy_command_for_selection(
             let bag_candidate = (19..=22).contains(destination_slot)
                 && wow_policy::gear::container_can_equip(metadata, class, player_level);
             let gear_candidate = wow_policy::gear::player_can_use(metadata, class, player_level)
+                && wow_policy::gear::has_weapon_proficiency(snapshot, metadata)
                 && wow_policy::gear::destination_slots(metadata).contains(destination_slot);
             if !snapshot.state.inventory.equipment_slots_authoritative
                 || instance.backpack_slot < 23
@@ -1170,6 +1171,7 @@ fn validate_economy_command_for_selection(
                 .is_some_and(|player| {
                     wow_policy::maintenance::vendor_gear_purchase_allowed(snapshot, player)
                 })
+                && offer.is_some_and(|offer| offer.buy_count == 1)
                 && u64::from(offer.map_or(0, |offer| offer.price_copper))
                     <= wow_policy::maintenance::vendor_gear_purchase_budget(
                         snapshot.state.inventory.money,
@@ -3120,6 +3122,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_err());
+        state.inventory.vendor_inventory.as_mut().unwrap().offers[0].buy_count = 1;
         assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_ok());
         state.inventory.vendor_inventory.as_mut().unwrap().offers[0].price_copper = 501;
         assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_err());
