@@ -1,4 +1,5 @@
 mod gameplay;
+mod headless_social;
 mod headless_trade;
 mod packet;
 mod protocol_observations;
@@ -2937,6 +2938,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
     let mut object_observer =
         ObjectObservationRuntime::new().context("initialize headless Tentacli object observer")?;
     let mut player_guid = None;
+    let mut social_character: Option<(String, u8)> = None;
     let mut motion = PlayerMotion::default();
     let mut canonical_position = None;
     let mut canonical_flags = 0_u32;
@@ -3017,13 +3019,27 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                                 *to = motion.limit(from.point, *to, std::time::Instant::now());
                             }
                         }
-                        match encode_gameplay_command(
-                            command.clone(),
-                            movement_context.mover,
-                            movement_context.position,
-                            movement_context.flags,
-                            &mut movement_clock,
-                        ) {
+                        let encoded = match &command {
+                            GameplayCommand::Chat { channel, text } => {
+                                let Some(chat) = social_character.as_ref()
+                                    .filter(|_| player_guid.is_some() && canonical_position.is_some()
+                                        && dispatch.bot_stamp().is_some())
+                                    .and_then(|(_, race)| headless_social::encode_fixed_reply(*channel, text, *race))
+                                else {
+                                    tracing::debug!(account=%account.config.account_name, "discarded unsupported or out-of-world headless chat");
+                                    continue;
+                                };
+                                Ok(Some((chat, None)))
+                            }
+                            _ => encode_gameplay_command(
+                                command.clone(),
+                                movement_context.mover,
+                                movement_context.position,
+                                movement_context.flags,
+                                &mut movement_clock,
+                            ),
+                        };
+                        match encoded {
                             Ok(Some((frame, movement))) => {
                                 let bot_cast = bot_targeted_cast(&command);
                                 let gameobject_report_use =
@@ -3152,6 +3168,17 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                 let in_world_player = player_guid.filter(|_| {
                     canonical_position.is_some() && !world_transfer_pending
                 });
+                if let Some(player) = in_world_player
+                    && let Some((name, _)) = social_character.as_ref()
+                    && let Some((sender, channel, text)) =
+                        headless_social::decode_player_chat(opcode, &frame.body, player)
+                {
+                    let _ = account.session_tx.send(SessionMessage::Observation(
+                        ProtocolObservation::SocialChat {
+                            sender, character_name: name.clone(), channel, text: text.to_owned(),
+                        },
+                    )).await;
+                }
                 if let Some(decline) = headless_trade.decline_unserviceable_proposal(
                     opcode, &frame.body, in_world_player,
                 ) {
@@ -3312,7 +3339,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                     continue;
                 }
                 if opcode == 0x003B && !player_login_requested {
-                    let (guid, name) = select_wrath_character(&frame.body, account.config.character.as_deref())
+                    let (guid, name, race) = select_wrath_character(&frame.body, account.config.character.as_deref())
                         .context("configured headless character was not present in SMSG_CHAR_ENUM")?;
                     player_guid = Some(EntityId(guid));
                     object_observer.set_player_guid(EntityId(guid));
@@ -3321,6 +3348,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                     write_client_frame(&mut writer, &mut enc, &request).await?;
                     player_login_requested = true;
                     tracing::info!(account=%account.config.account_name, character=%name, guid=%format_args!("0x{guid:016X}"), "headless configured character login requested");
+                    social_character = Some((name, race));
                     continue;
                 }
                 if opcode == u32::from(SMSG_WARDEN_DATA::OPCODE) {
@@ -3446,7 +3474,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
     }
 }
 
-fn select_wrath_character(body: &[u8], configured: Option<&str>) -> Option<(u64, String)> {
+fn select_wrath_character(body: &[u8], configured: Option<&str>) -> Option<(u64, String, u8)> {
     const FIXED_TAIL_AFTER_NAME: usize = 9 + 4 + 4 + 12 + 4 + 4 + 4 + 1 + 4 + 4 + 4 + 23 * 9;
     let (&count, mut rest) = body.split_first()?;
     let mut first = None;
@@ -3456,11 +3484,12 @@ fn select_wrath_character(body: &[u8], configured: Option<&str>) -> Option<(u64,
         let end = rest.iter().position(|byte| *byte == 0)?;
         let name = std::str::from_utf8(rest.get(..end)?).ok()?.to_owned();
         rest = rest.get(end + 1..)?;
+        let race = *rest.first()?;
         if first.is_none() {
-            first = Some((guid, name.clone()));
+            first = Some((guid, name.clone(), race));
         }
         if configured.is_some_and(|wanted| name.eq_ignore_ascii_case(wanted)) {
-            return Some((guid, name));
+            return Some((guid, name, race));
         }
         rest = rest.get(FIXED_TAIL_AFTER_NAME..)?;
     }
@@ -5323,6 +5352,24 @@ mod quest_protocol_tests {
                 offer_count: 0
             }]
         ));
+    }
+
+    #[test]
+    fn headless_reply_language_follows_the_actual_selected_character() {
+        // Stock SMSG_CHAR_ENUM rows begin with a GUID, a NUL-delimited name,
+        // then race; later character fields are irrelevant to chat.
+        let mut body = vec![2];
+        for (guid, name, race) in [(7_u64, "Aldwyn", 3), (9, "Urza", 2)] {
+            body.extend_from_slice(&guid.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&[0, race]);
+            body.resize(body.len() + 260, 0);
+        }
+        let (guid, name, race) = select_wrath_character(&body, Some("urza")).unwrap();
+        assert_eq!((guid, name.as_str(), race), (9, "Urza", 2));
+        let reply = headless_social::encode_fixed_reply(1, "hey", race).unwrap();
+        assert_eq!(reply.body, b"\x01\0\0\0\x01\0\0\0hey\0");
+        assert!(select_wrath_character(&body, Some("Missing")).is_none());
     }
 
     #[test]
