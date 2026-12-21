@@ -1,6 +1,8 @@
+mod scheduler_timing;
 mod survival;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
+use scheduler_timing::WakeSource;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -242,10 +244,51 @@ impl QuestTurnInStep {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct FacingSamples {
+    total: u32,
+    matching_mover: u32,
+    other_mover: u32,
+    unchanged: u32,
+    within_tolerance: u32,
+    outside_tolerance: u32,
+    invalid_angle: u32,
+    last_orientation: Option<f32>,
+}
+
+impl FacingSamples {
+    fn record(&mut self, matching: bool, orientation: f32, wanted: f32, tolerance: f32) {
+        self.total = self.total.saturating_add(1);
+        if !matching {
+            self.other_mover = self.other_mover.saturating_add(1);
+            return;
+        }
+        self.matching_mover = self.matching_mover.saturating_add(1);
+        if !orientation.is_finite() {
+            self.invalid_angle = self.invalid_angle.saturating_add(1);
+            return;
+        }
+        if self.last_orientation == Some(orientation) {
+            self.unchanged = self.unchanged.saturating_add(1);
+        }
+        self.last_orientation = Some(orientation);
+        if crate::action::spatial::angular_distance(orientation, wanted) <= tolerance {
+            self.within_tolerance = self.within_tolerance.saturating_add(1);
+        } else {
+            self.outside_tolerance = self.outside_tolerance.saturating_add(1);
+        }
+    }
+}
+
+type FacingTrace = (ActionId, GameplayCommand, PlanOrigin, Instant);
+
 #[derive(Clone, Debug)]
 struct PendingFacing {
     facing_action_id: ActionId,
     blocked_action_id: ActionId,
+    blocked_command: GameplayCommand,
+    samples: FacingSamples,
+    initial_orientation: Option<f32>,
     origin: PlanOrigin,
     target: Option<EntityId>,
     target_at_dispatch: Option<WorldPosition>,
@@ -550,6 +593,8 @@ pub struct LaneEngine {
     next_movement: u64,
     route_job: Option<RoutePlanJob>,
     pending_facing: Option<PendingFacing>,
+    facing_trace: Option<FacingTrace>,
+    facing_transport_trace: Option<(ActionId, ActionId, Instant)>,
     pending_dismount: Option<PendingDismount>,
     assumed_facing: Option<(EntityId, f32, Instant)>,
     pending_quest_action: Option<PendingQuestAction>,
@@ -567,6 +612,7 @@ pub struct LaneEngine {
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
+    wake_source: WakeSource,
     mission_character: Option<u64>,
     debug_receipts: Option<mpsc::Sender<wow_control_proto::DebugReceiptUpdate>>,
     pending_debug: Option<PendingDebugAction>,
@@ -674,6 +720,8 @@ impl LaneEngine {
             next_movement: 1,
             route_job: None,
             pending_facing: None,
+            facing_trace: None,
+            facing_transport_trace: None,
             pending_dismount: None,
             assumed_facing: None,
             pending_quest_action: None,
@@ -691,6 +739,7 @@ impl LaneEngine {
             current_work: None,
             last_wait_reason: None,
             last_dispatch: DispatchOutcome::Rejected,
+            wake_source: WakeSource::Unknown,
             mission_character: None,
             debug_receipts: None,
             pending_debug: None,
@@ -1120,13 +1169,20 @@ impl LaneEngine {
             tokio::select! {
                 _ = observe.tick() => self.publish_observation(Instant::now()),
                 _ = mission_tick.tick() => {
+                    self.wake_source = WakeSource::MissionTick;
                     if !self.tick_mission().await { break; }
                 }
                 _ = movement_tick.tick() => {
+                    self.wake_source = WakeSource::MovementTick;
                     if self.pending_movement.is_some() && !self.tick_movement().await { break; }
                 }
                 msg = self.rx.recv() => {
                     let Some(msg) = msg else { break; };
+                    self.wake_source = if matches!(&msg, LaneMessage::Observation(_)) {
+                        WakeSource::Observation
+                    } else {
+                        WakeSource::LaneMessage
+                    };
                     if !self.handle(msg).await { break; }
                 }
             }
@@ -1930,6 +1986,16 @@ impl LaneEngine {
                 }
                 if let (Some(pending), Some((mover, orientation))) =
                     (self.pending_facing.as_mut(), facing_observation)
+                {
+                    pending.samples.record(
+                        pending.mover == mover,
+                        orientation,
+                        pending.orientation,
+                        pending.tolerance,
+                    );
+                }
+                if let (Some(pending), Some((mover, orientation))) =
+                    (self.pending_facing.as_mut(), facing_observation)
                     && pending.mover == mover
                     && crate::action::spatial::angular_distance(orientation, pending.orientation)
                         <= pending.tolerance
@@ -2148,6 +2214,15 @@ impl LaneEngine {
             }
             LaneMessage::DebugAction(request) => self.start_debug_action(request),
             LaneMessage::DebugTransportResult { action, accepted } => {
+                if let Some((expected, facing, started)) = self.facing_transport_trace
+                    && expected == action
+                {
+                    self.facing_transport_trace = None;
+                    if started.elapsed() <= Duration::from_secs(2) {
+                        self.diagnostic(DiagnosticStream::Transition, "facing_action_transport",
+                            serde_json::json!({"facing_action_id": facing, "action_id": action, "transport_accepted": accepted}));
+                    }
+                }
                 self.quest_transport_result(action, accepted);
                 self.debug_transport_result(action, accepted);
             }
@@ -2184,6 +2259,7 @@ impl LaneEngine {
         self.cancel_route_job();
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "mission_replaced");
+        self.facing_trace = None;
         self.assumed_facing = None;
         self.pending_quest_action = None;
         self.current_work = None;
@@ -6512,6 +6588,18 @@ impl LaneEngine {
             return false;
         };
         self.defer_combat_target(target);
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "movement_recovery",
+            serde_json::json!({
+                "movement_id": movement.runtime.id.0,
+                "work_id": movement.work.id.0,
+                "purpose": "ApproachGroundedTarget",
+                "reason": navigation_reason(error),
+                "outcome": "deferred_target",
+                "attempts": movement.route_failures
+            }),
+        );
         tracing::warn!(
             lane=?self.state.lane,
             ?target,
@@ -8193,6 +8281,12 @@ impl LaneEngine {
                     self.waiting(format!("combat action against {target} is in progress; waiting for authoritative death/despawn or next combat cycle"));
                     return true;
                 }
+                self.record_scheduler_deadline(
+                    "quest_combat_cycle",
+                    Some(cycle),
+                    started + cycle,
+                    Instant::now(),
+                );
                 tracing::debug!(lane=?self.state.lane, ?target, cycle_ms=cycle.as_millis(), "combat cycle elapsed; re-running shared combat selector");
                 self.pending_quest_action = None;
                 false
@@ -8238,6 +8332,13 @@ impl LaneEngine {
                     ));
                     return true;
                 }
+                let wait = Duration::from_secs(6);
+                self.record_scheduler_deadline(
+                    "corpse_loot_open",
+                    Some(wait),
+                    started + wait,
+                    Instant::now(),
+                );
                 tracing::warn!(lane=?self.state.lane, ?target, baseline_generation, generation, "post-combat loot timed out; allowing quest scheduler to continue");
                 self.pending_quest_action = None;
                 self.post_combat_loot = None;
@@ -8291,6 +8392,13 @@ impl LaneEngine {
                     self.waiting(format!("loot action for item {item} on {target} is in progress; waiting for inventory/despawn evidence"));
                     return true;
                 }
+                let wait = Duration::from_secs(6);
+                self.record_scheduler_deadline(
+                    "quest_loot_open",
+                    Some(wait),
+                    started + wait,
+                    Instant::now(),
+                );
                 tracing::warn!(lane=?self.state.lane, item, ?target, "loot action timed out without authoritative inventory progress; allowing bounded retry");
                 self.pending_quest_action = None;
                 false
@@ -9150,13 +9258,38 @@ impl LaneEngine {
             GameplayCommand::UseItem { .. } => ("use_item", None),
             _ => ("other", None),
         };
+        let trace_command = (self.facing_trace.is_some() || self.pending_facing.is_some())
+            .then(|| action.command.clone());
         let start = Instant::now();
         let keep_running = self.submit_inner(action).await;
+        let facing_action_id =
+            self.facing_trace
+                .as_ref()
+                .and_then(|(id, command, trace_origin, at)| {
+                    (at.elapsed() <= Duration::from_secs(2)
+                        && trace_command.as_ref() == Some(command)
+                        && origin == *trace_origin)
+                        .then_some(*id)
+                });
+        if let Some(facing) = facing_action_id
+            && self.last_dispatch == DispatchOutcome::Sent
+        {
+            self.facing_transport_trace = Some((id, facing, Instant::now()));
+        }
+        if facing_action_id.is_some()
+            || self
+                .facing_trace
+                .as_ref()
+                .is_some_and(|(_, _, _, at)| at.elapsed() > Duration::from_secs(2))
+        {
+            self.facing_trace = None;
+        }
         self.diagnostic(
             DiagnosticStream::Transition,
             "action_decision",
             serde_json::json!({
                 "action_id":id,"task_id":task,"origin":origin,"kind":kind,"spell":spell,
+                "facing_action_id":facing_action_id,
                 "mission_id":self.state.mission.id,"result":format!("{:?}",self.last_dispatch),
                 "duration_us":start.elapsed().as_micros() as u64
             }),
@@ -9565,11 +9698,61 @@ impl LaneEngine {
 
     fn finish_pending_facing(&mut self, outcome: &'static str, reason: &'static str) {
         if let Some(pending) = self.pending_facing.take() {
+            if matches!(outcome, "observed" | "timeout_fallback") {
+                self.arm_facing_trace(&pending);
+            } else {
+                self.facing_trace = None;
+            }
             self.report_facing_terminal(&pending, outcome, reason);
         }
     }
 
+    fn arm_facing_trace(&mut self, pending: &PendingFacing) {
+        self.facing_trace = Some((
+            pending.facing_action_id,
+            pending.blocked_command.clone(),
+            pending.origin,
+            Instant::now(),
+        ));
+    }
+
     fn report_facing_terminal(&self, pending: &PendingFacing, outcome: &str, reason: &str) {
+        let observed = Instant::now();
+        let threshold = Duration::from_secs(1);
+        if outcome == "timeout_fallback" {
+            self.record_scheduler_deadline(
+                "facing",
+                Some(threshold),
+                pending.started_at + threshold,
+                observed,
+            );
+        }
+        let samples = &pending.samples;
+        let last = (samples.matching_mover > samples.invalid_angle)
+            .then_some(samples.last_orientation)
+            .flatten();
+        let orientation_evidence = if pending.confirmed {
+            "confirmed"
+        } else if samples.total == 0 {
+            "no_orientation_update"
+        } else if samples.matching_mover == 0 {
+            "different_mover"
+        } else if samples.invalid_angle == samples.matching_mover {
+            "invalid_angle"
+        } else if samples.unchanged == samples.matching_mover {
+            "unchanged_orientation"
+        } else if samples.outside_tolerance > 0 {
+            "outside_tolerance"
+        } else {
+            "unconfirmed"
+        };
+        let (kind, spell) = match &pending.blocked_command {
+            GameplayCommand::Cast { spell, .. } => ("cast", Some(*spell)),
+            GameplayCommand::Attack(_) => ("attack", None),
+            GameplayCommand::Loot(_) => ("loot", None),
+            GameplayCommand::Interact(_) => ("interact", None),
+            _ => ("other", None),
+        };
         let current = pending
             .target
             .and_then(|target| self.state.authoritative.entities.0.get(&target))
@@ -9588,8 +9771,24 @@ impl LaneEngine {
             "facing_action_id": pending.facing_action_id,
             "blocked_action_id": pending.blocked_action_id,
             "target": pending.target, "mover": pending.mover,
+            "orientation_samples": {
+                "total": pending.samples.total, "matching_mover": pending.samples.matching_mover,
+                "other_mover": pending.samples.other_mover, "unchanged": pending.samples.unchanged,
+                "within_tolerance": pending.samples.within_tolerance, "outside_tolerance": pending.samples.outside_tolerance,
+                "invalid_angle": pending.samples.invalid_angle, "last_orientation": pending.samples.last_orientation,
+            },
+            "orientation_evidence": orientation_evidence,
+            "orientation": {
+                "requested_rad": pending.orientation, "initial_rad": pending.initial_orientation, "latest_rad": last,
+                "error_rad": last.map(|value| crate::action::spatial::angular_distance(value, pending.orientation)),
+                "tolerance_rad": pending.tolerance
+            },
+            "blocked_action": {"kind": kind, "spell": spell},
+            "fallback_ms": threshold.as_millis(),
+            "observation_scope": "worker_projected_only",
+            "stale_samples": serde_json::Value::Null,
             "outcome": outcome, "reason": reason,
-            "elapsed_ms": pending.started_at.elapsed().as_millis() as u64,
+            "elapsed_ms": observed.duration_since(pending.started_at).as_millis() as u64,
             "authoritatively_confirmed": pending.confirmed,
             "target_movement_yards": target_movement_yards,
             "target_map_changed": pending.target_at_dispatch.zip(current).map(|(a,b)| a.map != b.map),
@@ -9644,6 +9843,7 @@ impl LaneEngine {
             .pending_facing
             .take()
             .expect("checked facing prerequisite");
+        self.arm_facing_trace(&pending);
         self.report_facing_terminal(
             &pending,
             if pending.confirmed {
@@ -9811,9 +10011,19 @@ impl LaneEngine {
                     self.finish_pending_facing("cancelled", "superseded");
                     let target =
                         crate::action::spatial::profile(original_command).map(|p| p.target);
+                    let initial_orientation = self
+                        .active_mover_position()
+                        .map(|p| p.orientation)
+                        .filter(|o| o.is_finite());
                     self.pending_facing = Some(PendingFacing {
                         facing_action_id,
                         blocked_action_id,
+                        blocked_command: original_command.clone(),
+                        initial_orientation,
+                        samples: FacingSamples {
+                            last_orientation: initial_orientation,
+                            ..Default::default()
+                        },
                         origin: action_origin,
                         target,
                         needs_living_target: matches!(
@@ -9911,6 +10121,8 @@ impl LaneEngine {
         self.cancel_route_job();
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "session_reset");
+        self.facing_trace = None;
+        self.facing_transport_trace = None;
         self.pending_quest_action = None;
         self.reset_local_searches();
         self.taming_lesson_attempts.clear();
@@ -14416,9 +14628,16 @@ mod tests {
                 engine.pending_facing.as_mut().unwrap().started_at =
                     Instant::now() - Duration::from_secs(1);
             }
+            let samples = &engine.pending_facing.as_ref().unwrap().samples;
+            assert_eq!(samples.total, u32::from(confirmed));
+            assert_eq!(samples.within_tolerance, u32::from(confirmed));
             assert_eq!(engine.service_quest_facing().await, Some(true));
             assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
                 if action.command() == &GameplayCommand::Interact(giver)));
+            assert!(
+                engine.facing_trace.is_none(),
+                "exact resumed action consumes diagnostic trace once"
+            );
             assert!(
                 engine
                     .pending_giver_interaction
@@ -14600,6 +14819,74 @@ mod tests {
             engine.last_survival_action.map(|(who, _)| who),
             Some(target)
         );
+    }
+
+    #[test]
+    #[ignore = "offline microbenchmark of counter overhead; use an optimized build"]
+    fn facing_counter_overhead_sample() {
+        use std::hint::black_box;
+        let sample = |record: bool| {
+            let start = Instant::now();
+            let mut counters = FacingSamples::default();
+            let mut matches = 0u64;
+            for i in 0..1_000_000 {
+                let orientation = black_box((i % 64) as f32 / 10.0);
+                let target = black_box(2.3);
+                let tolerance = black_box(0.349);
+                matches += u64::from(
+                    crate::action::spatial::angular_distance(orientation, target) <= tolerance,
+                );
+                if record {
+                    counters.record(true, orientation, target, tolerance);
+                }
+            }
+            black_box((counters, matches));
+            start.elapsed().as_nanos() as f64 / 1_000_000.0
+        };
+        let _ = (sample(false), sample(true));
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for i in 0..9 {
+            if i % 2 == 0 {
+                before.push(sample(false));
+                after.push(sample(true));
+            } else {
+                after.push(sample(true));
+                before.push(sample(false));
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        eprintln!(
+            "isolated orientation predicate ns/observation without counters={:.2}, with counters={:.2}",
+            before[4], after[4]
+        );
+    }
+
+    #[test]
+    fn facing_sample_summary_distinguishes_unchanged_other_mover_and_outside_tolerance() {
+        let mut samples = FacingSamples {
+            last_orientation: Some(0.),
+            ..Default::default()
+        };
+        samples.record(true, 0., 1., 0.2);
+        samples.record(false, 1., 1., 0.2);
+        samples.record(true, 1., 1., 0.2);
+        samples.record(true, f32::NAN, 1., 0.2);
+        assert_eq!(
+            (samples.total, samples.matching_mover, samples.other_mover),
+            (4, 3, 1)
+        );
+        assert_eq!(
+            (
+                samples.unchanged,
+                samples.outside_tolerance,
+                samples.within_tolerance,
+                samples.invalid_angle
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(samples.last_orientation, Some(1.));
     }
 
     #[tokio::test]
@@ -18575,6 +18862,47 @@ mod tests {
         assert_eq!(candidates.len(), 5);
         assert_eq!(candidates[0], Vec3::new(1.0, 0.0, 0.0));
         assert!(!candidates.contains(&Vec3::new(300.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn exhausted_combat_approach_is_deferred_without_dispatching_another_step() {
+        let (mut engine, mut outgoing) =
+            test_engine(Mission::quest(MissionId(1)), Default::default());
+        let target = EntityId(121);
+        let destination = WorldPosition {
+            point: Vec3::new(10., 0., 0.),
+            ..Default::default()
+        };
+        let work = engine.set_work(QuestWorkKey::CombatObjective {
+            quest: 3901,
+            objective: 0,
+            target,
+        });
+        engine.queue_world_movement(
+            destination,
+            0.75,
+            Some(GameplayCommand::Attack(target)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let mut movement = engine.pending_movement.take().expect("queued combat work");
+        movement.route_failures = 3;
+        assert!(engine.record_unreachable_combat_approach(
+            &movement,
+            &wow_navigation::NavigationError::FloorDiscontinuity
+        ));
+        assert_eq!(movement.purpose, MovementPurpose::ApproachGroundedTarget);
+        assert!(
+            engine
+                .combat_target_retry_after
+                .get(&target)
+                .is_some_and(|until| *until > Instant::now())
+        );
+        assert!(
+            outgoing.try_recv().is_err(),
+            "rejected approach recovery must not send movement"
+        );
     }
 
     #[test]
