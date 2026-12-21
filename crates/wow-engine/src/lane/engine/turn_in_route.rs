@@ -16,6 +16,8 @@ const FLANKS: [(f32, [f32; 4]); 4] = [
 const MAX_REMEMBERED_THREATS: usize = 4;
 const MATERIAL_POSITION_CHANGE: f32 = 40.;
 const MATERIAL_THREAT_CHANGE: f32 = 8.;
+const REMEMBERED_RECHECK_RADIUS: f32 = 5.;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 const BACKTRACK_RANGE: std::ops::RangeInclusive<f32> = 8.0..=100.0;
 
 pub(super) struct TurnInSearchFailure {
@@ -77,8 +79,12 @@ impl TurnInRetry {
     }
 
     fn cool_down(&mut self, now: Instant) {
-        let seconds = (10_u64 << self.batches.saturating_sub(1).min(4)).min(120);
-        self.next_at = now + Duration::from_secs(seconds);
+        let delay = if self.batches <= 1 {
+            Duration::from_secs(5)
+        } else {
+            MAX_RETRY_WAIT
+        };
+        self.next_at = now + delay;
     }
 
     pub(super) fn after_backtrack(&mut self, now: Instant) {
@@ -134,7 +140,7 @@ impl TurnInRetry {
             self.interrupted_flanks = 0;
             self.rejected_at = None;
         }
-        if self.batches >= 2
+        if self.batches >= 1
             && !self.backtrack_tried
             && let Some(origin) = self.prior_origin.filter(|origin| {
                 origin.map == player.map
@@ -154,7 +160,7 @@ impl TurnInRetry {
         let batch = (0..FLANKS.len())
             .map(|offset| (self.next_profile + offset) % FLANKS.len())
             .find(|&batch| self.interrupted_flanks & (1 << batch) == 0);
-        // Keep rechecking stalled cases at the bounded long cadence, even
+        // Keep rechecking stalled cases at the bounded cadence, even
         // when every physical approach is barred on the current evidence.
         self.batches = self.batches.saturating_add(1);
         self.cool_down(now);
@@ -279,28 +285,77 @@ impl LaneEngine {
     }
 
     pub(super) fn turn_in_danger(&self, remembered: &[Vec3], map: u32) -> Vec<Vec3> {
-        remembered
-            .iter()
-            .copied()
-            .chain(
-                self.state
-                    .authoritative
-                    .entities
-                    .0
-                    .values()
-                    .filter(|entity| {
-                        entity.kind == wow_state::entities::EntityKind::Unit
-                            && entity.hostile
-                            && !entity.is_dead()
+        use wow_state::{entities::EntityKind, group::GroupLifecycle};
+        let state = &self.state.authoritative;
+        let hostiles = state
+            .entities
+            .0
+            .values()
+            .filter_map(|entity| {
+                let p = entity.position?;
+                (entity.kind == EntityKind::Unit
+                    && entity.hostile
+                    && p.map == map
+                    && p.point.is_finite())
+                .then_some((entity, p.point))
+            })
+            .collect::<Vec<_>>();
+        let player = self
+            .authoritative_player_id()
+            .and_then(|id| state.entities.0.get(&id));
+        let can_handle_one = player.filter(|player| {
+            self.state
+                .mission
+                .permissions
+                .contains(PermissionSet::COMBAT)
+                && state.group.lifecycle == GroupLifecycle::Solo
+                && player.in_combat() == Some(false)
+                && player
+                    .health
+                    .and_then(|(hp, max)| whole_percent(hp, max))
+                    .is_some_and(|hp| hp >= 75)
+                && player.power_type.is_some_and(|kind| {
+                    kind != 0
+                        || player
+                            .power
+                            .and_then(|(power, max)| whole_percent(power, max))
+                            .is_some_and(|mana| mana >= 45)
+                })
+        });
+        let (mut danger, mut cleared) = (Vec::new(), Vec::new());
+        for &(enemy, point) in &hostiles {
+            if enemy.is_dead() {
+                cleared.push(point);
+                continue;
+            }
+            let manageable = can_handle_one.is_some_and(|player| {
+                player.level.zip(enemy.level).is_some_and(|(ours, theirs)| {
+                    ours > 0 && theirs > 0 && theirs <= ours.saturating_add(1)
+                }) && enemy.in_combat() == Some(false)
+                    && enemy
+                        .health
+                        .zip(player.health)
+                        .is_some_and(|((hp, max), (_, our_max))| {
+                            hp > 0 && hp <= max && max <= our_max
+                        })
+                    && !hostiles.iter().any(|&(other, p)| {
+                        other.id != enemy.id && !other.is_dead() && point.distance(p) <= CLEARANCE
                     })
-                    .filter_map(|entity| {
-                        entity
-                            .position
-                            .filter(|p| p.map == map && p.point.is_finite())
-                            .map(|p| p.point)
-                    }),
-            )
-            .collect()
+            });
+            if manageable {
+                cleared.push(point);
+            } else {
+                danger.push(point);
+            }
+        }
+        // A matching fresh observation may clear an old danger point.
+        // Missing evidence is not a clearance, and live blockers always win.
+        danger.extend(remembered.iter().copied().filter(|old| {
+            !cleared
+                .iter()
+                .any(|point| old.distance(*point) <= REMEMBERED_RECHECK_RADIUS)
+        }));
+        danger
     }
 }
 
@@ -336,6 +391,16 @@ pub(super) fn plan_alternate(
     }
     let started_at = Instant::now();
     let cancelled = || cancelled() || started_at.elapsed() >= ROUTE_PLAN_DEADLINE;
+    // The normal path can become useful once the original danger is cleared.
+    // Try it in only one profile so a physically interrupted route is not
+    // immediately repeated under the names of the other flank profiles.
+    if batch == 0
+        && attempt.remembered.iter().all(|old| !danger.contains(old))
+        && let Ok(plan) = controller.plan_route_cancellable(start, destination, &cancelled)
+        && checked_arrival(&plan, start.point, destination, danger)
+    {
+        return Ok(plan);
+    }
     let (ahead, offsets) = FLANKS[batch];
     for offset in offsets {
         if cancelled() {
@@ -382,15 +447,11 @@ mod tests {
         let player = pos(30., 0.);
         let known = [pos(60., 0.).point];
         let mut retry = TurnInRetry::new(goal, Some(prior), known.to_vec(), now);
-        for batch in [0, 1] {
-            let (destination, attempt) = retry.next_attempt(player, &known, now).unwrap();
-            assert_eq!(
-                (destination, attempt.mode),
-                (goal, DetourMode::Flank(batch))
-            );
-            assert!(retry.next_attempt(player, &known, now).is_none());
-            now = retry.next_at;
-        }
+        let (destination, attempt) = retry.next_attempt(player, &known, now).unwrap();
+        assert_eq!((destination, attempt.mode), (goal, DetourMode::Flank(0)));
+        assert!(retry.next_attempt(player, &known, now).is_none());
+        assert_eq!(retry.next_at - now, Duration::from_secs(5));
+        now = retry.next_at;
         let (destination, backtrack) = retry.next_attempt(player, &known, now).unwrap();
         assert_eq!(
             (destination, backtrack.mode),
@@ -403,9 +464,71 @@ mod tests {
             let (destination, attempt) = retry.next_attempt(player, &known, now).unwrap();
             assert_eq!(destination, goal);
             assert!(matches!(attempt.mode, DetourMode::Flank(_)));
-            assert!(retry.next_at - now <= Duration::from_secs(120));
+            assert!(retry.next_at - now <= MAX_RETRY_WAIT);
             assert!(retry.next_at - now >= Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn route_screens_packs_dangerous_enemies_and_unknowns_but_not_one_manageable_enemy() {
+        use super::super::tests::test_engine;
+        use wow_state::{
+            AuthoritativeState,
+            entities::{EntityKind, EntityState},
+        };
+
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.position.player = Some(pos(0., 0.));
+        state.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                level: Some(4),
+                power_type: Some(1),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        for (id, x, level) in [(2, 30., Some(5)), (3, 90., Some(6)), (4, 140., None)] {
+            state.entities.0.insert(
+                EntityId(id),
+                EntityState {
+                    id: EntityId(id),
+                    kind: EntityKind::Unit,
+                    hostile: true,
+                    health: Some((50, 50)),
+                    level,
+                    unit_flags: Some(0),
+                    position: Some(pos(x, 0.)),
+                    ..Default::default()
+                },
+            );
+        }
+        let remembered = [pos(31., 0.).point, pos(200., 0.).point];
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        assert_eq!(
+            engine.turn_in_danger(&remembered, 0),
+            vec![pos(90., 0.).point, pos(140., 0.).point, pos(200., 0.).point]
+        );
+        let state = &mut engine.state.authoritative;
+        let mut second = state.entities.0[&EntityId(2)].clone();
+        second.id = EntityId(5);
+        second.position = Some(pos(48., 0.));
+        state.entities.0.insert(second.id, second);
+        let danger = engine.turn_in_danger(&remembered, 0);
+        assert!(danger.contains(&pos(30., 0.).point));
+        assert!(danger.contains(&pos(48., 0.).point));
+        let state = &mut engine.state.authoritative;
+        state.entities.0.remove(&EntityId(5));
+        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((50, 100));
+        assert!(
+            engine
+                .turn_in_danger(&remembered, 0)
+                .contains(&pos(30., 0.).point)
+        );
     }
 
     #[test]
@@ -463,6 +586,9 @@ mod tests {
             mode: DetourMode::Flank(0),
             remembered: danger[..1].to_vec(),
         };
+        let cleared = plan_alternate(&controller, start, destination, &attempt, &[], &|| false)
+            .expect("use the normal route when the previous blocker is confirmed clear");
+        assert_eq!(cleared.points(), direct.points());
         let plan = plan_alternate(&controller, start, destination, &attempt, &danger, &|| {
             false
         })
