@@ -11,7 +11,7 @@ pub fn score_improves_by_fraction(
     }
     let fraction = minimum_fraction.max(0.0);
     let minimum_delta = current_score.abs().max(1.0) * fraction;
-    new_score > current_score + minimum_delta
+    new_score > current_score && new_score >= current_score + minimum_delta
 }
 
 pub fn destination_slots(metadata: &ItemTemplateMetadata) -> &'static [u8] {
@@ -594,9 +594,29 @@ mod tests {
     fn fractional_upgrade_threshold_requires_a_meaningful_improvement() {
         assert!(!score_improves_by_fraction(10.49, 10.0, 0.05));
         assert!(score_improves_by_fraction(10.51, 10.0, 0.05));
-        assert!(!score_improves_by_fraction(0.05, 0.0, 0.05));
+        assert!(score_improves_by_fraction(0.05, 0.0, 0.05));
         assert!(score_improves_by_fraction(0.051, 0.0, 0.05));
         assert!(score_improves_by_fraction(10.01, 10.0, -1.0));
+        assert!(!score_improves_by_fraction(10.0, 10.0, 0.0));
+        assert!(!score_improves_by_fraction(f32::INFINITY, 10.0, 0.01));
+        assert!(!score_improves_by_fraction(10.0, f32::NAN, 0.01));
+        assert!(!score_improves_by_fraction(10.0, 9.0, f32::NAN));
+    }
+
+    #[test]
+    fn exact_one_percent_upgrade_is_inclusive() {
+        let boundary = 101.0_f32;
+        for (candidate, qualifies) in [
+            (boundary.next_down(), false),
+            (boundary, true),
+            (boundary.next_up(), true),
+        ] {
+            assert_eq!(
+                score_improves_by_fraction(candidate, 100.0, 0.01),
+                qualifies,
+                "candidate score {candidate}"
+            );
+        }
     }
 
     #[test]

@@ -3994,6 +3994,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gear_maintenance_equips_exact_one_percent_upgrade() {
+        let (mut state, _, _) = gear_vendor_state();
+        let player = EntityId(7);
+        let item_guid = EntityId(44);
+        state.capabilities.class_id = Some(1);
+        state.inventory.equipment_authoritative = true;
+        state.inventory.equipped_items.insert(0, 101);
+        state.inventory.instances.insert(
+            item_guid,
+            InventoryItemInstance {
+                item: 100,
+                guid: item_guid,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        let armor = |armor| ItemTemplateMetadata {
+            item_class: 4,
+            subclass: 3,
+            inventory_type: 1,
+            quality: 1,
+            armor,
+            ..Default::default()
+        };
+        // Plain warrior armor is scored by protection alone; 4000 armor is 100 points.
+        state.inventory.item_metadata.insert(101, armor(4000));
+        let retry = BTreeMap::new();
+        let now = Instant::now();
+        for (protection, equips) in [(4039, false), (4040, true), (4041, true)] {
+            state.inventory.item_metadata.insert(100, armor(protection));
+            assert_eq!(
+                gear_upgrade(&Snapshot::from_state(&state), player, &retry, now),
+                equips.then_some(MaintenanceDecision::EquipItem {
+                    item: 100,
+                    item_guid,
+                    destination_slot: 0,
+                    player,
+                }),
+                "candidate armor {protection}"
+            );
+        }
+    }
+
     fn gear_vendor_state() -> (AuthoritativeState, EntityId, WorldPosition) {
         let vendor = EntityId(55);
         let position = WorldPosition {
