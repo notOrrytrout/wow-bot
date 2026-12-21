@@ -82,3 +82,15 @@ $env:WOW_BOT_HOME = Join-Path $env:LOCALAPPDATA 'WoWBot'
 Check the data root, numeric lane and run ID if evidence is missing. Use `--run ID` to select an older run. Windows has no Unix operator socket. Live wowctl controls, debug action submission and live configuration queries are unavailable. Use the terminal for control. Configuration inspection that requires Unix file permissions is also unavailable.
 
 For movement testing, watch from another character. Record the revision, route, approximate time, visible stops, slope behavior and approach to the NPC. Check the [movement guide](https://github.com/notOrrytrout/wow-bot/blob/main/docs/MOVEMENT_QUALITY.md) before interpreting the results.
+
+## Check an empty weapon slot
+
+Use the current lane number. These commands work with saved observations from the updated worker.
+
+```powershell
+.\wowctl.exe --offline --lane 1 equipment status --json
+.\wowctl.exe --offline --lane 1 equipment explain 49778 --json
+.\wowctl.exe --offline --lane 1 equipment history --json
+```
+
+For a warrior, check the skill rank and the most recent observed slot 15. Compare the selected item with the later observed item. See the [equipment reference](https://github.com/notOrrytrout/wow-bot/blob/main/docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) for retry and budget rules.

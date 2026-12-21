@@ -24,6 +24,10 @@ mod quest_intelligence;
 mod replay;
 
 const GROUPS: &[(&str, &str)] = &[
+    (
+        "equipment",
+        "status weapons proficiencies candidates rejected history explain recovery",
+    ),
     ("bot", "list status snapshot pause resume auto manual"),
     ("events", "query tail wait count export"),
     (
@@ -410,6 +414,32 @@ fn snapshot_for_run(paths: &AppPaths, lane: u64, run: Option<&str>, offline: boo
 
 /// Inspect only evidence published by the selected worker snapshot. A missing
 /// field is not evidence that the operation found zero objectives or blockers.
+fn equipment_view(report: &Value, op: &str, item: Option<u64>) -> Value {
+    let Some(rows) = report["candidates"].as_array() else {
+        return Value::Null;
+    };
+    match op {
+        "status" => report.clone(),
+        "recovery" => report["recovery"].clone(),
+        "explain" => rows
+            .iter()
+            .find(|r| r["item"].as_u64() == item)
+            .cloned()
+            .unwrap_or_default(),
+        "proficiencies" => json!({"known":report["skills_known"],"skills":report["skills"]}),
+        _ => Value::Array(
+            rows.iter()
+                .filter(|r| match op {
+                    "weapons" => r["weapon"] == true,
+                    "rejected" => !r["reason"].is_null(),
+                    _ => true,
+                })
+                .cloned()
+                .collect(),
+        ),
+    }
+}
+
 fn restoration_snapshot_view(snap: &Value, group: &str, op: &str) -> Option<Value> {
     let quest = &snap["quest"];
     let recorded = match (group, op) {
@@ -534,7 +564,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
     );
     let evidence_id = if matches!(
         (group, op),
-        ("facing" | "navigation" | "movement", "explain")
+        (
+            "facing" | "navigation" | "movement" | "equipment",
+            "explain"
+        )
     ) {
         Some(
             val(args, "selector")
@@ -571,7 +604,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
         || m.get_flag("offline")
         || val(m, "run").is_some()
         || (cfg!(windows)
-            && (evidence_view || quest_report || explain_quest.is_some() || group == "survival"));
+            && (evidence_view
+                || quest_report
+                || explain_quest.is_some()
+                || matches!(group, "survival" | "equipment")));
     anyhow::ensure!(
         !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
         "invalid_arguments"
@@ -806,7 +842,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
     } else {
         snapshot_for_run(&paths, lane, run, offline)
     };
-    if let Some(data) = restoration_snapshot_view(&snap, group, op) {
+    let equipment = (group == "equipment" && op != "history")
+        .then(|| equipment_view(&snap["equipment_policy"], op, evidence_id));
+    if let Some(data) = equipment.or_else(|| restoration_snapshot_view(&snap, group, op)) {
         anyhow::ensure!(!snap.is_null(), "snapshot_unavailable");
         return emit(
             m,
@@ -1004,6 +1042,15 @@ fn execute(m: &ArgMatches) -> Result<()> {
                                 }))
                     }
                     ("mission", "history") => t.contains("mission") || t.contains("scheduler"),
+                    ("equipment", "history") => {
+                        stream == "transitions"
+                            && matches!(
+                                t,
+                                "equipment_selected"
+                                    | "equipment_purchase_selected"
+                                    | "equipment_observed"
+                            )
+                    }
                     ("decision", "history") => stream == "transitions",
                     ("survival", "decisions") => events::survival_decision_record(v),
                     ("death", "history") => t.starts_with("death_"),
@@ -1098,6 +1145,12 @@ fn execute(m: &ArgMatches) -> Result<()> {
                             )?;
                         }
                         return emit(m, &report);
+                    }
+                    ("equipment", "history") => {
+                        return emit(
+                            m,
+                            &json!({"lane":lane,"run_id":selected_run,"data":rows,"quality":quality}),
+                        );
                     }
                     ("debug", "capture") => {}
                     ("navigation", "export") => return replay::export(m, &rows),

@@ -549,3 +549,28 @@ snapshot blockers and `quest available` shows observed offers.
 `quest prerequisites <id>` report unavailable because the current catalog
 has no verified chain/prerequisite graph; quest IDs and common givers do
 not establish relationships.
+
+### Equipment and unarmed warrior recovery
+
+Use the numeric lane from your roster. These commands read retained evidence on Windows, Linux and macOS.
+
+```sh
+wowctl --offline --lane 1 equipment status --json
+wowctl --offline --lane 1 equipment weapons --json
+wowctl --offline --lane 1 equipment proficiencies --json
+wowctl --offline --lane 1 equipment candidates --json
+wowctl --offline --lane 1 equipment rejected --json
+wowctl --offline --lane 1 equipment explain 49778 --json
+wowctl --offline --lane 1 equipment recovery --json
+wowctl --offline --lane 1 equipment history --json
+```
+
+The snapshot lists owned equipment candidates and IDs with missing metadata. A null reason means the character checks passed. The slot comparison, score, retry and safety checks still apply. The rejected view includes pending evidence. Missing snapshots or older runs can lack the new fields.
+
+For a two-handed sword, check skill 55. Skill 43 covers one-handed swords. The skill map gives the observed current and maximum rank. A missing rank with incomplete skill data gives `proficiency_unobserved`. A zero rank or absence from a complete skill list gives `proficiency_missing`. Neither authorizes an equip. New skill observations can change the decision.
+
+When a warrior has a confirmed empty main hand, maintenance ranks a usable main-hand weapon ahead of armor in each source. Bag expansion retains its priority. An eligible backpack upgrade takes precedence over a purchase. Automatic gear spending is limited to the smaller of a quarter of available copper and the amount above the 1,000 copper reserve. When funds are low the bot can still equip owned gear.
+
+History separates `equipment_purchase_selected`, `equipment_selected` and `equipment_observed`. Check slot 15 in the later observation for the expected item ID. Selection alone does not prove purchase or successful equipment. Repeated unconfirmed main-hand selections use delays of 15, 30, 60 and then 120 seconds per item. A filled main hand resets the escalation. Other eligible items can still be selected.
+
+Recovery uses the existing nearby seller and ordinary maintenance opportunities. If no usable weapon is available, the report can show `no_confirmed_main_hand`. The bot can still fight unarmed. This change does not add trainer travel, automatic skill learning or a forced vendor detour.

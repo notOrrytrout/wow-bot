@@ -2126,3 +2126,34 @@ fn portable_movement_report_reads_saved_steps_without_a_supervisor() {
     assert_eq!(caps["local_ipc"], cfg!(unix));
     assert_eq!(caps["controls"].as_array().unwrap().is_empty(), !cfg!(unix));
 }
+
+#[test]
+fn equipment_views_distinguish_missing_evidence_from_rejected_gear() {
+    let f = Fixture::new();
+    let path =
+        wow_infra::logging::structured::diagnostic_snapshot_path(&f.0.join("logs"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let row = json!({"item":49778,"weapon":true,"skill":55,"reason":"proficiency_unobserved"});
+    fs::write(path,json!({"format_version":1,"unix_ms":1,"lane":7,"run_id":"gear",
+        "equipment_policy":{"skills_known":false,"candidates":[row],"recovery":"no_confirmed_main_hand"}}).to_string()).unwrap();
+    let view = |args: &[&str]| {
+        success(
+            f.cli()
+                .args(["--offline", "--lane", "7", "--json", "equipment"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(view(&["explain", "49778"])["data"], row);
+    assert_eq!(view(&["explain", "99"])["evidence"], "not_recorded");
+    for op in ["weapons", "candidates", "rejected"] {
+        assert_eq!(view(&[op])["data"][0], row);
+    }
+    assert_eq!(view(&["proficiencies"])["data"]["known"], false);
+    assert_eq!(view(&["recovery"])["data"], "no_confirmed_main_hand");
+    assert_eq!(view(&["status"])["data"]["skills_known"], false);
+    let log = diagnostic_path(&f.0.join("logs"), DiagnosticStream::Transition, LaneId(7));
+    fs::write(log,json!({"format_version":1,"lane":7,"run_id":"gear","unix_ms":1,"sequence":1,"record_type":"equipment_observed","slots":{"15":101}}).to_string()+"\n").unwrap();
+    assert_eq!(view(&["history"])["data"][0]["slots"]["15"], 101);
+}

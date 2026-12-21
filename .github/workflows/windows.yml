@@ -25,6 +25,8 @@ jobs:
         run: cargo test --locked -p wow-infra first_run_templates
       - name: Test saved reports without a supervisor
         run: cargo test --locked -p wowctl --test diagnostics portable_movement_report
+      - name: Check unarmed recovery and saved equipment reports
+        run: cargo test --locked -p wow-policy -p wow-engine -p wowctl -- unarmed_ equipment_views
       - name: Build matching programs
         run: cargo build --release --locked -p wow-bot-supervisor -p wow-bot-worker -p wowctl
       - name: Check the release CLI without a realm

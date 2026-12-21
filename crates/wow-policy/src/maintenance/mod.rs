@@ -368,11 +368,8 @@ pub fn decide_next_with_nearby_services(
     if let Some(pet_decision) = pet_setup(snapshot, retry_after, now) {
         return pet_decision;
     }
-    if let Some(decision) = gear_upgrade(snapshot, player, retry_after, now) {
-        return decision;
-    }
     if let Some(decision) =
-        gear_vendor_upgrade(snapshot, player, retry_after, now, nearby_sell_vendor)
+        equipment_decision(snapshot, player, retry_after, now, nearby_sell_vendor)
     {
         return decision;
     }
@@ -1690,6 +1687,43 @@ fn pet_setup(
     })
 }
 
+// Only rank candidates after eligibility, proficiency and budget checks.
+fn fills_warrior_main_hand(snapshot: &Snapshot, slot: u8) -> bool {
+    slot == 15 && crate::gear::unarmed_warrior(&snapshot.state)
+}
+
+fn equipment_decision(
+    snapshot: &Snapshot,
+    player: EntityId,
+    retry: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    vendor: Option<EntityId>,
+) -> Option<MaintenanceDecision> {
+    // Use a free upgrade before spending. Do not pay for a second weapon
+    // while the selected one is waiting for a slot observation.
+    if let Some(owned) = gear_upgrade(snapshot, player, retry, now) {
+        return Some(owned);
+    }
+    let inv = &snapshot.state.inventory;
+
+    if crate::gear::unarmed_warrior(&snapshot.state)
+        && inv.instances.values().any(|i| {
+            i.count > 0
+                && i.backpack_slot >= 23
+                && retry
+                    .get(&(i.item, player))
+                    .is_some_and(|until| *until > now)
+                && inv
+                    .item_metadata
+                    .get(&i.item)
+                    .is_some_and(|m| crate::gear::destination_slots(m).contains(&15))
+        })
+    {
+        return None;
+    }
+    gear_vendor_upgrade(snapshot, player, retry, now, vendor)
+}
+
 fn gear_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
@@ -1749,7 +1783,10 @@ fn gear_upgrade(
         {
             continue;
         }
-        if best.as_ref().is_none_or(|(known, ..)| delta > *known) {
+        if best.as_ref().is_none_or(|(known, _, _, previous)| {
+            (fills_warrior_main_hand(snapshot, slot), delta)
+                > (fills_warrior_main_hand(snapshot, *previous), *known)
+        }) {
             best = Some((delta, instance.item, instance.guid, slot));
         }
     }
@@ -1838,69 +1875,9 @@ fn best_gear_destination(
     metadata: &wow_state::inventory::ItemTemplateMetadata,
     minimum_fraction: f32,
 ) -> Option<(u8, f32)> {
-    let inventory = &snapshot.state.inventory;
-    if !inventory.equipment_slots_authoritative
-        || inventory
-            .equipped_items
-            .values()
-            .any(|item| *item != 0 && !inventory.item_metadata.contains_key(item))
-    {
-        return None;
-    }
-    let class = snapshot.state.capabilities.class_id?;
-    let level = snapshot.state.entities.0.get(&player)?.level?.min(255) as u8;
-    if !crate::gear::player_can_use(metadata, class, level)
-        || !crate::gear::has_weapon_proficiency(snapshot, metadata)
-    {
-        return None;
-    }
-    let score = |item: &wow_state::inventory::ItemTemplateMetadata| {
-        crate::gear::item_score_with_spec(
-            item,
-            class,
-            snapshot.state.capabilities.specialization_tree,
-        )
-    };
-    let new_score = score(metadata);
-    if !new_score.is_finite() {
-        return None;
-    }
-    crate::gear::destination_slots(metadata)
-        .iter()
-        .filter_map(|slot| {
-            if *slot == 16
-                && inventory
-                    .equipped_items
-                    .get(&15)
-                    .and_then(|item| inventory.item_metadata.get(item))
-                    .is_some_and(|item| item.inventory_type == 17)
-            {
-                return None;
-            }
-            let mut old_score = inventory
-                .equipped_items
-                .get(slot)
-                .and_then(|item| inventory.item_metadata.get(item))
-                .map(score)
-                .unwrap_or(0.0);
-            if metadata.inventory_type == 17 && *slot == 15 {
-                old_score += inventory
-                    .equipped_items
-                    .get(&16)
-                    .and_then(|item| inventory.item_metadata.get(item))
-                    .map(score)
-                    .unwrap_or(0.0);
-            }
-            let delta = new_score - old_score;
-            (old_score.is_finite()
-                && crate::gear::score_improves_by_fraction(new_score, old_score, minimum_fraction))
-            .then_some((*slot, delta))
-        })
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        })
+    let (slot, old, new) =
+        crate::gear::best_slot(snapshot, player, metadata, Some(minimum_fraction))?;
+    Some((slot, new - old))
 }
 
 /// Buy an optional gear upgrade only from a current nearby seller and within a small wallet cap.
@@ -1975,8 +1952,9 @@ fn gear_vendor_upgrade(
             ))
         })
         .max_by(|left, right| {
-            left.0
-                .total_cmp(&right.0)
+            fills_warrior_main_hand(snapshot, left.4)
+                .cmp(&fills_warrior_main_hand(snapshot, right.4))
+                .then_with(|| left.0.total_cmp(&right.0))
                 .then_with(|| right.1.cmp(&left.1))
                 .then_with(|| right.2.cmp(&left.2))
         })
@@ -4165,6 +4143,132 @@ mod tests {
                 player: EntityId(7)
             }),
         );
+    }
+
+    #[test]
+    fn unarmed_warrior_prioritizes_usable_weapon_without_skipping_training() {
+        let (mut state, vendor, _) = gear_vendor_state();
+        state.capabilities.class_id = Some(1);
+        state.professions.skills.insert(43, (1, 15));
+        let inventory = &mut state.inventory;
+        inventory.item_metadata.insert(100, gear_metadata(100));
+        for (item, subclass, inventory_type, level) in [(49778, 8, 17, 200), (101, 7, 13, 1)] {
+            inventory.item_metadata.insert(
+                item,
+                wow_state::inventory::ItemTemplateMetadata {
+                    item_class: 2,
+                    subclass,
+                    inventory_type,
+                    ..gear_metadata(level)
+                },
+            );
+        }
+        inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![
+                gear_offer(100, 1, 100),
+                gear_offer(49778, 2, 100),
+                gear_offer(101, 3, 100),
+            ],
+        });
+        let now = Instant::now();
+        let player = EntityId(7);
+        let retry = BTreeMap::new();
+        let buy = |state: &AuthoritativeState| {
+            gear_vendor_upgrade(
+                &Snapshot::from_state(state),
+                player,
+                &retry,
+                now,
+                Some(vendor),
+            )
+        };
+        assert!(matches!(
+            buy(&state),
+            Some(MaintenanceDecision::GearVendorBuy { item: 101, .. })
+        ));
+        for (backpack_slot, item) in [(23, 100), (24, 49778), (25, 101)] {
+            let guid = EntityId(backpack_slot as u64);
+            state.inventory.instances.insert(
+                guid,
+                wow_state::inventory::InventoryItemInstance {
+                    guid,
+                    item,
+                    count: 1,
+                    backpack_slot,
+                },
+            );
+        }
+        // Reproduce the initial backpack, then add an armor alternative.
+        let weapon = state.inventory.instances.remove(&EntityId(25)).unwrap();
+        let armor = state.inventory.instances.remove(&EntityId(23)).unwrap();
+        let decide = |state: &AuthoritativeState, vendor| {
+            equipment_decision(&Snapshot::from_state(state), player, &retry, now, vendor)
+        };
+        assert!(decide(&state, None).is_none());
+        let report = crate::gear::equipment_report(&state);
+        assert_eq!(report["candidates"][0]["reason"], "proficiency_unobserved");
+        state.professions.known = true;
+        assert_eq!(
+            crate::gear::equipment_report(&state)["candidates"][0]["reason"],
+            "proficiency_missing"
+        );
+        assert!(matches!(
+            decide(&state, Some(vendor)),
+            Some(MaintenanceDecision::GearVendorBuy { item: 101, .. })
+        ));
+        let cash = state.inventory.money;
+        state.inventory.money = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        assert!(decide(&state, Some(vendor)).is_none());
+        state.inventory.instances.insert(EntityId(23), armor);
+        assert!(matches!(
+            decide(&state, Some(vendor)),
+            Some(MaintenanceDecision::EquipItem { item: 100, .. })
+        ));
+        state.inventory.instances.insert(EntityId(25), weapon);
+        state.inventory.money = 0;
+        state.inventory.equipped_items.insert(9, 9999); // unrelated gloves still loading
+        assert!(matches!(
+            decide(&state, Some(vendor)),
+            Some(MaintenanceDecision::EquipItem { item: 101, .. })
+        ));
+        state.inventory.money = cash;
+        let pending = BTreeMap::from([
+            ((101, player), now + std::time::Duration::from_secs(15)),
+            ((100, player), now + std::time::Duration::from_secs(15)),
+        ]);
+        assert!(
+            equipment_decision(
+                &Snapshot::from_state(&state),
+                player,
+                &pending,
+                now,
+                Some(vendor)
+            )
+            .is_none()
+        );
+        let equip = |state: &AuthoritativeState| {
+            gear_upgrade(&Snapshot::from_state(state), player, &retry, now)
+        };
+        assert!(matches!(
+            equip(&state),
+            Some(MaintenanceDecision::EquipItem {
+                item: 101,
+                destination_slot: 15,
+                ..
+            })
+        ));
+        state.inventory.instances.remove(&EntityId(25));
+        state.inventory.equipped_items.insert(15, 101);
+        assert!(matches!(
+            equip(&state),
+            Some(MaintenanceDecision::EquipItem { item: 100, .. })
+        ));
+        state.professions.skills.insert(55, (1, 15));
+        assert!(matches!(
+            equip(&state),
+            Some(MaintenanceDecision::EquipItem { item: 49778, .. })
+        ));
     }
 
     #[test]

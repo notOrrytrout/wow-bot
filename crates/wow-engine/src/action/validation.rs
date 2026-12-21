@@ -954,9 +954,10 @@ fn validate_economy_command_for_selection(
             };
             let bag_candidate = (19..=22).contains(destination_slot)
                 && wow_policy::gear::container_can_equip(metadata, class, player_level);
-            let gear_candidate = wow_policy::gear::player_can_use(metadata, class, player_level)
-                && wow_policy::gear::has_weapon_proficiency(snapshot, metadata)
-                && wow_policy::gear::destination_slots(metadata).contains(destination_slot);
+            let gear_candidate =
+                wow_policy::gear::equipment_blocker(&snapshot.state, metadata, class, player_level)
+                    .is_none()
+                    && wow_policy::gear::destination_slots(metadata).contains(destination_slot);
             if !snapshot.state.inventory.equipment_slots_authoritative
                 || instance.backpack_slot < 23
                 || (!bag_candidate && !gear_candidate)

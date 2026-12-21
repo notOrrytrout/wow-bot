@@ -197,6 +197,8 @@ mod tests {
             },
         );
         assert!(missing_score_metadata(&snapshot, &[200, 201]).is_empty());
+        assert!(crate::gear::equipment_score_comparison(&snapshot, 200).is_none());
+        snapshot.state.professions.skills.insert(172, (1, 15));
         assert!(crate::gear::equipment_score_comparison(&snapshot, 200).is_some());
         assert!(crate::gear::equipment_score_comparison(&snapshot, 201).is_none());
     }

@@ -168,6 +168,25 @@ where
         })
 }
 
+#[derive(Default)]
+struct MainHandRecovery {
+    attempts: BTreeMap<u32, u8>,
+}
+
+impl MainHandRecovery {
+    fn delay(&mut self, item: u32) -> Duration {
+        let attempts = self.attempts.entry(item).or_default();
+        *attempts = (*attempts + 1).min(4);
+        Duration::from_secs(15 << (*attempts - 1))
+    }
+
+    fn observe(&mut self, slots: &BTreeMap<u8, u32>) {
+        if slots.get(&15).is_some_and(|&id| id != 0) {
+            self.attempts.clear();
+        }
+    }
+}
+
 fn nearby_sell_vendor(snapshot: &Snapshot) -> Option<EntityId> {
     nearby_sell_vendor_if(snapshot, |_| true)
 }
@@ -741,6 +760,7 @@ pub struct LaneEngine {
     behind_reposition_pending: BTreeSet<(u32, EntityId)>,
     behind_retry_after: BTreeMap<(u32, EntityId), Instant>,
     behind_retry_cast_allowed: BTreeSet<(u32, EntityId)>,
+    main_hand_recovery: MainHandRecovery,
     maintenance_retry_after: BTreeMap<(u32, EntityId), Instant>,
     active_player_recovery: Option<ActivePlayerRecovery>,
     combat_potion_lockout_until: Option<Instant>,
@@ -885,6 +905,7 @@ impl LaneEngine {
             behind_reposition_pending: BTreeSet::new(),
             behind_retry_after: BTreeMap::new(),
             behind_retry_cast_allowed: BTreeSet::new(),
+            main_hand_recovery: MainHandRecovery::default(),
             maintenance_retry_after: BTreeMap::new(),
             active_player_recovery: None,
             combat_potion_lockout_until: None,
@@ -1284,6 +1305,7 @@ impl LaneEngine {
                 "buffs":id.map(|i|state.auras.spells(i).into_iter().take(COLLECTION_LIMIT).collect::<Vec<_>>()),
                 "collection_limit":COLLECTION_LIMIT},
             "death":self.death_status(),
+            "equipment_policy":wow_policy::gear::equipment_report(state),
             "survival":survival,
             "memory":{
                 "scope":"session",
@@ -1394,6 +1416,20 @@ impl LaneEngine {
                 self.profession_materials.observe(&o);
                 if self.fishing.observe(&o, Instant::now()) {
                     self.waiting("fishing_cast_failed_observed".into());
+                }
+                if let ProtocolObservation::EquippedItems {
+                    items: Some(items), ..
+                } = &o
+                {
+                    self.main_hand_recovery.observe(items);
+                    let inv = &self.state.authoritative.inventory;
+                    if !inv.equipment_slots_authoritative || inv.equipped_items != *items {
+                        self.diagnostic(
+                            DiagnosticStream::Transition,
+                            "equipment_observed",
+                            serde_json::json!({"slots":items}),
+                        );
+                    }
                 }
                 match &o {
                     ProtocolObservation::InventoryInstances { items } => {
@@ -5187,13 +5223,25 @@ impl LaneEngine {
                 destination_slot,
                 player,
             } => {
+                let delay = if destination_slot == 15
+                    && wow_policy::gear::unarmed_warrior(&snapshot.state)
+                {
+                    self.main_hand_recovery.delay(item)
+                } else {
+                    Duration::from_secs(15)
+                };
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "equipment_selected",
+                    serde_json::json!({"item":item,"slot":destination_slot,"retry_after_secs":delay.as_secs()}),
+                );
                 let status = format!("equip:{item}:{destination_slot}");
                 if self.last_maintenance_status.as_deref() != Some(&status) {
                     tracing::info!(lane=?self.state.lane, item, ?item_guid, destination_slot, "gear maintenance selected an inventory upgrade");
                     self.last_maintenance_status = Some(status);
                 }
                 self.maintenance_retry_after
-                    .insert((item, player), now + Duration::from_secs(15));
+                    .insert((item, player), now + delay);
                 Some(
                     self.propose_command(
                         GameplayCommand::EquipItem {
@@ -5317,6 +5365,11 @@ impl LaneEngine {
                 )
             }
             wow_policy::maintenance::MaintenanceDecision::GearVendorBuy { vendor, item, slot } => {
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "equipment_purchase_selected",
+                    serde_json::json!({"item":item,"vendor":vendor.0}),
+                );
                 self.last_maintenance_status =
                     Some(format!("gear_vendor_buy:{item}:{slot}:{}", vendor.0));
                 self.maintenance_retry_after
@@ -11708,6 +11761,7 @@ impl LaneEngine {
         self.behind_reposition_pending.clear();
         self.behind_retry_after.clear();
         self.behind_retry_cast_allowed.clear();
+        self.main_hand_recovery = MainHandRecovery::default();
         self.maintenance_retry_after.clear();
         self.active_player_recovery = None;
         self.recovery_vendor_buy_pending = None;
@@ -12506,6 +12560,18 @@ mod tests {
             "the same observation must hand off to eligible defense: {response:?}; wait={:?}",
             engine.last_wait_reason,
         );
+    }
+
+    #[test]
+    fn unarmed_retry_is_per_weapon_and_resets_only_on_observed_main_hand() {
+        let mut recovery = MainHandRecovery::default();
+        for seconds in [15, 30, 60, 120, 120] {
+            assert_eq!(recovery.delay(101).as_secs(), seconds);
+            recovery.observe(&BTreeMap::from([(15, 0), (16, 202)]));
+        }
+        assert_eq!(recovery.delay(102).as_secs(), 15);
+        recovery.observe(&BTreeMap::from([(15, 101)]));
+        assert_eq!(recovery.delay(101).as_secs(), 15);
     }
 
     #[test]

@@ -47,15 +47,113 @@ pub fn player_can_use(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> 
 }
 
 /// Check learned weapon proficiency, not just whether the class could learn it.
-pub fn has_weapon_proficiency(snapshot: &Snapshot, metadata: &ItemTemplateMetadata) -> bool {
+const WEAPON_SKILLS: [u32; 21] = [
+    44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356,
+];
+fn weapon_skill(metadata: &ItemTemplateMetadata) -> Option<u32> {
     // AzerothCore ItemTemplate::GetSkill, indexed by WotLK weapon subclass.
-    const SKILLS: [u32; 21] = [
-        44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356,
-    ];
-    metadata.item_class != 2
-        || SKILLS
-            .get(metadata.subclass as usize)
-            .is_some_and(|&skill| skill == 0 || snapshot.state.professions.skill(skill) > 0)
+    (metadata.item_class == 2)
+        .then(|| WEAPON_SKILLS.get(metadata.subclass as usize).copied())
+        .flatten()
+        .filter(|s| *s != 0)
+}
+
+pub fn unarmed_warrior(state: &wow_state::AuthoritativeState) -> bool {
+    state.capabilities.class_id == Some(1)
+        && state.inventory.equipment_slots_authoritative
+        && state
+            .inventory
+            .equipped_items
+            .get(&15)
+            .copied()
+            .unwrap_or_default()
+            == 0
+}
+
+/// Return a stable diagnostic reason. Unknown evidence never authorizes gear.
+pub fn equipment_blocker(
+    state: &wow_state::AuthoritativeState,
+    metadata: &ItemTemplateMetadata,
+    class: u8,
+    level: u8,
+) -> Option<&'static str> {
+    if metadata.required_level > u32::from(level) {
+        return Some("level_too_low");
+    }
+    if !player_can_use(metadata, class, level) {
+        return Some("class_or_subclass_restricted");
+    }
+    if let Some(skill) = weapon_skill(metadata)
+        && state.professions.skill(skill) == 0
+    {
+        return Some(
+            if state.professions.known || state.professions.skills.contains_key(&skill) {
+                "proficiency_missing"
+            } else {
+                "proficiency_unobserved"
+            },
+        );
+    }
+    None
+}
+
+pub fn equipment_report(state: &wow_state::AuthoritativeState) -> serde_json::Value {
+    use serde_json::json;
+    let inv = &state.inventory;
+    let class = state.capabilities.class_id;
+    let level = state
+        .session
+        .character_guid
+        .and_then(|id| state.entities.0.get(&EntityId(id)))
+        .and_then(|p| p.level)
+        .map(|l| l.min(255) as u8);
+    let ids = inv
+        .instances
+        .values()
+        .filter(|i| i.count > 0 && i.backpack_slot >= 23)
+        .map(|i| i.item)
+        .chain(inv.equipped_items.values().copied())
+        .chain(inv.items.iter().filter(|(_, n)| **n > 0).map(|(&id, _)| id))
+        .filter(|id| *id != 0)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut rows = Vec::new();
+    let mut usable_main_hand = false;
+    for id in ids {
+        let Some(m) = inv.item_metadata.get(&id) else {
+            rows.push(json!({"item":id,"reason":"metadata_unobserved"}));
+            continue;
+        };
+        let slots = destination_slots(m);
+        if slots.is_empty() {
+            continue;
+        }
+        let skill = weapon_skill(m);
+        let reason = match (class, level) {
+            (Some(c), Some(l)) => equipment_blocker(state, m, c, l),
+            _ => Some("character_unobserved"),
+        };
+        usable_main_hand |= reason.is_none() && m.item_class == 2 && slots.contains(&15);
+        rows.push(json!({"item":id,"weapon":m.item_class==2,"slots":slots,"skill":skill,"rank":skill.and_then(|s|state.professions.skills.get(&s).map(|v|v.0)),"reason":reason}));
+    }
+    let recovery = if !inv.equipment_slots_authoritative || class.is_none() {
+        "unknown"
+    } else if !unarmed_warrior(state) {
+        "not_required"
+    } else if !inv.instances_authoritative {
+        "await_inventory"
+    } else if usable_main_hand {
+        "check_owned_weapon"
+    } else {
+        "no_confirmed_main_hand"
+    };
+    let skills = state
+        .professions
+        .skills
+        .iter()
+        .filter(|(id, _)| WEAPON_SKILLS.contains(id))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    json!({"skills":skills,"main_hand":inv.equipped_items.get(&15),"authoritative":inv.equipment_slots_authoritative,
+        "skills_known":state.professions.known,"recovery":recovery,"candidates":rows})
 }
 
 pub fn container_can_equip(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> bool {
@@ -145,19 +243,27 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
         return None;
     }
     let metadata = inventory.item_metadata.get(&item_id)?;
-    let slots = destination_slots(metadata);
-    if slots.is_empty() {
+    let player = EntityId(snapshot.state.session.character_guid?);
+    let (_, old, new) = best_slot(snapshot, player, metadata, None)?;
+    Some((old, new))
+}
+
+/// Share slot conflicts, proficiency and displaced gear costs across
+/// inventory, vendors, quest rewards and loot. Only relevant slots need metadata.
+pub(crate) fn best_slot(
+    snapshot: &Snapshot,
+    player: EntityId,
+    metadata: &ItemTemplateMetadata,
+    minimum: Option<f32>,
+) -> Option<(u8, f32, f32)> {
+    let inventory = &snapshot.state.inventory;
+    if !inventory.equipment_slots_authoritative {
         return None;
     }
+    let slots = destination_slots(metadata);
     let class = snapshot.state.capabilities.class_id?;
-    let player = snapshot
-        .state
-        .session
-        .character_guid
-        .map(EntityId)
-        .and_then(|id| snapshot.state.entities.0.get(&id))?;
-    let level = player.level?;
-    if !player_can_use(metadata, class, level.min(255) as u8) {
+    let level = snapshot.state.entities.0.get(&player)?.level?;
+    if equipment_blocker(&snapshot.state, metadata, class, level.min(255) as u8).is_some() {
         return None;
     }
     let new_score = item_score_with_spec(
@@ -165,7 +271,7 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
         class,
         snapshot.state.capabilities.specialization_tree,
     );
-    let mut current_scores = Vec::with_capacity(slots.len());
+    let mut best: Option<(u8, f32, f32)> = None;
     for slot in slots {
         if *slot == 16
             && let Some(main_hand) = inventory.equipped_items.get(&15).filter(|item| **item != 0)
@@ -198,13 +304,17 @@ pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(
                 snapshot.state.capabilities.specialization_tree,
             );
         }
-        current_scores.push(current_score);
+        if current_score.is_finite()
+            && new_score.is_finite()
+            && minimum.is_none_or(|fraction| {
+                score_improves_by_fraction(new_score, current_score, fraction)
+            })
+            && best.is_none_or(|(_, old, _)| current_score < old)
+        {
+            best = Some((*slot, current_score, new_score));
+        }
     }
-    let current_score = current_scores
-        .into_iter()
-        .filter(|score| score.is_finite())
-        .min_by(f32::total_cmp)?;
-    new_score.is_finite().then_some((current_score, new_score))
+    best
 }
 
 /// Return whether an observed item is a usable equipment upgrade.
@@ -222,7 +332,7 @@ pub fn usable_equipment_upgrade(snapshot: &Snapshot, item_id: u32) -> Option<boo
         .map(EntityId)
         .and_then(|id| snapshot.state.entities.0.get(&id))?;
     let level = player.level?;
-    if !player_can_use(metadata, class, level.min(255) as u8) {
+    if equipment_blocker(&snapshot.state, metadata, class, level.min(255) as u8).is_some() {
         return Some(false);
     }
     let (current, new) = equipment_score_comparison(snapshot, item_id)?;

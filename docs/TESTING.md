@@ -194,3 +194,9 @@ For a ground route through a cave, bridge, building, tunnel, ramp, dungeon, or o
 5. Confirm server-authorized flight still advances in explicit 3-D and is not terrain-clamped.
 
 The cave turn-in regression that motivated this check previously selected a valid long MMAP route but failed its first execution step when raw terrain Z disagreed with the interior corridor. A successful run should show route progress rather than repeated identical turn-in work with immediate `FloorDiscontinuity`.
+
+## Unarmed warrior
+
+Run `cargo test --locked -p wow-policy -p wow-engine -p wowctl -- unarmed_ equipment_views` offline. The synthetic case starts with empty slot 15, sword 49778 and skill 43. It checks missing skill evidence, confirmed absence, owned gear, vendor alternatives, the spending reserve, delayed equipment, unrelated missing metadata and an update to skill 55. The history fixture distinguishes selection from slot evidence. No realm is needed.
+
+For an approved private test, record the initial equipment and proficiency views before changing the character. If an eligible backpack sword exists, check the later slot 15 observation. With an empty wallet, verify that gear selection does not request a purchase. Do not infer training or equipment success from a command receipt.
