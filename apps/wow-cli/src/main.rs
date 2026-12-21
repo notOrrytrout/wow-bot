@@ -124,6 +124,11 @@ fn cli() -> Command {
                 continue;
             }
             let mut subcommand = Command::new(op).arg(Arg::new("selector"));
+            if (*group, op) == ("talents", "history") {
+                subcommand = subcommand.about(
+                    "Show bounded retained talent progression events for the selected lane and run",
+                );
+            }
             if (*group, op) == ("debug", "action-submit") {
                 subcommand = subcommand.arg(
                     Arg::new("action-json")
@@ -1261,7 +1266,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     ("survival", "decisions") => events::survival_decision_record(v),
                     ("death", "history") => t.starts_with("death_"),
                     ("combat", "history") => t.contains("combat") || t.contains("action"),
-                    ("talents", "history") => t.starts_with("talent_"),
+                    ("talents", "history") => stream == "transitions" && t == "talent_progression",
                     ("training", "history") => {
                         t.starts_with("trainer_") || t.starts_with("training_")
                     }
@@ -1356,7 +1361,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                         }
                         return emit(m, &report);
                     }
-                    ("equipment", "history") => {
+                    ("equipment", "history") | ("talents", "history") => {
                         return emit(
                             m,
                             &json!({"lane":lane,"run_id":selected_run,"data":rows,"quality":quality}),

@@ -2402,3 +2402,60 @@ fn combined_milestone_reports_cast_fallback_and_talent_provenance_separately() {
     assert!(unknown["data"]["state"]["unspent_talent_points"].is_null());
     assert!(unknown["data"]["state"]["talent_observation"].is_null());
 }
+
+#[test]
+fn talent_history_uses_bounded_attributed_progression_events() {
+    let fixture = Fixture::new();
+    let log = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(7),
+    );
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let base = |sequence, run: &str, kind: &str, status: &str| {
+        json!({
+            "format_version":1,"lane":7,"run_id":run,"unix_ms":sequence,"sequence":sequence,
+            "record_type":kind,"stream":"transitions","status":status
+        })
+    };
+    let rows = [
+        base(1, "mine", "talent_progression", "awaiting_confirmation"),
+        base(2, "mine", "talent_progression", "confirmed"),
+        base(3, "different", "talent_progression", "not_confirmed"),
+        base(4, "mine", "talent_unrelated", "cancelled"),
+    ];
+    fs::write(
+        &log,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let report = success(
+        fixture
+            .cli()
+            .args([
+                "talents",
+                "history",
+                "--lane",
+                "7",
+                "--run",
+                "mine",
+                "--offline",
+                "--json",
+                "--limit",
+                "1",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let rows = report
+        .as_array()
+        .or_else(|| report["data"].as_array())
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], "confirmed");
+    assert_eq!(rows[0]["run_id"], "mine");
+}

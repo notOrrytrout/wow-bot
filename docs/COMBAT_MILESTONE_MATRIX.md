@@ -65,7 +65,10 @@ field; no new game action is issued to fill those gaps.
 `wowctl talents status` and `wowctl talents explain` read the retained
 progression state and its provenance. `talents build`, `available`,
 `next`, and `validate` show only the corresponding published evidence;
-`talents history` reads retained talent events. These commands are
+`talents history` reads bounded retained progression-result events for the
+selected lane and run. It is not a complete allocation ledger; older runs may
+have no such events. The status/explain snapshot shows only the latest
+recorded result. These commands are
 read-only and cannot authorize or spend points. Verify the lane, run,
 and freshness before trusting an old snapshot; unknown free points and
 known zero spendable points are different states.
