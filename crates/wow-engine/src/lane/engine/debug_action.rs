@@ -57,6 +57,12 @@ struct CastObservations {
     updated: bool,
     ended: bool,
     go_at: Option<Instant>,
+    transfer: Option<TransferReceipt>,
+}
+
+enum TransferReceipt {
+    WaitingForPosition,
+    PositionMatched,
 }
 
 impl LaneEngine {
@@ -123,10 +129,14 @@ impl LaneEngine {
     }
 
     fn debug_player(&self) -> Result<EntityId, &'static str> {
-        let state = &self.state.authoritative;
         if !self.state.runnable() {
             return Err("paused_or_player_controlled");
         }
+        self.debug_character()
+    }
+
+    fn debug_character(&self) -> Result<EntityId, &'static str> {
+        let state = &self.state.authoritative;
         // EnteredWorld is emitted for a server-confirmed world entry. The separate
         // authenticated field is not populated by the configured worker.
         if self.state.activation != ActivationStage::Act || !state.session.in_world {
@@ -690,13 +700,45 @@ impl LaneEngine {
             return;
         };
         let stamp = self.state.stamp();
-        if self.debug_player() != Ok(action.player)
-            || action.stamp.mission != stamp.mission
+        if action.stamp.mission != stamp.mission
             || action.stamp.permission != stamp.permission
             || action.stamp.worker != stamp.worker
             || action.stamp.ownership != stamp.ownership
-            || action.stamp.movement != stamp.movement
         {
+            self.finish_debug_action("cancelled", "lane_authority_changed");
+            return;
+        }
+        // A near teleport fences movement for one epoch. Only retain the
+        // receipt during the fence. Never issue another command here.
+        if action.arrival.is_some()
+            && action
+                .observations
+                .go_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            && Instant::now() < action.until
+            && stamp.movement == action.stamp.movement.next()
+        {
+            if self.state.pause == PauseReasons::PLAYER_CONTROL
+                && self.debug_character() == Ok(action.player)
+            {
+                if let Some(pending) = &mut self.pending_debug {
+                    pending
+                        .observations
+                        .transfer
+                        .get_or_insert(TransferReceipt::WaitingForPosition);
+                }
+                return;
+            }
+            if matches!(
+                action.observations.transfer,
+                Some(TransferReceipt::PositionMatched)
+            ) && self.debug_player() == Ok(action.player)
+            {
+                self.finish_debug_action("arrival_observed", "matching_position_after_transfer");
+                return;
+            }
+        }
+        if self.debug_player() != Ok(action.player) || action.stamp.movement != stamp.movement {
             self.finish_debug_action("cancelled", "lane_authority_changed");
             return;
         }
@@ -861,6 +903,15 @@ impl LaneEngine {
                 action.observations.updated = true;
                 action.observations.ended = *ends_at_ms == 0;
                 return;
+            }
+            ProtocolObservation::PlayerPosition { position, .. }
+                if action.observations.transfer.is_some() =>
+            {
+                if action.arrival.is_some_and(|arrival| at_debug_arrival(*position, arrival)) {
+                    action.observations.transfer = Some(TransferReceipt::PositionMatched);
+                    return;
+                }
+                ("cancelled", "transfer_destination_mismatch", true)
             }
             ProtocolObservation::WorldChanged {
                 character_guid,
@@ -1750,15 +1801,14 @@ mod tests {
         assert!(engine.pending_debug.is_none());
     }
 
-    #[test]
-    fn item_requires_proven_identity_and_predicted_movement_cannot_confirm_arrival() {
+    fn dispatched_item(arrival: WorldPosition) -> LaneEngine {
         let (mut engine, mut output) = fixture(4, false);
         let action = DebugGameplayAction::UseBackpackItem {
             item: 3,
             item_guid: EntityId(8),
             backpack_slot: 2,
             channel_spell: 7,
-            arrival: position(2, 10.0),
+            arrival,
         };
         let inventory = &mut engine.state.authoritative.inventory;
         inventory.instances.insert(
@@ -1785,6 +1835,65 @@ mod tests {
             matches!(output.try_recv().unwrap(), WorkerToProxy::Action(action)
             if matches!(action.command(), GameplayCommand::UseItemInstance { spell: 7, .. }))
         );
+        engine
+    }
+
+    #[tokio::test]
+    async fn same_map_item_requires_fenced_position_and_restored_control() {
+        for (destination, generation, expected) in [
+            (Some(10.), 0, "arrival_observed"),
+            (Some(40.), 0, "cancelled"),
+            (None, 0, "cancelled"),
+            (Some(10.), 1, "cancelled"),
+        ] {
+            let mut engine = dispatched_item(position(1, 10.));
+            let (tx, mut rx) = mpsc::channel(8);
+            engine.debug_receipts = Some(tx);
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CastFinished {
+                        caster: EntityId(1),
+                        spell: 7,
+                    },
+                ))
+                .await;
+            assert!(!rx.try_recv().unwrap().terminal);
+            let ownership = |bot_allowed| LaneMessage::Ownership {
+                generation: OwnershipGeneration(generation),
+                movement: MovementEpoch(1),
+                bot_allowed,
+            };
+            engine.handle(ownership(false)).await;
+            if generation == 0 {
+                assert!(engine.pending_debug.is_some());
+                engine.tick_mission().await;
+                if let Some(destination) = destination {
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::PlayerPosition {
+                                position: position(1, destination),
+                                moving: false,
+                                flags: 0,
+                                client_time: 1,
+                            },
+                        ))
+                        .await;
+                }
+                if expected == "arrival_observed" {
+                    assert!(rx.try_recv().is_err());
+                }
+                engine.handle(ownership(true)).await;
+            }
+            let receipt = rx.try_recv().unwrap();
+            assert!(receipt.terminal);
+            assert_eq!(receipt.status, expected);
+            assert!(engine.pending_debug.is_none());
+        }
+    }
+
+    #[test]
+    fn item_requires_proven_identity_and_predicted_movement_cannot_confirm_arrival() {
+        let mut engine = dispatched_item(position(2, 10.));
         engine.observe_debug_action(&ProtocolObservation::CastFinished {
             caster: EntityId(1),
             spell: 7,

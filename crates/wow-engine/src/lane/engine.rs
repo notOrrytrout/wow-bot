@@ -2446,7 +2446,7 @@ impl LaneEngine {
     async fn tick_mission(&mut self) -> bool {
         self.expire_bot_loot(Instant::now());
         if !self.state.runnable() {
-            self.finish_debug_action("cancelled", "paused");
+            self.update_debug_action();
             self.finish_pending_facing("cancelled", "paused");
             self.pending_dismount = None;
             self.waiting(format!("lane paused by {:?}", self.state.pause));

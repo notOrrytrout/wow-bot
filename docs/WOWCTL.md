@@ -350,8 +350,11 @@ A queue acknowledgment does not mean the worker executed the action.
 The CLI waits for a terminal worker event for its request only. If that
 outcome is unknown, inspect the worker before retrying. A self-cast finish
 is the observed cast result, not proof it affected a target. A Hearthstone
-channel finish alone is not arrival. The worker needs a matching world-change
-observation; a same-map teleport without that evidence can remain unconfirmed.
+channel finish alone does not confirm arrival. After the matching spell fires,
+the worker accepts a matching world change. For a same-map transfer, the
+worker can also confirm a matching player position during the movement
+suspension if control returns to the same owner within two seconds of spell
+execution. A position update outside that sequence cannot confirm arrival.
 If bot-owned movement must stop first, the worker waits for the normal
 transport acknowledgment and revalidates before sending the action.
 Neither the command nor its tests alter login, realm protections, or player
