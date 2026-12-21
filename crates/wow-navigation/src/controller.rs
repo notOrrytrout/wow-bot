@@ -1117,6 +1117,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepted_route_can_run_out_of_steps_before_the_owned_destination() {
+        let directory = std::env::temp_dir();
+        let terrain = TerrainSampler::new(&directory).unwrap();
+        let controller = MovementController::new_with_mmaps(terrain, &directory).unwrap();
+        let observed = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let destination = Vec3::new(1.25, 0.0, 0.0);
+        let projected_endpoint = observed.point;
+        let plan = planned_route(
+            observed.map,
+            destination,
+            vec![Vec3::new(-2.0, 0.0, 0.0), projected_endpoint],
+            vec![None, None],
+        )
+        .unwrap();
+        controller.install_route(plan, observed.point);
+        assert!(controller.route_is_ready(observed, destination));
+        assert!(observed.point.distance(destination) > 0.5);
+        assert!(
+            controller
+                .next_step_with_3d_arrival(observed, destination, 0.5, LocomotionMode::Ground, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn installed_route_evidence_is_bounded_and_revisions_survive_clear() {
         let maps_dir = std::env::temp_dir().join(format!(
             "wow-controller-route-evidence-{}",

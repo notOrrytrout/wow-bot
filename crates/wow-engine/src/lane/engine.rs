@@ -81,7 +81,7 @@ struct PendingMovement {
     route_turn: route_turn::RouteTurn,
     last_step: Option<Instant>,
     awaiting_progress: bool,
-    replanned_step_free_attack: bool,
+    replanned_without_step: bool,
     operation_budget: Duration,
     purpose: MovementPurpose,
     started_at: Instant,
@@ -5711,7 +5711,7 @@ impl LaneEngine {
             route_turn: Default::default(),
             last_step: None,
             awaiting_progress: false,
-            replanned_step_free_attack: false,
+            replanned_without_step: false,
             operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
             started_at: now,
@@ -6722,7 +6722,7 @@ impl LaneEngine {
                                 let install_start = Instant::now();
                                 controller.install_route(plan, player.point);
                                 let installation_us = install_start.elapsed().as_micros();
-                                if !field_move {
+                                if !field_move && !movement.replanned_without_step {
                                     movement.operation_budget =
                                         movement.operation_budget.max(route_budget(cost));
                                 }
@@ -6749,11 +6749,20 @@ impl LaneEngine {
                         }
                         Ok(Err(error)) => {
                             if movement.turn_in_danger.is_some() {
-                                self.abandon_unsafe_turn_in_alternate(
-                                    &movement,
-                                    "candidate_batch_exhausted",
-                                )
-                                .await;
+                                let reason = match error {
+                                    wow_navigation::NavigationError::RetryExhausted => {
+                                        "candidate_batch_exhausted"
+                                    }
+                                    wow_navigation::NavigationError::RoutePlanningDeadlineExceeded => {
+                                        "route_planning_deadline_exceeded"
+                                    }
+                                    wow_navigation::NavigationError::RoutePlanningCancelled => {
+                                        "route_planning_cancelled"
+                                    }
+                                    _ => navigation_reason(&error),
+                                };
+                                self.abandon_unsafe_turn_in_alternate(&movement, reason)
+                                    .await;
                                 return true;
                             }
                             if movement.purpose == MovementPurpose::LocalExploration {
@@ -6852,6 +6861,14 @@ impl LaneEngine {
                     }
                 } else {
                     if token_matches && job.deadline_exceeded {
+                        if movement.turn_in_danger.is_some() && stale == Some("RouteCancelled") {
+                            self.abandon_unsafe_turn_in_alternate(
+                                &movement,
+                                "route_planning_deadline_exceeded",
+                            )
+                            .await;
+                            return true;
+                        }
                         movement.route_failures = movement.route_failures.saturating_add(1);
                         self.diagnostic(
                             DiagnosticStream::Navigation,
@@ -7181,7 +7198,7 @@ impl LaneEngine {
                     .await;
                 return true;
             }
-            Ok(None) => return self.handle_step_free_approach(movement).await,
+            Ok(None) => return self.handle_step_free_movement(movement).await,
             Err(error) => {
                 let genuine_path_failure = is_terminal_navigation_failure(&error);
                 if genuine_path_failure {
@@ -7310,51 +7327,71 @@ impl LaneEngine {
     // The caller already ruled out observed arrival at the owned destination.
     // A cache-matched older endpoint can still report no next step. Do not
     // equate that with arrival or wait out the whole operation without moving.
-    async fn handle_step_free_approach(&mut self, mut movement: PendingMovement) -> bool {
-        let (
-            MovementPurpose::ApproachGroundedTarget,
-            PlanOrigin::SystemPolicy,
-            Some(GameplayCommand::Attack(target)),
-        ) = (
+    async fn handle_step_free_movement(&mut self, mut movement: PendingMovement) -> bool {
+        let attack_target = match (
             movement.purpose,
             movement.resume_origin,
             movement.resume.as_ref(),
-        )
-        else {
-            self.pending_movement = Some(movement);
-            return true;
+        ) {
+            (
+                MovementPurpose::ApproachGroundedTarget,
+                PlanOrigin::SystemPolicy,
+                Some(GameplayCommand::Attack(target)),
+            ) => Some(*target),
+            _ => None,
         };
-        let target = *target;
-        if !movement.replanned_step_free_attack {
-            movement.replanned_step_free_attack = true;
-            self.cancel_route_job();
-            if let Some(controller) = &self.movement_controller {
-                controller.clear_route();
-            }
+        let reason = if attack_target.is_some() {
+            "attack_approach_without_step"
+        } else {
+            "route_without_step_before_arrival"
+        };
+        self.cancel_route_job();
+        if let Some(controller) = &self.movement_controller {
+            controller.clear_route();
+        }
+        if !movement.replanned_without_step {
+            movement.replanned_without_step = true;
             movement.runtime.route = None;
             movement.runtime.waypoint = 0;
             movement.last_step = None;
+            movement.awaiting_progress = false;
+            movement.route_turn = Default::default();
+            // If an intermediate detour ran out of steps, replan to the
+            // owned destination, not to the same exhausted detour endpoint.
+            if matches!(movement.search_detour, SearchDetour::Planned(_)) {
+                movement.search_detour = SearchDetour::Direct;
+            }
             self.diagnostic(
                 DiagnosticStream::Navigation,
                 "movement_recovery",
                 serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,
-                    "reason":"attack_approach_without_step","outcome":"replan"}),
+                    "reason":reason,"outcome":"replan"}),
             );
             self.pending_movement = Some(movement);
             return true;
         }
 
-        self.defer_combat_target(target);
+        let (outcome, waiting) = if let Some(target) = attack_target {
+            self.defer_combat_target(target);
+            (
+                "target_deferred",
+                "attack approach produced no step after replanning; target deferred",
+            )
+        } else {
+            (
+                "route_released",
+                "movement route planning produced no next step after replanning; scheduler will re-ground",
+            )
+        };
         self.diagnostic(
             DiagnosticStream::Navigation,
             "movement_recovery",
             serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,
-                "reason":"attack_approach_without_step","outcome":"target_deferred"}),
+                "reason":reason,"outcome":outcome}),
         );
-        self.stop_owned_movement(&movement, "attack_approach_without_step")
-            .await;
+        self.stop_owned_movement(&movement, reason).await;
         self.release_failed_route(&movement);
-        self.waiting("attack approach produced no step after replanning; target deferred".into());
+        self.waiting(waiting.into());
         true
     }
 
@@ -7371,7 +7408,14 @@ impl LaneEngine {
         self.stop_owned_movement(movement, reason).await;
         self.release_failed_route(movement);
         self.waiting(
-            "quest turn-in detour has no clear grounded route around observed hostiles".into(),
+            match reason {
+                "route_planning_deadline_exceeded" => {
+                    "quest turn-in detour planning exceeded its deadline"
+                }
+                "route_planning_cancelled" => "quest turn-in detour planning was cancelled",
+                _ => "quest turn-in detour has no clear grounded route around observed hostiles",
+            }
+            .into(),
         );
     }
 
@@ -18254,6 +18298,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_step_free_route_replans_once_without_crediting_arrival() {
+        let (engine, mut output) = combat_engine();
+        let directory =
+            std::env::temp_dir().join(format!("wow-step-free-route-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let stream = DiagnosticStream::Navigation;
+        let path = wow_infra::logging::structured::diagnostic_path(&directory, stream, LaneId(1));
+        let logger =
+            DiagnosticLogger::new("synthetic-step-free", [(stream, LaneId(1), path.clone())]);
+        let mut engine = engine.with_diagnostics(logger.clone());
+
+        let player = engine.active_mover_position().unwrap();
+        let destination = WorldPosition {
+            point: Vec3::new(player.point.x + 40.0, player.point.y, player.point.z),
+            ..player
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 179,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            1.0,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+
+        // The accepted intermediate endpoint is already within step range,
+        // but the authoritative position is still outside the owned goal.
+        let mut movement = engine.pending_movement.take().unwrap();
+        let routed_endpoint = Vec3::new(player.point.x + 0.5, player.point.y, player.point.z);
+        assert!(player.point.distance(routed_endpoint) <= DETOUR_RANGE);
+        assert!(player.point.distance(destination.point) > movement.acceptable_range);
+        movement.search_detour = SearchDetour::Planned(routed_endpoint);
+        let route = wow_navigation::Route {
+            points: vec![player.point, routed_endpoint],
+            cost: 0.5,
+        };
+        movement.runtime.route = Some(route.clone());
+        movement.runtime.waypoint = 1;
+        movement.awaiting_progress = true;
+        let original = (
+            movement.runtime.id,
+            movement.started_at,
+            movement.operation_budget,
+        );
+
+        assert!(engine.handle_step_free_movement(movement).await);
+        let mut retry = engine.pending_movement.take().unwrap();
+        assert!(
+            retry.runtime.route.is_none(),
+            "the exhausted plan must be invalidated"
+        );
+        assert_eq!(retry.runtime.waypoint, 0);
+        assert!(!retry.awaiting_progress);
+        assert!(matches!(retry.search_detour, SearchDetour::Direct));
+        assert_eq!(retry.destination, destination);
+        assert_eq!(retry.route_target(), destination.point);
+        assert_eq!(
+            (retry.runtime.id, retry.started_at, retry.operation_budget),
+            original
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "do not resume or stop on the replan"
+        );
+        assert!(engine.quest_search_visited.is_empty());
+
+        retry.runtime.route = Some(route);
+        assert!(engine.handle_step_free_movement(retry).await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "second no-step releases the work"
+        );
+        assert!(engine.quest_search_visited.is_empty());
+        assert!(!engine.quest_waypoint_retry_after.is_empty());
+        assert_eq!(engine.active_mover_position(), Some(player));
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if *action.command() == GameplayCommand::StopMovement)
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "the deferred command must not resume"
+        );
+
+        logger.flush();
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        drop(engine);
+        drop(logger);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["record_type"] == "movement_arrived")
+        );
+        let recovery: Vec<_> = rows
+            .iter()
+            .filter(|row| row["record_type"] == "movement_recovery")
+            .collect();
+        assert_eq!(recovery.len(), 2);
+        assert_eq!(recovery[0]["reason"], "route_without_step_before_arrival");
+        assert_eq!(recovery[0]["outcome"], "replan");
+        assert_eq!(recovery[1]["outcome"], "route_released");
+    }
+
+    #[tokio::test]
+    async fn turn_in_route_summary_distinguishes_interruption_from_exhaustion() {
+        use wow_navigation::NavigationError;
+        let directory =
+            std::env::temp_dir().join(format!("wow-turn-in-summary-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let stream = DiagnosticStream::Navigation;
+        for (index, (error, lane_deadline, reason, waiting)) in [
+            (
+                NavigationError::RoutePlanningDeadlineExceeded,
+                false,
+                "route_planning_deadline_exceeded",
+                "quest turn-in detour planning exceeded its deadline",
+            ),
+            (
+                NavigationError::RoutePlanningCancelled,
+                false,
+                "route_planning_cancelled",
+                "quest turn-in detour planning was cancelled",
+            ),
+            (
+                NavigationError::RetryExhausted,
+                false,
+                "candidate_batch_exhausted",
+                "quest turn-in detour has no clear grounded route around observed hostiles",
+            ),
+            (
+                NavigationError::RoutePlanningCancelled,
+                true,
+                "route_planning_deadline_exceeded",
+                "quest turn-in detour planning exceeded its deadline",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (engine, mut output) = combat_engine();
+            let path = directory.join(format!("{index}-{reason}.jsonl"));
+            let logger =
+                DiagnosticLogger::new("synthetic-turn-in", [(stream, LaneId(1), path.clone())]);
+            let mut engine = engine.with_diagnostics(logger.clone());
+            let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+            engine.movement_controller = Some(
+                wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap(),
+            );
+            let player = engine.active_mover_position().unwrap();
+            let work = engine.set_work(QuestWorkKey::TurnIn { quest: 179 });
+            engine.queue_world_movement(
+                WorldPosition {
+                    point: Vec3::new(player.point.x + 40.0, player.point.y, player.point.z),
+                    ..player
+                },
+                1.0,
+                None,
+                PlanOrigin::SystemPolicy,
+                work,
+                MovementPurpose::SearchArea,
+            );
+            let movement = engine.pending_movement.as_mut().unwrap();
+            movement.turn_in_danger = Some(turn_in_route::TurnInAttempt {
+                mode: turn_in_route::DetourMode::Flank(0),
+                remembered: vec![player.point],
+            });
+            let token = crate::movement::ReplanToken {
+                movement: movement.runtime.id,
+                epoch: movement.runtime.epoch,
+            };
+            let task = tokio::spawn(async move { Err(error) });
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let cancellation = crate::runtime::CancellationToken::new();
+            if lane_deadline {
+                cancellation.cancel();
+            }
+            engine.route_job = Some(RoutePlanJob {
+                token,
+                stamped: crate::runtime::Stamped {
+                    stamp: engine.state.stamp(),
+                    value: player,
+                },
+                cancellation,
+                started_at: Instant::now(),
+                deadline_exceeded: lane_deadline,
+                task,
+            });
+
+            assert!(engine.tick_movement().await);
+            assert!(engine.pending_movement.is_none());
+            assert_eq!(engine.last_wait_reason.as_deref(), Some(waiting));
+            assert!(
+                matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+                if *action.command() == GameplayCommand::StopMovement)
+            );
+            logger.flush();
+            let rows = std::fs::read_to_string(path).unwrap();
+            assert!(
+                rows.lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .any(
+                        |row| row["record_type"] == "quest_turn_in_alternate_blocked"
+                            && row["reason"] == reason
+                    )
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn step_free_quest_attack_approach_replans_once_then_defers_without_attacking() {
         let (mut engine, mut output) = combat_engine();
         let target = EntityId(9);
@@ -18274,9 +18540,9 @@ mod tests {
 
         let first = engine.pending_movement.take().unwrap();
         let (id, started, budget) = (first.runtime.id, first.started_at, first.operation_budget);
-        assert!(engine.handle_step_free_approach(first).await);
+        assert!(engine.handle_step_free_movement(first).await);
         let retry = engine.pending_movement.take().unwrap();
-        assert!(retry.replanned_step_free_attack);
+        assert!(retry.replanned_without_step);
         assert_eq!(
             (retry.runtime.id, retry.started_at, retry.operation_budget),
             (id, started, budget)
@@ -18284,7 +18550,7 @@ mod tests {
         assert_eq!(retry.acceptable_range, 0.75);
         assert!(output.try_recv().is_err());
 
-        assert!(engine.handle_step_free_approach(retry).await);
+        assert!(engine.handle_step_free_movement(retry).await);
         assert!(engine.pending_movement.is_none());
         assert!(engine.combat_target_retry_after[&target] > Instant::now());
         while let Ok(message) = output.try_recv() {

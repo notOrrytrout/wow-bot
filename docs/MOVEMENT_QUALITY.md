@@ -25,6 +25,29 @@ Both revisions have rounded_funnel_points in crates/wow-navigation/src/detour/ro
 
 The stationary turn in route_turn.rs uses the shortest arc. It divides the angle evenly across the required intervals. It does not simulate held keys. It never writes a requested angle to observed state. Moving routes retain the existing steering interface.
 
+## Exhausted routes and authoritative arrival
+
+An accepted route can run out of steps at a projected or cached endpoint
+before the observed mover reaches the owned destination. The lane does not
+count that as arrival or run the queued interaction. It discards the route
+and replans once from the observed position, keeping the movement ID and
+operation deadline. For an exhausted intermediate detour, the replan targets
+the original goal. A second no-step result stops and releases the move as
+unconfirmed, with the existing search backoff or attack deferral as applicable.
+
+Look for `movement_recovery` with reason `route_without_step_before_arrival`
+and outcome `replan` or `route_released`. The attack approach keeps its own
+reason and target deferral. Turn-in routes around observed danger keep their
+existing fail-closed handling; their summary distinguishes a planning
+deadline, cancellation, and an exhausted candidate batch.
+
+The offline tests use a synthetic accepted route and lane state, without
+starting a realm or a worker. Run `cargo test --offline --locked -p wow-navigation
+accepted_route_can_run_out_of_steps_before_the_owned_destination` and
+`cargo test --offline --locked -p wow-engine step_free`. Run the turn-in
+diagnostic fixture with `cargo test --offline --locked -p wow-engine
+turn_in_route_summary_distinguishes_interruption_from_exhaustion`.
+
 ## Offline verification
 
 Compared with 3fe5424, source through 681dc92 passed the following checks.
