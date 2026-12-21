@@ -141,6 +141,9 @@ impl LaneEngine {
     }
 
     fn debug_player(&self) -> Result<EntityId, &'static str> {
+        if self.login_started.is_some() {
+            return Err("login_pending");
+        }
         if !self.state.runnable() {
             return Err("paused_or_player_controlled");
         }
@@ -1033,6 +1036,17 @@ mod tests {
             );
         }
         (engine, output)
+    }
+
+    #[tokio::test]
+    async fn pending_login_blocks_queued_route_and_debug_stop() {
+        let (mut engine, mut output) = fixture(8, true);
+        engine.login_started = Some(Instant::now());
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_some());
+        engine.start_debug_action(request(70, DebugGameplayAction::CastSelf { spell: 7 }));
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
     }
 
     #[tokio::test]

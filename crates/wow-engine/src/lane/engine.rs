@@ -771,6 +771,7 @@ pub struct LaneEngine {
     group_loot_roll_observed_at: BTreeMap<EntityId, Instant>,
     group_loot_votes_sent: std::collections::BTreeSet<EntityId>,
     last_recovery_action: Option<Instant>,
+    login_started: Option<Instant>,
     last_logged_player_life_status: Option<PlayerLifeStatus>,
     safety: survival::Safety,
     corpse_reclaim_attempts: u8,
@@ -910,6 +911,7 @@ impl LaneEngine {
             group_loot_roll_observed_at: BTreeMap::new(),
             group_loot_votes_sent: std::collections::BTreeSet::new(),
             last_recovery_action: None,
+            login_started: None,
             last_logged_player_life_status: None,
             safety: Default::default(),
             corpse_reclaim_attempts: 0,
@@ -2046,6 +2048,7 @@ impl LaneEngine {
                     _ => None,
                 };
                 if matches!(o, ProtocolObservation::EnteredWorld { .. }) {
+                    self.login_started = Some(Instant::now());
                     self.remembered_bankers.clear();
                     self.bank_travel_retry_after = None;
                 }
@@ -2265,6 +2268,12 @@ impl LaneEngine {
                             "domains": format!("{:?}", delta.changed),
                         }),
                     );
+                }
+                if self.login_started.is_some()
+                    && (newly_targeting_unit.is_some() || enemy_cast_started.is_some())
+                    && self.login_pending()
+                {
+                    return true;
                 }
                 if let Some(attacker) = newly_targeting_unit
                     && self.state.runnable()
@@ -2549,6 +2558,48 @@ impl LaneEngine {
         );
     }
 
+    // Login verification supplies a spawn hint before the player object arrives.
+    // Time alone cannot establish that the local character has loaded.
+    fn login_pending(&mut self) -> bool {
+        let Some(started) = self.login_started else {
+            return false;
+        };
+        let state = &self.state.authoritative;
+        let player = state
+            .session
+            .character_guid
+            .and_then(|id| state.entities.0.get(&EntityId(id)));
+        let reason = if !player.is_some_and(|p| {
+            p.kind == wow_state::entities::EntityKind::Player
+                && p.health.is_some_and(|(_, max)| max > 0)
+        }) {
+            "login_player_missing"
+        } else if !player
+            .and_then(|p| p.position)
+            .zip(state.position.player)
+            .is_some_and(|(observed, current)| {
+                observed.map == current.map
+                    && observed.point.is_finite()
+                    && current.point.is_finite()
+                    && current.orientation.is_finite()
+            })
+        {
+            "login_position_missing"
+        } else if started.elapsed() < Duration::from_secs(3) {
+            "login_settling"
+        } else {
+            self.login_started = None;
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "login_ready",
+                serde_json::json!({"wait_ms":started.elapsed().as_millis()}),
+            );
+            return false;
+        };
+        self.waiting(reason.to_owned());
+        true
+    }
+
     async fn tick_mission(&mut self) -> bool {
         self.expire_bot_loot(Instant::now());
         if !self.state.runnable() {
@@ -2570,6 +2621,9 @@ impl LaneEngine {
             self.finish_pending_facing("cancelled", "session_not_in_world");
             self.pending_dismount = None;
             self.waiting("configured world session is not yet authoritative".to_owned());
+            return true;
+        }
+        if self.login_pending() {
             return true;
         }
         let life_status = self.player_life_status();
@@ -5853,7 +5907,7 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
-        if self.pending_debug.is_some() {
+        if self.login_pending() || self.pending_debug.is_some() {
             return true;
         }
         if let Some(active) = self.pending_movement.as_ref() {
@@ -11356,6 +11410,9 @@ impl LaneEngine {
         if self.last_wait_reason.as_deref() != Some(reason.as_str()) {
             // Free-form reasons can contain user text. Publish only known categories.
             let category = match reason.as_str() {
+                "login_player_missing" | "login_position_missing" | "login_settling" => {
+                    reason.as_str()
+                }
                 "configured world session is not yet authoritative" => "session_not_ready",
                 s if s.starts_with("lane paused") => "paused",
                 s if s.starts_with("activation stage") => "activation",
@@ -11392,6 +11449,7 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.login_started = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
@@ -12607,6 +12665,68 @@ mod tests {
             now,
         ));
         assert!(engine.group_pull_delay.is_none());
+    }
+
+    #[tokio::test]
+    async fn login_requires_local_player_and_position_even_after_settling() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), Default::default());
+        let position = WorldPosition::default();
+        let login = ProtocolObservation::EnteredWorld {
+            character_guid: 1,
+            position: Some(position),
+        };
+        engine.handle(LaneMessage::Observation(login.clone())).await;
+        assert!(engine.tick_mission().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(proxy.try_recv().is_err());
+        engine.login_started = Some(Instant::now() - Duration::from_secs(10));
+        let mut player = EntityState {
+            id: EntityId(2),
+            kind: EntityKind::Player,
+            health: Some((10, 10)),
+            position: Some(position),
+            ..Default::default()
+        };
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: player.clone(),
+                },
+            ))
+            .await;
+        assert!(engine.login_pending());
+        player.id = EntityId(1);
+        player.position = None;
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: player.clone(),
+                },
+            ))
+            .await;
+        assert!(engine.login_pending());
+        player.position = Some(position);
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: player.clone(),
+                },
+            ))
+            .await;
+        assert!(!engine.login_pending());
+        engine.handle(LaneMessage::Observation(login)).await;
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert { entity: player },
+            ))
+            .await;
+        assert!(engine.login_pending());
+        assert_eq!(engine.last_wait_reason.as_deref(), Some("login_settling"));
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LeftWorld))
+            .await;
+        assert!(engine.login_started.is_none());
     }
 
     #[tokio::test]
