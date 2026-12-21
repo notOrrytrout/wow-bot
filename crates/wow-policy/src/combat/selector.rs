@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -182,6 +182,140 @@ fn rotation_profile(snapshot: &Snapshot) -> Result<(u8, Option<u8>, Vec<u32>), &
     Ok((class_id, tree, priorities))
 }
 
+#[derive(Debug, Serialize)]
+pub struct RotationEvidence {
+    pub stage: &'static str,
+    pub selected: Option<RotationSelection>,
+    pub candidates: Vec<RotationCandidate>,
+    pub decision_reason: &'static str,
+    pub fallback_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RotationSelection {
+    pub kind: &'static str,
+    pub spell: Option<u32>,
+    pub target: Option<EntityId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RotationCandidate {
+    pub family: u32,
+    pub spell: Option<u32>,
+    pub status: &'static str,
+    pub reason: Option<String>,
+}
+
+/// Optional evidence for a decision the caller has already made on this
+/// snapshot. `selected` is a proposal, not proof of dispatch or of a cast.
+/// Only the ordinary rotation priorities are exhaustively listed.
+pub fn rotation_evidence(
+    snapshot: &Snapshot,
+    target: EntityId,
+    decision: &Result<CombatAction, &'static str>,
+) -> RotationEvidence {
+    let (kind, spell, selected_target, reason, fallback) = match decision {
+        Ok(action) => match action.command {
+            GameplayCommand::Cast {
+                spell: 5019,
+                target,
+            } => ("wand", Some(5019), target, "action_selected", Some("wand")),
+            GameplayCommand::Cast { spell, target } => {
+                ("cast", Some(spell), target, "action_selected", None)
+            }
+            GameplayCommand::Attack(target) => (
+                "melee",
+                None,
+                Some(target),
+                "action_selected",
+                Some("basic_attack"),
+            ),
+            _ => ("other", None, None, "action_selected", None),
+        },
+        Err(reason) => ("deferred", None, None, *reason, None),
+    };
+    let selected = decision.is_ok().then_some(RotationSelection {
+        kind,
+        spell,
+        target: selected_target,
+    });
+    let now_ms = Millis::wall_clock_now().0;
+    let mut candidates = Vec::new();
+    if let Ok((class_id, tree, families)) = rotation_profile(snapshot) {
+        for family in families {
+            let known = highest_known_rank(snapshot, family);
+            let (status, reason) = match known {
+                Some(candidate) if Some(candidate) == spell && selected_target == Some(target) => {
+                    ("selected", None)
+                }
+                Some(candidate) => match ordinary_candidate_rejection(
+                    snapshot, target, class_id, tree, candidate, now_ms,
+                ) {
+                    Some(reason) => ("rejected", Some(reason)),
+                    None => ("eligible", None),
+                },
+                None => ("rejected", Some("no_known_rank".into())),
+            };
+            candidates.push(RotationCandidate {
+                family,
+                spell: known,
+                status,
+                reason,
+            });
+        }
+    }
+    // Reactive or off-profile casts are still visible without claiming that
+    // every possible utility, heal or ranged fallback was evaluated here.
+    if let Some(spell) = spell
+        && let Some(metadata) = crate::combat::spells::metadata(spell)
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.status == "selected")
+    {
+        candidates.push(RotationCandidate {
+            family: metadata.family_id,
+            spell: Some(spell),
+            status: "selected",
+            reason: None,
+        });
+    }
+    RotationEvidence {
+        stage: kind,
+        selected,
+        candidates,
+        decision_reason: reason,
+        fallback_reason: fallback,
+    }
+}
+
+fn ordinary_candidate_rejection(
+    snapshot: &Snapshot,
+    target: EntityId,
+    class_id: u8,
+    tree: Option<u8>,
+    spell: u32,
+    now_ms: u64,
+) -> Option<String> {
+    if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
+        metadata.damage_over_time
+            && owned_dot_is_active(
+                snapshot,
+                target,
+                metadata.family_id,
+                snapshot.state.session.character_guid.map(EntityId),
+            )
+    }) {
+        return Some("owned_dot_still_active".into());
+    }
+    match crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms) {
+        Err(reason) => Some(format!("{reason:?}")),
+        Ok(_) if !rotation_reserve_preserved(snapshot, class_id, tree, spell) => {
+            Some("mana_reserve_not_preserved_or_unknown".into())
+        }
+        Ok(_) => None,
+    }
+}
+
 /// Describe why known offensive spells cannot produce an action. Call this
 /// only after selection fails so normal combat ticks do not add log output.
 pub fn deferred_diagnostics(snapshot: &Snapshot, target: EntityId) -> String {
@@ -223,29 +357,13 @@ pub fn deferred_diagnostics(snapshot: &Snapshot, target: EntityId) -> String {
             if !seen_families.insert(family) {
                 continue;
             }
-            let known = crate::combat::spells::family_spells(family).and_then(|spells| {
-                spells
-                    .iter()
-                    .find(|spell| snapshot.state.capabilities.spells.contains(spell))
-                    .copied()
-            });
-            let Some(spell) = known else {
+            let Some(spell) = highest_known_rank(snapshot, family) else {
                 missing_families.push(family);
                 continue;
             };
-            let readiness = crate::combat::readiness::check_spell_readiness(
-                snapshot,
-                spell,
-                Some(target),
-                now_ms,
-            );
-            let result = match readiness {
-                Ok(_) if rotation_reserve_preserved(snapshot, class_id, tree, spell) => {
-                    "ready".into()
-                }
-                Ok(_) => "mana_reserve_not_preserved_or_unknown".into(),
-                Err(reason) => format!("{reason:?}"),
-            };
+            let result =
+                ordinary_candidate_rejection(snapshot, target, class_id, tree, spell, now_ms)
+                    .unwrap_or_else(|| "ready".into());
             priority_candidates.push(format!("{family}:{spell}={result}"));
         }
     }
@@ -1627,6 +1745,37 @@ mod tests {
             select(&Snapshot::from_state(&warrior), target),
             CombatDecision::Melee { target }
         );
+    }
+
+    #[test]
+    fn rotation_evidence_reports_selected_and_rejected_candidates_without_claiming_dispatch() {
+        let target = EntityId(9);
+        let mut warrior = state(1, 0, 1, 0, target);
+        warrior.capabilities.spells.insert(78);
+        warrior.inventory.equipment_slots_authoritative = true;
+        warrior.inventory.equipped_items.insert(15, 12282);
+        let snapshot = Snapshot::from_state(&warrior);
+        let decision = select_action_without_interrupt(&snapshot, target);
+        let evidence =
+            serde_json::to_value(rotation_evidence(&snapshot, target, &decision)).unwrap();
+        assert_eq!(evidence["stage"], "melee");
+        assert_eq!(evidence["selected"]["kind"], "melee");
+        assert_eq!(evidence["fallback_reason"], "basic_attack");
+        assert!(
+            evidence["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| {
+                    candidate["spell"] == 78
+                        && candidate["status"] == "rejected"
+                        && candidate["reason"] == "InsufficientPower"
+                })
+        );
+        let deferred =
+            serde_json::to_value(rotation_evidence(&snapshot, target, &Err("ineligible"))).unwrap();
+        assert_eq!(deferred["decision_reason"], "ineligible");
+        assert!(deferred["selected"].is_null());
     }
 
     #[test]
