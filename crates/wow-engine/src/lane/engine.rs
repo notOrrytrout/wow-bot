@@ -32,6 +32,7 @@ use wow_policy::questing::{
 use wow_state::{ProtocolObservation, Snapshot, reduce};
 
 mod battleground_escort;
+mod combat_evidence;
 mod combat_interrupt;
 mod companion_recovery;
 mod crafting;
@@ -732,6 +733,7 @@ pub struct LaneEngine {
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
+    combat_evidence: combat_evidence::CombatEvidence,
     last_dispatch: DispatchOutcome,
     wake_source: WakeSource,
     mission_character: Option<u64>,
@@ -879,6 +881,7 @@ impl LaneEngine {
             combat_target_retry_after: BTreeMap::new(),
             current_work: None,
             last_wait_reason: None,
+            combat_evidence: Default::default(),
             last_dispatch: DispatchOutcome::Rejected,
             wake_source: WakeSource::Unknown,
             mission_character: None,
@@ -1321,7 +1324,22 @@ impl LaneEngine {
                 "remembered_class_trainers":recent_count(&self.remembered_class_trainers, CLASS_TRAINER_MEMORY_MAX_AGE),
                 "remembered_bankers":recent_count(&self.remembered_bankers, BANKER_MEMORY_MAX_AGE),
             },
-            "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
+            "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i)),
+                "rotation":self.combat_evidence.rotation.as_ref(),
+                "pending_action":self.combat_evidence.pending(now),
+                "last_confirmed_result":self.combat_evidence.last_result.as_ref(),
+                "target":self.combat_evidence.target,
+                "form":player.and_then(|e|e.shapeshift_form),
+                "resources":{"power_type":player.and_then(|e|e.power_type),"runes":caps.runes,"combo_points":caps.combo_points},
+                "cooldowns":{"global_spell":caps.global_cooldown_spell,"global_started_at_ms":caps.global_cooldown_started_at_ms}},
+            "talent_progression":{
+                "active_group":caps.active_talent_group,"group_count":caps.talent_group_count,
+                "unspent_points":caps.unspent_talent_points,
+                "provenance":caps.talent_observation,
+                "ranks":caps.talent_observation.map(|_| &caps.active_talents),
+                "specialization_tree":caps.specialization_tree,
+                "active_glyphs":caps.active_glyph_properties,
+            },
             "quest":{"active":&objective_progress,"objectives":&objective_progress,
                 "search":search,"blockers":blockers,
                 "available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
@@ -1419,6 +1437,15 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 self.observe_debug_action(&o);
+                self.combat_evidence.observe(
+                    &o,
+                    self.state
+                        .authoritative
+                        .session
+                        .character_guid
+                        .map(EntityId),
+                    Instant::now(),
+                );
                 self.craft.observe(&o);
                 self.profession_materials.observe(&o);
                 if self.fishing.observe(&o, Instant::now()) {
@@ -2484,6 +2511,7 @@ impl LaneEngine {
                     self.pending_quest_action = None;
                 }
                 if self.state.ownership != generation || !bot_allowed {
+                    self.combat_evidence.clear_pending();
                     self.gift_trade = Default::default();
                 }
                 self.state.ownership = generation;
@@ -2569,6 +2597,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, m: Mission) {
+        self.combat_evidence = Default::default();
         self.quest_discovery_sweep = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
@@ -10336,9 +10365,13 @@ impl LaneEngine {
         {
             return true;
         }
-        let selected = match wow_policy::combat::selector::select_action_without_interrupt(
-            &snapshot, target,
-        ) {
+        let decision =
+            wow_policy::combat::selector::select_action_without_interrupt(&snapshot, target);
+        if self.diagnostics.is_some() {
+            self.combat_evidence
+                .record_selection(&snapshot, target, &decision);
+        }
+        let selected = match decision {
             Ok(selected) => selected,
             Err(reason) => {
                 let source = if recovery { "survival" } else { "quest" };
@@ -11773,7 +11806,19 @@ impl LaneEngine {
         } else {
             None
         };
+        let combat_cast = self
+            .diagnostics
+            .is_some()
+            .then(|| match action.command() {
+                GameplayCommand::Cast { spell, target } => Some((*spell, *target)),
+                _ => None,
+            })
+            .flatten();
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some((spell, target)) = combat_cast {
+            self.combat_evidence
+                .record_cast(action_id, spell, target, Instant::now());
+        }
         if sent && let Some(sale) = gray_sale {
             self.bag_relief_sale_pending = Some(sale);
         }
@@ -12002,6 +12047,7 @@ impl LaneEngine {
         self.cancel_route_job();
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "session_reset");
+        self.combat_evidence = Default::default();
         self.facing_trace = None;
         self.facing_transport_trace = None;
         self.pending_quest_action = None;
