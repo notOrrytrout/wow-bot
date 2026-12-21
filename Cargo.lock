@@ -3126,7 +3126,9 @@ name = "world-knowledge-gen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "regex",
  "serde_json",
+ "sha2",
  "wow-domain",
  "wow-infra",
 ]
@@ -3349,6 +3351,8 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "sha2",
+ "world-knowledge-gen",
  "wow-control-proto",
  "wow-domain",
  "wow-engine",

@@ -11,8 +11,10 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets
 tools/check-binrw-future-compat.sh
-python3 -m unittest discover -s tools/tests -v
+cargo test --locked -p wowctl -p world-knowledge-gen
 ```
+
+The legacy Python checks can still be run separately as reference comparisons. They are not required to build or run the Rust CLI. The offline CLI CI matrix exercises the native tools on macOS, Linux, and Windows.
 
 The workspace pins Tentacli 16.0.0 at revision `8dc29b48` in `Cargo.toml`. If Cargo reports an adapter API mismatch after a dependency change, compare the adapter with that pinned revision before changing the runtime interfaces.
 

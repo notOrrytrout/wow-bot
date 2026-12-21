@@ -8,6 +8,8 @@ publish.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "=0.10.9"
+world-knowledge-gen = { path = "../../tools/world-knowledge-gen" }
 wow-infra.workspace = true
 wow-domain.workspace = true
 wow-engine.workspace = true

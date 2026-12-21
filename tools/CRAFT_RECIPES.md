@@ -4,9 +4,9 @@ client build 12340 DBC plus the stock AzerothCore `data/sql/base/db_world`
 tables. Rebuild locally (no game session or database connection):
 
 ```sh
-python3 tools/generate_craft_recipes.py /path/to/data/dbc \
+wowctl generate craft-recipes /path/to/data/dbc \
   /path/to/azerothcore/data/sql/base/db_world crates/wow-policy/data/craft-recipes.rs
-python3 -m unittest discover -s tools/tests -p test_generate_craft_recipes.py
+cargo test --locked --offline -p world-knowledge-gen dbc_tools
 cargo test --locked --offline -p wow-policy gathering::crafting
 ```
 

@@ -10,5 +10,7 @@ wow-infra.workspace = true
 
 anyhow.workspace = true
 serde_json.workspace = true
+sha2 = "=0.10.9"
+regex = "=1.13.1"
 [lints]
 workspace = true

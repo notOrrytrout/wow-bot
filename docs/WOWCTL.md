@@ -1,6 +1,6 @@
 # Local diagnostics with wowctl
 
-Build the CLI on macOS from the workspace. These commands do not start WoW
+Build the CLI from the workspace on macOS, Linux, or Windows. These commands do not start WoW
 Bot or connect to a realm.
 
 ```sh
@@ -13,6 +13,35 @@ wowctl schema bot.snapshot --json
 Use the executable from the Cargo target directory, or put it on your
 PATH. Use `--home /absolute/bot-data` if the workspace is not the current
 directory and `WOW_BOT_HOME` is not set.
+
+## Native offline tools
+
+These tools use the same `wowctl` binary (`wowctl.exe` on Windows) and
+do not need Python, a configured account, or a running bot:
+
+```sh
+wowctl debug report --action action.jsonl --diagnostic navigation.jsonl
+wowctl benchmark capture --baseline OLD_WOWCTL --candidate NEW_WOWCTL --profile idle --runs 1 --seconds 1
+wowctl generate --help
+wowctl generate spell-catalog --help
+```
+
+The report emits metadata-only JSON. Exit 0 means complete, 2 means partial,
+and 1 means an input or output error. Repeat `--diagnostic` up to 12 times
+and use `--timeline 0` to omit packet samples. The report never emits
+input file names, packet bodies, account IDs, or positions.
+
+The benchmark feeds synthetic logs to the selected binaries' offline capture
+command. It compares a digest of retained events and the quality summary.
+Use known `wowctl` executables. CPU and peak memory are optional on macOS and
+Linux via the system `time` tool; Windows or `--portable` measures elapsed
+time and reports unavailable CPU/memory counters as null.
+
+Use `wowctl generate <command> --help` for the exact input and output flags.
+Run from a repository checkout for source-relative defaults. With a packaged
+binary, supply the stock DBC/SQL input and output paths explicitly. Generation
+happens only when requested; the bot ships the existing catalog data.
+The `service-files` subcommands are only for the macOS launchd script.
 
 ## Inspect a running supervisor
 
@@ -210,7 +239,7 @@ discard records. The existing bounded capture and redaction rules apply.
 The command result includes CLI-side polling and retained-history counters.
 
 Compare release binaries without a running bot using
-`python3 tools/benchmark_wowctl_capture.py --baseline OLD_WOWCTL --candidate NEW_WOWCTL --profile test4`.
+`wowctl benchmark capture --baseline OLD_WOWCTL --candidate NEW_WOWCTL --profile test4`.
 This runs synthetic streams; it does not read captured player data.
 
 

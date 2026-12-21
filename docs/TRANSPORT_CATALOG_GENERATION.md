@@ -1,6 +1,6 @@
 # AzerothCore transport topology manifest
 
-Run `python3 tools/generate_transport_catalog.py` from the `wow-bot` directory.
+Run `wowctl generate transport-catalog` from the `wow-bot` directory.
 The command reads the AzerothCore reference SQL files and writes
 `transports.generated.json`. This output is a source topology manifest. The
 runtime catalog in `transports.json` stays separately authored and keeps its
@@ -11,7 +11,7 @@ contains the 20 transport topologies generated from the local WotLK
 `TaxiPathNode.dbc` data. Regenerate it with:
 
 ```sh
-python3 tools/generate_transport_catalog.py \
+wowctl generate transport-catalog \
   --taxipathnode-dbc /path/to/dbc/TaxiPathNode.dbc \
   --output transports.topology.generated.json
 ```
@@ -26,7 +26,7 @@ To generate stops and directed map legs, pass a populated taxi path SQL dump or
 the local WotLK DBC file:
 
 ```sh
-python3 tools/generate_transport_catalog.py \
+wowctl generate transport-catalog \
   --taxipathnode-dbc /path/to/dbc/TaxiPathNode.dbc
 ```
 

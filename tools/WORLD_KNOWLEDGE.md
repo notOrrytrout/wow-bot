@@ -1,9 +1,9 @@
 # AzerothCore World Knowledge
 
-Run this command from the repository root to rebuild the catalog:
+Run this native CLI command from the repository root to rebuild the catalog. The running bot already embeds the checked-in data; it does not need to regenerate it or install Python:
 
 ```sh
-python3 tools/generate_world_knowledge.py /path/to/azerothcore --dbc-dir /path/to/client/dbc
+wowctl generate world-knowledge /path/to/azerothcore --dbc-dir /path/to/client/dbc
 ```
 
 The command writes `crates/wow-infra/data/world-knowledge/azerothcore-catalog.json`.

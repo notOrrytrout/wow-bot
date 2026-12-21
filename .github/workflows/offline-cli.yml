@@ -1,0 +1,28 @@
+name: Offline CLI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test native generators and CLI fixtures
+        run: cargo test --locked -p world-knowledge-gen -p wowctl --lib --bins --test capture_tools
+      - name: Build the portable CLI
+        run: cargo build --locked --release -p wowctl

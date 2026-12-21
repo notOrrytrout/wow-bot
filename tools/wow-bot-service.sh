@@ -23,33 +23,14 @@ mkdir -p "$LOGS" "$TMP_LOGS" "$SERVICE_DIR"
 chmod 700 "$TMP_ROOT" "$TMP_LOGS" "$SERVICE_DIR"
 export TMPDIR="$TMP_ROOT"
 
-write_plist() {
-  /usr/bin/python3 - "$PLIST" "$ROOT" "$SERVICE_SUPERVISOR" "$SERVICE_WORKER" "$DATA" "$CONSOLE_LOG" "$LABEL" "$CONFIG" <<'PY'
-import os
-import plistlib
-import sys
-
-path, root, supervisor, worker, data, console_log, label, config = sys.argv[1:]
-job = {
-    "Label": label,
-    "ProgramArguments": [supervisor, "--worker-bin", worker, "--config", config],
-    "WorkingDirectory": root,
-    "EnvironmentVariables": {
-        "RUST_LOG": "info",
-        "WOW_BOT_HOME": data,
-        "TMPDIR": os.path.dirname(os.path.dirname(console_log)),
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-    },
-    "KeepAlive": True,
-    "RunAtLoad": True,
-    "ThrottleInterval": 10,
-    "ProcessType": "Background",
-    "StandardOutPath": console_log,
-    "StandardErrorPath": console_log,
+service_files() {
+  (cd "$ROOT" && cargo run --quiet --locked -p wowctl -- service-files "$@")
 }
-with open(path, "wb") as output:
-    plistlib.dump(job, output)
-PY
+
+write_plist() {
+  service_files plist --plist-path "$PLIST" --root "$ROOT" \
+    --supervisor "$SERVICE_SUPERVISOR" --worker "$SERVICE_WORKER" \
+    --data "$DATA" --console-log "$CONSOLE_LOG" --label "$LABEL" --service-config "$CONFIG"
 }
 
 loaded() {
@@ -74,37 +55,7 @@ stage_binaries() {
     cleanup_staged_binaries
     return 1
   fi
-  if ! /usr/bin/python3 - "$artifacts" "$STAGED_BINARIES" <<'PY_STAGE'
-import json
-import os
-from pathlib import Path
-import shutil
-import sys
-
-artifact_file, staging = map(Path, sys.argv[1:])
-expected = {"wow-bot-supervisor", "wow-bot-worker"}
-binaries = {}
-with artifact_file.open() as stream:
-    for line in stream:
-        try:
-            artifact = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        target = artifact.get("target", {})
-        name = target.get("name")
-        executable = artifact.get("executable")
-        if (artifact.get("reason") == "compiler-artifact" and name in expected
-                and "bin" in target.get("kind", []) and executable):
-            binaries[name] = Path(executable)
-
-if set(binaries) != expected or not all(
-        path.is_file() and os.access(path, os.X_OK) for path in binaries.values()):
-    sys.exit("Cargo did not report both wow-bot executables")
-
-for name, binary in binaries.items():
-    shutil.copy2(binary, staging / name)
-PY_STAGE
-  then
+  if ! service_files stage --artifacts "$artifacts" --staging "$STAGED_BINARIES"; then
     cleanup_staged_binaries
     return 1
   fi

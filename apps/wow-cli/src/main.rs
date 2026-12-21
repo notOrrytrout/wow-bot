@@ -15,6 +15,8 @@ use wow_infra::{
     logging::structured::{DiagnosticStream, diagnostic_snapshot_path},
 };
 mod action_preview;
+mod capture_benchmark;
+mod capture_report;
 mod diagnosis;
 mod events;
 mod live_action;
@@ -22,6 +24,7 @@ mod movement_quality;
 mod performance;
 mod quest_intelligence;
 mod replay;
+mod service_files;
 
 const GROUPS: &[(&str, &str)] = &[
     (
@@ -30,9 +33,10 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     ("bot", "list status snapshot pause resume auto manual"),
     ("events", "query tail wait count export"),
+    ("benchmark", "capture"),
     (
         "debug",
-        "errors timeline bundle capture explain action-preview action-run action-submit action-status action-history",
+        "errors timeline bundle capture report explain action-preview action-run action-submit action-status action-history",
     ),
     (
         "navigation",
@@ -92,6 +96,14 @@ fn cli() -> Command {
     for (group, ops) in GROUPS {
         let mut cmd = Command::new(*group).subcommand_required(true);
         for op in ops.split_whitespace() {
+            if (*group, op) == ("benchmark", "capture") {
+                cmd = cmd.subcommand(capture_benchmark::command());
+                continue;
+            }
+            if (*group, op) == ("debug", "report") {
+                cmd = cmd.subcommand(capture_report::command());
+                continue;
+            }
             let mut subcommand = Command::new(op).arg(Arg::new("selector"));
             if (*group, op) == ("debug", "action-submit") {
                 subcommand = subcommand.arg(
@@ -144,7 +156,7 @@ fn cli() -> Command {
         ("limit", "Maximum rows (1..10000)"),
         ("timeout", "Wait limit in seconds"),
         ("output", "New output file or bundle directory"),
-        ("profile", "Capture polling: low-impact or realtime"),
+        ("profile", "Capture polling or synthetic benchmark preset"),
         ("poll-ms", "Capture polling override (100–500 milliseconds)"),
         (
             "input",
@@ -168,7 +180,9 @@ fn cli() -> Command {
                 .action(ArgAction::SetTrue),
         )
     }
-    app
+    app.subcommand(service_files::command()).subcommand(
+        Command::new("generate").about("Offline native data generators; use generate --help"),
+    )
 }
 fn val<'a>(m: &'a ArgMatches, k: &str) -> Option<&'a str> {
     m.get_one::<String>(k).map(String::as_str)
@@ -294,7 +308,52 @@ fn field<'a>(v: &'a Value, path: &str) -> Result<&'a Value> {
         .try_fold(v, |v, k| v.get(k).context("field_unavailable"))
 }
 fn main() {
-    let m = cli().get_matches();
+    let arguments: Vec<_> = std::env::args_os().collect();
+    // Generators keep their old arguments (including OS-native paths) instead of
+    // interpreting similarly named global diagnostic flags.
+    if arguments
+        .get(1)
+        .is_some_and(|argument| argument == "generate")
+    {
+        if let Err(error) = world_knowledge_gen::run_cli("wowctl generate", &arguments[2..]) {
+            eprintln!("wowctl generate: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let m = cli().get_matches_from(arguments);
+    if let Some(args) = m
+        .subcommand_matches("debug")
+        .and_then(|debug| debug.subcommand_matches("report"))
+    {
+        if m.get_flag("execute") {
+            eprintln!("wowctl debug report: this command is offline only");
+            std::process::exit(2);
+        }
+        match capture_report::run(args) {
+            Ok(code) => std::process::exit(i32::from(code)),
+            Err(error) => {
+                eprintln!("wowctl debug report: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(args) = m
+        .subcommand_matches("benchmark")
+        .and_then(|bench| bench.subcommand_matches("capture"))
+    {
+        if m.get_flag("execute") {
+            eprintln!("wowctl benchmark capture: this command is offline only");
+            std::process::exit(2);
+        }
+        match capture_benchmark::run(args) {
+            Ok(code) => std::process::exit(i32::from(code)),
+            Err(error) => {
+                eprintln!("wowctl benchmark capture: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Err(e) = execute(&m) {
         let reason = e.to_string();
         let code = match reason.as_str() {
@@ -516,6 +575,14 @@ fn compare_effective_config(
 
 fn execute(m: &ArgMatches) -> Result<()> {
     let (group, g) = m.subcommand().unwrap();
+    anyhow::ensure!(
+        group != "generate",
+        "invoke generators as wowctl generate <command>"
+    );
+    if group == "service-files" {
+        anyhow::ensure!(!m.get_flag("execute"), "invalid_arguments");
+        return service_files::run(g);
+    }
     let (op, args) = g.subcommand().unwrap_or(("", g));
     if group == "quest" && matches!(op, "chain" | "prerequisites" | "prereqs" | "capabilities") {
         anyhow::ensure!(!m.get_flag("dry-run"), "invalid_arguments");
@@ -630,6 +697,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
             &json!({
                 "format_version":1,"build":env!("CARGO_PKG_VERSION"),
                 "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
+                "generators":world_knowledge_gen::COMMANDS.iter().map(|(name,_)| *name).collect::<Vec<_>>(),
+                "macos_service_files":cfg!(target_os="macos"),
                 "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview","debug.action_run","debug.action_submit"],
                 "model_execution":{"worker_policy":"deterministic","live_provider":false},
                 "offline_model_action_preview":true,

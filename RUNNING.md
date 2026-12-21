@@ -85,6 +85,8 @@ Use the repository service script to keep the supervisor running after the termi
 ./tools/wow-bot-service.sh stop
 ```
 
+The service script uses Rust `wowctl service-files` helpers to generate its macOS plist and stage matching binaries. Those helpers do not invoke Python or start the service.
+
 The supervisor log remains at `wow-bot-data/logs/wow-bot.log`. Launchd captures stdout and stderr at `wow-bot/tmp/logs/supervisor-console.log`.
 
 ## Gameplay debug report
@@ -94,7 +96,7 @@ On an authorized private test realm, use the bot's existing `.log start`,
 Action Log file. To share a metadata-only report without the source capture:
 
 ```sh
-python3 tools/bot-debug-report.py --action "$ACTION_LOG" \
+wowctl debug report --action "$ACTION_LOG" \
   --diagnostic "$MATCHING_LANE_JSONL" > "$REPORT"
 ```
 
@@ -112,7 +114,7 @@ send packets, or upload anything. Exit code 2 means the output is partial.
 With no output argument, generated knowledge is written under the bot-owned `generated/` directory:
 
 ```sh
-cargo run -p world-knowledge-gen
+wowctl generate assets
 ```
 
 An explicit output path is still supported for development/testing.

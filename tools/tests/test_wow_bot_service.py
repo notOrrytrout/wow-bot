@@ -1,8 +1,10 @@
+import json
 import os
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,14 +13,32 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICE_SCRIPT = REPO_ROOT / "tools" / "wow-bot-service.sh"
 
 
+@unittest.skipUnless(sys.platform == "darwin" and Path("/bin/zsh").is_file(),
+                     "wow-bot-service.sh requires macOS and zsh")
 class WowBotServiceScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The fake Cargo executable below handles service builds. Only the
+        # real offline file helpers are built and run, never a bot executable.
+        result = subprocess.run(
+            ["cargo", "build", "--offline", "--locked", "-p", "wowctl",
+             "--message-format=json-render-diagnostics"],
+            cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+        )
+        for line in result.stdout.splitlines():
+            record = json.loads(line)
+            if (record.get("reason") == "compiler-artifact"
+                    and record.get("target", {}).get("name") == "wowctl"
+                    and "bin" in record["target"]["kind"] and record.get("executable")):
+                cls.wowctl = str(Path(record["executable"]).resolve())
+        if not hasattr(cls, "wowctl"):
+            raise RuntimeError("Cargo did not report wowctl")
+
     def setUp(self):
-        if not Path("/bin/zsh").is_file():
-            self.skipTest("wow-bot-service.sh requires zsh")
 
         self.temp = tempfile.TemporaryDirectory(prefix="wow-bot-service-test-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "repo"
+        self.root = Path(self.temp.name) / "repo & <copy>"
         self.root.mkdir()
         (self.root / "tools").mkdir()
         self.script = self.root / "tools" / "wow-bot-service.sh"
@@ -43,6 +63,11 @@ class WowBotServiceScriptTests(unittest.TestCase):
     def fake_cargo():
         return """#!/bin/sh
 set -eu
+if [ "$1" = run ]; then
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+    [ "$#" -gt 0 ]; shift
+    exec "$FAKE_WOWCTL" "$@"
+fi
 printf '%s\\n' "$*" >> "$FAKE_CARGO_LOG"
 if [ "${FAKE_CARGO_FAIL:-0}" = 1 ]; then exit 1; fi
 python3 - <<'PY'
@@ -57,7 +82,7 @@ for package in ("wow-bot-supervisor", "wow-bot-worker"):
     binary = target / "debug" / package
     binary.parent.mkdir(parents=True, exist_ok=True)
     binary.write_text(f"#!/bin/sh\\n# Built in {target}\\nexit 0\\n")
-    binary.chmod(0o755)
+    binary.chmod(0o644 if package == "wow-bot-worker" and os.environ.get("FAKE_NOT_EXECUTABLE") == "1" else 0o755)
     print(json.dumps({"reason": "compiler-artifact",
         "target": {"name": package, "kind": ["bin"]}, "executable": str(binary)}))
 PY
@@ -106,6 +131,7 @@ esac
                 "PATH": f"{self.bin_dir}{os.pathsep}{env['PATH']}",
                 "TMPDIR": str(self.tmp_dir),
                 "FAKE_CARGO_LOG": str(self.cargo_log),
+                "FAKE_WOWCTL": self.wowctl,
                 "FAKE_LAUNCHCTL_STATE": str(self.state_file),
             }
         )
@@ -147,6 +173,11 @@ esac
         self.assertEqual(job["EnvironmentVariables"]["WOW_BOT_HOME"], str(self.root / "wow-bot-data"))
         self.assertEqual(job["EnvironmentVariables"]["TMPDIR"], str(self.root / "tmp"))
         self.assertEqual(job["EnvironmentVariables"]["RUST_LOG"], "info")
+        self.assertEqual(job["EnvironmentVariables"]["PATH"], "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertIs(job["KeepAlive"], True)
+        self.assertIs(job["RunAtLoad"], True)
+        self.assertEqual(job["ThrottleInterval"], 10)
+        self.assertEqual(job["ProcessType"], "Background")
         self.assertEqual(job["StandardOutPath"], str(self.root / "tmp/logs/supervisor-console.log"))
         self.assertEqual(job["StandardErrorPath"], job["StandardOutPath"])
         self.assertTrue((service_dir / f"com.wowbot.supervisor.{os.getuid()}.plist").is_file())
@@ -175,7 +206,7 @@ esac
         self.assertEqual(self.run_service("start").returncode, 0)
         installed = self.root / "tmp" / f"bin-{os.getuid()}"
         prior = {name: (installed / name).read_bytes() for name in ("wow-bot-supervisor", "wow-bot-worker")}
-        for failure in ("FAKE_CARGO_FAIL", "FAKE_MISSING_WORKER"):
+        for failure in ("FAKE_CARGO_FAIL", "FAKE_MISSING_WORKER", "FAKE_NOT_EXECUTABLE"):
             with self.subTest(failure=failure):
                 self.state_file.write_text("original running service")
                 result = self.run_service("restart", **{failure: "1"})
