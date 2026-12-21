@@ -575,6 +575,146 @@ pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
         .min()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassTrainingStatus {
+    TrainerUnknown,
+    TrainerListUnknown,
+    TrainerTypeUnknown,
+    NotClassTrainer,
+    PlayerLevelUnknown,
+    Observed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassTrainingOfferStatus {
+    Known,
+    Eligible,
+    SkillUnknown,
+    NotEligible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ClassTrainingOfferReport {
+    pub spell: u32,
+    pub status: ClassTrainingOfferStatus,
+    pub cost_copper: u32,
+    pub required_level: u8,
+    pub required_skill_line: u32,
+    pub required_skill_rank: u32,
+    /// None when the offer isn't eligible or money has not been observed.
+    pub affordable_with_reserve: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ClassTrainingReport {
+    pub status: ClassTrainingStatus,
+    pub trainer: Option<EntityId>,
+    pub money_copper: Option<u64>,
+    /// Absent until the current matching class trainer list can be evaluated.
+    pub offers: Option<Vec<ClassTrainingOfferReport>>,
+}
+
+/// Explain currently observed training offers without proposing an action.
+/// Only learned spells in the capability state count as confirmed; a trainer's
+/// offer or purchase request is not proof that a spell was learned.
+pub fn class_training_report(
+    snapshot: &Snapshot,
+    nearby_trainer: Option<EntityId>,
+) -> ClassTrainingReport {
+    let state = &snapshot.state;
+    let mut report = ClassTrainingReport {
+        status: ClassTrainingStatus::TrainerUnknown,
+        trainer: None,
+        money_copper: (state.session.in_world
+            && !state.desync.suspect
+            && state.inventory.money_authoritative)
+            .then_some(state.inventory.money),
+        offers: None,
+    };
+    let Some(trainer) = nearby_trainer.filter(|id| {
+        state.session.in_world
+            && !state.desync.suspect
+            && id.0 != 0
+            && state.entities.0.get(id).is_some_and(|entity| {
+                entity.kind == wow_state::entities::EntityKind::Unit
+                    && entity.interactable
+                    && entity.npc_flags.is_some_and(is_class_trainer_flags)
+            })
+    }) else {
+        return report;
+    };
+    report.trainer = Some(trainer);
+    if state.trainer.trainer != Some(trainer) {
+        report.status = ClassTrainingStatus::TrainerListUnknown;
+        return report;
+    }
+    match state.trainer.trainer_type {
+        None => {
+            report.status = ClassTrainingStatus::TrainerTypeUnknown;
+            return report;
+        }
+        Some(0) => {}
+        Some(_) => {
+            report.status = ClassTrainingStatus::NotClassTrainer;
+            return report;
+        }
+    }
+    let Some(level) = class_training_player_level(snapshot).filter(|&level| level > 0) else {
+        report.status = ClassTrainingStatus::PlayerLevelUnknown;
+        return report;
+    };
+    let mut offers: Vec<_> = state
+        .trainer
+        .offers
+        .iter()
+        .map(|offer| {
+            let status = if offer.spell != 0 && state.capabilities.spells.contains(&offer.spell) {
+                ClassTrainingOfferStatus::Known
+            } else if class_training_offer_is_eligible(snapshot, offer, level) {
+                ClassTrainingOfferStatus::Eligible
+            } else if offer.usable == 0
+                && offer.spell != 0
+                && u32::from(offer.required_level) <= level
+                && offer.required_skill_line != 0
+                && !state.professions.known
+            {
+                ClassTrainingOfferStatus::SkillUnknown
+            } else {
+                ClassTrainingOfferStatus::NotEligible
+            };
+            let affordable_with_reserve = (status == ClassTrainingOfferStatus::Eligible)
+                .then_some(report.money_copper)
+                .flatten()
+                .map(|money| {
+                    u64::from(offer.cost_copper)
+                        .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
+                        <= money
+                });
+            ClassTrainingOfferReport {
+                spell: offer.spell,
+                status,
+                cost_copper: offer.cost_copper,
+                required_level: offer.required_level,
+                required_skill_line: offer.required_skill_line,
+                required_skill_rank: offer.required_skill_rank,
+                affordable_with_reserve,
+            }
+        })
+        .collect();
+    offers.sort_by_key(|offer| {
+        (
+            std::cmp::Reverse(offer.required_level),
+            offer.cost_copper,
+            offer.spell,
+        )
+    });
+    report.status = ClassTrainingStatus::Observed;
+    report.offers = Some(offers);
+    report
+}
+
 fn class_training_player_level(snapshot: &Snapshot) -> Option<u32> {
     snapshot
         .state
@@ -3551,6 +3691,76 @@ mod tests {
                 lots: 1,
             }
         );
+    }
+
+    #[test]
+    fn class_training_report_preserves_unknown_and_requires_learned_spell_evidence() {
+        let trainer = EntityId(55);
+        let player = EntityId(7);
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                level: Some(40),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                npc_flags: Some(0x30),
+                ..Default::default()
+            },
+        );
+        state.inventory.money = 500_000; // Retained amount is not authoritative yet.
+        let report = |state: &AuthoritativeState, nearby| {
+            class_training_report(&Snapshot::from_state(state), nearby)
+        };
+        let unknown = report(&state, None);
+        assert_eq!(unknown.status, ClassTrainingStatus::TrainerUnknown);
+        assert_eq!(unknown.money_copper, None);
+        assert_eq!(unknown.offers, None);
+        assert_eq!(
+            report(&state, Some(trainer)).status,
+            ClassTrainingStatus::TrainerListUnknown
+        );
+        state.trainer = wow_state::trainer::TrainerState {
+            trainer: Some(trainer),
+            trainer_type: Some(0),
+            offers: vec![
+                wow_state::trainer::TrainerSpellOffer {
+                    spell: 200,
+                    cost_copper: 1,
+                    ..Default::default()
+                },
+                wow_state::trainer::TrainerSpellOffer {
+                    spell: 300,
+                    cost_copper: 2,
+                    required_skill_line: 43,
+                    required_skill_rank: 1,
+                    ..Default::default()
+                },
+            ],
+        };
+        let rows = report(&state, Some(trainer)).offers.unwrap();
+        assert_eq!(rows[0].status, ClassTrainingOfferStatus::Eligible);
+        assert_eq!(rows[0].affordable_with_reserve, None);
+        assert_eq!(rows[1].status, ClassTrainingOfferStatus::SkillUnknown);
+        state.inventory.money_authoritative = true;
+        assert_eq!(
+            report(&state, Some(trainer)).offers.unwrap()[0].affordable_with_reserve,
+            Some(true)
+        );
+        state.capabilities.spells.insert(200);
+        let row = &report(&state, Some(trainer)).offers.unwrap()[0];
+        assert_eq!(row.status, ClassTrainingOfferStatus::Known);
+        assert_eq!(row.affordable_with_reserve, None);
     }
 
     #[test]
