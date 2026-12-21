@@ -5,3 +5,7 @@
 # Runtime-owned configuration, credentials, logs, generated files, cache, and state.
 wow-bot-data/
 tmp/
+
+# Local copies of the first-run templates
+/config.toml
+/bots.toml

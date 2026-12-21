@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use wow_control_proto::{OperatorOperation as Op, OperatorRequest};
+use wow_control_proto::OperatorOperation as Op;
+#[cfg(unix)]
+use wow_control_proto::OperatorRequest;
 use wow_infra::{
     config::data_dir::AppPaths,
     logging::structured::{DiagnosticStream, diagnostic_snapshot_path},
@@ -217,7 +219,7 @@ fn request(root: &Path, operation: Op, selector: Option<&str>) -> Result<Value> 
 }
 #[cfg(not(unix))]
 fn request(_: &Path, _: Op, _: Option<&str>) -> Result<Value> {
-    bail!("local controls require Unix")
+    bail!("local_controls_unsupported")
 }
 fn read_json(path: &Path) -> Result<Value> {
     Ok(serde_json::from_reader(
@@ -294,16 +296,23 @@ fn main() {
         let code = match reason.as_str() {
             "invalid_arguments" | "unknown_schema" => 2,
             "timeout" => 5,
-            "supervisor_unavailable" | "unsafe_operator_endpoint" => 3,
+            "supervisor_unavailable"
+            | "unsafe_operator_endpoint"
+            | "local_controls_unsupported" => 3,
             "unknown_lane" | "ambiguous_lane" | "character_unavailable" => 4,
             "snapshot_unavailable" | "field_unavailable" => 6,
             "command_rejected" | "dispatch_unavailable" => 7,
             "assertion_failed" => 9,
             _ => 1,
         };
+        let message = if reason == "local_controls_unsupported" {
+            "Live controls require a Unix supervisor socket. For saved reports use --offline --lane <number>."
+        } else {
+            &reason
+        };
         eprintln!(
             "{}",
-            json!({"ok":false,"format_version":1,"error":{"code":reason,"message":reason},"exit_code":code})
+            json!({"ok":false,"format_version":1,"error":{"code":reason,"message":message},"exit_code":code})
         );
         std::process::exit(code)
     }
@@ -442,7 +451,9 @@ fn restoration_snapshot_view(snap: &Value, group: &str, op: &str) -> Option<Valu
 }
 
 fn create_bundle_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let mut builder = builder;
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -554,7 +565,13 @@ fn execute(m: &ArgMatches) -> Result<()> {
         "invalid_arguments"
     );
     let fixed_poll = poll_override.or_else(|| (profile == Some("realtime")).then_some(100));
-    let offline = group == "compare" || m.get_flag("offline") || val(m, "run").is_some();
+    // Windows has no operator socket. Only use the file reader for
+    // retained evidence. Never turn a live command into a dry run.
+    let offline = group == "compare"
+        || m.get_flag("offline")
+        || val(m, "run").is_some()
+        || (cfg!(windows)
+            && (evidence_view || quest_report || explain_quest.is_some() || group == "survival"));
     anyhow::ensure!(
         !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
         "invalid_arguments"
@@ -581,7 +598,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 "model_execution":{"worker_policy":"deterministic","live_provider":false},
                 "offline_model_action_preview":true,
                 "offline_model_action_runner":true,
-                "controls":["pause","resume","auto","manual","quest start","mission cancel"],
+                "controls":if cfg!(unix) {json!(["pause","resume","auto","manual","quest start","mission cancel"])} else {json!([])},
                 "snapshot_diagnostics":["quest search","quest objectives","quest blockers","memory inspect"],
                 "not_supported":["start worker","stop worker","edit runtime configuration",
                     "complete policy candidate traces","automatic flight recorder","full runtime replay",

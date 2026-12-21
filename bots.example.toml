@@ -1,0 +1,12 @@
+version = 1
+
+[[accounts]]
+id = 'tester'
+username = 'CHANGE_ME'
+password_env = 'WOW_TEST_PASSWORD'
+
+[[bots]]
+id = 'first'
+account = 'tester'
+character = 'Example'
+enabled = true

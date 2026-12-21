@@ -1,0 +1,15 @@
+# Copy to config.toml beside bots.toml. Resolve relative paths from this file.
+data_dir = 'data'
+wow_server_host = '127.0.0.1'
+
+[bots]
+roster_file = 'bots.toml'
+
+[proxy.upstream]
+realm_name = 'AzerothCore'
+auth_port = 3724
+world_port = 8085
+
+[proxy.player]
+auth_bind = '127.0.0.1:3725'
+world_bind = '127.0.0.1:8086'

@@ -316,9 +316,23 @@ fn read_secure_toml<T: DeserializeOwned>(
 ) -> Result<T> {
     secure_input_file(path, access)
         .with_context(|| format!("secure {label} {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| format!("read {label} {}", path.display()))?;
     let source =
-        fs::read_to_string(path).with_context(|| format!("read {label} {}", path.display()))?;
+        decode_settings(&bytes).with_context(|| format!("decode {label} {}", path.display()))?;
     toml::from_str(&source).with_context(|| format!("parse {label} {}", path.display()))
+}
+
+// Windows PowerShell can write redirected text as UTF-16LE with a BOM.
+fn decode_settings(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
+    if let Some(body) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, tail) = body.as_chunks::<2>();
+        anyhow::ensure!(tail.is_empty(), "incomplete UTF-16LE settings file");
+        let words: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        return Ok(String::from_utf16(&words)?.into());
+    }
+    Ok(std::str::from_utf8(bytes)?
+        .trim_start_matches('\u{feff}')
+        .into())
 }
 
 /// Load the user-edited TOML config and roster, then build the supervisor's runtime config.
@@ -578,6 +592,21 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn windows_settings_preserve_unicode_paths_and_reject_truncated_text() {
+        let text = "data_dir = 'C:\\Game Data\\雪'\r\n";
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_settings(&wide).unwrap(), text);
+        assert_eq!(
+            decode_settings(format!("\u{feff}{text}").as_bytes()).unwrap(),
+            text
+        );
+        wide.pop();
+        assert!(decode_settings(&wide).is_err());
+        assert!(decode_settings(&[0xff, 0xfe, 0x00, 0xd8]).is_err());
+    }
+
+    #[test]
     fn legacy_tuning_keeps_supported_values() {
         let mut notices = Vec::new();
         let tuning = parse_runtime_tuning(
@@ -737,6 +766,24 @@ character = "Fixture"
             .join(format!("wow-infra-{name}-{}-{unique}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn first_run_templates_load_one_lane_with_relative_data_and_roster() {
+        let dir = synthetic_directory("first run");
+        let config = dir.join("config.toml");
+        fs::write(&config, include_str!("../../../../config.example.toml")).unwrap();
+        let roster = include_str!("../../../../bots.example.toml").replace(
+            "password_env = 'WOW_TEST_PASSWORD'",
+            "password = 'fixture-only'",
+        );
+        fs::write(dir.join("bots.toml"), roster).unwrap();
+        let loaded = load_toml(&config).unwrap();
+        assert_eq!(loaded.runtime.runtime_data.root, dir.join("data"));
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(loaded.accounts[0].lane, LaneId::new(1));
+        assert!(loaded.accounts[0].enabled);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

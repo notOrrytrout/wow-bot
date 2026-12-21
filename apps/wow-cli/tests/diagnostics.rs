@@ -2093,3 +2093,36 @@ fn quest_intelligence_reports_only_retained_authoritative_evidence() {
     write(1, false);
     assert!(read(&["progress", "report"])["milestones"]["last_acceptance"]["records"].is_null());
 }
+
+#[test]
+fn portable_movement_report_reads_saved_steps_without_a_supervisor() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Navigation,
+        LaneId(1),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let row = json!({"format_version":1,"lane":1,"run_id":"portable","unix_ms":1,
+        "sequence":1,"record_type":"movement_step_selected","movement_id":3});
+    fs::write(path, format!("{row}\r\n")).unwrap();
+    let mut cmd = fixture.cli();
+    if !cfg!(windows) {
+        cmd.arg("--offline");
+    }
+    let report = success(
+        cmd.args(["--lane", "1", "movement", "quality", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["data"]["selected_steps"], 1);
+    let caps = success(
+        fixture
+            .cli()
+            .args(["capabilities", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(caps["local_ipc"], cfg!(unix));
+    assert_eq!(caps["controls"].as_array().unwrap().is_empty(), !cfg!(unix));
+}
