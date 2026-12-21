@@ -1,5 +1,20 @@
 # Running wow-bot
 
+## Connect a player for in-game commands
+
+Start the supervisor with `--attended-only` to wait for player login. Check the authentication address printed at startup. Close the game before you change either client file. For a client on the same computer with the default player listener, set the following values.
+
+| Client file | Setting |
+| --- | --- |
+| `Data/<locale>/realmlist.wtf` | `SET realmlist 127.0.0.1:3725` |
+| `WTF/Config.wtf` | `SET realmList "127.0.0.1:3725"` |
+
+For a remote client, use the reachable supervisor host. Use the configured player authentication port. Omitting the port can send the client directly to the game server. Log in again with an enabled roster account and enter the world.
+
+Run `wowctl --lane 1 connection status --json` with your lane number. Wait for `player_in_world`, then try `.bot status` in Say chat. Check the response before you use `.bot on`. The supervisor terminal uses a separate command path.
+
+In attended mode the supervisor reports an error after 30 seconds without a configured player bridge. If a player attached and world entry is still pending after 30 seconds, it prints a warning. Each alert fires once per wait. The supervisor stays available for a retry. A slow login can also trigger the alert. See [connection diagnostics](docs/WOWCTL.md#check-the-player-connection).
+
 ## First run
 
 On Windows, follow the [Windows guide](docs/WINDOWS.md). For macOS and Linux, build the three programs together. Run these commands from the repository root. The copy commands preserve existing files.

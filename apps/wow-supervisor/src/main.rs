@@ -1,3 +1,4 @@
+mod connection;
 #[cfg(unix)]
 mod operator;
 mod receipts;
@@ -94,18 +95,21 @@ impl Write for TeeWriter {
     }
 }
 
-fn init_logging(app_paths: &AppPaths) -> Result<PathBuf> {
+fn init_logging(app_paths: &AppPaths, commands: connection::Commands) -> Result<PathBuf> {
     let path = app_paths.logs.join("wow-bot.log");
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("open runtime log {}", path.display()))?;
+    use tracing_subscriber::prelude::*;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(TeeMakeWriter::new(file))
+        .finish()
+        .with(commands)
         .init();
     Ok(path)
 }
@@ -124,6 +128,7 @@ struct LaneIo {
     proxy_to_worker: Mutex<Option<mpsc::Receiver<ProxyToWorker>>>,
     commands: Mutex<Option<mpsc::Receiver<SupervisorCommand>>>,
     command_tx: mpsc::Sender<SupervisorCommand>,
+    connection: std::sync::Mutex<connection::Session>,
     ready: AtomicBool,
     generation: WorkerGeneration,
 }
@@ -203,7 +208,8 @@ async fn main() -> Result<()> {
     let args = args()?;
     let app_paths = AppPaths::discover().map_err(anyhow::Error::msg)?;
     app_paths.ensure().map_err(anyhow::Error::msg)?;
-    let runtime_log = init_logging(&app_paths)?;
+    let commands = connection::Commands::default();
+    let runtime_log = init_logging(&app_paths, commands.clone())?;
     let run_id = format!("{}-{}", Millis::wall_clock_now().0, std::process::id());
     tracing::info!(runtime_log=%runtime_log.display(), action_logs=%app_paths.logs.display(), "logging initialized");
     let config_path = if let Some(path) = &args.config {
@@ -320,6 +326,7 @@ async fn main() -> Result<()> {
                         proxy_to_worker: Mutex::new(Some(p2w_rx)),
                         commands: Mutex::new(Some(cmd_rx)),
                         command_tx: cmd_tx.clone(),
+                        connection: Default::default(),
                         ready: AtomicBool::new(false),
                         generation,
                     }),
@@ -424,6 +431,7 @@ async fn main() -> Result<()> {
     )
     .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
     .ok();
+    let mut monitor = connection::Monitor::new(&config, args.attended_only, &run_id, commands);
     let proxy = ProxyRuntimeConfig {
         attended_only: args.attended_only,
         auth_bind: config.proxy.auth_bind.clone(),
@@ -485,7 +493,7 @@ async fn main() -> Result<()> {
         tokio::select! {
             result = &mut proxy_ready_rx, if readiness_pending && !proxy_ready => {
                 proxy_ready = result.is_ok();
-                if !proxy_ready {
+                if proxy_ready { monitor.announce(); } else {
                     readiness_pending = false;
                 }
             }
@@ -518,6 +526,7 @@ async fn main() -> Result<()> {
                     }
                 },
                 Ok(None) => {
+                    monitor.update(&app_paths.state, &routes, proxy_ready, false);
                     if readiness_pending && proxy_ready && operator_available
                         && routes.values().all(|route| route.ready.load(Ordering::Acquire))
                     {
@@ -532,6 +541,7 @@ async fn main() -> Result<()> {
         }
     };
 
+    monitor.update(&app_paths.state, &routes, false, true);
     worker_shutdown.store(true, Ordering::Release);
     if !readiness_pending && proxy_ready {
         let _ = std::fs::remove_file(&readiness_path);
@@ -1273,6 +1283,12 @@ async fn supervise_connection(
                     }
                 } => normal?,
             };
+            if let SupervisorWire::Proxy(
+                message @ (ProxyToWorker::SessionState { .. } | ProxyToWorker::OwnershipChanged(_)),
+            ) = &frame
+            {
+                route.connection.lock().unwrap().observe(message);
+            }
             write_frame(&mut writer, &frame).await?;
             if matches!(frame, SupervisorWire::Command(SupervisorCommand::Shutdown)) {
                 return Ok(());
@@ -1839,6 +1855,7 @@ mod tests {
                 proxy_to_worker: Mutex::new(Some(proxy_to_worker)),
                 commands: Mutex::new(Some(commands)),
                 command_tx,
+                connection: Default::default(),
                 ready: AtomicBool::new(true),
                 worker_available: watch::channel(true).0,
                 generation: WorkerGeneration(1),
@@ -1890,6 +1907,7 @@ mod tests {
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
+            connection: Default::default(),
             ready: AtomicBool::new(false),
             generation,
         });
@@ -1977,6 +1995,7 @@ mod tests {
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
+            connection: Default::default(),
             ready: AtomicBool::new(false),
             generation,
         });

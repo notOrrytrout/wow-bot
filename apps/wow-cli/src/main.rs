@@ -17,6 +17,7 @@ use wow_infra::{
 mod action_preview;
 mod capture_benchmark;
 mod capture_report;
+mod connection;
 mod diagnosis;
 mod events;
 mod live_action;
@@ -27,6 +28,7 @@ mod replay;
 mod service_files;
 
 const GROUPS: &[(&str, &str)] = &[
+    ("connection", "status"),
     (
         "equipment",
         "status weapons proficiencies candidates rejected history explain recovery",
@@ -770,6 +772,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
         Some(p) => AppPaths::from_root(p),
         None => AppPaths::discover().map_err(anyhow::Error::msg)?,
     };
+    if group == "connection" {
+        anyhow::ensure!(
+            !m.get_flag("dry-run")
+                && !m.get_flag("follow")
+                && val(m, "bot").is_none()
+                && val(args, "selector").is_none(),
+            "invalid_arguments"
+        );
+        let lane = need(m, "lane")?
+            .parse::<u64>()
+            .context("invalid_arguments")?;
+        return connection::status(m, &paths, lane, offline);
+    }
     if (group, op) == ("debug", "action-submit") {
         return live_action::run(m, &paths, selector, offline, val(args, "action-json"));
     }

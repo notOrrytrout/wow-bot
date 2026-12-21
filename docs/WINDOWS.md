@@ -64,6 +64,8 @@ try {
 
 Use the interactive supervisor terminal for `.bot help` and `.bot status`. Check the selected character before using `.bot on` and `.bot quest`. Use `.bot off` to disable bot control. Press Ctrl+C to close the supervisor.
 
+For in-game commands, follow the [player login instructions](../RUNNING.md#connect-a-player-for-in-game-commands). In a second PowerShell window with the same data root, run `.\wowctl.exe --lane 1 connection status --json`. The check uses a local file and works without a Unix socket.
+
 ## Review the run
 
 Open another PowerShell window in the program folder. These commands read retained files. They can run while the supervisor writes logs.

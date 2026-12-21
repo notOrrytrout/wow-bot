@@ -43,6 +43,23 @@ binary, supply the stock DBC/SQL input and output paths explicitly. Generation
 happens only when requested; the bot ships the existing catalog data.
 The `service-files` subcommands are only for the macOS launchd script.
 
+## Check the player connection
+
+```sh
+wowctl --lane 1 connection status --json
+wowctl --offline --lane 1 connection status --json
+```
+
+This read-only check uses the latest supervisor report in `state/connection-<lane>.json` on all platforms. Select a numeric lane. Use the same data root as the supervisor. The supervisor replaces the file when observations change and refreshes it every five seconds.
+
+The live check returns exit code 0 for a fresh player connection with a ready worker, ready listeners, and confirmed world entry. It prints the report and returns 9 if the check fails. A report older than 12 seconds or dated in the future fails the check. Exit code 6 indicates missing or invalid evidence. An older supervisor cannot publish this file. Offline mode shows retained observations with live readiness set to null. A run filter must match the latest report.
+
+- Check `expected_realmlist` and `listeners` against the [client settings](../RUNNING.md#connect-a-player-for-in-game-commands).
+- `process_auth_count` and `process_last_auth_unix_ms` reflect configured realm address selections across all accounts since startup. An increase without a bridge can help locate an interrupted login. These counters depend on INFO events.
+- `player_bridge` comes from player ownership. A player bridge confirms configured authentication for that lane. Without this evidence, account matching and transparent routing remain unknown.
+- `in_world` can also be true for a headless session. Check `ready_for_player_commands` for an attended session. This check cannot prove delivery of an individual message.
+- `last_local_command` records a limited verb and timestamp from the existing INFO event before command validation. It omits arguments and can refer to an earlier login in the same run. Check `bot_allowed` for the latest permission to act. A pause or pending action can still prevent execution.
+
 ## Inspect a running supervisor
 
 ```sh

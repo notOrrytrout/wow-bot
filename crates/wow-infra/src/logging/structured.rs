@@ -272,8 +272,12 @@ impl JsonlWriter {
     }
 }
 
-// Write a complete private file before replacing the previous observation.
-fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
+pub fn connection_path(state: &Path, lane: LaneId) -> PathBuf {
+    state.join(format!("connection-{lane}.json"))
+}
+
+/// Write a complete private file before replacing the previous observation.
+pub fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
     let mut options = OpenOptions::new();
