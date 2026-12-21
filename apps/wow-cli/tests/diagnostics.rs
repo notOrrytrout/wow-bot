@@ -2340,3 +2340,65 @@ fn combat_diagnostics_distinguish_retained_unknown_from_rejection() {
     assert_eq!(legacy["evidence"], "not_recorded");
     assert!(legacy["data"].is_null());
 }
+
+#[test]
+fn combined_milestone_reports_cast_fallback_and_talent_provenance_separately() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+    let fixture = Fixture::new();
+    let first = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(7));
+    let second = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(8));
+    fs::create_dir_all(first.parent().unwrap()).unwrap();
+    let provenance = json!({"character":42,"world_entry_revision":5,"observation_revision":17});
+    fs::write(
+        &first,
+        json!({
+            "format_version":1,"lane":7,"run_id":"same","unix_ms":1,
+            "character":{"class_id":1,"level":10},
+            "talent_progression":{"unspent_talent_points":0,"talent_observation":provenance},
+            "combat":{"rotation":{"stage":"class_priority","selected":{"spell":78},
+                "candidates":[{"spell":78,"status":"selected"}],"fallback_reason":null},
+                "last_confirmed_result":{"spell":78,"status":"confirmed"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&second, json!({
+        "format_version":1,"lane":8,"run_id":"same","unix_ms":1,
+        "character":{"class_id":1,"level":10},
+        "talent_progression":{"unspent_talent_points":null,"talent_observation":null},
+        "combat":{"rotation":{"stage":"melee_fallback","selected":null,
+            "candidates":[{"spell":78,"status":"rejected","reason":"ability_insufficient_resource"}],
+            "fallback_reason":"no_ready_class_ability"}}
+    }).to_string()).unwrap();
+
+    let get = |group, op, lane| {
+        success(
+            fixture
+                .cli()
+                .args([group, op, "--lane", lane, "--offline", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let first_combat = get("combat", "explain", "7");
+    let second_combat = get("combat", "explain", "8");
+    assert_eq!(first_combat["data"]["rotation"]["selected"]["spell"], 78);
+    assert_eq!(
+        first_combat["data"]["last_confirmed_result"]["status"],
+        "confirmed"
+    );
+    assert!(first_combat["data"]["rotation"]["fallback_reason"].is_null());
+    assert!(second_combat["data"]["rotation"]["selected"].is_null());
+    assert_eq!(
+        second_combat["data"]["rotation"]["fallback_reason"],
+        "no_ready_class_ability"
+    );
+    assert!(second_combat["data"]["last_confirmed_result"].is_null());
+    assert_eq!(
+        get("talents", "status", "7")["data"]["state"],
+        json!({"unspent_talent_points":0,"talent_observation":provenance})
+    );
+    let unknown = get("talents", "status", "8");
+    assert!(unknown["data"]["state"]["unspent_talent_points"].is_null());
+    assert!(unknown["data"]["state"]["talent_observation"].is_null());
+}
