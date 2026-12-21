@@ -2117,18 +2117,21 @@ impl LaneEngine {
                 }
                 let delta = reduce(&mut self.state.authoritative, o);
                 self.refresh_debug_vendor_quote(new_vendor, Instant::now());
-                let active_roll_items: std::collections::BTreeSet<_> = self
-                    .state
-                    .authoritative
-                    .group
-                    .loot_rolls
-                    .iter()
-                    .map(|request| request.item)
-                    .collect();
-                self.group_loot_roll_observed_at
-                    .retain(|item, _| active_roll_items.contains(item));
-                self.group_loot_votes_sent
-                    .retain(|item| active_roll_items.contains(item));
+                // Ordinary position/entity updates cannot change the active roll IDs.
+                if delta.changed.iter().any(|section| section == "group") {
+                    let active_roll_items: std::collections::BTreeSet<_> = self
+                        .state
+                        .authoritative
+                        .group
+                        .loot_rolls
+                        .iter()
+                        .map(|request| request.item)
+                        .collect();
+                    self.group_loot_roll_observed_at
+                        .retain(|item, _| active_roll_items.contains(item));
+                    self.group_loot_votes_sent
+                        .retain(|item| active_roll_items.contains(item));
+                }
                 if let Some(item) = group_roll_started {
                     // A repeat start notification for the same live roll does
                     // not reopen voting or start a new countdown.
@@ -20155,6 +20158,78 @@ mod tests {
             proxy.try_recv().is_err(),
             "the same live roll is voted once"
         );
+    }
+
+    #[tokio::test]
+    async fn group_loot_roll_tracking_preserves_live_rolls_and_clears_retired_rolls() {
+        let position = WorldPosition {
+            map: 571,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        let request = wow_state::group::GroupLootRollRequest {
+            item: EntityId(702),
+            map_id: 571,
+            item_slot: 2,
+            item_id: 1236,
+            item_count: 1,
+            countdown_ms: 30_000,
+            vote_mask: 0b1001,
+        };
+        for reset in [
+            ProtocolObservation::GroupLootMethod(None),
+            ProtocolObservation::ObservedGroupRoster(None),
+            ProtocolObservation::WorldChanged {
+                character_guid: 1,
+                position,
+            },
+            ProtocolObservation::LeftWorld,
+        ] {
+            let mut authoritative = wow_state::AuthoritativeState::default();
+            authoritative.session.in_world = true;
+            authoritative.session.character_guid = Some(1);
+            let mission = Mission {
+                id: MissionId(5),
+                intent: MissionIntent::Party {
+                    role: wow_domain::GroupRole::Auto,
+                },
+                permissions: PermissionSet::GROUP | PermissionSet::LOOT,
+            };
+            let (mut engine, _proxy) = test_engine(mission, authoritative);
+            let start = || ProtocolObservation::GroupLootRollStarted(request.clone());
+            engine.handle(LaneMessage::Observation(start())).await;
+
+            let prior = Instant::now() - Duration::from_secs(1);
+            engine
+                .group_loot_roll_observed_at
+                .insert(request.item, prior);
+            engine.group_loot_votes_sent.insert(request.item);
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::PlayerPosition {
+                        position,
+                        moving: false,
+                        flags: 0,
+                        client_time: 0,
+                    },
+                ))
+                .await;
+            engine.handle(LaneMessage::Observation(start())).await;
+            assert_eq!(engine.group_loot_roll_observed_at[&request.item], prior);
+            assert!(engine.group_loot_votes_sent.contains(&request.item));
+
+            engine.handle(LaneMessage::Observation(reset)).await;
+            assert!(
+                !engine
+                    .group_loot_roll_observed_at
+                    .contains_key(&request.item)
+            );
+            assert!(!engine.group_loot_votes_sent.contains(&request.item));
+
+            engine.handle(LaneMessage::Observation(start())).await;
+            assert!(engine.group_loot_roll_observed_at[&request.item] > prior);
+            assert!(!engine.group_loot_votes_sent.contains(&request.item));
+        }
     }
 
     #[tokio::test]
