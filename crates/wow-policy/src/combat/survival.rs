@@ -217,6 +217,8 @@ pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
     })
 }
 
+const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = 2;
+
 pub fn assess(
     s: &Snapshot,
     is_recent_enemy: impl Fn(u32, Option<WorldPosition>) -> bool,
@@ -243,6 +245,7 @@ pub fn assess(
     let position = state.control.active_position(state.position.player);
     let origin = position.map(|p| p.point);
     let mut power = 0.;
+    let mut recent_death_risk = false;
     let mut danger = Vec::new();
     for id in super::engagement::attackers(s) {
         let e = &state.entities.0[&id];
@@ -281,6 +284,7 @@ pub fn assess(
         let enemy = e.level.map_or(level, |n| n as f32);
         let pressure = (1. + (enemy - level) * 0.12).clamp(0.25, 3.);
         let recent = if is_recent_enemy(e.entry, e.position) {
+            recent_death_risk = true;
             1.25
         } else {
             1.
@@ -328,6 +332,21 @@ pub fn assess(
         out.reason = "missing_position";
         return out;
     };
+    let lone_warrior_level_gap = if solo
+        && state.capabilities.class_id == Some(1)
+        && out.player == 1
+        && let [enemy] = out.attackers.as_slice()
+        && enemy.position.is_some()
+        && health.is_some_and(|hp| hp >= 0.75)
+        && !recent_death_risk
+    {
+        me.and_then(|player| player.level)
+            .zip(state.entities.0.get(&enemy.id).and_then(|unit| unit.level))
+            .filter(|(player, enemy)| *player > 0 && *enemy > 0)
+            .map(|(player, enemy)| enemy.saturating_sub(player))
+    } else {
+        None
+    };
     let reason = if protected {
         "post_resurrection"
     } else if count >= 5 {
@@ -339,7 +358,10 @@ pub fn assess(
     } else if count == 1 && out.companions == 1 && hp >= 0.6 && out.ratio < 2.25 {
         out.reason = "defend_companion";
         return out;
-    } else if out.ratio >= 1.7 || out.ratio >= 1.1 && hp < 0.45 {
+    } else if lone_warrior_level_gap.map_or(out.ratio >= 1.7, |gap| {
+        gap >= WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP
+    }) || out.ratio >= 1.1 && hp < 0.45
+    {
         "encounter_power"
     } else if ranged && mana.is_some_and(|m| m < 0.1) && hp < 0.6 {
         "resource_pressure"
@@ -617,6 +639,66 @@ mod tests {
                 .any(|p| p.distance(Vec3::new(0., 0., 0.)) < 17.)
         );
     }
+    #[test]
+    fn healthy_solo_warrior_uses_two_level_gap_against_lone_attacker() {
+        for (level, enemy_level, expected) in [
+            (1, 1, "continue"),
+            (1, 2, "continue"),
+            (1, 3, "flee"),
+            (60, 61, "continue"),
+            (60, 62, "flee"),
+        ] {
+            let mut snapshot = pack(1, level);
+            snapshot.state.capabilities.class_id = Some(1);
+            snapshot
+                .state
+                .entities
+                .0
+                .get_mut(&EntityId(2))
+                .unwrap()
+                .level = Some(enemy_level);
+            assert_eq!(assess(&snapshot, |_, _| false, false).decision, expected);
+        }
+    }
+
+    #[test]
+    fn warrior_level_cutoff_does_not_override_health_protection_or_pack_risk() {
+        let mut warrior = pack(1, 1);
+        warrior.state.capabilities.class_id = Some(1);
+        warrior
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .level = Some(2);
+        assert_eq!(
+            assess(&warrior, |_, _| false, true).reason,
+            "post_resurrection"
+        );
+        assert_eq!(
+            assess(&warrior, |_, _| true, false).reason,
+            "encounter_power"
+        );
+        warrior
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((20, 100));
+        assert_eq!(
+            assess(&warrior, |_, _| false, false).reason,
+            "critical_health"
+        );
+        let mut pack = pack(2, 1);
+        pack.state.capabilities.class_id = Some(1);
+        for id in [2, 3] {
+            pack.state.entities.0.get_mut(&EntityId(id)).unwrap().level = Some(1);
+        }
+        assert_eq!(assess(&pack, |_, _| false, false).reason, "encounter_power");
+    }
+
     #[test]
     fn moving_pack_invalidates_active_escape() {
         let mut s = pack(5, 7);
