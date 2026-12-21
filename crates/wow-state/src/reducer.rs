@@ -802,11 +802,18 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("group".into());
         }
         ProtocolObservation::GroupThreatObserved { enemy, table } => {
-            if state.group.roster_identity.is_some() && state.entities.0.contains_key(&enemy) {
+            if state.group.roster_identity.is_some()
+                && state.entities.0.contains_key(&enemy)
+                && state
+                    .group
+                    .observed_threat
+                    .get(&enemy)
+                    .is_none_or(|old| old.observed_at_ms <= table.observed_at_ms)
+            {
+                // A delayed sample cannot expire observations taken after it.
                 state.group.observed_threat.retain(|_, old| {
-                    old.observed_at_ms <= table.observed_at_ms
-                        && table.observed_at_ms - old.observed_at_ms
-                            <= crate::group::GROUP_THREAT_MAX_AGE_MS
+                    table.observed_at_ms.saturating_sub(old.observed_at_ms)
+                        <= crate::group::GROUP_THREAT_MAX_AGE_MS
                 });
                 if state.group.observed_threat.len() < 64
                     || state.group.observed_threat.contains_key(&enemy)

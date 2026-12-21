@@ -211,6 +211,79 @@ mod tests {
         assert_eq!(state.group.lifecycle, GroupLifecycle::Solo);
     }
 
+    fn threat_test_state(enemies: &[EntityId]) -> crate::AuthoritativeState {
+        let mut state = crate::AuthoritativeState::default();
+        state.group.roster_identity = Some((EntityId(18), 1));
+        for &enemy in enemies {
+            state.entities.0.insert(
+                enemy,
+                crate::entities::EntityState {
+                    id: enemy,
+                    ..Default::default()
+                },
+            );
+        }
+        state
+    }
+
+    fn observe_threat(
+        state: &mut crate::AuthoritativeState,
+        enemy: EntityId,
+        observed_at_ms: u64,
+    ) -> crate::StateDelta {
+        crate::reduce(
+            state,
+            crate::ProtocolObservation::GroupThreatObserved {
+                enemy,
+                table: ObservedThreatTable {
+                    observed_at_ms,
+                    entries_x100: BTreeMap::new(),
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn out_of_order_threat_sample_preserves_newer_unrelated_enemy() {
+        let (first, second) = (EntityId(90), EntityId(91));
+        let mut state = threat_test_state(&[first, second]);
+        observe_threat(&mut state, first, 2_000);
+        observe_threat(&mut state, second, 1_900);
+
+        assert_eq!(
+            state
+                .group
+                .observed_threat
+                .get(&first)
+                .map(|t| t.observed_at_ms),
+            Some(2_000)
+        );
+        assert_eq!(state.group.observed_threat[&second].observed_at_ms, 1_900);
+    }
+
+    #[test]
+    fn out_of_order_threat_sample_does_not_replace_same_enemy() {
+        let enemy = EntityId(90);
+        let mut state = threat_test_state(&[enemy]);
+        observe_threat(&mut state, enemy, 2_000);
+        let delta = observe_threat(&mut state, enemy, 1_900);
+
+        assert_eq!(state.group.observed_threat[&enemy].observed_at_ms, 2_000);
+        assert!(delta.changed.is_empty());
+    }
+
+    #[test]
+    fn threat_age_boundary_includes_exact_maximum() {
+        let (older, newer) = (EntityId(90), EntityId(91));
+        let mut state = threat_test_state(&[older, newer]);
+        observe_threat(&mut state, older, 1_000);
+        observe_threat(&mut state, newer, 1_000 + GROUP_THREAT_MAX_AGE_MS);
+        assert!(state.group.observed_threat.contains_key(&older));
+
+        observe_threat(&mut state, newer, 1_001 + GROUP_THREAT_MAX_AGE_MS);
+        assert!(!state.group.observed_threat.contains_key(&older));
+    }
+
     #[test]
     fn loot_votes_use_the_observed_allowed_choice_mask() {
         let roll = GroupLootRollRequest {
