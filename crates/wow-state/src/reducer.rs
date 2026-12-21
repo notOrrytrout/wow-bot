@@ -109,7 +109,7 @@ fn backpack_totals(
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
     let mut delta = StateDelta::default();
     match observation {
-        ProtocolObservation::ProjectionPerformance(_) => {}
+        ProtocolObservation::ProjectionPerformance(_) | ProtocolObservation::SocialChat { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
             state.session.authenticated = true;
             state.session.realm = realm;

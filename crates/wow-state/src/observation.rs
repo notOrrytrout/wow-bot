@@ -10,6 +10,12 @@ pub enum LootOwnership {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProtocolObservation {
     ProjectionPerformance(Box<crate::diagnostic_performance::ProjectionPerformance>),
+    SocialChat {
+        sender: EntityId,
+        character_name: String,
+        channel: u8,
+        text: String,
+    },
     Authenticated {
         realm: Option<String>,
     },

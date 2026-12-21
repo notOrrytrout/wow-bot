@@ -1,5 +1,6 @@
 mod progress_watchdog;
 mod scheduler_timing;
+mod social_chat;
 mod survival;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
@@ -621,6 +622,7 @@ pub struct LaneEngine {
     next_work: u64,
     progress_watchdog: ProgressWatchdog,
     last_quest_step: Option<Instant>,
+    last_social_reply: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
     follow_up: Option<(EntityId, Instant)>,
     post_reward_offer: Option<PostRewardOffer>,
@@ -755,6 +757,7 @@ impl LaneEngine {
             next_work: 1,
             progress_watchdog: ProgressWatchdog::default(),
             last_quest_step: None,
+            last_social_reply: None,
             pending_accept: None,
             follow_up: None,
             post_reward_offer: None,
@@ -1277,6 +1280,16 @@ impl LaneEngine {
         self.update_debug_action();
 
         match msg {
+            LaneMessage::Observation(ProtocolObservation::SocialChat {
+                sender,
+                character_name,
+                channel,
+                text,
+            }) => {
+                return self
+                    .reply_to_social_chat(sender, &character_name, channel, &text)
+                    .await;
+            }
             LaneMessage::Observation(o) => {
                 if let ProtocolObservation::ProjectionPerformance(report) = &o {
                     self.diagnostic(
@@ -2277,7 +2290,9 @@ impl LaneEngine {
                     && self.state.authoritative.session.character_guid == Some(character_guid)
                     && self.mission_character != Some(character_guid)
                 {
-                    self.install_mission(Mission::quest(mission_id));
+                    let mut mission = Mission::quest(mission_id);
+                    mission.permissions.insert(PermissionSet::CHAT);
+                    self.install_mission(mission);
                 }
             }
             LaneMessage::SetPause(p) => {
@@ -12159,8 +12174,10 @@ mod tests {
                     mission_id: MissionId(character),
                 })
                 .await;
+            let mut default = Mission::quest(MissionId(character));
+            default.permissions.insert(PermissionSet::CHAT);
             if step == 0 {
-                assert_eq!(engine.state.mission, Mission::quest(MissionId(character)));
+                assert_eq!(engine.state.mission, default);
                 let original = Mission::gather(MissionId(501), "Copper Vein");
                 engine.handle(LaneMessage::ReplaceMission(original)).await;
             } else if step == 1 {
@@ -12174,7 +12191,7 @@ mod tests {
             } else if step == 2 {
                 assert_eq!(engine.state.mission, Mission::idle());
             } else {
-                assert_eq!(engine.state.mission, Mission::quest(MissionId(character)));
+                assert_eq!(engine.state.mission, default);
             }
             engine
                 .handle(LaneMessage::Observation(ProtocolObservation::LeftWorld))
@@ -13363,6 +13380,119 @@ mod tests {
             activity: ActivityArbiter::default(),
         };
         (LaneEngine::new(state, lane_rx, proxy_tx), proxy_rx)
+    }
+
+    #[tokio::test]
+    async fn headless_social_replies_require_address_or_roster_and_respect_pause_and_cooldown() {
+        let player = EntityId(7);
+        let sender = EntityId(9);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.entities.0.insert(
+            player,
+            wow_state::entities::EntityState {
+                id: player,
+                kind: wow_state::entities::EntityKind::Player,
+                health: Some((50, 50)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        let (mut engine, mut out) = test_engine(Mission::idle(), state);
+        assert!(
+            engine
+                .handle(LaneMessage::DefaultHeadlessMission {
+                    character_guid: player.0,
+                    mission_id: MissionId(42),
+                })
+                .await
+        );
+        assert!(
+            engine
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::CHAT)
+        );
+        let chat = |sender, channel, text: &str| {
+            LaneMessage::Observation(ProtocolObservation::SocialChat {
+                sender,
+                character_name: "Twarrior".into(),
+                channel,
+                text: text.into(),
+            })
+        };
+        engine.waiting("idle fixture".into());
+        for denied in [
+            chat(sender, 1, "hi everyone"),
+            chat(player, 1, "hi Twarrior"),
+            chat(sender, 2, "thanks"),
+            chat(sender, 7, "hi Twarrior"),
+        ] {
+            assert!(engine.handle(denied).await);
+            assert!(out.try_recv().is_err());
+        }
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.handle(chat(sender, 1, "hi Twarrior")).await);
+        assert!(out.try_recv().is_err());
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.state.authoritative.position.moving = true;
+        assert!(engine.handle(chat(sender, 1, "hi Twarrior")).await);
+        assert!(out.try_recv().is_err());
+        engine.state.authoritative.position.moving = false;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .unit_flags = Some(0x0008_0000);
+        assert!(engine.handle(chat(sender, 1, "hi Twarrior")).await);
+        assert!(out.try_recv().is_err());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .unit_flags = Some(0);
+        assert!(engine.handle(chat(sender, 1, "hi Twarrior")).await);
+        let WorkerToProxy::Action(say) = out.try_recv().expect("addressed /say should dispatch")
+        else {
+            panic!("expected chat action")
+        };
+        assert_eq!(say.origin(), PlanOrigin::Dialogue);
+        assert_eq!(
+            say.command(),
+            &GameplayCommand::Chat {
+                channel: 1,
+                text: "hey".into()
+            }
+        );
+        assert!(engine.handle(chat(sender, 1, "thanks Twarrior")).await);
+        assert!(
+            out.try_recv().is_err(),
+            "cooldown must suppress the next reply"
+        );
+        engine.last_social_reply = Some(Instant::now() - Duration::from_secs(31));
+        engine.waiting("idle fixture".into());
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        engine
+            .state
+            .authoritative
+            .group
+            .members
+            .push(wow_state::group::GroupMember {
+                entity: sender,
+                online: true,
+                ..Default::default()
+            });
+        assert!(engine.handle(chat(sender, 2, "thanks")).await);
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(reply))
+            if reply.command() == &GameplayCommand::Chat { channel: 2, text: "np".into() }));
     }
 
     fn mounted_combat_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {

@@ -31,6 +31,17 @@ pub struct SocialReplyContext<'a> {
     pub cooldown: Duration,
 }
 
+// Indexed by tone and then by greeting (0) or thanks (1).
+const FIXED_REPLIES: [[&str; 2]; 3] = [
+    ["hey", "np"],
+    ["hey!", "no problem!"],
+    ["Hello.", "You are welcome."],
+];
+
+pub fn is_fixed_reply(channel: u32, text: &str) -> bool {
+    matches!(channel, 1..=3) && FIXED_REPLIES.iter().flatten().any(|reply| *reply == text)
+}
+
 /// Return a chat command only when the live state permits a reply.
 pub fn reply(context: SocialReplyContext<'_>) -> Option<GameplayCommand> {
     if !context.owned || !context.logged_in || !context.alive || context.in_combat || !context.idle
@@ -63,14 +74,12 @@ pub fn reply(context: SocialReplyContext<'_>) -> Option<GameplayCommand> {
         SocialChannel::Raid => 3,
         SocialChannel::Whisper => 7,
     };
-    let response = match (context.personality.to_ascii_lowercase().as_str(), is_thanks) {
-        ("formal", true) => "You are welcome.",
-        ("formal", false) => "Hello.",
-        ("friendly", true) => "no problem!",
-        ("friendly", false) => "hey!",
-        (_, true) => "np",
-        (_, false) => "hey",
+    let tone = match context.personality.to_ascii_lowercase().as_str() {
+        "friendly" => 1,
+        "formal" => 2,
+        _ => 0,
     };
+    let response = FIXED_REPLIES[tone][usize::from(is_thanks)];
     let command = GameplayCommand::Chat {
         channel,
         text: response.to_owned(),
