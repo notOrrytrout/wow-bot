@@ -61,7 +61,8 @@ In a configured account's chat session through the proxy, use:
 
 | Command | Purpose |
 | --- | --- |
-| `.bot on` | Enable bot control. |
+| `.bot on` | Enable control and keep the current mission. An idle character stays idle. |
+| `.bot auto` | Replace the mission with the unattended default (questing with chat permission) and enable control. |
 | `.bot off` | Disable bot control. |
 | `.bot status` | Show bot status. |
 | `.bot help` | Show bot and log commands in game. |

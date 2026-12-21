@@ -73,7 +73,7 @@ fn take_word(text: &str) -> Option<(&str, &str)> {
 pub const BOT_HELP_LINES: &[&str] = &[
     ".bot quest | .bot gather \"resource\" | .bot grind \"creature\" | .bot pvp bg | .bot goal \"text\"",
     ".bot party [auto|tank|healer|melee|ranged|support] | .bot raid [auto|tank|healer|melee|ranged|support]",
-    ".bot on | .bot off | .bot clear | .bot forget | .bot status | .bot help",
+    ".bot auto (default questing with chat) | .bot on | .bot off | .bot clear | .bot forget | .bot status | .bot help",
     ".bot craft <recipe-spell-id> (one craft)",
     ".bot profession-level <recipe-spell-id> <target-rank> <max-crafts> [--materials-copper <budget>] (max 100)",
 ];
@@ -94,6 +94,9 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
         return Ok(None);
     }
     let rest = trimmed.get(4..).unwrap_or("").trim();
+    if rest.eq_ignore_ascii_case("auto") {
+        return Ok(Some(BotCommand::Mission(Mission::autonomous(mission_id))));
+    }
     if rest.eq_ignore_ascii_case("on") {
         return Ok(Some(BotCommand::On));
     }
@@ -251,6 +254,29 @@ fn role_mission(id: MissionId, value: &str, raid: bool) -> Result<Mission, Strin
 mod tests {
     use super::*;
     use wow_domain::MissionIntent;
+
+    #[test]
+    fn auto_selects_the_unattended_default_in_chat_and_terminal() {
+        let id = MissionId(42);
+        let mut expected = Mission::quest(id);
+        expected.permissions.insert(wow_domain::PermissionSet::CHAT);
+        let expected = Some(BotCommand::Mission(expected));
+        assert_eq!(parse(" .BOT Auto ", id).unwrap(), expected);
+        let Some(TerminalBotInput::Command { character, text }) =
+            parse_terminal_input(".bot auto Example").unwrap()
+        else {
+            panic!("terminal command expected");
+        };
+        assert_eq!(character, "Example");
+        assert_eq!(parse(&text, id).unwrap(), expected);
+        assert_eq!(parse(".bot on", id).unwrap(), Some(BotCommand::On));
+        assert_eq!(
+            parse(".bot quest", id).unwrap(),
+            Some(BotCommand::Mission(Mission::quest(id)))
+        );
+        assert_eq!(parse(".bot auto extra", id).unwrap(), None);
+        assert!(HELP_LINES.iter().any(|line| line.contains(".bot auto")));
+    }
 
     #[test]
     fn pvp_bg_and_auto_group_commands_create_expected_missions() {

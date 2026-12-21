@@ -70,6 +70,13 @@ impl Mission {
             permissions: PermissionSet::MAINTENANCE,
         }
     }
+    /// The default for unattended login and explicit player requests for auto mode.
+    pub fn autonomous(id: MissionId) -> Self {
+        let mut mission = Self::quest(id);
+        mission.permissions.insert(PermissionSet::CHAT);
+        mission
+    }
+
     pub fn quest(id: MissionId) -> Self {
         Self {
             id,

@@ -78,7 +78,10 @@ impl Visit for Receipt {
                 self.verb = match (words.next(), words.next()) {
                     (
                         Some(".bot"),
-                        Some(v @ ("on" | "off" | "status" | "help" | "quest" | "clear" | "forget")),
+                        Some(
+                            v @ ("on" | "off" | "auto" | "status" | "help" | "quest" | "clear"
+                            | "forget"),
+                        ),
                     ) => format!(".bot {v}"),
                     (Some(".log"), _) => ".log".into(),
                     _ => ".bot".into(),

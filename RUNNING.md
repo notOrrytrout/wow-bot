@@ -13,6 +13,8 @@ For a remote client, use the reachable supervisor host. Use the configured playe
 
 Run `wowctl --lane 1 connection status --json` with your lane number. Wait for `player_in_world`, then try `.bot status` in Say chat. Check the response before you use `.bot on`. The supervisor terminal uses a separate command path.
 
+Use `.bot auto` in game or `.bot auto <character>` in the terminal to replace the current mission with the unattended questing default, including chat permission. The mission appears as `Quest`. Use `.bot on` to keep the selected mission and its progress. If no mission is selected, `.bot on` leaves the character idle. Manual movement still takes priority.
+
 In attended mode the supervisor reports an error after 30 seconds without a configured player bridge. If a player attached and world entry is still pending after 30 seconds, it prints a warning. Each alert fires once per wait. The supervisor stays available for a retry. A slow login can also trigger the alert. See [connection diagnostics](docs/WOWCTL.md#check-the-player-connection).
 
 ## First run

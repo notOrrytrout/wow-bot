@@ -39,6 +39,10 @@ requested`, `module verified`, `hash verified`, `module initialized`, and
 rounds and confirm that the server does not kick it. An unknown module or
 check must end the session with a clear error.
 
+## Attended auto command
+
+With an idle character, use `.bot on` and verify the mission stays idle. Use `.bot auto` in Say chat or `.bot auto <character>` in the supervisor terminal. Check for a Quest mission with automation enabled. The unattended default includes chat permission. Ordinary `.bot quest` keeps its existing permissions. Move manually and verify that the player takes control. After two seconds of inactivity, verify that bot control resumes. Use `.bot off` and verify that movement does not restart automation.
+
 ## Quest end-to-end smoke test
 
 For the first autonomous quest test, place the configured character close enough to interact with an available quest giver, then run:

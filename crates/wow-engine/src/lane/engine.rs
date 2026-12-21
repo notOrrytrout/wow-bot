@@ -2416,9 +2416,7 @@ impl LaneEngine {
                     && self.state.authoritative.session.character_guid == Some(character_guid)
                     && self.mission_character != Some(character_guid)
                 {
-                    let mut mission = Mission::quest(mission_id);
-                    mission.permissions.insert(PermissionSet::CHAT);
-                    self.install_mission(mission);
+                    self.install_mission(Mission::autonomous(mission_id));
                 }
             }
             LaneMessage::SetPause(p) => {
