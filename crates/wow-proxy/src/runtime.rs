@@ -2974,7 +2974,25 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
     loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         let pong_deadline = pending_ping.map(|(_, sent)| sent + pong_timeout);
+        let trade_deadline = headless_trade.deadline().filter(|_| {
+            account.ownership_state.borrow().attended_control
+                == crate::ownership::AttendedControlState::Unattended
+                && !world_transfer_pending
+        });
         tokio::select! {
+            _ = wait_optional_deadline(trade_deadline) => {
+                // The invite was never serviced, or the requested window
+                // did not open. Never use this timeout on an open window.
+                let _guard = account.movement_gate.clone().lock_owned().await;
+                if account.ownership_state.borrow().attended_control
+                    == crate::ownership::AttendedControlState::Unattended
+                    && let Some(decline) = headless_trade.decline_on_timeout()
+                {
+                    write_client_frame(&mut writer, &mut enc, &decline).await?;
+                    headless_trade.sent(headless_trade::Response::Decline);
+                    tracing::info!(account=%account.config.account_name, "declined unserviced headless trade proposal");
+                }
+            }
             _ = wait_optional_deadline(pong_deadline) => {
                 bail!("headless world keepalive timed out");
             }
@@ -2999,6 +3017,25 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                         let mut command = dispatch.command().clone();
                         if world_transfer_pending {
                             tracing::debug!(account=%account.config.account_name, "discarded bot action during world transfer");
+                            continue;
+                        }
+                        if matches!(&command, GameplayCommand::TradeRespond { .. } | GameplayCommand::TradeAccept { .. }) {
+                            let _guard = account.movement_gate.clone().lock_owned().await;
+                            let owner = *account.ownership_state.borrow();
+                            if dispatch.bot_stamp().is_some()
+                                && owner.attended_control == crate::ownership::AttendedControlState::Unattended
+                                && dispatch.is_current(owner, movement_world_generation)
+                                && player_guid.is_some()
+                                && canonical_position.is_some()
+                                && controlled_mover.is_none()
+                                && let Some((trade_frame, response)) = headless_trade.prepare(&command)
+                            {
+                                // Revalidation and write share the headless world's
+                                // same reader/actor; the server verifies partner index.
+                                write_client_frame(&mut writer, &mut enc, &trade_frame).await?;
+                                headless_trade.sent(response);
+                                tracing::debug!(account=%account.config.account_name, ?response, "sent a verified headless trade response");
+                            }
                             continue;
                         }
                         let movement_context = gameplay_movement_context(
@@ -3041,6 +3078,10 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                         };
                         match encoded {
                             Ok(Some((frame, movement))) => {
+                                if headless_trade::is_trade_client_opcode(frame.opcode) {
+                                    tracing::warn!(account=%account.config.account_name, "blocked headless trade opcode outside its gift handler");
+                                    continue;
+                                }
                                 let bot_cast = bot_targeted_cast(&command);
                                 let gameobject_report_use =
                                     gameobject_report_use_for_command(&command);
@@ -3179,17 +3220,13 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                         },
                     )).await;
                 }
-                if let Some(decline) = headless_trade.decline_unserviceable_proposal(
-                    opcode, &frame.body, in_world_player,
-                ) {
-                    shared.action_logs.packet(
-                        &account.config.account_name, "proxy", "C2S", decline.opcode, &decline.body,
-                    ).await;
-                    write_client_frame(&mut writer, &mut enc, &decline).await?;
-                    tracing::info!(
-                        account=%account.config.account_name,
-                        "declined a pending headless trade proposal; trade handling is unavailable"
-                    );
+                if account.ownership_state.borrow().attended_control
+                    == crate::ownership::AttendedControlState::Unattended
+                    && let Some(trade) = headless_trade.observe(opcode, &frame.body, in_world_player)
+                {
+                    let _ = account.session_tx.send(SessionMessage::Observation(
+                        ProtocolObservation::Trade(trade),
+                    )).await;
                 }
                 log_bot_cast_progress(
                     &account.config.account_name,
