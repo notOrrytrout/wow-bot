@@ -737,6 +737,7 @@ pub struct LaneEngine {
     last_wait_reason: Option<String>,
     combat_evidence: combat_evidence::CombatEvidence,
     talent_flow: talent_progression::TalentFlow,
+    training_report: Option<(Instant, serde_json::Value)>,
     last_dispatch: DispatchOutcome,
     wake_source: WakeSource,
     mission_character: Option<u64>,
@@ -887,6 +888,7 @@ impl LaneEngine {
             last_wait_reason: None,
             combat_evidence: Default::default(),
             talent_flow: Default::default(),
+            training_report: None,
             last_dispatch: DispatchOutcome::Rejected,
             wake_source: WakeSource::Unknown,
             mission_character: None,
@@ -1338,6 +1340,7 @@ impl LaneEngine {
                 "resources":{"power_type":player.and_then(|e|e.power_type),"runes":caps.runes,"combo_points":caps.combo_points},
                 "cooldowns":{"global_spell":caps.global_cooldown_spell,"global_started_at_ms":caps.global_cooldown_started_at_ms}},
             "talent_progression": self.talent_flow.report(state, self.runtime_tuning.character_development, now),
+            "training":self.training_report.as_ref().filter(|(observed, _)| now.saturating_duration_since(*observed) <= Duration::from_secs(5)).map(|(_, report)| report),
             "quest":{"active":&objective_progress,"objectives":&objective_progress,
                 "search":search,"blockers":blockers,
                 "available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
@@ -2172,6 +2175,7 @@ impl LaneEngine {
                         self.runtime_tuning.character_development,
                         Instant::now(),
                     );
+                    self.record_talent_progression();
                 }
                 self.refresh_debug_vendor_quote(new_vendor, Instant::now());
                 // Ordinary position/entity updates cannot change the active roll IDs.
@@ -2531,7 +2535,7 @@ impl LaneEngine {
                 }
                 if self.state.ownership != generation || !bot_allowed {
                     self.combat_evidence.clear_pending();
-                    self.talent_flow.cancel_pending("control_changed");
+                    self.cancel_talent_progression("control_changed");
                     self.gift_trade = Default::default();
                 }
                 self.state.ownership = generation;
@@ -2618,7 +2622,7 @@ impl LaneEngine {
 
     fn install_mission(&mut self, m: Mission) {
         self.combat_evidence = Default::default();
-        self.talent_flow.cancel_pending("mission_changed");
+        self.cancel_talent_progression("mission_changed");
         self.quest_discovery_sweep = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
@@ -2716,7 +2720,7 @@ impl LaneEngine {
     async fn tick_mission(&mut self) -> bool {
         self.expire_bot_loot(Instant::now());
         if !self.state.runnable() {
-            self.talent_flow.cancel_pending("paused");
+            self.cancel_talent_progression("paused");
             self.update_debug_action();
             self.finish_pending_facing("cancelled", "paused");
             self.pending_dismount = None;
@@ -2724,7 +2728,7 @@ impl LaneEngine {
             return true;
         }
         if self.state.activation != ActivationStage::Act {
-            self.talent_flow.cancel_pending("activation_changed");
+            self.cancel_talent_progression("activation_changed");
             self.finish_debug_action("cancelled", "activation_changed");
             self.finish_pending_facing("cancelled", "activation_changed");
             self.pending_dismount = None;
@@ -2752,7 +2756,7 @@ impl LaneEngine {
                 .and_then(|entity| entity.in_combat())
                 == Some(true)
         {
-            self.talent_flow.cancel_pending("not_alive_or_in_combat");
+            self.cancel_talent_progression("not_alive_or_in_combat");
         }
         if self.last_logged_player_life_status != Some(life_status) {
             if life_status == PlayerLifeStatus::Dead
@@ -3061,6 +3065,7 @@ impl LaneEngine {
             return result;
         }
         if self.maintenance_eligible() {
+            self.refresh_training_report(&snapshot, Instant::now());
             if let Some(result) = self.tick_character_development().await {
                 return result;
             }
@@ -3875,11 +3880,60 @@ impl LaneEngine {
         self.battleground_exit_retry_after = None;
     }
 
+    fn refresh_training_report(&mut self, snapshot: &Snapshot, now: Instant) {
+        if self.diagnostics.is_none()
+            || self.training_report.as_ref().is_some_and(|(observed, _)| {
+                now.saturating_duration_since(*observed) < Duration::from_secs(2)
+            })
+        {
+            return;
+        }
+        let report = wow_policy::maintenance::class_training_report(
+            snapshot,
+            nearby_class_trainer(snapshot),
+        );
+        let offers = report.offers.as_ref();
+        let missing = offers.map(|rows| {
+            rows.iter()
+                .filter(|offer| {
+                    offer.status != wow_policy::maintenance::ClassTrainingOfferStatus::Known
+                })
+                .take(64)
+                .collect::<Vec<_>>()
+        });
+        let affordable = report.money_copper.and(offers).map(|rows| {
+            rows.iter()
+                .filter(|offer| offer.affordable_with_reserve == Some(true))
+                .take(64)
+                .collect::<Vec<_>>()
+        });
+        self.training_report = Some((
+            now,
+            serde_json::json!({
+                "status":report.status,"trainer":report.trainer,"money_copper":report.money_copper,
+                "observed_unix_ms":Millis::wall_clock_now().0,"missing":missing,"affordable":affordable,
+                "offer_limit":64,
+            }),
+        ));
+    }
+
+    fn record_talent_progression(&mut self) {
+        if let Some(result) = self.talent_flow.take_result_event() {
+            self.diagnostic(DiagnosticStream::Transition, "talent_progression", result);
+        }
+    }
+
+    fn cancel_talent_progression(&mut self, reason: &'static str) {
+        self.talent_flow.cancel_pending(reason);
+        self.record_talent_progression();
+    }
+
     async fn tick_character_development(&mut self) -> Option<bool> {
         let config = self.runtime_tuning.character_development;
         let now = Instant::now();
         self.talent_flow
             .refresh(&self.state.authoritative, config, now);
+        self.record_talent_progression();
         if !self
             .state
             .mission
@@ -3912,9 +3966,11 @@ impl LaneEngine {
         }
         if self.last_dispatch == DispatchOutcome::Sent {
             self.talent_flow.dispatched(pending);
+            self.record_talent_progression();
             Some(true)
         } else {
             self.talent_flow.fail("not_dispatched", now);
+            self.record_talent_progression();
             None
         }
     }
@@ -12129,6 +12185,7 @@ impl LaneEngine {
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "session_reset");
         self.talent_flow = Default::default();
+        self.training_report = None;
         self.combat_evidence = Default::default();
         self.facing_trace = None;
         self.facing_transport_trace = None;
@@ -15276,6 +15333,7 @@ mod tests {
                 active_group: Some(0),
                 talents: vec![],
                 glyph_properties: Some(vec![]),
+                groups: None,
             },
         );
         let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
@@ -15322,6 +15380,7 @@ mod tests {
                         rank: *rank,
                     }],
                     glyph_properties: Some(vec![]),
+                    groups: None,
                 },
             ))
             .await;

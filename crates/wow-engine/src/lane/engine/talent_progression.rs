@@ -21,6 +21,7 @@ pub(super) struct TalentFlow {
     failures: u8,
     retry_at: Option<Instant>,
     result: Option<Value>,
+    result_dirty: bool,
     build: Option<Value>,
     available: Option<Value>,
     preview: Option<Value>,
@@ -80,11 +81,13 @@ impl TalentFlow {
                 TalentConfirmation::Confirmed => {
                     self.failures = 0;
                     self.retry_at = None;
+                    self.result_dirty = true;
                     self.result = Some(
                         json!({"status":"confirmed","talent":pending.point.talent_id,"rank":pending.point.requested_rank}),
                     );
                 }
                 TalentConfirmation::Cancelled => {
+                    self.result_dirty = true;
                     self.result = Some(
                         json!({"status":"cancelled","reason":"observed_talent_state_changed","talent":pending.point.talent_id}),
                     );
@@ -203,6 +206,7 @@ impl TalentFlow {
     }
 
     pub fn dispatched(&mut self, pending: PendingPoint) {
+        self.result_dirty = true;
         self.result = Some(
             json!({"status":"awaiting_confirmation","talent":pending.point.talent_id,"rank":pending.point.requested_rank}),
         );
@@ -212,6 +216,7 @@ impl TalentFlow {
     pub fn cancel_pending(&mut self, reason: &'static str) {
         self.authorized_tree = None;
         if self.pending.take().is_some() {
+            self.result_dirty = true;
             self.result = Some(json!({"status":"cancelled","reason":reason}));
         }
     }
@@ -222,6 +227,12 @@ impl TalentFlow {
             Some(now + Duration::from_secs(2 << self.failures.min(MAX_FAILED_ATTEMPTS)));
         self.result =
             Some(json!({"status":"not_confirmed","reason":reason,"failed_attempts":self.failures}));
+    }
+
+    pub fn take_result_event(&mut self) -> Option<Value> {
+        std::mem::take(&mut self.result_dirty)
+            .then(|| self.result.clone())
+            .flatten()
     }
 
     pub fn report(
@@ -236,6 +247,7 @@ impl TalentFlow {
             "group_count":caps.talent_group_count,"unspent_points":caps.unspent_talent_points,
             "provenance":caps.talent_observation,"ranks":caps.talent_observation.map(|_| &caps.active_talents),
             "specialization_tree":caps.specialization_tree,"active_glyphs":caps.active_glyph_properties,
+            "groups":caps.talent_groups,
             "build":self.build,"available":self.available,"next":self.preview,
             "validate":self.preview,"result":self.result,
             "retry_after_ms":self.retry_at.and_then(|at| at.checked_duration_since(now)).map(|d| d.as_millis())
