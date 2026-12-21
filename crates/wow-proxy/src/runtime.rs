@@ -1,4 +1,5 @@
 mod gameplay;
+mod headless_trade;
 mod packet;
 mod protocol_observations;
 
@@ -2943,6 +2944,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
     let mut controlled_position = None;
     let mut controlled_flags = 0_u32;
     let mut movement_clock = MovementClock::default();
+    let mut headless_trade = headless_trade::HeadlessTrade::default();
     let mut bot_loot: Option<BotLootLease> = None;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let mut char_enum_requested = false;
@@ -3147,6 +3149,21 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                     opcode,
                     &frame.body,
                 ).await;
+                let in_world_player = player_guid.filter(|_| {
+                    canonical_position.is_some() && !world_transfer_pending
+                });
+                if let Some(decline) = headless_trade.decline_unserviceable_proposal(
+                    opcode, &frame.body, in_world_player,
+                ) {
+                    shared.action_logs.packet(
+                        &account.config.account_name, "proxy", "C2S", decline.opcode, &decline.body,
+                    ).await;
+                    write_client_frame(&mut writer, &mut enc, &decline).await?;
+                    tracing::info!(
+                        account=%account.config.account_name,
+                        "declined a pending headless trade proposal; trade handling is unavailable"
+                    );
+                }
                 log_bot_cast_progress(
                     &account.config.account_name,
                     opcode,
