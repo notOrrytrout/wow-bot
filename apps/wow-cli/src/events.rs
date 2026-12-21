@@ -433,6 +433,8 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "quest_interaction_dispatched",
     "quest_list_timeout",
     "quest_list_confirmed",
+    "quest_direct_offer_confirmed",
+    "quest_direct_dialog_confirmed",
     "quest_facing_resumed",
     "facing_request",
     "quest_transport_rejected",

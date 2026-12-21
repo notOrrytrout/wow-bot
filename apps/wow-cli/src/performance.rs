@@ -44,6 +44,10 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
                 confirmation.extend(row["wait_ms"].as_u64());
                 "quest_list_confirmations"
             }
+            "quest_direct_offer_confirmed" | "quest_direct_dialog_confirmed" => {
+                confirmation.extend(row["wait_ms"].as_u64());
+                "quest_direct_responses"
+            }
             "quest_facing_resumed" => {
                 facing.extend(row["elapsed_ms"].as_u64());
                 *counts.entry("facing_preparations_resumed").or_insert(0u64) += 1;

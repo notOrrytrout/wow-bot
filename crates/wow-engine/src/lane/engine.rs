@@ -1563,17 +1563,30 @@ impl LaneEngine {
                     }
                 }
                 if let ProtocolObservation::QuestGiverListReceived { giver, offer_count } = &o {
-                    self.confirm_quest_giver(*giver);
+                    self.confirm_quest_giver(*giver, "quest_list_confirmed");
                     self.giver_retry_after
                         .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
                 }
                 match &o {
                     ProtocolObservation::QuestOffer { giver, .. } => {
-                        self.confirm_quest_giver(*giver)
+                        self.confirm_quest_giver(*giver, "quest_direct_offer_confirmed");
                     }
                     ProtocolObservation::QuestTurnInDialog { dialog, .. } => {
-                        self.confirm_quest_giver(dialog.giver)
+                        let was_giver_probe = self
+                            .pending_giver_interaction
+                            .is_some_and(|(giver, _)| giver == dialog.giver);
+                        self.confirm_quest_giver(dialog.giver, "quest_direct_dialog_confirmed");
+                        if was_giver_probe
+                            && matches!(
+                                dialog.stage,
+                                wow_state::quests::QuestTurnInStage::RequestItems {
+                                    can_complete: false
+                                }
+                            )
+                        {
+                            self.defer_quest_giver(dialog.giver);
+                        }
                     }
                     _ => {}
                 }
@@ -9185,13 +9198,13 @@ impl LaneEngine {
         })
     }
 
-    fn confirm_quest_giver(&mut self, giver: EntityId) {
+    fn confirm_quest_giver(&mut self, giver: EntityId, response: &'static str) {
         if let Some((pending, started)) = self.pending_giver_interaction
             && pending == giver
         {
             self.diagnostic(
                 DiagnosticStream::Transition,
-                "quest_list_confirmed",
+                response,
                 serde_json::json!({"wait_ms": started.elapsed().as_millis()}),
             );
         }
@@ -13682,6 +13695,66 @@ mod tests {
             }
         );
         assert_eq!(engine.pending_accept.map(|(quest, _, _)| quest), Some(220));
+    }
+
+    #[tokio::test]
+    async fn incomplete_6395_dialog_yields_to_journal_work_instead_of_reopening_giver() {
+        use wow_state::quests::{QuestTurnInDialog, QuestTurnInStage};
+        let giver = EntityId(900);
+        let quest = 6395;
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.quests.active.insert(quest, Default::default());
+        state.quests.giver_status.insert(giver, 8);
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        // The validated acquisition probe was already sent; this is its exact
+        // dialog-only response, not an available-quest list or a turn-in action.
+        engine.pending_giver_interaction = Some((giver, Instant::now()));
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestTurnInDialog {
+                        quest,
+                        dialog: QuestTurnInDialog {
+                            giver,
+                            stage: QuestTurnInStage::RequestItems {
+                                can_complete: false
+                            }
+                        },
+                    }
+                ))
+                .await
+        );
+        assert!(engine.pending_giver_interaction.is_none());
+        assert!(
+            engine
+                .giver_retry_after
+                .get(&giver)
+                .is_some_and(|&(attempts, until)| attempts == 1 && until > Instant::now())
+        );
+        assert!(!engine.state.authoritative.quests.active[&quest].complete);
+        assert!(engine.tick_quest().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &(GameplayCommand::QueryQuest { quest })));
+        assert!(proxy.try_recv().is_err());
+
+        // A real offer for another quest from the same NPC is not suppressed.
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::QuestOffer {
+                    giver,
+                    quest: 8000,
+                    icon: 0,
+                }))
+                .await
+        );
+        engine.last_quest_step = None;
+        assert!(engine.tick_quest().await);
+        assert!(matches!(
+            engine.current_work.as_ref().map(|work| &work.key),
+            Some(QuestWorkKey::AcquireQuest { quest: Some(8000) })
+        ));
     }
 
     #[tokio::test]
