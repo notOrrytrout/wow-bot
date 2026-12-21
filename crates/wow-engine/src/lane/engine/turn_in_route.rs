@@ -322,6 +322,11 @@ impl LaneEngine {
                             .is_some_and(|mana| mana >= 45)
                 })
         });
+        let manageable_level_gap = if state.capabilities.class_id == Some(1) {
+            wow_policy::combat::survival::WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP - 1
+        } else {
+            1
+        };
         let (mut danger, mut cleared) = (Vec::new(), Vec::new());
         for &(enemy, point) in &hostiles {
             if enemy.is_dead() {
@@ -330,7 +335,7 @@ impl LaneEngine {
             }
             let manageable = can_handle_one.is_some_and(|player| {
                 player.level.zip(enemy.level).is_some_and(|(ours, theirs)| {
-                    ours > 0 && theirs > 0 && theirs <= ours.saturating_add(1)
+                    ours > 0 && theirs > 0 && theirs <= ours.saturating_add(manageable_level_gap)
                 }) && enemy.in_combat() == Some(false)
                     && enemy
                         .health
@@ -480,6 +485,7 @@ mod tests {
         let mut state = AuthoritativeState::default();
         state.session.character_guid = Some(1);
         state.position.player = Some(pos(0., 0.));
+        state.capabilities.class_id = Some(1);
         state.entities.0.insert(
             EntityId(1),
             EntityState {
@@ -492,7 +498,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        for (id, x, level) in [(2, 30., Some(5)), (3, 90., Some(6)), (4, 140., None)] {
+        for (id, x, level) in [(2, 30., Some(6)), (3, 90., Some(7)), (4, 140., None)] {
             state.entities.0.insert(
                 EntityId(id),
                 EntityState {

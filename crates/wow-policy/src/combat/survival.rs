@@ -217,7 +217,8 @@ pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
     })
 }
 
-const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = 2;
+/// First level gap that makes a healthy solo warrior retreat from one attacker.
+pub const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = 3;
 
 pub fn assess(
     s: &Snapshot,
@@ -640,13 +641,16 @@ mod tests {
         );
     }
     #[test]
-    fn healthy_solo_warrior_uses_two_level_gap_against_lone_attacker() {
+    fn healthy_solo_warrior_uses_three_level_gap_against_lone_attacker() {
         for (level, enemy_level, expected) in [
             (1, 1, "continue"),
             (1, 2, "continue"),
-            (1, 3, "flee"),
-            (60, 61, "continue"),
-            (60, 62, "flee"),
+            (1, 3, "continue"),
+            (1, 4, "flee"),
+            (4, 6, "continue"),
+            (4, 7, "flee"),
+            (60, 62, "continue"),
+            (60, 63, "flee"),
         ] {
             let mut snapshot = pack(1, level);
             snapshot.state.capabilities.class_id = Some(1);
