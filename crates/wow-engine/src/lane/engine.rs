@@ -7493,34 +7493,7 @@ impl LaneEngine {
             return self.tick_selected_quest(quest, source).await;
         }
 
-        let complete_quest = self
-            .state
-            .authoritative
-            .quests
-            .active
-            .iter()
-            .find(|(quest, progress)| {
-                progress.complete
-                    && !self
-                        .state
-                        .authoritative
-                        .quests
-                        .turn_in
-                        .get(quest)
-                        .is_some_and(|dialog| {
-                            matches!(
-                                dialog.stage,
-                                wow_state::quests::QuestTurnInStage::RequestItems {
-                                    can_complete: false
-                                }
-                            )
-                        })
-                    && self
-                        .opportunistic_turn_in_after
-                        .get(quest)
-                        .is_none_or(|&until| until <= Instant::now())
-            })
-            .map(|(&quest, _)| quest);
+        let complete_quest = self.fallback_quest_turn_in(now);
         if let Some(quest) = complete_quest {
             self.quest_work_selection(quest, "turn_in", "no_runnable_objective", None, None, None);
             self.opportunistic_turn_in_after
@@ -8432,18 +8405,80 @@ impl LaneEngine {
         }
     }
 
+    fn fallback_quest_turn_in(&self, now: Instant) -> Option<u32> {
+        let player = self.active_mover_position();
+        self.state
+            .authoritative
+            .quests
+            .active
+            .iter()
+            .find(|(quest, progress)| {
+                progress.complete
+                    && !self
+                        .state
+                        .authoritative
+                        .quests
+                        .turn_in
+                        .get(quest)
+                        .is_some_and(|dialog| {
+                            matches!(
+                                dialog.stage,
+                                wow_state::quests::QuestTurnInStage::RequestItems {
+                                    can_complete: false
+                                }
+                            )
+                        })
+                    && self
+                        .opportunistic_turn_in_after
+                        .get(quest)
+                        .is_none_or(|&until| until <= now)
+                    && !player.is_some_and(|position| {
+                        self.turn_in_search_hint_in_failed_area(**quest, position)
+                    })
+            })
+            .map(|(&quest, _)| quest)
+    }
+
+    fn turn_in_search_hint_in_failed_area(&self, quest: u32, player: WorldPosition) -> bool {
+        self.turn_in_search_failures
+            .get(&quest)
+            .is_some_and(|&(map, from)| {
+                map == player.map && from.distance(player.point) < TURN_IN_SEARCH_RETRY_DISTANCE
+            })
+    }
+
     fn turn_in_search_hint_blocked(&mut self, quest: u32, player: WorldPosition) -> bool {
-        let Some((failed_map, failed_from)) = self.turn_in_search_failures.get(&quest).copied()
-        else {
-            return false;
-        };
-        if failed_map == player.map
-            && failed_from.distance(player.point) < TURN_IN_SEARCH_RETRY_DISTANCE
-        {
+        if self.turn_in_search_hint_in_failed_area(quest, player) {
             return true;
         }
         self.turn_in_search_failures.remove(&quest);
         false
+    }
+
+    fn defer_interrupted_turn_in_search(&mut self, player: WorldPosition) {
+        let Some(movement) = self.pending_movement.as_ref() else {
+            return;
+        };
+        let QuestWorkKey::TurnIn { quest } = movement.work.key else {
+            return;
+        };
+        if movement.purpose != MovementPurpose::SearchArea || movement.destination.map != player.map
+        {
+            return;
+        }
+        let from = WorldPosition {
+            point: movement
+                .lifecycle
+                .first_dispatched_position
+                .unwrap_or(player.point),
+            ..player
+        };
+        self.record_turn_in_search_failure(quest, from);
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "quest_turn_in_search_deferred_for_danger",
+            serde_json::json!({"quest":quest,"near":from}),
+        );
     }
 
     fn record_search_arrival(&mut self, movement: &PendingMovement) {
@@ -20013,6 +20048,110 @@ mod tests {
         };
         assert!(!engine.turn_in_search_hint_blocked(5541, other_map));
         assert!(!engine.turn_in_search_failures.contains_key(&5541));
+    }
+
+    #[test]
+    fn fleeing_defers_the_interrupted_turn_in_hint_without_hiding_other_work() {
+        let quest = 2160;
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5700., -200., 360.),
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.position.player = Some(start);
+        state.quests.active.insert(
+            quest,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let now = Instant::now();
+        assert_eq!(engine.fallback_quest_turn_in(now), Some(quest));
+
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest });
+        let destination =
+            wow_policy::questing::static_hints::nearest_turn_in(quest, start.map, start.point)
+                .expect("quest 2160 has a catalog turn-in hint");
+        engine.queue_movement(
+            destination,
+            TURN_IN_SEARCH_RANGE,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        engine
+            .pending_movement
+            .as_mut()
+            .unwrap()
+            .lifecycle
+            .first_dispatched_position = Some(start.point);
+        let interrupted = WorldPosition {
+            point: Vec3::new(start.point.x + 20., start.point.y, start.point.z),
+            ..start
+        };
+        engine.defer_interrupted_turn_in_search(interrupted);
+        engine.pending_movement = None;
+
+        engine.state.authoritative.position.player = Some(WorldPosition {
+            point: Vec3::new(
+                interrupted.point.x - 32.,
+                interrupted.point.y,
+                interrupted.point.z,
+            ),
+            ..start
+        });
+        assert_eq!(engine.fallback_quest_turn_in(now), None);
+        let giver = EntityId(22);
+        let player = engine.active_mover_position().unwrap();
+        engine.state.authoritative.entities.0.insert(
+            giver,
+            wow_state::entities::EntityState {
+                id: giver,
+                kind: wow_state::entities::EntityKind::Unit,
+                position: Some(WorldPosition {
+                    point: Vec3::new(
+                        player.point.x - crate::action::spatial::NPC_FRONT_STANDOFF,
+                        player.point.y,
+                        player.point.z,
+                    ),
+                    ..player
+                }),
+                ..Default::default()
+            },
+        );
+        engine.state.authoritative.quests.turn_in.insert(
+            quest,
+            wow_state::quests::QuestTurnInDialog {
+                giver,
+                stage: wow_state::quests::QuestTurnInStage::OfferReward {
+                    reward_items: Vec::new(),
+                },
+            },
+        );
+        assert_eq!(
+            engine.nearby_quest_turn_in(now, None),
+            Some((quest, giver, "nearby_ready_dialog", 0.))
+        );
+        engine.state.authoritative.quests.turn_in.remove(&quest);
+
+        engine.state.authoritative.quests.active.insert(
+            3096,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(engine.fallback_quest_turn_in(now), Some(3096));
+
+        engine.state.authoritative.position.player = Some(WorldPosition {
+            point: Vec3::new(start.point.x + 80., start.point.y, start.point.z),
+            ..start
+        });
+        assert_eq!(engine.fallback_quest_turn_in(now), Some(quest));
     }
 
     #[test]

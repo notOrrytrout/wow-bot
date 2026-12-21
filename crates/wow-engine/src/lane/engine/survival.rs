@@ -773,6 +773,12 @@ impl LaneEngine {
             || active == Some(MovementPurpose::CorpseRun)
             || matches!(mode, "flee" | "recover") && active.is_some()
         {
+            if mode == "flee"
+                && self.safety.encounter.player > 0
+                && let Some(player) = self.active_mover_position()
+            {
+                self.defer_interrupted_turn_in_search(player);
+            }
             self.stop_active_movement_for_handoff("survival state changed")
                 .await;
         }
