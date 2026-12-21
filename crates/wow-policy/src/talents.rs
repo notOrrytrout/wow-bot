@@ -14,6 +14,30 @@ pub struct TalentDefinition {
     pub prerequisite: Option<(u32, u8)>,
 }
 
+/// Stock, reviewed build 12340 metadata. A custom realm must supply its own
+/// explicitly reviewed compatible catalog instead of assuming stock rules.
+pub fn stock_catalog() -> &'static BTreeMap<u32, TalentDefinition> {
+    use std::sync::OnceLock;
+    static CATALOG: OnceLock<BTreeMap<u32, TalentDefinition>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        wow_state::talents::reviewed_talents()
+            .iter()
+            .map(|(&id, row)| {
+                (
+                    id,
+                    TalentDefinition {
+                        class: row.class_id,
+                        tree: row.tree,
+                        tier: row.tier,
+                        max_points: row.max_points,
+                        prerequisite: row.prerequisite,
+                    },
+                )
+            })
+            .collect()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TalentScope {
     pub character: EntityId,

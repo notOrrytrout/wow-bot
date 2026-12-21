@@ -457,17 +457,64 @@ fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
         }
     }
     let mut mapping = BTreeMap::new();
+    let mut layouts = BTreeMap::new();
+    let mut positions = BTreeSet::new();
     let mut seen_tabs = BTreeSet::new();
-    for row in talent.integer_rows(Some(2))? {
-        let (id, tab) = (row[0], row[1]);
+    for row in talent.integer_rows(Some(23))? {
+        let (id, tab, tier, column) = (row[0], row[1], row[2], row[3]);
         if let Some(&(class, tree)) = tree_by_tab.get(&tab) {
+            let ranks = &row[4..9];
+            let max_points = ranks.iter().take_while(|&&spell| spell != 0).count();
+            ensure!(
+                id != 0
+                    && tier <= 10
+                    && column < 4
+                    && max_points > 0
+                    && ranks[max_points..].iter().all(|&spell| spell == 0)
+                    && row[9..13].iter().all(|&field| field == 0)
+                    && row[14..16]
+                        .iter()
+                        .chain(&row[17..19])
+                        .all(|&field| field == 0),
+                "unsupported player talent layout for ID {id}"
+            );
+            ensure!(
+                positions.insert((tab, tier, column)),
+                "duplicate talent position ({tab}, {tier}, {column})"
+            );
+            let prerequisite = if row[13] == 0 {
+                None
+            } else {
+                ensure!(row[16] < 5, "invalid prerequisite rank for talent {id}");
+                Some((row[13], row[16] + 1))
+            };
             ensure!(
                 mapping
-                    .insert(id, json!({"class_id": class, "tree": tree}))
+                    .insert(
+                        id,
+                        json!({
+                            "class_id": class, "tree": tree, "tier": tier, "column": column,
+                            "max_points": max_points, "prerequisite": prerequisite,
+                        })
+                    )
                     .is_none(),
                 "duplicate talent ID {id}"
             );
+            layouts.insert(id, (tab, tier, max_points, prerequisite));
             seen_tabs.insert(tab);
+        }
+    }
+    for (&id, &(tab, tier, _, prerequisite)) in &layouts {
+        if let Some((dependency, points)) = prerequisite {
+            ensure!(
+                dependency != id
+                    && layouts
+                        .get(&dependency)
+                        .is_none_or(|&(other_tab, other_tier, max, _)| {
+                            tab == other_tab && other_tier <= tier && (points as usize) <= max
+                        }),
+                "invalid linked talent prerequisite for ID {id}"
+            );
         }
     }
     ensure!(
@@ -476,7 +523,7 @@ fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
     );
     let count = mapping.len();
     Ok((
-        json!({"format_version": 1, "source": {"client_build": BUILD, "talent_sha256": hash(talent.source()), "talent_tab_sha256": hash(tabs.source())}, "talents": mapping}),
+        json!({"format_version": 2, "source": {"client_build": BUILD, "talent_sha256": hash(talent.source()), "talent_tab_sha256": hash(tabs.source())}, "talents": mapping}),
         count,
     ))
 }

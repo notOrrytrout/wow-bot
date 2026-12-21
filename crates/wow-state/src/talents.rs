@@ -6,9 +6,13 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Deserialize)]
-struct TalentLocation {
-    class_id: u8,
-    tree: u8,
+pub struct TalentLocation {
+    pub class_id: u8,
+    pub tree: u8,
+    pub tier: u8,
+    pub column: u8,
+    pub max_points: u8,
+    pub prerequisite: Option<(u32, u8)>,
 }
 
 #[derive(Deserialize)]
@@ -24,9 +28,14 @@ fn catalog() -> &'static TalentTreeCatalog {
         let catalog: TalentTreeCatalog =
             serde_json::from_str(include_str!("../data/wotlk-talent-trees.json"))
                 .expect("generated WotLK talent tree catalog");
-        assert_eq!(catalog.format_version, 1);
+        assert_eq!(catalog.format_version, 2);
         catalog
     })
+}
+
+/// Reviewed class talent definitions derived from stock build 12340 DBC.
+pub fn reviewed_talents() -> &'static BTreeMap<u32, TalentLocation> {
+    &catalog().talents
 }
 
 /// Resolve the active talent tree only when every selected talent has reviewed metadata
@@ -44,7 +53,8 @@ pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
             return None;
         }
         let location = definitions.get(&talent.talent_id)?;
-        if location.class_id != class_id || location.tree >= 3 || talent.rank >= 5 {
+        if location.class_id != class_id || location.tree >= 3 || talent.rank >= location.max_points
+        {
             return None;
         }
         points[location.tree as usize] += u32::from(talent.rank) + 1;
@@ -80,7 +90,7 @@ mod tests {
                 &[
                     TalentRank {
                         talent_id: 74,
-                        rank: 2,
+                        rank: 1,
                     },
                     TalentRank {
                         talent_id: 27,

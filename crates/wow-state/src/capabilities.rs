@@ -9,6 +9,13 @@ pub struct TalentRank {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TalentObservationProvenance {
+    pub character: EntityId,
+    pub world_entry_revision: wow_domain::StateRevision,
+    pub observation_revision: wow_domain::StateRevision,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuneState {
     pub rune_type: u8,
     pub ready: bool,
@@ -19,6 +26,10 @@ pub struct CapabilityState {
     pub class_id: Option<u8>,
     pub talent_group_count: Option<u8>,
     pub active_talent_group: Option<u8>,
+    #[serde(default)]
+    pub unspent_talent_points: Option<u32>,
+    #[serde(default)]
+    pub talent_observation: Option<TalentObservationProvenance>,
     pub active_talents: Vec<TalentRank>,
     /// Active GlyphProperties.dbc IDs for the current talent group. `None` means unknown.
     #[serde(default)]

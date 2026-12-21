@@ -398,7 +398,7 @@ impl ObjectObservationRuntime {
         }
 
         if opcode == SMSG_TALENTS_INFO
-            && let Some((group_count, active_group, talents, glyph_properties)) =
+            && let Some((group_count, active_group, talents, glyph_properties, unspent_points)) =
                 parse_player_talents_info(body)
         {
             observations.push(ProtocolObservation::PlayerTalents {
@@ -406,6 +406,7 @@ impl ObjectObservationRuntime {
                 active_group,
                 talents,
                 glyph_properties,
+                unspent_points,
             });
         }
         let mut current = BTreeMap::new();
@@ -1277,13 +1278,19 @@ fn parse_world_position(body: &[u8]) -> Option<WorldPosition> {
 /// specialization state cannot remain active.
 fn parse_player_talents_info(
     body: &[u8],
-) -> Option<(Option<u8>, Option<u8>, Vec<TalentRank>, Option<Vec<u16>>)> {
+) -> Option<(
+    Option<u8>,
+    Option<u8>,
+    Vec<TalentRank>,
+    Option<Vec<u16>>,
+    Option<u32>,
+)> {
     if body.first().copied()? != 0 {
         return None;
     }
-    let invalid = || Some((None, None, Vec::new(), None));
+    let invalid = || Some((None, None, Vec::new(), None, None));
     let mut reader = TalentPacketReader::new(&body[1..]);
-    let Some(_unspent_points) = reader.u32() else {
+    let Some(unspent_points) = reader.u32() else {
         return invalid();
     };
     let Some(group_count) = reader.u8() else {
@@ -1342,6 +1349,7 @@ fn parse_player_talents_info(
         Some(active_group),
         active_talents.unwrap_or_default(),
         active_glyphs,
+        Some(unspent_points),
     ))
 }
 
@@ -2158,7 +2166,8 @@ mod tests {
 
     #[test]
     fn parses_active_talent_group_from_single_and_dual_spec_packets() {
-        let single = player_talents_packet(0, &[talent_group(&[(74, 2)], &[123, 456])]);
+        let mut single = player_talents_packet(0, &[talent_group(&[(74, 2)], &[123, 456])]);
+        single[1..5].copy_from_slice(&12u32.to_le_bytes());
         assert_eq!(
             parse_player_talents_info(&single),
             Some((
@@ -2168,7 +2177,8 @@ mod tests {
                     talent_id: 74,
                     rank: 2,
                 }],
-                Some(vec![123, 456])
+                Some(vec![123, 456]),
+                Some(12)
             ))
         );
 
@@ -2195,7 +2205,8 @@ mod tests {
                     talent_id: 74,
                     rank: 1,
                 }],
-                Some(Vec::new())
+                Some(Vec::new()),
+                Some(0)
             ))
         );
         assert_eq!(
@@ -2213,7 +2224,8 @@ mod tests {
                         rank: 0,
                     }
                 ],
-                Some(vec![7])
+                Some(vec![7]),
+                Some(0)
             ))
         );
     }
@@ -2222,21 +2234,21 @@ mod tests {
     fn truncated_or_invalid_player_talents_are_reported_as_unknown() {
         assert_eq!(
             parse_player_talents_info(&[0]),
-            Some((None, None, Vec::new(), None))
+            Some((None, None, Vec::new(), None, None))
         );
         assert_eq!(
             parse_player_talents_info(&player_talents_packet(0, &[vec![1, 74, 0]])),
-            Some((None, None, Vec::new(), None))
+            Some((None, None, Vec::new(), None, None))
         );
         let mut invalid_active = player_talents_packet(2, &[talent_group(&[], &[])]);
         assert_eq!(
             parse_player_talents_info(&invalid_active),
-            Some((None, None, Vec::new(), None))
+            Some((None, None, Vec::new(), None, None))
         );
         invalid_active = player_talents_packet(0, &[talent_group(&[(0, 0)], &[])]);
         assert_eq!(
             parse_player_talents_info(&invalid_active),
-            Some((None, None, Vec::new(), None))
+            Some((None, None, Vec::new(), None, None))
         );
         assert_eq!(parse_player_talents_info(&[1, 0, 0, 0, 0]), None);
     }

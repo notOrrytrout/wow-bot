@@ -173,6 +173,7 @@ fn factions_and_talents_preserve_reviewed_mappings() {
         let mut talent = vec![0; 23];
         talent[0] = 100 + page as u32;
         talent[1] = tab;
+        talent[4] = 900 + page as u32;
         talents.push(talent);
     }
     fixture.dbc("TalentTab", 23, &tabs, b"\0");
@@ -180,7 +181,10 @@ fn factions_and_talents_preserve_reviewed_mappings() {
     fixture.command("talent-tree-metadata", &["", "--output", "talents.json"]);
     let mapped = json_from(&fixture.0.join("talents.json")).unwrap();
     assert_eq!(mapped["talents"].as_object().unwrap().len(), 30);
-    assert_eq!(mapped["talents"]["129"], json!({"class_id":11,"tree":2}));
+    assert_eq!(
+        mapped["talents"]["129"],
+        json!({"class_id":11,"tree":2,"tier":0,"column":0,"max_points":1,"prerequisite":null})
+    );
     tabs[0][22] = 1;
     fixture.dbc("TalentTab", 23, &tabs, b"\0");
     assert!(talent_tree_metadata(&fixture.0).is_err());

@@ -230,6 +230,8 @@ pub enum ProtocolObservation {
         class_id: u8,
     },
     PlayerTalents {
+        #[serde(default)]
+        unspent_points: Option<u32>,
         group_count: Option<u8>,
         active_group: Option<u8>,
         talents: Vec<crate::capabilities::TalentRank>,
