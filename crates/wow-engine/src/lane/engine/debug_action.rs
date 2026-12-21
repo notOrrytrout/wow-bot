@@ -97,14 +97,7 @@ impl LaneEngine {
     }
 
     fn debug_status(&self, id: u64, status: &str, reason: &str, terminal: bool) {
-        if let Some(sender) = &self.debug_receipts {
-            let _ = sender.try_send(wow_control_proto::DebugReceiptUpdate {
-                request_id: id,
-                status: status.into(),
-                reason: reason.into(),
-                terminal,
-            });
-        }
+        self.send_debug_receipt(id, status, reason, terminal, None);
         self.diagnostic(
             DiagnosticStream::Transition,
             "debug_action_status",
@@ -112,6 +105,25 @@ impl LaneEngine {
                 "request_id": id, "status": status, "reason": reason, "terminal": terminal,
             }),
         );
+    }
+
+    fn send_debug_receipt(
+        &self,
+        id: u64,
+        status: &str,
+        reason: &str,
+        terminal: bool,
+        vendor_quote: Option<wow_control_proto::DebugVendorQuote>,
+    ) {
+        if let Some(sender) = &self.debug_receipts {
+            let _ = sender.try_send(wow_control_proto::DebugReceiptUpdate {
+                request_id: id,
+                status: status.into(),
+                reason: reason.into(),
+                terminal,
+                vendor_quote,
+            });
+        }
     }
 
     pub(super) fn finish_debug_action(&mut self, status: &str, reason: &str) {
@@ -820,16 +832,25 @@ impl LaneEngine {
             {
                 let id = action.id;
                 self.pending_debug = None;
+                let cap = wow_control_proto::MAX_RECEIPT_VENDOR_OFFERS;
+                let quote = wow_control_proto::DebugVendorQuote {
+                    vendor: *vendor,
+                    offers: offers.iter().take(cap).cloned().collect(),
+                    offers_truncated: offers.len() > cap,
+                };
+                let status = "vendor_quote_observed";
+                let reason = "matching_current_vendor_list";
                 self.diagnostic(
                     DiagnosticStream::Transition,
                     "debug_action_status",
                     serde_json::json!({
-                        "request_id": id, "status": "vendor_quote_observed",
-                        "reason": "matching_current_vendor_list", "terminal": true,
-                        "vendor": vendor, "offers": offers.iter().take(64).collect::<Vec<_>>(),
-                        "offers_truncated": offers.len() > 64,
+                        "request_id": id, "status": status,
+                        "reason": reason, "terminal": true,
+                        "vendor": quote.vendor, "offers": quote.offers,
+                        "offers_truncated": quote.offers_truncated,
                     }),
                 );
+                self.send_debug_receipt(id, status, reason, true, Some(quote));
             } else if matches!(
                 observation,
                 ProtocolObservation::VendorClosed
@@ -1169,8 +1190,11 @@ mod tests {
     }
 
     #[test]
-    fn debug_vendor_list_requires_matching_fresh_quote_and_never_purchases() {
-        let (mut engine, mut output) = vendor_fixture();
+    fn vendor_quote_receipt_requires_matching_vendor_and_never_purchases() {
+        let (engine, mut output) = vendor_fixture();
+        let (tx, mut receipts) = mpsc::channel(8);
+        let mut engine = engine.with_debug_receipts(tx);
+        assert!(engine.diagnostics.is_none());
         engine.state.authoritative.inventory.vendor = None;
         let quote = DebugGameplayAction::VendorList {
             vendor: EntityId(2),
@@ -1198,6 +1222,16 @@ mod tests {
         });
         assert!(engine.pending_debug.is_none());
         assert!(output.try_recv().is_err());
+        let terminal = std::iter::from_fn(|| receipts.try_recv().ok())
+            .filter(|receipt| receipt.terminal)
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].request_id, 1);
+        assert_eq!(terminal[0].status, "vendor_quote_observed");
+        assert_eq!(
+            terminal[0].vendor_quote.as_ref().unwrap().vendor,
+            EntityId(2)
+        );
     }
 
     #[tokio::test]

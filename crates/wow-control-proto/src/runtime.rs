@@ -39,10 +39,21 @@ mod tests {
     }
 }
 
+pub const MAX_RECEIPT_VENDOR_OFFERS: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DebugVendorQuote {
+    pub vendor: wow_domain::EntityId,
+    pub offers: Vec<wow_state::inventory::VendorOffer>,
+    pub offers_truncated: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DebugReceiptUpdate {
     pub request_id: u64,
     pub status: String,
     pub reason: String,
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_quote: Option<DebugVendorQuote>,
 }

@@ -107,6 +107,7 @@ impl Receipts {
                     | "craft_finished_observed"
                     | "processing_finished_observed"
                     | "vendor_delta_observed"
+                    | "vendor_quote_observed"
                     | "enchant_finished_observed"
                     | "arrival_observed",
                     true,
@@ -128,6 +129,18 @@ impl Receipts {
             } else {
                 Value::Null
             };
+            if status == "vendor_quote_observed"
+                && terminal
+                && let Some(quote) = update
+                    .as_ref()
+                    .and_then(|update| update.vendor_quote.as_ref())
+            {
+                let cap = wow_control_proto::MAX_RECEIPT_VENDOR_OFFERS;
+                entry["vendor"] = json!(quote.vendor);
+                entry["offers"] = json!(quote.offers.iter().take(cap).collect::<Vec<_>>());
+                entry["offers_truncated"] =
+                    json!(quote.offers_truncated || quote.offers.len() > cap);
+            }
             if matches!(phase, "dispatched" | "confirmed") || status == "transport_accepted" {
                 entry["dispatch_outcome"] = json!(status);
             }
@@ -159,6 +172,49 @@ mod tests {
     use wow_domain::DebugGameplayAction;
 
     #[test]
+    fn vendor_quote_receipt_confirms_and_preserves_bounded_price_rows() {
+        use wow_domain::EntityId;
+        let receipts = Receipts::default();
+        let lane = LaneId(1);
+        let worker = WorkerGeneration(2);
+        let vendor = EntityId(836);
+        let request = DebugGameplayRequest {
+            request_id: 8,
+            expected_run_id: "test".into(),
+            expected_worker: worker,
+            expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+            action: DebugGameplayAction::VendorList { vendor },
+        };
+        receipts.queue(lane, &request).unwrap();
+        receipts.update(
+            lane,
+            worker,
+            DebugReceiptUpdate {
+                request_id: 8,
+                status: "vendor_quote_observed".into(),
+                reason: "matching_current_vendor_list".into(),
+                terminal: true,
+                vendor_quote: Some(wow_control_proto::DebugVendorQuote {
+                    vendor,
+                    offers: serde_json::from_value(Value::Array(vec![
+                        json!({"slot":10,"item":2127,"buy_count":1,"price_copper":57,"stock":null,"extended_cost":0});
+                        65
+                    ])).unwrap(),
+                    offers_truncated: false,
+                }),
+            },
+        );
+        let results = receipts.query(lane, Some(8), 1);
+        let quote = &results[0];
+        assert_eq!(quote["phase"], "confirmed");
+        assert_eq!(quote["completion_evidence"], "matching_current_vendor_list");
+        assert_eq!(quote["vendor"], json!(vendor));
+        assert_eq!(quote["offers"][0]["price_copper"], 57);
+        assert_eq!(quote["offers"].as_array().unwrap().len(), 64);
+        assert_eq!(quote["offers_truncated"], true);
+    }
+
+    #[test]
     fn deduplicates_and_ignores_an_earlier_worker_without_using_logs() {
         let receipts = Receipts::default();
         let lane = LaneId(1);
@@ -176,6 +232,7 @@ mod tests {
             status: "cast_finished_observed".into(),
             reason: "matching_spell_go_observed".into(),
             terminal: true,
+            vendor_quote: None,
         };
         receipts.update(lane, WorkerGeneration(1), update.clone());
         assert_eq!(receipts.query(lane, Some(7), 1)[0]["phase"], "queued");
