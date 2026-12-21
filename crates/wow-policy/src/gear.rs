@@ -110,8 +110,20 @@ pub fn item_score_with_spec(
     class: u8,
     spec_tree: Option<u8>,
 ) -> f32 {
-    let mut score = metadata.item_level as f32 * 0.35 + metadata.quality as f32 * 2.0;
-    score += metadata.armor as f32 * armor_weight(class, spec_tree, metadata.inventory_type);
+    let armor_score =
+        metadata.armor as f32 * armor_weight(class, spec_tree, metadata.inventory_type);
+    // For a warrior's plain gray/white armor, use the protection it
+    // actually provides rather than treating item level or color as a stat.
+    if class == 1
+        && metadata.item_class == 4
+        && metadata.quality <= 1
+        && metadata.armor > 0
+        && metadata.use_spell_id == 0
+        && metadata.stats.iter().all(|&(_, value)| value == 0)
+    {
+        return armor_score;
+    }
+    let mut score = metadata.item_level as f32 * 0.35 + metadata.quality as f32 * 2.0 + armor_score;
 
     for (stat_type, value) in &metadata.stats {
         score += *value as f32 * stat_weight(class, spec_tree, *stat_type);

@@ -4108,6 +4108,66 @@ mod tests {
     }
 
     #[test]
+    fn warrior_equips_higher_armor_bracers_despite_lower_quality_and_item_level() {
+        use wow_state::inventory::InventoryItemInstance;
+        let (mut state, _, _) = gear_vendor_state();
+        state.capabilities.class_id = Some(1);
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        state.inventory.equipped_items.insert(8, 2124);
+        state.inventory.item_metadata.insert(
+            2124,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Cracked Leather Bracers".into(),
+                item_class: 4,
+                subclass: 2,
+                inventory_type: 9,
+                item_level: 5,
+                quality: 1,
+                armor: 15,
+                required_level: 1,
+                ..Default::default()
+            },
+        );
+        state.inventory.instances.insert(
+            EntityId(44),
+            InventoryItemInstance {
+                item: 2651,
+                guid: EntityId(44),
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            2651,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Flimsy Chain Bracers".into(),
+                item_class: 4,
+                subclass: 3,
+                inventory_type: 9,
+                item_level: 4,
+                quality: 0,
+                armor: 25,
+                required_level: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            gear_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &BTreeMap::new(),
+                Instant::now()
+            ),
+            Some(MaintenanceDecision::EquipItem {
+                item: 2651,
+                item_guid: EntityId(44),
+                destination_slot: 8,
+                player: EntityId(7)
+            }),
+        );
+    }
+
+    #[test]
     fn vendor_gear_does_not_buy_a_weapon_before_training_or_buy_it_twice() {
         use wow_state::inventory::InventoryItemInstance;
 
