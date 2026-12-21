@@ -2166,6 +2166,19 @@ async fn configured_world(
                         tracing::warn!(account=%account_name, source="player", sequence=packet_sequence, session=movement_session_id, opcode=frame.opcode, mover=?decoded.map(|value| value.0), expected_mover=?player_guid, owner=?owner.mode, attended_control=?owner.attended_control, ownership_generation=owner.generation.get(), movement_epoch=owner.movement_epoch.get(), world_generation=movement_world_generation, reason="mover GUID is not the active player", "dropped player movement packet");
                     }
 
+                    if !suppress_client_movement_upstream && !explicit_player_intent
+                        && let Some((_, _, _, point, _)) = decoded
+                        && canonical_position.is_some_and(|position| position.point.distance(point) > 0.01)
+                    {
+                        let owner = *ownership_state.borrow();
+                        if owner.attended_control == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving {
+                            let _ = account.session_tx.send(SessionMessage::PlayerMovementContinued {
+                                at: now,
+                                generation: owner.generation,
+                            }).await;
+                        }
+                    }
+
                     if !suppress_client_movement_upstream && decoded.is_some() {
                         player_movement_stamp = Some(MovementStamp::new(
                             MovementVisualSource::Player,

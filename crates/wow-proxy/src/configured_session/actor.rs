@@ -34,6 +34,10 @@ pub enum SessionMessage {
         at: Instant,
         committed: tokio::sync::oneshot::Sender<()>,
     },
+    PlayerMovementContinued {
+        at: Instant,
+        generation: OwnershipGeneration,
+    },
     ChannelActivity {
         until: Instant,
     },
@@ -304,6 +308,24 @@ impl ConfiguredSessionActor {
                         "idle_resume_ms": self.state.player.idle_window.as_millis() as u64,
                     }),
                 );
+                false
+            }
+            SessionMessage::PlayerMovementContinued { at, generation } => {
+                let owner = self.state.ownership.snapshot();
+                // This is only a keepalive for a manual window already opened
+                // by explicit input. It never takes control from either owner.
+                if owner.generation == generation
+                    && owner.attended_control
+                        == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving
+                    && self.state.player.idle_resume_armed
+                    && self
+                        .state
+                        .player
+                        .last_movement
+                        .is_none_or(|last| at >= last)
+                {
+                    self.state.player.moved(at);
+                }
                 false
             }
             SessionMessage::ChannelActivity { until } => {
@@ -1084,9 +1106,43 @@ mod tests {
             Some(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
         ));
 
+        let owner = actor.state.ownership.snapshot();
+        let activity_at = moved_at + actor.state.player.idle_window / 2;
+        actor
+            .handle(SessionMessage::PlayerMovementContinued {
+                at: activity_at,
+                generation: OwnershipGeneration(owner.generation.get().saturating_add(1)),
+            })
+            .await;
+        assert_eq!(
+            actor.state.player.last_movement,
+            Some(moved_at),
+            "stale ownership cannot refresh control"
+        );
+        actor
+            .handle(SessionMessage::PlayerMovementContinued {
+                at: activity_at,
+                generation: owner.generation,
+            })
+            .await;
+        assert_eq!(
+            actor.state.ownership.snapshot(),
+            owner,
+            "continuing movement does not transfer ownership"
+        );
         actor
             .handle(SessionMessage::Tick(
                 moved_at + actor.state.player.idle_window,
+            ))
+            .await;
+        assert!(
+            supervisor_rx.try_recv().is_err(),
+            "the bot must not resume while manual movement is fresh"
+        );
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+        actor
+            .handle(SessionMessage::Tick(
+                activity_at + actor.state.player.idle_window,
             ))
             .await;
 
