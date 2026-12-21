@@ -17,6 +17,7 @@ use wow_infra::{
 mod action_preview;
 mod capture_benchmark;
 mod capture_report;
+mod combat_diagnostics;
 mod connection;
 mod diagnosis;
 mod events;
@@ -61,7 +62,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("world", "state nearby"),
     (
         "character",
-        "status position inventory equipment spells talents skills professions buffs cooldowns",
+        "status position inventory equipment spells talents skills professions buffs cooldowns progression",
     ),
     (
         "quest",
@@ -72,7 +73,15 @@ const GROUPS: &[(&str, &str)] = &[
     ("craft", "recipes"),
     ("mission", "current history explain cancel"),
     ("decision", "current history rejected explain"),
-    ("combat", "status history encounter attackers pet"),
+    (
+        "combat",
+        "status history encounter attackers pet rotation candidates rejected resources cooldowns explain",
+    ),
+    (
+        "talents",
+        "status build available next explain history validate",
+    ),
+    ("training", "missing affordable history"),
     (
         "survival",
         "status threats explain escape-routes flee recovery pet decisions",
@@ -441,6 +450,18 @@ fn schemas(selector: Option<&str>) -> Result<Value> {
         "debug.action_preview" => return Ok(action_preview::schema(false)),
         "debug.action_run" => return Ok(action_preview::schema(true)),
         "debug.action_submit" => return Ok(live_action::schema()),
+        "combat.rotation" | "combat.explain" | "combat.candidates" | "combat.rejected"
+        | "combat.resources" | "combat.cooldowns" => &[
+            "format_version",
+            "lane",
+            "run_id",
+            "unix_ms",
+            "age_ms",
+            "stale",
+            "offline",
+            "evidence",
+            "data",
+        ][..],
         "bot.snapshot" => &[
             "format_version",
             "lane",
@@ -1026,14 +1047,17 @@ fn execute(m: &ArgMatches) -> Result<()> {
     };
     let equipment = (group == "equipment" && op != "history")
         .then(|| equipment_view(&snap["equipment_policy"], op, evidence_id));
-    if let Some(data) = equipment.or_else(|| restoration_snapshot_view(&snap, group, op)) {
+    if let Some(data) = equipment
+        .or_else(|| restoration_snapshot_view(&snap, group, op))
+        .or_else(|| combat_diagnostics::view(&snap, group, op))
+    {
         anyhow::ensure!(!snap.is_null(), "snapshot_unavailable");
         return emit(
             m,
             &json!({
                 "lane":lane,"run_id":snap["run_id"],"unix_ms":snap["unix_ms"],
                 "age_ms":snap["age_ms"],"stale":snap["stale"],"offline":snap["offline"],
-                "evidence":if data.is_null() {"not_recorded"} else {"recorded"},
+                "evidence":if combat_diagnostics::has_evidence(&data) {"recorded"} else {"not_recorded"},
                 "data":data,
             }),
         );
@@ -1237,6 +1261,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     ("survival", "decisions") => events::survival_decision_record(v),
                     ("death", "history") => t.starts_with("death_"),
                     ("combat", "history") => t.contains("combat") || t.contains("action"),
+                    ("talents", "history") => t.starts_with("talent_"),
+                    ("training", "history") => {
+                        t.starts_with("trainer_") || t.starts_with("training_")
+                    }
                     _ => true,
                 }
         });

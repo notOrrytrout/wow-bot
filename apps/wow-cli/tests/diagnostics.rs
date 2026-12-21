@@ -2276,3 +2276,67 @@ fn capture_cli_uses_the_private_operator_socket_for_each_operation() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn combat_diagnostics_distinguish_retained_unknown_from_rejection() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+    let fixture = Fixture::new();
+    let path = diagnostic_snapshot_path(&fixture.0.join("logs"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        json!({
+            "format_version":1, "lane":7, "run_id":"combat-fixture", "unix_ms":1,
+            "character":{"class_id":1,"power":[200,1000]},
+            "combat":{"rotation":{"selected":{"spell":284,"rank":2},
+                "decision_reason":"priority_selected","candidates":[
+                {"spell":78,"status":"rejected","reason":"ability_requires_weapon"},
+                {"spell":100,"status":"unknown"}
+            ]},"pending_action":{"spell":78,"status":"dispatched"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args = ["combat", "rejected", "--lane", "7", "--offline"];
+    let report = success(fixture.cli().args(args).arg("--json").output().unwrap());
+    assert_eq!(report["evidence"], "recorded");
+    assert_eq!(report["stale"], true);
+    assert_eq!(
+        report["data"],
+        json!([
+            {"spell":78,"status":"rejected","reason":"ability_requires_weapon"}
+        ])
+    );
+    let readable = fixture.cli().args(args).output().unwrap();
+    assert!(String::from_utf8_lossy(&readable.stdout).contains("\n  \"data\""));
+    let report = success(
+        fixture
+            .cli()
+            .args(["combat", "explain", "--lane", "7", "--offline", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["data"]["pending_action"]["status"], "dispatched");
+    assert_eq!(report["data"]["rotation"]["selected"]["rank"], 2);
+    assert_eq!(
+        report["data"]["rotation"]["decision_reason"],
+        "priority_selected"
+    );
+    assert!(report["data"]["last_confirmed_result"].is_null());
+    let wrong_lane = fixture
+        .cli()
+        .args(["combat", "explain", "--lane", "8", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(!wrong_lane.status.success());
+    assert!(String::from_utf8_lossy(&wrong_lane.stderr).contains("snapshot_unavailable"));
+
+    fs::write(
+        &path,
+        json!({"format_version":1,"lane":7,"run_id":"combat-fixture","unix_ms":1}).to_string(),
+    )
+    .unwrap();
+    let legacy = success(fixture.cli().args(args).arg("--json").output().unwrap());
+    assert_eq!(legacy["evidence"], "not_recorded");
+    assert!(legacy["data"].is_null());
+}
