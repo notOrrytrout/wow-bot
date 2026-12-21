@@ -459,3 +459,23 @@ are grouped by observed work ID (or movement ID), purpose, and classification.
 The keys in `after_minus_before` and `normalized_after_minus_before` are
 JSON pointers. A missing operand gives null. Compare similar workloads
 before attributing a change to code.
+
+### Survival and recovery
+
+```sh
+wowctl --lane 4 survival explain --json
+wowctl --lane 4 survival threats --json
+wowctl --lane 4 survival flee --json
+wowctl --lane 4 survival recovery --json
+wowctl --lane 4 survival pet --json
+wowctl --lane 4 survival decisions --limit 50 --json
+```
+
+For saved evidence, use `--offline --run RUN_ID` with the matching data
+directory. The assessment age is the age of the worker's policy evaluation
+when the snapshot was taken, not the age of the underlying entity positions.
+The candidate routes are not proof that a route is currently safe.
+`survival decisions` projects retained survival reassessments, recovery
+dispatches and selected escape/death records; a dispatch is not an outcome.
+Historical feature classifications are in
+[the historical commit audit](HISTORICAL_FEATURE_COMMIT_AUDIT.md).

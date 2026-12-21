@@ -52,7 +52,10 @@ const GROUPS: &[(&str, &str)] = &[
     ("mission", "current history explain cancel"),
     ("decision", "current history rejected explain"),
     ("combat", "status history encounter attackers pet"),
-    ("survival", "status threats explain escape-routes"),
+    (
+        "survival",
+        "status threats explain escape-routes flee recovery pet decisions",
+    ),
     ("death", "status history corpse"),
     ("config", "effective validate diff"),
     ("replay", "run compare verify"),
@@ -757,6 +760,14 @@ fn execute(m: &ArgMatches) -> Result<()> {
             }),
         );
     }
+    if group == "survival"
+        && matches!(
+            op,
+            "status" | "threats" | "explain" | "escape-routes" | "flee" | "recovery" | "pet"
+        )
+    {
+        return emit(m, &events::survival_view(&snap, op, lane, run, offline));
+    }
     let view = match (group, op) {
         ("bot", "snapshot") => Some(""),
         ("bot", "status") => Some(""),
@@ -770,10 +781,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
         ("mission", "current") => Some("mission"),
         ("decision", "current") => Some("decision"),
         ("combat", "status") => Some("combat"),
-        ("combat", "encounter") | ("survival", "status" | "explain") => Some("survival"),
-        ("combat", "attackers") | ("survival", "threats") => Some("survival.attackers"),
+        ("combat", "encounter") => Some("survival"),
+        ("combat", "attackers") => Some("survival.attackers"),
         ("combat", "pet") => Some("combat.pet"),
-        ("survival", "escape-routes") => Some("survival.escape_routes"),
         ("death", "status") => Some("death"),
         ("death", "corpse") => Some("death.corpse"),
         ("quest", "available") => Some("quest.available"),
@@ -936,6 +946,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     }
                     ("mission", "history") => t.contains("mission") || t.contains("scheduler"),
                     ("decision", "history") => stream == "transitions",
+                    ("survival", "decisions") => events::survival_decision_record(v),
                     ("death", "history") => t.starts_with("death_"),
                     ("combat", "history") => t.contains("combat") || t.contains("action"),
                     _ => true,
@@ -1076,6 +1087,18 @@ fn execute(m: &ArgMatches) -> Result<()> {
                                 selected_run.as_deref(),
                                 quality,
                             ),
+                        );
+                    }
+                    ("survival", "decisions") => {
+                        let data = rows
+                            .iter()
+                            .map(events::project_survival_decision)
+                            .collect::<Vec<_>>();
+                        return emit(
+                            m,
+                            &json!({"lane":lane,"run_id":selected_run,"scope":"retained_survival_decision_evidence",
+                            "data":data,"evidence":if data.is_empty() {"not_observed"} else {"recorded"},
+                            "safety_conclusion":Value::Null,"quality":quality}),
                         );
                     }
                     ("why", _) | (_, "explain") => {

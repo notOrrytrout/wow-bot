@@ -1731,3 +1731,84 @@ fn diagnosis_reports_only_retained_authoritative_milestone_ages() {
         })
     );
 }
+
+#[test]
+fn survival_views_keep_missing_evidence_distinct_and_decisions_scoped() {
+    use wow_infra::logging::structured::diagnostic_snapshot_path;
+    let fixture = Fixture::new();
+    let logs = fixture.0.join("logs");
+    let snap = diagnostic_snapshot_path(&logs, LaneId(7));
+    let transitions = diagnostic_path(&logs, DiagnosticStream::Transition, LaneId(7));
+    fs::create_dir_all(snap.parent().unwrap()).unwrap();
+    let read = |view: &str| {
+        success(
+            fixture
+                .cli()
+                .args([
+                    "survival",
+                    view,
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--run",
+                    "fixture",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(read("status")["evidence"], "not_recorded");
+    fs::write(
+        &snap,
+        json!({"lane":7,"run_id":"fixture","format_version":1,"unix_ms":1,
+        "survival":{"band":"","decision":"","reason":"","attackers":[],"escape_routes":[]},
+        "combat":{"pet":{"guid":null,"active":null}}})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(read("threats")["data"].is_null());
+    assert_eq!(read("pet")["evidence"], "not_recorded");
+    fs::write(
+        &snap,
+        json!({"lane":7,"run_id":"fixture","format_version":1,"unix_ms":1,
+        "survival":{"band":"weak","decision":"flee","reason":"outnumbered","attackers":[{"id":5}],
+            "escape_routes":[{"x":1}],"player_recovery":{"active":false}},
+        "combat":{"pet":{"active":false}},"death":{"phase":"alive"}})
+        .to_string(),
+    )
+    .unwrap();
+    let flee = read("flee");
+    assert_eq!(flee["data"]["decision"], "flee");
+    assert_eq!(
+        flee["data"]["candidate_routes"].as_array().unwrap().len(),
+        1
+    );
+    assert!(flee["safety_conclusion"].is_null());
+    assert_eq!(read("pet")["data"]["active"], false);
+    assert_eq!(read("recovery")["data"]["living"]["active"], false);
+
+    let row = |seq, origin| {
+        json!({"lane":7,"run_id":"fixture","format_version":1,
+        "unix_ms":seq,"sequence":seq,"record_type":"action_decision",
+        "origin":origin,"result":"Sent","other":"private"})
+    };
+    let reassessment = json!({"lane":7,"run_id":"fixture","format_version":1,
+        "unix_ms":3,"sequence":3,"record_type":"combat_survival_decision",
+        "mode":"flee","reason":"outnumbered","player":5,"companions":0,"other":"private"});
+    fs::write(
+        &transitions,
+        format!(
+            "{}\n{}\n{reassessment}\n",
+            row(1, "Recovery"),
+            row(2, "SystemPolicy")
+        ),
+    )
+    .unwrap();
+    let evidence = read("decisions");
+    assert_eq!(evidence["data"].as_array().unwrap().len(), 2);
+    assert_eq!(evidence["data"][0]["dispatch_result"], "Sent");
+    assert_eq!(evidence["data"][1]["assessment"]["direct_attackers"], 5);
+    assert_eq!(evidence["data"][1]["assessment"]["reason"], "outnumbered");
+    assert!(!evidence.to_string().contains("private"));
+}

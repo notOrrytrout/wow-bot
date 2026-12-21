@@ -533,6 +533,111 @@ pub fn operational_evidence(
         "evidence":if observed {"recorded"} else {"not_observed"},"data":data,"quality":quality})
 }
 
+pub fn survival_view(snap: &Value, op: &str, lane: u64, run: Option<&str>, offline: bool) -> Value {
+    let assessment = &snap["survival"];
+    let assessed = ["band", "decision", "reason"].iter().all(|key| {
+        assessment[*key]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    });
+    let routes = assessment["escape_routes"]
+        .as_array()
+        .filter(|v| assessed || !v.is_empty())
+        .map(|v| v.iter().take(32).cloned().collect::<Vec<_>>());
+    let threats = assessment["attackers"]
+        .as_array()
+        .filter(|v| assessed || !v.is_empty())
+        .map(|v| v.iter().take(64).cloned().collect::<Vec<_>>());
+    let data = match op {
+        "threats" => json!(threats),
+        "escape-routes" => json!(routes),
+        "flee" if assessed || routes.is_some() => json!({
+            "mode":assessment["mode"],"decision":assessment["decision"],
+            "reason":assessment["reason"],"candidate_routes":routes,
+        }),
+        "recovery" => {
+            let living = assessment["player_recovery"].as_object();
+            let death = snap["death"].as_object();
+            if living.is_some() || death.is_some() {
+                json!({"living":living,"death":death})
+            } else {
+                Value::Null
+            }
+        }
+        "pet" => {
+            let pet = &snap["combat"]["pet"];
+            if pet["active"].is_boolean() || pet["guid"].as_u64().is_some_and(|id| id > 0) {
+                json!({"active":pet["active"],"guid":pet["guid"],"attackers":pet["attackers"]})
+            } else {
+                Value::Null
+            }
+        }
+        "status" | "explain" if assessed => {
+            let mut view = assessment.clone();
+            view["attackers"] = json!(threats);
+            view["escape_routes"] = json!(routes);
+            if let Some(exits) = assessment["failed_escape_exits"].as_array() {
+                view["failed_escape_exits"] = json!(exits.iter().take(32).collect::<Vec<_>>());
+            }
+            view
+        }
+        _ => Value::Null,
+    };
+    json!({"lane":lane,"run_id":snap["run_id"].as_str().or(run),"unix_ms":snap["unix_ms"],
+        "offline":offline,"stale":snap["stale"],"evidence":if data.is_null() {"not_recorded"} else {"recorded"},
+        "scope":"last_worker_snapshot","safety_conclusion":Value::Null,
+        "assessment_age_ms":assessment["assessment_age_ms"].as_u64(),
+        "assessment_age_scope":"worker_policy_evaluation_not_entity_age",
+        "truncated":assessment["attackers"].as_array().is_some_and(|a| a.len() > 64)
+            || assessment["escape_routes"].as_array().is_some_and(|a| a.len() > 32)
+            || assessment["failed_escape_exits"].as_array().is_some_and(|a| a.len() > 32),
+        "data":data})
+}
+
+pub fn survival_decision_record(row: &Value) -> bool {
+    let event = row["record_type"].as_str().unwrap_or_default();
+    (row["stream"] == "transitions"
+        && ((event == "action_decision" && row["origin"] == "Recovery")
+            || matches!(
+                event,
+                "death_transition"
+                    | "death_release"
+                    | "death_reclaim"
+                    | "death_retry_closer"
+                    | "death_self_resurrection_requested"
+                    | "combat_survival_decision"
+                    | "combat_escape_redirect"
+            )))
+        || (row["stream"] == "navigation"
+            && (event == "death_route"
+                || matches!(
+                    row["reason"].as_str(),
+                    Some(
+                        "escape_route_latest_threat_exposure"
+                            | "escape_route_threat_exposure"
+                            | "escape_step_threat_exposure"
+                    )
+                )))
+}
+
+pub fn project_survival_decision(row: &Value) -> Value {
+    json!({"type":row["record_type"],"unix_ms":row["unix_ms"],"sequence":row["sequence"],
+    "action_id":row["action_id"].as_u64(),"movement_id":row["movement_id"].as_u64(),
+    "dispatch_result":row["result"].as_str().filter(|s| matches!(*s,"Sent" | "Rejected"
+        | "DeferredMovement" | "DeferredSpatial" | "DeferredDismount" | "TransportClosed")),
+    "reason_code":row["reason"].as_str().and_then(navigation_reason_code),
+    "assessment":matches!(row["record_type"].as_str(), Some("combat_survival_decision" | "combat_escape_redirect")).then(|| {
+        let mode = row["mode"].as_str().filter(|v| matches!(*v,
+            "flee" | "continue" | "recover" | "hold" | "defend_no_exit" | "defend_escape_cooldown"));
+        let reason = row["reason"].as_str().filter(|v| matches!(*v,
+            "no_attackers" | "missing_position" | "post_resurrection" | "outnumbered" |
+            "critical_health" | "solo_ranged_pack" | "defend_companion" | "encounter_power" |
+            "resource_pressure" | "defend" | "group_pressure"));
+        json!({"mode":mode,"reason":reason,"direct_attackers":row["player"].as_u64(),
+            "companion_attackers":row["companions"].as_u64()})
+    })})
+}
+
 pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Value {
     use wow_infra::logging::structured::{MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED};
 
