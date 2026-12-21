@@ -677,6 +677,7 @@ pub struct LaneEngine {
     empty_quest_hub_goal: Option<WorldPosition>,
     empty_quest_hub_pull_until: Option<Instant>,
     last_empty_quest_hub_end: Option<Instant>,
+    empty_quest_checked_hubs: Vec<WorldPosition>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -820,6 +821,7 @@ impl LaneEngine {
             empty_quest_hub_goal: None,
             empty_quest_hub_pull_until: None,
             last_empty_quest_hub_end: None,
+            empty_quest_checked_hubs: Vec::new(),
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -7947,6 +7949,13 @@ impl LaneEngine {
                 !self
                     .quest_start_search_attempts
                     .contains(&quest_start_search_point_key(player.map, start.location))
+                    && (!active_quests.is_empty()
+                        || !self.empty_quest_checked_hubs.iter().any(|hub| {
+                            let radius = wow_policy::questing::static_hints::QUEST_HUB_RADIUS_YARDS;
+                            hub.map == player.map
+                                && hub.point.distance(player.point) > radius
+                                && hub.point.distance(start.location) <= radius
+                        }))
                     && !self.giver_retry_after.iter().any(|(giver, (_, until))| {
                         *until > now
                             && self.state.authoritative.entities.0.get(giver).is_some_and(
@@ -8060,6 +8069,21 @@ impl LaneEngine {
         self.quest_start_search_attempts
             .insert(quest_start_search_point_key(goal.map, goal.point));
         self.last_empty_quest_hub_end = Some(Instant::now());
+        if !self.empty_quest_hub_was_checked(goal.map, goal.point) {
+            const MAX_CHECKED_HUBS: usize = 16;
+            if self.empty_quest_checked_hubs.len() == MAX_CHECKED_HUBS {
+                self.empty_quest_checked_hubs.remove(0);
+            }
+            self.empty_quest_checked_hubs.push(goal);
+        }
+    }
+
+    fn empty_quest_hub_was_checked(&self, map: u32, point: Vec3) -> bool {
+        self.empty_quest_checked_hubs.iter().any(|hub| {
+            hub.map == map
+                && hub.point.distance(point)
+                    <= wow_policy::questing::static_hints::QUEST_HUB_RADIUS_YARDS
+        })
     }
 
     fn try_empty_quest_hub(&mut self, now: Instant) -> bool {
@@ -8086,6 +8110,7 @@ impl LaneEngine {
             let hint = wow_policy::questing::static_hints::nearby_quest_hub(
                 player.map, player.point, state.capabilities.class_id, |hint| {
                     !state.quests.completed.contains(&hint.quest_id)
+                        && !self.empty_quest_hub_was_checked(player.map, hint.location)
                         && !self.quest_start_search_attempts.contains(&quest_start_search_point_key(player.map, hint.location))
                 })?;
             tracing::info!(lane=?self.state.lane, giver=?hint.giver_name, distance=hint.distance, "empty quest journal selected a mapped quest hub");
@@ -11626,6 +11651,7 @@ impl LaneEngine {
         self.empty_quest_hub_goal = None;
         self.empty_quest_hub_pull_until = None;
         self.last_empty_quest_hub_end = None;
+        self.empty_quest_checked_hubs.clear();
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
@@ -15517,6 +15543,9 @@ mod tests {
         assert_eq!(movement.purpose, MovementPurpose::EmptyQuestHub);
         engine.record_search_arrival(&movement);
         assert_eq!(engine.empty_quest_hub_goal, None);
+        assert!(engine.empty_quest_hub_was_checked(9999, Vec3::new(120., 0., 0.)));
+        assert!(!engine.empty_quest_hub_was_checked(9999, Vec3::new(200., 0., 0.)));
+        assert!(!engine.empty_quest_hub_was_checked(0, hub.point));
         assert!(
             engine
                 .quest_start_search_attempts

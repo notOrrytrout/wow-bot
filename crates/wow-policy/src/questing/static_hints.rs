@@ -45,6 +45,8 @@ pub fn nearby_quest_starts(
     embedded_azerothcore_catalog().nearby_quest_starts(map, from, class_id, max_distance)
 }
 
+pub const QUEST_HUB_RADIUS_YARDS: f32 = 75.;
+
 /// A local quest hub is a cluster of separate creature quest starters, not
 /// several offers on one NPC. These are travel hints, never assumed offers.
 pub fn nearby_quest_hub(
@@ -53,20 +55,19 @@ pub fn nearby_quest_hub(
     class_id: Option<u8>,
     eligible: impl Fn(&QuestStartLocation) -> bool,
 ) -> Option<QuestStartLocation> {
-    const HUB_RADIUS: f32 = 75.;
     const HUB_SEARCH_LIMIT: f32 = 800.;
     let hints = nearby_quest_starts(map, from, class_id, HUB_SEARCH_LIMIT);
     hints
         .iter()
         .find(|hint| {
             hint.giver_kind == KnowledgeEntityKind::Creature
-                && hint.distance > HUB_RADIUS
+                && hint.distance > QUEST_HUB_RADIUS_YARDS
                 && eligible(hint)
                 && hints
                     .iter()
                     .filter(|other| {
                         other.giver_kind == KnowledgeEntityKind::Creature
-                            && hint.location.distance(other.location) <= HUB_RADIUS
+                            && hint.location.distance(other.location) <= QUEST_HUB_RADIUS_YARDS
                     })
                     .map(|other| other.giver_entry_id)
                     .collect::<std::collections::BTreeSet<_>>()
