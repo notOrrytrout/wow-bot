@@ -1,4 +1,4 @@
-//! Observer only. Existing retries and action validation still own policy.
+//! Bounded progress notices; callers retain ownership of recovery policy.
 use super::*;
 use serde_json::{Value, json};
 
@@ -36,6 +36,7 @@ pub(super) enum Activity {
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
     Unconfirmed,
+    Answered,
     Confirmed,
 }
 
@@ -51,6 +52,12 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct ProgressWatchdog(Vec<Entry>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    DeferGiver { attempts: u8 },
+    SuppressLoot { attempts: u8 },
+}
+
 struct Notice {
     activity: Activity,
     key: ProgressKey,
@@ -63,6 +70,21 @@ struct Notice {
 }
 
 impl Notice {
+    fn recovery(&self) -> Option<Recovery> {
+        if !self.repeated_failure {
+            return None;
+        }
+        match self.activity {
+            Activity::QuestInteraction => Some(Recovery::DeferGiver {
+                attempts: self.attempts,
+            }),
+            Activity::Loot => Some(Recovery::SuppressLoot {
+                attempts: self.attempts,
+            }),
+            Activity::Movement | Activity::Facing => None,
+        }
+    }
+
     fn fields(&self) -> Value {
         let activity = match self.activity {
             Activity::QuestInteraction => "quest_interaction",
@@ -128,6 +150,11 @@ impl ProgressWatchdog {
                 entry.failures = entry.failures.saturating_add(1);
                 (entry.failures, first, entry.failures == FAILURES)
             }
+            Outcome::Answered => {
+                entry.failures = 0;
+                entry.first_failure = None;
+                return None;
+            }
             Outcome::Confirmed => {
                 entry.last_confirmed = Some(now);
                 let attempts = std::mem::take(&mut entry.failures);
@@ -162,17 +189,32 @@ impl LaneEngine {
         key: impl Into<ProgressKey>,
         outcome: Outcome,
     ) {
-        if self.diagnostics.is_some()
-            && let Some(notice) =
-                self.progress_watchdog
-                    .note(activity, key.into(), outcome, Instant::now())
-        {
+        self.observe_progress(activity, key, outcome);
+    }
+
+    pub(super) fn observe_progress(
+        &mut self,
+        activity: Activity,
+        key: impl Into<ProgressKey>,
+        outcome: Outcome,
+    ) -> Option<Recovery> {
+        // Movement/facing remain diagnostic-only. Quest and loot recovery cannot
+        // depend on the observer being enabled or on a log write succeeding.
+        if self.diagnostics.is_none() && matches!(activity, Activity::Movement | Activity::Facing) {
+            return None;
+        }
+        let notice = self
+            .progress_watchdog
+            .note(activity, key.into(), outcome, Instant::now())?;
+        let recovery = notice.recovery();
+        if self.diagnostics.is_some() {
             self.diagnostic(
                 DiagnosticStream::Transition,
                 "progress_watchdog",
                 notice.fields(),
             );
         }
+        recovery
     }
 
     pub(super) fn watch_route_progress(&mut self, movement: &PendingMovement, outcome: Outcome) {

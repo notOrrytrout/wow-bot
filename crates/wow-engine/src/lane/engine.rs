@@ -352,6 +352,8 @@ const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
 const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
 const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
+const QUEST_DEFINITION_ATTEMPTS: u8 = 3;
+const QUEST_GIVER_FALLBACK_INTERVAL: Duration = Duration::from_secs(10);
 const QUEST_SEARCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
 const OPPORTUNISTIC_TURN_IN_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -588,6 +590,21 @@ fn inventory_increases(
         .collect()
 }
 
+// One recent, server-confirmed reward can label a subsequent observed offer
+// from the same NPC. This is evidence of sequence, not a quest-chain edge.
+struct PostRewardOffer {
+    giver: EntityId,
+    rewarded_quest: u32,
+    rewarded_at: Instant,
+    offered_quest: Option<u32>,
+}
+
+impl PostRewardOffer {
+    fn current(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.rewarded_at) <= Duration::from_secs(10)
+    }
+}
+
 pub struct LaneEngine {
     pub state: LaneState,
     rx: mpsc::Receiver<LaneMessage>,
@@ -599,6 +616,10 @@ pub struct LaneEngine {
     last_quest_step: Option<Instant>,
     pending_accept: Option<(u32, EntityId, Instant)>,
     follow_up: Option<(EntityId, Instant)>,
+    post_reward_offer: Option<PostRewardOffer>,
+    acceptance_trace: Option<(ActionId, u32, EntityId, Instant)>,
+    quest_definition_retry: BTreeMap<u32, (u8, Instant)>,
+    last_quest_giver_fallback: Option<Instant>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -728,6 +749,10 @@ impl LaneEngine {
             last_quest_step: None,
             pending_accept: None,
             follow_up: None,
+            post_reward_offer: None,
+            acceptance_trace: None,
+            quest_definition_retry: BTreeMap::new(),
+            last_quest_giver_fallback: None,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -1110,7 +1135,24 @@ impl LaneEngine {
             "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
         })).collect::<Vec<_>>();
         let search = self.search_diagnostics();
-        let blockers = Self::search_blockers(&search);
+        let mut blockers = Self::search_blockers(&search);
+        if let Some(items) = blockers.as_array_mut() {
+            for (&quest, &(attempts, until)) in
+                self.quest_definition_retry.iter().take(COLLECTION_LIMIT)
+            {
+                if state
+                    .quests
+                    .active
+                    .get(&quest)
+                    .is_some_and(|active| !active.complete)
+                    && !state.quests.definitions.contains_key(&quest)
+                {
+                    items.push(json!({"code":"awaiting_quest_definition","quest":quest,
+                        "attempts":attempts,"attempts_exhausted":attempts>=QUEST_DEFINITION_ATTEMPTS,
+                        "retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then(||until.saturating_duration_since(now).as_millis())}));
+                }
+            }
+        }
         use wow_infra::config::runtime_data::PrimaryProfession;
         use wow_policy::gathering::professions::{COOKING, FIRST_AID, FISHING};
         let ranks = &state.professions.skills;
@@ -1347,7 +1389,11 @@ impl LaneEngine {
                         }
                         tracing::info!(lane=?self.state.lane, quest, ?objectives, complete, "authoritative quest progress updated");
                     }
+                    ProtocolObservation::QuestDefinition { definition } => {
+                        self.quest_definition_retry.remove(&definition.quest);
+                    }
                     ProtocolObservation::QuestCompleted { quest } => {
+                        self.quest_definition_retry.remove(quest);
                         if !self.state.authoritative.quests.completed.contains(quest) {
                             self.diagnostic(
                                 DiagnosticStream::Transition,
@@ -1359,6 +1405,7 @@ impl LaneEngine {
                         tracing::info!(lane=?self.state.lane, quest, "authoritative quest completion received");
                     }
                     ProtocolObservation::QuestRemoved { quest } => {
+                        self.quest_definition_retry.remove(quest);
                         if *quest == FROSTMANE_HOLD_QUEST_ID {
                             self.frostmane_exploration_sent = false;
                         }
@@ -1465,19 +1512,7 @@ impl LaneEngine {
                             self.bag_relief_rejected_sales.clear();
                         }
                         if !full_bag {
-                            let (attempts, _) = self
-                                .loot_retry_after
-                                .get(target)
-                                .copied()
-                                .unwrap_or_default();
-                            let attempts = attempts.saturating_add(1);
-                            let retry_after = match attempts {
-                                1 => Some(Instant::now() + Duration::from_secs(5)),
-                                2 => Some(Instant::now() + Duration::from_secs(20)),
-                                _ => None,
-                            };
-                            self.loot_retry_after
-                                .insert(*target, (attempts, retry_after));
+                            self.defer_unconfirmed_bot_loot(*target);
                         }
                         if matches!(
                             self.pending_quest_action,
@@ -1488,12 +1523,11 @@ impl LaneEngine {
                         ) {
                             self.pending_quest_action = None;
                         }
-                        self.watch_progress(
-                            ProgressActivity::Loot,
-                            *target,
-                            ProgressOutcome::Unconfirmed,
-                        );
-                        let (attempts, retry_after) = self.loot_retry_after[target];
+                        let (attempts, retry_after) = self
+                            .loot_retry_after
+                            .get(target)
+                            .copied()
+                            .unwrap_or_default();
                         if retry_after.is_none()
                             && self
                                 .post_combat_loot
@@ -1714,7 +1748,14 @@ impl LaneEngine {
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
                 }
                 match &o {
-                    ProtocolObservation::QuestOffer { giver, .. } => {
+                    ProtocolObservation::QuestOffer { quest, giver, .. } => {
+                        if let Some(reward) = self.post_reward_offer.as_mut()
+                            && reward.giver == *giver
+                            && reward.rewarded_quest != *quest
+                            && reward.current(Instant::now())
+                        {
+                            reward.offered_quest = Some(*quest);
+                        }
                         self.cancel_follow_up(*giver);
                         self.confirm_quest_giver(*giver, "quest_direct_offer_confirmed", true);
                     }
@@ -1748,13 +1789,42 @@ impl LaneEngine {
                         self.pending_giver_interaction = None;
                     }
                 }
-                if let ProtocolObservation::QuestProgress { quest, .. } = &o
-                    && self
-                        .pending_accept
-                        .is_some_and(|(pending_quest, _, _)| pending_quest == *quest)
+                if let ProtocolObservation::QuestProgress { quest, .. }
+                | ProtocolObservation::QuestAccepted { quest } = &o
                 {
-                    tracing::info!(lane=?self.state.lane, quest, "quest acceptance confirmed by authoritative quest journal");
-                    self.pending_accept = None;
+                    if let Some((_, expected, giver, at)) = self.acceptance_trace
+                        && expected == *quest
+                    {
+                        self.acceptance_trace = None;
+                        if self.state.authoritative.session.in_world
+                            && !self.state.authoritative.quests.active.contains_key(quest)
+                            && quest_confirmation_waiting(at, Instant::now())
+                        {
+                            let predecessor = self
+                                .post_reward_offer
+                                .as_ref()
+                                .filter(|entry| {
+                                    entry.current(Instant::now())
+                                        && entry.giver == giver
+                                        && entry.offered_quest == Some(*quest)
+                                })
+                                .map(|entry| entry.rewarded_quest);
+                            self.diagnostic(
+                                DiagnosticStream::Transition,
+                                "quest_acceptance_confirmed",
+                                serde_json::json!({"quest":quest,"follow_up":null,
+                                    "same_giver_after_reward":predecessor.map(|_| true),
+                                    "after_reward_quest":predecessor}),
+                            );
+                        }
+                    }
+                    if self
+                        .pending_accept
+                        .is_some_and(|(expected, _, _)| expected == *quest)
+                    {
+                        tracing::info!(lane=?self.state.lane, quest, "quest acceptance confirmed by authoritative quest journal");
+                        self.pending_accept = None;
+                    }
                 }
                 if let Some((quest, giver, started, step)) = self.pending_turn_in {
                     let terminal = match &o {
@@ -1768,7 +1838,14 @@ impl LaneEngine {
                         ProtocolObservation::QuestCompleted { quest: q }
                             if *q == quest && step == QuestTurnInStep::ChooseReward =>
                         {
-                            self.follow_up = Some((giver, Instant::now()));
+                            let now = Instant::now();
+                            self.follow_up = Some((giver, now));
+                            self.post_reward_offer = Some(PostRewardOffer {
+                                giver,
+                                rewarded_quest: quest,
+                                rewarded_at: now,
+                                offered_quest: None,
+                            });
                             self.state
                                 .authoritative
                                 .quests
@@ -2316,6 +2393,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, m: Mission) {
+        self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         if let Some(character) = self.state.authoritative.session.character_guid {
             self.mission_character = Some(character);
@@ -6771,12 +6849,13 @@ impl LaneEngine {
             _ => None,
         });
         let ready = |quest| {
-            !self
-                .search_retry_after
-                .iter()
-                .any(|(&(retry_quest, _, _), &retry_after)| {
-                    retry_quest == quest && retry_after > now
-                })
+            !self.quest_definition_deferred(quest, now)
+                && !self
+                    .search_retry_after
+                    .iter()
+                    .any(|(&(retry_quest, _, _), &retry_after)| {
+                        retry_quest == quest && retry_after > now
+                    })
         };
         if let Some(quest) = focused_quest.filter(|&quest| ready(quest)) {
             return Some((quest, None));
@@ -7001,6 +7080,20 @@ impl LaneEngine {
         if self.pending_quest_action_blocks() {
             return true;
         }
+        if self.loot_lifecycle.closure_uncertain()
+            || self
+                .post_combat_loot
+                .as_ref()
+                .is_some_and(|(target, _, _)| {
+                    !self.bag_full_loot_targets.contains(target)
+                        && self
+                            .loot_retry_after
+                            .get(target)
+                            .is_some_and(|(_, retry)| retry.is_none())
+                })
+        {
+            self.post_combat_loot = None;
+        }
         if let Some((target, completed_at, cached_target)) = self.post_combat_loot.clone() {
             if self.bag_full_loot_targets.contains(&target) {
                 self.waiting(format!(
@@ -7097,12 +7190,7 @@ impl LaneEngine {
                 ));
                 return true;
             }
-            self.defer_quest_giver(giver);
-            self.watch_progress(
-                ProgressActivity::QuestInteraction,
-                giver,
-                ProgressOutcome::Unconfirmed,
-            );
+            self.defer_unconfirmed_quest_giver(giver);
             self.diagnostic(
                 DiagnosticStream::Transition,
                 "quest_list_timeout",
@@ -7321,10 +7409,36 @@ impl LaneEngine {
             return self.tick_complete_quest(quest).await;
         }
 
+        let now = Instant::now();
+        if self
+            .last_quest_giver_fallback
+            .is_some_and(|last| now.saturating_duration_since(last) < QUEST_GIVER_FALLBACK_INTERVAL)
+        {
+            self.waiting(
+                "no viable quest work; awaiting fresh objective, offer, or retry evidence".into(),
+            );
+            return true;
+        }
         self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        self.last_quest_giver_fallback = Some(now);
         tracing::debug!(lane=?self.state.lane, "quest scheduler requesting quest-giver statuses");
         self.propose_command(GameplayCommand::QueryQuestGivers, true)
             .await
+    }
+
+    fn quest_definition_deferred(&self, quest: u32, now: Instant) -> bool {
+        !self
+            .state
+            .authoritative
+            .quests
+            .definitions
+            .contains_key(&quest)
+            && self
+                .quest_definition_retry
+                .get(&quest)
+                .is_some_and(|&(attempts, until)| {
+                    attempts >= QUEST_DEFINITION_ATTEMPTS || now < until
+                })
     }
 
     #[cfg(test)]
@@ -7340,11 +7454,32 @@ impl LaneEngine {
             .definitions
             .contains_key(&quest)
         {
+            if self.quest_definition_deferred(quest, Instant::now()) {
+                self.waiting(
+                    "quest definition deferred pending new authoritative evidence or retry".into(),
+                );
+                return true;
+            }
             self.set_work(QuestWorkKey::QueryDefinition { quest });
             tracing::info!(lane=?self.state.lane, quest, "quest scheduler requesting authoritative quest definition");
-            return self
+            let running = self
                 .propose_command(GameplayCommand::QueryQuest { quest }, true)
                 .await;
+            if self.last_dispatch == DispatchOutcome::Sent {
+                let attempts = self
+                    .quest_definition_retry
+                    .get(&quest)
+                    .map_or(1, |(attempts, _)| attempts.saturating_add(1));
+                let delay = Duration::from_secs(if attempts == 1 { 5 } else { 20 });
+                self.quest_definition_retry
+                    .insert(quest, (attempts, Instant::now() + delay));
+                self.diagnostic(
+                    DiagnosticStream::Transition, "progress_recovery",
+                    serde_json::json!({"activity":"quest_definition","quest":quest,"action":"defer_definition",
+                        "attempts":attempts,"retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then(||delay.as_millis())}),
+                );
+            }
+            return running;
         }
         if let Some(lesson) = taming::TamingLesson::for_quest(quest) {
             // A lesson is bounded to one check/attempt and may need the player
@@ -7629,6 +7764,11 @@ impl LaneEngine {
             ObjectiveResolution::GroundedItemCreature { item, target, dead } => {
                 self.set_work(QuestWorkKey::CollectItem { quest, item });
                 if dead {
+                    if self.loot_lifecycle.closure_uncertain() {
+                        self.defer_quest_prerequisite(quest);
+                        self.waiting("quest loot deferred while a previous bot loot close remains unconfirmed".into());
+                        return true;
+                    }
                     tracing::info!(lane=?self.state.lane, quest, item, ?target, "quest scheduler looting grounded quest-item source");
                     let baseline_count = self.quest_item_count(item);
                     return self
@@ -8202,6 +8342,25 @@ impl LaneEngine {
             .insert(quest, (player.map, player.point));
     }
 
+    fn defer_unconfirmed_quest_giver(&mut self, giver: EntityId) {
+        self.defer_quest_giver(giver);
+        if let Some(progress_watchdog::Recovery::DeferGiver { attempts }) = self.observe_progress(
+            ProgressActivity::QuestInteraction,
+            giver,
+            ProgressOutcome::Unconfirmed,
+        ) {
+            let delay = giver_retry_delay(u8::MAX);
+            if let Some((_, deadline)) = self.giver_retry_after.get_mut(&giver) {
+                *deadline = Instant::now() + delay;
+            }
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "progress_recovery",
+                serde_json::json!({"activity":"quest_interaction","entity":giver,"action":"defer_giver","attempts":attempts,"retry_ms":delay.as_millis()}),
+            );
+        }
+    }
+
     fn defer_quest_giver(&mut self, giver: EntityId) {
         let attempts = self
             .giver_retry_after
@@ -8529,7 +8688,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 tracing::warn!(lane=?self.state.lane, ?target, baseline_generation, generation, "post-combat loot timed out; allowing quest scheduler to continue");
-                self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
+                self.defer_unconfirmed_bot_loot(target);
                 self.pending_quest_action = None;
                 self.post_combat_loot = None;
                 false
@@ -8591,7 +8750,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 tracing::warn!(lane=?self.state.lane, item, ?target, "loot action timed out without authoritative inventory progress; allowing bounded retry");
-                self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
+                self.defer_unconfirmed_bot_loot(target);
                 self.pending_quest_action = None;
                 false
             }
@@ -9892,7 +10051,7 @@ impl LaneEngine {
                 if actionable {
                     ProgressOutcome::Confirmed
                 } else {
-                    ProgressOutcome::Unconfirmed
+                    ProgressOutcome::Answered
                 },
             );
             self.diagnostic(
@@ -10110,6 +10269,13 @@ impl LaneEngine {
     }
 
     fn quest_transport_result(&mut self, action: ActionId, accepted: bool) {
+        if !accepted
+            && self
+                .acceptance_trace
+                .is_some_and(|(pending, _, _, _)| pending == action)
+        {
+            self.acceptance_trace = None;
+        }
         let Some((pending, confirmation)) = self.pending_quest_transport else {
             return;
         };
@@ -10205,7 +10371,8 @@ impl LaneEngine {
                     self.pending_giver_interaction = Some((giver, now))
                 }
                 QuestLifecycleConfirmation::Accept(quest, giver) => {
-                    self.pending_accept = Some((quest, giver, now))
+                    self.pending_accept = Some((quest, giver, now));
+                    self.acceptance_trace = Some((action_id, quest, giver, now));
                 }
                 QuestLifecycleConfirmation::TurnIn(quest, giver, step) => {
                     self.pending_turn_in = Some((quest, giver, now, step))
@@ -10360,11 +10527,15 @@ impl LaneEngine {
         self.pending_giver_interaction = None;
         self.pending_quest_transport = None;
         self.follow_up = None;
+        self.post_reward_offer = None;
+        self.acceptance_trace = None;
+        self.last_quest_giver_fallback = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
 
     fn reset_session_work(&mut self) {
+        self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.finish_debug_action("cancelled", "session_work_reset");
         self.debug_vendor_quote = None;
@@ -15049,6 +15220,12 @@ mod tests {
             .offers
             .insert(99, wow_state::quests::QuestOffer { giver, icon: 0 });
         let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let dir = std::env::temp_dir().join(format!("wow-acceptance-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let stream = DiagnosticStream::Transition;
+        let path = wow_infra::logging::structured::diagnostic_path(&dir, stream, LaneId(1));
+        let logger = DiagnosticLogger::new("synthetic-offer", [(stream, LaneId(1), path.clone())]);
+        engine = engine.with_diagnostics(logger.clone());
         engine.pending_turn_in = Some((287, giver, Instant::now(), QuestTurnInStep::ChooseReward));
         engine
             .handle(LaneMessage::Observation(
@@ -15086,6 +15263,44 @@ mod tests {
             action.command(),
             &GameplayCommand::AcceptQuest { quest: 300, giver }
         );
+        logger.flush();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("quest_acceptance_confirmed")
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestGiverStatus { giver, status: 0 }
+                ))
+                .await
+        );
+        assert!(engine.pending_accept.is_none());
+        let progress = ProtocolObservation::QuestProgress {
+            quest: 300,
+            objectives: vec![0],
+            complete: false,
+        };
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(progress.clone()))
+                .await
+        );
+        assert!(engine.handle(LaneMessage::Observation(progress)).await);
+        logger.flush();
+        let acceptance: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["record_type"] == "quest_acceptance_confirmed")
+            .collect();
+        assert_eq!(acceptance.len(), 1);
+        assert_eq!(acceptance[0]["quest"], 300);
+        assert_eq!(acceptance[0]["same_giver_after_reward"], true);
+        assert_eq!(acceptance[0]["after_reward_quest"], 287);
+        assert!(acceptance[0]["follow_up"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
         engine.follow_up = Some((giver, Instant::now()));
         engine
             .state
@@ -17955,6 +18170,95 @@ mod tests {
                 item_slot: 2,
                 choice: LootRollChoice::Need,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_operates_without_diagnostics_and_never_credits_unconfirmed_loot() {
+        let (mut engine, _) = test_engine(Mission::idle(), Default::default());
+        assert!(engine.diagnostics.is_none());
+        let npc = EntityId(924);
+        let corpse = EntityId(925);
+        for _ in 0..3 {
+            engine.defer_unconfirmed_quest_giver(npc);
+            engine.pending_quest_action = Some(PendingQuestAction::Loot {
+                target: corpse,
+                item: 100,
+                baseline_count: 0,
+                baseline_generation: 0,
+                started: Instant::now() - Duration::from_secs(7),
+            });
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .entry(corpse)
+                .or_default();
+            assert!(!engine.pending_quest_action_blocks());
+        }
+        let (attempts, deadline) = engine.giver_retry_after[&npc];
+        assert_eq!(attempts, 3);
+        assert!(deadline > Instant::now() + giver_retry_delay(3));
+        assert_eq!(engine.loot_retry_after[&corpse], (3, None));
+        assert!(!engine.looted_corpses.contains(&corpse));
+        assert_eq!(engine.quest_item_count(100), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_definition_yields_to_other_quests_and_evidence_releases_wait() {
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.session.in_world = true;
+        authoritative.session.character_guid = Some(1);
+        for quest in [42, 43] {
+            authoritative.quests.active.insert(
+                quest,
+                wow_state::quests::QuestProgress {
+                    complete: false,
+                    objectives: vec![0],
+                },
+            );
+        }
+        let (mut engine, mut proxy) = test_engine(
+            Mission::goal(MissionId(5), "complete my active objective"),
+            authoritative,
+        );
+        assert!(engine.tick_selected_quest(42, None).await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &(GameplayCommand::QueryQuest { quest: 42 })));
+        assert_eq!(
+            engine.select_incomplete_quest().map(|(quest, _)| quest),
+            Some(43)
+        );
+        for _ in 1..QUEST_DEFINITION_ATTEMPTS {
+            engine.quest_definition_retry.get_mut(&42).unwrap().1 =
+                Instant::now() - Duration::from_secs(1);
+            assert!(engine.tick_selected_quest(42, None).await);
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &(GameplayCommand::QueryQuest { quest: 42 })));
+        }
+        engine.quest_definition_retry.get_mut(&42).unwrap().1 =
+            Instant::now() - Duration::from_secs(1);
+        assert!(engine.tick_selected_quest(42, None).await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "definition retries have a hard cap"
+        );
+        engine.state.authoritative.quests.definitions.insert(
+            42,
+            wow_state::quests::QuestDefinition {
+                quest: 42,
+                title: String::new(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: Vec::new(),
+                items: Vec::new(),
+            },
+        );
+        assert_eq!(
+            engine.select_incomplete_quest().map(|(quest, _)| quest),
+            Some(42)
         );
     }
 

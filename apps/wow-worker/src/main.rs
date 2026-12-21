@@ -116,7 +116,7 @@ fn initial_state(args: &Args) -> LaneState {
 }
 
 // Version of the worker diagnostic event vocabulary, not the CLI report.
-const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
 
 fn diagnostic_identity(generation: WorkerGeneration) -> serde_json::Value {
     serde_json::json!({

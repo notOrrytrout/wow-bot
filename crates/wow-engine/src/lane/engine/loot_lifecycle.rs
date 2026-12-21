@@ -81,8 +81,12 @@ impl LootLifecycle {
             .is_some_and(|(id, generation, _)| id == target && generation > baseline)
     }
 
+    pub(super) fn closure_uncertain(&self) -> bool {
+        self.uncertain.is_some()
+    }
+
     pub(super) fn blocks_open(&self, inventory: &wow_state::inventory::InventoryState) -> bool {
-        self.uncertain.is_some() || inventory.current_loot.is_some()
+        self.closure_uncertain() || inventory.current_loot.is_some()
     }
 
     fn expire(
@@ -109,6 +113,39 @@ impl LootLifecycle {
 }
 
 impl LaneEngine {
+    pub(super) fn defer_unconfirmed_bot_loot(&mut self, target: EntityId) {
+        if self.bag_full_loot_targets.contains(&target) {
+            return;
+        }
+        let recovery =
+            self.observe_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
+        let attempts = self
+            .loot_retry_after
+            .get(&target)
+            .map_or(1, |(attempts, _)| attempts.saturating_add(1));
+        let delay = if matches!(
+            recovery,
+            Some(progress_watchdog::Recovery::SuppressLoot { .. })
+        ) {
+            None
+        } else {
+            match attempts {
+                1 => Some(Duration::from_secs(5)),
+                2 => Some(Duration::from_secs(20)),
+                _ => None,
+            }
+        };
+        self.loot_retry_after.insert(
+            target,
+            (attempts, delay.map(|delay| Instant::now() + delay)),
+        );
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "progress_recovery",
+            serde_json::json!({"activity":"loot","entity":target,"action": if delay.is_some() {"defer_loot"} else {"suppress_loot"},"attempts":attempts,"retry_ms":delay.map(|duration|duration.as_millis())}),
+        );
+    }
+
     pub(super) fn expire_bot_loot(&mut self, now: Instant) {
         let Some(target) = self
             .loot_lifecycle
@@ -128,7 +165,7 @@ impl LaneEngine {
             self.post_combat_loot = None;
         }
         self.expire_debug_processing_loot(target);
-        self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
+        self.defer_unconfirmed_bot_loot(target);
         self.diagnostic(DiagnosticStream::Transition, "loot_close_timeout",
             serde_json::json!({"target": target, "server_close_confirmed": false, "reopen_blocked": true}));
     }
