@@ -2825,26 +2825,54 @@ async fn while_headless_enabled<T>(
     }
 }
 
+const WORLD_DISCONNECT_RELOGIN_MINIMUM: Duration = Duration::from_secs(120);
+
+fn headless_retry_delay(entered_world: bool, retry: Duration) -> Duration {
+    if entered_world {
+        retry.max(WORLD_DISCONNECT_RELOGIN_MINIMUM)
+    } else {
+        retry
+    }
+}
+
 async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime) {
     let mut enabled = account.headless_enabled.subscribe();
     let mut retry = Duration::from_secs(1);
+    let mut retry_not_before = None;
     loop {
         while !*enabled.borrow_and_update() {
             if enabled.changed().await.is_err() {
                 return;
             }
         }
+        if let Some(deadline) = retry_not_before {
+            if while_headless_enabled(&mut enabled, tokio::time::sleep_until(deadline))
+                .await
+                .is_none()
+            {
+                // An operator handoff may interrupt our wait, but must not
+                // shorten the floor on the next automatic login.
+                continue;
+            }
+            retry_not_before = None;
+        }
         tracing::info!(account=%account.config.account_name, ?account.config.character, "headless autonomous session requested");
         account.headless_active.store(true, Ordering::Release);
         let session_started = tokio::time::Instant::now();
         // Cancel startup as well as the established session on player handoff.
+        let mut entered_world = false;
         let result = while_headless_enabled(
             &mut enabled,
-            run_headless_world_session(shared.clone(), account.clone()),
+            run_headless_world_session(shared.clone(), account.clone(), &mut entered_world),
         )
-        .await
-        .unwrap_or(Ok(()));
+        .await;
         let connected_for = session_started.elapsed();
+        let delay = headless_retry_delay(entered_world, retry);
+        if result.is_some() && entered_world {
+            // Stock kick and an ordinary lost connection both close the world
+            // stream without a reliable client-visible reason.
+            retry_not_before = Some(tokio::time::Instant::now() + delay);
+        }
         // Post teardown before a waiting attended bridge can enqueue its
         // connected/world events. The single actor mailbox preserves that order.
         let _ = account
@@ -2852,14 +2880,17 @@ async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime
             .send(SessionMessage::UpstreamConnected(false))
             .await;
         account.headless_active.store(false, Ordering::Release);
-        if !*enabled.borrow() {
-            tracing::info!(account=%account.config.account_name, "headless autonomous session yielded to attended player");
-            retry = Duration::from_secs(1);
-            continue;
-        }
+        let result = match result {
+            Some(result) if *enabled.borrow() => result,
+            _ => {
+                tracing::info!(account=%account.config.account_name, "headless autonomous session yielded to attended player");
+                retry = Duration::from_secs(1);
+                continue;
+            }
+        };
         match result {
             Ok(()) => {
-                tracing::info!(account=%account.config.account_name, connected_for_ms=connected_for.as_millis(), retry_after_ms=retry.as_millis(), "headless autonomous session ended; reconnect scheduled")
+                tracing::info!(account=%account.config.account_name, connected_for_ms=connected_for.as_millis(), retry_after_ms=delay.as_millis(), entered_world, "headless autonomous session ended; reconnect scheduled")
             }
             Err(error) => {
                 if error.is::<crate::auth::login::AccountBanned>() {
@@ -2877,13 +2908,10 @@ async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime
                     retry = Duration::from_secs(1);
                     continue;
                 }
-                tracing::warn!(account=%account.config.account_name, connected_for_ms=connected_for.as_millis(), retry_after_ms=retry.as_millis(), error=%format_args!("{error:#}"), "headless autonomous session failed; reconnect scheduled")
+                tracing::warn!(account=%account.config.account_name, connected_for_ms=connected_for.as_millis(), retry_after_ms=delay.as_millis(), entered_world, error=%format_args!("{error:#}"), "headless autonomous session failed; reconnect scheduled")
             }
         }
-        tokio::select! {
-            _ = tokio::time::sleep(retry) => {},
-            changed = enabled.changed() => { if changed.is_err() { return; } }
-        }
+        retry_not_before.get_or_insert_with(|| tokio::time::Instant::now() + delay);
         retry = (retry * 2).min(Duration::from_secs(15));
     }
 }
@@ -2894,7 +2922,11 @@ fn is_missing_warden_client_image(error: &anyhow::Error) -> bool {
         .any(|cause| cause.to_string() == "Warden checks require proxy.warden_client_image")
 }
 
-async fn run_headless_world_session(shared: SharedRuntime, account: AccountRuntime) -> Result<()> {
+async fn run_headless_world_session(
+    shared: SharedRuntime,
+    account: AccountRuntime,
+    entered_world: &mut bool,
+) -> Result<()> {
     let upstream_login = upstream_login(
         &upstream_config(&shared, &account),
         &account.config.password,
@@ -3455,6 +3487,7 @@ async fn run_headless_world_session(shared: SharedRuntime, account: AccountRunti
                                 object_observer.set_world(*position, Some(guid))?;
                                 canonical_position = Some(*position);
                                 canonical_flags = 0;
+                                *entered_world = true;
                             }
                             let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
                             let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
@@ -4784,6 +4817,26 @@ mod player_world_handoff_tests {
         const MOVING_FORWARD: u32 = 0x0000_0001;
         assert!(!has_movement_flags(ROOTED));
         assert!(has_movement_flags(MOVING_FORWARD));
+    }
+
+    #[test]
+    fn headless_world_disconnect_waits_at_least_two_minutes_without_slowing_startup_failures() {
+        assert_eq!(
+            headless_retry_delay(true, Duration::from_secs(1)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            headless_retry_delay(true, Duration::from_secs(180)),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            headless_retry_delay(false, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            headless_retry_delay(false, Duration::from_secs(15)),
+            Duration::from_secs(15)
+        );
     }
 
     #[tokio::test]
