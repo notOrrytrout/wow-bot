@@ -45,6 +45,37 @@ pub fn nearby_quest_starts(
     embedded_azerothcore_catalog().nearby_quest_starts(map, from, class_id, max_distance)
 }
 
+/// A local quest hub is a cluster of separate creature quest starters, not
+/// several offers on one NPC. These are travel hints, never assumed offers.
+pub fn nearby_quest_hub(
+    map: u32,
+    from: Vec3,
+    class_id: Option<u8>,
+    eligible: impl Fn(&QuestStartLocation) -> bool,
+) -> Option<QuestStartLocation> {
+    const HUB_RADIUS: f32 = 75.;
+    const HUB_SEARCH_LIMIT: f32 = 800.;
+    let hints = nearby_quest_starts(map, from, class_id, HUB_SEARCH_LIMIT);
+    hints
+        .iter()
+        .find(|hint| {
+            hint.giver_kind == KnowledgeEntityKind::Creature
+                && hint.distance > HUB_RADIUS
+                && eligible(hint)
+                && hints
+                    .iter()
+                    .filter(|other| {
+                        other.giver_kind == KnowledgeEntityKind::Creature
+                            && hint.location.distance(other.location) <= HUB_RADIUS
+                    })
+                    .map(|other| other.giver_entry_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 3
+        })
+        .cloned()
+}
+
 pub fn nearest_target_spawn(
     kind: QuestTargetKind,
     entry: u32,
@@ -112,6 +143,14 @@ pub const fn quest_tool_activation_spell(quest: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quest_hub_search_reaches_kharanos_from_rumbleshot() {
+        let from = Vec3::new(-6011.8286, -210.90208, 408.8002);
+        let hub = super::nearby_quest_hub(0, from, Some(1), |_| true).unwrap();
+        assert_eq!(hub.giver_name.as_deref(), Some("Senir Whitebeard"));
+        assert!(hub.distance > 200. && hub.distance <= 800.);
+    }
+
     use super::*;
 
     #[test]

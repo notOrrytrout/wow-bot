@@ -226,6 +226,7 @@ impl LaneEngine {
         let purpose = match movement.purpose {
             MovementPurpose::SearchArea => "search_area",
             MovementPurpose::BattlegroundEscort(_) => "escort",
+            MovementPurpose::EmptyQuestHub => "empty_quest_hub",
             MovementPurpose::EmptyQuestField(_) => "empty_quest_field",
             MovementPurpose::LocalExploration => "exploration",
             MovementPurpose::FrostmaneExploration => "frostmane",

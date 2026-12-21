@@ -134,6 +134,7 @@ impl LaneEngine {
                                 | MovementPurpose::LocalExploration
                                 | MovementPurpose::FrostmaneExploration
                                 | MovementPurpose::EmptyQuestField(_)
+                                | MovementPurpose::EmptyQuestHub
                                 | MovementPurpose::ApproachGroundedTarget
                         )
                 })

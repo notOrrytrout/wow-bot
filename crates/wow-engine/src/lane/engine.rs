@@ -341,6 +341,7 @@ enum MovementPurpose {
     BattlegroundEscort(EntityId),
     LocalExploration,
     EmptyQuestField(EntityId),
+    EmptyQuestHub,
     FrostmaneExploration,
     ApproachGroundedTarget,
     SurvivalApproach,
@@ -673,6 +674,9 @@ pub struct LaneEngine {
     last_quest_giver_fallback: Option<Instant>,
     last_empty_quest_pull: Option<Instant>,
     last_empty_quest_field: Option<Instant>,
+    empty_quest_hub_goal: Option<WorldPosition>,
+    empty_quest_hub_pull_until: Option<Instant>,
+    last_empty_quest_hub_end: Option<Instant>,
     pending_giver_interaction: Option<(EntityId, Instant)>,
     pending_quest_transport: Option<(ActionId, QuestLifecycleConfirmation)>,
     giver_retry_after: BTreeMap<EntityId, (u8, Instant)>,
@@ -813,6 +817,9 @@ impl LaneEngine {
             last_quest_giver_fallback: None,
             last_empty_quest_pull: None,
             last_empty_quest_field: None,
+            empty_quest_hub_goal: None,
+            empty_quest_hub_pull_until: None,
+            last_empty_quest_hub_end: None,
             pending_giver_interaction: None,
             pending_quest_transport: None,
             giver_retry_after: BTreeMap::new(),
@@ -2891,6 +2898,22 @@ impl LaneEngine {
         {
             self.stop_active_movement_for_handoff("banker detour is no longer safe or needed")
                 .await;
+        }
+        if self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|movement| movement.purpose == MovementPurpose::EmptyQuestHub)
+            && self.nearby_quest_discovery_giver(Instant::now()).is_none()
+            && self
+                .empty_quest_contact(&snapshot, Instant::now())
+                .is_some()
+        {
+            self.stop_active_movement_for_handoff("safe grind target on the way to a quest hub")
+                .await;
+            if self.last_dispatch == DispatchOutcome::Sent {
+                self.empty_quest_hub_pull_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            return true;
         }
         if self.pending_movement.is_some() {
             return true;
@@ -5965,6 +5988,16 @@ impl LaneEngine {
                     .await;
                 return true;
             }
+            if active.purpose == MovementPurpose::EmptyQuestHub
+                && (!self.empty_quest_fallback_allowed()
+                    || self.nearby_quest_discovery_giver(Instant::now()).is_some())
+            {
+                self.stop_active_movement_for_handoff(
+                    "quest hub travel yielded to new quest or survival evidence",
+                )
+                .await;
+                return true;
+            }
             if !self.battleground_escort_is_current(active) {
                 self.stop_active_movement_for_handoff("battleground flag escort evidence changed")
                     .await;
@@ -6355,6 +6388,7 @@ impl LaneEngine {
                 MovementPurpose::LocalExploration
                     | MovementPurpose::BattlegroundEscort(_)
                     | MovementPurpose::EmptyQuestField(_)
+                    | MovementPurpose::EmptyQuestHub
                     | MovementPurpose::FrostmaneExploration
                     | MovementPurpose::TacticalReposition
             )
@@ -7289,6 +7323,8 @@ impl LaneEngine {
         self.watch_route_progress(movement, ProgressOutcome::Unconfirmed);
         if movement.purpose == MovementPurpose::SearchArea {
             self.record_failed_search_destination(movement);
+        } else if movement.purpose == MovementPurpose::EmptyQuestHub {
+            self.finish_empty_quest_hub(movement.destination);
         } else if movement.purpose == MovementPurpose::Escape {
             self.record_failed_escape_exit(movement.destination);
         } else if movement.purpose == MovementPurpose::LocalExploration {
@@ -7610,6 +7646,11 @@ impl LaneEngine {
     }
 
     async fn tick_quest(&mut self) -> bool {
+        let journal = &self.state.authoritative.quests;
+        if !journal.active.is_empty() || !journal.offers.is_empty() || !journal.turn_in.is_empty() {
+            self.empty_quest_hub_goal = None;
+            self.empty_quest_hub_pull_until = None;
+        }
         if let Some(PendingQuestAction::Combat { target, .. }) = self.pending_quest_action
             && let Some(running) = self.try_pve_interrupt(target, false).await
         {
@@ -7960,6 +8001,26 @@ impl LaneEngine {
         }
 
         let now = Instant::now();
+        if let Some(until) = self.empty_quest_hub_pull_until {
+            if now < until && self.empty_quest_fallback_allowed() {
+                if self.state.authoritative.position.moving {
+                    return true;
+                }
+                if let Some(target) = self.empty_quest_pull_target(now) {
+                    self.empty_quest_hub_pull_until = None;
+                    return self
+                        .start_empty_quest_pull(target, now, "quest_hub_travel")
+                        .await;
+                }
+            }
+            self.empty_quest_hub_pull_until = None;
+            // Do not repeatedly stop the same trip if the target moved away
+            // or the stationary handoff timed out before the attack.
+            self.last_empty_quest_pull = Some(now);
+        }
+        if self.empty_quest_hub_goal.is_some() && self.try_empty_quest_hub(now) {
+            return true;
+        }
         if self
             .last_quest_giver_fallback
             .is_some_and(|last| now.saturating_duration_since(last) < QUEST_GIVER_FALLBACK_INTERVAL)
@@ -7967,33 +8028,19 @@ impl LaneEngine {
             if self
                 .last_quest_giver_fallback
                 .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
-                && let Some(target) = self.empty_quest_pull_target(now)
             {
-                self.last_empty_quest_pull = Some(now);
-                self.diagnostic(
-                    DiagnosticStream::Transition,
-                    "quest_empty_journal_pull",
-                    serde_json::json!({
-                        "target": target, "reason": "safe_melee_contact_after_discovery",
-                        "cooldown_ms": QUEST_EMPTY_PULL_INTERVAL.as_millis(),
-                    }),
-                );
-                return self
-                    .dispatch_quest_semantic(
-                        GameplayCommand::Attack(target),
-                        self.combat_pending(target, Duration::from_secs(8)),
-                    )
-                    .await;
-            }
-            if self
-                .last_quest_giver_fallback
-                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
-                && self.try_empty_quest_field(now)
-            {
-                return true;
+                if let Some(target) = self.empty_quest_pull_target(now) {
+                    return self
+                        .start_empty_quest_pull(target, now, "safe_melee_contact_after_discovery")
+                        .await;
+                }
+                if self.try_empty_quest_hub(now) || self.try_empty_quest_field(now) {
+                    return true;
+                }
             }
             self.waiting(
-                "no viable quest work or safe field target; awaiting fresh evidence".into(),
+                "no viable quest work, quest hub, or safe field target; awaiting fresh evidence"
+                    .into(),
             );
             return true;
         }
@@ -8006,6 +8053,71 @@ impl LaneEngine {
             self.last_quest_giver_fallback = Some(now);
         }
         running
+    }
+
+    fn finish_empty_quest_hub(&mut self, destination: WorldPosition) {
+        let goal = self.empty_quest_hub_goal.take().unwrap_or(destination);
+        self.quest_start_search_attempts
+            .insert(quest_start_search_point_key(goal.map, goal.point));
+        self.last_empty_quest_hub_end = Some(Instant::now());
+    }
+
+    fn try_empty_quest_hub(&mut self, now: Instant) -> bool {
+        if !self.empty_quest_fallback_allowed() {
+            self.empty_quest_hub_goal = None;
+            return false;
+        }
+        if !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self.state.authoritative.position.moving
+            || self
+                .last_empty_quest_hub_end
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60))
+        {
+            return false;
+        }
+        let Some(player) = self.active_mover_position() else {
+            return false;
+        };
+        let goal = self
+            .empty_quest_hub_goal
+            .filter(|goal| goal.map == player.map);
+        let Some(goal) = goal.or_else(|| {
+            let state = &self.state.authoritative;
+            let hint = wow_policy::questing::static_hints::nearby_quest_hub(
+                player.map, player.point, state.capabilities.class_id, |hint| {
+                    !state.quests.completed.contains(&hint.quest_id)
+                        && !self.quest_start_search_attempts.contains(&quest_start_search_point_key(player.map, hint.location))
+                })?;
+            tracing::info!(lane=?self.state.lane, giver=?hint.giver_name, distance=hint.distance, "empty quest journal selected a mapped quest hub");
+            Some(WorldPosition { point: hint.location, orientation: 0., ..player })
+        }) else { return false };
+        self.empty_quest_hub_goal = Some(goal);
+        let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        self.queue_world_movement(
+            goal,
+            QUEST_START_ARRIVAL_RANGE,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::EmptyQuestHub,
+        );
+        true
+    }
+
+    async fn start_empty_quest_pull(
+        &mut self,
+        target: EntityId,
+        now: Instant,
+        reason: &'static str,
+    ) -> bool {
+        self.last_empty_quest_pull = Some(now);
+        self.diagnostic(DiagnosticStream::Transition, "quest_empty_journal_pull",
+            serde_json::json!({"target":target,"reason":reason,"cooldown_ms":QUEST_EMPTY_PULL_INTERVAL.as_millis()}));
+        self.dispatch_quest_semantic(
+            GameplayCommand::Attack(target),
+            self.combat_pending(target, Duration::from_secs(8)),
+        )
+        .await
     }
 
     fn empty_quest_fallback_allowed(&self) -> bool {
@@ -8112,8 +8224,14 @@ impl LaneEngine {
 
     fn empty_quest_pull_target(&self, now: Instant) -> Option<EntityId> {
         let state = &self.state.authoritative;
+        if state.position.moving {
+            return None;
+        }
+        self.empty_quest_contact(&Snapshot::from_state(state), now)
+    }
+
+    fn empty_quest_contact(&self, snapshot: &Snapshot, now: Instant) -> Option<EntityId> {
         if !self.empty_quest_fallback_allowed()
-            || state.position.moving
             || self
                 .last_empty_quest_pull
                 .is_some_and(|at| now.saturating_duration_since(at) < QUEST_EMPTY_PULL_INTERVAL)
@@ -8125,8 +8243,7 @@ impl LaneEngine {
             return None;
         }
 
-        let snapshot = Snapshot::from_state(state);
-        wow_policy::missions::grind::select_grind_target(&snapshot, 4., |target| {
+        wow_policy::missions::grind::select_grind_target(snapshot, 4., |target| {
             let action = GameplayCommand::Attack(target.id);
             target.level.is_some()
                 && target.health.is_some_and(|(current, _)| current > 0)
@@ -8134,9 +8251,9 @@ impl LaneEngine {
                     .position
                     .is_some_and(|p| (p.point.z - player.point.z).abs() <= 1.5)
                 && !self.los_blocked.contains(&target.id)
-                && crate::action::spatial::is_in_range(&snapshot, &action) == Some(true)
-                && crate::action::spatial::movement_requirement(&snapshot, &action).is_none()
-                && crate::action::spatial::facing_requirement(&snapshot, &action).is_none()
+                && crate::action::spatial::is_in_range(snapshot, &action) == Some(true)
+                && crate::action::spatial::movement_requirement(snapshot, &action).is_none()
+                && crate::action::spatial::facing_requirement(snapshot, &action).is_none()
         })
     }
 
@@ -9157,6 +9274,10 @@ impl LaneEngine {
     }
 
     fn record_search_arrival(&mut self, movement: &PendingMovement) {
+        if movement.purpose == MovementPurpose::EmptyQuestHub {
+            self.finish_empty_quest_hub(movement.destination);
+            return;
+        }
         if movement.purpose == MovementPurpose::LocalExploration {
             self.complete_local_candidate(movement, None);
             return;
@@ -11502,6 +11623,9 @@ impl LaneEngine {
         self.last_quest_giver_fallback = None;
         self.last_empty_quest_pull = None;
         self.last_empty_quest_field = None;
+        self.empty_quest_hub_goal = None;
+        self.empty_quest_hub_pull_until = None;
+        self.last_empty_quest_hub_end = None;
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
@@ -15335,6 +15459,69 @@ mod tests {
             if action.command() == &GameplayCommand::Attack(EntityId(9))));
         assert_eq!(engine.empty_quest_pull_target(now), None);
         assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_journal_hub_travel_stops_for_safe_contact_then_resumes_same_hub() {
+        let (mut engine, mut out) = combat_engine();
+        let state = &mut engine.state.authoritative;
+        for id in [EntityId(1), EntityId(9)] {
+            let entity = state.entities.0.get_mut(&id).unwrap();
+            entity.health = Some((100, 100));
+            entity.level = Some(6);
+            entity.unit_flags = Some(0);
+            entity.mount_display_id = Some(0);
+            entity.position.as_mut().unwrap().map = 9999;
+        }
+        state.position.player.as_mut().unwrap().map = 9999;
+        state.position.moving = true;
+        state.quests.journal_authoritative = true;
+        let hub = WorldPosition {
+            point: Vec3::new(100., 0., 0.),
+            ..state.position.player.unwrap()
+        };
+        engine.empty_quest_hub_goal = Some(hub);
+        let work = engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        engine.queue_world_movement(
+            hub,
+            5.,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::EmptyQuestHub,
+        );
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::StopMovement)
+        );
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.empty_quest_hub_goal, Some(hub));
+        assert!(engine.tick_quest().await);
+        assert!(
+            out.try_recv().is_err(),
+            "do not pull before observing a stop"
+        );
+        engine.state.authoritative.position.moving = false;
+        assert!(engine.tick_quest().await);
+        assert!(
+            matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Attack(EntityId(9)))
+        );
+        engine.pending_quest_action = None;
+        engine.last_quest_step = Some(Instant::now() - Duration::from_secs(2));
+        assert!(engine.tick_quest().await);
+        let movement = engine
+            .pending_movement
+            .take()
+            .expect("resumed the hub trip");
+        assert_eq!(movement.destination, hub);
+        assert_eq!(movement.purpose, MovementPurpose::EmptyQuestHub);
+        engine.record_search_arrival(&movement);
+        assert_eq!(engine.empty_quest_hub_goal, None);
+        assert!(
+            engine
+                .quest_start_search_attempts
+                .contains(&quest_start_search_point_key(hub.map, hub.point))
+        );
     }
 
     #[tokio::test]

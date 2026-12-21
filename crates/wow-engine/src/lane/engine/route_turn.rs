@@ -27,6 +27,7 @@ impl PendingMovement {
             MovementPurpose::SearchArea
             | MovementPurpose::LocalExploration
             | MovementPurpose::EmptyQuestField(_)
+            | MovementPurpose::EmptyQuestHub
             | MovementPurpose::RepairVendor
             | MovementPurpose::ClassTrainer
             | MovementPurpose::ClassTrainingVendor

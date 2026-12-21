@@ -659,7 +659,9 @@ impl LaneEngine {
                 movement.resume_origin == PlanOrigin::SystemPolicy
                     && matches!(
                         movement.purpose,
-                        MovementPurpose::SearchArea | MovementPurpose::FrostmaneExploration
+                        MovementPurpose::SearchArea
+                            | MovementPurpose::FrostmaneExploration
+                            | MovementPurpose::EmptyQuestHub
                     )
             })
             .map(|movement| {
