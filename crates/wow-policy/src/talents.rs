@@ -38,6 +38,47 @@ pub fn stock_catalog() -> &'static BTreeMap<u32, TalentDefinition> {
     })
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct HistoricalBuild {
+    pub class_id: u8,
+    pub specialization: u8,
+    pub name: String,
+    pub targets: Vec<(u32, u8)>,
+    /// Nonempty for historical builds with required talents absent in this DBC.
+    pub missing_prerequisite_for: Vec<u32>,
+}
+
+/// Historical choices are available to diagnostics; only reviewed complete
+/// builds are exposed as stock planning inputs.
+pub fn historical_builds() -> &'static [HistoricalBuild] {
+    use std::sync::OnceLock;
+    #[derive(serde::Deserialize)]
+    struct Builds {
+        format_version: u32,
+        builds: Vec<HistoricalBuild>,
+    }
+    static BUILDS: OnceLock<Vec<HistoricalBuild>> = OnceLock::new();
+    BUILDS.get_or_init(|| {
+        let reviewed: Builds =
+            serde_json::from_str(include_str!("../data/stock-talent-builds.json"))
+                .expect("checked-in historical talent builds");
+        assert_eq!(reviewed.format_version, 1);
+        reviewed.builds
+    })
+}
+
+pub fn reviewed_build(class: u8, specialization: u8) -> Option<&'static HistoricalBuild> {
+    historical_builds().iter().find(|build| {
+        build.class_id == class
+            && build.specialization == specialization
+            && build.missing_prerequisite_for.is_empty()
+    })
+}
+
+pub fn stock_build(class: u8, specialization: u8) -> Option<&'static [(u32, u8)]> {
+    reviewed_build(class, specialization).map(|build| build.targets.as_slice())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TalentScope {
     pub character: EntityId,
@@ -58,6 +99,46 @@ pub struct TalentEvidence<'a> {
     pub free_points: Option<u32>,
     /// None is unavailable, Some(empty) is a known empty build.
     pub ranks: Option<&'a [TalentRank]>,
+}
+
+/// Read current active-group evidence without manufacturing a point count or
+/// accepting a snapshot from a different character or world session.
+pub fn talent_evidence(state: &wow_state::AuthoritativeState) -> Option<TalentEvidence<'_>> {
+    if !state.session.in_world || state.desync.suspect {
+        return None;
+    }
+    let capability = &state.capabilities;
+    let seen = capability.talent_observation?;
+    let world_entry = state.session.world_entry_revision?;
+    if state.session.character_guid != Some(seen.character.0)
+        || seen.world_entry_revision != world_entry
+        || seen.observation_revision < world_entry
+        || seen.observation_revision > state.revision
+    {
+        return None;
+    }
+    let level = state
+        .entities
+        .0
+        .get(&seen.character)?
+        .level?
+        .try_into()
+        .ok()?;
+    let evidence = TalentEvidence {
+        scope: TalentScope {
+            character: seen.character,
+            session: world_entry.get(),
+            class: capability.class_id?,
+            group: capability.active_talent_group?,
+        },
+        revision: seen.observation_revision.get(),
+        level,
+        group_count: capability.talent_group_count?,
+        free_points: capability.unspent_talent_points,
+        ranks: Some(&capability.active_talents),
+    };
+    ranked(evidence)?;
+    Some(evidence)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -414,5 +495,92 @@ mod tests {
             confirm_point(before, switched, point),
             TalentConfirmation::Cancelled
         );
+    }
+
+    #[test]
+    fn all_historical_builds_are_reviewed_and_28_can_spend_all_71_points() {
+        assert_eq!(historical_builds().len(), 30);
+        let catalog = stock_catalog();
+        let mut eligible = 0;
+        for historical in historical_builds() {
+            let Some(build) = stock_build(historical.class_id, historical.specialization) else {
+                assert!(matches!(
+                    (historical.class_id, historical.specialization),
+                    (2, 2) | (6, 1)
+                ));
+                continue;
+            };
+            eligible += 1;
+            let mut ranks: Vec<TalentRank> = Vec::new();
+            for points in (1..=71).rev() {
+                let mut seen = evidence(&ranks, Some(points));
+                seen.scope.class = historical.class_id;
+                let point = next_point(seen, GATE, catalog, build).unwrap_or_else(|why| {
+                    panic!(
+                        "class {}, tree {}, remaining {points}: {why:?}",
+                        historical.class_id, historical.specialization
+                    )
+                });
+                if points == 71 {
+                    assert_eq!(catalog[&point.talent_id].tree, historical.specialization);
+                }
+                if let Some(rank) = ranks
+                    .iter_mut()
+                    .find(|rank| rank.talent_id == point.talent_id)
+                {
+                    rank.rank = point.requested_rank;
+                } else {
+                    ranks.push(TalentRank {
+                        talent_id: point.talent_id,
+                        rank: point.requested_rank,
+                    });
+                }
+            }
+            assert_eq!(
+                ranks
+                    .iter()
+                    .map(|rank| u32::from(rank.rank) + 1)
+                    .sum::<u32>(),
+                71
+            );
+        }
+        assert_eq!(eligible, 28);
+    }
+
+    #[test]
+    fn state_bridge_rejects_cross_session_provenance_and_preserves_unknown_points() {
+        use wow_state::{AuthoritativeState, ProtocolObservation, reduce};
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: None,
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+        reduce(
+            &mut state,
+            ProtocolObservation::PlayerTalents {
+                unspent_points: None,
+                group_count: Some(1),
+                active_group: Some(0),
+                talents: vec![],
+                glyph_properties: Some(vec![]),
+            },
+        );
+        state.entities.0.insert(
+            EntityId(7),
+            wow_state::entities::EntityState {
+                id: EntityId(7),
+                level: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(talent_evidence(&state).unwrap().free_points, None);
+        state.session.world_entry_revision = Some(state.revision.next());
+        assert!(talent_evidence(&state).is_none());
+        assert_eq!(reviewed_build(1, 2).unwrap().name, "Protection");
+        assert!(reviewed_build(2, 2).is_none());
     }
 }
