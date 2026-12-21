@@ -1556,6 +1556,69 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn player_orientation_projection_and_reducer_preserve_observation_boundaries() {
+        use tentacli::plugins::wow::wotlk::realm::object::{
+            objects_mut,
+            types::movement::{Movement, MovementExtraFlags, OrientedPoint3D, Point3D},
+        };
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let player = EntityId(42);
+        adapter.set_player_guid(player);
+        let mut state = wow_state::AuthoritativeState::default();
+        let mut prior = state.revision;
+        for (x, orientation, projected) in [
+            (3.0, 0.0, true),
+            (3.0, std::f32::consts::TAU - 0.02, true),
+            (4.0, std::f32::consts::TAU - 0.02, true),
+            (4.0, std::f32::consts::TAU - 0.02, false),
+            (4.0, f32::NAN, false),
+            (4.0, 0.02, true),
+        ] {
+            {
+                let mut context = adapter.context.write().await;
+                let objects = objects_mut(&mut context).unwrap();
+                let owner = objects
+                    .entry(PackedGuid(player.0))
+                    .or_insert_with(|| inventory_object(player.0, ObjectTypeId::Player));
+                owner.movement = Some(Movement {
+                    object_update_flags: ObjectUpdateFlags::SELF,
+                    movement_info: Some(MovementInfo {
+                        movement_flags: MovementFlags::empty(),
+                        movement_extra_flags: MovementExtraFlags::default(),
+                        time: 10,
+                        location: OrientedPoint3D {
+                            point: Point3D { x, y: 2.0, z: 1.0 },
+                            direction: orientation,
+                        },
+                        taxi_info: None,
+                        fall_time: 0,
+                        jump_info: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            let observations = adapter.observe(0, &[]).await.unwrap();
+            let mut movement = observations
+                .into_iter()
+                .filter(|o| matches!(o, ProtocolObservation::PlayerPosition { .. }));
+            if projected {
+                let observation = movement.next().expect("expected distinct position sample");
+                let delta = wow_state::reduce(&mut state, observation);
+                let position = state.position.player.unwrap();
+                assert_eq!(position.point.x, x);
+                assert_eq!(position.orientation, orientation);
+                assert_eq!(delta.revision, prior.next());
+                prior = state.revision;
+            }
+            assert!(
+                movement.next().is_none(),
+                "unchanged and nonfinite samples must not publish player position"
+            );
+            assert_eq!(state.revision, prior);
+        }
+    }
+
     /// Offline deterministic release replay through the actual adapter.
     /// Measures total observation cost and checks observed signals. No sockets.
     #[tokio::test]

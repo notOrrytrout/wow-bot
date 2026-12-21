@@ -783,6 +783,15 @@ pub fn line_of_sight_reposition(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn facing_distance_uses_shortest_arc_across_angle_wrap() {
+        let before = std::f32::consts::TAU - 0.02;
+        let after = 0.02;
+        assert!((super::angular_distance(before, after) - 0.04).abs() < 0.0001);
+        assert!((super::angular_distance(after, before) - 0.04).abs() < 0.0001);
+    }
+
     use super::*;
     use wow_domain::{EntityId, GameplayCommand, Vec3, WorldPosition};
     use wow_state::{

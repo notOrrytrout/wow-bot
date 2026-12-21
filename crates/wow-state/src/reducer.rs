@@ -1081,6 +1081,77 @@ mod tests {
     }
 
     #[test]
+    fn orientation_stays_bound_to_its_mover_and_supplied_pose() {
+        let mut state = AuthoritativeState::default();
+        let pose = |x, yaw| WorldPosition {
+            map: 1,
+            point: Vec3::new(x, 2.0, 3.0),
+            orientation: yaw,
+        };
+        let a = EntityId(7);
+        let b = EntityId(8);
+        let player = pose(1.0, 0.1);
+        reduce(
+            &mut state,
+            ProtocolObservation::PlayerPosition {
+                position: player,
+                moving: false,
+                flags: 0,
+                client_time: 1,
+            },
+        );
+        let vehicle = pose(4.0, std::f32::consts::TAU - 0.02);
+        let old_revision = state.revision;
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(a),
+                position: Some(vehicle),
+                flags: 0,
+            },
+        );
+        assert_eq!(state.position.player, Some(player));
+        assert_eq!(state.control.mover_position, Some(vehicle));
+        assert_eq!(state.revision, old_revision.next());
+
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(b),
+                position: None,
+                flags: 0,
+            },
+        );
+        assert_eq!(state.control.mover, Some(b));
+        assert_eq!(state.control.mover_position, None);
+        assert_eq!(state.position.player, Some(player));
+        let supplied = pose(4.0, 0.02);
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(b),
+                position: Some(supplied),
+                flags: 0,
+            },
+        );
+        assert_eq!(state.control.mover_position, Some(supplied));
+        let previous = state.revision;
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(b),
+                position: Some(supplied),
+                flags: 0,
+            },
+        );
+        assert_eq!(
+            state.revision,
+            previous.next(),
+            "revisions count reduced observations, not orientation changes"
+        );
+    }
+
+    #[test]
     fn controlled_mover_handoff_and_removal_retire_old_capabilities() {
         let mut state = AuthoritativeState::default();
         let a = EntityId(70);
