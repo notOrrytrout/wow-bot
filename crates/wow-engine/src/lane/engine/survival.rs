@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use wow_policy::combat::survival::{Encounter, assess, ring};
+use wow_policy::combat::survival::{Encounter, assess, assess_toward, ring};
 
 const ESCAPE_FAILURE_TTL: Duration = Duration::from_secs(15);
 // The policy generates at most three 16-direction rings per attempt.
@@ -171,6 +171,7 @@ pub(super) struct Safety {
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
     escape_failures: EscapeFailures,
+    escape_travel_goal: Option<(MissionRevision, WorldPosition)>,
     escape_pet_recall: EscapePetRecall,
     death_risks: DeathRisks,
     caster_engagement: CasterEngagement,
@@ -282,6 +283,7 @@ impl Safety {
                     self.encounter = Encounter::default();
                     self.last_assessed = None;
                     self.escape_failures = EscapeFailures::default();
+                    self.escape_travel_goal = None;
                     self.escape_pet_recall = EscapePetRecall::default();
                     self.caster_engagement = CasterEngagement::default();
                     self.release = Retry::default();
@@ -650,7 +652,34 @@ impl LaneEngine {
         let now = Instant::now();
         let protected = self.safety.protection.is_some_and(|t| now < t);
         let player = confirmed_death_risk_owner(&snapshot.state);
-        let mut encounter = assess(
+        let travel_goal = self
+            .pending_movement
+            .as_ref()
+            .filter(|movement| {
+                movement.resume_origin == PlanOrigin::SystemPolicy
+                    && matches!(
+                        movement.purpose,
+                        MovementPurpose::SearchArea | MovementPurpose::FrostmaneExploration
+                    )
+            })
+            .map(|movement| {
+                if let QuestWorkKey::TurnIn { quest } = movement.work.key
+                    && let Some(retry) = self
+                        .turn_in_search_failures
+                        .get(&quest)
+                        .and_then(|failure| failure.retry.as_ref())
+                {
+                    return retry.goal;
+                }
+                movement.destination
+            })
+            .or_else(|| {
+                self.safety
+                    .escape_travel_goal
+                    .filter(|(revision, _)| *revision == self.state.mission_revision)
+                    .map(|(_, goal)| goal)
+            });
+        let mut encounter = assess_toward(
             snapshot,
             |entry, position| {
                 self.safety
@@ -658,6 +687,7 @@ impl LaneEngine {
                     .matches(player, entry, position, now)
             },
             protected,
+            travel_goal,
         );
         if let Some(position) = snapshot
             .state
@@ -717,6 +747,10 @@ impl LaneEngine {
         } else {
             encounter.decision
         };
+        self.safety.escape_travel_goal = (encounter.decision == "flee" || mode == "flee")
+            .then_some(travel_goal)
+            .flatten()
+            .map(|goal| (self.state.mission_revision, goal));
         let event = (mode, target, encounter.player, encounter.companions);
         self.safety.caster_engagement.observe(target.is_some(), now);
         if self

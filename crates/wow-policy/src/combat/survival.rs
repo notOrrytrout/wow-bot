@@ -225,6 +225,17 @@ pub fn assess(
     is_recent_enemy: impl Fn(u32, Option<WorldPosition>) -> bool,
     protected: bool,
 ) -> Encounter {
+    assess_toward(s, is_recent_enemy, protected, None)
+}
+
+/// Preserve normal safety ranking except for a small preference among similarly
+/// safe exits that continue toward the interrupted travel destination.
+pub fn assess_toward(
+    s: &Snapshot,
+    is_recent_enemy: impl Fn(u32, Option<WorldPosition>) -> bool,
+    protected: bool,
+    travel_goal: Option<WorldPosition>,
+) -> Encounter {
     let state = &s.state;
     let player = state.session.character_guid.map(EntityId);
     let me = player.and_then(|id| state.entities.0.get(&id));
@@ -401,6 +412,37 @@ pub fn assess(
         }
     }
     routes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    if let Some(goal) = travel_goal.filter(|goal| {
+        position.is_some_and(|position| position.map == goal.map) && goal.point.is_finite()
+    }) && let Some(&(exposure, pressure, _)) = routes.first()
+    {
+        // Never promote an extra exposed route or one with appreciably
+        // greater endpoint pressure. Keep the usual ranking as the fallback.
+        const NEAR_EQUAL_PRESSURE: f32 = 2.;
+        let distance = |point: Vec3| (point.x - goal.point.x).hypot(point.y - goal.point.y);
+        let initial_distance = distance(start);
+        let rank = |end| {
+            let remaining = distance(end);
+            if remaining < initial_distance
+                && escape_route_is_safe(start, &[end], &out.escape_danger)
+            {
+                remaining
+            } else {
+                f32::INFINITY
+            }
+        };
+        let near_equal = routes
+            .partition_point(|(e, p, _)| *e == exposure && *p <= pressure + NEAR_EQUAL_PRESSURE);
+        let mut preferred = routes[..near_equal]
+            .iter()
+            .copied()
+            .map(|route| (rank(route.2), route))
+            .collect::<Vec<_>>();
+        preferred.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (slot, (_, route)) in routes.iter_mut().zip(preferred) {
+            *slot = route;
+        }
+    }
     out.escape_routes = routes.into_iter().map(|(_, _, p)| p).collect();
     out
 }
@@ -468,6 +510,41 @@ mod tests {
         }
         Snapshot::from_state(&s)
     }
+    #[test]
+    fn escape_prefers_progress_toward_goal_without_crossing_the_threat() {
+        let snapshot = pack(5, 7);
+        let baseline = assess(&snapshot, |_, _| false, false);
+        let start = Vec3::default();
+        let north = WorldPosition {
+            point: Vec3::new(-80., 85., 0.),
+            ..Default::default()
+        };
+        let south = WorldPosition {
+            point: Vec3::new(-80., -85., 0.),
+            ..Default::default()
+        };
+        let assess_goal = |goal| assess_toward(&snapshot, |_, _| false, false, Some(goal));
+        let a = assess_goal(north);
+        let b = assess_goal(south);
+        assert_eq!(a.decision, "flee");
+        assert!(a.escape_routes[0].y > 0.);
+        assert!(b.escape_routes[0].y < 0.);
+        assert!(escape_route_is_safe(
+            start,
+            &a.escape_routes[..1],
+            &a.escape_danger
+        ));
+        let blocked = assess_goal(WorldPosition {
+            point: Vec3::new(85., 0., 0.),
+            ..Default::default()
+        });
+        assert!(blocked.escape_routes[0].x < 0.);
+        assert_eq!(
+            baseline.escape_routes,
+            assess_goal(WorldPosition { map: 1, ..north }).escape_routes
+        );
+    }
+
     #[test]
     fn close_solo_caster_repositions_away_from_one_confirmed_attacker() {
         let mut snapshot = pack(1, 7);
