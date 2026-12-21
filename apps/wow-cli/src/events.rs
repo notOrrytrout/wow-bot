@@ -430,6 +430,62 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
                 })
         }
         "scheduler" => stream == "transitions" && event == "scheduler_deadline_observed",
+        "watchdog" => stream == "transitions" && event == "progress_watchdog",
+        "movement" => {
+            let matches_id = id.is_none_or(|id| row["movement_id"].as_u64() == Some(id));
+            matches_id
+                && ((stream == "movement-heartbeats"
+                    && event == "movement_progress"
+                    && matches!(op, "explain" | "continuity" | "reconciliation"))
+                    || (stream == "navigation"
+                        && match op {
+                            "stalls" => {
+                                matches!(event, "movement_progress_stalled" | "movement_recovery")
+                            }
+                            "continuity" => {
+                                matches!(
+                                    event,
+                                    "movement_arrived"
+                                        | "movement_progress_stalled"
+                                        | "movement_step_selected"
+                                        | "movement_route_installed"
+                                ) || (event == "movement_lifecycle"
+                                    && matches!(
+                                        row["phase"].as_str(),
+                                        Some("observed" | "arrival")
+                                    ))
+                            }
+                            "reconciliation" => {
+                                event == "movement_lifecycle"
+                                    && matches!(
+                                        row["phase"].as_str(),
+                                        Some("dispatched" | "transport" | "observed" | "arrival")
+                                    )
+                            }
+                            _ => matches!(
+                                event,
+                                "movement_lifecycle"
+                                    | "movement_arrived"
+                                    | "movement_progress_stalled"
+                                    | "movement_recovery"
+                                    | "movement_route_requested"
+                                    | "movement_route_installed"
+                                    | "movement_route_rejected"
+                                    | "movement_step_selected"
+                                    | "movement_step_rejected"
+                            ),
+                        }))
+        }
+        "navigation" if op == "surfaces" => {
+            stream == "navigation"
+                && matches!(event, "movement_step_selected" | "movement_step_rejected")
+        }
+        "navigation" if op == "alternatives" => {
+            (stream == "navigation" && event == "quest_search_detour_requested")
+                || (stream == "transitions"
+                    && event == "quest_work_selected"
+                    && row["alternatives"].is_array())
+        }
         "navigation" => {
             stream == "navigation"
                 && (matches!(
@@ -453,6 +509,19 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
         }
         _ => false,
     }
+}
+
+fn local_movement_point(input: &Value) -> Value {
+    let point = input.get("point").unwrap_or(input);
+    let fields = || {
+        Some(json!({
+            "map":input["map"].as_u64(),
+            "x":point["x"].as_f64().filter(|n| n.is_finite())?,
+            "y":point["y"].as_f64().filter(|n| n.is_finite())?,
+            "z":point["z"].as_f64().filter(|n| n.is_finite())?,
+        }))
+    };
+    fields().unwrap_or(Value::Null)
 }
 
 pub fn operational_evidence(
@@ -486,6 +555,15 @@ pub fn operational_evidence(
                     "elapsed_ms","authoritatively_confirmed","confirmed","target_movement_yards","target_map_changed",
                     "observation_scope","stale_samples","result","duration_us","action_id","orientation_evidence","transport_accepted"],
                 "scheduler" => &["gate","configured_wait_ms","elapsed_ms","overshoot_ms","wake_source"],
+                "movement" => &["movement_id","work_id","movement_epoch","phase","action_id",
+                    "transport_accepted","observed_after_dispatch",
+                    "locomotion","mover_controlled","purpose","reason","source","revision","remaining","outcome","attempts"],
+                "watchdog" => &["activity","attempts","elapsed_ms","last_confirmed_progress_ms_ago",
+                    "meaningful_progress","repeated_failure","recommended_action"],
+                "navigation" if op == "surfaces" => &["movement_id","work_id","purpose","locomotion",
+                    "reason","maximum_step","step_remaining","use_3d_arrival"],
+                "navigation" if op == "alternatives" => &["movement_id","quest","kind","reason",
+                    "estimated_walk_yards","competing_walk_yards"],
                 _ => &["movement_id","work_id","purpose","reason","status","source","planning_ms",
                     "elapsed_ms","deadline_ms","remaining","revision","attempt","attempts","outcome"],
             };
@@ -494,6 +572,63 @@ pub fn operational_evidence(
                 if let Some(value) = row.get(*field).filter(|v| !v.is_object() && !v.is_array()) {
                     evidence[*field] = value.clone();
                 }
+            }
+            if group == "movement" {
+                for name in ["planned_position","requested_position","dispatched_position","observed_position"] {
+                    evidence[name] = local_movement_point(&row[name]);
+                }
+                if row["record_type"] == "movement_arrived" {
+                    evidence["observed_position"] = local_movement_point(&row["position"]);
+                    evidence["planned_position"] = local_movement_point(&row["destination"]);
+                }
+            }
+            if group == "watchdog" {
+                let key = &row["key"];
+                evidence["key"] = if let Some(entity) = key["entity"].as_u64() {
+                    json!({"entity":entity})
+                } else if let Some(map) = key["map"].as_u64() {
+                    json!({"map":map,"purpose":key["purpose"].as_str().filter(|p|
+                        p.len() <= 40 && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))})
+                } else {
+                    Value::Null
+                };
+            }
+            if (group, op) == ("navigation", "surfaces") {
+                evidence["geometry"] = row["geometry"].as_object().map_or(Value::Null, |geometry| {
+                    let samples = geometry.get("samples").and_then(Value::as_array).map(|samples| {
+                        samples.iter().take(16).map(|sample| json!({
+                            "available": sample["available"].as_bool(),
+                            "height": sample["height"].as_f64(),
+                        })).collect::<Vec<_>>()
+                    });
+                    let contact = &row["geometry"]["ground_contact_failure"];
+                    let ground_contact_failure = contact.as_object().map(|_| json!({
+                        "observed_z": contact["observed_z"].as_f64(),
+                        "sampled_floor_z": contact["sampled_floor_z"].as_f64(),
+                        "vertical_delta_yards": contact["vertical_delta_yards"].as_f64(),
+                        "maximum_vertical_delta_yards": contact["maximum_vertical_delta_yards"].as_f64(),
+                    }));
+                    json!({
+                        "assessment": geometry.get("assessment").and_then(Value::as_str)
+                            .filter(|value| matches!(*value, "clear" | "blocked" | "unsafe_drop" |
+                                "unknown" | "stale" | "floor_discontinuity" | "unavailable")),
+                        "record_age_ms": geometry.get("record_age_ms").and_then(Value::as_u64),
+                        "samples": samples, "ground_contact_failure": ground_contact_failure,
+                    })
+                });
+            }
+            if (group, op) == ("navigation", "alternatives") {
+                evidence["alternatives"] = json!(row["alternatives"].as_array().map(|alternatives| {
+                    alternatives.iter().take(8).filter_map(|candidate| {
+                        let quest = candidate["quest"].as_u64()?;
+                        let reason = candidate["reason"].as_str().filter(|value| matches!(*value,
+                            "requirements_unmet" | "retry_backoff" | "unverified_destination" |
+                            "outside_short_approach_budget" | "not_selected"));
+                        Some(json!({"quest":quest,"reason":reason,"ready":candidate["ready"].as_bool(),
+                            "npc_verified":candidate["npc_verified"].as_bool(),
+                            "straight_line_yards":candidate["straight_line_yards"].as_f64()}))
+                    }).collect::<Vec<_>>()
+                }));
             }
             if group == "facing" && let Some(samples) = row["orientation_samples"].as_object() {
                 let mut counters = serde_json::Map::new();
@@ -524,13 +659,35 @@ pub fn operational_evidence(
             evidence
         }).collect::<Vec<_>>()),
     };
+    let data = match (group, op) {
+        ("watchdog", "status") => data
+            .as_array()
+            .and_then(|values| values.last())
+            .cloned()
+            .unwrap_or(Value::Null),
+        ("movement", "explain" | "continuity" | "reconciliation" | "stalls")
+        | ("navigation", "surfaces" | "alternatives")
+            if rows.is_empty() =>
+        {
+            Value::Null
+        }
+        _ => data,
+    };
     let observed = if (group, op) == ("scheduler", "latency") {
         data.as_object().is_some_and(|v| !v.is_empty())
     } else {
         !rows.is_empty()
     };
-    json!({"lane":lane,"run_id":run_id,"id":id,"scope":"retained_event_window",
-        "evidence":if observed {"recorded"} else {"not_observed"},"data":data,"quality":quality})
+    let mut report = json!({"lane":lane,"run_id":run_id,"id":id,"scope":"retained_event_window",
+        "evidence":if observed {"recorded"} else {"not_observed"},"data":data,"quality":quality});
+    if (group, op) == ("movement", "continuity") {
+        report["timing"] = if observed {
+            crate::performance::read(rows, "movement")
+        } else {
+            Value::Null
+        };
+    }
+    report
 }
 
 pub fn survival_view(snap: &Value, op: &str, lane: u64, run: Option<&str>, offline: bool) -> Value {
@@ -759,6 +916,7 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "control_connection_closed",
     "mission_installed",
     "movement_fence_changed",
+    "movement_lifecycle",
     "movement_progress",
     "movement_progress_stalled",
     "movement_route_admission_deferred",
@@ -774,6 +932,7 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "player_attached",
     "player_detached",
     "player_movement_takeover",
+    "progress_watchdog",
     "scheduler_waiting",
     "scheduler_deadline_observed",
     "movement_recovery",

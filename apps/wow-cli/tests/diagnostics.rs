@@ -1812,3 +1812,169 @@ fn survival_views_keep_missing_evidence_distinct_and_decisions_scoped() {
     assert_eq!(evidence["data"][1]["assessment"]["reason"], "outnumbered");
     assert!(!evidence.to_string().contains("private"));
 }
+
+#[test]
+fn movement_watchdog_views_keep_retained_evidence_and_unavailable_distinct() {
+    let fixture = Fixture::new();
+    let write = |stream, records: &[(&str, serde_json::Value)]| {
+        let path = diagnostic_path(&fixture.0.join("logs"), stream, LaneId(7));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines: String = records
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, fields))| {
+                let sequence = index + 1;
+                let mut row = json!({"format_version":1,"lane":7,"run_id":"movement-fixture",
+                "unix_ms":sequence,"sequence":sequence,"record_type":kind});
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                row.to_string() + "\n"
+            })
+            .collect();
+        fs::write(path, lines).unwrap();
+    };
+    write(
+        DiagnosticStream::Navigation,
+        &[
+            (
+                "movement_lifecycle",
+                json!({"movement_id":17,"phase":"transport","action_id":99,
+            "movement_epoch":3,"transport_accepted":true,"observed_after_dispatch":false,
+            "dispatched_position":{"x":4,"y":5,"z":6,"other":"private"}}),
+            ),
+            (
+                "movement_lifecycle",
+                json!({"movement_id":17,"phase":"observed","revision":44,"source":"active_mover",
+            "observed_after_dispatch":true,
+            "observed_position":{"map":1,"point":{"x":2,"y":3,"z":4}}}),
+            ),
+            (
+                "movement_step_rejected",
+                json!({"movement_id":17,"geometry":{"assessment":"floor_discontinuity",
+            "probes":{"raw_location":"private"}, "ground_contact_failure":{"destination":{"x":99},
+            "vertical_delta_yards":2.1}}}),
+            ),
+            (
+                "movement_progress_stalled",
+                json!({"movement_id":18,"reason":"no_new_authoritative_position"}),
+            ),
+            (
+                "quest_search_detour_requested",
+                json!({"movement_id":18,"destination":{"x":55}}),
+            ),
+        ],
+    );
+    write(
+        DiagnosticStream::MovementHeartbeat,
+        &[(
+            "movement_progress",
+            json!({"movement_id":17,"source":"active_mover","revision":44,"remaining":9.0}),
+        )],
+    );
+    write(
+        DiagnosticStream::Transition,
+        &[
+            (
+                "quest_work_selected",
+                json!({"quest":18,"alternatives":[{"quest":19,"ready":true,
+            "reason":"unverified_destination","destination":{"x":55}}]}),
+            ),
+            (
+                "progress_watchdog",
+                json!({"activity":"movement","key":{"map":1,"cell":[7,8,9],"purpose":"search_area"},
+            "attempts":3,"last_confirmed_progress_ms_ago":null,"repeated_failure":true}),
+            ),
+        ],
+    );
+    let read = |args: &[&str]| {
+        success(
+            fixture
+                .cli()
+                .args(args)
+                .args([
+                    "--offline",
+                    "--lane",
+                    "7",
+                    "--run",
+                    "movement-fixture",
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let explain = read(&["movement", "explain", "17"]);
+    let rows = explain["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["movement_id"] == 17));
+    assert_eq!(
+        read(&["movement", "continuity"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let reconciliation = read(&["movement", "reconciliation"]);
+    let receipt = reconciliation["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["phase"] == "transport")
+        .unwrap();
+    assert_eq!(receipt["transport_accepted"], true);
+    assert_eq!(receipt["observed_after_dispatch"], false);
+    assert_eq!(
+        receipt["dispatched_position"],
+        json!({"map":null,"x":4.0,"y":5.0,"z":6.0})
+    );
+    assert!(receipt["observed_position"].is_null());
+    assert!(
+        reconciliation["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["observed_position"]["map"] == 1)
+    );
+
+    assert_eq!(read(&["movement", "stalls"])["data"][0]["movement_id"], 18);
+    let geometry = read(&["navigation", "surfaces"])["data"][0]["geometry"].clone();
+    assert_eq!(geometry["assessment"], "floor_discontinuity");
+    assert!(geometry.get("probes").is_none());
+    assert!(
+        geometry["ground_contact_failure"]
+            .get("destination")
+            .is_none()
+    );
+    let alternatives = read(&["navigation", "alternatives"]);
+    assert_eq!(alternatives["data"].as_array().unwrap().len(), 2);
+    assert!(!alternatives.to_string().contains("\"destination\":"));
+    let watchdog = read(&["watchdog", "status"]);
+    assert_eq!(
+        watchdog["data"]["key"],
+        json!({"map":1,"purpose":"search_area"})
+    );
+    assert_eq!(watchdog["data"]["attempts"], 3);
+    assert!(watchdog["data"]["last_confirmed_progress_ms_ago"].is_null());
+    assert_eq!(
+        read(&["movement", "explain", "99"])["evidence"],
+        "not_observed"
+    );
+    let absent = success(
+        fixture
+            .cli()
+            .args([
+                "movement",
+                "stalls",
+                "--offline",
+                "--lane",
+                "7",
+                "--run",
+                "other-run",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(absent["data"].is_null());
+}

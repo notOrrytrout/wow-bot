@@ -28,9 +28,13 @@ const GROUPS: &[(&str, &str)] = &[
     ),
     (
         "navigation",
-        "status route waypoints geometry history export replay failures explain",
+        "status route waypoints geometry history export replay failures explain surfaces alternatives",
     ),
-    ("movement", "progress history stuck"),
+    (
+        "movement",
+        "progress history stuck explain continuity reconciliation stalls",
+    ),
+    ("watchdog", "status history"),
     ("facing", "summary history explain"),
     ("scheduler", "deadlines latency"),
     ("metrics", "summary counters watch"),
@@ -481,9 +485,20 @@ fn execute(m: &ArgMatches) -> Result<()> {
     };
     let evidence_view = matches!(
         (group, op),
-        ("facing", _) | ("scheduler", _) | ("navigation", "failures" | "explain")
+        ("facing" | "scheduler" | "watchdog", _)
+            | (
+                "navigation",
+                "failures" | "explain" | "surfaces" | "alternatives"
+            )
+            | (
+                "movement",
+                "explain" | "continuity" | "reconciliation" | "stalls"
+            )
     );
-    let evidence_id = if matches!((group, op), ("facing" | "navigation", "explain")) {
+    let evidence_id = if matches!(
+        (group, op),
+        ("facing" | "navigation" | "movement", "explain")
+    ) {
         Some(
             val(args, "selector")
                 .and_then(|value| value.parse::<u64>().ok())

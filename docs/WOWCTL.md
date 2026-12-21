@@ -479,3 +479,30 @@ The candidate routes are not proof that a route is currently safe.
 dispatches and selected escape/death records; a dispatch is not an outcome.
 Historical feature classifications are in
 [the historical commit audit](HISTORICAL_FEATURE_COMMIT_AUDIT.md).
+
+### Retained movement and watchdog evidence
+
+All commands accept `--offline --lane <lane> --run <run> --json` and the
+standard retained-row limit. They read existing local diagnostics only.
+
+- `movement explain <movement-id>`: recorded planning, dispatch, receipt,
+  observed progress, arrival, and failure evidence for the selected ID.
+- `movement continuity`: reported position progress, arrivals and stalls.
+  This is not a continuous trajectory or an independent server replay.
+- `movement reconciliation`: dispatch, transport, and position evidence.
+  Worker dispatch means enqueue; transport acceptance is not arrival or a
+  server acknowledgment of position. A missing downstream stage is unknown.
+- `movement stalls`: recorded stalls and recovery outcomes. An empty window
+  does not establish that no stall occurred.
+- `navigation surfaces`: retained step status and bounded geometry samples
+  where present, not a fresh surface probe. A selected step typically has no
+  geometry attached, and a cached sample has its own reported age.
+- `navigation alternatives`: recorded quest work candidates and quest-search
+  detour requests. A request is not a route candidate list or proof of routing.
+- `watchdog status` / `watchdog history`: latest retained watchdog notice or
+  retained notices. These observations aren't an instruction to retry. Route
+  keys omit positional cells in this view; they are not unique route IDs.
+
+The commands keep recorded evidence separate from unavailable evidence. Use
+`quality` to check truncated, missing or partial inputs. Bundles stay
+metadata-only; these local evidence payloads are not added to bundle exports.
