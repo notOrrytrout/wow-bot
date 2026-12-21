@@ -76,12 +76,7 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
     };
 
     for family_id in priorities {
-        let Some(spell) = crate::combat::spells::family_spells(family_id).and_then(|spells| {
-            spells
-                .iter()
-                .find(|spell| snapshot.state.capabilities.spells.contains(spell))
-                .copied()
-        }) else {
+        let Some(spell) = highest_known_rank(snapshot, family_id) else {
             continue;
         };
         if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
@@ -512,6 +507,10 @@ pub fn select_action_without_interrupt(
         return Ok(cast_action(spell, utility_target, combat_cycle(snapshot)));
     }
 
+    if let Some(spell) = select_class_opportunity(snapshot, target) {
+        return Ok(cast_action(spell, target, combat_cycle(snapshot)));
+    }
+
     if let Some(spell) = select_damage_over_time(snapshot, target) {
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
@@ -526,6 +525,61 @@ pub fn select_action_without_interrupt(
         }),
         CombatDecision::Deferred { reason } => Err(reason),
     }
+}
+
+fn highest_known_rank(snapshot: &Snapshot, family: u32) -> Option<u32> {
+    crate::combat::spells::family_spells(family)?
+        .iter()
+        .find(|spell| snapshot.state.capabilities.spells.contains(spell))
+        .copied()
+}
+
+/// Opportunistic actions precede ordinary damage but never replace the
+/// caller's urgent interrupts, healing or existing control utilities.
+fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32> {
+    let state = &snapshot.state;
+    if state.control.mover.is_some() {
+        return None;
+    }
+    let opponent = state.entities.0.get(&target)?;
+    if !opponent.hostile || !opponent.health.is_some_and(|(hp, max)| hp > 0 && hp <= max) {
+        return None;
+    }
+    let player_id = state.session.character_guid.map(EntityId)?;
+    let player = state.entities.0.get(&player_id)?;
+    let family = match state.capabilities.class_id? {
+        // The readiness gate already requires the observed target aura state
+        // plus stance, weapon and rage. Do not infer availability from health %
+        // or from a talent merely being learned.
+        1 => 5308, // Execute
+        9 => {
+            let (hp, max) = player.health?;
+            if hp == 0 || max == 0 || u64::from(hp) * 100 > u64::from(max) * 35 {
+                return None;
+            }
+            6789 // Death Coil
+        }
+        _ => return None,
+    };
+    let spell = highest_known_rank(snapshot, family)?;
+    if family == 6789 {
+        // A defensive cast must not steer a low-health caster toward
+        // a distant target. Let the engine retain final spatial authority.
+        let from = state.position.player?;
+        let to = opponent.position?;
+        let (min, max) = crate::combat::spells::range_for(spell, true)?;
+        if from.map != to.map || !(min..=max).contains(&from.point.distance(to.point)) {
+            return None;
+        }
+    }
+    crate::combat::readiness::check_spell_readiness(
+        snapshot,
+        spell,
+        Some(target),
+        Millis::wall_clock_now().0,
+    )
+    .ok()?;
+    Some(spell)
 }
 
 /// Apply or refresh the highest known DoT in the current combat priorities.
@@ -1573,6 +1627,115 @@ mod tests {
             select(&Snapshot::from_state(&warrior), target),
             CombatDecision::Melee { target }
         );
+    }
+
+    #[test]
+    fn warrior_execute_uses_observed_aura_stance_and_rage_in_arms() {
+        let target = EntityId(9);
+        let me = EntityId(1);
+        let mut warrior = state(1, 0, 1, 400, target);
+        warrior.capabilities.spells.extend([78, 5308]);
+        warrior.inventory.equipment_slots_authoritative = true;
+        warrior.inventory.equipped_items.insert(15, 12282);
+        warrior.entities.0.get_mut(&me).unwrap().shapeshift_form = Some(17);
+        let opponent = warrior.entities.0.get_mut(&target).unwrap();
+        opponent.hostile = true;
+        opponent.health = Some((10, 100));
+        opponent.aura_state = Some(2);
+        let selected = |s: &AuthoritativeState| {
+            select_action_without_interrupt(&Snapshot::from_state(s), target)
+                .unwrap()
+                .command
+        };
+        assert_eq!(
+            selected(&warrior),
+            GameplayCommand::Cast {
+                spell: 5308,
+                target: Some(target)
+            }
+        );
+        warrior.entities.0.get_mut(&target).unwrap().aura_state = Some(0);
+        assert_eq!(
+            selected(&warrior),
+            GameplayCommand::Cast {
+                spell: 78,
+                target: Some(target)
+            }
+        );
+        warrior.entities.0.get_mut(&target).unwrap().aura_state = Some(2);
+        warrior.entities.0.get_mut(&me).unwrap().shapeshift_form = Some(18);
+        assert_eq!(
+            selected(&warrior),
+            GameplayCommand::Cast {
+                spell: 78,
+                target: Some(target)
+            }
+        );
+        let player = warrior.entities.0.get_mut(&me).unwrap();
+        player.shapeshift_form = Some(17);
+        player.power = Some((0, 1000));
+        assert_eq!(selected(&warrior), GameplayCommand::Attack(target));
+    }
+
+    #[test]
+    fn warlock_death_coil_requires_low_health_and_a_live_in_range_hostile() {
+        use wow_domain::{Vec3, WorldPosition};
+
+        let target = EntityId(9);
+        let me = EntityId(1);
+        let mut warlock = state(9, 0, 0, 100, target);
+        warlock.capabilities.spells.extend([686, 6789]);
+        let player = warlock.entities.0.get_mut(&me).unwrap();
+        player.health = Some((35, 100));
+        warlock.position.player = Some(WorldPosition::default());
+        let opponent = warlock.entities.0.get_mut(&target).unwrap();
+        opponent.hostile = true;
+        opponent.health = Some((100, 100));
+        opponent.position = Some(WorldPosition {
+            point: Vec3::new(15., 0., 0.),
+            ..Default::default()
+        });
+
+        let opportunity =
+            |s: &AuthoritativeState| select_class_opportunity(&Snapshot::from_state(s), target);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&warlock), target)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: 6789,
+                target: Some(target)
+            }
+        );
+        warlock.entities.0.get_mut(&me).unwrap().health = Some((36, 100));
+        assert_eq!(opportunity(&warlock), None);
+        warlock.entities.0.get_mut(&me).unwrap().health = Some((20, 100));
+        warlock.capabilities.spell_cooldowns.insert(6789, u64::MAX);
+        assert_eq!(opportunity(&warlock), None);
+        warlock.capabilities.spell_cooldowns.clear();
+        warlock
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 31.;
+        assert_eq!(opportunity(&warlock), None);
+        warlock
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 15.;
+        warlock.entities.0.get_mut(&target).unwrap().hostile = false;
+        assert_eq!(opportunity(&warlock), None);
     }
 
     #[test]
