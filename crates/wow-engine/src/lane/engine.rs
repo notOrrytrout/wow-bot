@@ -82,6 +82,7 @@ struct PendingMovement {
     last_step: Option<Instant>,
     awaiting_progress: bool,
     replanned_without_step: bool,
+    quest_starter_hint: Option<wow_policy::questing::static_hints::QuestStartLocation>,
     operation_budget: Duration,
     purpose: MovementPurpose,
     started_at: Instant,
@@ -5712,6 +5713,7 @@ impl LaneEngine {
             last_step: None,
             awaiting_progress: false,
             replanned_without_step: false,
+            quest_starter_hint: None,
             operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
             started_at: now,
@@ -6013,6 +6015,23 @@ impl LaneEngine {
             return true;
         }
         if let Some(active) = self.pending_movement.as_ref() {
+            let now = Instant::now();
+            let exhausted_hint = active.quest_starter_hint.as_ref().is_some_and(|hint| {
+                active.destination_map_known
+                    && !self.quest_starter_hint_is_eligible(active.destination.map, hint, now)
+            });
+            let unavailable_giver = matches!(active.work.key, QuestWorkKey::AcquireQuest { .. })
+                && matches!(active.resume, Some(GameplayCommand::Interact(giver))
+                if self.state.authoritative.quests.giver_status.get(&giver).is_some_and(
+                    |&status| status <= 10 && !wow_state::quests::quest_giver_has_available_quest(status),
+                ));
+            if exhausted_hint || unavailable_giver {
+                self.stop_active_movement_for_handoff(
+                    "quest giver no longer has an available quest",
+                )
+                .await;
+                return true;
+            }
             if active.purpose == MovementPurpose::FrostmaneExploration
                 && !self.frostmane_movement_is_current()
             {
@@ -6438,7 +6457,10 @@ impl LaneEngine {
                     movement.work.key,
                     QuestWorkKey::AcquireQuest { quest: None }
                 )
-                && matches!(movement.resume, Some(GameplayCommand::QueryQuestGivers)))
+                && matches!(
+                    movement.resume,
+                    Some(GameplayCommand::QueryQuestGivers | GameplayCommand::Interact(_))
+                ))
             || matches!(
                 movement.purpose,
                 MovementPurpose::LocalExploration
@@ -8028,6 +8050,23 @@ impl LaneEngine {
                 .await;
         }
 
+        if self.state.mission.permissions.contains(PermissionSet::MOVE)
+            && let Some((giver, _)) =
+                self.quest_discovery_giver_within(now, QUEST_START_HUB_SWEEP_RADIUS_YARDS)
+            && let Some(destination) = self.state.authoritative.entities.0[&giver].position
+        {
+            let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+            self.queue_world_movement(
+                destination,
+                QUEST_START_ARRIVAL_RANGE,
+                Some(GameplayCommand::Interact(giver)),
+                PlanOrigin::SystemPolicy,
+                work,
+                MovementPurpose::SearchArea,
+            );
+            return true;
+        }
+
         if let Some(player) = self.active_mover_position() {
             let active_quests = &self.state.authoritative.quests.active;
             let radius = if active_quests.is_empty() {
@@ -8054,25 +8093,7 @@ impl LaneEngine {
                                 && hub.point.distance(player.point) > radius
                                 && hub.point.distance(start.location) <= radius
                         }))
-                    && !self.giver_retry_after.iter().any(|(giver, (_, until))| {
-                        *until > now
-                            && self.state.authoritative.entities.0.get(giver).is_some_and(
-                                |entity| {
-                                    let same_kind = match start.giver_kind {
-                                wow_infra::world_knowledge::KnowledgeEntityKind::Creature =>
-                                    entity.kind == wow_state::entities::EntityKind::Unit,
-                                wow_infra::world_knowledge::KnowledgeEntityKind::GameObject =>
-                                    entity.kind == wow_state::entities::EntityKind::GameObject,
-                            };
-                                    same_kind
-                                        && entity.entry == start.giver_entry_id
-                                        && entity.position.is_some_and(|position| {
-                                            position.map == player.map
-                                                && position.point.distance(start.location) <= 4.
-                                        })
-                                },
-                            )
-                    })
+                    && self.quest_starter_hint_is_eligible(player.map, start, now)
             })
             .min_by(|a, b| {
                 let prefers = |point| {
@@ -8103,6 +8124,9 @@ impl LaneEngine {
                     work,
                     MovementPurpose::SearchArea,
                 );
+                if let Some(movement) = &mut self.pending_movement {
+                    movement.quest_starter_hint = Some(start);
+                }
                 return true;
             }
         }
@@ -8207,7 +8231,7 @@ impl LaneEngine {
             let state = &self.state.authoritative;
             let hint = wow_policy::questing::static_hints::nearby_quest_hub(
                 player.map, player.point, state.capabilities.class_id, |hint| {
-                    !state.quests.completed.contains(&hint.quest_id)
+                    self.quest_starter_hint_is_eligible(player.map, hint, now)
                         && !self.empty_quest_hub_was_checked(player.map, hint.location)
                         && !self.quest_start_search_attempts.contains(&quest_start_search_point_key(player.map, hint.location))
                 })?;
@@ -8388,7 +8412,76 @@ impl LaneEngine {
             .then_some(distance)
     }
 
+    /// A matched live spawn beats a catalog hint. Missing/unknown status
+    /// still warrants discovery; it does not establish that there is an offer.
+    fn quest_starter_hint_is_eligible(
+        &self,
+        map: u32,
+        hint: &wow_policy::questing::static_hints::QuestStartLocation,
+        now: Instant,
+    ) -> bool {
+        use wow_infra::world_knowledge::KnowledgeEntityKind;
+        use wow_state::entities::EntityKind;
+        let state = &self.state.authoritative;
+        if state.quests.active.contains_key(&hint.quest_id)
+            || state.quests.completed.contains(&hint.quest_id)
+        {
+            return false;
+        }
+        let kind = match hint.giver_kind {
+            KnowledgeEntityKind::Creature => EntityKind::Unit,
+            KnowledgeEntityKind::GameObject => EntityKind::GameObject,
+        };
+        let mut matched = false;
+        for entity in state.entities.0.values() {
+            if entity.kind != kind
+                || entity.entry != hint.giver_entry_id
+                || !entity.position.is_some_and(|position| {
+                    position.map == map && position.point.distance(hint.location) <= 4.
+                })
+            {
+                continue;
+            }
+            matched = true;
+            if self
+                .giver_retry_after
+                .get(&entity.id)
+                .is_some_and(|(_, until)| *until > now)
+            {
+                continue;
+            }
+            if state
+                .quests
+                .giver_status
+                .get(&entity.id)
+                .is_none_or(|&status| {
+                    status > 10 || wow_state::quests::quest_giver_has_available_quest(status)
+                })
+            {
+                return true;
+            }
+        }
+        !matched
+    }
+
+    fn quest_discovery_giver_is_available(&self, giver: EntityId, now: Instant) -> bool {
+        self.state
+            .authoritative
+            .quests
+            .giver_status
+            .get(&giver)
+            .is_some_and(|&status| wow_state::quests::quest_giver_has_available_quest(status))
+            && !self
+                .giver_retry_after
+                .get(&giver)
+                .is_some_and(|(_, until)| *until > now)
+    }
+
     fn nearby_quest_discovery_giver(&self, now: Instant) -> Option<(EntityId, u8)> {
+        self.quest_discovery_giver_within(now, QUEST_DISCOVERY_STATUS_RADIUS)
+    }
+
+    fn quest_discovery_giver_within(&self, now: Instant, radius: f32) -> Option<(EntityId, u8)> {
         let player = self.active_mover_position()?;
         self.state
             .authoritative
@@ -8396,12 +8489,7 @@ impl LaneEngine {
             .giver_status
             .iter()
             .filter_map(|(&giver, &status)| {
-                if !wow_state::quests::quest_giver_has_available_quest(status)
-                    || self
-                        .giver_retry_after
-                        .get(&giver)
-                        .is_some_and(|(_, until)| *until > now)
-                {
+                if !self.quest_discovery_giver_is_available(giver, now) {
                     return None;
                 }
                 let distance = self.quest_discovery_giver_distance(giver)?;
@@ -8409,8 +8497,7 @@ impl LaneEngine {
                 let rank = self
                     .quest_discovery_sweep
                     .map_or(1, |sweep| sweep.rank(player, position.point, now));
-                (distance <= QUEST_DISCOVERY_STATUS_RADIUS)
-                    .then_some((giver, status, distance, rank))
+                (distance <= radius).then_some((giver, status, distance, rank))
             })
             .min_by(|a, b| {
                 a.3.cmp(&b.3)
@@ -10318,9 +10405,21 @@ impl LaneEngine {
         if self.collection_work_no_longer_needed(work) {
             return true;
         }
-        if matches!(command, GameplayCommand::Interact(_))
+        if let GameplayCommand::Interact(giver) = command
             && matches!(work, QuestWorkKey::AcquireQuest { .. })
         {
+            if self
+                .state
+                .authoritative
+                .quests
+                .giver_status
+                .get(&giver)
+                .is_some_and(|&status| {
+                    status <= 10 && !wow_state::quests::quest_giver_has_available_quest(status)
+                })
+            {
+                return true;
+            }
             // Arrival releases the old movement work. Restore its narrow
             // acquisition context so the actual send owns the giver response.
             self.set_work(work.clone());
@@ -16814,6 +16913,118 @@ mod tests {
         };
         assert_eq!(pick(now), Some(point(13.)));
         assert_eq!(pick(now + QUEST_DISCOVERY_SWEEP_TIME), Some(point(3.)));
+    }
+
+    #[test]
+    fn static_starter_hint_defers_to_authoritative_status_for_that_spawn() {
+        let mut state = wow_state::AuthoritativeState::default();
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(35., 0., 0.),
+            ..Default::default()
+        };
+        let hint = wow_policy::questing::static_hints::QuestStartLocation {
+            quest_id: 7,
+            giver_entry_id: 123,
+            giver_kind: wow_infra::world_knowledge::KnowledgeEntityKind::Creature,
+            giver_name: None,
+            location: position.point,
+            distance: 35.,
+        };
+        for (id, where_) in [
+            (EntityId(10), position),
+            (EntityId(11), WorldPosition { map: 1, ..position }),
+            (
+                EntityId(12),
+                WorldPosition {
+                    point: Vec3::new(55., 0., 0.),
+                    ..position
+                },
+            ),
+        ] {
+            state.entities.0.insert(
+                id,
+                wow_state::entities::EntityState {
+                    id,
+                    entry: hint.giver_entry_id,
+                    kind: wow_state::entities::EntityKind::Unit,
+                    position: Some(where_),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+            .quests
+            .giver_status
+            .extend([(EntityId(11), 8), (EntityId(12), 8)]);
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let now = Instant::now();
+        assert!(engine.quest_starter_hint_is_eligible(0, &hint, now));
+        engine
+            .state
+            .authoritative
+            .quests
+            .giver_status
+            .insert(EntityId(10), 0);
+        assert!(!engine.quest_starter_hint_is_eligible(0, &hint, now));
+        engine
+            .state
+            .authoritative
+            .quests
+            .giver_status
+            .insert(EntityId(10), 8);
+        assert!(engine.quest_starter_hint_is_eligible(0, &hint, now));
+        engine
+            .state
+            .authoritative
+            .quests
+            .completed
+            .push(hint.quest_id);
+        assert!(!engine.quest_starter_hint_is_eligible(0, &hint, now));
+    }
+
+    #[tokio::test]
+    async fn quest_discovery_prefers_a_visible_available_giver_and_cancels_on_negative_status() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        let giver = EntityId(44);
+        state.entities.0.insert(
+            giver,
+            wow_state::entities::EntityState {
+                id: giver,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(30., 0., 0.),
+                    ..Default::default()
+                }),
+                npc_flags: Some(2),
+                ..Default::default()
+            },
+        );
+        state.quests.giver_status.insert(giver, 8);
+        let (mut engine, mut output) = test_engine(Mission::quest(MissionId(1)), state);
+        assert!(engine.tick_quest().await);
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("approach the visible giver");
+        assert_eq!(movement.resume, Some(GameplayCommand::Interact(giver)));
+        assert!(output.try_recv().is_err(), "no remote interaction");
+        engine
+            .state
+            .authoritative
+            .quests
+            .giver_status
+            .insert(giver, 0);
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        while let Ok(message) = output.try_recv() {
+            assert!(matches!(message, WorkerToProxy::Action(action)
+                if action.command() == &GameplayCommand::StopMovement));
+        }
     }
 
     #[test]

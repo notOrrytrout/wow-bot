@@ -25,6 +25,21 @@ unchanged observation and command interface. Use the
   authorities. The generic watchdog does not change movement, treat a facing
   fallback as objective progress, or preempt death/survival.
 
+## Server status before starter hints
+
+A server-reported available quest from a visible giver on the same map and
+floor is preferred over a static starter hint within the bounded discovery
+range. The worker still walks into interaction range before opening the
+giver. A reported unavailable status for the matching live spawn beats the
+catalog hint; a different map or spawn cannot veto it. A known-unavailable
+giver or a starter whose quest is already in the journal or completed is
+not pursued for acquisition. A matching status change while approaching
+cancels the walk instead of opening the giver.
+
+Unseen givers and unknown status remain search leads, not confirmed offers.
+The fallback still requests server status and can choose a mapped hub when
+there is no actionable local evidence.
+
 ## Empty journal hub search
 
 When the empty-journal fallback is allowed, the worker can look for a nearby group of quest givers. This is separate from the search for a specific active objective.
