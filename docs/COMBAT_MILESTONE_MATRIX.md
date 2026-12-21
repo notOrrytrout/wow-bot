@@ -45,3 +45,80 @@ synthetic. Independent client captures, authoritative live health/rage/swing
 updates, and platform runs beyond Mini were not supplied to this audit.
 The field views are offline-verified separately from their worker publisher.
 Missing evidence remains unavailable, not an implicit rejection or parity claim.
+
+### Which command to use
+
+| View | Retained evidence |
+|---|---|
+| `combat rotation` | Policy stage, selected candidate, candidates considered, decision and fallback reasons. |
+| `combat candidates` | The candidate evidence actually recorded by the worker, not a reconstruction from known spells. |
+| `combat rejected` | Only explicitly rejected candidates, with their recorded reasons. |
+| `combat resources` | Observed health and power plus any separately published resource evidence. |
+| `combat cooldowns` | Recorded spell cooldowns plus any separately published readiness evidence. An omitted cooldown is not proof that a spell is ready. |
+| `combat explain` | Rotation, available context, pending action, and last confirmed result. Planned, dispatched, and confirmed events are not interchangeable. |
+
+For example, add `--home DIR --lane 7 --offline --json` to any of these
+views to inspect that lane's retained file. Use the matching `--run` if a
+run identifier is known. Old and partial records may lack every rotation
+field; no new game action is issued to fill those gaps.
+
+`wowctl talents status` and `wowctl talents explain` read the retained
+progression state and its provenance. `talents build`, `available`,
+`next`, and `validate` show only the corresponding published evidence;
+`talents history` reads retained talent events. These commands are
+read-only and cannot authorize or spend points. Verify the lane, run,
+and freshness before trusting an old snapshot; unknown free points and
+known zero spendable points are different states.
+
+### Character-development configuration
+
+The proposed opt-in belongs under `runtime_tuning.character_development`:
+
+```toml
+[runtime_tuning.character_development]
+auto_talents = false
+# specialization_tree = 0
+```
+
+The default is off. When supported, `specialization_tree` is a numeric
+class-local tree index (0–2), not a spell ID or a talent rank. Leave it
+unset unless a reviewed build exists and that tree is compatible with
+the observed character. Existing authoritative character choices take
+precedence; missing, incompatible, or stale observations must not
+trigger allocation. Neither setting requests a respec or authorizes
+overwriting existing talents. A proposed rank and a dispatched request
+are not confirmation: fresh observed rank in the same character, world
+entry, and talent group is the relevant evidence.
+
+The matrix and fixtures establish bounded offline behavior only, not
+live realm confirmation, client UI parity, universal specialization
+coverage, or permission to start the bot or a server.
+
+### Reviewed builds and remaining class gaps
+
+Of 30 decoded historical build entries, 28 passed full 71-point allocation
+simulations against the available stock WotLK build 12340 talent data.
+Two entries remain visible for diagnostics but are quarantined from the
+reviewed/stock allocator: Retribution Paladin talent 1756 requires missing
+prerequisite 1409; Frost Death Knight talent 1993 requires missing
+prerequisite 1994. This is an offline validation result, not validation
+against every client setup or confirmation of any live allocation.
+
+The scoped combat changes cover Warrior Execute (target aura, stance,
+weapon and rage checks), in-range ready low-health Warlock Death Coil,
+petless Hunter close-range melee, and Rogue Eviscerate at four or five
+observed points on the current target. The following still need matched
+evidence or behavior tests before claiming parity:
+
+- **Warrior:** target-scoped Overpower expiry and pending/consumed
+  acknowledgments for additional next-swing abilities.
+- **Warlock:** modified Life Tap costs and Drain Soul XP eligibility.
+- **Rogue:** reliable target geometry and stealth for rear openers.
+- **Paladin and Priest:** seal/blessing choice and shield timing.
+- **Mage and Druid:** mana-channel use and form/HoT sequencing.
+- **Shaman and Death Knight:** deployed totem/proc state and
+  disease-dependent ability ordering.
+
+Verified source support for shared interrupts, heals, owned DoTs,
+resources, forms, reagents, runes and all ten class priority sets is not
+the same thing as a full legacy class port.
