@@ -141,8 +141,8 @@ When a live quest target is already grounded but out of range, `NeedsMovement` c
 ## Quest discovery distance and full bags
 
 The offline quest-giver fixture checks that a visible NPC with confirmed quest
-status at 64 yards is approached, not interacted with remotely. The approach
-range is 80 yards; the nearby interaction and same-floor checks are unchanged.
+status at 106 yards is approached, not interacted with remotely. The approach
+range is 120 yards; the nearby interaction and same-floor checks are unchanged.
 
 The full-bag fixtures verify that authoritative zero free slots can trigger
 cleanup before a loot error. A known usable bag goes into an empty bag slot

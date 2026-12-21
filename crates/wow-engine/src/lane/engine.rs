@@ -379,7 +379,7 @@ const TURN_IN_SEARCH_RANGE: f32 = 5.0;
 const TURN_IN_SEARCH_RETRY_DISTANCE: f32 = 50.0;
 const QUEST_START_ARRIVAL_RANGE: f32 = 5.0;
 const QUEST_DISCOVERY_STATUS_RADIUS: f32 = 15.0;
-const QUEST_DISCOVERY_APPROACH_RADIUS: f32 = 80.0;
+const QUEST_DISCOVERY_APPROACH_RADIUS: f32 = 120.0;
 const QUEST_DISCOVERY_SWEEP_RADIUS: f32 = 18.0;
 const QUEST_DISCOVERY_SWEEP_TIME: Duration = Duration::from_secs(30);
 
@@ -17424,7 +17424,7 @@ mod tests {
                 kind: wow_state::entities::EntityKind::Unit,
                 interactable: true,
                 position: Some(WorldPosition {
-                    point: Vec3::new(64., 0., 0.),
+                    point: Vec3::new(106., 0., 0.),
                     ..Default::default()
                 }),
                 npc_flags: Some(2),
