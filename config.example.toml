@@ -13,3 +13,9 @@ world_port = 8085
 [proxy.player]
 auth_bind = '127.0.0.1:3725'
 world_bind = '127.0.0.1:8086'
+
+
+# Optional talent spending stays off unless explicitly enabled.
+[runtime_tuning.character_development]
+auto_talents = false
+# specialization_tree = 0

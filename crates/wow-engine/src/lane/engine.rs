@@ -45,6 +45,7 @@ mod frostmane;
 mod local_search;
 mod loot_lifecycle;
 mod profession_materials;
+mod talent_progression;
 mod taming;
 mod turn_in_route;
 use debug_action::PendingDebugAction;
@@ -734,6 +735,7 @@ pub struct LaneEngine {
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     combat_evidence: combat_evidence::CombatEvidence,
+    talent_flow: talent_progression::TalentFlow,
     last_dispatch: DispatchOutcome,
     wake_source: WakeSource,
     mission_character: Option<u64>,
@@ -882,6 +884,7 @@ impl LaneEngine {
             current_work: None,
             last_wait_reason: None,
             combat_evidence: Default::default(),
+            talent_flow: Default::default(),
             last_dispatch: DispatchOutcome::Rejected,
             wake_source: WakeSource::Unknown,
             mission_character: None,
@@ -1332,14 +1335,7 @@ impl LaneEngine {
                 "form":player.and_then(|e|e.shapeshift_form),
                 "resources":{"power_type":player.and_then(|e|e.power_type),"runes":caps.runes,"combo_points":caps.combo_points},
                 "cooldowns":{"global_spell":caps.global_cooldown_spell,"global_started_at_ms":caps.global_cooldown_started_at_ms}},
-            "talent_progression":{
-                "active_group":caps.active_talent_group,"group_count":caps.talent_group_count,
-                "unspent_points":caps.unspent_talent_points,
-                "provenance":caps.talent_observation,
-                "ranks":caps.talent_observation.map(|_| &caps.active_talents),
-                "specialization_tree":caps.specialization_tree,
-                "active_glyphs":caps.active_glyph_properties,
-            },
+            "talent_progression": self.talent_flow.report(state, self.runtime_tuning.character_development, now),
             "quest":{"active":&objective_progress,"objectives":&objective_progress,
                 "search":search,"blockers":blockers,
                 "available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
@@ -2153,7 +2149,15 @@ impl LaneEngine {
                 if let ProtocolObservation::PlayerPosition { moving, .. } = &o {
                     self.observe_gift_trade_motion(*moving);
                 }
+                let talent_update = matches!(&o, ProtocolObservation::PlayerTalents { .. });
                 let delta = reduce(&mut self.state.authoritative, o);
+                if talent_update {
+                    self.talent_flow.refresh(
+                        &self.state.authoritative,
+                        self.runtime_tuning.character_development,
+                        Instant::now(),
+                    );
+                }
                 self.refresh_debug_vendor_quote(new_vendor, Instant::now());
                 // Ordinary position/entity updates cannot change the active roll IDs.
                 if delta.changed.iter().any(|section| section == "group") {
@@ -2512,6 +2516,7 @@ impl LaneEngine {
                 }
                 if self.state.ownership != generation || !bot_allowed {
                     self.combat_evidence.clear_pending();
+                    self.talent_flow.cancel_pending("control_changed");
                     self.gift_trade = Default::default();
                 }
                 self.state.ownership = generation;
@@ -2598,6 +2603,7 @@ impl LaneEngine {
 
     fn install_mission(&mut self, m: Mission) {
         self.combat_evidence = Default::default();
+        self.talent_flow.cancel_pending("mission_changed");
         self.quest_discovery_sweep = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
@@ -2695,6 +2701,7 @@ impl LaneEngine {
     async fn tick_mission(&mut self) -> bool {
         self.expire_bot_loot(Instant::now());
         if !self.state.runnable() {
+            self.talent_flow.cancel_pending("paused");
             self.update_debug_action();
             self.finish_pending_facing("cancelled", "paused");
             self.pending_dismount = None;
@@ -2702,6 +2709,7 @@ impl LaneEngine {
             return true;
         }
         if self.state.activation != ActivationStage::Act {
+            self.talent_flow.cancel_pending("activation_changed");
             self.finish_debug_action("cancelled", "activation_changed");
             self.finish_pending_facing("cancelled", "activation_changed");
             self.pending_dismount = None;
@@ -2719,6 +2727,18 @@ impl LaneEngine {
             return true;
         }
         let life_status = self.player_life_status();
+        if life_status != PlayerLifeStatus::Alive
+            || self
+                .state
+                .authoritative
+                .session
+                .character_guid
+                .and_then(|id| self.state.authoritative.entities.0.get(&EntityId(id)))
+                .and_then(|entity| entity.in_combat())
+                == Some(true)
+        {
+            self.talent_flow.cancel_pending("not_alive_or_in_combat");
+        }
         if self.last_logged_player_life_status != Some(life_status) {
             if life_status == PlayerLifeStatus::Dead
                 && self.last_logged_player_life_status == Some(PlayerLifeStatus::Alive)
@@ -3026,6 +3046,9 @@ impl LaneEngine {
             return result;
         }
         if self.maintenance_eligible() {
+            if let Some(result) = self.tick_character_development().await {
+                return result;
+            }
             if let Some(result) = self.tick_equipment_repair(&snapshot).await {
                 return result;
             }
@@ -3837,6 +3860,50 @@ impl LaneEngine {
         self.battleground_exit_retry_after = None;
     }
 
+    async fn tick_character_development(&mut self) -> Option<bool> {
+        let config = self.runtime_tuning.character_development;
+        let now = Instant::now();
+        self.talent_flow
+            .refresh(&self.state.authoritative, config, now);
+        if !self
+            .state
+            .mission
+            .permissions
+            .contains(PermissionSet::MAINTENANCE)
+        {
+            return None;
+        }
+        let character = EntityId(self.state.authoritative.session.character_guid?);
+        if !crate::action::talent_spend_is_idle(&self.state.authoritative, character) {
+            return None;
+        }
+        let pending = self
+            .talent_flow
+            .prepare(&self.state.authoritative, config, now)?;
+        let command = GameplayCommand::LearnTalent {
+            character: pending.scope.character,
+            talent: pending.point.talent_id,
+            rank: pending.point.requested_rank,
+            tree: pending.tree,
+            active_group: pending.scope.group,
+            observation_revision: StateRevision(pending.revision),
+        };
+        self.talent_flow.authorized_tree = Some(pending.tree);
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let running = self.propose_command(command, false).await;
+        self.talent_flow.authorized_tree = None;
+        if !running {
+            return Some(false);
+        }
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.talent_flow.dispatched(pending);
+            Some(true)
+        } else {
+            self.talent_flow.fail("not_dispatched", now);
+            None
+        }
+    }
+
     fn validation_context(&self) -> ValidationContext {
         let maintenance = &self.runtime_tuning.maintenance;
         ValidationContext {
@@ -3848,6 +3915,7 @@ impl LaneEngine {
             professions: maintenance.professions.clone(),
             battleground_pvp_authorized: self.battleground_pvp_authorized(),
             fresh_group_loot_rolls: self.fresh_group_loot_rolls(Instant::now()),
+            authorized_talent_tree: self.talent_flow.authorized_tree,
         }
     }
 
@@ -12047,6 +12115,7 @@ impl LaneEngine {
         self.cancel_route_job();
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "session_reset");
+        self.talent_flow = Default::default();
         self.combat_evidence = Default::default();
         self.facing_trace = None;
         self.facing_transport_trace = None;
@@ -15160,6 +15229,92 @@ mod tests {
             .expect("full-bag relief should queue travel to a vendor");
         assert_eq!(movement.destination.point, destination);
         assert_eq!(movement.destination.map, initial_spawn.1.map_id);
+    }
+
+    #[tokio::test]
+    async fn character_development_is_opt_in_and_waits_for_authoritative_talent_rank() {
+        let player = EntityId(71);
+        let mut state = wow_state::AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: player.0,
+                position: Some(WorldPosition::default()),
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+        state.entities.0.insert(
+            player,
+            wow_state::entities::EntityState {
+                id: player,
+                kind: wow_state::entities::EntityKind::Player,
+                level: Some(10),
+                health: Some((10, 10)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        state.auras.by_entity.entry(player).or_default();
+        reduce(
+            &mut state,
+            ProtocolObservation::PlayerTalents {
+                unspent_points: Some(1),
+                group_count: Some(1),
+                active_group: Some(0),
+                talents: vec![],
+                glyph_properties: Some(vec![]),
+            },
+        );
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine
+            .runtime_tuning
+            .character_development
+            .specialization_tree = Some(0);
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(
+            proxy.try_recv().is_err(),
+            "default-off policy only computes a preview"
+        );
+        engine.runtime_tuning.character_development.auto_talents = true;
+        assert_eq!(engine.tick_character_development().await, Some(true));
+        let first = proxy.try_recv().expect("validated typed point");
+        let WorkerToProxy::Action(first) = first else {
+            panic!("expected talent action")
+        };
+        let GameplayCommand::LearnTalent { talent, rank, .. } = first.command() else {
+            panic!("expected talent point")
+        };
+        assert_eq!(*rank, 0);
+        let report = |engine: &LaneEngine| {
+            engine.talent_flow.report(
+                &engine.state.authoritative,
+                engine.runtime_tuning.character_development,
+                Instant::now(),
+            )
+        };
+        assert_eq!(report(&engine)["result"]["status"], "awaiting_confirmation");
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(
+            proxy.try_recv().is_err(),
+            "never retry or learn twice from the same observation"
+        );
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::PlayerTalents {
+                    unspent_points: Some(0),
+                    group_count: Some(1),
+                    active_group: Some(0),
+                    talents: vec![wow_state::capabilities::TalentRank {
+                        talent_id: *talent,
+                        rank: *rank,
+                    }],
+                    glyph_properties: Some(vec![]),
+                },
+            ))
+            .await;
+        assert_eq!(report(&engine)["result"]["status"], "confirmed");
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(proxy.try_recv().is_err());
     }
 
     #[tokio::test]

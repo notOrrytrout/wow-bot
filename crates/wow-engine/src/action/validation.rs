@@ -1667,6 +1667,26 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
     }
 }
 
+pub(crate) fn talent_spend_is_idle(
+    state: &wow_state::AuthoritativeState,
+    character: EntityId,
+) -> bool {
+    state.entities.0.get(&character).is_some_and(|player| {
+        player
+            .health
+            .is_some_and(|(health, maximum)| health > 0 && maximum >= health)
+            && player.kind == wow_state::entities::EntityKind::Player
+            && player.in_combat() == Some(false)
+    }) && state.auras.by_entity.contains_key(&character)
+        && !state
+            .auras
+            .has_any(character, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        && !state.position.moving
+        && state.control.mover.is_none()
+        && state.transport.attached != Some(true)
+        && !state.active_casts.contains_key(&character)
+}
+
 fn talent_purchase_is_current(
     snapshot: &Snapshot,
     authorized_tree: Option<u8>,
@@ -1684,26 +1704,11 @@ fn talent_purchase_is_current(
     let Some(evidence) = talent_evidence(state) else {
         return false;
     };
-    let Some(player) = state.entities.0.get(&character) else {
-        return false;
-    };
     if authorized_tree != Some(tree)
         || evidence.scope.character != character
         || evidence.scope.group != active_group
         || evidence.revision != observation_revision.get()
-        || !player
-            .health
-            .is_some_and(|(health, maximum)| health > 0 && maximum >= health)
-        || player.kind != wow_state::entities::EntityKind::Player
-        || player.in_combat() != Some(false)
-        || !state.auras.by_entity.contains_key(&character)
-        || state
-            .auras
-            .has_any(character, &[wow_state::life::GHOST_AURA_SPELL_ID])
-        || state.position.moving
-        || state.control.mover.is_some()
-        || state.transport.attached == Some(true)
-        || state.active_casts.contains_key(&character)
+        || !talent_spend_is_idle(state, character)
         || evidence.ranks.is_some_and(|ranks| !ranks.is_empty())
             && state.capabilities.specialization_tree != Some(tree)
     {

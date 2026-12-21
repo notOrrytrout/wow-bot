@@ -28,6 +28,10 @@
         },
         "bank_keep_item_ids": []
       },
+      "character_development": {
+        "auto_talents": false,
+        "specialization_tree": null
+      },
       "group": {
         "threat_delay_ms": 1500,
         "loot": {

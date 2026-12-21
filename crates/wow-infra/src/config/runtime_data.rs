@@ -55,6 +55,28 @@ pub struct RuntimeTuning {
     pub movement: MovementTuning,
     pub maintenance: MaintenanceTuning,
     pub group: GroupTuning,
+    pub character_development: CharacterDevelopmentTuning,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CharacterDevelopmentTuning {
+    pub auto_talents: bool,
+    /// Optional reviewed tree for a fresh character. Existing choices win.
+    #[serde(deserialize_with = "deserialize_specialization_tree")]
+    pub specialization_tree: Option<u8>,
+}
+
+fn deserialize_specialization_tree<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u8>, D::Error> {
+    let value = Option::<u8>::deserialize(deserializer)?;
+    if value.is_some_and(|tree| tree >= 3) {
+        return Err(serde::de::Error::custom(
+            "specialization_tree must be 0, 1, or 2",
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,5 +376,28 @@ mod profession_selection_tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod character_development_tests {
+    use super::*;
+
+    #[test]
+    fn auto_talents_is_disabled_and_specialization_is_validated() {
+        let defaults: RuntimeTuning = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.character_development.auto_talents);
+        assert!(defaults.character_development.specialization_tree.is_none());
+        let config: RuntimeTuning =
+            toml::from_str("[character_development]\nauto_talents = true\nspecialization_tree = 2")
+                .unwrap();
+        assert!(config.character_development.auto_talents);
+        assert_eq!(config.character_development.specialization_tree, Some(2));
+        assert!(
+            serde_json::from_str::<RuntimeTuning>(
+                r#"{"character_development":{"specialization_tree":3}}"#,
+            )
+            .is_err()
+        );
     }
 }
