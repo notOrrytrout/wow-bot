@@ -1,0 +1,147 @@
+//! Turn toward the first safe route segment while standing still.
+use super::*;
+use crate::action::spatial::{angular_distance, desired_orientation};
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
+
+#[derive(Clone, Debug, Default)]
+pub(super) enum RouteTurn {
+    #[default]
+    Ready,
+    // The proxy does not echo FaceDirection. Keep the requested angle local
+    // to this route and never write it into observed player state.
+    Turning {
+        requested: f32,
+        target: f32,
+    },
+    Done,
+}
+
+impl PendingMovement {
+    pub(super) fn next_route_turn(&mut self, player: WorldPosition, next: Vec3) -> Option<f32> {
+        let routine = match self.purpose {
+            MovementPurpose::ApproachGroundedTarget => {
+                self.resume.as_ref().is_some_and(|command| {
+                    crate::action::spatial::npc_front_approach_target(command).is_some()
+                })
+            }
+            MovementPurpose::SearchArea
+            | MovementPurpose::LocalExploration
+            | MovementPurpose::EmptyQuestField(_)
+            | MovementPurpose::RepairVendor
+            | MovementPurpose::ClassTrainer
+            | MovementPurpose::ClassTrainingVendor
+            | MovementPurpose::ProfessionTrainer
+            | MovementPurpose::Banker => true,
+            _ => false,
+        };
+        if !routine || self.resume_origin == PlanOrigin::Recovery || self.awaiting_progress {
+            return None;
+        }
+        let heading = desired_orientation(player.point, next)?;
+        self.route_turn
+            .advance(player.orientation, heading, self.last_step.is_none())
+    }
+}
+
+impl RouteTurn {
+    fn advance(&mut self, observed: f32, heading: f32, first: bool) -> Option<f32> {
+        let (from, target) = match std::mem::replace(self, Self::Done) {
+            Self::Ready if first && angular_distance(observed, heading) >= FRAC_PI_4 => {
+                (observed, heading)
+            }
+            Self::Turning { requested, target } if angular_distance(target, heading) < 0.1 => {
+                (requested, target)
+            }
+            _ => return None,
+        };
+        let mut delta = (target - from).rem_euclid(TAU);
+        if delta > PI {
+            delta -= TAU;
+        }
+        let limit = PI * MOVEMENT_STEP_INTERVAL.as_secs_f32();
+        if delta.abs() <= limit + 1e-5 {
+            return Some(target);
+        }
+        let requested = (from + limit.copysign(delta)).rem_euclid(TAU);
+        *self = Self::Turning { requested, target };
+        Some(requested)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn route_turn_dispatches_only_facing_and_skips_emergency_movement() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        let player = WorldPosition::default();
+        state.position.player = Some(player);
+        let (mut engine, mut proxy) =
+            super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        let destination = Vec3::new(0., 10., 0.);
+        engine.queue_movement(
+            destination,
+            1.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let movement = engine.pending_movement.as_mut().unwrap();
+        for purpose in [
+            MovementPurpose::Escape,
+            MovementPurpose::TacticalReposition,
+            MovementPurpose::SurvivalApproach,
+        ] {
+            movement.purpose = purpose;
+            assert!(movement.next_route_turn(player, destination).is_none());
+        }
+        movement.purpose = MovementPurpose::SearchArea;
+        let orientation = movement.next_route_turn(player, destination).unwrap();
+        assert!(
+            engine
+                .propose_command(GameplayCommand::FaceDirection { orientation }, false)
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(),Ok(WorkerToProxy::Action(action)) if matches!(action.command(),GameplayCommand::FaceDirection{orientation} if (*orientation-PI/10.).abs()<1e-5))
+        );
+        assert!(proxy.try_recv().is_err());
+        assert_eq!(engine.state.authoritative.position.player, Some(player));
+        assert!(engine.pending_movement.is_some());
+    }
+
+    #[test]
+    fn turn_finishes_without_echo_and_uses_short_arc_across_zero() {
+        for (from, to, direction) in [(330_f32, 60_f32, 1.), (30., 300., -1.), (0., 180., 1.)] {
+            let mut turn = RouteTurn::Ready;
+            let mut previous = from.to_radians();
+            for tick in 0..(if to == 180. { 10 } else { 5 }) {
+                let angle = turn
+                    .advance(from.to_radians(), to.to_radians(), tick == 0)
+                    .unwrap();
+                let delta = (angle - previous + PI).rem_euclid(TAU) - PI;
+                assert!((delta.to_degrees() - 18. * direction).abs() < 0.001);
+                previous = angle;
+            }
+            assert_eq!(previous, to.to_radians());
+            assert_eq!(
+                turn.advance(from.to_radians(), to.to_radians(), false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn shallow_bends_running_routes_and_changed_segments_do_not_pivot() {
+        assert_eq!(RouteTurn::Ready.advance(0., 0.3, true), None);
+        assert_eq!(RouteTurn::Ready.advance(0., PI, false), None);
+        let mut turn = RouteTurn::Ready;
+        assert!(turn.advance(0., PI, true).is_some());
+        assert_eq!(turn.advance(0., 0., false), None);
+    }
+}

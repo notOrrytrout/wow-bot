@@ -1,5 +1,6 @@
 mod gift_trade;
 mod progress_watchdog;
+mod route_turn;
 mod scheduler_timing;
 mod social_chat;
 mod survival;
@@ -77,6 +78,7 @@ struct PendingMovement {
     resume_pending: Option<PendingQuestAction>,
     resume_origin: PlanOrigin,
     work: QuestWorkRuntime,
+    route_turn: route_turn::RouteTurn,
     last_step: Option<Instant>,
     awaiting_progress: bool,
     replanned_step_free_attack: bool,
@@ -5627,6 +5629,7 @@ impl LaneEngine {
             resume_pending: None,
             resume_origin,
             work,
+            route_turn: Default::default(),
             last_step: None,
             awaiting_progress: false,
             replanned_step_free_attack: false,
@@ -7010,6 +7013,25 @@ impl LaneEngine {
                     self.stop_owned_movement(movement.purpose).await;
                     self.release_failed_route(&movement);
                     return true;
+                }
+
+                if locomotion == wow_navigation::LocomotionMode::Ground
+                    && mover.is_none()
+                    && self.state.authoritative.transport.attached != Some(true)
+                    && !self.state.authoritative.position.moving
+                    && self.pending_facing.is_none()
+                    && let Some(orientation) = movement.next_route_turn(player, step.next)
+                {
+                    self.diagnostic(
+                        DiagnosticStream::Navigation,
+                        "movement_turn_selected",
+                        serde_json::json!({"movement_id":movement.runtime.id.0,"orientation":orientation}),
+                    );
+                    movement.last_step = Some(step_started_at);
+                    self.pending_movement = Some(movement);
+                    return self
+                        .propose_command(GameplayCommand::FaceDirection { orientation }, false)
+                        .await;
                 }
 
                 self.diagnostic(
@@ -10460,6 +10482,7 @@ impl LaneEngine {
             GameplayCommand::PetFollow { .. } => ("pet_follow", None),
             GameplayCommand::Cast { spell, .. } => ("cast", Some(*spell)),
             GameplayCommand::MoveTo(_) => ("move_to", None),
+            GameplayCommand::FaceDirection { .. } => ("face_direction", None),
             GameplayCommand::StopMovement => ("stop_movement", None),
             GameplayCommand::Loot(_) => ("loot", None),
             GameplayCommand::Interact(_) => ("interact", None),
