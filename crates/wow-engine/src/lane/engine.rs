@@ -66,7 +66,8 @@ struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
     destination: WorldPosition,
     alternate_destinations: Vec<Vec3>,
-    turn_in_danger: Option<Vec<Vec3>>,
+    turn_in_danger: Option<turn_in_route::TurnInAttempt>,
+    turn_in_safe_anchor: Option<WorldPosition>,
     turn_in_alternate_planned: bool,
     search_detour: SearchDetour,
     destination_map_known: bool,
@@ -5474,6 +5475,7 @@ impl LaneEngine {
             destination,
             alternate_destinations: Vec::new(),
             turn_in_danger: None,
+            turn_in_safe_anchor: None,
             turn_in_alternate_planned: false,
             search_detour: SearchDetour::Direct,
             destination_map_known: true,
@@ -6348,14 +6350,18 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
-                            if let Some(remembered) = movement.turn_in_danger.as_deref()
+                            if let Some(remembered) = movement.turn_in_danger.as_ref()
                                 && !turn_in_route::route_is_clear(
                                     player.point,
                                     plan.points(),
-                                    &self.turn_in_danger(remembered, player.map),
+                                    &self.turn_in_danger(&remembered.remembered, player.map),
                                 )
                             {
-                                self.abandon_unsafe_turn_in_alternate(&movement).await;
+                                self.abandon_unsafe_turn_in_alternate(
+                                    &movement,
+                                    "route_clearance_changed",
+                                )
+                                .await;
                                 return true;
                             }
                             if (movement.purpose.checks_combat_route_risk()
@@ -6443,7 +6449,11 @@ impl LaneEngine {
                         }
                         Ok(Err(error)) => {
                             if movement.turn_in_danger.is_some() {
-                                self.abandon_unsafe_turn_in_alternate(&movement).await;
+                                self.abandon_unsafe_turn_in_alternate(
+                                    &movement,
+                                    "candidate_batch_exhausted",
+                                )
+                                .await;
                                 return true;
                             }
                             if movement.purpose == MovementPurpose::LocalExploration {
@@ -6506,7 +6516,11 @@ impl LaneEngine {
                         }
                         Err(error) => {
                             if movement.turn_in_danger.is_some() {
-                                self.abandon_unsafe_turn_in_alternate(&movement).await;
+                                self.abandon_unsafe_turn_in_alternate(
+                                    &movement,
+                                    "route_worker_failed",
+                                )
+                                .await;
                                 return true;
                             }
                             tracing::warn!(lane=?self.state.lane, ?error, "movement route worker failed");
@@ -6576,7 +6590,8 @@ impl LaneEngine {
                 return true;
             }
             if movement.turn_in_alternate_planned {
-                self.abandon_unsafe_turn_in_alternate(&movement).await;
+                self.abandon_unsafe_turn_in_alternate(&movement, "installed_route_unavailable")
+                    .await;
                 return true;
             }
             let permit = match controller.try_acquire_route_planning_slot() {
@@ -6635,18 +6650,18 @@ impl LaneEngine {
                 value: route_start,
             };
             movement.turn_in_alternate_planned = movement.turn_in_danger.is_some();
-            let turn_in_alternate = movement.turn_in_danger.clone().map(|remembered| {
-                let danger = self.turn_in_danger(&remembered, route_start.map);
-                (remembered, danger)
+            let turn_in_alternate = movement.turn_in_danger.clone().map(|attempt| {
+                let danger = self.turn_in_danger(&attempt.remembered, route_start.map);
+                (attempt, danger)
             });
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
-                if let Some((remembered, danger)) = turn_in_alternate {
+                if let Some((attempt, danger)) = turn_in_alternate {
                     return turn_in_route::plan_alternate(
                         &worker_controller,
                         route_start,
                         center,
-                        &remembered,
+                        &attempt,
                         &danger,
                         &|| worker_token.is_cancelled(),
                     )
@@ -6773,14 +6788,15 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
-                if let Some(remembered) = movement.turn_in_danger.as_deref()
+                if let Some(remembered) = movement.turn_in_danger.as_ref()
                     && !turn_in_route::route_is_clear(
                         player.point,
                         &[step.next],
-                        &self.turn_in_danger(remembered, player.map),
+                        &self.turn_in_danger(&remembered.remembered, player.map),
                     )
                 {
-                    self.abandon_unsafe_turn_in_alternate(&movement).await;
+                    self.abandon_unsafe_turn_in_alternate(&movement, "step_clearance_changed")
+                        .await;
                     return true;
                 }
                 if (movement.purpose.checks_combat_route_risk()
@@ -6838,7 +6854,8 @@ impl LaneEngine {
                 step.next
             }
             Ok(None) if movement.turn_in_danger.is_some() => {
-                self.abandon_unsafe_turn_in_alternate(&movement).await;
+                self.abandon_unsafe_turn_in_alternate(&movement, "grounded_step_unavailable")
+                    .await;
                 return true;
             }
             Ok(None) => return self.handle_step_free_approach(movement).await,
@@ -6863,7 +6880,8 @@ impl LaneEngine {
                     }),
                 );
                 if movement.turn_in_danger.is_some() && genuine_path_failure {
-                    self.abandon_unsafe_turn_in_alternate(&movement).await;
+                    self.abandon_unsafe_turn_in_alternate(&movement, "grounded_step_failed")
+                        .await;
                     return true;
                 }
                 if movement.request_search_detour(&error, locomotion) {
@@ -7012,11 +7030,15 @@ impl LaneEngine {
         true
     }
 
-    async fn abandon_unsafe_turn_in_alternate(&mut self, movement: &PendingMovement) {
+    async fn abandon_unsafe_turn_in_alternate(
+        &mut self,
+        movement: &PendingMovement,
+        reason: &'static str,
+    ) {
         self.diagnostic(
             DiagnosticStream::Navigation,
             "quest_turn_in_alternate_blocked",
-            serde_json::json!({"movement_id":movement.runtime.id.0,"destination":movement.destination}),
+            serde_json::json!({"movement_id":movement.runtime.id.0,"destination":movement.destination,"reason":reason}),
         );
         self.stop_owned_movement(movement.purpose).await;
         self.release_failed_route(movement);
@@ -7596,8 +7618,10 @@ impl LaneEngine {
         let complete_quest = self.fallback_quest_turn_in(now);
         if let Some(quest) = complete_quest {
             self.quest_work_selection(quest, "turn_in", "no_runnable_objective", None, None, None);
-            self.opportunistic_turn_in_after
-                .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
+            if !self.can_retry_turn_in_around_danger(quest, now) {
+                self.opportunistic_turn_in_after
+                    .insert(quest, now + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
+            }
             return self.tick_complete_quest(quest).await;
         }
 
@@ -8415,7 +8439,18 @@ impl LaneEngine {
             }
         }
         let reward_giver = self.observed_quest_reward_giver(quest);
-        if let Some((giver, status)) = reward_giver {
+        if let Some((giver, status)) = reward_giver
+            && (!self.active_mover_position().is_some_and(|player| {
+                self.turn_in_search_failures
+                    .get(&quest)
+                    .is_some_and(|failure| {
+                        failure.origin.map == player.map && failure.retry.is_some()
+                    })
+            }) || Self::can_interact_here(
+                &Snapshot::from_state(&self.state.authoritative),
+                &GameplayCommand::TurnInQuest { quest, giver },
+            ))
+        {
             if !self.interaction_ready(quest, giver) {
                 return true;
             }
@@ -8425,6 +8460,20 @@ impl LaneEngine {
                 .await;
         }
         if let Some(player) = self.active_mover_position() {
+            if self
+                .turn_in_search_failures
+                .get(&quest)
+                .and_then(|failure| failure.retry.as_ref())
+                .is_some_and(|retry| {
+                    retry.goal.map == player.map
+                        && turn_in_search_arrived(player.point, retry.goal.point)
+                })
+            {
+                self.turn_in_search_failures.remove(&quest);
+            }
+            if self.queue_due_turn_in_retry(quest, player, Instant::now()) {
+                return true;
+            }
             if self.turn_in_search_hint_blocked(quest, player) {
                 self.waiting(format!(
                     "quest {quest} turn-in search hint has no route from this area; waiting for a live reward giver or a new position"
@@ -8471,10 +8520,7 @@ impl LaneEngine {
                     MovementPurpose::SearchArea,
                 );
                 if let Some(movement) = self.pending_movement.as_mut() {
-                    movement.turn_in_danger = self
-                        .turn_in_search_failures
-                        .get_mut(&quest)
-                        .and_then(|failure| failure.alternate.take());
+                    movement.turn_in_safe_anchor = Some(player);
                 }
                 return true;
             }
@@ -8540,7 +8586,7 @@ impl LaneEngine {
                         .is_none_or(|&until| until <= now)
                     && !player.is_some_and(|position| {
                         self.turn_in_search_hint_in_failed_area(**quest, position)
-                            && !self.can_retry_turn_in_around_danger(**quest)
+                            && !self.can_retry_turn_in_around_danger(**quest, now)
                     })
             })
             .map(|(&quest, _)| quest)
@@ -8551,23 +8597,26 @@ impl LaneEngine {
             .get(&quest)
             .is_some_and(|failure| {
                 failure.origin.map == player.map
-                    && failure.origin.point.distance(player.point) < TURN_IN_SEARCH_RETRY_DISTANCE
+                    && (failure.retry.is_some()
+                        || failure.origin.point.distance(player.point)
+                            < TURN_IN_SEARCH_RETRY_DISTANCE)
             })
     }
 
-    fn can_retry_turn_in_around_danger(&self, quest: u32) -> bool {
+    fn can_retry_turn_in_around_danger(&self, quest: u32, now: Instant) -> bool {
         self.movement_controller
             .as_ref()
             .is_some_and(|controller| controller.has_navigation_data())
             && self
                 .turn_in_search_failures
                 .get(&quest)
-                .is_some_and(|failure| failure.alternate.is_some())
+                .and_then(|failure| failure.retry.as_ref())
+                .is_some_and(|retry| now >= retry.next_at)
     }
 
     fn turn_in_search_hint_blocked(&mut self, quest: u32, player: WorldPosition) -> bool {
         if self.turn_in_search_hint_in_failed_area(quest, player) {
-            return !self.can_retry_turn_in_around_danger(quest);
+            return true;
         }
         self.turn_in_search_failures.remove(&quest);
         false
@@ -8584,28 +8633,38 @@ impl LaneEngine {
         {
             return;
         }
-        let from = WorldPosition {
-            point: movement
-                .lifecycle
-                .first_dispatched_position
-                .unwrap_or(player.point),
-            ..player
-        };
-        let alternate = if movement.turn_in_danger.is_none() {
-            turn_in_route::remembered_danger(&self.safety.encounter)
-        } else {
-            None
-        };
-        if alternate.is_some() {
-            // The safety scheduler still owns movement until the retreat ends;
-            // do not impose the ordinary retry delay on a different approach.
+        let remembered = turn_in_route::remembered_danger(&self.safety.encounter);
+        if movement.turn_in_danger.is_some() {
+            let movement = movement.clone();
+            self.note_turn_in_detour_failure(quest, &movement);
+            if let Some(retry) = self
+                .turn_in_search_failures
+                .get_mut(&quest)
+                .and_then(|failure| failure.retry.as_mut())
+                && let Some(points) = remembered
+            {
+                retry.add_remembered(&points);
+            }
+            return;
+        }
+        let from = movement.turn_in_safe_anchor.unwrap_or(player);
+        let retry = remembered.map(|remembered| {
+            turn_in_route::TurnInRetry::new(
+                movement.destination,
+                movement.turn_in_safe_anchor,
+                remembered,
+                Instant::now(),
+            )
+        });
+        if retry.is_some() {
+            // Survival still owns the mover until it finishes the retreat.
             self.opportunistic_turn_in_after.remove(&quest);
         }
         self.turn_in_search_failures.insert(
             quest,
             turn_in_route::TurnInSearchFailure {
                 origin: from,
-                alternate,
+                retry,
             },
         );
         self.diagnostic(
@@ -8621,6 +8680,22 @@ impl LaneEngine {
             return;
         }
         if movement.purpose != MovementPurpose::SearchArea {
+            return;
+        }
+        if let QuestWorkKey::TurnIn { quest } = movement.work.key
+            && let Some(attempt) = movement.turn_in_danger.as_ref()
+        {
+            if attempt.mode == turn_in_route::DetourMode::Backtrack {
+                if let Some(retry) = self
+                    .turn_in_search_failures
+                    .get_mut(&quest)
+                    .and_then(|failure| failure.retry.as_mut())
+                {
+                    retry.after_backtrack(Instant::now());
+                }
+            } else {
+                self.turn_in_search_failures.remove(&quest);
+            }
             return;
         }
         if matches!(
@@ -8651,7 +8726,9 @@ impl LaneEngine {
 
     fn record_failed_search_destination(&mut self, movement: &PendingMovement) {
         if let QuestWorkKey::TurnIn { quest } = &movement.work.key {
-            if let Some(position) = self.active_mover_position() {
+            if movement.turn_in_danger.is_some() {
+                self.note_turn_in_detour_failure(*quest, movement);
+            } else if let Some(position) = self.active_mover_position() {
                 self.record_turn_in_search_failure(*quest, position);
             }
             return;
@@ -8686,7 +8763,7 @@ impl LaneEngine {
             quest,
             turn_in_route::TurnInSearchFailure {
                 origin: player,
-                alternate: None,
+                retry: None,
             },
         );
     }
@@ -8816,6 +8893,7 @@ impl LaneEngine {
 
     fn clear_quest_search_history(&mut self, quest: u32) {
         self.clear_local_quest_search(quest);
+        self.turn_in_search_failures.remove(&quest);
         self.opportunistic_turn_in_after.remove(&quest);
         self.quest_search_visited
             .retain(|&(tracked, _, _), _| tracked != quest);
