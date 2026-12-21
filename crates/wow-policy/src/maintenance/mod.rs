@@ -350,6 +350,23 @@ pub fn decide_next_with_nearby_services(
             reason: "player_moving",
         };
     }
+    if battle_stance_missing(snapshot, player)
+        && snapshot
+            .state
+            .capabilities
+            .spells
+            .contains(&BATTLE_STANCE_SPELL)
+        && let Some(decision @ MaintenanceDecision::Cast { .. }) = cast_decision(
+            snapshot,
+            "battle_stance",
+            BATTLE_STANCE_SPELL,
+            player,
+            retry_after,
+            now,
+        )
+    {
+        return decision;
+    }
     if let Some(pet_decision) = hunter_pet_care(snapshot, class_id, player, retry_after, now) {
         return pet_decision;
     }
@@ -428,7 +445,8 @@ pub fn decide_next_with_nearby_services(
         };
         let spell = desired.spell;
         if !has_same_or_better(snapshot, player, family, desired.strength) {
-            let Some(decision) = cast_decision(snapshot, family, spell, player, retry_after, now)
+            let Some(decision) =
+                cast_decision(snapshot, &family.family, spell, player, retry_after, now)
             else {
                 continue;
             };
@@ -446,7 +464,7 @@ pub fn decide_next_with_nearby_services(
                     continue;
                 }
                 if let Some(decision) =
-                    cast_decision(snapshot, family, spell, member, retry_after, now)
+                    cast_decision(snapshot, &family.family, spell, member, retry_after, now)
                 {
                     return decision;
                 }
@@ -2255,9 +2273,28 @@ fn preferred_warlock_demon_spells(snapshot: &Snapshot) -> &'static [u32] {
     }
 }
 
+pub const BATTLE_STANCE_SPELL: u32 = 2457;
+
+pub fn battle_stance_missing(snapshot: &Snapshot, player: EntityId) -> bool {
+    let state = &snapshot.state;
+    state.session.in_world
+        && state.session.character_guid == Some(player.0)
+        && state.capabilities.class_id == Some(1)
+        && crate::safety::player_can_do_stationary_work(snapshot)
+        && state.auras.by_entity.contains_key(&player)
+        && !state
+            .auras
+            .has_any(player, &[BATTLE_STANCE_SPELL, 71, 2458])
+        && state.entities.0.get(&player).is_some_and(|entity| {
+            entity.shapeshift_form == Some(0)
+                && entity.in_combat() == Some(false)
+                && entity.health.is_some_and(|(current, _)| current > 0)
+        })
+}
+
 fn cast_decision(
     snapshot: &Snapshot,
-    family: &BuffFamilyPolicy,
+    family: &str,
     spell: u32,
     target: EntityId,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -2276,12 +2313,12 @@ fn cast_decision(
         Millis::wall_clock_now().0,
     ) {
         return Some(MaintenanceDecision::Deferred {
-            family: family.family.clone(),
+            family: family.to_owned(),
             reason: readiness_reason(reason),
         });
     }
     Some(MaintenanceDecision::Cast {
-        family: family.family.clone(),
+        family: family.to_owned(),
         spell,
         target,
     })
@@ -3650,6 +3687,49 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn battle_stance_only_fills_a_confirmed_empty_warrior_stance() {
+        let player = EntityId(7);
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(1);
+        state.capabilities.spells.insert(BATTLE_STANCE_SPELL);
+        authoritative_caster(&mut state, player);
+        let entity = state.entities.0.get_mut(&player).unwrap();
+        entity.power_type = Some(1);
+        entity.unit_flags = Some(0);
+        state.auras.by_entity.entry(player).or_default();
+        let now = Instant::now();
+        let select = |state: &AuthoritativeState, retry| {
+            decide_next(&Snapshot::from_state(state), retry, now, false)
+        };
+        let no_retry = BTreeMap::new();
+        assert_eq!(
+            select(&state, &no_retry),
+            MaintenanceDecision::Cast {
+                family: "battle_stance".into(),
+                spell: BATTLE_STANCE_SPELL,
+                target: player,
+            }
+        );
+        let retry = BTreeMap::from([((BATTLE_STANCE_SPELL, player), now + Duration::from_secs(3))]);
+        assert_eq!(select(&state, &retry), MaintenanceDecision::Satisfied);
+        for form in [None, Some(17), Some(18), Some(19)] {
+            state.entities.0.get_mut(&player).unwrap().shapeshift_form = form;
+            assert_eq!(select(&state, &no_retry), MaintenanceDecision::Satisfied);
+        }
+        state.entities.0.get_mut(&player).unwrap().shapeshift_form = Some(0);
+        state.position.moving = true;
+        assert!(!matches!(
+            select(&state, &no_retry),
+            MaintenanceDecision::Cast { .. }
+        ));
+        state.position.moving = false;
+        state.capabilities.spells.clear();
+        assert_eq!(select(&state, &no_retry), MaintenanceDecision::Satisfied);
     }
 
     fn hunter_state() -> AuthoritativeState {

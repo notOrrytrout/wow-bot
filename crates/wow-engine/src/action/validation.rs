@@ -626,6 +626,27 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::MaintainBuff { spell, target } => {
+            if *spell == wow_policy::maintenance::BATTLE_STANCE_SPELL {
+                if !wow_policy::maintenance::battle_stance_missing(snapshot, *target) {
+                    return Err(reject(
+                        "stance_not_needed",
+                        "Battle Stance maintenance needs a warrior confirmed to have no active stance",
+                        true,
+                    ));
+                }
+                if let Err(reason) = wow_policy::combat::readiness::check_spell_readiness(
+                    snapshot,
+                    *spell,
+                    Some(*target),
+                    Millis::wall_clock_now().0,
+                ) {
+                    return Err(reject(
+                        "spell_unavailable",
+                        &format!("Battle Stance is not ready: {reason:?}"),
+                        true,
+                    ));
+                }
+            }
             if !snapshot.state.capabilities.spells.contains(spell) {
                 return Err(reject(
                     "unknown_spell",
