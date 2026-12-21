@@ -163,15 +163,12 @@ pub fn report(paths: &AppPaths, lane: u64, run: Option<&str>) -> Result<Value> {
                     }
                     if result == "Sent"
                         && let Some((mission, time)) = mission.zip(time)
+                        && let Some(&installed_at) = installed.get(&(epoch, mission))
+                        && let Some(delay) = time.checked_sub(installed_at)
                     {
-                        if let Some(delay) = installed
-                            .get(&(epoch, mission))
-                            .and_then(|at| time.checked_sub(*at))
-                        {
-                            first_dispatch
-                                .entry((epoch, mission, installed[&(epoch, mission)]))
-                                .or_insert(delay);
-                        }
+                        first_dispatch
+                            .entry((epoch, mission, installed_at))
+                            .or_insert(delay);
                     }
                 }
             }
