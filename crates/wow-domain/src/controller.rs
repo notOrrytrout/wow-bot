@@ -221,7 +221,8 @@ fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) ->
         GameplayCommand::SelfResurrect { .. }
         | GameplayCommand::PetFollow { .. }
         | GameplayCommand::ExploreFrostmaneHold { .. }
-        | GameplayCommand::ProcessProfessionItem { .. } => return false,
+        | GameplayCommand::ProcessProfessionItem { .. }
+        | GameplayCommand::LearnTalent { .. } => return false,
         GameplayCommand::EnchantEquipment { .. } => return false,
         GameplayCommand::MoveTo(point) => return point.is_finite(),
         GameplayCommand::FaceDirection { orientation } => return orientation.is_finite(),

@@ -370,6 +370,15 @@ pub enum GameplayCommand {
         operation: crate::gathering::ProfessionProcess,
         selection: crate::gathering::ProfessionItemSelection,
     },
+    /// One zero-based talent rank, tied to the current authoritative group.
+    LearnTalent {
+        character: EntityId,
+        talent: u32,
+        rank: u8,
+        tree: u8,
+        active_group: u8,
+        observation_revision: crate::StateRevision,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -397,6 +406,7 @@ impl GameplayCommand {
                 | Self::GatherResource { .. }
                 | Self::SkinCorpse { .. }
                 | Self::ProcessProfessionItem { .. }
+                | Self::LearnTalent { .. }
                 | Self::TradeRespond { .. }
                 | Self::TradeAccept { .. }
         )
@@ -407,6 +417,8 @@ impl PlanOrigin {
     /// Check command classes that are forbidden to an action origin.
     pub fn permits(self, command: &GameplayCommand) -> bool {
         match command {
+            // Talent spending must use the typed authorization path.
+            GameplayCommand::Raw { opcode: 0x0251, .. } => return false,
             GameplayCommand::TradeRespond { .. }
             | GameplayCommand::TradeAccept {
                 gift_only: true, ..
@@ -417,7 +429,8 @@ impl PlanOrigin {
             GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
             GameplayCommand::ExploreFrostmaneHold { .. }
             | GameplayCommand::SkinCorpse { .. }
-            | GameplayCommand::GatherResource { .. } => return self == Self::SystemPolicy,
+            | GameplayCommand::GatherResource { .. }
+            | GameplayCommand::LearnTalent { .. } => return self == Self::SystemPolicy,
             GameplayCommand::ProcessProfessionItem { .. } => return self == Self::Operator,
             GameplayCommand::CraftRecipe { .. } => {
                 return matches!(self, Self::SystemPolicy | Self::Operator);

@@ -9,6 +9,7 @@ pub struct ValidationContext {
     pub stage: ActivationStage,
     pub permissions: PermissionSet,
     pub bank_keep_item_ids: Vec<u32>,
+    pub authorized_talent_tree: Option<u8>,
     pub auto_professions_enabled: bool,
     pub professions: ProfessionTrainingSelection,
     pub battleground_pvp_authorized: bool,
@@ -154,6 +155,32 @@ impl ActionValidator {
                 "permission_denied",
                 "mission permissions do not authorize the action",
                 false,
+            );
+        }
+
+        if let GameplayCommand::LearnTalent {
+            character,
+            talent,
+            rank,
+            tree,
+            active_group,
+            observation_revision,
+        } = action.command
+            && !talent_purchase_is_current(
+                snapshot,
+                context.authorized_talent_tree,
+                character,
+                talent,
+                rank,
+                tree,
+                active_group,
+                observation_revision,
+            )
+        {
+            return reject(
+                "talent_purchase_not_authoritative",
+                "learning requires the authorized next talent point and current idle character evidence",
+                true,
             );
         }
 
@@ -1613,7 +1640,8 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::VendorList { .. }
         | GameplayCommand::VendorBuy { .. }
         | GameplayCommand::TrainerList { .. }
-        | GameplayCommand::TrainerBuy { .. } => PermissionSet::MAINTENANCE,
+        | GameplayCommand::TrainerBuy { .. }
+        | GameplayCommand::LearnTalent { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::VendorSell { .. } => PermissionSet::ECONOMY,
         GameplayCommand::TradeRespond { .. }
         | GameplayCommand::TradeAccept { .. }
@@ -1637,6 +1665,67 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::UseItem { .. }
         | GameplayCommand::UseItemInstance { .. } => PermissionSet::empty(),
     }
+}
+
+fn talent_purchase_is_current(
+    snapshot: &Snapshot,
+    authorized_tree: Option<u8>,
+    character: EntityId,
+    talent: u32,
+    rank: u8,
+    tree: u8,
+    active_group: u8,
+    observation_revision: StateRevision,
+) -> bool {
+    use wow_policy::talents::{
+        TalentGate, TalentPoint, next_point, reviewed_build, stock_catalog, talent_evidence,
+    };
+    let state = &snapshot.state;
+    let Some(evidence) = talent_evidence(state) else {
+        return false;
+    };
+    let Some(player) = state.entities.0.get(&character) else {
+        return false;
+    };
+    if authorized_tree != Some(tree)
+        || evidence.scope.character != character
+        || evidence.scope.group != active_group
+        || evidence.revision != observation_revision.get()
+        || !player
+            .health
+            .is_some_and(|(health, maximum)| health > 0 && maximum >= health)
+        || player.kind != wow_state::entities::EntityKind::Player
+        || player.in_combat() != Some(false)
+        || !state.auras.by_entity.contains_key(&character)
+        || state
+            .auras
+            .has_any(character, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        || state.position.moving
+        || state.control.mover.is_some()
+        || state.transport.attached == Some(true)
+        || state.active_casts.contains_key(&character)
+        || evidence.ranks.is_some_and(|ranks| !ranks.is_empty())
+            && state.capabilities.specialization_tree != Some(tree)
+    {
+        return false;
+    }
+    let Some(build) = reviewed_build(evidence.scope.class, tree) else {
+        return false;
+    };
+    next_point(
+        evidence,
+        TalentGate {
+            enabled: true,
+            permitted: true,
+            alive_and_idle: true,
+            ..TalentGate::default()
+        },
+        stock_catalog(),
+        &build.targets,
+    ) == Ok(TalentPoint {
+        talent_id: talent,
+        requested_rank: rank,
+    })
 }
 
 fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
@@ -1852,6 +1941,170 @@ mod tests {
     }
 
     #[test]
+    fn talent_learning_requires_approved_current_idle_next_point() {
+        use wow_state::{ProtocolObservation, reduce};
+        let character = EntityId(71);
+        let mut state = in_world_state();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: character.0,
+                position: None,
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+        reduce(
+            &mut state,
+            ProtocolObservation::PlayerTalents {
+                unspent_points: Some(1),
+                group_count: Some(1),
+                active_group: Some(0),
+                talents: vec![],
+                glyph_properties: Some(vec![]),
+            },
+        );
+        state.entities.0.insert(
+            character,
+            EntityState {
+                id: character,
+                kind: EntityKind::Player,
+                level: Some(10),
+                health: Some((10, 10)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        state.auras.by_entity.entry(character).or_default();
+        let observation_revision = state
+            .capabilities
+            .talent_observation
+            .unwrap()
+            .observation_revision;
+        let build = wow_policy::talents::reviewed_build(1, 0).unwrap();
+        let talent = build.targets[0].0;
+        let check = |state: &AuthoritativeState,
+                     authorized_talent_tree,
+                     rank,
+                     group,
+                     revision,
+                     origin,
+                     permissions| {
+            let current = ValidityStamp {
+                state: state.revision,
+                ..base_stamp()
+            };
+            ActionValidator::validate(
+                &Snapshot::from_state(state),
+                ValidationContext {
+                    current,
+                    stage: ActivationStage::Act,
+                    permissions,
+                    bank_keep_item_ids: vec![],
+                    authorized_talent_tree,
+                    auto_professions_enabled: false,
+                    professions: ProfessionTrainingSelection::default(),
+                    battleground_pvp_authorized: false,
+                    fresh_group_loot_rolls: vec![],
+                },
+                ProposedAction {
+                    id: ActionId(1),
+                    task: TaskId(1),
+                    origin,
+                    stamp: current,
+                    command: GameplayCommand::LearnTalent {
+                        character,
+                        talent,
+                        rank,
+                        tree: 0,
+                        active_group: group,
+                        observation_revision: revision,
+                    },
+                },
+            )
+        };
+        let approved = |state: &AuthoritativeState| {
+            check(
+                state,
+                Some(0),
+                0,
+                0,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            )
+        };
+        assert!(matches!(approved(&state), ValidationOutcome::Sendable(_)));
+        for (tree, rank, group, revision, origin, permissions) in [
+            (
+                None,
+                0,
+                0,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(1),
+                0,
+                0,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(0),
+                1,
+                0,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(0),
+                0,
+                1,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(0),
+                0,
+                0,
+                observation_revision.next(),
+                PlanOrigin::SystemPolicy,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(0),
+                0,
+                0,
+                observation_revision,
+                PlanOrigin::Operator,
+                PermissionSet::MAINTENANCE,
+            ),
+            (
+                Some(0),
+                0,
+                0,
+                observation_revision,
+                PlanOrigin::SystemPolicy,
+                PermissionSet::empty(),
+            ),
+        ] {
+            assert!(matches!(
+                check(&state, tree, rank, group, revision, origin, permissions),
+                ValidationOutcome::Rejected(_)
+            ));
+        }
+        state.position.moving = true;
+        assert!(matches!(approved(&state), ValidationOutcome::Rejected(_)));
+        state.position.moving = false;
+        state.entities.0.get_mut(&character).unwrap().level = Some(0);
+        assert!(matches!(approved(&state), ValidationOutcome::Rejected(_)));
+    }
+
+    #[test]
     fn pet_follow_final_validation_requires_live_owned_pet_and_preserves_defense() {
         let mut state = in_world_state();
         let owner = EntityId(1);
@@ -1891,6 +2144,7 @@ mod tests {
                     stage: ActivationStage::Act,
                     permissions: PermissionSet::COMBAT,
                     bank_keep_item_ids: Vec::new(),
+                    authorized_talent_tree: None,
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
@@ -2080,6 +2334,7 @@ mod tests {
             current: base_stamp(),
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
+            authorized_talent_tree: None,
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized,
@@ -2144,6 +2399,7 @@ mod tests {
             current: base_stamp(),
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
+            authorized_talent_tree: None,
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized: false,
@@ -2311,6 +2567,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2344,6 +2601,7 @@ mod tests {
                 current,
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2375,6 +2633,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2579,6 +2838,7 @@ mod tests {
                 stage: ActivationStage::Maintain,
                 permissions: PermissionSet::MAINTENANCE,
                 bank_keep_item_ids: vec![2589],
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2614,6 +2874,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2633,6 +2894,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2791,6 +3053,7 @@ mod tests {
                 stage: ActivationStage::Maintain,
                 permissions: PermissionSet::MAINTENANCE,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: false,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2842,6 +3105,7 @@ mod tests {
                     stage: ActivationStage::Maintain,
                     permissions: PermissionSet::MAINTENANCE,
                     bank_keep_item_ids: Vec::new(),
+                    authorized_talent_tree: None,
                     auto_professions_enabled: true,
                     professions,
                     battleground_pvp_authorized: false,
@@ -2925,6 +3189,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -2964,6 +3229,7 @@ mod tests {
                     current: base_stamp(),
                     stage: ActivationStage::Act,
                     bank_keep_item_ids: Vec::new(),
+                    authorized_talent_tree: None,
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
@@ -3239,6 +3505,7 @@ mod tests {
                 current: stamp,
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -3311,6 +3578,7 @@ mod tests {
                 current: base_stamp(),
                 stage: ActivationStage::Act,
                 bank_keep_item_ids: Vec::new(),
+                authorized_talent_tree: None,
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
@@ -3354,6 +3622,7 @@ mod tests {
             current: base_stamp(),
             stage: ActivationStage::Act,
             bank_keep_item_ids: Vec::new(),
+            authorized_talent_tree: None,
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized: false,
@@ -3367,6 +3636,7 @@ mod tests {
                     current: base_stamp(),
                     stage: ActivationStage::Act,
                     bank_keep_item_ids: Vec::new(),
+                    authorized_talent_tree: None,
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,

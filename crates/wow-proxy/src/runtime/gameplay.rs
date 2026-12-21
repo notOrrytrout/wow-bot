@@ -530,6 +530,9 @@ pub(super) fn encode_gameplay_command(
     const CMSG_BATTLEMASTER_JOIN: u32 = 0x02EE;
     const CMSG_LEAVE_BATTLEFIELD: u32 = 0x02E1;
     match command {
+        GameplayCommand::Raw { opcode: 0x0251, .. } => {
+            Err("talent learning requires a typed gameplay command".into())
+        }
         GameplayCommand::Raw { opcode, body } => Ok(Some((ClientFrame { opcode, body }, None))),
         GameplayCommand::BattlegroundJoinRandom => {
             let mut body = Vec::with_capacity(17);
@@ -623,6 +626,25 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
+        GameplayCommand::LearnTalent {
+            character,
+            talent,
+            rank,
+            ..
+        } => {
+            if player_guid != Some(character) || character.0 == 0 || talent == 0 || rank >= 5 {
+                return Err("invalid talent learning character or rank".into());
+            }
+            let mut body = talent.to_le_bytes().to_vec();
+            body.extend_from_slice(&u32::from(rank).to_le_bytes());
+            Ok(Some((
+                ClientFrame {
+                    opcode: 0x0251,
+                    body,
+                },
+                None,
+            )))
+        }
         GameplayCommand::TrainerBuy { trainer, spell } => {
             let mut body = raw_guid_body(trainer);
             body.extend_from_slice(&spell.to_le_bytes());
@@ -2111,6 +2133,41 @@ mod movement_clock_tests {
 
         assert_eq!(packet.opcode, 0x0268);
         assert_eq!(packet.body, 2512_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn learn_talent_encodes_only_id_and_zero_based_rank_for_current_character() {
+        let character = EntityId(0x0102);
+        let command = GameplayCommand::LearnTalent {
+            character,
+            talent: 0x0102_0304,
+            rank: 3,
+            tree: 1,
+            active_group: 1,
+            observation_revision: wow_domain::StateRevision(77),
+        };
+        let mut clock = MovementClock::default();
+        let (packet, movement) =
+            encode_gameplay_command(command.clone(), Some(character), None, 0, &mut clock)
+                .unwrap()
+                .unwrap();
+        assert_eq!(packet.opcode, 0x0251);
+        assert_eq!(packet.body, [4, 3, 2, 1, 3, 0, 0, 0]);
+        assert!(
+            encode_gameplay_command(
+                GameplayCommand::Raw {
+                    opcode: 0x0251,
+                    body: packet.body.clone()
+                },
+                Some(character),
+                None,
+                0,
+                &mut clock,
+            )
+            .is_err()
+        );
+        assert!(movement.is_none());
+        assert!(encode_gameplay_command(command, Some(EntityId(9)), None, 0, &mut clock).is_err());
     }
 
     #[test]
