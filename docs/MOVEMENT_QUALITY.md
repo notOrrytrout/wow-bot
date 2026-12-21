@@ -1,0 +1,47 @@
+# Movement quality checks
+
+Use a single lane and run. Use the retained navigation records. Increase the limit if a route starts before the first row.
+
+```sh
+for view in quality transitions turns terrain interruptions
+do
+  wowctl --offline --home "$WOW_BOT_HOME" --lane 4 movement "$view" --limit 10000 --json
+done
+```
+
+- **Quality** counts records in the window. Zero recorded stop requests can mean the build did not record stops. An empty input gives null.
+- **Transitions** shows route installations and time between selected steps when the movement ID changes. A gap can include combat, interaction or planning.
+- **Turns** shows requested stationary headings in radians and signed step direction changes in degrees. Check both horizontal distances before classifying a reversal.
+- **Terrain** separates start height, route surface height, contact height and requested height after the step limit. Missing samples stay null. Use movement explain to check subsequent position observations.
+- **Interruptions** includes recovery, rejected steps, stale routes and stop requests with reasons. Several records can describe one incident. A normal arrival can request a stop.
+
+A request does not establish dispatch or arrival. Do not infer stationary time from two selection times.
+
+## Code review
+
+At 3804754 and 3fe5424, queue_world_movement in crates/wow-engine/src/lane/engine.rs can cancel an existing planner job. An identical routine search now retains its job, turn state and deadline. A different work item, movement epoch, map or target must pass through the normal scheduling path.
+
+Both revisions have rounded_funnel_points in crates/wow-navigation/src/detour/route.rs. Remove straight intermediate points before rounding. Preserve changes of grade, reversals and vertical transitions. Keep corridor validation and the fallback route. Keep the controller's surface and contact checks. A geometric shortcut across a switchback can cross another floor.
+
+The stationary turn in route_turn.rs uses the shortest arc. It divides the angle evenly across the required intervals. It does not simulate held keys. It never writes a requested angle to observed state. Moving routes retain the existing steering interface.
+
+## Offline verification
+
+Compared with 3fe5424, source through 681dc92 passed the following checks.
+
+- cargo test --workspace --locked --no-fail-fast passed 941 tests. Local socket fixtures require Unix socket access.
+- python3 -m unittest discover -s tools/tests passed 48 tests.
+- With WOW_TEST_DATA set to the map data root, cargo test --locked -p wow-engine -p wow-navigation -- --ignored --skip facing_counter_overhead_sample passed eight checks. They cover quests 380 and 2160, tunnel height, Jarven stairs, portal zigzags, six unsafe floor attempts, Frostmane and tile seams.
+- cargo test --release --locked -p wow-navigation -- --ignored passed all six navigation checks with the same data.
+- cargo test --release --locked -p wow-tentacli-adapter optimized_projection_replay -- --ignored passed.
+- Formatting, workspace checks and release builds passed. Clippy reported warnings.
+
+A historical sample of 755 selected steps had a 400 ms gap across two movement IDs. Within one approach, the planned heading changed 158.6 degrees in 103 ms. The horizontal step lengths were 0.68 and 0.71 yards. This sample predates the changes. It does not establish whether the route required the reversal.
+
+## Later observer test
+
+Use the approved private realm after separate startup approval. Record the same route from another character on each build. Compare first movement after login, straight motion, corners, reversals, slopes, NPC arrival, combat interruption and a blocked route. Match visible pauses to stop requests and observed positions. Record server alerts separately. Keep collision and floor checks active.
+
+## Capture cost
+
+The synthetic Test4 profile used 83 records per second. Three 30-second runs per binary gave matching capture data and quality results. Median CLI CPU time increased from 143.4 to 192.7 ms. Other builds ran during the comparison. A separate alternating check with four 3-second runs per binary gave matching digests and medians of 29.4 and 31.4 ms. The reference was the pre-existing release binary. Repeat with isolated builds before attributing the difference to a specific change. These figures exclude the worker and supervisor.
