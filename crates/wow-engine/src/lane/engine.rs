@@ -11703,8 +11703,6 @@ impl LaneEngine {
         self.last_empty_quest_field = None;
         self.empty_quest_hub_goal = None;
         self.empty_quest_hub_pull_until = None;
-        self.last_empty_quest_hub_end = None;
-        self.empty_quest_checked_hubs.clear();
         self.pending_turn_in = None;
         self.reward_metadata_waiting = None;
     }
@@ -11723,6 +11721,9 @@ impl LaneEngine {
         self.next_standalone_group_heal = None;
         self.last_quest_step = None;
         self.clear_pending_quest_interactions();
+        // A new session forgets checked hubs; replacing a mission or dying does not.
+        self.last_empty_quest_hub_end = None;
+        self.empty_quest_checked_hubs.clear();
         self.giver_retry_after.clear();
         self.last_turn_in_search_query = None;
         self.turn_in_search_failures.clear();
@@ -15617,6 +15618,42 @@ mod tests {
                 .quest_start_search_attempts
                 .contains(&quest_start_search_point_key(hub.map, hub.point))
         );
+    }
+
+    #[tokio::test]
+    async fn checked_hub_history_survives_replacing_quest_mission_until_world_exit() {
+        let (mut engine, _) = combat_engine();
+        let hub = WorldPosition {
+            map: 0,
+            point: Vec3::new(100., 0., 0.),
+            ..Default::default()
+        };
+        engine.finish_empty_quest_hub(hub);
+        let cooldown_started = engine.last_empty_quest_hub_end.unwrap();
+        let nearby_hint = Vec3::new(120., 0., 0.);
+        engine.empty_quest_hub_goal = Some(WorldPosition {
+            point: Vec3::new(200., 0., 0.),
+            ..hub
+        });
+        engine.empty_quest_hub_pull_until = Some(cooldown_started + Duration::from_secs(2));
+
+        assert!(
+            engine
+                .handle(LaneMessage::ReplaceMission(Mission::quest(MissionId(10))))
+                .await
+        );
+        assert!(engine.empty_quest_hub_goal.is_none());
+        assert!(engine.empty_quest_hub_pull_until.is_none());
+        assert!(engine.empty_quest_hub_was_checked(hub.map, nearby_hint));
+        assert_eq!(engine.last_empty_quest_hub_end, Some(cooldown_started));
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::LeftWorld))
+                .await
+        );
+        assert!(!engine.empty_quest_hub_was_checked(hub.map, nearby_hint));
+        assert!(engine.last_empty_quest_hub_end.is_none());
     }
 
     #[tokio::test]
@@ -21188,10 +21225,26 @@ mod tests {
         engine.post_combat_loot = Some((EntityId(4), now, None));
         engine.pending_accept = Some((3901, giver, now));
         engine.pending_giver_interaction = Some((giver, now));
+        let hub = WorldPosition {
+            map: 1,
+            point: Vec3::new(100., 0., 0.),
+            ..Default::default()
+        };
+        engine.finish_empty_quest_hub(hub);
+        let cooldown_started = engine.last_empty_quest_hub_end.unwrap();
+        engine.empty_quest_hub_goal = Some(WorldPosition {
+            point: Vec3::new(200., 0., 0.),
+            ..hub
+        });
+        engine.empty_quest_hub_pull_until = Some(cooldown_started + Duration::from_secs(2));
 
         assert!(engine.tick_mission().await);
         assert!(engine.pending_quest_action.is_none() && engine.post_combat_loot.is_none());
         assert!(engine.pending_accept.is_none() && engine.pending_giver_interaction.is_none());
+        assert!(engine.empty_quest_hub_goal.is_none());
+        assert!(engine.empty_quest_hub_pull_until.is_none());
+        assert!(engine.empty_quest_hub_was_checked(hub.map, hub.point));
+        assert_eq!(engine.last_empty_quest_hub_end, Some(cooldown_started));
         assert_eq!(engine.state.mission.id, MissionId(9));
         assert_eq!(
             engine.state.authoritative.quests.active[&380].objectives,
