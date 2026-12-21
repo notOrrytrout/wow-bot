@@ -1,5 +1,7 @@
 # Historical feature audit
 
+> This audit describes the revisions named below. For subsequent behavior, see the [change record](TRACEABILITY.md#equipment-and-quest-discovery-change-record). The original findings remain tied to their baseline.
+
 Compared the actual additions in these ten commits with local baseline
 `8dd6a7c`. This is static source evidence, not a live validation or authorization
 to restore archived code. “Improved” means a broader or more tightly gated

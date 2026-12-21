@@ -62,6 +62,18 @@ The supervisor binds the worker-control socket, starts one worker process per en
 
 Set `RUST_LOG=debug` or `RUST_LOG=trace` for more diagnostics.
 
+## Check the first session
+
+Use the same data root for the supervisor and CLI. Replace lane 1 with the numeric lane in your roster. The examples read recorded state and do not send commands.
+
+```sh
+./target/release/wowctl --offline --lane 1 equipment status --json
+./target/release/wowctl --offline --lane 1 equipment history --json
+./target/release/wowctl --offline --lane 1 progress report --json
+```
+
+For an empty main hand, compare the selected item with the next observed slot 15. See [equipment diagnostics](docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) for missing proficiency data. For travel with an empty journal, see [quest hub search](docs/QUEST_AUTONOMY.md#empty-journal-hub-search). Windows users can follow the [PowerShell examples](docs/WINDOWS.md#check-an-empty-weapon-slot).
+
 ## macOS background service
 
 Use the repository service script to keep the supervisor running after the terminal closes. The script builds the supervisor and worker when required, writes its launchd plist, binaries, and console log under the ignored `wow-bot/tmp/` directory, and loads the service only when you start it. It does not enable automatic login startup.

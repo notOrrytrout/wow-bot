@@ -1,5 +1,7 @@
 # Legacy behavior audit
 
+> This audit describes the revisions named below. For subsequent behavior, see the [change record](TRACEABILITY.md#equipment-and-quest-discovery-change-record). The original findings remain tied to their baseline.
+
 Source comparison: current `0866682` versus original reference `d01d0de`.
 This documents behavior supported by source and existing regression fixtures,
 not behavioral changes or a live test.

@@ -12,6 +12,8 @@ The project targets the Wrath of the Lich King protocol through Tentacli. It use
 | --- | --- |
 | Set up a private test | [Running](RUNNING.md) and [configuration](docs/CONFIGURATION.md) |
 | Check login, turning, stops and ground height | [Movement quality](docs/MOVEMENT_QUALITY.md) |
+| Diagnose an empty main hand or skipped gear | [Equipment reports](docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) and [selection rules](docs/PROJECT_DETAILS.md#equipment-decisions) |
+| Understand travel with an empty quest journal | [Quest hub search](docs/QUEST_AUTONOMY.md#empty-journal-hub-search) |
 | Review quest credit, turn-ins and exploration | [Quest capabilities](docs/QUEST_CAPABILITY_MATRIX.md) |
 | Inspect survival, watchdog, facing and scheduler decisions | [CLI reference](docs/WOWCTL.md) |
 | Run regression checks | [Testing](docs/TESTING.md) |

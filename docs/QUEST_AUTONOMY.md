@@ -25,6 +25,16 @@ unchanged observation and command interface. Use the
   authorities. The generic watchdog does not change movement, treat a facing
   fallback as objective progress, or preempt death/survival.
 
+## Empty journal hub search
+
+When the empty-journal fallback is allowed, the worker can look for a nearby group of quest givers. This is separate from the search for a specific active objective.
+
+1. [Static hints](../crates/wow-policy/src/questing/static_hints.rs) search the same map within 800 yards. A candidate must be more than 75 yards away and have at least three distinct creature giver entries within 75 yards of it.
+2. The [lane engine](../crates/wow-engine/src/lane/engine.rs) checks movement permission and the current movement state. A qualifying combat encounter can interrupt travel. The worker can then resume the same goal.
+3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. After a hub search ends, the worker waits at least 60 seconds before another hub attempt. Session reset clears the list.
+
+A cluster is a search hint. Arrival does not establish that an NPC offers an eligible quest. Check [quest evidence](WOWCTL.md) for a live offer and a matching journal change. These rules do not establish quest-chain prerequisites or generic exploration credit.
+
 ## Search and ranking audit
 
 The local `e970ee4` backup and later `3f1c6bc` reference both include

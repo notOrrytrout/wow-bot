@@ -12,7 +12,7 @@ Statuses are conservative. This is the initial capability inventory, not a claim
 | Combat | PARTIAL | `crates/wow-policy/src/combat/`, `crates/wow-engine/src/lane/engine.rs` | Combat policy and engine tests | Complete supported class rotations and cover resources, range, interrupt, healing, control, and continuation scenarios. |
 | Compatibility and quality | PARTIAL | Shared domain, state, policy, and protocol modules | Module-level tests; `docs/TESTING.md` | Audit canonical helper reuse, compatibility contracts, and cross-boundary regression requirements. |
 | Configuration and data | PARTIAL | `crates/wow-infra/src/config/`, `crates/wow-infra/src/world_knowledge/` | Configuration and world-knowledge tests | Verify guided setup, topology, data-root safety, migrations, and invalid input behavior. |
-| Economy and inventory | PARTIAL | `crates/wow-policy/src/economy/`, action validation and proxy protocol paths | Economy, validation, and loot tests | Trace vendor, equipment, trade, auction, mail, and asset-safety flows to end-to-end evidence. |
+| Economy and inventory | PARTIAL | [Equipment decisions](PROJECT_DETAILS.md#equipment-decisions), economy policies and action validation | [Unarmed warrior checks](TESTING.md#unarmed-warrior) and the evidence below | Confirm live slot changes, spending and retry outcomes. Trade, auction and mail still require end-to-end evidence. |
 | Gathering and professions | PARTIAL | `crates/wow-policy/src/gathering/`, lane engine | Gathering and profession policy tests | Verify all profession bootstrap, gathering, crafting, trainer, skill, and authoritative completion scenarios. |
 | Groups and raids | PARTIAL | `crates/wow-policy/src/group/` authorizes configured tank pulls only for the observed encounter target, requires observed group engagement for other roles, and applies the configured bounded threat delay in lane execution; `crates/wow-engine/src/lane/engine.rs` dispatches one fresh roll vote; `crates/wow-policy/src/economy/loot.rs` contains the shared roll policy; `crates/wow-policy/src/gear.rs` requires authoritative equipment and item facts before confirming upgrades | Group pull and timer tests, lane vote freshness/expiry tests, group roll packet, observation, validation, gear evidence, config, and policy tests; `openspec/changes/add-party-raid-missions/tasks.md` | Complete the unchecked group tasks in `openspec/changes/add-party-raid-missions/tasks.md`; add end-to-end fixtures and live group evidence. |
 | LLM and dialogue | PARTIAL | `crates/wow-policy/src/dialogue/`, controller and provider paths | Dialogue and controller tests | Verify provider bounds, sanitized context, stale results, authority separation, and deterministic operation without a provider. |
@@ -28,10 +28,26 @@ Statuses are conservative. This is the initial capability inventory, not a claim
 | Proxy session ownership | PARTIAL | `crates/wow-proxy/src/ownership/`, configured session actor and transport gate | Ownership and transport-gate tests | Verify per-account generations, stale worker fencing, exclusive upstream writes, and session replacement cases. |
 | Proxy supervisor control | PARTIAL | `crates/wow-proxy/src/supervisor.rs`, configured session actor | Control client and actor tests | Verify all pause, resume, mission, status, error, and unavailable-supervisor outcomes. |
 | Proxy world relay | PARTIAL | `crates/wow-proxy/src/world/`, `crates/wow-proxy/src/transparent_session/` | Framing, relay, and session tests | Verify transparent relay isolation, configured-session ownership, reconnect, and malformed/closed transport behavior. |
-| Questing | PARTIAL | `crates/wow-policy/src/questing/`, lane engine, world-knowledge hints | Quest policy and engine tests; `docs/TESTING.md` | Verify catalog-grounded item-use rule coverage and metadata mismatch handling across the known quest rules, plus lifecycle, movement, loot, completion, and turn-in live paths. |
+| Questing | PARTIAL | [Quest hub search](QUEST_AUTONOMY.md#empty-journal-hub-search), quest policy and lane engine | Hub tests below and [quest coverage](QUEST_CAPABILITY_MATRIX.md) | Verify live discovery, item use, objectives, loot and turn-in. General chain prerequisites remain unresolved. |
 | Runtime lifecycle | PARTIAL | `crates/wow-supervisor/src/`, worker process and lifecycle modules | Supervisor and worker lifecycle tests | Verify startup preflight, worker restart/isolation, shutdown, and child diagnostic collection. |
 | State authority | PARTIAL | `crates/wow-state/src/`, `crates/wow-tentacli-adapter/src/` | Reducer and adapter tests | Trace all dynamic state mutations to observations and verify stale or removed entity evidence cannot authorize actions. |
 | Supervisor control | PARTIAL | `crates/wow-supervisor/src/control_service.rs`, controller and lane registry | Supervisor control tests | Verify lane-local control, authentication, request ordering, worker absence, and failure reporting. |
+
+## Equipment and quest discovery change record
+
+| Revision | Change | Regression evidence |
+| --- | --- | --- |
+| [caebc03](https://github.com/notOrrytrout/wow-bot/commit/caebc03) | Require learned weapon proficiency and reject duplicate automatic gear purchases | `vendor_gear_does_not_buy_a_weapon_before_training_or_buy_it_twice` |
+| [71e0ce6](https://github.com/notOrrytrout/wow-bot/commit/71e0ce6) | Score plain warrior armor by protection | `warrior_equips_higher_armor_bracers_despite_lower_quality_and_item_level` |
+| [768cebf](https://github.com/notOrrytrout/wow-bot/commit/768cebf) and [80a009c](https://github.com/notOrrytrout/wow-bot/commit/80a009c) | Resume hub travel after combat and skip checked hubs | `quest_hub_search_reaches_kharanos_from_rumbleshot` and `empty_journal_hub_travel_stops_for_safe_contact_then_resumes_same_hub` |
+| [6b5ea65](https://github.com/notOrrytrout/wow-bot/commit/6b5ea65) | Share slot comparisons, prefer owned upgrades and track retries | `unarmed_warrior_prioritizes_usable_weapon_without_skipping_training` and `unarmed_retry_is_per_weapon_and_resets_only_on_observed_main_hand` |
+| [6b5ea65](https://github.com/notOrrytrout/wow-bot/commit/6b5ea65) | Distinguish observed gear from selection and missing skill evidence | `equipment_views_distinguish_missing_evidence_from_rejected_gear` and [Windows checks](https://github.com/notOrrytrout/wow-bot/actions/runs/50873565913) |
+
+### Open acceptance questions
+
+- [Economy and inventory](../openspec/specs/economy-inventory/spec.md) calls for the strongest eligible upgrade. Current policy ranks a usable main-hand weapon ahead of higher-scoring armor for an unarmed warrior. Confirm this exception in a specification review. The implementation also uses a strict greater-than threshold. Test the exact 1% boundary against the baseline wording.
+- [State authority](../openspec/specs/state-authority/spec.md) requires observed state. Verify a fresh character's initial skills and slot 15 against the server. The synthetic item 49778 fixture cannot establish why the original character lacked a usable sword.
+- [Questing](../openspec/specs/questing/spec.md) requires live evidence for interactions. Verify that a checked hub is skipped during the session and a new offer produces a journal entry. Do not count arrival as quest credit.
 
 ## Status changes
 
