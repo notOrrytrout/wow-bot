@@ -37,6 +37,9 @@ use wow_infra::config::{
         DEFAULT_PROXY_BIND_HOST, DEFAULT_PROXY_WORLD_PORT, DEFAULT_TRANSPARENT_WORLD_PORT,
     },
     data_dir::AppPaths,
+    startup_paths::{
+        RuntimePathProblem, detect_runtime_data_root, repair_runtime_paths, select_explicit_config,
+    },
 };
 use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
 use wow_proxy::{
@@ -203,7 +206,16 @@ async fn main() -> Result<()> {
     let runtime_log = init_logging(&app_paths)?;
     let run_id = format!("{}-{}", Millis::wall_clock_now().0, std::process::id());
     tracing::info!(runtime_log=%runtime_log.display(), action_logs=%app_paths.logs.display(), "logging initialized");
-    let config_path = args.config.clone().unwrap_or_else(|| {
+    let config_path = if let Some(path) = &args.config {
+        select_explicit_config(
+            path.clone(),
+            io::stdin().is_terminal(),
+            |candidate, reason| {
+                println!("Invalid configuration file {candidate:?}: {reason}.");
+                prompt_line("Configuration file path [Enter = Cancel]: ")
+            },
+        )?
+    } else {
         let workspace = env::current_dir()
             .ok()
             .as_deref()
@@ -214,15 +226,21 @@ async fn main() -> Result<()> {
             })
             .or_else(|| wow_infra::config::data_dir::find_workspace_root(app_paths.root.parent()?));
         default_config_path(&app_paths, workspace.as_deref())
-    });
-    let (mut config, created, persistence_path) = if config_path
+    };
+    let source_is_toml = config_path
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"))
-    {
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"));
+    let (mut config, created, persistence_path) = if source_is_toml {
         (
             wow_infra::config::source::load_toml(&config_path)?,
             false,
             app_paths.config.clone(),
+        )
+    } else if args.config.is_some() {
+        (
+            AppConfig::load(&config_path).map_err(anyhow::Error::msg)?,
+            false,
+            config_path.clone(),
         )
     } else {
         let (config, created) =
@@ -236,7 +254,14 @@ async fn main() -> Result<()> {
     if persistence_path != config_path {
         tracing::info!(config=%config_path.display(), "loaded user TOML configuration and resolved bot roster");
     }
-    ensure_runtime_data(&mut config, &persistence_path, args.data_root.as_deref())?;
+    let corrected_paths =
+        ensure_runtime_data(&mut config, &persistence_path, args.data_root.as_deref())?;
+    if corrected_paths && source_is_toml {
+        println!(
+            "Using the corrected AzerothCore paths for this start. Update {:?} to keep them.",
+            config_path
+        );
+    }
     prepare_runtime_asset_manifest(&config, &app_paths)?;
     ensure_interactive_setup(&mut config, &persistence_path, created)?;
     if persistence_path == config_path || created {
@@ -699,81 +724,85 @@ fn prepare_runtime_asset_manifest(config: &AppConfig, app_paths: &AppPaths) -> R
     Ok(())
 }
 
+/// Return whether the user corrected an invalid configured path interactively.
 fn ensure_runtime_data(
     config: &mut AppConfig,
     config_path: &Path,
     explicit_root: Option<&Path>,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(root) = explicit_root {
-        let root = detect_runtime_data_root(root).with_context(|| {
+        let root = detect_runtime_data_root(root, None).with_context(|| {
             format!(
                 "--data-root does not contain valid AzerothCore runtime data: {}",
                 root.display()
             )
         })?;
-        persist_runtime_data_root(config, config_path, root)?;
-        return Ok(());
+        config.runtime.runtime_data.root = root;
+        config.runtime.runtime_data.dbc = None;
+        config.runtime.runtime_data.maps = None;
+        config.runtime.runtime_data.vmaps = None;
+        config.runtime.runtime_data.mmaps = None;
+        persist_runtime_data_paths(config, config_path)?;
+        return Ok(false);
     }
-
-    match wow_infra::config::validation::validate_runtime_data(&config.runtime) {
-        Ok(()) => return Ok(()),
-        Err(error) => tracing::warn!(%error, "AzerothCore runtime data is missing or invalid"),
+    let Err(error) = wow_infra::config::validation::validate_runtime_data(&config.runtime) else {
+        return Ok(false);
+    };
+    tracing::warn!(%error, "AzerothCore runtime data is missing or invalid");
+    if !io::stdin().is_terminal() {
+        bail!(
+            "AzerothCore runtime data is missing or invalid: {error}. Standard input is not interactive. Fix the configured path or pass --data-root <path> to the directory containing dbc/, maps/, vmaps/, and mmaps/"
+        );
     }
-
-    loop {
-        let start_dir = picker_start_directory(&config.runtime.runtime_data.root);
-        let selected = if io::stdin().is_terminal() {
-            println!("\nAzerothCore runtime data is not configured for this checkout.");
-            println!("Select the folder that contains dbc/, maps/, vmaps/, and mmaps/.");
-            println!(
-                "You may paste/type the path now, or press Enter to open the native folder browser."
-            );
-            let typed = prompt_line("AzerothCore data directory [Enter = Browse]: ")?;
-            let typed = typed.trim();
-            if typed.is_empty() {
-                tracing::info!("opening native folder browser for AzerothCore runtime data");
-                match pick_runtime_data_folder(start_dir.as_deref()) {
-                    Ok(Some(path)) => path,
-                    Ok(None) => prompt_runtime_data_path("Folder selection was cancelled.")?,
-                    Err(error) => {
-                        tracing::warn!(%error, "native folder browser is unavailable");
-                        prompt_runtime_data_path("Folder browser is unavailable.")?
-                    }
-                }
-            } else {
-                PathBuf::from(typed)
-            }
-        } else {
-            bail!(
-                "AzerothCore runtime data is missing or invalid and standard input is not interactive. Pass --data-root <path> to the directory containing dbc/, maps/, vmaps/, and mmaps/"
-            );
-        };
-
-        match detect_runtime_data_root(&selected) {
-            Some(root) => {
-                persist_runtime_data_root(config, config_path, root)?;
-                return Ok(());
-            }
-            None => {
-                tracing::error!(selected=%selected.display(), "selected folder is not a valid AzerothCore data root; expected non-empty dbc, maps, vmaps, and mmaps directories");
-                println!("That folder is not a valid AzerothCore data directory. Try again.");
-            }
-        }
+    let corrected = repair_runtime_paths(&config.runtime.runtime_data, prompt_runtime_path)?;
+    let root_changed = corrected.root != config.runtime.runtime_data.root;
+    config.runtime.runtime_data = corrected;
+    if root_changed {
+        // This is the existing bot-owned snapshot write for an accepted root;
+        // never rewrite TOML, and do not add writes for an override-only fix.
+        persist_runtime_data_paths(config, config_path)?;
     }
+    Ok(true)
 }
 
-fn prompt_runtime_data_path(reason: &str) -> Result<PathBuf> {
-    println!("{reason} Enter the path instead.");
-    Ok(PathBuf::from(prompt_required(
-        "AzerothCore data directory",
-    )?))
+fn prompt_runtime_path(problem: RuntimePathProblem) -> Result<PathBuf> {
+    let (path, reason, label, picker_title) = match problem {
+        RuntimePathProblem::Root { path, reason } => (
+            path,
+            reason,
+            "AzerothCore data directory".to_owned(),
+            "Select AzerothCore data directory (contains dbc, maps, vmaps, and mmaps)".to_owned(),
+        ),
+        RuntimePathProblem::Directory { kind, path, reason } => (
+            path,
+            reason,
+            format!("AzerothCore {kind} directory"),
+            format!("Select the AzerothCore {kind} directory"),
+        ),
+    };
+    println!("\nInvalid {label} {path:?}: {reason}");
+    println!("Paste/type the path, or press Enter to open the native folder browser.");
+    let value = prompt_line(&format!("{label} [Enter = Browse]: "))?;
+    if !value.trim().is_empty() {
+        return Ok(PathBuf::from(value.trim()));
+    }
+    let start_dir = picker_start_directory(&path);
+    let fallback = match pick_runtime_data_folder(start_dir.as_deref(), &picker_title) {
+        Ok(Some(path)) => return Ok(path),
+        Ok(None) => "Folder selection was cancelled.",
+        Err(error) => {
+            tracing::warn!(%error, "native folder browser is unavailable");
+            "Folder browser is unavailable."
+        }
+    };
+    println!("{fallback} Enter the path instead.");
+    Ok(PathBuf::from(prompt_required(&label)?))
 }
 
 #[cfg(target_os = "macos")]
-fn pick_runtime_data_folder(start_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+fn pick_runtime_data_folder(start_dir: Option<&Path>, prompt: &str) -> Result<Option<PathBuf>> {
     use std::process::Command as StdCommand;
 
-    let prompt = "Select AzerothCore data directory (contains dbc, maps, vmaps, and mmaps)";
     let mut choose_folder = format!("set chosenFolder to choose folder with prompt \"{prompt}\"");
     if let Some(dir) = start_dir {
         let escaped = dir
@@ -811,50 +840,17 @@ fn pick_runtime_data_folder(start_dir: Option<&Path>) -> Result<Option<PathBuf>>
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pick_runtime_data_folder(start_dir: Option<&Path>) -> Result<Option<PathBuf>> {
-    let mut dialog = FileDialog::new().set_title("Select AzerothCore data directory");
+fn pick_runtime_data_folder(start_dir: Option<&Path>, prompt: &str) -> Result<Option<PathBuf>> {
+    let mut dialog = FileDialog::new().set_title(prompt);
     if let Some(start_dir) = start_dir {
         dialog = dialog.set_directory(start_dir);
     }
     Ok(dialog.pick_folder())
 }
 
-fn detect_runtime_data_root(selected: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(3);
-    candidates.push(selected.to_path_buf());
-
-    if selected
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "dbc" | "maps" | "vmaps" | "mmaps"
-            )
-        })
-        && let Some(parent) = selected.parent()
-    {
-        candidates.push(parent.to_path_buf());
-    }
-
-    candidates.push(selected.join("data"));
-    candidates.into_iter().find(|candidate| {
-        wow_infra::config::validation::validate_runtime_data_root(candidate).is_ok()
-    })
-}
-
-fn persist_runtime_data_root(
-    config: &mut AppConfig,
-    config_path: &Path,
-    root: PathBuf,
-) -> Result<()> {
-    config.runtime.runtime_data.root = root.clone();
-    config.runtime.runtime_data.dbc = None;
-    config.runtime.runtime_data.maps = None;
-    config.runtime.runtime_data.vmaps = None;
-    config.runtime.runtime_data.mmaps = None;
+fn persist_runtime_data_paths(config: &AppConfig, config_path: &Path) -> Result<()> {
     config.save(config_path).map_err(anyhow::Error::msg)?;
-    tracing::info!(root=%root.display(), config=%config_path.display(), "saved AzerothCore runtime data path");
+    tracing::info!(root=%config.runtime.runtime_data.root.display(), config=%config_path.display(), "saved AzerothCore runtime data path");
     Ok(())
 }
 

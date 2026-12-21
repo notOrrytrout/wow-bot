@@ -60,6 +60,14 @@ RUST_LOG=info ./target/release/wow-bot-supervisor --config ../config.toml
 
 The supervisor binds the worker-control socket, starts one worker process per enabled account, starts player auth/world listeners, starts the transparent-world listener, and clears worker startup gates after routing is ready.
 
+When started in a terminal, the supervisor asks for a replacement if the
+explicit `--config` file is missing or points to a directory, or if a
+configured AzerothCore data path is invalid. If only one of `dbc`, `maps`,
+`vmaps`, or `mmaps` is invalid, it asks for that folder and keeps the other
+paths. Interactive TOML corrections apply to this start; update the TOML file
+to keep them. A background start reports the invalid path and exits instead
+of prompting. An invalid explicit `--data-root` is an error.
+
 Set `RUST_LOG=debug` or `RUST_LOG=trace` for more diagnostics.
 
 ## Check the first session

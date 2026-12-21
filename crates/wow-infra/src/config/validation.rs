@@ -33,7 +33,7 @@ pub fn validate_runtime_data_root(root: impl AsRef<Path>) -> Result<(), String> 
     validate_runtime_data_paths(paths.resolved())
 }
 
-fn validate_runtime_data_paths(
+pub(super) fn validate_runtime_data_paths(
     paths: super::runtime_data::ResolvedRuntimeDataPaths,
 ) -> Result<(), String> {
     for (kind, path) in [
@@ -47,7 +47,7 @@ fn validate_runtime_data_paths(
     Ok(())
 }
 
-fn validate_data_directory(kind: &str, path: &Path) -> Result<(), String> {
+pub(super) fn validate_data_directory(kind: &str, path: &Path) -> Result<(), String> {
     let md = fs::metadata(path)
         .map_err(|e| format!("missing required {kind} data at {}: {e}", path.display()))?;
     if !md.is_dir() {
