@@ -1324,3 +1324,79 @@ fn operational_evidence_is_scoped_and_bundle_stays_metadata_only() {
     assert!(!bundle.contains("overshoot_ms"));
     assert!(!bundle.contains("destination"));
 }
+
+#[test]
+fn diagnosis_compares_isolated_runs_and_preserves_missing_evidence() {
+    let old = Fixture::new();
+    let new = Fixture::new();
+    for (fixture, run) in [(&old, "old"), (&new, "new")] {
+        let path = diagnostic_path(
+            &fixture.0.join("logs"),
+            DiagnosticStream::Transition,
+            LaneId(7),
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut rows = String::new();
+        for (i, kind) in [
+            "facing_request",
+            "facing_terminal",
+            "scheduler_deadline_observed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if run == "old" && i == 2 {
+                break;
+            }
+            let mut row = json!({"lane":7,"format_version":1,"record_type":kind,"run_id":run,"sequence":i+1,"unix_ms":i+1,"facing_action_id":3,"outcome":"timeout_fallback","elapsed_ms":1001,"gate":"facing","overshoot_ms":1,"private":"secret"});
+            if run == "new" {
+                row["orientation_evidence"] = json!("unchanged_orientation");
+            }
+            rows.push_str(&format!("{row}\n"));
+        }
+        // Keep early facing evidence even when state updates exceed the normal tail.
+        if run == "new" {
+            for seq in 4..40 {
+                let update = json!({"lane":7,"format_version":1,"record_type":"authoritative_state_changed",
+                    "run_id":run,"sequence":seq,"unix_ms":seq,"padding":"x".repeat(65_536)});
+                rows.push_str(&format!("{update}\n"));
+            }
+        }
+        fs::write(path, rows).unwrap();
+    }
+    let result = success(
+        new.cli()
+            .args(["--lane", "7", "compare", "--before-home"])
+            .arg(&old.0)
+            .args(["--before", "old", "--after", "new", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(result["before"]["scheduler"]["latency"].is_null());
+    assert!(result["before"]["facing"]["orientation_evidence"].is_null());
+    assert_eq!(
+        result["after"]["facing"]["orientation_evidence"]["unchanged_orientation"],
+        1
+    );
+    assert_eq!(
+        result["after"]["scheduler"]["latency"]["facing"]["p95_ms"],
+        1
+    );
+    assert_eq!(
+        result["after_minus_before"]["/actions/counts/facing_timeouts"],
+        0
+    );
+    assert!(result["after_minus_before"]["/scheduler/latency/facing/p95_ms"].is_null());
+    assert!(!result.to_string().contains("secret"));
+    for (run, ok) in [("new", true), ("old", false)] {
+        let out = new
+            .cli()
+            .args(["--lane", "7", "diagnose", "--run", run, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok);
+        if ok {
+            assert_eq!(success(out)["facing"]["unmatched_requests"], 0);
+        }
+    }
+}

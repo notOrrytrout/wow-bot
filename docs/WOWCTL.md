@@ -417,3 +417,25 @@ does not claim a lane had no delays when the retained window has no samples.
 `navigation explain <movement-id>` selects only evidence for that movement.
 These commands accept the usual lane and historical run selection. For example:
 `wowctl facing explain 17 --offline --lane 7 --run RUN_ID --json`.
+
+### Diagnose a lane and compare runs
+
+```sh
+wowctl --lane 4 diagnose --json
+wowctl --home "$DATA" --lane 4 diagnose --run "$RUN" --json
+wowctl --home "$DATA" --lane 4 compare --before "$OLD" --after "$RUN" --json
+```
+
+Use `--before-home "$OLD_DATA"` after `compare` if the earlier run has a
+separate data root. Comparison reads local files only. Each report uses the
+specified lane and run. Only a matching snapshot supplies quests ready for
+turn-in. The report includes the snapshot time and the event time range.
+
+These one-shot reads inspect up to 16 MiB of transitions and 2 MiB per other
+stream. They discard state-change rows after sequence checks. Check
+`quality` for truncation, missing streams and gaps. Counts describe observed
+events. An unmatched request can result from an incomplete window.
+A missing orientation classification or deadline summary is null.
+The keys in `after_minus_before` are JSON pointers into each report.
+Differences are raw values for the two windows. A missing operand gives null.
+Compare similar workloads and durations before attributing a change to code.

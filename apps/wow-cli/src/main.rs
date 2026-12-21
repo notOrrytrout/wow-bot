@@ -13,6 +13,7 @@ use wow_infra::{
     logging::structured::{DiagnosticStream, diagnostic_snapshot_path},
 };
 mod action_preview;
+mod diagnosis;
 mod events;
 mod live_action;
 mod performance;
@@ -62,6 +63,8 @@ const SIMPLE: &[&str] = &[
     "health",
     "doctor",
     "why",
+    "compare",
+    "diagnose",
     "schema",
     "capabilities",
     "version",
@@ -90,7 +93,21 @@ fn cli() -> Command {
         app = app.subcommand(cmd);
     }
     for s in SIMPLE {
-        app = app.subcommand(Command::new(*s).arg(Arg::new("selector")))
+        let mut cmd = Command::new(*s).arg(Arg::new("selector"));
+        if *s == "compare" {
+            cmd = cmd
+                .about("Compare two retained runs on one lane")
+                .arg(Arg::new("before").long("before").required(true))
+                .arg(Arg::new("after").long("after").required(true))
+                .arg(
+                    Arg::new("before-home")
+                        .long("before-home")
+                        .help("Separate bot data root for the earlier run"),
+                );
+        } else if *s == "diagnose" {
+            cmd = cmd.about("Summarize retained quest, facing, scheduler and navigation evidence");
+        }
+        app = app.subcommand(cmd)
     }
     for (name, hint) in [
         ("home", "Bot data root"),
@@ -493,7 +510,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
         "invalid_arguments"
     );
     let fixed_poll = poll_override.or_else(|| (profile == Some("realtime")).then_some(100));
-    let offline = m.get_flag("offline") || val(m, "run").is_some();
+    let offline = group == "compare" || m.get_flag("offline") || val(m, "run").is_some();
     anyhow::ensure!(
         !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
         "invalid_arguments"
@@ -702,6 +719,27 @@ fn execute(m: &ArgMatches) -> Result<()> {
         status["lane"].as_u64().context("select --bot or --lane")?
     };
     let run = val(m, "run").or(status["run_id"].as_str());
+    if matches!(group, "diagnose" | "compare") {
+        anyhow::ensure!(
+            !m.get_flag("follow")
+                && ["since", "limit", "category", "level", "type"]
+                    .iter()
+                    .all(|key| val(m, key).is_none()),
+            "invalid_arguments"
+        );
+        if group == "compare" {
+            anyhow::ensure!(run.is_none(), "invalid_arguments");
+            let earlier = val(g, "before-home").map(AppPaths::from_root);
+            let before = diagnosis::report(
+                earlier.as_ref().unwrap_or(&paths),
+                lane,
+                Some(need(g, "before")?),
+            )?;
+            let after = diagnosis::report(&paths, lane, Some(need(g, "after")?))?;
+            return emit(m, &diagnosis::compare(before, after));
+        }
+        return emit(m, &diagnosis::report(&paths, lane, run)?);
+    }
     let mut snap = if capture {
         Value::Null
     } else {

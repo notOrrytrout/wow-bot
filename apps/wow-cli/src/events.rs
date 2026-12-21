@@ -114,6 +114,25 @@ impl History {
     }
 
     pub fn read(&mut self, logs: &Path, lane: u64, run: Option<&str>) -> Result<Vec<Value>> {
+        self.read_window(logs, lane, run, false)
+    }
+
+    pub fn read_summary(
+        &mut self,
+        logs: &Path,
+        lane: u64,
+        run: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        self.read_window(logs, lane, run, true)
+    }
+
+    fn read_window(
+        &mut self,
+        logs: &Path,
+        lane: u64,
+        run: Option<&str>,
+        summary: bool,
+    ) -> Result<Vec<Value>> {
         if let Some((previous_lane, previous_run)) = &self.selection
             && (*previous_lane != lane
                 || (previous_run.is_some() && previous_run.as_deref() != run))
@@ -154,8 +173,14 @@ impl History {
             }
             cursor.identity = Some(id);
             let mut reader = BufReader::new(file);
-            if size - cursor.offset > WINDOW {
-                cursor.offset = size - WINDOW;
+            // One-shot summaries discard state changes after checking sequence continuity.
+            let window = if summary && name == "transitions" {
+                16 * 1024 * 1024
+            } else {
+                WINDOW
+            };
+            if size - cursor.offset > window {
+                cursor.offset = size - window;
                 reader.seek(SeekFrom::Start(cursor.offset - 1))?;
                 let mut previous = [0];
                 reader.read_exact(&mut previous)?;
@@ -226,6 +251,9 @@ impl History {
                         }
                     }
                     _ => cursor.sequence = Some((record_run.to_owned(), seq)),
+                }
+                if summary && v["record_type"] == "authoritative_state_changed" {
+                    continue;
                 }
                 v["stream"] = json!(name);
                 events.push(v);
