@@ -14,7 +14,9 @@ use tokio::{
     time::timeout,
 };
 use wow_control_proto::{OperatorOperation as Op, OperatorRequest};
+#[cfg(test)]
 use wow_domain::PauseReasons;
+use wow_supervisor::control_service::queue_operator_pause;
 
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_CLIENTS: usize = 16;
@@ -76,24 +78,17 @@ impl Operator {
                 result
             }
             Op::Pause | Op::Resume => {
-                let (set, clear) = if matches!(request.operation, Op::Pause) {
-                    (PauseReasons::OPERATOR, PauseReasons::empty())
-                } else {
-                    (PauseReasons::empty(), PauseReasons::OPERATOR)
-                };
-                let Some(route) = self.worker_routes.get(&lane) else {
-                    return json!({"error":"dispatch_unavailable"});
-                };
-                // Admit critical pause/resume controls to the target lane before
-                // claiming success. A slow lane holds only this client request.
-                if !matches!(
-                    timeout(
-                        ACK_DEADLINE,
-                        route.send(SupervisorCommand::UpdatePause { lane, set, clear })
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
+                // Admission is not evidence of an applied worker state. A
+                // slow or unavailable lane must not return a success receipt.
+                if queue_operator_pause(
+                    self.worker_routes.get(&lane),
+                    lane,
+                    matches!(request.operation, Op::Pause),
+                    ACK_DEADLINE,
+                )
+                .await
+                .is_err()
+                {
                     return json!({"error":"dispatch_unavailable"});
                 }
                 json!({"queued":true,"lane":lane})

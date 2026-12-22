@@ -58,8 +58,8 @@ jobs:
         run: '"$PYTHON" tools/restoration_matrix_summary.py'
       # Hosted runners may need to retrieve locked dependencies for these library
       # test binaries. Tests themselves run offline; no app or service is started.
-      - name: Prepare only domain and infrastructure library tests
-        run: cargo test --locked -p wow-domain -p wow-infra --lib --no-run
+      - name: Prepare only shared domain, infrastructure and control-library tests
+        run: cargo test --locked -p wow-domain -p wow-infra -p wow-supervisor --lib --no-run
       - name: Lint neutral libraries without a warnings-as-errors gate
         run: cargo clippy --locked --offline -p wow-domain -p wow-infra --lib
       - name: Test neutral shared domain utilities
@@ -89,6 +89,8 @@ jobs:
         run: cargo test --locked --offline -p wow-infra --example offline-review-records
       - name: Test read-only retained wait evidence
         run: cargo test --locked --offline -p wow-infra --lib logging::wait_evidence::tests
+      - name: Test explicit operator pause admission failure handling
+        run: cargo test --locked --offline -p wow-supervisor --lib control_service::tests
       - name: Record revision-specific evidence for successful scoped checks
         run: |
           "$PYTHON" - <<'PY'
@@ -117,7 +119,7 @@ jobs:
               check("workspace-metadata", "check", "not-applicable", "Locked offline cargo metadata, no dependencies."),
               check("neutral-format", "format", "not-applicable", "Selected domain, security and configuration source files only."),
               check("standalone-tooling", "test", "not-applicable", "Revision evidence, release archive, offline lifecycle and restoration summary synthetic unittest files; counts not captured here."),
-              check("neutral-library-build", "build", "test", "Only wow-domain and wow-infra library test binaries; no application builds."),
+              check("neutral-library-build", "build", "test", "Only shared domain, infrastructure and control library test binaries; no application builds."),
               check("neutral-library-lint", "lint", "dev", "Offline Clippy for wow-domain and wow-infra libraries; warnings are not promoted to errors."),
               check("domain-unit-tests", "test", "test", "Offline wow-domain library tests; individual counts not captured here."),
               check("workspace-discovery-tests", "test", "test", "Offline wow-infra config::data_dir::tests; individual counts not captured here."),
@@ -129,6 +131,7 @@ jobs:
               check("offline-advisory", "test", "test", "Synthetic shared response validation, bounded advisory context, fallback, cancellation and stale results; no live provider or execution integration."),
               check("review-record-utility", "test", "test", "Offline utility parser and synthetic state transitions; no runtime integration."),
               check("retained-wait-evidence", "test", "test", "Synthetic retained wait category counts; no runtime state or action inference."),
+              check("operator-pause-admission", "test", "test", "Synthetic missing, closed, and timed-out control channels; admission is not application."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
               check("config-symlink-test", "test", "test", "Existing fixture uses macOS /private/tmp; intentionally not run on this platform.", status="skipped"),
