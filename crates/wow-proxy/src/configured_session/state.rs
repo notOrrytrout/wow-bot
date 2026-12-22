@@ -19,20 +19,27 @@ pub struct ConfiguredSessionState {
     pub(super) pending_forget: Option<(RequestId, oneshot::Sender<bool>)>,
 }
 impl ConfiguredSessionState {
-    /// Explicit human movement transfers ownership until the player explicitly
-    /// enables assistance again. A manual login remains manual without changing
-    /// its preexisting logout policy; repeated input does not churn fences.
+    /// Human movement immediately fences bot movement, but preserves the
+    /// existing idle handback when assistance was enabled. Repeated input
+    /// refreshes the idle window without changing the movement epoch.
     pub(super) fn take_manual_movement(&mut self, now: Instant) -> bool {
         self.player.moved(now);
         let owner = self.ownership.snapshot();
         if owner.mode == ControlMode::Manual
-            && owner.attended_control == AttendedControlState::PlayerAttachedManualOff
             && !owner.transitioning()
+            && matches!(
+                owner.attended_control,
+                AttendedControlState::PlayerAttachedManualOff
+                    | AttendedControlState::PlayerAttachedBotOnUserMoving
+            )
         {
             return false;
         }
-        self.player.bot_off();
-        self.ownership.player_attached_manual_off();
+        if self.player.explicit_manual_off {
+            self.ownership.player_attached_manual_off();
+        } else {
+            self.ownership.player_movement_takeover();
+        }
         true
     }
 
@@ -59,7 +66,7 @@ mod tests {
     use crate::ownership::ClientKind;
 
     #[test]
-    fn manual_movement_fences_bot_and_never_resumes_on_idle() {
+    fn manual_movement_fences_bot_until_true_idle() {
         let now = Instant::now();
         let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), None);
         state.player.bot_on();
@@ -69,13 +76,18 @@ mod tests {
         let manual = state.ownership.snapshot();
         assert!(manual.permits(ClientKind::Player));
         assert!(!manual.permits(ClientKind::Bot));
-        assert!(!manual.bot_assistance_armed());
+        assert!(manual.bot_assistance_armed());
         assert_ne!(before.movement_epoch, manual.movement_epoch);
-        assert!(!state.player.should_resume(now + Duration::from_secs(60)));
-        assert!(state.player.operator_manual_off);
+        assert!(
+            !state
+                .player
+                .should_resume(now + Duration::from_millis(1999))
+        );
+        assert!(!state.player.operator_manual_off);
         assert!(!state.take_manual_movement(now + Duration::from_secs(1)));
         assert_eq!(state.ownership.snapshot(), manual);
-        state.player.bot_on();
+        assert!(!state.player.should_resume(now + Duration::from_secs(2)));
+        assert!(state.player.should_resume(now + Duration::from_secs(3)));
         let ticket = state.ownership.begin(ControlMode::Bot);
         assert!(state.ownership.commit(ticket));
         assert!(state.ownership.snapshot().bot_allowed());

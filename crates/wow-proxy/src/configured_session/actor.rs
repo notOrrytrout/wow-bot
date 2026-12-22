@@ -300,7 +300,8 @@ impl ConfiguredSessionActor {
                         serde_json::json!({
                             "generation": owner.generation.get(),
                             "movement_epoch": owner.movement_epoch.get(),
-                            "manual_until_explicit_enable": true,
+                            "idle_resume_armed": self.state.player.idle_resume_armed,
+                            "idle_resume_ms": self.state.player.idle_window.as_millis() as u64,
                         }),
                     );
                     self.send_worker(ProxyToWorker::OwnershipChanged(owner))
@@ -336,7 +337,7 @@ impl ConfiguredSessionActor {
                     return false;
                 }
                 // Cast and talent input temporarily take control and refresh
-                // an existing idle window. Movement uses the latched handoff.
+                // an existing idle window. Movement publishes its fence before notifying the worker.
                 if !self.state.ownership.snapshot().bot_allowed() {
                     let _ = committed.send(());
                     return false;
@@ -1500,6 +1501,7 @@ mod tests {
         let mut state =
             ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration::ZERO));
         state.player.bot_on();
+        state.upstream_connected = true;
         state.ownership.player_attached_bot_on();
         let (ownership_state, ownership_rx) =
             tokio::sync::watch::channel(state.ownership.snapshot());
@@ -1538,7 +1540,7 @@ mod tests {
             .unwrap();
         assert!(ownership_rx.borrow().permits(ClientKind::Player));
         assert!(!ownership_rx.borrow().permits(ClientKind::Bot));
-        assert!(!*assistance_rx.borrow());
+        assert!(*assistance_rx.borrow());
         // Drain the deliberately busy worker only after the player is acknowledged.
         assert!(matches!(
             worker_rx.recv().await,
@@ -1551,10 +1553,26 @@ mod tests {
             matches!(supervisor_rx.recv().await, Some(SupervisorCommand::UpdatePause { set, .. }) if set.contains(PauseReasons::PLAYER_CONTROL))
         );
         let mut actor = handoff.await.unwrap();
+        let generation = actor.state.ownership.snapshot().generation;
+        let held_at = at + Duration::from_millis(1750);
         actor
-            .handle(SessionMessage::Tick(at + Duration::from_secs(60)))
+            .handle(SessionMessage::PlayerMovementContinued {
+                at: held_at,
+                generation,
+            })
+            .await;
+        actor
+            .handle(SessionMessage::Tick(at + Duration::from_secs(2)))
             .await;
         assert!(!actor.state.ownership.snapshot().bot_allowed());
+        assert!(supervisor_rx.try_recv().is_err());
+        actor
+            .handle(SessionMessage::Tick(held_at + Duration::from_secs(2)))
+            .await;
+        assert!(actor.state.ownership.snapshot().bot_allowed());
+        assert!(
+            matches!(supervisor_rx.try_recv(), Ok(SupervisorCommand::UpdatePause { clear, .. }) if clear.contains(PauseReasons::PLAYER_CONTROL))
+        );
     }
 
     #[tokio::test]
