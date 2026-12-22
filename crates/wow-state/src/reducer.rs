@@ -627,10 +627,19 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::LootRejected { .. } => {}
         ProtocolObservation::LootClosed { ownership } => {
-            state.inventory.current_loot = None;
-            state.inventory.current_loot_owner = None;
-            advance_loot_generation(state, ownership);
-            delta.changed.push("inventory".into());
+            // A delayed release cannot close a window opened by a different
+            // owner. With no current owner, retain the receipt as a generation
+            // update; it still cannot prove any particular item was received.
+            if state
+                .inventory
+                .current_loot_owner
+                .is_none_or(|owner| owner == ownership)
+            {
+                state.inventory.current_loot = None;
+                state.inventory.current_loot_owner = None;
+                advance_loot_generation(state, ownership);
+                delta.changed.push("inventory".into());
+            }
         }
         ProtocolObservation::VendorOpened { vendor } => {
             if state.inventory.vendor != Some(vendor) {
@@ -2440,6 +2449,39 @@ mod tests {
             assert!(delta.changed.iter().any(|domain| domain == changed));
         }
     }
+    #[test]
+    fn delayed_close_does_not_clear_a_different_owners_loot_or_advance_generation() {
+        use crate::LootOwnership::{Bot, Player};
+        for (active, delayed) in [(Bot, Player), (Player, Bot)] {
+            let mut s = AuthoritativeState::default();
+            let target = EntityId(9);
+            reduce(
+                &mut s,
+                ProtocolObservation::LootOpened {
+                    target,
+                    ownership: active,
+                },
+            );
+            let baseline = (s.inventory.loot_generation, s.inventory.bot_loot_generation);
+            reduce(
+                &mut s,
+                ProtocolObservation::LootClosed { ownership: delayed },
+            );
+            assert_eq!(s.inventory.current_loot, Some(target));
+            assert_eq!(s.inventory.current_loot_owner, Some(active));
+            assert_eq!(
+                (s.inventory.loot_generation, s.inventory.bot_loot_generation),
+                baseline
+            );
+            reduce(
+                &mut s,
+                ProtocolObservation::LootClosed { ownership: active },
+            );
+            assert_eq!(s.inventory.current_loot, None);
+            assert_eq!(s.inventory.current_loot_owner, None);
+        }
+    }
+
     #[test]
     fn player_loot_does_not_advance_bot_loot_generation() {
         let mut s = AuthoritativeState::default();

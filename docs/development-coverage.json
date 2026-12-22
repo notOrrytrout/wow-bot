@@ -550,6 +550,34 @@
       "next": "Identify a bounded fixture for each quest objective and cross-zone transition type."
     },
     {
+      "id": "quest-en-route-giver",
+      "area": "progression",
+      "name": "Available quest giver on an active objective route",
+      "stage": "offline_verified",
+      "scope": "Pause when a confirmed open journal slot and live availability permit a normal in-range NPC interaction. Turn in place only, then recheck capacity and availability; no new approach, live result, or speculative detour.",
+      "evidence": [
+        "crates/wow-engine/src/lane/engine.rs",
+        "docs/QUEST_CAPABILITY_MATRIX.md"
+      ],
+      "next": "Verify a controlled route that passes an available giver with a free slot and with a full journal.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "loot-confirmed-corpse",
+      "area": "reliability",
+      "name": "Confirmed corpse and loot-window ownership",
+      "stage": "offline_verified",
+      "scope": "Disappearance isn't death and a cached corpse cannot override living evidence. Repeat loot-open events retain the timeout, and a delayed close for a different owner cannot clear the active window. No physical pose reset is assumed.",
+      "evidence": [
+        "crates/wow-policy/src/economy/loot.rs",
+        "crates/wow-engine/src/lane/engine/loot_lifecycle.rs",
+        "crates/wow-state/src/reducer.rs",
+        "docs/ACTION_RELIABILITY_OFFLINE.md"
+      ],
+      "next": "Compare a controlled live loot-open/close attempt with the retained pose diagnostic.",
+      "regression": "offline_pass"
+    },
+    {
       "id": "travel-recovery",
       "area": "reliability",
       "name": "Travel, death and group recovery",

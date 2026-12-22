@@ -88,3 +88,13 @@ bot-owned loot closure, confirmed target facing, or a fresh observed movement
 arrival can end the corresponding failure streak. Movement keys use a rounded
 destination and purpose, so they represent a local cohort, not a unique route.
 Existing retry and safety policy alone decide whether to defer or replan.
+
+
+## Confirmed turn wake
+
+Arrival with a retained interaction already starts the facing step during the
+same movement tick. For tracked quest interactions, a fresh matching
+stationary player heading now wakes the normal lane scheduler immediately
+instead of waiting for its next 250 ms mission tick. Mover identity, command
+authority, and range are still checked. No live latency was measured, and
+the ordinary facing timeout was not shortened.

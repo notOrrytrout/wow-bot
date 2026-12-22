@@ -1,5 +1,14 @@
 use wow_domain::EntityId;
-use wow_state::Snapshot;
+use wow_state::{
+    Snapshot,
+    entities::{EntityKind, EntityState},
+};
+
+/// A lootable object is not a creature. For creatures and unclassified
+/// entities a confirmed death is required; absence isn't death evidence.
+pub fn can_attempt_observed_loot(entity: &EntityState) -> bool {
+    entity.kind == EntityKind::GameObject || entity.is_dead()
+}
 
 /// A server-observed group loot method. Unknown values must stay `Unknown` so
 /// policy cannot treat master loot or an unsupported method as a roll method.
@@ -122,6 +131,22 @@ pub fn still_current(state: &Snapshot, intent: LootIntent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_dead_creatures_and_objects_pass_loot_evidence() {
+        let mut entity = EntityState {
+            kind: EntityKind::Unit,
+            ..Default::default()
+        };
+        assert!(!can_attempt_observed_loot(&entity));
+        entity.health = Some((10, 10));
+        assert!(!can_attempt_observed_loot(&entity));
+        entity.health = Some((0, 10));
+        assert!(can_attempt_observed_loot(&entity));
+        entity.kind = EntityKind::GameObject;
+        entity.health = None;
+        assert!(can_attempt_observed_loot(&entity));
+    }
 
     fn request() -> LootRollRequest {
         LootRollRequest {

@@ -583,10 +583,25 @@ fn validate_spatial_command(
                 false,
             ));
         }
+        GameplayCommand::Loot(target) => {
+            let Some(entity) = snapshot.state.entities.0.get(target) else {
+                return Err(reject(
+                    "unknown_entity",
+                    "loot target is not authoritative",
+                    true,
+                ));
+            };
+            if !wow_policy::economy::loot::can_attempt_observed_loot(entity) {
+                return Err(reject(
+                    "loot_target_not_dead",
+                    "a creature must be confirmed dead before looting",
+                    true,
+                ));
+            }
+        }
         GameplayCommand::Interact(entity)
         | GameplayCommand::UseGameObject(entity)
         | GameplayCommand::CastGameObject { target: entity, .. }
-        | GameplayCommand::Loot(entity)
         | GameplayCommand::Gather(entity)
         | GameplayCommand::EnterVehicle(entity) => {
             require_authoritative_entity(

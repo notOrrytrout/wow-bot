@@ -4,6 +4,9 @@ use super::*;
 use wow_state::LootOwnership;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+// Stock UNIT_FLAG_LOOTING represents the visible corpse-loot pose. It is
+// not a window identity, inventory receipt, or close acknowledgement.
+const CORPSE_LOOTING_POSE: u32 = 0x0000_0400;
 
 #[derive(Default)]
 pub(super) struct LootLifecycle {
@@ -24,15 +27,23 @@ impl LootLifecycle {
                 target,
                 ownership: LootOwnership::Bot,
             } => {
-                if self.open.is_none_or(|(existing, generation, _)| {
-                    existing != *target || inventory.bot_loot_generation != generation
-                }) {
-                    self.open = Some((
-                        *target,
-                        inventory.bot_loot_generation.wrapping_add(1),
-                        now + CLOSE_TIMEOUT,
-                    ));
-                }
+                // The reducer advances the generation on every open observation.
+                // Keep a repeat of the same current window matched to that next
+                // generation, but never let repeat observations restart its wait.
+                let deadline = self
+                    .open
+                    .filter(|(existing, generation, _)| {
+                        existing == target
+                            && inventory.current_loot == Some(*target)
+                            && inventory.current_loot_owner == Some(LootOwnership::Bot)
+                            && inventory.bot_loot_generation == *generation
+                    })
+                    .map_or(now + CLOSE_TIMEOUT, |(_, _, deadline)| deadline);
+                self.open = Some((
+                    *target,
+                    inventory.bot_loot_generation.wrapping_add(1),
+                    deadline,
+                ));
                 self.completed = None;
                 self.uncertain = None;
             }
@@ -47,6 +58,9 @@ impl LootLifecycle {
             ProtocolObservation::LootClosed {
                 ownership: LootOwnership::Bot,
             } => {
+                if inventory.current_loot_owner == Some(LootOwnership::Player) {
+                    return;
+                }
                 if let Some((target, generation, _)) = self.open.take()
                     && inventory.current_loot == Some(target)
                     && inventory.current_loot_owner == Some(LootOwnership::Bot)
@@ -166,14 +180,68 @@ impl LaneEngine {
         }
         self.expire_debug_processing_loot(target);
         self.defer_unconfirmed_bot_loot(target);
-        self.diagnostic(DiagnosticStream::Transition, "loot_close_timeout",
-            serde_json::json!({"target": target, "server_close_confirmed": false, "reopen_blocked": true}));
+        let state = &self.state.authoritative;
+        let last_observed_corpse_looting_pose = state
+            .session
+            .character_guid
+            .and_then(|player| state.entities.0.get(&EntityId(player)))
+            .and_then(|player| player.unit_flags)
+            .map(|flags| flags & CORPSE_LOOTING_POSE != 0);
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "loot_close_timeout",
+            serde_json::json!({
+                "target": target,
+                "server_close_confirmed": false,
+                "reopen_blocked": true,
+                "last_observed_corpse_looting_pose": last_observed_corpse_looting_pose,
+            }),
+        );
     }
 }
 
 #[cfg(test)]
 mod fixtures {
     use super::*;
+
+    #[test]
+    fn repeated_bot_open_confirms_only_if_a_matching_close_arrives_before_original_deadline() {
+        for close_in_time in [false, true] {
+            let now = Instant::now();
+            let target = EntityId(1);
+            let mut lifecycle = LootLifecycle::default();
+            let mut state = wow_state::AuthoritativeState::default();
+            let open = ProtocolObservation::LootOpened {
+                target,
+                ownership: LootOwnership::Bot,
+            };
+            for opened_at in [now, now + Duration::from_secs(4)] {
+                lifecycle.observe(&state.inventory, &open, opened_at);
+                reduce(&mut state, open.clone());
+            }
+            let close = ProtocolObservation::LootClosed {
+                ownership: LootOwnership::Bot,
+            };
+            assert!(
+                lifecycle.awaits_close(target, 1),
+                "the repeat uses the current generation"
+            );
+            if close_in_time {
+                lifecycle.observe(&state.inventory, &close, now + Duration::from_secs(4));
+                reduce(&mut state, close);
+                assert!(lifecycle.completed(target, 1));
+                assert!(!lifecycle.blocks_open(&state.inventory));
+            } else {
+                assert_eq!(
+                    lifecycle.expire(&mut state.inventory, now + CLOSE_TIMEOUT),
+                    Some(target)
+                );
+                assert!(state.inventory.current_loot.is_none());
+                assert!(lifecycle.blocks_open(&state.inventory));
+                assert!(!lifecycle.completed(target, 1));
+            }
+        }
+    }
 
     #[test]
     fn matching_close_only_and_timeout_keeps_inventory_without_fabricating_close() {

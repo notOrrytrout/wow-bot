@@ -342,6 +342,7 @@ struct PendingFacing {
     blocked_command: GameplayCommand,
     samples: FacingSamples,
     initial_orientation: Option<f32>,
+    player_client_time_at_dispatch: u32,
     origin: PlanOrigin,
     target: Option<EntityId>,
     target_at_dispatch: Option<WorldPosition>,
@@ -352,6 +353,7 @@ struct PendingFacing {
     started_at: Instant,
     confirmed: bool,
     quest: Option<(GameplayCommand, ValidityStamp, WorldPosition)>,
+    en_route_giver: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -385,6 +387,8 @@ enum MovementPurpose {
 
 const TURN_IN_SEARCH_RANGE: f32 = 5.0;
 const TURN_IN_SEARCH_RETRY_DISTANCE: f32 = 50.0;
+// Stock WotLK (3.3.5a) quest journal has 25 active slots.
+const QUEST_JOURNAL_CAPACITY: usize = 25;
 const QUEST_START_ARRIVAL_RANGE: f32 = 5.0;
 const QUEST_DISCOVERY_STATUS_RADIUS: f32 = 15.0;
 const QUEST_DISCOVERY_APPROACH_RADIUS: f32 = 120.0;
@@ -564,7 +568,6 @@ fn combat_item_command(
 enum PendingQuestAction {
     Combat {
         target: EntityId,
-        target_state: Option<Box<wow_state::entities::EntityState>>,
         started: Instant,
         cycle: Duration,
     },
@@ -1757,7 +1760,7 @@ impl LaneEngine {
                         target,
                         ownership: wow_state::LootOwnership::Player,
                     } => {
-                        self.cancel_player_superseded_loot(*target);
+                        self.cancel_local_loot_intent(*target);
                     }
                     ProtocolObservation::EntityUpsert { entity }
                         if entity.health.is_some_and(|(current, _)| current > 0) =>
@@ -2393,6 +2396,11 @@ impl LaneEngine {
                         target,
                         entity,
                     );
+                    if entity.health.is_some_and(|(hp, _)| hp > 0)
+                        && entity.kind != wow_state::entities::EntityKind::GameObject
+                    {
+                        self.cancel_local_loot_intent(target);
+                    }
                     if let Some(position) = corpse_position
                         && let Some(entity) = self.state.authoritative.entities.0.get_mut(&target)
                     {
@@ -2424,6 +2432,7 @@ impl LaneEngine {
                         pending.tolerance,
                     );
                 }
+                let mut wake_quest_facing = false;
                 if let (Some(pending), Some((mover, orientation))) =
                     (self.pending_facing.as_mut(), facing_observation)
                     && pending.mover == mover
@@ -2431,6 +2440,22 @@ impl LaneEngine {
                         <= pending.tolerance
                 {
                     tracing::info!(lane=?self.state.lane, orientation, "authoritative facing update confirmed; targeted action may be retried");
+                    // Accelerate only a freshly observed stationary player
+                    // turn. Controlled movers without client timestamps and
+                    // ordinary combat keep its existing scheduler cadence.
+                    wake_quest_facing = !pending.confirmed
+                        && pending.quest.is_some()
+                        && mover.is_some()
+                        && !self.state.authoritative.position.moving
+                        && movement_position.is_some_and(|(source, _, client_time, _, _)| {
+                            source == "player"
+                                && client_time.is_some_and(|sample| {
+                                    player_client_time_is_newer(
+                                        sample,
+                                        pending.player_client_time_at_dispatch,
+                                    )
+                                })
+                        });
                     pending.confirmed = true;
                     if pending.quest.is_none() {
                         self.finish_pending_facing("observed", "authoritative_orientation");
@@ -2528,6 +2553,12 @@ impl LaneEngine {
                     {
                         return running;
                     }
+                }
+                if wake_quest_facing {
+                    // Enter the same mission service, rather than dispatching
+                    // the retained command from the observation. Survival,
+                    // pause, and the existing facing fences still run first.
+                    return self.tick_mission().await;
                 }
             }
             LaneMessage::ReplaceMission(m) => self.install_mission(m),
@@ -3111,6 +3142,31 @@ impl LaneEngine {
             return true;
         }
         if self.pending_movement.is_some() {
+            if let Some(giver) = self.en_route_quest_giver(&snapshot, Instant::now()) {
+                self.defer_quest_giver(giver);
+                let stopped = self
+                    .stop_active_movement_for_handoff("observed quest giver on the objective route")
+                    .await;
+                if stopped && self.last_dispatch == DispatchOutcome::Sent {
+                    // Hand off in this tick so ordinary objective selection cannot
+                    // requeue the old route between the stop and the NPC probe.
+                    self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+                    self.diagnostic(
+                        DiagnosticStream::Transition,
+                        "quest_en_route_giver_probe",
+                        serde_json::json!({"giver": giver}),
+                    );
+                    let command = GameplayCommand::Interact(giver);
+                    let running = self.propose_command(command.clone(), true).await;
+                    if let Some(facing) = self.pending_facing.as_mut()
+                        && facing.quest.is_some()
+                        && facing.blocked_command == command
+                    {
+                        facing.en_route_giver = true;
+                    }
+                    return running;
+                }
+            }
             return true;
         }
         if let MissionIntent::Craft {
@@ -6355,10 +6411,9 @@ impl LaneEngine {
         if source == "player"
             && let Some(client_time) = client_time
         {
-            let is_newer = movement.last_player_client_time.is_none_or(|previous| {
-                let difference = client_time.wrapping_sub(previous);
-                difference != 0 && difference < 0x8000_0000
-            });
+            let is_newer = movement
+                .last_player_client_time
+                .is_none_or(|previous| player_client_time_is_newer(client_time, previous));
             if !is_newer {
                 return;
             }
@@ -6624,6 +6679,19 @@ impl LaneEngine {
                 Snapshot::from_state(&self.state.authoritative),
                 *target,
             );
+            if !snapshot
+                .state
+                .entities
+                .0
+                .get(target)
+                .is_some_and(wow_policy::economy::loot::can_attempt_observed_loot)
+            {
+                self.cancel_local_loot_intent(*target);
+                self.stop_owned_movement(&movement, "loot_target_no_longer_confirmed")
+                    .await;
+                self.release_failed_route(&movement);
+                return true;
+            }
             if let Some((refreshed_destination, acceptable_range)) =
                 current_loot_approach(&snapshot, *target)
                 && (movement.destination.map != refreshed_destination.map
@@ -8186,6 +8254,17 @@ impl LaneEngine {
         {
             self.post_combat_loot = None;
         }
+        if let Some((target, _, _)) = self.post_combat_loot
+            && self
+                .state
+                .authoritative
+                .entities
+                .0
+                .get(&target)
+                .is_some_and(|entity| entity.health.is_some_and(|(hp, _)| hp > 0))
+        {
+            self.cancel_local_loot_intent(target);
+        }
         if let Some((target, completed_at, cached_target)) = self.post_combat_loot.clone() {
             if self.bag_full_loot_targets.contains(&target) {
                 self.waiting(format!(
@@ -8211,7 +8290,7 @@ impl LaneEngine {
                 .entities
                 .0
                 .get(&target)
-                .is_some_and(|entity| entity.health.is_none_or(|(current, _)| current == 0));
+                .is_some_and(wow_state::entities::EntityState::is_dead);
             if corpse_present {
                 let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
                 tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "post-combat corpse loot selected before next quest target");
@@ -8230,9 +8309,7 @@ impl LaneEngine {
                 self.waiting(format!("combat target {target} is waiting for authoritative corpse state before the next target"));
                 return true;
             }
-            if let Some(mut cached_target) = cached_target {
-                cached_target.mark_dead();
-                self.post_combat_loot = Some((target, completed_at, Some(cached_target)));
+            if cached_target.is_some_and(|target| target.is_dead()) {
                 let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
                 tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "post-combat loot attempt using last observed target while corpse update is delayed");
                 return self
@@ -8882,7 +8959,7 @@ impl LaneEngine {
                 })
     }
 
-    fn quest_discovery_giver_is_available(&self, giver: EntityId, now: Instant) -> bool {
+    fn quest_discovery_giver_has_available_status(&self, giver: EntityId) -> bool {
         !self.quest_discovery_giver_has_no_offer(giver)
             && self
                 .state
@@ -8891,10 +8968,114 @@ impl LaneEngine {
                 .giver_status
                 .get(&giver)
                 .is_some_and(|&status| wow_state::quests::quest_giver_has_available_quest(status))
-            && !self
-                .giver_retry_after
-                .get(&giver)
-                .is_some_and(|(_, until)| *until > now)
+    }
+
+    fn quest_discovery_giver_is_available(&self, giver: EntityId, now: Instant) -> bool {
+        self.quest_discovery_giver_has_available_status(giver)
+            && !self.giver_probe_is_backed_off(giver, now)
+    }
+
+    fn giver_probe_is_backed_off(&self, giver: EntityId, now: Instant) -> bool {
+        self.giver_retry_after
+            .get(&giver)
+            .is_some_and(|(_, until)| *until > now)
+    }
+
+    fn has_authoritative_quest_log_space(&self) -> bool {
+        let journal = &self.state.authoritative.quests;
+        journal.journal_authoritative && journal.active.len() < QUEST_JOURNAL_CAPACITY
+    }
+
+    fn en_route_quest_giver(&self, snapshot: &Snapshot, now: Instant) -> Option<EntityId> {
+        let state = &snapshot.state;
+        let route = self.pending_movement.as_ref()?;
+        let (quest, _, _) = quest_search_key(&route.work.key)?;
+        let player = self.authoritative_player_id()?;
+        let position = state.position.player?;
+        let flags = self.active_movement_flags();
+        let mode = wow_navigation::LocomotionMode::from_server_flags(false, flags);
+        if !matches!(self.state.mission.intent, MissionIntent::Quest)
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::QUEST)
+            || route.purpose != MovementPurpose::SearchArea
+            || route.resume.is_some()
+            || route.resume_origin != PlanOrigin::SystemPolicy
+            || route.runtime.epoch != self.state.movement_epoch
+            || self.current_work.as_ref().map(|work| work.id) != Some(route.work.id)
+            || !route.destination_map_known
+            || route.destination.map != position.map
+            || route.transport.is_some()
+            || !self.has_authoritative_quest_log_space()
+            || state
+                .quests
+                .active
+                .get(&quest)
+                .is_none_or(|active| active.complete)
+            || self.pending_quest_action.is_some()
+            || self.pending_giver_interaction.is_some()
+            || self.pending_accept.is_some()
+            || self.pending_turn_in.is_some()
+            || self.post_combat_loot.is_some()
+            || state.inventory.trade.open
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || mode != wow_navigation::LocomotionMode::Ground
+            || mode.blocks_ground_steps(flags)
+            || state.desync.suspect
+            || !self.player_is_on_foot()
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || state
+                .entities
+                .0
+                .get(&player)
+                .and_then(|unit| unit.in_combat())
+                != Some(false)
+            || state
+                .active_cast_at(player, Millis::wall_clock_now().0)
+                .is_some()
+            || self.nearby_quest_turn_in(now, None).is_some()
+        {
+            return None;
+        }
+
+        // Availability comes from the live giver status, but still require
+        // the normal NPC range/front check: no extra approach or map detour.
+        state
+            .quests
+            .giver_status
+            .keys()
+            .filter(|&&giver| !self.giver_probe_is_backed_off(giver, now))
+            .filter_map(|&giver| {
+                self.en_route_giver_interaction_distance(snapshot, giver)
+                    .map(|distance| (giver, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(giver, _)| giver)
+    }
+
+    fn en_route_giver_interaction_distance(
+        &self,
+        snapshot: &Snapshot,
+        giver: EntityId,
+    ) -> Option<f32> {
+        use wow_state::entities::EntityKind;
+        let entity = snapshot.state.entities.0.get(&giver)?;
+        if !matches!(entity.kind, EntityKind::Unit | EntityKind::GameObject)
+            || !entity.interactable
+            || entity.hostile
+            || entity.is_dead()
+            || self.los_blocked.contains(&giver)
+            || self.server_range_recovery.contains_key(&giver)
+            || !self.quest_discovery_giver_has_available_status(giver)
+            || !snapshot.state.position.player?.orientation.is_finite()
+        {
+            return None;
+        }
+        let distance = self.quest_discovery_giver_distance(giver)?;
+        Self::can_interact_here(snapshot, &GameplayCommand::Interact(giver)).then_some(distance)
     }
 
     fn nearby_quest_discovery_giver(&self, now: Instant) -> Option<(EntityId, u8)> {
@@ -10243,46 +10424,23 @@ impl LaneEngine {
             }
             PendingQuestAction::Combat {
                 target,
-                target_state,
                 started,
                 cycle,
             } => {
-                let dead_or_gone = self
-                    .state
-                    .authoritative
-                    .entities
-                    .0
-                    .get(&target)
-                    .is_none_or(wow_state::entities::EntityState::is_dead);
-                if dead_or_gone {
-                    let corpse_present = self
-                        .state
-                        .authoritative
-                        .entities
-                        .0
-                        .get(&target)
-                        .is_some_and(wow_state::entities::EntityState::is_dead);
-                    tracing::info!(lane=?self.state.lane, ?target, corpse_present, "authoritative combat completion observed");
-                    let mut corpse = self
-                        .state
-                        .authoritative
-                        .entities
-                        .0
-                        .get(&target)
-                        .cloned()
-                        .or_else(|| target_state.map(|state| *state));
-                    if let Some(corpse) = &mut corpse {
-                        corpse.mark_dead();
-                        if relocate_moved_mob_corpse(&self.state.authoritative, corpse) {
-                            if let Some(entity) =
-                                self.state.authoritative.entities.0.get_mut(&target)
-                            {
-                                entity.position = corpse.position;
-                            }
-                            tracing::info!(lane=?self.state.lane, ?target, position=?corpse.position, "using the nearby killer position for a moved mob corpse");
+                let Some(observed) = self.state.authoritative.entities.0.get(&target) else {
+                    // Lost visibility ends this polling cycle, not the mob's
+                    // life. A separately observed kill can still queue loot.
+                    self.pending_quest_action = None;
+                    return false;
+                };
+                if observed.is_dead() {
+                    let mut corpse = observed.clone();
+                    if relocate_moved_mob_corpse(&self.state.authoritative, &mut corpse) {
+                        if let Some(entity) = self.state.authoritative.entities.0.get_mut(&target) {
+                            entity.position = corpse.position;
                         }
                     }
-                    self.post_combat_loot = Some((target, Instant::now(), corpse));
+                    self.post_combat_loot = Some((target, Instant::now(), Some(corpse)));
                     self.pending_quest_action = None;
                     return false;
                 }
@@ -10532,7 +10690,7 @@ impl LaneEngine {
         }
     }
 
-    fn cancel_player_superseded_loot(&mut self, target: EntityId) {
+    fn cancel_local_loot_intent(&mut self, target: EntityId) {
         if matches!(
             self.pending_quest_action,
             Some(PendingQuestAction::Loot { target: pending, .. }
@@ -10558,9 +10716,19 @@ impl LaneEngine {
     ) -> Snapshot {
         if let Some((queued_target, _, Some(cached_target))) = &self.post_combat_loot
             && *queued_target == target
+            && cached_target.is_dead()
+            && snapshot
+                .state
+                .entities
+                .0
+                .get(&target)
+                .is_none_or(|observed| {
+                    observed.kind != wow_state::entities::EntityKind::GameObject
+                        && !observed.health.is_some_and(|(hp, _)| hp > 0)
+                })
         {
-            // The cached corpse can contain a kill-site correction. It must
-            // replace a stale spawn position that is still in authoritative state.
+            // Keep a verified death-site correction, but never turn a newly
+            // observed living mob into a corpse in a planning snapshot.
             snapshot
                 .state
                 .entities
@@ -10860,14 +11028,6 @@ impl LaneEngine {
     fn combat_pending(&self, target: EntityId, cycle: Duration) -> PendingQuestAction {
         PendingQuestAction::Combat {
             target,
-            target_state: self
-                .state
-                .authoritative
-                .entities
-                .0
-                .get(&target)
-                .cloned()
-                .map(Box::new),
             started: Instant::now(),
             cycle,
         }
@@ -11061,12 +11221,26 @@ impl LaneEngine {
         if let (GameplayCommand::Loot(target), PendingQuestAction::CorpseLoot { .. }) =
             (&command, &pending)
         {
+            let snapshot = self.snapshot_with_post_combat_corpse(
+                Snapshot::from_state(&self.state.authoritative),
+                *target,
+            );
+            if !snapshot
+                .state
+                .entities
+                .0
+                .get(target)
+                .is_some_and(wow_policy::economy::loot::can_attempt_observed_loot)
+            {
+                self.cancel_local_loot_intent(*target);
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting(format!(
+                    "corpse {target} loot is waiting for confirmed death"
+                ));
+                return true;
+            }
             let corpse_was_ready_to_loot = self.corpses_ready_to_loot.remove(target);
             if !corpse_was_ready_to_loot {
-                let snapshot = self.snapshot_with_post_combat_corpse(
-                    Snapshot::from_state(&self.state.authoritative),
-                    *target,
-                );
                 match crate::action::spatial::is_in_range(&snapshot, &command) {
                     Some(true) => {
                         let _ = self
@@ -11987,6 +12161,36 @@ impl LaneEngine {
             self.finish_pending_facing("cancelled", "quest_prerequisite_changed");
             return None;
         }
+        if pending.en_route_giver {
+            let eligible = if let GameplayCommand::Interact(giver) = command {
+                let snapshot = Snapshot::from_state(&self.state.authoritative);
+                self.has_authoritative_quest_log_space()
+                    && !snapshot.state.desync.suspect
+                    && snapshot.state.control.mover.is_none()
+                    && snapshot.state.transport.attached != Some(true)
+                    && self.player_is_on_foot()
+                    && self
+                        .authoritative_player_id()
+                        .and_then(|id| snapshot.state.entities.0.get(&id)?.in_combat())
+                        == Some(false)
+                    && self.nearby_quest_turn_in(Instant::now(), None).is_none()
+                    && self
+                        .en_route_giver_interaction_distance(&snapshot, *giver)
+                        .is_some()
+                    && (!pending.confirmed
+                        || (!snapshot.state.position.moving
+                            && crate::action::spatial::facing_requirement(&snapshot, command)
+                                .is_none()))
+            } else {
+                false
+            };
+            if !eligible
+                || (!pending.confirmed && pending.started_at.elapsed() >= Duration::from_secs(1))
+            {
+                self.finish_pending_facing("cancelled", "en_route_giver_prerequisite_changed");
+                return None;
+            }
+        }
         if !pending.confirmed && pending.started_at.elapsed() < Duration::from_secs(1) {
             return Some(true);
         }
@@ -12344,6 +12548,11 @@ impl LaneEngine {
                         blocked_action_id,
                         blocked_command: original_command.clone(),
                         initial_orientation,
+                        player_client_time_at_dispatch: self
+                            .state
+                            .authoritative
+                            .position
+                            .client_time,
                         samples: FacingSamples {
                             last_orientation: initial_orientation,
                             ..Default::default()
@@ -12378,6 +12587,7 @@ impl LaneEngine {
                                     (original_command.clone(), self.state.stamp(), position)
                                 })
                             }),
+                        en_route_giver: false,
                         started_at: Instant::now(),
                     });
                     self.diagnostic(DiagnosticStream::Transition, "facing_request", serde_json::json!({
@@ -12640,6 +12850,11 @@ fn relocate_moved_mob_corpse(
 
     corpse.position = Some(attacker_position);
     true
+}
+
+fn player_client_time_is_newer(sample: u32, previous: u32) -> bool {
+    let difference = sample.wrapping_sub(previous);
+    difference != 0 && difference < 0x8000_0000
 }
 
 fn movement_step_due(last_step: Option<Instant>, now: Instant) -> bool {
@@ -15089,6 +15304,74 @@ mod tests {
 
         assert_ne!(first.0.point, current.0.point);
         assert_eq!(current.0.map, 0);
+    }
+
+    #[test]
+    fn disappearing_combat_target_does_not_become_a_corpse() {
+        let (mut engine, _) = combat_engine();
+        let target = EntityId(9);
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .health = Some((90, 100));
+        engine.pending_quest_action = Some(engine.combat_pending(target, Duration::from_secs(1)));
+        engine.state.authoritative.entities.0.remove(&target);
+        assert!(!engine.pending_quest_action_blocks());
+        assert!(engine.pending_quest_action.is_none());
+        assert!(engine.post_combat_loot.is_none());
+    }
+
+    #[tokio::test]
+    async fn observed_living_mob_overrides_cached_corpse_at_dispatch() {
+        let (mut engine, mut proxy) = combat_engine();
+        let target = EntityId(9);
+        let mob = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap();
+        mob.health = Some((90, 100));
+        let mut stale_corpse = mob.clone();
+        stale_corpse.mark_dead();
+        engine.post_combat_loot = Some((target, Instant::now(), Some(stale_corpse.clone())));
+        let snapshot = engine.snapshot_with_post_combat_corpse(
+            Snapshot::from_state(&engine.state.authoritative),
+            target,
+        );
+        assert_eq!(snapshot.state.entities.0[&target].health, Some((90, 100)));
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Loot(target), false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(proxy.try_recv().is_err());
+
+        assert!(
+            engine
+                .dispatch_quest_semantic(
+                    GameplayCommand::Loot(target),
+                    PendingQuestAction::CorpseLoot {
+                        target,
+                        baseline_generation: 0,
+                        started: Instant::now()
+                    },
+                )
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(engine.pending_quest_action.is_none());
+        assert!(engine.post_combat_loot.is_none());
+        assert!(
+            proxy.try_recv().is_err(),
+            "must not stop, turn, or loot the living mob"
+        );
     }
 
     #[test]
@@ -18585,6 +18868,272 @@ mod tests {
         assert!(!engine.quest_starter_hint_is_eligible(0, &hint, now));
     }
 
+    fn en_route_quest_giver_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        use wow_state::entities::{EntityKind, EntityState};
+        let player = EntityId(1);
+        let giver = EntityId(44);
+        let position = WorldPosition {
+            orientation: std::f32::consts::PI,
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(position);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                shapeshift_form: Some(0),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            giver,
+            EntityState {
+                id: giver,
+                kind: EntityKind::Unit,
+                interactable: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(-2., 0., 0.),
+                    ..Default::default()
+                }),
+                npc_flags: Some(2),
+                ..Default::default()
+            },
+        );
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(100, Default::default());
+        state.quests.giver_status.insert(giver, 8);
+        let (mut engine, output) = test_engine(Mission::quest(MissionId(1)), state);
+        let destination = WorldPosition {
+            point: Vec3::new(-60., 0., 0.),
+            ..position
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 100,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            3.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        (engine, output)
+    }
+
+    #[tokio::test]
+    async fn en_route_quest_giver_stops_objective_movement_and_opens_once_with_free_space() {
+        let (mut engine, mut output) = en_route_quest_giver_fixture();
+        let giver = EntityId(44);
+        for quest in 1..QUEST_JOURNAL_CAPACITY as u32 - 1 {
+            engine
+                .state
+                .authoritative
+                .quests
+                .active
+                .insert(quest, Default::default());
+        }
+        assert_eq!(
+            engine.state.authoritative.quests.active.len(),
+            QUEST_JOURNAL_CAPACITY - 1
+        );
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::StopMovement)
+        );
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Interact(giver))
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            engine
+                .pending_giver_interaction
+                .is_some_and(|(pending, _)| pending == giver)
+        );
+        assert!(engine.tick_mission().await);
+        assert!(
+            output.try_recv().is_err(),
+            "no second probe while awaiting a reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn en_route_quest_giver_turns_in_place_and_rechecks_before_opening() {
+        let giver = EntityId(44);
+        for outcome in [
+            "confirmed",
+            "full_after_turn",
+            "no_offer_after_turn",
+            "moved_giver",
+            "timeout",
+        ] {
+            let (mut engine, mut output) = en_route_quest_giver_fixture();
+            engine
+                .state
+                .authoritative
+                .position
+                .player
+                .as_mut()
+                .unwrap()
+                .orientation = 0.;
+            assert!(engine.tick_mission().await, "{outcome}");
+            assert!(
+                matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::StopMovement),
+                "{outcome}"
+            );
+            assert!(
+                matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+                if matches!(action.command(), GameplayCommand::FaceDirection { .. })),
+                "{outcome}"
+            );
+            assert!(engine.pending_movement.is_none(), "{outcome}");
+            assert!(engine.pending_facing.as_ref().unwrap().en_route_giver);
+            assert!(engine.pending_giver_interaction.is_none());
+            assert!(output.try_recv().is_err());
+
+            let state = &mut engine.state.authoritative;
+            match outcome {
+                "full_after_turn" => {
+                    for quest in 1..QUEST_JOURNAL_CAPACITY as u32 {
+                        state.quests.active.insert(quest, Default::default());
+                    }
+                }
+                "no_offer_after_turn" => {
+                    state.quests.giver_status.insert(giver, 0);
+                }
+                "moved_giver" => {
+                    state
+                        .entities
+                        .0
+                        .get_mut(&giver)
+                        .unwrap()
+                        .position
+                        .as_mut()
+                        .unwrap()
+                        .point
+                        .x = -4.;
+                }
+                "timeout" => {
+                    engine.pending_facing.as_mut().unwrap().started_at =
+                        Instant::now() - Duration::from_secs(1);
+                }
+                "confirmed" => {}
+                _ => unreachable!(),
+            }
+            if outcome != "timeout" {
+                let position = WorldPosition {
+                    orientation: std::f32::consts::PI,
+                    ..engine.state.authoritative.position.player.unwrap()
+                };
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::PlayerPosition {
+                                position,
+                                moving: false,
+                                flags: 0,
+                                client_time: 1,
+                            }
+                        ))
+                        .await
+                );
+            }
+            // Some projections wake the facing service on observation; the
+            // ordinary lane tick also supports that same confirmation path.
+            if engine.pending_facing.is_some() {
+                assert_eq!(
+                    engine.service_quest_facing().await,
+                    (outcome == "confirmed").then_some(true),
+                    "{outcome}"
+                );
+            }
+            if outcome == "confirmed" {
+                assert!(
+                    matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+                    if action.command() == &GameplayCommand::Interact(giver))
+                );
+            }
+            assert!(engine.pending_facing.is_none(), "{outcome}");
+            assert!(
+                engine.pending_movement.is_none(),
+                "no corrective approach: {outcome}"
+            );
+            assert!(output.try_recv().is_err(), "{outcome}");
+        }
+    }
+
+    #[tokio::test]
+    async fn en_route_quest_giver_preserves_movement_when_journal_or_giver_is_ineligible() {
+        for scenario in [
+            "full",
+            "unknown",
+            "no_offer",
+            "retry",
+            "out_of_range",
+            "turn_in",
+            "manual",
+        ] {
+            let (mut engine, mut output) = en_route_quest_giver_fixture();
+            let giver = EntityId(44);
+            let id = engine.pending_movement.as_ref().unwrap().runtime.id;
+            let state = &mut engine.state.authoritative;
+            match scenario {
+                "full" => {
+                    for quest in 1..QUEST_JOURNAL_CAPACITY as u32 {
+                        state.quests.active.insert(quest, Default::default());
+                    }
+                }
+                "unknown" => state.quests.journal_authoritative = false,
+                "no_offer" => {
+                    state.quests.giver_status.insert(giver, 0);
+                }
+                "retry" => engine.defer_quest_giver(giver),
+                "out_of_range" => {
+                    state
+                        .entities
+                        .0
+                        .get_mut(&giver)
+                        .unwrap()
+                        .position
+                        .as_mut()
+                        .unwrap()
+                        .point
+                        .x = -6.;
+                }
+                "turn_in" => {
+                    state.quests.active.get_mut(&100).unwrap().complete = true;
+                    engine.pending_turn_in =
+                        Some((100, giver, Instant::now(), QuestTurnInStep::Open));
+                }
+                "manual" => engine.state.pause.insert(PauseReasons::PLAYER_CONTROL),
+                _ => unreachable!(),
+            }
+            assert!(engine.tick_mission().await, "{scenario}");
+            assert_eq!(
+                engine
+                    .pending_movement
+                    .as_ref()
+                    .map(|route| route.runtime.id),
+                Some(id),
+                "{scenario}"
+            );
+            assert!(output.try_recv().is_err(), "{scenario}");
+        }
+    }
+
     #[tokio::test]
     async fn quest_discovery_prefers_a_visible_available_giver_and_cancels_on_negative_status() {
         let mut state = wow_state::AuthoritativeState::default();
@@ -19420,13 +19969,24 @@ mod tests {
 
     #[tokio::test]
     async fn quest_facing_preparation_never_arms_response_until_original_send() {
-        for confirmed in [true, false] {
+        for (confirmed, fresh) in [(true, true), (true, false), (false, false)] {
             let giver = EntityId(9);
             let mut state = wow_state::AuthoritativeState::default();
             state.session.in_world = true;
             state.session.character_guid = Some(1);
             let start = WorldPosition::default();
             state.position.player = Some(start);
+            state.position.client_time = 10;
+            state.entities.0.insert(
+                EntityId(1),
+                wow_state::entities::EntityState {
+                    id: EntityId(1),
+                    kind: wow_state::entities::EntityKind::Player,
+                    health: Some((100, 100)),
+                    mount_display_id: Some(0),
+                    ..Default::default()
+                },
+            );
             state.entities.0.insert(
                 giver,
                 wow_state::entities::EntityState {
@@ -19464,7 +20024,7 @@ mod tests {
                                 },
                                 moving: false,
                                 flags: 0,
-                                client_time: 1,
+                                client_time: if fresh { 11 } else { 10 },
                             }
                         ))
                         .await
@@ -19473,10 +20033,21 @@ mod tests {
                 engine.pending_facing.as_mut().unwrap().started_at =
                     Instant::now() - Duration::from_secs(1);
             }
-            let samples = &engine.pending_facing.as_ref().unwrap().samples;
-            assert_eq!(samples.total, u32::from(confirmed));
-            assert_eq!(samples.within_tolerance, u32::from(confirmed));
-            assert_eq!(engine.service_quest_facing().await, Some(true));
+            if fresh {
+                assert!(
+                    engine.pending_facing.is_none(),
+                    "the new heading wakes the mission immediately"
+                );
+            } else {
+                let samples = &engine.pending_facing.as_ref().unwrap().samples;
+                assert_eq!(samples.total, u32::from(confirmed));
+                assert_eq!(samples.within_tolerance, u32::from(confirmed));
+                assert!(
+                    proxy.try_recv().is_err(),
+                    "no immediate action from a replay or timeout"
+                );
+                assert_eq!(engine.service_quest_facing().await, Some(true));
+            }
             assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
                 if action.command() == &GameplayCommand::Interact(giver)));
             assert!(

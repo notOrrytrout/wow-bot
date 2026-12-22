@@ -70,3 +70,11 @@ arrival proved only that a route reached an authored hint; it did not prove
 the NPC was located or the turn-in succeeded (see `QUEST_DECISION_REVIEW.md`).
 Do not label an unsupported objective a historical regression merely because
 the original could roam, fight a nearby mob, or visit the same coordinate.
+
+
+On an owned objective route, a live available quest giver within normal
+interaction range takes priority when the authoritative quest log has a
+free slot. The worker stops; if it needs to turn, it rechecks capacity,
+availability, and range after observing the turn. A full or unknown
+journal, manual movement, combat, an eligible turn-in, unavailable status,
+or an out-of-range giver does not trigger a detour.

@@ -86,3 +86,22 @@ Verification: 860 workspace Rust tests, three additional map fixtures, one
 optimized replay fixture, 48 Python tests, and the worker/supervisor/CLI
 builds passed. Clippy completed with warnings. Test4, proxy source, and remote
 branches remain untouched.
+
+
+## Confirmed corpse and loot-window ownership
+
+Disappearance after combat no longer creates a corpse. Even a previously
+cached corpse cannot replace a newer observation that the target is
+alive. A creature must be confirmed dead when planning and validating
+loot; ordinary game-object loot remains separate.
+
+Repeated observations of the same bot-owned open window keep its
+original deadline. A close for a different owner cannot clear the
+active window. The timeout can report the most recent observed
+corpse-looting pose flag for diagnosis only; it still cannot clear a
+live client pose or record successful looting on silence.
+
+Combined verification with the quest-route and facing changes: 796
+offline tests passed across domain, state, policy, engine, and CLI.
+Three existing tests remain ignored; five sandbox-blocked socket
+fixtures were excluded. No live pose or latency was measured.
