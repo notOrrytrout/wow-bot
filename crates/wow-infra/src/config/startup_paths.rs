@@ -80,11 +80,12 @@ pub fn repair_runtime_paths(
             if let Some(path) = setting
                 && let Err(reason) = validate_data_directory(kind, path)
             {
-                *setting = Some(ask(RuntimePathProblem::Directory {
+                let chosen = ask(RuntimePathProblem::Directory {
                     kind,
                     path: path.clone(),
                     reason,
-                })?);
+                })?;
+                *setting = Some(require_runtime_path(chosen)?);
                 repaired_override = true;
                 break;
             }
@@ -94,9 +95,18 @@ pub fn repair_runtime_paths(
                 path: paths.root.clone(),
                 reason,
             })?;
+            let selected = require_runtime_path(selected)?;
             paths.root = detect_runtime_data_root(&selected, Some(&paths)).unwrap_or(selected);
         }
     }
+}
+
+/// An empty picker response is a cancellation, never an implicit working directory.
+fn require_runtime_path(path: PathBuf) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(anyhow!("runtime data path selection cancelled"));
+    }
+    Ok(path)
 }
 
 /// A caller can select a runtime root, a standard asset subfolder, or a
@@ -243,6 +253,70 @@ mod tests {
         assert_eq!(config.maps, Some(bad_maps));
         assert_eq!(corrected.maps, Some(good_maps));
         assert_eq!(corrected.vmaps, Some(good_vmaps));
+    }
+
+    #[test]
+    fn cancellation_after_partial_repair_leaves_configuration_and_files_unchanged() {
+        let fixture = Fixture::new();
+        let mut config = paths(fixture.0.join("root"));
+        let valid_dbc = fixture.asset_dir("valid dbc");
+        let invalid_dbc = fixture.0.join("missing dbc");
+        let invalid_maps = fixture.0.join("missing maps");
+        config.dbc = Some(invalid_dbc.clone());
+        config.maps = Some(invalid_maps.clone());
+        let before = serde_json::to_vec(&config).unwrap();
+        let config_file = fixture.0.join("untouched.json");
+        fs::write(&config_file, &before).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let error = repair_runtime_paths(&config, |problem| {
+            let RuntimePathProblem::Directory { kind, path, .. } = problem else {
+                panic!("invalid override should be presented before the root");
+            };
+            calls.borrow_mut().push((kind, path.clone()));
+            match kind {
+                "dbc" => Ok(valid_dbc.clone()),
+                "maps" => Err(anyhow!("picker cancelled")),
+                _ => panic!("unexpected prompt"),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "picker cancelled");
+        assert_eq!(
+            calls.into_inner(),
+            [("dbc", invalid_dbc.clone()), ("maps", invalid_maps.clone())]
+        );
+        assert_eq!(serde_json::to_vec(&config).unwrap(), before);
+        assert_eq!(fs::read(config_file).unwrap(), before);
+        assert!(!invalid_dbc.exists() && !invalid_maps.exists() && !config.root.exists());
+        assert_eq!(fs::read(valid_dbc.join("fixture")).unwrap(), b"synthetic");
+    }
+
+    #[test]
+    fn empty_runtime_path_cancels_root_and_override_without_reprompting() {
+        let fixture = Fixture::new();
+        let missing = fixture.0.join("missing root");
+        let mut config = paths(missing.clone());
+        for override_configured in [false, true] {
+            if override_configured {
+                config.dbc = Some(fixture.0.join("missing override"));
+            }
+            let before = serde_json::to_vec(&config).unwrap();
+            let mut calls = 0;
+            let error = repair_runtime_paths(&config, |problem| {
+                calls += 1;
+                assert_eq!(calls, 1, "cancellation should not prompt again");
+                assert_eq!(
+                    matches!(problem, RuntimePathProblem::Directory { .. }),
+                    override_configured
+                );
+                Ok(PathBuf::new())
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("cancelled"));
+            assert_eq!(calls, 1);
+            assert_eq!(serde_json::to_vec(&config).unwrap(), before);
+            assert!(!missing.exists());
+        }
     }
 
     #[test]

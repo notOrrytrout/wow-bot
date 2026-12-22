@@ -18,6 +18,7 @@ pub const MOVEMENT_STEP_REJECTED: &str = "movement_step_rejected";
 pub const MOVEMENT_ROUTE_REJECTED: &str = "movement_route_rejected";
 
 const QUEUE_CAPACITY: usize = 4096;
+const DIAGNOSTIC_FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DiagnosticStream {
@@ -177,7 +178,10 @@ impl DiagnosticLogger {
         };
         object.insert("run_id".into(), Value::from(self.run_id.to_string()));
         object.insert("lane".into(), Value::from(lane.get()));
-        object.insert("format_version".into(), Value::from(1));
+        object.insert(
+            "format_version".into(),
+            Value::from(DIAGNOSTIC_FORMAT_VERSION),
+        );
         object.insert("unix_ms".into(), Value::from(Millis::wall_clock_now().0));
         object.insert(
             "dropped_records".into(),
@@ -219,25 +223,30 @@ enum FlushPolicy {
     FirstThenEvery(u32),
 }
 
-struct JsonlWriter {
-    writer: BufWriter<File>,
+struct JsonlWriter<W: Write> {
+    writer: BufWriter<W>,
     sequence: u64,
     since_flush: u32,
     policy: FlushPolicy,
 }
 
-impl JsonlWriter {
+impl JsonlWriter<File> {
     fn open(path: &Path, policy: FlushPolicy) -> std::io::Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = super::run::open_jsonl_append(path)?;
-        Ok(Self {
-            writer: BufWriter::with_capacity(64 * 1024, file),
+        Ok(Self::new(super::run::open_jsonl_append(path)?, policy))
+    }
+}
+
+impl<W: Write> JsonlWriter<W> {
+    fn new(writer: W, policy: FlushPolicy) -> Self {
+        Self {
+            writer: BufWriter::with_capacity(64 * 1024, writer),
             sequence: 0,
             since_flush: 0,
             policy,
-        })
+        }
     }
 
     fn write(&mut self, record_type: &str, mut fields: Value) -> std::io::Result<()> {
@@ -246,7 +255,10 @@ impl JsonlWriter {
         };
         self.sequence = self.sequence.wrapping_add(1);
         object.insert("record_type".into(), Value::String(record_type.to_owned()));
-        object.insert("format_version".into(), Value::from(1));
+        object.insert(
+            "format_version".into(),
+            Value::from(DIAGNOSTIC_FORMAT_VERSION),
+        );
         object.insert("sequence".into(), Value::from(self.sequence));
         let mut line = serde_json::to_vec(&fields).map_err(std::io::Error::other)?;
         line.push(b'\n');
@@ -311,7 +323,6 @@ fn writer_loop(
     dropped: &AtomicU64,
 ) {
     let mut snapshots = HashMap::new();
-    let mut failed_snapshots = std::collections::HashSet::new();
     let mut writers = HashMap::new();
     for (stream, lane, path) in files {
         if stream == DiagnosticStream::Transition {
@@ -326,6 +337,18 @@ fn writer_loop(
         };
         writers.insert((stream, lane), writer);
     }
+    process_commands(receiver, writers, snapshots, dropped);
+}
+
+// The command loop is generic over the sink so tests can inject deterministic
+// write and flush failures without relying on host-specific filesystem behavior.
+fn process_commands<W: Write>(
+    receiver: mpsc::Receiver<Command>,
+    mut writers: HashMap<(DiagnosticStream, LaneId), Option<JsonlWriter<W>>>,
+    snapshots: HashMap<LaneId, PathBuf>,
+    dropped: &AtomicU64,
+) {
+    let mut failed_snapshots = std::collections::HashSet::new();
     for command in receiver {
         match command {
             Command::Snapshot(lane, value) => {
@@ -422,7 +445,21 @@ mod tests {
         ));
         let logger = DiagnosticLogger::new("test-run", files);
         for stream in &streams {
-            logger.record(*stream, lane_a, "run_started", json!({"pid": 1}));
+            logger.record(
+                *stream,
+                lane_a,
+                "run_started",
+                json!({
+                    "pid": 1,
+                    "extension": {"example": true},
+                    "record_type": "fixture-conflict",
+                    "sequence": 999,
+                    "format_version": 999,
+                    "run_id": "fixture-conflict",
+                    "unix_ms": 0,
+                    "lane": 999,
+                }),
+            );
         }
         logger.record(
             DiagnosticStream::Navigation,
@@ -455,6 +492,8 @@ mod tests {
             let unix_ms = stream_records[0]["unix_ms"].as_u64().unwrap();
             assert!((earliest_unix_ms..=latest_unix_ms).contains(&unix_ms));
             assert_eq!(stream_records[0]["lane"], 10);
+            assert_eq!(stream_records[0]["pid"], 1);
+            assert_eq!(stream_records[0]["extension"], json!({"example": true}));
             if *stream == DiagnosticStream::Navigation {
                 assert_eq!(stream_records[1]["sequence"], 2);
             }
@@ -507,6 +546,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[derive(Clone, Copy)]
+    enum SinkFault {
+        Never,
+        Write,
+        FlushAfter(u32),
+    }
+
+    #[derive(Default)]
+    struct SinkState {
+        bytes: Vec<u8>,
+        flushes: u32,
+    }
+
+    #[derive(Clone)]
+    struct TestSink {
+        fault: SinkFault,
+        state: Arc<std::sync::Mutex<SinkState>>,
+    }
+
+    impl TestSink {
+        fn new(fault: SinkFault) -> Self {
+            Self {
+                fault,
+                state: Arc::new(std::sync::Mutex::new(SinkState::default())),
+            }
+        }
+
+        fn records(&self) -> Vec<Value> {
+            let state = self.state.lock().unwrap();
+            std::str::from_utf8(&state.bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    impl Write for TestSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if matches!(self.fault, SinkFault::Write) {
+                return Err(std::io::Error::other("synthetic write failure"));
+            }
+            self.state.lock().unwrap().bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            state.flushes += 1;
+            if matches!(self.fault, SinkFault::FlushAfter(successes) if state.flushes > successes) {
+                return Err(std::io::Error::other("synthetic flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    // Drive the actual command loop through both sides of an explicit flush
+    // barrier. It must acknowledge the barrier and keep other sinks running.
+    fn run_sink_fault_case(fault: SinkFault, policy: FlushPolicy) -> (u64, Vec<Value>) {
+        let faulty = TestSink::new(fault);
+        let healthy = TestSink::new(SinkFault::Never);
+        let lane = LaneId(1);
+        let faulty_stream = DiagnosticStream::Navigation;
+        let healthy_stream = DiagnosticStream::Network;
+        let writers = HashMap::from([
+            (
+                (faulty_stream, lane),
+                Some(JsonlWriter::new(faulty.clone(), policy)),
+            ),
+            (
+                (healthy_stream, lane),
+                Some(JsonlWriter::new(healthy.clone(), FlushPolicy::EveryRecord)),
+            ),
+        ]);
+        let dropped = AtomicU64::new(0);
+        let (sender, receiver) = mpsc::channel();
+        let record = |stream, name: &str| Command::Record {
+            stream,
+            lane,
+            record_type: name.into(),
+            fields: json!({"metadata_only": true}),
+        };
+        assert!(sender.send(record(faulty_stream, "first")).is_ok());
+        assert!(
+            sender
+                .send(record(healthy_stream, "before_barrier"))
+                .is_ok()
+        );
+        assert!(sender.send(record(faulty_stream, "second")).is_ok());
+        let (done, flushed) = mpsc::channel();
+        assert!(sender.send(Command::Flush(done)).is_ok());
+        assert!(sender.send(record(faulty_stream, "after_barrier")).is_ok());
+        assert!(sender.send(record(healthy_stream, "after_barrier")).is_ok());
+        let (done, flushed_again) = mpsc::channel();
+        assert!(sender.send(Command::Flush(done)).is_ok());
+        drop(sender);
+
+        process_commands(receiver, writers, HashMap::new(), &dropped);
+
+        assert!(flushed.try_recv().is_ok());
+        assert!(flushed_again.try_recv().is_ok());
+        let healthy_records = healthy.records();
+        assert_eq!(healthy_records.len(), 2);
+        assert_eq!(healthy_records[0]["record_type"], "before_barrier");
+        assert_eq!(healthy_records[0]["sequence"], 1);
+        assert_eq!(healthy_records[1]["record_type"], "after_barrier");
+        assert_eq!(healthy_records[1]["sequence"], 2);
+        (dropped.load(Ordering::Relaxed), faulty.records())
+    }
+
+    #[test]
+    fn diagnostic_write_failure_disables_only_the_faulty_stream() {
+        let (dropped, records) = run_sink_fault_case(SinkFault::Write, FlushPolicy::EveryRecord);
+        // The failed write and both subsequent records are not delivered.
+        assert_eq!(dropped, 3);
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_flush_failure_disables_only_the_faulty_stream() {
+        let (dropped, records) =
+            run_sink_fault_case(SinkFault::FlushAfter(1), FlushPolicy::FirstThenEvery(5));
+        // First record flushes, second buffers, and the explicit flush fails.
+        // The following record must not be sent to this sink; its sibling still runs.
+        assert_eq!(dropped, 1);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["record_type"], "first");
+        assert_eq!(records[1]["record_type"], "second");
+    }
+
     #[test]
     fn movement_stream_flushes_first_then_batches_records() {
         let root = test_dir("flush");
@@ -557,7 +726,19 @@ mod tests {
             [(DiagnosticStream::Transition, lane, path.clone())],
         );
         logger.snapshot(lane, json!({"revision":1}));
-        logger.snapshot(lane, json!({"revision":2}));
+        let earliest_unix_ms = Millis::wall_clock_now().0;
+        logger.snapshot(
+            lane,
+            json!({
+                "revision": 2,
+                "extension": {"example": true},
+                "run_id": "fixture-conflict",
+                "lane": 999,
+                "format_version": 999,
+                "unix_ms": 0,
+                "dropped_records": 999,
+            }),
+        );
         logger.record(DiagnosticStream::Transition, lane, "test", json!({}));
         logger.flush();
         let value: Value =
@@ -566,6 +747,11 @@ mod tests {
         assert_eq!(value["revision"], 2);
         assert_eq!(value["run_id"], "test-run");
         assert_eq!(value["lane"], 2);
+        assert_eq!(value["format_version"], 1);
+        assert_eq!(value["dropped_records"], 0);
+        assert_eq!(value["extension"], json!({"example": true}));
+        let unix_ms = value["unix_ms"].as_u64().unwrap();
+        assert!((earliest_unix_ms..=Millis::wall_clock_now().0).contains(&unix_ms));
         let event: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(event["sequence"], 1);
         drop(logger);

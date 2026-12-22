@@ -16,6 +16,8 @@ export WOW_TEST_PASSWORD
 
 Run `unset WOW_TEST_PASSWORD` after the supervisor exits. For PowerShell see [Windows setup](WINDOWS.md). Keep local configuration, passwords, logs and game data out of Git. The example files contain no credentials.
 
+The default runtime asset inventory records metadata, not content identity. For an optional offline check of immediate-file byte digests, see [asset integrity](ASSET_INTEGRITY.md). It does not add content hashing to normal startup.
+
 ## Group loot
 
 The bot votes only during a Party or Raid mission. It needs a fresh server roll request, a supported Group Loot or Need Before Greed method, and a choice that the server allows. By default, it passes each roll once.

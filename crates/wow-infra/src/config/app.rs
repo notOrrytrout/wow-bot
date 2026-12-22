@@ -292,6 +292,62 @@ mod tests {
         assert_eq!(include_str!("../../../../config.example.json"), expected);
     }
 
+    // An intentionally minimal older JSON configuration with only supported
+    // fields. Hostnames and credentials are synthetic; this never opens a socket.
+    const MINIMAL_SUPPORTED_CONFIG: &str = r#"{
+        "upstream": {
+            "auth_host": "fixture.invalid",
+            "world_host": "fixture.invalid",
+            "realm_name": "Fixture"
+        },
+        "accounts": [{
+            "lane": 7,
+            "account": 3,
+            "account_name": "fixture-account",
+            "password": "synthetic-placeholder",
+            "character": "Fixture"
+        }],
+        "memory": {"database_url_env": "FIXTURE_MEMORY_URL"}
+    }"#;
+
+    #[test]
+    fn supported_minimal_json_config_defaults_and_round_trips() {
+        let config: AppConfig = serde_json::from_str(MINIMAL_SUPPORTED_CONFIG).unwrap();
+        config.validate().unwrap();
+        assert!(!config.setup_complete);
+        assert!(!config.debug.enabled);
+        assert_eq!(
+            config.runtime.worker_queue,
+            AppConfig::default().runtime.worker_queue
+        );
+        assert_eq!(config.memory.database_url_env, "FIXTURE_MEMORY_URL");
+        assert!(!config.memory.required);
+        assert_eq!(config.accounts.len(), 1);
+        let account = &config.accounts[0];
+        assert_eq!(account.lane, LaneId(7));
+        assert_eq!(account.account, AccountId(3));
+        assert!(account.enabled);
+        assert!(account.bot_id.is_empty());
+        assert_eq!(account.password, "synthetic-placeholder");
+        // Debug output must not expose even a synthetic credential.
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("synthetic-placeholder"));
+        let expected = serde_json::to_value(config).unwrap();
+        let parsed: AppConfig = serde_json::from_value(expected.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), expected);
+    }
+
+    #[test]
+    fn supported_json_config_rejects_unknown_nested_fields() {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(MINIMAL_SUPPORTED_CONFIG).unwrap();
+        fixture["memory"]["requird"] = serde_json::json!(true);
+        let error = serde_json::from_value::<AppConfig>(fixture).unwrap_err();
+        assert!(error.to_string().contains("unknown field `requird`"));
+    }
+
     #[test]
     fn proxy_listener_bind_host_keeps_shared_ports() {
         let mut proxy = ProxyConfig::default();

@@ -52,6 +52,7 @@ jobs:
           "$PYTHON" -m unittest -v
           tools/tests/test_validation_evidence.py
           tools/tests/test_check_release_archive.py
+          tools/tests/test_offline_review_lifecycle_contract.py
       # Hosted runners may need to retrieve locked dependencies for these library
       # test binaries. Tests themselves run offline; no app or service is started.
       - name: Prepare only domain and infrastructure library tests
@@ -68,6 +69,11 @@ jobs:
       - name: Test protected config and roster inputs
         if: runner.os == 'macOS'
         run: cargo test --locked --offline -p wow-infra --lib toml_config_and_roster_loaders_keep_symlink_error_context
+      - name: Test neutral P1 diagnostics, schema, setup and content integrity
+        run: |
+          for filter in logging::structured::tests config::app::tests::supported config::startup_paths::tests world_knowledge::generate::tests; do
+            cargo test --locked --offline -p wow-infra --lib "$filter"
+          done
       - name: Record revision-specific evidence for successful scoped checks
         run: |
           "$PYTHON" - <<'PY'
@@ -95,12 +101,13 @@ jobs:
           checks = [
               check("workspace-metadata", "check", "not-applicable", "Locked offline cargo metadata, no dependencies."),
               check("neutral-format", "format", "not-applicable", "Selected domain, security and configuration source files only."),
-              check("standalone-tooling", "test", "not-applicable", "Revision evidence and release archive synthetic unittest files; individual counts not captured here."),
+              check("standalone-tooling", "test", "not-applicable", "Revision evidence, release archive and offline lifecycle synthetic unittest files; counts not captured here."),
               check("neutral-library-build", "build", "test", "Only wow-domain and wow-infra library test binaries; no application builds."),
               check("neutral-library-lint", "lint", "dev", "Offline Clippy for wow-domain and wow-infra libraries; warnings are not promoted to errors."),
               check("domain-unit-tests", "test", "test", "Offline wow-domain library tests; individual counts not captured here."),
               check("workspace-discovery-tests", "test", "test", "Offline wow-infra config::data_dir::tests; individual counts not captured here."),
               check("settings-decoding-tests", "test", "test", "Offline wow-infra settings text decoding test filter; individual counts not captured here."),
+              check("p1-infra-regressions", "test", "test", "Offline diagnostics, config compatibility, setup and content integrity test groups; counts not captured here."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
               check("config-symlink-test", "test", "test", "Existing fixture uses macOS /private/tmp; intentionally not run on this platform.", status="skipped"),

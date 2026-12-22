@@ -10,7 +10,7 @@ pub mod runtime_assets;
 mod sql_dump;
 
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("assets", "[--config PATH] [OUTPUT]"),
+    ("assets", "[--config PATH] [--content-identity] [OUTPUT]"),
     ("spell-catalog", "--dbc-dir DBC [--output FILE]"),
     ("spell-ranges", "--dbc-dir DBC [--output FILE]"),
     (
