@@ -606,6 +606,13 @@ mod tests {
                     confirm_point(seen, after, point),
                     TalentConfirmation::Confirmed
                 );
+                assert_eq!(
+                    wow_state::talents::active_tree(Some(historical.class_id), &ranks),
+                    Some(historical.specialization),
+                    "class {}, tree {}, level {level}: observed ranks must keep their specialization",
+                    historical.class_id,
+                    historical.specialization,
+                );
             }
             assert_eq!(
                 ranks

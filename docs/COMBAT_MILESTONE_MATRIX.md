@@ -99,13 +99,15 @@ coverage, or permission to start the bot or a server.
 
 ### Reviewed builds and remaining class gaps
 
-Of 30 decoded historical build entries, 28 passed full 71-point allocation
-simulations against the available stock WotLK build 12340 talent data.
-Two entries remain visible for diagnostics but are quarantined from the
-reviewed/stock allocator: Retribution Paladin talent 1756 requires missing
-prerequisite 1409; Frost Death Knight talent 1993 requires missing
-prerequisite 1994. This is an offline validation result, not validation
-against every client setup or confirmation of any live allocation.
+All 30 historical builds now pass 71-point simulations. Stock build 12340
+has two dangling prerequisite IDs, 1409 (Retribution Paladin) and 1994
+(Frost Death Knight). The reviewed metadata keeps the raw references, but
+the stock planner matches AzerothCore: a prerequisite lookup that finds
+no row is not enforced. The exemption applies only to those reviewed
+missing references; real prerequisites still apply and other missing
+references fail closed. The simulation verifies each rank, tier, real
+prerequisite, confirmation delta, and retained specialization. This is
+offline evidence, not a live allocation result.
 
 The scoped combat changes cover Warrior Execute (target aura, stance,
 weapon and rage checks), in-range ready low-health Warlock Death Coil,

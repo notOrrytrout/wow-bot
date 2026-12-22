@@ -554,9 +554,10 @@ pub(super) fn encode_gameplay_command(
     const CMSG_BATTLEMASTER_JOIN: u32 = 0x02EE;
     const CMSG_LEAVE_BATTLEFIELD: u32 = 0x02E1;
     match command {
-        GameplayCommand::Raw { opcode: 0x0251, .. } => {
-            Err("talent learning requires a typed gameplay command".into())
-        }
+        GameplayCommand::Raw {
+            opcode: WOTLK_CMSG_LEARN_TALENT,
+            ..
+        } => Err("talent learning requires a typed gameplay command".into()),
         GameplayCommand::Raw { opcode, body } => Ok(Some((ClientFrame { opcode, body }, None))),
         GameplayCommand::BattlegroundJoinRandom => {
             let mut body = Vec::with_capacity(17);
@@ -663,7 +664,7 @@ pub(super) fn encode_gameplay_command(
             body.extend_from_slice(&u32::from(rank).to_le_bytes());
             Ok(Some((
                 ClientFrame {
-                    opcode: 0x0251,
+                    opcode: WOTLK_CMSG_LEARN_TALENT,
                     body,
                 },
                 None,

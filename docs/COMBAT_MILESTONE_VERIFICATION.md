@@ -36,3 +36,47 @@ behavior as restored. Twenty-eight of 30 historical talent builds passed
 complete 71-point offline simulation. Retribution and Death Knight Frost
 remain quarantined, and automatic talent spending is off by default.
 Unverified behavior was not filled in from guessed client state.
+
+## Talent follow-up: 30/30 stock builds
+
+The original 28/30 result above describes the first milestone. The two
+remaining builds now complete without changing their intended 71 ranks.
+The original client and server build-12340 talent rows were compared, and
+the generator keeps the two dangling dependency IDs with a stock-data
+annotation. Every real rank dependency is still checked. The allocation
+fixture gives one reported free point at each simulated level from 10 to
+80, validates the order and exact rank confirmation, and checks that the
+observed ranks keep the chosen specialization.
+
+Offline lane fixtures also verify both arrival orders for the level-10
+unit update and talent snapshot, manual-spend replanning, and active-tab
+switches. A manual client talent request yields control and makes the
+old balance unusable until the server sends a fresh snapshot. An active
+tab change cancels pending work and waits for a newer active-tab snapshot.
+An empty dual-spec tab or an already observed build that was reset is
+not silently seeded from the fresh-character preference.
+
+### Separate private-realm acceptance (not run)
+
+Use a dedicated account and disposable characters on an explicitly
+approved private realm in real-client mode. Leave shared accounts and
+normal configuration untouched. Automatic spending remains off by
+default; opt in only for the test character configuration.
+
+1. **Level-up:** begin with a level-9 character and no free points. After
+   a real level to 10, verify one typed rank request and a newer server
+   observation showing exactly that rank and one fewer free point. Leave
+   the character idle for another cycle and check there is no repeat.
+2. **Manual spend:** with points available, spend a point manually.
+   Verify the handoff and absence of a stale automated request. Once
+   the server reports new ranks and balance, a compatible reviewed build
+   may resume. An incompatible spend must report a conflict and do nothing.
+3. **Specialization:** switch to another seeded tab on a disposable
+   dual-spec character. Verify that old work is cancelled and inactive
+   ranks cannot confirm it. No point may be sent on the first switching
+   snapshot; wait for a fresh authoritative active-tab observation before
+   checking the new state's legal next point. An empty tab must stay idle.
+
+Use the retained `talents explain --json` and `talents history --json`
+views on the selected lane to distinguish a queued point from a confirmed
+rank. Retain only sanitized state and results, not credentials or raw logs.
