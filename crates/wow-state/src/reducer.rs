@@ -130,41 +130,77 @@ fn backpack_totals(
     counts
 }
 
+/// Full observation boundary. Keep the reducer revision monotonic; only carry
+/// authentication metadata across an explicit entry, never prior world facts.
+fn reset_session_observations(
+    state: &mut AuthoritativeState,
+    delta: &mut StateDelta,
+    keep_auth: bool,
+) {
+    let revision = state.revision;
+    let authenticated = keep_auth && state.session.authenticated;
+    let realm = if keep_auth {
+        state.session.realm.take()
+    } else {
+        None
+    };
+    *state = AuthoritativeState::default();
+    state.revision = revision;
+    state.session.authenticated = authenticated;
+    state.session.realm = realm;
+    delta.changed.extend(
+        [
+            "session",
+            "position",
+            "entities",
+            "inventory",
+            "life",
+            "quests",
+            "professions",
+            "trainer",
+            "group",
+            "capabilities",
+            "control",
+            "auras",
+            "battleground",
+            "desync",
+            "transport",
+            "pet",
+            "totems",
+            "active_casts",
+        ]
+        .map(str::to_owned),
+    );
+}
+
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
     let mut delta = StateDelta::default();
     match observation {
         ProtocolObservation::ProjectionPerformance(_) | ProtocolObservation::SocialChat { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
+            let reset = state.session.in_world
+                || state.session.character_guid.is_some()
+                || state.session.awaiting_world_entry;
+            if reset {
+                reset_session_observations(state, &mut delta, false);
+                state.session.awaiting_world_entry = true;
+            } else {
+                delta.changed.push("session".into());
+            }
             state.session.authenticated = true;
             state.session.realm = realm;
-            delta.changed.push("session".into());
         }
         ProtocolObservation::EnteredWorld {
             character_guid,
             position,
         } => {
-            if state.session.in_world || state.session.character_guid.is_some() {
-                enter_character_world(state, character_guid);
-                delta.changed.extend(
-                    [
-                        "entities",
-                        "auras",
-                        "battleground",
-                        "transport",
-                        "control",
-                        "pet",
-                        "totems",
-                        "active_casts",
-                        "group",
-                        "quests",
-                        "inventory",
-                        "professions",
-                        "capabilities",
-                        "trainer",
-                    ]
-                    .map(str::to_owned),
-                );
+            let reset = state.session.in_world
+                || state.session.character_guid.is_some()
+                || state.session.awaiting_world_entry;
+            if reset {
+                reset_session_observations(state, &mut delta, true);
             }
+            state.session.awaiting_world_entry = false;
             state.session.world_entry_revision = Some(state.revision.next());
             state.capabilities.talent_group_count = None;
             state.capabilities.active_talent_group = None;
@@ -174,17 +210,23 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.capabilities.active_talents.clear();
             state.capabilities.active_glyph_properties = None;
             state.capabilities.specialization_tree = None;
-            delta
-                .changed
-                .extend(["capabilities".into(), "specialization".into()]);
+            if !reset {
+                delta.changed.push("capabilities".into());
+            }
+            delta.changed.push("specialization".into());
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
             state.position.player = position;
             state.position.moving = false;
             state.position.flags = 0;
             state.position.client_time = 0;
-            delta.changed.extend(["session".into(), "position".into()]);
+            if !reset {
+                delta.changed.extend(["session".into(), "position".into()]);
+            }
         }
+        // A map-change indication alone cannot reopen an explicitly closed
+        // session. Wait for an explicit new world entry instead.
+        ProtocolObservation::WorldChanged { .. } if state.session.awaiting_world_entry => {}
         ProtocolObservation::WorldChanged {
             character_guid,
             position,
@@ -240,32 +282,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             );
         }
         ProtocolObservation::LeftWorld => {
-            let revision = state.revision;
-            *state = AuthoritativeState::default();
-            state.revision = revision;
-            delta.changed.extend(
-                [
-                    "session",
-                    "position",
-                    "entities",
-                    "inventory",
-                    "life",
-                    "quests",
-                    "professions",
-                    "trainer",
-                    "group",
-                    "capabilities",
-                    "control",
-                    "auras",
-                    "battleground",
-                    "desync",
-                    "transport",
-                    "pet",
-                    "totems",
-                    "active_casts",
-                ]
-                .map(str::to_owned),
-            );
+            reset_session_observations(state, &mut delta, false);
+            state.session.awaiting_world_entry = true;
         }
         ProtocolObservation::PlayerPosition {
             position,
@@ -1985,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_world_entry_clears_old_session_npcs() {
+    fn repeated_world_entry_requires_fresh_character_and_world_observations() {
         let mut state = AuthoritativeState::default();
         state.session.in_world = true;
         state.session.character_guid = Some(7);
@@ -2014,10 +2032,101 @@ mod tests {
         );
 
         assert!(state.entities.0.is_empty());
-        assert!(state.quests.active.contains_key(&42));
+        assert!(state.quests.active.is_empty());
+        assert!(!state.quests.journal_authoritative);
         assert!(!state.position.moving);
         assert_eq!(state.position.flags, 0);
         assert_eq!(state.position.client_time, 0);
+    }
+
+    #[test]
+    fn post_leave_observations_cannot_reopen_session_or_survive_new_entry() {
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: None,
+            },
+        );
+        reduce(&mut state, ProtocolObservation::LeftWorld);
+        assert!(state.session.awaiting_world_entry);
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 7,
+                position: WorldPosition::default(),
+            },
+        );
+        assert!(!state.session.in_world);
+        assert_eq!(state.session.world_entry_revision, None);
+        reduce(
+            &mut state,
+            ProtocolObservation::EntityUpsert {
+                entity: EntityState {
+                    id: EntityId(99),
+                    ..Default::default()
+                },
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryCount { item: 99, count: 2 },
+        );
+        // An explicit fresh entry clears facts received in the closed interval.
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: None,
+            },
+        );
+        assert!(state.session.in_world);
+        assert!(!state.session.awaiting_world_entry);
+        assert!(state.entities.0.is_empty());
+        assert!(state.inventory.items.is_empty());
+        assert_eq!(state.session.world_entry_revision, Some(state.revision));
+    }
+
+    #[test]
+    fn authentication_after_existing_world_invalidates_previous_observations() {
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: Some(WorldPosition::default()),
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryCount { item: 99, count: 2 },
+        );
+        let before = state.revision;
+        reduce(
+            &mut state,
+            ProtocolObservation::Authenticated {
+                realm: Some("synthetic".into()),
+            },
+        );
+        assert_eq!(state.revision, before.next());
+        assert!(state.session.authenticated);
+        assert!(!state.session.in_world);
+        assert!(state.session.awaiting_world_entry);
+        assert_eq!(state.session.realm.as_deref(), Some("synthetic"));
+        assert!(state.inventory.items.is_empty());
+        assert!(state.position.player.is_none());
+        assert!(state.session.world_entry_revision.is_none());
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: None,
+            },
+        );
+        assert!(state.session.authenticated && state.session.in_world);
+        assert_eq!(state.session.realm.as_deref(), Some("synthetic"));
+        assert!(!state.session.awaiting_world_entry);
     }
 
     #[test]

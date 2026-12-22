@@ -29,6 +29,7 @@ The most important regression areas are:
 - configured sessions remain the sole writers of their authoritative upstream WorldSession;
 - transparent sessions do not acquire local bot authority;
 - reducer state changes only from `ProtocolObservation` input;
+- explicit leave or reauthentication closes session authority; a subsequent explicit entry clears previous-session observations and a world-change alone cannot reopen a closed session (synthetic `wow-state` reducer tests);
 - action audit entries produce one terminal result per action;
 - protected paths and remote-memory configuration fail closed.
 

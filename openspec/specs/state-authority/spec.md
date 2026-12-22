@@ -34,6 +34,21 @@ The system SHALL establish active quest membership only from authoritative quest
 - **WHEN** world knowledge references a quest but the authoritative quest journal does not show it as active
 - **THEN** the system does not treat that quest as active
 
+### Requirement: Explicit session boundaries invalidate previous observations
+The reducer SHALL distinguish explicit leave/re-authentication and new entry
+from an observed same-session world change. Prior session observations must not
+be treated as evidence for the new entry.
+
+#### Scenario: World-change observation follows explicit leave
+- **GIVEN** an explicit leave has closed the observed session
+- **WHEN** a world-change observation is received before an explicit world entry
+- **THEN** it does not establish an in-world session
+
+#### Scenario: A new entry follows a closed or previously entered session
+- **WHEN** an explicit world entry establishes the current session
+- **THEN** cached previous-session character and world observations are reset
+- **AND** authentication metadata, if present, and the reducer revision remain distinct from observation freshness
+
 ### Requirement: Desynchronization fails closed
 The system SHALL reject state-changing actions when the authoritative state stream is known to be desynchronized for the information required by the action.
 
