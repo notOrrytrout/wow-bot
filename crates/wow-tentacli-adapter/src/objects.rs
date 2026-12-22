@@ -75,10 +75,7 @@ pub(crate) fn object_to_entity_for_player(
     let mount_display_id = unit_integer(object, UnitField::MountDisplayId)
         .and_then(|value| u32::try_from(value).ok())
         .or_else(|| (object.object_type_id() == ObjectTypeId::Player).then_some(0));
-    let npc_flags = object
-        .as_unit()
-        .and_then(|unit| unit.npc_flags())
-        .map(|flags| flags as u32);
+    let npc_flags = object.as_unit().and_then(|unit| unit.npc_flags());
     let movement_flags = object
         .movement
         .as_ref()

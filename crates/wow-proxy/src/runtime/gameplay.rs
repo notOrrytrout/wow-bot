@@ -511,13 +511,15 @@ pub(super) fn is_player_talent_request(opcode: u32, body: &[u8]) -> bool {
     }
 }
 
+type EncodedGameplay = (ClientFrame, Option<(WorldPosition, bool, u32, u32)>);
+
 pub(super) fn encode_gameplay_command(
     command: GameplayCommand,
     player_guid: Option<EntityId>,
     current: Option<WorldPosition>,
     base_movement_flags: u32,
     movement_clock: &mut MovementClock,
-) -> std::result::Result<Option<(ClientFrame, Option<(WorldPosition, bool, u32, u32)>)>, String> {
+) -> std::result::Result<Option<EncodedGameplay>, String> {
     const CMSG_USE_ITEM: u32 = 0x00AB;
     const CMSG_GAMEOBJ_USE: u32 = 0x00B1;
     const MSG_MOVE_STOP: u32 = 0x00B7;
@@ -1775,14 +1777,23 @@ pub(super) fn validate_movement_correction_ack(
     Ok(mover)
 }
 
+pub(super) struct ClientMotion {
+    pub mover: EntityId,
+    pub point: Vec3,
+    pub orientation: f32,
+    pub opcode: u32,
+}
+
 pub(super) fn movement_matches_bot_visual(
     visual: WorldPosition,
     visual_mover: EntityId,
     bot_opcode: u32,
-    client_mover: EntityId,
-    point: Vec3,
-    orientation: f32,
-    client_opcode: u32,
+    ClientMotion {
+        mover: client_mover,
+        point,
+        orientation,
+        opcode: client_opcode,
+    }: ClientMotion,
     visual_age: Duration,
 ) -> bool {
     // Increase the position allowance as the client trails the bot visual.
@@ -1859,6 +1870,60 @@ pub(super) fn validate_player_takeover(
         return Err("movement opcode does not match movement flags");
     }
     Ok(())
+}
+
+pub(super) fn is_player_movement_opcode(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        0x0B5
+            | 0x0B6
+            | 0x0B7
+            | 0x0B8
+            | 0x0B9
+            | 0x0BA
+            | 0x0BB
+            | 0x0BC
+            | 0x0BD
+            | 0x0BE
+            | 0x0BF
+            | 0x0C0
+            | 0x0C1
+            | 0x0C2
+            | 0x0C3
+            | 0x0C5
+            | 0x0C9
+            | 0x0CA
+            | 0x0CB
+            | 0x0DA
+            | 0x0DB
+            | 0x0EE
+            | 0x359
+            | 0x35A
+            | 0x3A7
+    )
+}
+
+pub(super) fn is_explicit_player_movement_intent(opcode: u32) -> bool {
+    // Start/change opcodes represent direct keyboard/mouse intent. Heartbeat,
+    // stop, fall-land, and run/walk-mode packets are state feedback and are
+    // not sufficient by themselves to steal locomotion from an active bot.
+    matches!(
+        opcode,
+        0x0B5
+            | 0x0B6
+            | 0x0B8
+            | 0x0B9
+            | 0x0BB
+            | 0x0BC
+            | 0x0BD
+            | 0x0BF
+            | 0x0C0
+            | 0x0CA
+            | 0x0DA
+            | 0x0DB
+            | 0x359
+            | 0x3A7
+    )
 }
 
 #[cfg(test)]
@@ -2531,7 +2596,7 @@ mod movement_clock_tests {
         .unwrap();
 
         let (_, _, _, _, encoded_orientation) =
-            decode_simple_movement(u32::from(frame.opcode), &frame.body).unwrap();
+            decode_simple_movement(frame.opcode, &frame.body).unwrap();
         let expected = Radians::normalized(-1.0).unwrap().0;
         assert_eq!(frame.opcode, 0x00DA);
         assert!((encoded_orientation - expected).abs() < f32::EPSILON);
@@ -2805,58 +2870,4 @@ mod movement_clock_tests {
         assert_eq!(stop.opcode, 0x00DD);
         assert_eq!(stop.body.last(), Some(&1));
     }
-}
-
-pub(super) fn is_player_movement_opcode(opcode: u32) -> bool {
-    matches!(
-        opcode,
-        0x0B5
-            | 0x0B6
-            | 0x0B7
-            | 0x0B8
-            | 0x0B9
-            | 0x0BA
-            | 0x0BB
-            | 0x0BC
-            | 0x0BD
-            | 0x0BE
-            | 0x0BF
-            | 0x0C0
-            | 0x0C1
-            | 0x0C2
-            | 0x0C3
-            | 0x0C5
-            | 0x0C9
-            | 0x0CA
-            | 0x0CB
-            | 0x0DA
-            | 0x0DB
-            | 0x0EE
-            | 0x359
-            | 0x35A
-            | 0x3A7
-    )
-}
-
-pub(super) fn is_explicit_player_movement_intent(opcode: u32) -> bool {
-    // Start/change opcodes represent direct keyboard/mouse intent. Heartbeat,
-    // stop, fall-land, and run/walk-mode packets are state feedback and are
-    // not sufficient by themselves to steal locomotion from an active bot.
-    matches!(
-        opcode,
-        0x0B5
-            | 0x0B6
-            | 0x0B8
-            | 0x0B9
-            | 0x0BB
-            | 0x0BC
-            | 0x0BD
-            | 0x0BF
-            | 0x0C0
-            | 0x0CA
-            | 0x0DA
-            | 0x0DB
-            | 0x359
-            | 0x3A7
-    )
 }

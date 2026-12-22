@@ -4,12 +4,13 @@ The [Windows workflow](../.github/workflows/windows.yml) checks native compilati
 
 Run the checks below after source or dependency changes. A successful build does not prove gameplay behavior against a live AzerothCore server.
 
-Run these commands from the repository root:
+The [offline engineering workflow](../.github/workflows/offline-engineering.yml) checks formatting and treats Clippy warnings as errors on Ubuntu. Run these checks from the repository root.
 
 ```sh
+cargo fmt --all --check
 cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets --locked -- -D warnings
 tools/check-binrw-future-compat.sh
 cargo test --locked -p wowctl -p world-knowledge-gen
 ```

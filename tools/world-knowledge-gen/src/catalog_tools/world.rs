@@ -232,11 +232,9 @@ fn skill_catalog(skill: &Path, spell: &Path) -> Result<BTreeMap<i64, i64>> {
     Ok(map)
 }
 
-fn lock_kinds(
-    root: &Path,
-    dbc: Option<&Path>,
-    sql: Option<&Path>,
-) -> Result<(BTreeMap<i64, (&'static str, i64)>, PathBuf)> {
+type LockKinds = BTreeMap<i64, (&'static str, i64)>;
+
+fn lock_kinds(root: &Path, dbc: Option<&Path>, sql: Option<&Path>) -> Result<(LockKinds, PathBuf)> {
     let mut kinds = BTreeMap::new();
     let mut row_count = 0;
     let mut collect = |fields: [i64; 25]| {

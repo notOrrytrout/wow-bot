@@ -64,12 +64,12 @@ impl AdmissionController {
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
-        if let Ok(mut counts) = self.per_ip.lock() {
-            if let Some(value) = counts.get_mut(&self.ip) {
-                *value = value.saturating_sub(1);
-                if *value == 0 {
-                    counts.remove(&self.ip);
-                }
+        if let Ok(mut counts) = self.per_ip.lock()
+            && let Some(value) = counts.get_mut(&self.ip)
+        {
+            *value = value.saturating_sub(1);
+            if *value == 0 {
+                counts.remove(&self.ip);
             }
         }
     }

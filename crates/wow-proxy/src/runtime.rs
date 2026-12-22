@@ -555,26 +555,17 @@ impl MovementStamp {
     }
 }
 
-fn movement_visual_is_current(
-    stamp: MovementStamp,
-    expected_source: MovementVisualSource,
-    session_id: u64,
-    ownership_generation: u64,
-    movement_epoch: u64,
-    route_epoch: u64,
-    world_generation: u64,
-    last_sequence: u64,
-) -> bool {
-    // Server frames arrive in order on this world socket. A control change
-    // must not discard a correction or the other objects in a mixed update.
-    stamp.source == expected_source
-        && stamp.session_id == session_id
-        && stamp.world_generation == world_generation
-        && stamp.sequence > last_sequence
-        && (expected_source == MovementVisualSource::Server
-            || (stamp.ownership_generation == ownership_generation
-                && stamp.movement_epoch == movement_epoch
-                && stamp.route_epoch == route_epoch))
+fn movement_visual_is_current(stamp: MovementStamp, current: MovementStamp) -> bool {
+    // The current stamp holds the last accepted sequence for this source.
+    // Server corrections remain valid across control changes on the same socket.
+    stamp.source == current.source
+        && stamp.session_id == current.session_id
+        && stamp.world_generation == current.world_generation
+        && stamp.sequence > current.sequence
+        && (current.source == MovementVisualSource::Server
+            || (stamp.ownership_generation == current.ownership_generation
+                && stamp.movement_epoch == current.movement_epoch
+                && stamp.route_epoch == current.route_epoch))
 }
 
 fn invalidate_movement_mirror(epoch: &mut u64, updates: &watch::Sender<Option<MovementMirror>>) {
@@ -907,6 +898,13 @@ enum ActionLogRecord {
 
 static NEXT_ACTION_LOG_ID: AtomicU64 = AtomicU64::new(1);
 
+struct PositionMetadata {
+    mover: Option<EntityId>,
+    opcode: Option<u32>,
+    flags: Option<u32>,
+    client_time: Option<u32>,
+}
+
 impl ActionLogManager {
     fn new(dir: PathBuf) -> Self {
         Self {
@@ -1110,10 +1108,12 @@ impl ActionLogManager {
         account: &str,
         source: &str,
         position: WorldPosition,
-        mover: Option<EntityId>,
-        opcode: Option<u32>,
-        flags: Option<u32>,
-        client_time: Option<u32>,
+        PositionMetadata {
+            mover,
+            opcode,
+            flags,
+            client_time,
+        }: PositionMetadata,
     ) {
         if !position.point.is_finite() || !position.orientation.is_finite() {
             return;
@@ -1653,7 +1653,7 @@ async fn serve_configured_realms(
     realm_name: &str,
     peer_ip: IpAddr,
 ) -> Result<()> {
-    let address = downstream_realm_address(&shared, peer_ip)?;
+    let address = downstream_realm_address(shared, peer_ip)?;
     tracing::info!(%peer_ip, %address, "selected downstream realm address");
     while tokio_expect_client_message::<CMD_REALM_LIST_Client, _>(&mut *stream)
         .await
@@ -1997,7 +1997,7 @@ async fn configured_world(
                     &account_name,
                     "player",
                     "C2S",
-                    u32::from(frame.opcode),
+                    frame.opcode,
                     &frame.body,
                 ).await;
                 if frame.opcode == 0x0391
@@ -2006,19 +2006,18 @@ async fn configured_world(
                     movement_clock.observe(client_time_ms);
                     tracing::debug!(account=%account_name, counter, client_time_ms, "observed client movement time synchronization response");
                 }
-                if frame.opcode == 0x003D {
-                    if let Some(bytes) = frame.body.get(0..8) {
+                if frame.opcode == 0x003D
+                    && let Some(bytes) = frame.body.get(0..8) {
                         let guid = EntityId(u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])));
                         player_guid = Some(guid);
                         object_observer.set_player_guid(guid);
                         tracing::info!(account=%account_name, ?guid, "captured configured character GUID from CMSG_PLAYER_LOGIN");
                     }
-                }
                 let mut suppress_client_movement_upstream = false;
                 let mut player_movement_stamp = None;
                 let mut proxy_handoff_stamp = None;
                 let mut near_transfer_arrival = None;
-                if u32::from(frame.opcode) == 0x00C7 {
+                if frame.opcode == 0x00C7 {
                     let expected_ack = pending_near_teleport_ack;
                     let decoded_ack = validate_near_teleport_ack(
                         &frame.body,
@@ -2057,11 +2056,11 @@ async fn configured_world(
                     ));
                     tracing::info!(account=%account_name, source="server_correction", sequence=movement_mirror_sequence, opcode=frame.opcode, mover=?decoded_ack.ok().map(|value| value.0), session=movement_session_id, world_generation=movement_world_generation, ownership_generation=?ownership_state.borrow().generation, movement_epoch=?ownership_state.borrow().movement_epoch, reason="matched pending correction", "accepted validated near-teleport acknowledgement");
                 }
-                if is_movement_correction_ack_opcode(u32::from(frame.opcode)) && u32::from(frame.opcode) != 0x00C7 {
+                if is_movement_correction_ack_opcode(frame.opcode) && frame.opcode != 0x00C7 {
                     let matched = pending_movement_corrections.iter().position(|expected| {
-                        expected.ack_opcode == u32::from(frame.opcode)
+                        expected.ack_opcode == frame.opcode
                             && (player_guid == Some(expected.mover) || controlled_mover == Some(expected.mover))
-                            && validate_movement_correction_ack(u32::from(frame.opcode), &frame.body, *expected).is_ok()
+                            && validate_movement_correction_ack(frame.opcode, &frame.body, *expected).is_ok()
                     });
                     if let Some(index) = matched {
                         let expected = pending_movement_corrections.remove(index).expect("matched correction index exists");
@@ -2083,7 +2082,7 @@ async fn configured_world(
                 if is_player_movement_opcode(frame.opcode) {
                     let packet_sequence = next_movement_sequence(&mut movement_mirror_sequence);
                     let now = std::time::Instant::now();
-                    let decoded = decode_simple_movement(u32::from(frame.opcode), &frame.body);
+                    let decoded = decode_simple_movement(frame.opcode, &frame.body);
                     let bot_visual_age = last_bot_visual.map(|(_, _, _, at)| at.elapsed());
                     let bot_locomotion_recent = ownership_state
                         .borrow()
@@ -2091,7 +2090,7 @@ async fn configured_world(
                         || bot_visual_age.is_some_and(|age| age < BOT_VISUAL_ECHO_WINDOW);
                     let matching_bot_echo = match (last_bot_visual, decoded, bot_visual_age) {
                         (Some((visual, visual_mover, bot_opcode, _)), Some((client_mover, _, _, point, orientation)), Some(age)) if age < BOT_VISUAL_ECHO_WINDOW => {
-                            movement_matches_bot_visual(visual, visual_mover, bot_opcode, client_mover, point, orientation, frame.opcode, age)
+                            movement_matches_bot_visual(visual, visual_mover, bot_opcode, ClientMotion { mover: client_mover, point, orientation, opcode: frame.opcode }, age)
                         }
                         _ => false,
                     };
@@ -2212,13 +2211,8 @@ async fn configured_world(
                             "client_movement"
                         };
                         shared.action_logs.position(
-                            &account_name,
-                            source,
-                            current,
-                            Some(guid),
-                            Some(u32::from(frame.opcode)),
-                            Some(flags),
-                            Some(client_time),
+                            &account_name, source, current,
+                            PositionMetadata { mover: Some(guid), opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                         ).await;
                         if !suppress_client_movement_upstream {
                             canonical_position = Some(current);
@@ -2290,7 +2284,7 @@ async fn configured_world(
                         invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
                     }
                 }
-                log_loot_wire_packet(&account_name, "client_to_server", u32::from(frame.opcode), &frame.body);
+                log_loot_wire_packet(&account_name, "client_to_server", frame.opcode, &frame.body);
                 if matches!(frame.opcode, 0x015D | 0x015F | 0x00B1 | 0x012F | 0x00AB | 0x0481) {
                     abandon_bot_loot(&account, &mut bot_loot).await;
                 }
@@ -2311,15 +2305,8 @@ async fn configured_world(
                         MovementVisualSource::Bot | MovementVisualSource::Server => false,
                     };
                     if !source_is_permitted
-                        || !movement_visual_is_current(
-                            stamp,
-                            stamp.source,
-                            movement_session_id,
-                            owner.generation.get(),
-                            owner.movement_epoch.get(),
-                            movement_mirror_epoch,
-                            movement_world_generation,
-                            last_player_sequence,
+                        || !movement_visual_is_current(stamp,
+                            MovementStamp::new(stamp.source, movement_session_id, last_player_sequence, owner, movement_mirror_epoch, movement_world_generation),
                         )
                     {
                         tracing::warn!(account=%account_name, source=?stamp.source, sequence=stamp.sequence, session=stamp.session_id, owner=?owner.mode, ownership_generation=stamp.ownership_generation, movement_epoch=stamp.movement_epoch, world_generation=stamp.world_generation, reason="movement fence changed before upstream write", "dropped stale player movement packet");
@@ -2453,13 +2440,8 @@ async fn configured_world(
                                         && (bot_visual_stamp.is_none() || dispatch.is_current(current_owner, movement_world_generation))
                                     {
                                         shared.action_logs.position(
-                                            &account_name,
-                                            "bot_prediction",
-                                            position,
-                                            movement_context.mover,
-                                            Some(u32::from(frame.opcode)),
-                                            Some(flags),
-                                            Some(client_time),
+                                            &account_name, "bot_prediction", position,
+                                            PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                                         ).await;
                                         if controlled_mover.is_some() {
                                             controlled_position = Some(position);
@@ -2478,8 +2460,8 @@ async fn configured_world(
                                     } else {
                                         None
                                     };
-                                    if let Some((source, stamped_world_generation)) = visual_source {
-                                        if movement_visual_source_is_owned(source, *ownership_state.borrow()) {
+                                    if let Some((source, stamped_world_generation)) = visual_source
+                                        && movement_visual_source_is_owned(source, *ownership_state.borrow()) {
                                             if source == MovementVisualSource::Bot {
                                                 last_bot_visual = Some((position, movement_context.mover.unwrap_or(EntityId(0)), frame.opcode, std::time::Instant::now()));
                                             }
@@ -2512,7 +2494,6 @@ async fn configured_world(
                                                 tracing::debug!(account=%account_name, source=?stamp.source, sequence=stamp.sequence, session=stamp.session_id, ownership_generation=stamp.ownership_generation, movement_epoch=stamp.movement_epoch, world_generation=stamp.world_generation, reason="accepted", "stamped movement visual");
                                             }
                                         }
-                                    }
                                 }
                             }
                             Ok(None) => {}
@@ -2532,7 +2513,9 @@ async fn configured_world(
                             let current_owner = *ownership_state.borrow();
                             let source_owned = movement_visual_source_is_owned(update.stamp.source, current_owner);
                             if !source_owned
-                                || !movement_visual_is_current(update.stamp, update.stamp.source, movement_session_id, current_owner.generation.get(), current_owner.movement_epoch.get(), movement_mirror_epoch, movement_world_generation, last_mirrored_sequence) {
+                                || !movement_visual_is_current(update.stamp,
+                                    MovementStamp::new(update.stamp.source, movement_session_id, last_mirrored_sequence, current_owner, movement_mirror_epoch, movement_world_generation),
+                                ) {
                                 last_mirrored_sequence = last_mirrored_sequence.max(update.stamp.sequence);
                                 tracing::debug!(account=%account_name, source=?update.stamp.source, sequence=update.stamp.sequence, session=update.stamp.session_id, current_session=movement_session_id, update_generation=update.stamp.ownership_generation, current_generation=?current_owner.generation, update_epoch=update.stamp.movement_epoch, current_epoch=?current_owner.movement_epoch, world_generation=update.stamp.world_generation, reason="stale or mismatched movement visual", "dropped movement mirror");
                                 continue;
@@ -2551,15 +2534,8 @@ async fn configured_world(
                             let owner_before_write = *ownership_state.borrow();
                             let source_owned = movement_visual_source_is_owned(update.stamp.source, owner_before_write);
                             if !source_owned
-                                || !movement_visual_is_current(
-                                    update.stamp,
-                                    update.stamp.source,
-                                    movement_session_id,
-                                    owner_before_write.generation.get(),
-                                    owner_before_write.movement_epoch.get(),
-                                    movement_mirror_epoch,
-                                    movement_world_generation,
-                                    last_mirrored_sequence,
+                                || !movement_visual_is_current(update.stamp,
+                                    MovementStamp::new(update.stamp.source, movement_session_id, last_mirrored_sequence, owner_before_write, movement_mirror_epoch, movement_world_generation),
                                 )
                             {
                                 last_mirrored_sequence = last_mirrored_sequence.max(update.stamp.sequence);
@@ -2715,14 +2691,13 @@ async fn configured_world(
                         && current.movement_epoch == loot_owner.movement_epoch
                 };
                 const SMSG_CAST_FAILED_OPCODE: u32 = 0x0130;
-                if u32::from(frame.opcode) == SMSG_CAST_FAILED_OPCODE {
-                    if let Some((cast_count, spell, reason, target)) =
+                if u32::from(frame.opcode) == SMSG_CAST_FAILED_OPCODE
+                    && let Some((cast_count, spell, reason, target)) =
                         take_bot_cast_failure(&frame.body, &mut last_bot_cast)
                     {
                         tracing::info!(account=%account_name, cast_count, spell, reason, ?target, "authoritative bot cast failure observed");
                         let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::CastFailed { spell, reason, target })).await;
                     }
-                }
                 const SMSG_LOGIN_VERIFY_WORLD_OPCODE: u32 = 0x0236;
                 if u32::from(frame.opcode) == SMSG_LOGIN_VERIFY_WORLD_OPCODE {
                     tracing::info!(account=%account_name, body_len=frame.body.len(), has_player_guid=player_guid.is_some(), "received SMSG_LOGIN_VERIFY_WORLD");
@@ -2775,13 +2750,8 @@ async fn configured_world(
                                     projected_mover = Some(guid);
                                 }
                                 shared.action_logs.position(
-                                    &account_name,
-                                    "server_player_position",
-                                    *position,
-                                    player_guid,
-                                    Some(u32::from(frame.opcode)),
-                                    Some(*flags),
-                                    None,
+                                    &account_name, "server_player_position", *position,
+                                    PositionMetadata { mover: player_guid, opcode: Some(u32::from(frame.opcode)), flags: Some(*flags), client_time: None },
                                 ).await;
                             }
                             ProtocolObservation::ControlledMover { mover, position, flags } => {
@@ -2790,13 +2760,8 @@ async fn configured_world(
                                 controlled_flags = *flags;
                                 if let Some(position) = position {
                                     shared.action_logs.position(
-                                        &account_name,
-                                        "server_controlled_mover",
-                                        *position,
-                                        *mover,
-                                        Some(u32::from(frame.opcode)),
-                                        Some(*flags),
-                                        None,
+                                        &account_name, "server_controlled_mover", *position,
+                                        PositionMetadata { mover: *mover, opcode: Some(u32::from(frame.opcode)), flags: Some(*flags), client_time: None },
                                     ).await;
                                 }
                                 tracing::info!(account=%account_name, ?controlled_mover, has_position=controlled_position.is_some(), "authoritative controlled mover changed");
@@ -2823,15 +2788,8 @@ async fn configured_world(
                         );
                         let movement_guard = account.movement_gate.clone().lock_owned().await;
                         let owner = *ownership_state.borrow();
-                        if !movement_visual_is_current(
-                            stamp,
-                            MovementVisualSource::Server,
-                            movement_session_id,
-                            owner.generation.get(),
-                            owner.movement_epoch.get(),
-                            movement_mirror_epoch,
-                            movement_world_generation,
-                            last_server_sequence,
+                        if !movement_visual_is_current(stamp,
+                            MovementStamp::new(MovementVisualSource::Server, movement_session_id, last_server_sequence, owner, movement_mirror_epoch, movement_world_generation),
                         )
                         {
                             tracing::warn!(account=%account_name, source=?stamp.source, sequence=stamp.sequence, session=stamp.session_id, owner=?owner.mode, ownership_generation=stamp.ownership_generation, movement_epoch=stamp.movement_epoch, world_generation=stamp.world_generation, reason="movement fence changed before downstream write", "dropped stale server movement visual");
@@ -2851,11 +2809,9 @@ async fn configured_world(
                             && owner.permits(crate::ownership::ClientKind::Bot)
                             && owner.generation.get() == stamp.ownership_generation
                             && owner.movement_epoch.get() == stamp.movement_epoch
-                        {
-                            if let Err(error) = write_server_frame(&mut dw, &mut down_enc, &stop).await {
+                            && let Err(error) = write_server_frame(&mut dw, &mut down_enc, &stop).await {
                                 break Err(error);
                             }
-                        }
                         let write_result = write_server_frame(&mut dw, &mut down_enc, &frame).await;
                         drop(movement_guard);
                         if let Err(error) = write_result { break Err(error); }
@@ -3019,7 +2975,7 @@ async fn run_headless_world_session(
         .await
         .with_context(|| format!("connect headless upstream world {addr}"))?;
     let challenge = world_expect_server_message::<SMSG_AUTH_CHALLENGE, _>(&mut upstream).await?;
-    let normalized = NormalizedString::new(&account.config.account_name.to_uppercase())?;
+    let normalized = NormalizedString::new(account.config.account_name.to_uppercase())?;
     let seed = ProofSeed::new();
     let client_seed = seed.seed();
     let (proof, crypto) = seed.into_client_header_crypto(
@@ -3252,13 +3208,8 @@ async fn run_headless_world_session(
                                     && let Some((position, moving, flags, client_time)) = movement
                                 {
                                     shared.action_logs.position(
-                                        &account.config.account_name,
-                                        "bot_prediction",
-                                        position,
-                                        movement_context.mover,
-                                        Some(u32::from(frame.opcode)),
-                                        Some(flags),
-                                        Some(client_time),
+                                        &account.config.account_name, "bot_prediction", position,
+                                        PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                                     ).await;
                                     if controlled_mover.is_some() {
                                         controlled_position = Some(position);
@@ -3471,8 +3422,8 @@ async fn run_headless_world_session(
                     }
                     tracing::info!(account=%account.config.account_name, ?mover, "headless near teleport acknowledged");
                 }
-                if opcode == 0x01DD {
-                    if let Some(sequence) = parse_headless_pong(&frame.body) {
+                if opcode == 0x01DD
+                    && let Some(sequence) = parse_headless_pong(&frame.body) {
                         if let Some((pending, sent_at)) = pending_ping.filter(|(pending, _)| *pending == sequence) {
                             pending_ping = None;
                             tracing::debug!(account=%account.config.account_name, sequence=pending, rtt_ms=sent_at.elapsed().as_millis(), "headless server keepalive pong received");
@@ -3480,7 +3431,6 @@ async fn run_headless_world_session(
                             tracing::debug!(account=%account.config.account_name, sequence, "headless server pong did not match pending ping");
                         }
                     }
-                }
                 if opcode == 0x01EE && !char_enum_requested {
                     let request = ClientFrame { opcode: 0x0037, body: Vec::new() };
                     shared.action_logs.packet(&account.config.account_name, "proxy", "C2S", request.opcode, &request.body).await;
@@ -3502,14 +3452,14 @@ async fn run_headless_world_session(
                     social_character = Some((name, race));
                     continue;
                 }
-                if opcode == u32::from(SMSG_WARDEN_DATA::OPCODE) {
+                if opcode == SMSG_WARDEN_DATA::OPCODE {
                     let reply = warden.handle(&frame.body).context("headless Warden exchange failed")?;
                     if let Some(body) = reply.body {
                         let response = ClientFrame {
                             opcode: CMSG_WARDEN_DATA::OPCODE,
                             body,
                         };
-                        shared.action_logs.packet(&account.config.account_name, "proxy", "C2S", u32::from(response.opcode), &response.body).await;
+                        shared.action_logs.packet(&account.config.account_name, "proxy", "C2S", response.opcode, &response.body).await;
                         write_client_frame(&mut writer, &mut enc, &response).await?;
                     }
                     if reply.event != "module chunk" {
@@ -3519,14 +3469,13 @@ async fn run_headless_world_session(
                 }
                 log_loot_wire_packet(&account.config.account_name, "server_to_bot", opcode, &frame.body);
                 observe_bot_loot(&account, movement_world_generation, &mut bot_loot, opcode, &frame.body).await;
-                if opcode == 0x0130 {
-                    if let Some((cast_count, spell, reason, target)) =
+                if opcode == 0x0130
+                    && let Some((cast_count, spell, reason, target)) =
                         take_bot_cast_failure(&frame.body, &mut last_bot_cast)
                     {
                         tracing::warn!(account=%account.config.account_name, cast_count, spell, reason, ?target, "authoritative bot cast failure observed");
                         let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::CastFailed { spell, reason, target })).await;
                     }
-                }
                 if opcode == 0x003E {
                     let mut valid_world = false;
                     if let Some(guid) = player_guid
@@ -3562,9 +3511,9 @@ async fn run_headless_world_session(
                     }
                     tracing::info!(account=%account.config.account_name, opcode, "headless world transfer acknowledged");
                 }
-                if opcode == 0x0236 {
-                    if let Some(guid) = player_guid {
-                        if let Some(observation) = login_verify_world(&frame.body, guid.0) {
+                if opcode == 0x0236
+                    && let Some(guid) = player_guid
+                        && let Some(observation) = login_verify_world(&frame.body, guid.0) {
                             if let ProtocolObservation::EnteredWorld { position: Some(position), .. } = &observation {
                                 object_observer.set_world(*position, Some(guid))?;
                                 canonical_position = Some(*position);
@@ -3586,8 +3535,6 @@ async fn run_headless_world_session(
                                 tracing::info!(account=%account.config.account_name, ?guid, automation, "headless configured character entered world authoritatively");
                             }
                         }
-                    }
-                }
                 forward_protocol_observations(&account, player_guid, &account.config.account_name, opcode, &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => for mut observation in observations {
@@ -3607,13 +3554,8 @@ async fn run_headless_world_session(
                             controlled_flags = *flags;
                             if let Some(position) = position {
                                 shared.action_logs.position(
-                                    &account.config.account_name,
-                                    "server_controlled_mover",
-                                    *position,
-                                    *mover,
-                                    Some(opcode),
-                                    Some(*flags),
-                                    None,
+                                    &account.config.account_name, "server_controlled_mover", *position,
+                                    PositionMetadata { mover: *mover, opcode: Some(opcode), flags: Some(*flags), client_time: None },
                                 ).await;
                             }
                         }
@@ -3797,10 +3739,12 @@ mod action_log_position_tests {
                 point: Vec3::new(1.25, -2.5, 3.75),
                 orientation: 0.5,
             },
-            Some(EntityId(42)),
-            Some(238),
-            Some(1),
-            Some(1234),
+            PositionMetadata {
+                mover: Some(EntityId(42)),
+                opcode: Some(238),
+                flags: Some(1),
+                client_time: Some(1234),
+            },
         )
         .await;
         logs.stop("TEST1").await.expect("log should stop");
@@ -3832,7 +3776,7 @@ mod action_log_redaction_tests {
             Some("chat payload redacted")
         );
         assert_eq!(
-            action_log_redaction_reason("S2C", u32::from(SMSG_WARDEN_DATA::OPCODE)),
+            action_log_redaction_reason("S2C", SMSG_WARDEN_DATA::OPCODE),
             Some("Warden payload redacted")
         );
         assert_eq!(action_log_redaction_reason("C2S", 0x00B5), None);
@@ -4549,21 +4493,25 @@ mod runtime_chat_tests {
             visual,
             EntityId(7),
             0x0DA,
-            EntityId(7),
-            visual.point,
-            1.25,
-            0x0DA,
-            Duration::ZERO,
+            ClientMotion {
+                mover: EntityId(7),
+                point: visual.point,
+                orientation: 1.25,
+                opcode: 0x0DA
+            },
+            Duration::ZERO
         ));
         assert!(!movement_matches_bot_visual(
             visual,
             EntityId(7),
             0x0DA,
-            EntityId(8),
-            Vec3::new(4.0, 2.0, 3.0),
-            1.25,
-            0x0DA,
-            Duration::ZERO,
+            ClientMotion {
+                mover: EntityId(8),
+                point: Vec3::new(4.0, 2.0, 3.0),
+                orientation: 1.25,
+                opcode: 0x0DA
+            },
+            Duration::ZERO
         ));
     }
 
@@ -4578,21 +4526,25 @@ mod runtime_chat_tests {
             visual,
             EntityId(7),
             0x0B5,
-            EntityId(7),
-            Vec3::new(8.5, 2.0, 3.0),
-            1.55,
-            0x0BC,
-            Duration::from_secs(1),
+            ClientMotion {
+                mover: EntityId(7),
+                point: Vec3::new(8.5, 2.0, 3.0),
+                orientation: 1.55,
+                opcode: 0x0BC
+            },
+            Duration::from_secs(1)
         ));
         assert!(!movement_matches_bot_visual(
             visual,
             EntityId(7),
             0x0B5,
-            EntityId(7),
-            Vec3::new(10.1, 2.0, 3.0),
-            1.25,
-            0x0BC,
-            Duration::from_millis(1250),
+            ClientMotion {
+                mover: EntityId(7),
+                point: Vec3::new(10.1, 2.0, 3.0),
+                orientation: 1.25,
+                opcode: 0x0BC
+            },
+            Duration::from_millis(1250)
         ));
     }
 
@@ -4626,13 +4578,15 @@ mod runtime_chat_tests {
         let is_current = |stamp, session, owner, epoch, route, world, last| {
             movement_visual_is_current(
                 stamp,
-                MovementVisualSource::Bot,
-                session,
-                owner,
-                epoch,
-                route,
-                world,
-                last,
+                MovementStamp {
+                    source: MovementVisualSource::Bot,
+                    session_id: session,
+                    sequence: last,
+                    ownership_generation: owner,
+                    movement_epoch: epoch,
+                    route_epoch: route,
+                    world_generation: world,
+                },
             )
         };
         assert!(is_current(mirror.stamp, 3, 5, 6, 8, 7, 3));
@@ -4644,52 +4598,60 @@ mod runtime_chat_tests {
         assert!(!is_current(mirror.stamp, 3, 5, 6, 8, 7, 4));
         assert!(!movement_visual_is_current(
             mirror.stamp,
-            MovementVisualSource::Player,
-            3,
-            5,
-            6,
-            8,
-            7,
-            3
+            MovementStamp {
+                source: MovementVisualSource::Player,
+                session_id: 3,
+                sequence: 3,
+                ownership_generation: 5,
+                movement_epoch: 6,
+                route_epoch: 8,
+                world_generation: 7
+            }
         ));
         assert!(movement_visual_is_current(
             MovementStamp {
                 source: MovementVisualSource::Player,
                 ..mirror.stamp
             },
-            MovementVisualSource::Player,
-            3,
-            5,
-            6,
-            8,
-            7,
-            3,
+            MovementStamp {
+                source: MovementVisualSource::Player,
+                session_id: 3,
+                sequence: 3,
+                ownership_generation: 5,
+                movement_epoch: 6,
+                route_epoch: 8,
+                world_generation: 7
+            }
         ));
         assert!(movement_visual_is_current(
             MovementStamp {
                 source: MovementVisualSource::Server,
                 ..mirror.stamp
             },
-            MovementVisualSource::Server,
-            3,
-            5,
-            6,
-            8,
-            7,
-            3,
+            MovementStamp {
+                source: MovementVisualSource::Server,
+                session_id: 3,
+                sequence: 3,
+                ownership_generation: 5,
+                movement_epoch: 6,
+                route_epoch: 8,
+                world_generation: 7
+            }
         ));
         assert!(movement_visual_is_current(
             MovementStamp {
                 source: MovementVisualSource::ProxyHandoff,
                 ..mirror.stamp
             },
-            MovementVisualSource::ProxyHandoff,
-            3,
-            5,
-            6,
-            8,
-            7,
-            3,
+            MovementStamp {
+                source: MovementVisualSource::ProxyHandoff,
+                session_id: 3,
+                sequence: 3,
+                ownership_generation: 5,
+                movement_epoch: 6,
+                route_epoch: 8,
+                world_generation: 7
+            }
         ));
     }
 
@@ -4719,13 +4681,15 @@ mod runtime_chat_tests {
         let accepts = |session, world, last| {
             movement_visual_is_current(
                 stamp,
-                MovementVisualSource::Server,
-                session,
-                9,
-                10,
-                11,
-                world,
-                last,
+                MovementStamp {
+                    source: MovementVisualSource::Server,
+                    session_id: session,
+                    sequence: last,
+                    ownership_generation: 9,
+                    movement_epoch: 10,
+                    route_epoch: 11,
+                    world_generation: world,
+                },
             )
         };
         assert!(accepts(3, 7, 3));
@@ -4758,13 +4722,15 @@ mod runtime_chat_tests {
         assert!(receiver.borrow_and_update().is_none());
         assert!(!movement_visual_is_current(
             mirror.stamp,
-            MovementVisualSource::Bot,
-            3,
-            5,
-            6,
-            route_epoch,
-            7,
-            3,
+            MovementStamp {
+                source: MovementVisualSource::Bot,
+                session_id: 3,
+                sequence: 3,
+                ownership_generation: 5,
+                movement_epoch: 6,
+                route_epoch,
+                world_generation: 7
+            }
         ));
     }
 

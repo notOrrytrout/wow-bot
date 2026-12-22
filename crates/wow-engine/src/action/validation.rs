@@ -205,25 +205,7 @@ impl ActionValidator {
             );
         }
 
-        if let GameplayCommand::LearnTalent {
-            character,
-            talent,
-            rank,
-            tree,
-            active_group,
-            observation_revision,
-        } = action.command
-            && !talent_purchase_is_current(
-                snapshot,
-                context.authorized_talent_tree,
-                character,
-                talent,
-                rank,
-                tree,
-                active_group,
-                observation_revision,
-            )
-        {
+        if !talent_authorization_allows(snapshot, context.authorized_talent_tree, &action.command) {
             return reject(
                 "talent_purchase_not_authoritative",
                 "learning requires the authorized next talent point and current idle character evidence",
@@ -1803,18 +1785,24 @@ pub(crate) fn talent_spend_is_idle(
         && !state.active_casts.contains_key(&character)
 }
 
-fn talent_purchase_is_current(
+fn talent_authorization_allows(
     snapshot: &Snapshot,
     authorized_tree: Option<u8>,
-    character: EntityId,
-    talent: u32,
-    rank: u8,
-    tree: u8,
-    active_group: u8,
-    observation_revision: StateRevision,
+    command: &GameplayCommand,
 ) -> bool {
     use wow_policy::talents::{
         TalentGate, TalentPoint, next_point, reviewed_build, stock_catalog, talent_evidence,
+    };
+    let GameplayCommand::LearnTalent {
+        character,
+        talent,
+        rank,
+        tree,
+        active_group,
+        observation_revision,
+    } = *command
+    else {
+        return true;
     };
     let state = &snapshot.state;
     let Some(evidence) = talent_evidence(state) else {
@@ -2284,6 +2272,11 @@ mod tests {
             )
         };
         assert!(matches!(approved(&state), ValidationOutcome::Sendable(_)));
+        assert!(matches!(
+            check(&state, Some(1), 0, 0, observation_revision, PlanOrigin::SystemPolicy, PermissionSet::MAINTENANCE),
+            ValidationOutcome::Rejected(failure)
+                if failure.code == "talent_purchase_not_authoritative" && failure.retryable
+        ));
         for (tree, rank, group, revision, origin, permissions) in [
             (
                 None,

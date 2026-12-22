@@ -236,7 +236,7 @@ async fn main() -> Result<()> {
     let lane = args.lane;
     let generation = args.generation;
     let (transport, engine_stopped) = tokio::select! {
-        result = run_transport(reader, writer, proxy_rx, Some(receipt_rx), &lane_tx, lane, generation, &diagnostics) => (result, false),
+        result = run_transport((reader, writer), proxy_rx, Some(receipt_rx), &lane_tx, lane, generation, &diagnostics) => (result, false),
         result = &mut engine_task => (result.context("worker engine task failed"), true),
     };
 
@@ -260,8 +260,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_transport(
-    reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+    (reader, mut writer): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     mut proxy_rx: mpsc::Receiver<wow_control_proto::WorkerToProxy>,
     mut receipts: Option<mpsc::Receiver<wow_control_proto::DebugReceiptUpdate>>,
     lane_tx: &mpsc::Sender<LaneMessage>,
@@ -421,16 +420,15 @@ async fn read_control(
                 );
                 // A live socket is not proof of an entered character world. Wait for
                 // SMSG_LOGIN_VERIFY_WORLD from AzerothCore before creating EnteredWorld.
-                if !connected || !in_world {
-                    if lane_tx
+                if (!connected || !in_world)
+                    && lane_tx
                         .send(LaneMessage::Observation(
                             wow_state::ProtocolObservation::LeftWorld,
                         ))
                         .await
                         .is_err()
-                    {
-                        break;
-                    }
+                {
+                    break;
                 }
             }
             SupervisorWire::Command(SupervisorCommand::ReplaceMission {
@@ -532,8 +530,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             run_transport(
-                reader,
-                writer,
+                (reader, writer),
                 proxy_rx,
                 None,
                 &lane_tx,
@@ -611,8 +608,7 @@ mod tests {
         let engine_task = tokio::spawn(engine.run());
         let transport_task = tokio::spawn(async move {
             let result = run_transport(
-                worker_reader,
-                worker_writer,
+                (worker_reader, worker_writer),
                 proxy_rx,
                 None,
                 &lane_tx,

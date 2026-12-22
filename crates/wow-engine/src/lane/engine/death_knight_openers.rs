@@ -397,13 +397,12 @@ mod tests {
         assert!(!engine.death_knight_openers.permits(add, FrostFever));
         assert!(engine.death_knight_openers.permits(add, BloodPlague));
         assert!(
-            engine
+            !engine
                 .state
                 .authoritative
                 .auras
                 .by_entity
-                .get(&add)
-                .is_none()
+                .contains_key(&add)
         );
         engine.last_survival_action = None;
         assert!(engine.tick_mission().await);

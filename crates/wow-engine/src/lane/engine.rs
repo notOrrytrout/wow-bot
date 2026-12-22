@@ -4727,12 +4727,10 @@ impl LaneEngine {
             .pending_movement
             .as_ref()
             .is_some_and(|m| m.purpose == MovementPurpose::CorpseRun)
+            && self.player_life_status() == PlayerLifeStatus::Ghost
+            && self.safety.corpse_target == self.state.authoritative.life.corpse
         {
-            if self.player_life_status() == PlayerLifeStatus::Ghost
-                && self.safety.corpse_target == self.state.authoritative.life.corpse
-            {
-                return true;
-            }
+            return true;
         }
         if self
             .stop_active_movement_for_handoff("death recovery took control")
@@ -9287,7 +9285,7 @@ impl LaneEngine {
                 self.diagnostic(
                     DiagnosticStream::Transition, "progress_recovery",
                     serde_json::json!({"activity":"quest_definition","quest":quest,"action":"defer_definition",
-                        "attempts":attempts,"retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then(||delay.as_millis())}),
+                        "attempts":attempts,"retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then_some(delay.as_millis())}),
                 );
             }
             return running;
@@ -10569,10 +10567,10 @@ impl LaneEngine {
                 };
                 if observed.is_dead() {
                     let mut corpse = observed.clone();
-                    if relocate_moved_mob_corpse(&self.state.authoritative, &mut corpse) {
-                        if let Some(entity) = self.state.authoritative.entities.0.get_mut(&target) {
-                            entity.position = corpse.position;
-                        }
+                    if relocate_moved_mob_corpse(&self.state.authoritative, &mut corpse)
+                        && let Some(entity) = self.state.authoritative.entities.0.get_mut(&target)
+                    {
+                        entity.position = corpse.position;
                     }
                     self.post_combat_loot = Some((target, Instant::now(), Some(corpse)));
                     self.pending_quest_action = None;

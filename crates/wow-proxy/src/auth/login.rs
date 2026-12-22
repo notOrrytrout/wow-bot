@@ -180,7 +180,7 @@ pub async fn terminate_configured_downstream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let username = NormalizedString::new(&credential.account.to_uppercase())?;
+    let username = NormalizedString::new(credential.account.to_uppercase())?;
     let password = NormalizedString::new(&credential.password)?;
     let proof = SrpVerifier::from_username_and_password(username, password).into_proof();
     CMD_AUTH_LOGON_CHALLENGE_Server::Success {
@@ -232,6 +232,11 @@ pub fn format_endpoint(host: &str, port: u16) -> String {
     .authority()
 }
 
+// Keep these imports pinned by the supported login message version. They are also
+// useful to callers constructing configured realm responses.
+#[allow(dead_code)]
+fn _realm_type_markers(_: RealmType, _: RealmCategory) {}
+
 #[cfg(test)]
 mod endpoint_tests {
     use super::format_endpoint;
@@ -246,8 +251,3 @@ mod endpoint_tests {
         assert_eq!(format_endpoint("2001:db8::1", 3724), "[2001:db8::1]:3724");
     }
 }
-
-// Keep these imports pinned by the supported login message version. They are also
-// useful to callers constructing configured realm responses.
-#[allow(dead_code)]
-fn _realm_type_markers(_: RealmType, _: RealmCategory) {}

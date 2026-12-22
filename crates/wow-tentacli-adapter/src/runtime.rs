@@ -129,12 +129,13 @@ fn parse_battleground_status(
 }
 
 fn new_processor_context() -> Result<(ObjectProcessor, Arc<RwLock<CtxMap>>)> {
-    let mut processor = ObjectProcessor::default();
+    let mut processor = ObjectProcessor;
     let mut context = CtxMap::default();
     processor.init(&mut context)?;
     Ok((processor, Arc::new(RwLock::new(context))))
 }
 
+type ProfessionSkills = (BTreeMap<u32, (u16, u16)>, BTreeMap<usize, u32>);
 type QuestSlots = BTreeMap<usize, (u32, bool, Vec<u32>)>;
 
 fn elapsed_us(start: Instant) -> u64 {
@@ -230,7 +231,7 @@ pub struct ObjectObservationRuntime {
     known_permanent_enchants: BTreeMap<EntityId, u32>,
     known_equipment_condition: Option<wow_state::inventory::EquipmentCondition>,
     profession_skill_info_observed: bool,
-    known_profession_skills: Option<(BTreeMap<u32, (u16, u16)>, BTreeMap<usize, u32>)>,
+    known_profession_skills: Option<ProfessionSkills>,
     pet_control_observed: bool,
     last_class_id: Option<u8>,
     last_player_position: Option<WorldPosition>,
@@ -632,22 +633,19 @@ impl ObjectObservationRuntime {
                             entity.is_dead(),
                             object.player_fields.get(&PlayerField::SelfResSpell),
                         );
-                        if let Some((skills, slots)) = object
+                        if let Some(snapshot) = object
                             .player_fields
                             .get(&PlayerField::SkillInfo)
                             .and_then(profession_skills_from_field)
+                            && (!self.profession_skill_info_observed
+                                || self.known_profession_skills.as_ref() != Some(&snapshot))
                         {
-                            if !self.profession_skill_info_observed
-                                || self.known_profession_skills.as_ref()
-                                    != Some(&(skills.clone(), slots.clone()))
-                            {
-                                observations.push(ProtocolObservation::ProfessionSnapshot {
-                                    skills: skills.clone(),
-                                    slots: slots.clone(),
-                                });
-                                self.known_profession_skills = Some((skills, slots));
-                                self.profession_skill_info_observed = true;
-                            }
+                            observations.push(ProtocolObservation::ProfessionSnapshot {
+                                skills: snapshot.0.clone(),
+                                slots: snapshot.1.clone(),
+                            });
+                            self.known_profession_skills = Some(snapshot);
+                            self.profession_skill_info_observed = true;
                         }
                         let equipped_item_instances = equipped_item_instances_of(object, map);
                         let equipped_items = equipped_item_instances.as_ref().map(|instances| {
@@ -672,11 +670,10 @@ impl ObjectObservationRuntime {
                             .as_player()
                             .and_then(|player| player.class())
                             .map(|class| class as u8)
+                            && self.last_class_id != Some(class_id)
                         {
-                            if self.last_class_id != Some(class_id) {
-                                observations.push(ProtocolObservation::PlayerClass { class_id });
-                                self.last_class_id = Some(class_id);
-                            }
+                            observations.push(ProtocolObservation::PlayerClass { class_id });
+                            self.last_class_id = Some(class_id);
                         }
                         if let Some(movement) = object.movement.as_ref() {
                             if let Some(info) = movement.movement_info.as_ref()
@@ -768,11 +765,11 @@ impl ObjectObservationRuntime {
                             observations.push(ProtocolObservation::QuestJournalObserved);
                             self.quest_journal_observed = true;
                         }
-                        if let Some(money) = player_money(object) {
-                            if self.last_money != Some(money) {
-                                observations.push(ProtocolObservation::Money { copper: money });
-                                self.last_money = Some(money);
-                            }
+                        if let Some(money) = player_money(object)
+                            && self.last_money != Some(money)
+                        {
+                            observations.push(ProtocolObservation::Money { copper: money });
+                            self.last_money = Some(money);
                         }
                     }
                     if self.known.get(&entity.id) != Some(&entity) {
@@ -814,16 +811,16 @@ impl ObjectObservationRuntime {
         }
         self.motion.retain(|id, _| current.contains_key(id));
         self.known = current;
-        if let (Some(sample), Some(started)) = (&mut self.performance, project_started) {
-            if let Some(report) = sample.record(
+        if let (Some(sample), Some(started)) = (&mut self.performance, project_started)
+            && let Some(report) = sample.record(
                 observations.is_empty(),
                 object_count,
                 started,
                 inventory_us,
                 refreshed,
-            ) {
-                observations.push(ProtocolObservation::ProjectionPerformance(Box::new(report)));
-            }
+            )
+        {
+            observations.push(ProtocolObservation::ProjectionPerformance(Box::new(report)));
         }
         Ok(observations)
     }
@@ -886,9 +883,7 @@ fn controlled_mover_of(
 
 /// Project the canonical WotLK SkillInfo update field into skill-line ranks.
 /// Each skill uses three TwoShorts entries: skill/step, current/maximum, bonuses.
-fn profession_skills_from_field(
-    field: &FieldValue,
-) -> Option<(BTreeMap<u32, (u16, u16)>, BTreeMap<usize, u32>)> {
+fn profession_skills_from_field(field: &FieldValue) -> Option<ProfessionSkills> {
     let FieldValue::TwoShortsArray(entries) = field else {
         return None;
     };
@@ -1324,19 +1319,19 @@ fn parse_world_position(body: &[u8]) -> Option<WorldPosition> {
     (position.point.is_finite() && position.orientation.is_finite()).then_some(position)
 }
 
-/// Parse AzerothCore's player SMSG_TALENTS_INFO payload. Pet packets use marker 1
-/// and are ignored. A malformed player packet emits unknown talent data so stale
-/// specialization state cannot remain active.
-fn parse_player_talents_info(
-    body: &[u8],
-) -> Option<(
+type PlayerTalentInfo = (
     Option<u8>,
     Option<u8>,
     Vec<TalentRank>,
     Option<Vec<u16>>,
     Option<u32>,
     Option<Vec<wow_state::capabilities::TalentGroupSnapshot>>,
-)> {
+);
+
+/// Parse AzerothCore's player SMSG_TALENTS_INFO payload. Pet packets use marker 1
+/// and are ignored. A malformed player packet emits unknown talent data so stale
+/// specialization state cannot remain active.
+fn parse_player_talents_info(body: &[u8]) -> Option<PlayerTalentInfo> {
     if body.first().copied()? != 0 {
         return None;
     }
@@ -1885,8 +1880,10 @@ mod tests {
                         for frame in 1..=40 {
                             let i = pass * 40 + frame;
                             if scenario == "map_transition" && i % 15 == 0 {
-                                let mut point = WorldPosition::default();
-                                point.map = (i / 15) as u32;
+                                let point = WorldPosition {
+                                    map: (i / 15) as u32,
+                                    ..Default::default()
+                                };
                                 adapter.apply_world_position(point, None);
                             }
                             if scenario != "unchanged" {

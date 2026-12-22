@@ -6,9 +6,12 @@ use std::{
 const PLAYER_DIRECTION_PAIRS: [u32; 5] = [0x3, 0xC, 0x30, 0xC0, 0x00C0_0000];
 
 pub(crate) fn conflicting_player_directions(flags: u32) -> bool {
-    PLAYER_DIRECTION_PAIRS
-        .iter()
-        .any(|&pair| flags & pair == pair)
+    for pair in PLAYER_DIRECTION_PAIRS {
+        if flags & pair == pair {
+            return true;
+        }
+    }
+    false
 }
 
 /// Continue an already-open manual window. This cannot initiate takeover:
@@ -137,6 +140,17 @@ impl PlayerPresence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicts_require_both_bits_of_the_same_direction_pair() {
+        for pair in [0x03_u32, 0x0c, 0x30, 0xc0, 0xc0_0000] {
+            let low = 1 << pair.trailing_zeros();
+            assert!(!conflicting_player_directions(low));
+            assert!(!conflicting_player_directions(pair ^ low));
+            assert!(conflicting_player_directions(pair | 0x100));
+        }
+        assert!(!conflicting_player_directions(0x40_0055));
+    }
 
     #[test]
     fn held_direction_without_displacement_preserves_manual_control_until_idle() {

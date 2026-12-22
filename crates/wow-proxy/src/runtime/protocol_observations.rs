@@ -1639,16 +1639,17 @@ pub(super) fn parse_quest_query_response(body: &[u8]) -> Option<ProtocolObservat
     let targets = raw_targets
         .into_iter()
         .enumerate()
-        .filter_map(|(i, (kind, entry, required, item_drop))| {
-            (entry != 0 && required != 0).then(|| QuestTargetObjective {
+        .filter(|&(_, (_, entry, required, _))| entry != 0 && required != 0)
+        .map(
+            |(i, (kind, entry, required, item_drop))| QuestTargetObjective {
                 slot: i,
                 kind,
                 entry,
                 required,
                 item_drop,
                 text: texts.get(i).cloned().unwrap_or_default(),
-            })
-        })
+            },
+        )
         .collect();
     let poi_valid = poi_map_raw != u32::MAX
         && poi_x.is_finite()

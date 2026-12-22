@@ -173,10 +173,10 @@ impl PlannedRoute {
             if !seen.insert(key(point)) {
                 return Some("route_revisits_point");
             }
-            if let (Some(a), Some(b)) = (before_previous, previous) {
-                if exact_route_reversal(a, b, point) {
-                    return Some("route_retraces_segment");
-                }
+            if let (Some(a), Some(b)) = (before_previous, previous)
+                && exact_route_reversal(a, b, point)
+            {
+                return Some("route_retraces_segment");
             }
             before_previous = previous;
             previous = Some(point);
