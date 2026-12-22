@@ -43,7 +43,10 @@ cargo run --locked --offline -p wow-infra --example offline-review-records -- --
 Use `review-create`, `review-ack`, `review-cancel`, and `review-delete` for explicit
 inert review changes. `review-delete` requires a terminal review. Diagnostic
 commands use the library's default retention; `diagnostic-clear --confirm`
-requires an explicit flag. Opening/listing diagnostic records may apply lazy
+requires an explicit flag. Explicit clear uses the same private store and schema
+checks without time-dependent pruning, so a clock rollback cannot prevent a
+valid store from being cleared. It does not overwrite malformed records.
+Opening/listing diagnostic records may apply lazy
 retention. No command grants execution authorization. On unsupported private-file
 platforms the utility fails closed rather than creating a less private store.
 

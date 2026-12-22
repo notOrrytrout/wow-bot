@@ -99,19 +99,16 @@ fn run(root: &Path, command: Command, now: u64) -> Result<Value, Box<dyn std::er
                 _ => unreachable!("matched review command"),
             }
         }
-        Command::DiagnosticList
-        | Command::DiagnosticAdd(_)
-        | Command::DiagnosticDelete(_)
-        | Command::DiagnosticClear => {
+        Command::DiagnosticClear => {
+            DiagnosticMemory::clear_stored(root)?;
+            json!({"cleared": true})
+        }
+        Command::DiagnosticList | Command::DiagnosticAdd(_) | Command::DiagnosticDelete(_) => {
             let mut memory = DiagnosticMemory::open(root, DiagnosticRetention::default(), now)?;
             match command {
                 Command::DiagnosticList => serde_json::to_value(memory.records(now)?)?,
                 Command::DiagnosticAdd(kind) => json!({"id": memory.append(kind, now)?}),
                 Command::DiagnosticDelete(id) => json!({"deleted": memory.delete(id, now)?}),
-                Command::DiagnosticClear => {
-                    memory.clear()?;
-                    json!({"cleared": true})
-                }
                 _ => unreachable!("matched diagnostic command"),
             }
         }
@@ -207,7 +204,8 @@ mod tests {
                 .len(),
             1
         );
-        run(&root, Command::DiagnosticClear, 17).unwrap();
+        assert!(run(&root, Command::DiagnosticList, 14).is_err());
+        run(&root, Command::DiagnosticClear, 14).unwrap();
         assert_eq!(run(&root, Command::DiagnosticList, 18).unwrap(), json!([]));
     }
     #[cfg(not(unix))]

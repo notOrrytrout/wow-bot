@@ -15,7 +15,7 @@
 
 use crate::{
     logging::structured::publish_snapshot,
-    security::paths::{reject_symlink_path, secure_private_dir},
+    security::paths::{inspect_private_regular_file, secure_private_dir},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -113,22 +113,19 @@ impl<T: RecordState> LocalFile<T> {
     }
 
     fn read(path: &Path) -> Result<Option<T>> {
-        reject_symlink_path(path)?;
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() {
-            return Err(RecordError::UnsafePath);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if metadata.nlink() != 1 || metadata.permissions().mode() & 0o077 != 0 {
+        let metadata = match inspect_private_regular_file(path) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 return Err(RecordError::UnsafePath);
             }
-        }
+            Err(error) => return Err(error.into()),
+        };
         if metadata.len() > MAX_FILE_BYTES {
             return Err(RecordError::InvalidData);
         }
@@ -490,9 +487,21 @@ impl DiagnosticMemory {
 
     /// Explicit deletion remains available even after a clock change.
     pub fn clear(&mut self) -> Result<()> {
-        let mut candidate = self.file.state.clone();
+        Self::clear_file(&mut self.file)
+    }
+
+    /// Explicit operator deletion from the protected local store without
+    /// applying time-dependent retention first. Still rejects unsafe paths,
+    /// malformed data and stale writes; not a general recovery/erase mechanism.
+    pub fn clear_stored(root: impl AsRef<Path>) -> Result<()> {
+        let mut file = LocalFile::<DiagnosticState>::open(root.as_ref(), DIAGNOSTIC_FILE)?;
+        Self::clear_file(&mut file)
+    }
+
+    fn clear_file(file: &mut LocalFile<DiagnosticState>) -> Result<()> {
+        let mut candidate = file.state.clone();
         candidate.records.clear();
-        self.file.commit(candidate)
+        file.commit(candidate)
     }
 }
 
@@ -803,6 +812,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_clear_after_clock_rollback_preserves_id_and_rejects_stale_handle() {
+        let root = Fixture::new();
+        let policy = DiagnosticRetention::default();
+        let mut stale = DiagnosticMemory::open(&root.0, policy, 50).unwrap();
+        let id = stale.append(DiagnosticKind::CapacityReached, 50).unwrap();
+        assert_eq!(
+            DiagnosticMemory::open(&root.0, policy, 49).err(),
+            Some(RecordError::Clock)
+        );
+        DiagnosticMemory::clear_stored(&root.0).unwrap();
+        assert_eq!(
+            stale.append(DiagnosticKind::SchemaRejected, 51),
+            Err(RecordError::Conflict)
+        );
+        let mut reopened = DiagnosticMemory::open(&root.0, policy, 49).unwrap();
+        assert!(reopened.records(49).unwrap().is_empty());
+        assert!(reopened.append(DiagnosticKind::SchemaRejected, 49).unwrap() > id);
+    }
+
+    #[test]
     fn diagnostic_memory_corruption_never_becomes_an_empty_successful_store() {
         let root = Fixture::new();
         let policy = DiagnosticRetention::default();
@@ -811,6 +840,10 @@ mod tests {
         assert_eq!(
             DiagnosticMemory::open(&root.0, policy, 2).err(),
             Some(RecordError::InvalidData)
+        );
+        assert_eq!(
+            DiagnosticMemory::clear_stored(&root.0),
+            Err(RecordError::InvalidData)
         );
         assert_eq!(fs::read(root.file(DIAGNOSTIC_FILE)).unwrap(), bad);
     }

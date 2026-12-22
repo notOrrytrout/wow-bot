@@ -26,6 +26,13 @@ ambiguous drive-relative prefixes, and continues to propagate unexpected
 metadata errors. A native synthetic regression covers canonical verbatim paths;
 this is separate from ACL enforcement.
 
+The shared `inspect_private_regular_file` helper rejects non-regular, linked,
+and group/other-accessible files without changing their mode or creating a file.
+`secure_private_file` uses the same regular-file/link contract before permission
+changes; review-record reads use the same inspection helper. The tests verify
+linked synthetic targets keep their mode and bytes unchanged. These are metadata
+guards for trusted local paths, not a concurrent filesystem security boundary.
+
 Use synthetic files only for `security::paths::tests`. The tests verify the
 unsupported branch and restrictive Unix modes/wrong path type; the native
 non-Unix test verifies rejection before a target is created. This is not proof

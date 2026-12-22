@@ -89,39 +89,66 @@ pub fn secure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Shared metadata checks for a private regular file. A multiply linked file
+/// may refer to an object outside the owned directory; never chmod/read it here.
 #[cfg(unix)]
-pub fn secure_private_file(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        secure_private_dir(parent)?;
-    }
+fn single_regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    use std::os::unix::fs::MetadataExt;
     reject_symlink_path(path)?;
     match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "private file is not a regular file",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::OpenOptions::new()
-                .create_new(true)
-                .mode(0o600)
-                .write(true)
-                .open(path)?;
-        }
-        Err(error) => return Err(error),
+        Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => Ok(Some(metadata)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "protected file must be regular and singly linked",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    reject_symlink_path(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
+}
+
+/// Inspect without creating files or changing their mode. This is a metadata
+/// guard for trusted local paths, not protection against concurrent replacement.
+#[cfg(unix)]
+pub fn inspect_private_regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = single_regular_file(path)?;
+    if metadata
+        .as_ref()
+        .is_some_and(|m| m.permissions().mode() & 0o077 != 0)
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "private file is accessible by group or others",
         ));
     }
+    Ok(metadata)
+}
+
+#[cfg(not(unix))]
+pub fn inspect_private_regular_file(_path: &Path) -> io::Result<Option<fs::Metadata>> {
+    require_private_fs_support().map(|_| None)
+}
+
+#[cfg(unix)]
+pub fn secure_private_file(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Check existing objects before even modifying their parent directory.
+    single_regular_file(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        secure_private_dir(parent)?;
+    }
+    if single_regular_file(path)?.is_none() {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(path)?;
+    }
+    single_regular_file(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "private file disappeared"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    inspect_private_regular_file(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "private file disappeared"))?;
     Ok(())
 }
 
@@ -189,6 +216,47 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_and_nonprivate_files_are_rejected_without_mode_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("private-link-fixture-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let outside = root.join("synthetic-original");
+        fs::write(&outside, b"synthetic").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+        let owned = root.join("owned");
+        fs::create_dir(&owned).unwrap();
+        let link = owned.join("link");
+        fs::hard_link(&outside, &link).unwrap();
+        assert!(inspect_private_regular_file(&link).is_err());
+        assert!(secure_private_file(&link).is_err());
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"synthetic");
+        assert!(inspect_private_regular_file(&outside).is_err());
+        assert!(
+            inspect_private_regular_file(&owned.join("absent"))
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(&link).unwrap();
+        secure_private_file(&link).unwrap();
+        assert!(inspect_private_regular_file(&link).unwrap().is_some());
     }
 
     #[cfg(unix)]
