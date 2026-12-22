@@ -36,6 +36,18 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        // A Windows volume/UNC prefix isn't itself a filesystem object. Query
+        // metadata only after the root is attached; still reject ambiguous
+        // drive-relative paths and propagate all actual component errors.
+        if matches!(component, Component::Prefix(_)) {
+            if !path.has_root() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "protected path uses a drive-relative prefix",
+                ));
+            }
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(md) if md.file_type().is_symlink() => {
                 return Err(io::Error::new(
@@ -131,6 +143,33 @@ mod tests {
         let error = require_private_fs_support_for(false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(require_private_fs_support_for(true).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_path_checks_components_after_volume_prefix() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = root.join(format!(
+            "private-path-prefix-fixture-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&fixture).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(fixture.clone());
+        let file = fixture.join("public-synthetic.txt");
+        fs::write(&file, b"synthetic fixture").unwrap();
+        assert!(reject_symlink_path(&file).is_ok());
+        assert_eq!(
+            reject_symlink_path(Path::new("C:relative"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[cfg(not(unix))]

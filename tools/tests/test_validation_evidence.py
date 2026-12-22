@@ -34,6 +34,32 @@ def example():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_cancelled_result_requires_version_two_and_explanation(self):
+        report = example()
+        report["checks"][0].update(status="cancelled", note="Stopped after execution began")
+        with self.assertRaises(EvidenceError):
+            validate_report(report)
+        report["schema_version"] = 2
+        result = validate_report(report)
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["checks"][-1]["status"], "cancelled")
+        report["checks"][0]["note"] = " "
+        with self.assertRaises(EvidenceError):
+            validate_report(report)
+
+    def test_cancelled_counts_are_optional_and_version_one_is_preserved(self):
+        old = example()
+        self.assertEqual(validate_report(old)["schema_version"], 1)
+        report = example()
+        report["schema_version"] = 2
+        report["checks"][0].update(status="cancelled", counts=None, note="Cancelled after start; counts unknown")
+        self.assertIsNone(validate_report(report)["checks"][-1]["counts"])
+        report["checks"][0]["counts"] = {"passed": 2, "failed": 0, "skipped": 0}
+        self.assertEqual(validate_report(report)["checks"][-1]["counts"]["passed"], 2)
+        report["schema_version"] = 3
+        with self.assertRaises(EvidenceError):
+            validate_report(report)
+
     def test_canonical_order_and_repeatability(self):
         report = example()
         reordered = deepcopy(report)

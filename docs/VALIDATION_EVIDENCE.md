@@ -14,7 +14,7 @@ short and non-sensitive; never include credentials, account information, private
 paths, raw logs, or external service details. Do not label a result `passed`
 unless the actual check was performed successfully on the identified source.
 
-## Schema version 1
+## Schema versions 1 and 2
 
 ```json
 {
@@ -60,6 +60,8 @@ unless the actual check was performed successfully on the identified source.
 }
 ```
 
+Version 2 adds the optional terminal status `cancelled` with the same field layout. Version 1 remains accepted and is not silently upgraded; use version 2 to represent an acknowledged cancellation after a check started. CI may still emit version 1 when cancellation is not recorded.
+
 The example is entirely synthetic; its revision and check counts are not actual
 project results. `revision.commit` is a full lowercase 40-character (SHA-1) or
 64-character (SHA-256) Git ID. `worktree` is `clean`, `dirty`, or `unknown`.
@@ -82,6 +84,7 @@ consumers requiring exact committed-tree results, use `--require-clean` and
 - `fixture` is `not-required`, `available`, `unavailable`, or `unknown`.
   A check requiring an unavailable or unknown fixture cannot be recorded as
   passed. Do not interpret a missing fixture as a successful check.
+- In schema version 2 only, `cancelled` is a distinct acknowledged terminal outcome for a check that started but did not finish normally. It requires a nonempty note; partial counts may be supplied if observed, or left null. A cancellation is not a pass, a failure, a skip or a claim that the check ran to completion. Existing v1 reports cannot use this status.
 - `counts` is `null` for a non-test check or unavailable counts, otherwise
   three nonnegative integer fields (`passed`, `failed`, `skipped`). A passed
   test suite must report at least one pass and zero failures; an overall

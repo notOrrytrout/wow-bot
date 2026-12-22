@@ -26,3 +26,29 @@ cargo test --locked --offline -p wow-infra --lib review_records::
 These review-record tests do not establish the legacy mission store, learned
 memory, or live restart behavior. Real operator takeover/restart acceptance and
 any runtime integration remain separate, unverified requirements.
+
+## Offline operator utility
+
+The separate `offline-review-records` example is a local utility over these same
+APIs. Supply an explicit existing directory dedicated to your review metadata,
+not a runtime configuration or another person's directory. The first successful
+open may create a private child directory. No mission, bot, server, or live
+provider is contacted. JSON output contains only schema-defined metadata.
+
+```sh
+cargo run --locked --offline -p wow-infra --example offline-review-records -- --help
+cargo run --locked --offline -p wow-infra --example offline-review-records -- --root EXISTING_DIRECTORY review-list
+```
+
+Use `review-create`, `review-ack`, `review-cancel`, and `review-delete` for explicit
+inert review changes. `review-delete` requires a terminal review. Diagnostic
+commands use the library's default retention; `diagnostic-clear --confirm`
+requires an explicit flag. Opening/listing diagnostic records may apply lazy
+retention. No command grants execution authorization. On unsupported private-file
+platforms the utility fails closed rather than creating a less private store.
+
+The example's parser and synthetic fixture tests are in the existing offline CI:
+`cargo test --locked --offline -p wow-infra --example offline-review-records`.
+This available offline utility is not an integrated mission store, learned-memory
+runtime, or end-to-end takeover/restart implementation. The advisory boundary is
+also offline-only; see [offline advisory](OFFLINE_ADVISORY_PROVIDER.md).

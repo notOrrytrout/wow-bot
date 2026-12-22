@@ -14,7 +14,7 @@ import re
 import tempfile
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSIONS = {1, 2}
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 CHECK_ID = re.compile(r"[a-z][a-z0-9_.-]{0,79}\Z")
 WORKTREES = {"clean", "dirty", "unknown"}
@@ -64,7 +64,8 @@ def validate_report(report: Any, *, expected_commit: str | None = None,
     tree; require_clean lets consumers enforce that stronger claim.
     """
     root = _fields(report, {"schema_version", "revision", "context", "checks"}, "report")
-    if type(root["schema_version"]) is not int or root["schema_version"] != SCHEMA_VERSION:
+    version = root["schema_version"]
+    if type(version) is not int or version not in SCHEMA_VERSIONS:
         raise EvidenceError("schema_version: unsupported version")
     revision = _fields(root["revision"], {"commit", "worktree"}, "revision")
     commit = _commit(revision["commit"], "revision.commit")
@@ -97,15 +98,16 @@ def validate_report(report: Any, *, expected_commit: str | None = None,
         if check_id in seen:
             raise EvidenceError(f"{prefix}.id: duplicate check ID")
         seen.add(check_id)
-        status = _choice(check["status"], STATUSES, f"{prefix}.status")
+        status_choices = STATUSES | {"cancelled"} if version == 2 else STATUSES
+        status = _choice(check["status"], status_choices, f"{prefix}.status")
         fixture = _choice(check["fixture"], FIXTURES, f"{prefix}.fixture")
         mode = _choice(check["mode"], MODES, f"{prefix}.mode")
         profile = _choice(check["profile"], PROFILES, f"{prefix}.profile")
         note = check["note"]
         if not isinstance(note, str) or len(note) > 240 or any(ord(c) < 32 for c in note):
             raise EvidenceError(f"{prefix}.note: expected short single-line text")
-        if status in {"skipped", "not-run"} and not note.strip():
-            raise EvidenceError(f"{prefix}.note: required when a check was not executed")
+        if status in {"skipped", "not-run", "cancelled"} and not note.strip():
+            raise EvidenceError(f"{prefix}.note: required for a skipped, unexecuted or cancelled check")
         if status == "passed" and fixture in {"unavailable", "unknown"}:
             raise EvidenceError(f"{prefix}: cannot mark a check passed without its required fixture")
         counts = check["counts"]
@@ -120,7 +122,7 @@ def validate_report(report: Any, *, expected_commit: str | None = None,
                 raise EvidenceError(f"{prefix}: passed test suite must have a positive pass count and zero failures")
         checks.append({"id": check_id, "status": status, "fixture": fixture,
                        "mode": mode, "profile": profile, "counts": canonical_counts, "note": note})
-    return {"schema_version": SCHEMA_VERSION, "revision": {"commit": commit, "worktree": worktree},
+    return {"schema_version": version, "revision": {"commit": commit, "worktree": worktree},
             "context": {"platform": platform, "architecture": arch,
                         "dependency_lock": {"kind": lock_kind, "digest": digest}},
             "checks": sorted(checks, key=lambda item: item["id"])}

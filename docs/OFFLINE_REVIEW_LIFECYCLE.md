@@ -60,14 +60,14 @@ python3 -m unittest discover -s tools/tests -p test_offline_review_lifecycle_con
 
 [`VALIDATION_EVIDENCE.md`](VALIDATION_EVIDENCE.md) defines the separate P0
 report format for claims after offline checks. Do not duplicate that schema in
-lifecycle traces. The report's `passed`, `failed`, `skipped`, `not-run` statuses
-are coarse check results; the trace's `pending`, `running`, `cancelling`, and
-`cancelled` are runtime lifecycle observations, not fields in that report. A
+lifecycle traces. The report has coarse check outcomes; version 2 additionally
+accepts `cancelled` after a terminal cancellation acknowledgement, with an
+explanatory note and only observed partial counts if available. The trace's
+`pending`, `running`, and `cancelling` are not durable result statuses. A
 cancelled check that actually began must not be relabelled `not-run` or
-`skipped`, or turned into a pass. If cancellation needs a durable result record,
-extend the evidence schema explicitly before representing it; until then keep
-that outcome in a separate review note and do not claim complete evidence for
-it. Never use a synthetic trace as proof that a real check was executed.
+`skipped`, or turned into a pass. Version 1 remains readable without that
+additional status. Never use a synthetic trace as proof of real execution.
+
 
 The existing [testing guide](TESTING.md) remains the application verification
 reference. This contract neither changes it nor supplies acceptance evidence

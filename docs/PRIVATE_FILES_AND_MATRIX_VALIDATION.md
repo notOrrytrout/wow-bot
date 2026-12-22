@@ -20,6 +20,12 @@ rather than silently disabled. Their presence is not proof of private-file ACL
 parity; legacy call-site privacy requires separate review. New protected-record
 operations must use the fail-closed helper, not an unchecked fallback.
 
+Windows filesystem prefixes are syntax, not independent filesystem objects.
+The protected-path walker checks the actual rooted components, rejects
+ambiguous drive-relative prefixes, and continues to propagate unexpected
+metadata errors. A native synthetic regression covers canonical verbatim paths;
+this is separate from ACL enforcement.
+
 Use synthetic files only for `security::paths::tests`. The tests verify the
 unsupported branch and restrictive Unix modes/wrong path type; the native
 non-Unix test verifies rejection before a target is created. This is not proof
