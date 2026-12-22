@@ -434,6 +434,20 @@ const TAB_GROUPS: [[u32; 3]; 10] = [
     [283, 281, 282],
 ];
 
+// AzerothCore Player::LearnTalent checks a prerequisite only if its row
+// resolves in sTalentStore. Preserve the original edge in metadata and mark
+// only these two reviewed, missing edges for the exact stock 12340 files.
+fn stock_dangling_talent_link(
+    talent_sha256: &str,
+    talent_tab_sha256: &str,
+    id: u32,
+    prerequisite: (u32, u32),
+) -> bool {
+    talent_sha256 == "23aefff3add151bf504c4d0bab247e2e622f9cf29a473d091cb9f11127d99d68"
+        && talent_tab_sha256 == "b9249642e06b2baa17793e50e6719f33b1f89729f6c31ea623d4a39e84660e31"
+        && matches!((id, prerequisite), (1756, (1409, 1)) | (1993, (1994, 1)))
+}
+
 fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
     let options = || ReadOptions {
         minimum_fields: 23,
@@ -456,6 +470,9 @@ fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
             tree_by_tab.insert(tab, (class, page));
         }
     }
+    let talent_sha256 = hash(talent.source());
+    let talent_tab_sha256 = hash(tabs.source());
+    let all_ids: BTreeSet<_> = talent.integer_rows(Some(1))?.map(|row| row[0]).collect();
     let mut mapping = BTreeMap::new();
     let mut layouts = BTreeMap::new();
     let mut positions = BTreeSet::new();
@@ -506,6 +523,18 @@ fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
     }
     for (&id, &(tab, tier, _, prerequisite)) in &layouts {
         if let Some((dependency, points)) = prerequisite {
+            if !all_ids.contains(&dependency)
+                && stock_dangling_talent_link(
+                    &talent_sha256,
+                    &talent_tab_sha256,
+                    id,
+                    (dependency, points),
+                )
+            {
+                mapping.get_mut(&id).expect("layout also has mapping")["stock_dangling_prerequisite"] =
+                    json!(true);
+            }
+
             ensure!(
                 dependency != id
                     && layouts
@@ -523,7 +552,7 @@ fn talent_tree_metadata(dbc: &Path) -> Result<(Value, usize)> {
     );
     let count = mapping.len();
     Ok((
-        json!({"format_version": 2, "source": {"client_build": BUILD, "talent_sha256": hash(talent.source()), "talent_tab_sha256": hash(tabs.source())}, "talents": mapping}),
+        json!({"format_version": 2, "source": {"client_build": BUILD, "talent_sha256": talent_sha256, "talent_tab_sha256": talent_tab_sha256}, "talents": mapping}),
         count,
     ))
 }

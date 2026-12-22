@@ -30,7 +30,10 @@ pub fn stock_catalog() -> &'static BTreeMap<u32, TalentDefinition> {
                         tree: row.tree,
                         tier: row.tier,
                         max_points: row.max_points,
-                        prerequisite: row.prerequisite,
+                        prerequisite: row.prerequisite.filter(|(dependency, _)| {
+                            !row.stock_dangling_prerequisite
+                                || wow_state::talents::reviewed_talents().contains_key(dependency)
+                        }),
                     },
                 )
             })
@@ -504,22 +507,49 @@ mod tests {
     }
 
     #[test]
-    fn all_historical_builds_are_reviewed_and_28_can_spend_all_71_points() {
+    fn stock_catalog_ignores_only_reviewed_missing_links_and_preserves_real_ones() {
+        let raw = wow_state::talents::reviewed_talents();
+        let stock = stock_catalog();
+        let exceptions: Vec<_> = raw
+            .iter()
+            .filter(|(_, row)| row.stock_dangling_prerequisite)
+            .map(|(&id, row)| (id, row.prerequisite.unwrap()))
+            .collect();
+        assert_eq!(exceptions, [(1756, (1409, 1)), (1993, (1994, 1))]);
+        for (id, prerequisite) in exceptions {
+            assert!(!raw.contains_key(&prerequisite.0));
+            assert_eq!(stock[&id].prerequisite, None);
+        }
+        assert_eq!(stock[&1402].prerequisite, Some((1411, 5)));
+        assert_eq!(stock[&2223].prerequisite, Some((2042, 5)));
+        let mut unreviewed = stock.clone();
+        unreviewed.get_mut(&1756).unwrap().prerequisite = Some((1409, 1));
+        let mut seen = evidence(&[], Some(71));
+        seen.scope.class = 2;
+        assert_eq!(
+            next_point(seen, GATE, &unreviewed, stock_build(2, 2).unwrap()),
+            Err(TalentBlocked::InvalidCatalog)
+        );
+    }
+
+    #[test]
+    fn all_historical_builds_are_reviewed_and_spend_all_71_points() {
         assert_eq!(historical_builds().len(), 30);
         let catalog = stock_catalog();
         let mut eligible = 0;
         for historical in historical_builds() {
-            let Some(build) = stock_build(historical.class_id, historical.specialization) else {
-                assert!(matches!(
-                    (historical.class_id, historical.specialization),
-                    (2, 2) | (6, 1)
-                ));
-                continue;
-            };
+            let build = stock_build(historical.class_id, historical.specialization)
+                .expect("all historical builds are reviewed");
             eligible += 1;
             let mut ranks: Vec<TalentRank> = Vec::new();
-            for points in (1..=71).rev() {
-                let mut seen = evidence(&ranks, Some(points));
+            for level in 10..=80 {
+                let points = 81 - u32::from(level);
+                let baseline = ranks.clone();
+                // The simulation supplies one observed new point per level, not
+                // a level-derived point count in the planner.
+                let mut seen = evidence(&baseline, Some(1));
+                seen.level = level;
+                seen.revision = u64::from(level) * 2;
                 seen.scope.class = historical.class_id;
                 let point = next_point(seen, GATE, catalog, build).unwrap_or_else(|why| {
                     panic!(
@@ -527,6 +557,31 @@ mod tests {
                         historical.class_id, historical.specialization
                     )
                 });
+                let raw = wow_state::talents::reviewed_talents();
+                let row = &raw[&point.talent_id];
+                assert_eq!(row.class_id, historical.class_id);
+                let spent_in_tree: u32 = ranks
+                    .iter()
+                    .filter(|rank| raw[&rank.talent_id].tree == row.tree)
+                    .map(|rank| u32::from(rank.rank) + 1)
+                    .sum();
+                assert!(spent_in_tree >= u32::from(row.tier) * 5);
+                let old_rank = ranks
+                    .iter()
+                    .find(|rank| rank.talent_id == point.talent_id)
+                    .map_or(0, |rank| rank.rank + 1);
+                assert_eq!(point.requested_rank, old_rank);
+                assert!(point.requested_rank < row.max_points);
+                if let Some((required, required_points)) = row.prerequisite
+                    && raw.contains_key(&required)
+                {
+                    assert!(
+                        ranks
+                            .iter()
+                            .any(|rank| rank.talent_id == required
+                                && rank.rank + 1 >= required_points)
+                    );
+                }
                 if points == 71 {
                     assert_eq!(catalog[&point.talent_id].tree, historical.specialization);
                 }
@@ -541,7 +596,24 @@ mod tests {
                         rank: point.requested_rank,
                     });
                 }
+                let after = TalentEvidence {
+                    ranks: Some(&ranks),
+                    free_points: Some(0),
+                    revision: seen.revision + 1,
+                    ..seen
+                };
+                assert_eq!(
+                    confirm_point(seen, after, point),
+                    TalentConfirmation::Confirmed
+                );
             }
+            assert_eq!(
+                ranks
+                    .iter()
+                    .map(|rank| (rank.talent_id, rank.rank + 1))
+                    .collect::<BTreeMap<_, _>>(),
+                build.iter().copied().collect::<BTreeMap<_, _>>()
+            );
             assert_eq!(
                 ranks
                     .iter()
@@ -550,7 +622,7 @@ mod tests {
                 71
             );
         }
-        assert_eq!(eligible, 28);
+        assert_eq!(eligible, 30);
     }
 
     #[test]
@@ -588,6 +660,6 @@ mod tests {
         state.session.world_entry_revision = Some(state.revision.next());
         assert!(talent_evidence(&state).is_none());
         assert_eq!(reviewed_build(1, 2).unwrap().name, "Protection");
-        assert!(reviewed_build(2, 2).is_none());
+        assert_eq!(reviewed_build(2, 2).unwrap().name, "Retribution");
     }
 }

@@ -271,3 +271,25 @@ fn craft_recipes_generates_complete_offline_stock_shape() {
     assert!(recipes.contains("(30, 166, 0, 0),"));
     assert!(recipes.contains("(50, 3, 5),"));
 }
+
+#[test]
+fn stock_dangling_talent_links_are_exact_and_provenance_bound() {
+    let talent = "23aefff3add151bf504c4d0bab247e2e622f9cf29a473d091cb9f11127d99d68";
+    let tabs = "b9249642e06b2baa17793e50e6719f33b1f89729f6c31ea623d4a39e84660e31";
+    assert!(stock_dangling_talent_link(talent, tabs, 1756, (1409, 1)));
+    assert!(stock_dangling_talent_link(talent, tabs, 1993, (1994, 1)));
+    assert!(!stock_dangling_talent_link(
+        "unreviewed",
+        tabs,
+        1756,
+        (1409, 1)
+    ));
+    assert!(!stock_dangling_talent_link(
+        talent,
+        "unreviewed",
+        1993,
+        (1994, 1)
+    ));
+    assert!(!stock_dangling_talent_link(talent, tabs, 1756, (1409, 2)));
+    assert!(!stock_dangling_talent_link(talent, tabs, 1402, (1411, 5)));
+}

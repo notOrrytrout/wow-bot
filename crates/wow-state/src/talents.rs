@@ -12,7 +12,10 @@ pub struct TalentLocation {
     pub tier: u8,
     pub column: u8,
     pub max_points: u8,
+    /// Raw Talent.dbc link, retained even when the stock server cannot resolve it.
     pub prerequisite: Option<(u32, u8)>,
+    #[serde(default)]
+    pub stock_dangling_prerequisite: bool,
 }
 
 #[derive(Deserialize)]
