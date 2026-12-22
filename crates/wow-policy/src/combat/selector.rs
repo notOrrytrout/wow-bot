@@ -601,7 +601,11 @@ fn melee_fallback_allowed(snapshot: &Snapshot, class_id: u8, tree: Option<u8>) -
     let player = snapshot.state.session.character_guid.map(EntityId);
     let assigned_tank = player.is_some_and(|player| {
         snapshot.state.group.members.iter().any(|member| {
-            member.entity == player && member.role.as_deref().is_some_and(role_is_tank)
+            member.entity == player
+                && member
+                    .role
+                    .as_deref()
+                    .is_some_and(crate::group::state::role_is_tank)
         })
     });
     assigned_tank
@@ -633,11 +637,6 @@ fn hunter_prefers_melee_weapon_attack(snapshot: &Snapshot, class_id: u8, target:
         && player.point.is_finite()
         && target.point.is_finite()
         && player.point.distance(target.point) <= HUNTER_MELEE_SWITCH_RANGE_YARDS
-}
-
-fn role_is_tank(role: &str) -> bool {
-    let role = role.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-    matches!(role.as_str(), "tank" | "main_tank" | "off_tank")
 }
 
 fn player_level_is_authoritative(snapshot: &Snapshot) -> bool {
@@ -726,6 +725,12 @@ pub fn select_action_with_combat_history(
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
 
+    if let Some((spell, tank)) = super::druid::select_rejuvenation_refresh(snapshot, target, now_ms)
+    {
+        // Don't poll an optional HoT on the shorter active-cast cadence.
+        return Ok(cast_action(spell, tank, DEFAULT_COMBAT_CYCLE));
+    }
+
     if let Some(spell) = select_damage_over_time(snapshot, target) {
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
@@ -782,7 +787,10 @@ fn select_self_defense(
                 || !state.group.members.iter().any(|member| {
                     member.entity == player_id
                         && member.online
-                        && member.role.as_deref().is_some_and(role_is_tank)
+                        && member
+                            .role
+                            .as_deref()
+                            .is_some_and(crate::group::state::role_is_tank)
                 }))
         || !state.auras.full_snapshot_revision.contains_key(&player_id)
         || state.control.mover.is_some()
@@ -878,7 +886,7 @@ fn rogue_cheap_shot_ready(snapshot: &Snapshot, target: EntityId, now_ms: u64) ->
         .is_ok()
 }
 
-fn highest_known_rank(snapshot: &Snapshot, family: u32) -> Option<u32> {
+pub(super) fn highest_known_rank(snapshot: &Snapshot, family: u32) -> Option<u32> {
     crate::combat::spells::family_spells(family)?
         .iter()
         .find(|spell| snapshot.state.capabilities.spells.contains(spell))
@@ -1211,7 +1219,7 @@ fn owned_dot_is_active(
         })
 }
 
-fn aura_refresh_window_ms(max_duration_ms: Option<u32>) -> u32 {
+pub(super) fn aura_refresh_window_ms(max_duration_ms: Option<u32>) -> u32 {
     max_duration_ms
         .map(|duration| (duration / 5).clamp(1_000, 3_000))
         .unwrap_or(1_500)
@@ -1468,6 +1476,8 @@ fn combat_cycle(snapshot: &Snapshot) -> std::time::Duration {
     }
 }
 
+pub(super) const HEALER_DIRECT_HEAL_THRESHOLD: f64 = 0.65;
+
 /// Select a known direct heal for the most injured living party member or player.
 /// Dedicated healing trees keep a wider reserve; other trees heal only in an
 /// emergency. Unknown health and offline group members cannot trigger a cast.
@@ -1494,7 +1504,11 @@ pub fn select_heal_where(
         (class_id, tree),
         (2, Some(0)) | (5, Some(0 | 1)) | (7, Some(2)) | (11, Some(2))
     );
-    let emergency_threshold = if is_healer { 0.65 } else { 0.30 };
+    let emergency_threshold = if is_healer {
+        HEALER_DIRECT_HEAL_THRESHOLD
+    } else {
+        0.30
+    };
     let player = snapshot.state.session.character_guid.map(EntityId)?;
 
     let mut candidates = vec![player];
@@ -1920,6 +1934,205 @@ mod tests {
         );
         state.entities.0.get_mut(&mage).unwrap().power = Some((20, 100));
         assert_eq!(selected(&state), None);
+    }
+
+    fn restoration_rejuvenation_fixture(now_ms: u64) -> (AuthoritativeState, EntityId, EntityId) {
+        use crate::combat::druid::REJUVENATION_FAMILY;
+
+        let (mut state, caster, attacker) = player_under_pressure(11, 2, 0, REJUVENATION_FAMILY);
+        let tank = EntityId(2);
+        state.entities.0.get_mut(&caster).unwrap().health = Some((100, 100));
+        state.group.roster_identity = Some((EntityId(20), 1));
+        state.group.members.push(GroupMember {
+            entity: tank,
+            role: Some("main tank".into()),
+            online: true,
+            ..Default::default()
+        });
+        state.entities.0.get_mut(&attacker).unwrap().target = Some(tank);
+        state.entities.0.insert(
+            tank,
+            EntityState {
+                id: tank,
+                kind: EntityKind::Player,
+                health: Some((80, 100)),
+                unit_flags: Some(0x0008_0000),
+                position: Some(wow_domain::WorldPosition {
+                    point: wow_domain::Vec3::new(5., 0., 0.),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::AuraSnapshot {
+                entity: tank,
+                auras: vec![wow_state::auras::AuraInstance {
+                    slot: 0,
+                    spell: REJUVENATION_FAMILY,
+                    positive: Some(true),
+                    caster: Some(caster),
+                    max_duration_ms: Some(15_000),
+                    remaining_ms: Some(2_500),
+                    observed_at_ms: Some(now_ms),
+                }],
+            },
+        );
+        (state, tank, attacker)
+    }
+
+    #[test]
+    fn restoration_refreshes_own_near_expiry_rejuvenation_without_replacing_direct_heal() {
+        const REJUVENATION_RANK_15: u32 = 48441;
+        const HEALING_TOUCH: u32 = 5185;
+        let now = Millis::wall_clock_now().0;
+        let (mut state, tank, attacker) = restoration_rejuvenation_fixture(now);
+        state
+            .capabilities
+            .spells
+            .extend([REJUVENATION_RANK_15, HEALING_TOUCH]);
+        let action = select_action(&Snapshot::from_state(&state), attacker).unwrap();
+        assert_eq!(
+            action.command,
+            GameplayCommand::Cast {
+                spell: REJUVENATION_RANK_15,
+                target: Some(tank),
+            },
+        );
+        assert_eq!(action.cycle, DEFAULT_COMBAT_CYCLE);
+
+        // The tank's HoT is still refreshable; a newly urgent self-heal
+        // must outrank it rather than becoming a second viable action.
+        let caster = EntityId(1);
+        state.entities.0.get_mut(&caster).unwrap().health = Some((60, 100));
+        assert_eq!(
+            select_action(&Snapshot::from_state(&state), attacker)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: HEALING_TOUCH,
+                target: Some(caster),
+            },
+        );
+    }
+
+    #[test]
+    fn restoration_refresh_fails_closed_without_owned_timed_and_in_range_evidence() {
+        use crate::combat::druid::{REJUVENATION_FAMILY, select_rejuvenation_refresh};
+
+        const NOW_MS: u64 = 10_000;
+        let (state, tank, attacker) = restoration_rejuvenation_fixture(NOW_MS);
+        let selected = |state: &AuthoritativeState, now| {
+            select_rejuvenation_refresh(&Snapshot::from_state(state), attacker, now)
+        };
+        assert_eq!(selected(&state, NOW_MS), Some((REJUVENATION_FAMILY, tank)));
+        assert_eq!(selected(&state, NOW_MS - 1), None, "future observation");
+        assert_eq!(
+            selected(&state, NOW_MS + 2_250),
+            None,
+            "too late to refresh"
+        );
+        assert_eq!(selected(&state, NOW_MS + 2_500), None, "expired");
+
+        let mut holding = state.clone();
+        let slots = holding.auras.by_entity.get_mut(&tank).unwrap();
+        slots.get_mut(&0).unwrap().remaining_ms = Some(3_001);
+        assert_eq!(selected(&holding, NOW_MS), None, "still healthy duration");
+        holding
+            .auras
+            .by_entity
+            .get_mut(&tank)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .remaining_ms = None;
+        assert_eq!(selected(&holding, NOW_MS), None, "unknown duration");
+
+        let mut external = state.clone();
+        external
+            .auras
+            .by_entity
+            .get_mut(&tank)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .caster = Some(EntityId(88));
+        assert_eq!(
+            selected(&external, NOW_MS),
+            None,
+            "another druid owns this aura"
+        );
+        let mut unobserved = state.clone();
+        unobserved.auras.full_snapshot_revision.clear();
+        assert_eq!(
+            selected(&unobserved, NOW_MS),
+            None,
+            "incomplete aura evidence"
+        );
+        let mut absent = state.clone();
+        absent.auras.by_entity.get_mut(&tank).unwrap().clear();
+        assert_eq!(
+            selected(&absent, NOW_MS),
+            None,
+            "no blind initial application"
+        );
+
+        let mut distant = state.clone();
+        distant
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 40.1;
+        assert_eq!(selected(&distant, NOW_MS), None, "friendly range");
+        let mut not_the_attacked_tank = state.clone();
+        not_the_attacked_tank
+            .entities
+            .0
+            .get_mut(&attacker)
+            .unwrap()
+            .target = Some(EntityId(99));
+        assert_eq!(
+            selected(&not_the_attacked_tank, NOW_MS),
+            None,
+            "direct group pressure"
+        );
+
+        let mut wrong_form = state;
+        let caster = EntityId(1);
+        wrong_form
+            .entities
+            .0
+            .get_mut(&caster)
+            .unwrap()
+            .shapeshift_form = Some(1);
+        assert_eq!(
+            selected(&wrong_form, NOW_MS),
+            None,
+            "Cat Form cannot cast Rejuvenation"
+        );
+        wrong_form
+            .entities
+            .0
+            .get_mut(&caster)
+            .unwrap()
+            .shapeshift_form = None;
+        assert_eq!(selected(&wrong_form, NOW_MS), None, "unknown form");
+        wrong_form
+            .entities
+            .0
+            .get_mut(&caster)
+            .unwrap()
+            .shapeshift_form = Some(2);
+        assert_eq!(
+            selected(&wrong_form, NOW_MS),
+            Some((REJUVENATION_FAMILY, tank))
+        );
     }
 
     fn disease_combat() -> (AuthoritativeState, EntityId) {

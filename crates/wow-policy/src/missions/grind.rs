@@ -57,10 +57,7 @@ pub fn select_grind_target(
             })
             .filter_map(|target| {
                 let position = target.position?;
-                if position.map != player_position.map {
-                    return None;
-                }
-                let Yards(distance) = Yards::between(player_position.point, position.point)?;
+                let Yards(distance) = Yards::between_world(player_position, position)?;
                 if distance > max_distance {
                     return None;
                 }

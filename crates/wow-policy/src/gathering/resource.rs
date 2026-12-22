@@ -38,14 +38,10 @@ pub fn known_resource_spell(snapshot: &Snapshot, node: &GatherNode) -> Option<u3
 pub fn ready_node_distance(snapshot: &Snapshot, object: &EntityState) -> Option<f32> {
     let from = snapshot.state.position.player?;
     let to = object.position?;
-    if object.id.0 == 0
-        || object.kind != EntityKind::GameObject
-        || !object.resource_node_ready
-        || from.map != to.map
-    {
+    if object.id.0 == 0 || object.kind != EntityKind::GameObject || !object.resource_node_ready {
         return None;
     }
-    Some(Yards::between(from.point, to.point)?.0)
+    Some(Yards::between_world(from, to)?.0)
 }
 
 pub fn observed_resource_spell(snapshot: &Snapshot, target: EntityId) -> Option<u32> {

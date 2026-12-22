@@ -52,6 +52,7 @@ mod profession_materials;
 mod talent_progression;
 mod taming;
 mod turn_in_route;
+mod warlock_stone_budget;
 mod warrior_next_swing;
 use debug_action::PendingDebugAction;
 
@@ -791,6 +792,7 @@ pub struct LaneEngine {
     behind_retry_cast_allowed: BTreeSet<(u32, EntityId)>,
     main_hand_recovery: MainHandRecovery,
     maintenance_retry_after: BTreeMap<(u32, EntityId), Instant>,
+    warlock_stone_budget: warlock_stone_budget::StoneBudget,
     active_player_recovery: Option<ActivePlayerRecovery>,
     combat_potion_lockout_until: Option<Instant>,
     combat_potion_retry_until: Option<Instant>,
@@ -950,6 +952,7 @@ impl LaneEngine {
             behind_retry_cast_allowed: BTreeSet::new(),
             main_hand_recovery: MainHandRecovery::default(),
             maintenance_retry_after: BTreeMap::new(),
+            warlock_stone_budget: Default::default(),
             active_player_recovery: None,
             combat_potion_lockout_until: None,
             combat_potion_retry_until: None,
@@ -2676,6 +2679,7 @@ impl LaneEngine {
                     }
                 }
                 self.quest_transport_result(action, accepted);
+                self.warlock_stone_budget.transport_result(action, accepted);
                 self.warrior_next_swing
                     .transport_result(action, accepted, Instant::now());
                 self.debug_transport_result(action, accepted);
@@ -4469,11 +4473,11 @@ impl LaneEngine {
                     .0
                     .get(&target)
                     .and_then(|entity| entity.health)
-                    .is_some_and(|(health, max)| u64::from(health) * 100 <= u64::from(max) * 45))
+                    .is_some_and(wow_policy::combat::priest::is_critical_group_health))
                 && accepts(spell, target)
         });
         let shield_revision = if discipline && urgent.is_none() {
-            let shield = wow_policy::combat::priest::select_tank_shield(
+            let shield = wow_policy::combat::priest::select_group_shield(
                 snapshot,
                 Millis::wall_clock_now().0,
                 |spell, target, revision| {
@@ -5534,6 +5538,11 @@ impl LaneEngine {
             return Some(result);
         }
         let nearby_sell_vendor = nearby_sell_vendor(&snapshot);
+        let shards = snapshot
+            .state
+            .inventory
+            .carried_count(wow_policy::maintenance::SOUL_SHARD);
+        let can_spend_warlock_shards = self.warlock_stone_budget.observe_count(shards);
         match wow_policy::maintenance::decide_next_with_nearby_services(
             &snapshot,
             &self.maintenance_retry_after,
@@ -5541,6 +5550,7 @@ impl LaneEngine {
             true,
             nearby_sell_vendor,
             nearby_class_trainer(&snapshot),
+            can_spend_warlock_shards,
         ) {
             wow_policy::maintenance::MaintenanceDecision::Cast {
                 family,
@@ -5552,9 +5562,10 @@ impl LaneEngine {
                     tracing::info!(lane=?self.state.lane, %family, spell, ?target, "buff maintenance selected missing authoritative aura family");
                     self.last_maintenance_status = Some(status);
                 }
+                let stone_cost = wow_policy::maintenance::warlock_stone_shard_cost(spell);
                 let retry = if family == "mage_water" || family == "mage_food" {
                     now + Duration::from_secs(10)
-                } else if family.starts_with("warlock_create_") {
+                } else if stone_cost.is_some() {
                     now + Duration::from_secs(15)
                 } else {
                     wow_policy::maintenance::retry_deadline(now)
@@ -12074,6 +12085,29 @@ impl LaneEngine {
 
     async fn send_validated_action(&mut self, action: SendableAction) -> bool {
         let state = &self.state.authoritative;
+        let stone_cost = match action.command() {
+            GameplayCommand::MaintainBuff { spell, .. }
+                if action.origin() != PlanOrigin::Operator =>
+            {
+                wow_policy::maintenance::warlock_stone_shard_cost(*spell).filter(|cost| *cost > 0)
+            }
+            _ => None,
+        };
+        let stone_spend = if let Some(cost) = stone_cost {
+            let before = state
+                .inventory
+                .carried_count(wow_policy::maintenance::SOUL_SHARD);
+            if before.is_none() || !self.warlock_stone_budget.observe_count(before) {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting(
+                    "optional Warlock stones are awaiting authoritative shard totals".into(),
+                );
+                return true;
+            }
+            before.map(|count| (count, cost))
+        } else {
+            None
+        };
         let next_swing_cast = match action.command() {
             GameplayCommand::Cast {
                 spell,
@@ -12184,6 +12218,10 @@ impl LaneEngine {
             && matches!(action.command(), GameplayCommand::Cast { spell, .. }
                 if *spell == wow_policy::combat::selector::ROGUE_CHEAP_SHOT);
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some((before, cost)) = stone_spend {
+            self.warlock_stone_budget
+                .record_spend(action_id, before, cost);
+        }
         if sent && let Some((player, spell, target, in_combat)) = next_swing_cast {
             let now = Instant::now();
             self.warrior_next_swing
@@ -12476,6 +12514,7 @@ impl LaneEngine {
         self.behind_retry_cast_allowed.clear();
         self.main_hand_recovery = MainHandRecovery::default();
         self.maintenance_retry_after.clear();
+        self.warlock_stone_budget = Default::default();
         self.active_player_recovery = None;
         self.recovery_vendor_buy_pending = None;
         self.repair_pending = None;
@@ -13484,12 +13523,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn discipline_tank_shield_needs_full_auras_respects_heals_and_does_not_repeat_on_silence()
-    {
+    fn discipline_group_shield_fixture(
+        role: &str,
+    ) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, EntityId) {
         use wow_state::entities::{EntityKind, EntityState};
         use wow_state::group::{GroupLootMethod, GroupMember, ObservedGroupRoster};
-        let (mut engine, mut proxy, enemy) = interrupt_fixture();
+        let (mut engine, proxy, enemy) = interrupt_fixture();
         engine.state.mission.intent = MissionIntent::Party {
             role: GroupRole::Healer,
         };
@@ -13523,11 +13562,18 @@ mod tests {
             members: vec![GroupMember {
                 entity: tank,
                 online: true,
-                role: Some("tank".into()),
+                role: Some(role.into()),
                 ..Default::default()
             }],
             loot_method: GroupLootMethod::NeedBeforeGreed,
         });
+        (engine, proxy, tank)
+    }
+
+    #[tokio::test]
+    async fn discipline_tank_shield_needs_full_auras_respects_heals_and_does_not_repeat_on_silence()
+    {
+        let (mut engine, mut proxy, tank) = discipline_group_shield_fixture("tank");
         let aura_snapshot = |auras| {
             LaneMessage::Observation(ProtocolObservation::AuraSnapshot {
                 entity: tank,
@@ -13647,6 +13693,141 @@ mod tests {
         assert!(engine.tick_group_encounter().await);
         assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
             if action.command() == &GameplayCommand::Cast { spell: 17, target: Some(tank) }));
+    }
+
+    #[tokio::test]
+    async fn discipline_emergency_shield_requires_direct_threat_and_yields_to_legal_heals() {
+        use wow_state::entities::{EntityKind, EntityState};
+
+        async fn tick_healer(engine: &mut LaneEngine) -> Option<bool> {
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            engine.tick_standalone_group_heal(&snapshot).await
+        }
+
+        let (mut engine, mut proxy, ally) = discipline_group_shield_fixture("damage");
+        let attacker = EntityId(71);
+        let position = engine.state.authoritative.position.player.unwrap();
+        {
+            let state = &mut engine.state.authoritative;
+            state.entities.0.get_mut(&ally).unwrap().health = Some((30, 100));
+            state.capabilities.spells.remove(&2061);
+        }
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::AuraSnapshot {
+                        entity: ally,
+                        auras: vec![],
+                    }
+                ))
+                .await
+        );
+        assert_eq!(tick_healer(&mut engine).await, None);
+        assert!(
+            proxy.try_recv().is_err(),
+            "low health alone cannot trigger a non-tank shield"
+        );
+
+        engine.state.authoritative.entities.0.insert(
+            attacker,
+            EntityState {
+                id: attacker,
+                kind: EntityKind::Unit,
+                hostile: true,
+                target: Some(ally),
+                unit_flags: Some(0x0008_0000),
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    map: position.map + 1,
+                    ..position
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tick_healer(&mut engine).await, None);
+        // An otherwise valid target on another map is not evidence of local pressure.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&attacker)
+            .unwrap()
+            .position = Some(position);
+        engine.state.authoritative.group.members[0].role = None;
+        assert_eq!(tick_healer(&mut engine).await, None);
+        engine.state.authoritative.group.members[0].role = Some("damage".into());
+
+        let tank = EntityId(52);
+        engine
+            .state
+            .authoritative
+            .group
+            .members
+            .push(wow_state::group::GroupMember {
+                entity: tank,
+                online: true,
+                role: Some("tank".into()),
+                ..Default::default()
+            });
+        engine.state.authoritative.entities.0.insert(
+            tank,
+            EntityState {
+                id: tank,
+                kind: EntityKind::Player,
+                health: Some((60, 100)),
+                position: Some(position),
+                unit_flags: Some(0x0008_0000),
+                ..Default::default()
+            },
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::AuraSnapshot {
+                        entity: tank,
+                        auras: vec![],
+                    }
+                ))
+                .await
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let now_ms = Millis::wall_clock_now().0;
+        let priority =
+            wow_policy::combat::priest::select_group_shield(&snapshot, now_ms, |_, _, _| true);
+        assert!(matches!(priority, Some((17, target, _)) if target == ally));
+        let fallback =
+            wow_policy::combat::priest::select_group_shield(&snapshot, now_ms, |_, target, _| {
+                target != ally
+            });
+        assert!(matches!(fallback, Some((17, target, _)) if target == tank));
+
+        engine.state.authoritative.capabilities.spells.insert(2061);
+        assert_eq!(tick_healer(&mut engine).await, Some(true));
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 2061, target: Some(ally) }));
+
+        engine.next_standalone_group_heal = None;
+        engine.state.authoritative.capabilities.spells.remove(&2061);
+        assert_eq!(tick_healer(&mut engine).await, Some(true));
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 17, target: Some(ally) }));
+
+        engine.next_standalone_group_heal = None;
+        engine.priest_shield_attempts.get_mut(&ally).unwrap().1 -= Duration::from_secs(5);
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .health = Some((100, 100));
+        assert_eq!(tick_healer(&mut engine).await, None);
+        assert!(
+            proxy.try_recv().is_err(),
+            "the same aura revision cannot be retried"
+        );
     }
 
     fn group_engagement_fixture() -> (LaneEngine, Snapshot, EntityId) {

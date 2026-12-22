@@ -1,4 +1,4 @@
-use wow_domain::EntityId;
+use wow_domain::{EntityId, distance::Yards};
 use wow_state::Snapshot;
 #[derive(Clone, Debug)]
 pub struct TradeIntent {
@@ -31,9 +31,7 @@ pub fn partner_nearby(state: &Snapshot, partner: EntityId) -> bool {
             && !entity.hostile
             && entity.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
             && entity.position.is_some_and(|to| {
-                from.map == to.map
-                    && wow_domain::distance::Yards::between(from.point, to.point)
-                        .is_some_and(|d| d.0 <= 10.0)
+                Yards::between_world(from, to).is_some_and(|distance| distance.0 <= 10.0)
             })
     })
 }

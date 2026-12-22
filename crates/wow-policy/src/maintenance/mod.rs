@@ -9,6 +9,9 @@ use wow_state::{Snapshot, group::GroupLifecycle};
 
 use crate::economy::vendor::{copper_after_maintenance_reserve, standard_lot_affordable};
 
+mod warlock_stones;
+pub use warlock_stones::{SOUL_SHARD, warlock_stone_creation_allowed, warlock_stone_shard_cost};
+
 #[derive(Clone, Debug, Deserialize)]
 struct Catalog {
     policies: Vec<BuffFamilyPolicy>,
@@ -243,7 +246,7 @@ pub fn decide_next(
     now: Instant,
     include_party: bool,
 ) -> MaintenanceDecision {
-    decide_next_with_nearby_services(snapshot, retry_after, now, include_party, None, None)
+    decide_next_with_nearby_services(snapshot, retry_after, now, include_party, None, None, true)
 }
 
 pub fn decide_next_with_nearby_vendor(
@@ -260,6 +263,7 @@ pub fn decide_next_with_nearby_vendor(
         include_party,
         nearby_sell_vendor,
         None,
+        true,
     )
 }
 
@@ -270,6 +274,7 @@ pub fn decide_next_with_nearby_services(
     include_party: bool,
     nearby_sell_vendor: Option<EntityId>,
     nearby_class_trainer: Option<EntityId>,
+    can_spend_warlock_shards: bool,
 ) -> MaintenanceDecision {
     let Some(class_id) = snapshot.state.capabilities.class_id else {
         return MaintenanceDecision::Deferred {
@@ -384,7 +389,8 @@ pub fn decide_next_with_nearby_services(
         return decision;
     }
     if class_id == 9
-        && let Some(decision) = warlock_stones(snapshot, player, retry_after, now)
+        && let Some(decision) =
+            warlock_stones::decide(snapshot, player, retry_after, now, can_spend_warlock_shards)
     {
         return decision;
     }
@@ -797,154 +803,6 @@ fn mage_food_and_drink(snapshot: &Snapshot) -> Option<(u32, u32)> {
     Some((food, drink))
 }
 
-/// Create missing Warlock stones, then prepare an available Soulstone on self.
-fn warlock_stones(
-    snapshot: &Snapshot,
-    player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
-) -> Option<MaintenanceDecision> {
-    let has_healthstone = inventory_has_named_use_spell(snapshot, "healthstone");
-    if !has_healthstone
-        && let Some(spell) =
-            highest_ready_named_spell(snapshot, player, "create healthstone", retry_after, now)
-    {
-        return Some(MaintenanceDecision::Cast {
-            family: "warlock_create_healthstone".into(),
-            spell,
-            target: player,
-        });
-    }
-
-    let soulstone = soulstone_instance(snapshot);
-    if soulstone.is_none()
-        && let Some(spell) =
-            highest_ready_named_spell(snapshot, player, "create soulstone", retry_after, now)
-    {
-        return Some(MaintenanceDecision::Cast {
-            family: "warlock_create_soulstone".into(),
-            spell,
-            target: player,
-        });
-    }
-
-    let item = soulstone?;
-    let spell = snapshot
-        .state
-        .inventory
-        .item_metadata
-        .get(&item.item)?
-        .use_spell_id;
-    if spell == 0 {
-        return None;
-    }
-    if retry_after
-        .get(&(spell, player))
-        .is_some_and(|deadline| *deadline > now)
-    {
-        return None;
-    }
-    if snapshot
-        .state
-        .auras
-        .by_entity
-        .get(&player)?
-        .values()
-        .any(|aura| {
-            aura.spell == spell
-                || crate::combat::spells::metadata(aura.spell).is_some_and(|metadata| {
-                    metadata
-                        .name
-                        .to_ascii_lowercase()
-                        .contains("soulstone resurrection")
-                })
-        })
-    {
-        return None;
-    }
-    Some(MaintenanceDecision::UseItemInstance {
-        item: item.item,
-        item_guid: item.guid,
-        backpack_slot: item.backpack_slot,
-        spell,
-        target: player,
-    })
-}
-
-fn highest_ready_named_spell(
-    snapshot: &Snapshot,
-    player: EntityId,
-    name: &str,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
-) -> Option<u32> {
-    snapshot
-        .state
-        .capabilities
-        .spells
-        .iter()
-        .filter_map(|spell| {
-            let metadata = crate::combat::spells::metadata(*spell)?;
-            metadata
-                .name
-                .to_ascii_lowercase()
-                .contains(name)
-                .then_some(*spell)
-        })
-        .filter(|spell| {
-            !retry_after
-                .get(&(*spell, player))
-                .is_some_and(|deadline| *deadline > now)
-        })
-        .filter(|spell| {
-            crate::combat::readiness::check_spell_readiness(
-                snapshot,
-                *spell,
-                Some(player),
-                Millis::wall_clock_now().0,
-            )
-            .is_ok()
-        })
-        .max()
-}
-
-fn inventory_has_named_use_spell(snapshot: &Snapshot, name: &str) -> bool {
-    snapshot
-        .state
-        .inventory
-        .instances
-        .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
-        .any(|instance| {
-            let Some(metadata) = snapshot.state.inventory.item_metadata.get(&instance.item) else {
-                return false;
-            };
-            metadata.use_spell_id != 0
-                && (metadata.name.to_ascii_lowercase().contains(name)
-                    || crate::combat::spells::metadata(metadata.use_spell_id)
-                        .is_some_and(|spell| spell.name.to_ascii_lowercase().contains(name)))
-        })
-}
-
-fn soulstone_instance(snapshot: &Snapshot) -> Option<&wow_state::inventory::InventoryItemInstance> {
-    snapshot
-        .state
-        .inventory
-        .instances
-        .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
-        .filter(|instance| {
-            let Some(metadata) = snapshot.state.inventory.item_metadata.get(&instance.item) else {
-                return false;
-            };
-            metadata.use_spell_id != 0
-                && (metadata.name.to_ascii_lowercase().contains("soulstone")
-                    || crate::combat::spells::metadata(metadata.use_spell_id)
-                        .is_some_and(|spell| spell.name.to_ascii_lowercase().contains("soulstone")))
-        })
-        .min_by_key(|instance| (instance.backpack_slot, instance.guid))
-}
-
 fn shaman_weapon_imbue(
     snapshot: &Snapshot,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -1198,7 +1056,6 @@ fn spell_reagent_restock(
     now: Instant,
     nearby_vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
-    const SOUL_SHARD: u32 = 6_265;
     const SOLO_USES: u32 = 5;
     const GROUP_USES: u32 = 10;
 
@@ -4016,6 +3873,7 @@ mod tests {
                 false,
                 None,
                 Some(trainer),
+                true,
             )
         };
         assert_eq!(
@@ -4208,7 +4066,9 @@ mod tests {
         state.capabilities.class_id = Some(9);
         state.capabilities.specialization_tree = Some(0);
         state.capabilities.spells.extend([687, 688, 697]);
-        state.inventory.items.insert(6265, 1);
+        state.inventory.items.insert(SOUL_SHARD, 2);
+        state.inventory.totals_authoritative = true;
+        state.inventory.instances_authoritative = true;
         authoritative_caster(&mut state, EntityId(7));
         state.auras.by_entity.entry(EntityId(7)).or_default();
         state.pet.control_known = true;
@@ -5493,6 +5353,47 @@ mod tests {
     }
 
     #[test]
+    fn optional_warlock_stones_keep_the_observed_recovery_shard() {
+        let mut state = warlock_with_active_pet();
+        state.capabilities.spells.extend([6202, 20752]);
+        let now = Instant::now();
+        let no_retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next(&Snapshot::from_state(state), &no_retry, now, false)
+        };
+        let has_optional_creation = |decision| {
+            matches!(
+                decision,
+                MaintenanceDecision::Cast {
+                    spell: 6202 | 20752,
+                    ..
+                }
+            )
+        };
+
+        state.inventory.items.insert(SOUL_SHARD, 1);
+        assert!(!has_optional_creation(decide(&state)));
+        state.inventory.items.insert(SOUL_SHARD, 2);
+        state.inventory.totals_authoritative = false;
+        assert!(!has_optional_creation(decide(&state)));
+        state.inventory.totals_authoritative = true;
+        state.inventory.instances_authoritative = false;
+        assert!(!has_optional_creation(decide(&state)));
+        state.inventory.instances_authoritative = true;
+        assert!(has_optional_creation(decide(&state)));
+
+        state.pet.guid = None;
+        state.inventory.items.insert(SOUL_SHARD, 1);
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::SummonPet {
+                spell: 697,
+                player: EntityId(7)
+            }
+        );
+    }
+
+    #[test]
     fn warlock_creates_a_missing_healthstone_before_other_supplies() {
         let mut state = warlock_with_active_pet();
         state.capabilities.spells.insert(6202);
@@ -5529,6 +5430,7 @@ mod tests {
             }
         );
 
+        state.inventory.items.insert(SOUL_SHARD, 1);
         state.inventory.instances.insert(
             EntityId(81),
             wow_state::inventory::InventoryItemInstance {

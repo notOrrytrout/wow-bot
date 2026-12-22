@@ -25,10 +25,10 @@ pub fn target_position(state: &Snapshot, player: EntityId) -> Option<WorldPositi
         .filter_map(|id| {
             let member = state.state.entities.0.get(&id)?;
             let position = member.position?;
-            if member.is_dead() || member.hostile || position.map != from.map {
+            if member.is_dead() || member.hostile {
                 return None;
             }
-            let distance = Yards::between(from.point, position.point)?;
+            let distance = Yards::between_world(from, position)?;
             Some((id, distance.0, position))
         })
         .min_by(|(a, a_distance, _), (b, b_distance, _)| {
@@ -202,6 +202,22 @@ mod tests {
         assert_eq!(follow(&state), Some(position(1, 9.0, 0.0)));
         state.group.members.reverse();
         assert_eq!(follow(&state), Some(position(1, 9.0, 0.0)));
+    }
+
+    #[test]
+    fn follow_anchor_ignores_leader_without_valid_same_map_geometry() {
+        let mut state = observed_group_with_anchors();
+        for leader_position in [
+            Some(position(2, 0.0, 0.0)),
+            Some(position(1, f32::NAN, 0.0)),
+            None,
+        ] {
+            state.entities.0.get_mut(&EntityId(2)).unwrap().position = leader_position;
+            assert_eq!(
+                target_position(&Snapshot::from_state(&state), EntityId(1)),
+                Some(position(1, 9.0, 0.0))
+            );
+        }
     }
 
     #[test]

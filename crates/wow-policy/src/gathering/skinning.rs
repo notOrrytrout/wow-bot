@@ -1,5 +1,5 @@
 use super::resource::{has_observed_tool_category, safe_to_gather};
-use wow_domain::{EntityId, gathering::*};
+use wow_domain::{EntityId, distance::Yards, gathering::*};
 use wow_state::{Snapshot, entities::EntityKind};
 
 pub fn ready_skinning_spell(snapshot: &Snapshot, target: EntityId) -> Option<(u32, f32)> {
@@ -28,13 +28,12 @@ pub fn ready_skinning_spell(snapshot: &Snapshot, target: EntityId) -> Option<(u3
         || !state.professions.known
         || skill <= 0
         || skill < required_skill
-        || from.map != to.map
         || !has_observed_tool_category(snapshot, SKINNING_TOOL_CATEGORY)
         || !safe_to_gather(snapshot)
     {
         return None;
     }
-    let distance = wow_domain::distance::Yards::between(from.point, to.point)?.0;
+    let distance = Yards::between_world(from, to)?.0;
     let spell = SKINNING_SPELLS
         .iter()
         .copied()

@@ -1,6 +1,7 @@
 pub mod authority;
 pub mod consumables;
 pub mod crowd_control;
+mod druid;
 pub mod engagement;
 pub mod life_tap;
 pub mod mana_gem;

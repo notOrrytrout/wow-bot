@@ -163,6 +163,18 @@ impl ActionValidator {
             );
         }
 
+        if action.origin != PlanOrigin::Operator
+            && let GameplayCommand::MaintainBuff { spell, .. } = &action.command
+            && wow_policy::maintenance::warlock_stone_creation_allowed(snapshot, *spell)
+                == Some(false)
+        {
+            return reject(
+                "warlock_shard_reserve",
+                "optional Warlock stones require observed shards above the recovery reserve",
+                true,
+            );
+        }
+
         // This is a recovery policy constraint, not a ban on deliberate
         // operator use. Explicit item requests keep normal slot/GUID validation.
         if automated_mana_gem

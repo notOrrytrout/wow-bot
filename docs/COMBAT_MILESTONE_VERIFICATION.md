@@ -194,3 +194,25 @@ replacement. Vendor upgrades still have to meet their existing score
 and budget thresholds. The lane regression checks that the worker
 queues an actual equip action for a zero-score ring and doesn't
 repeat it once the physical copy is observed equipped.
+
+### Shared observation checks
+
+Group-follow anchors, grind targets, gathering nodes, corpses, fishing
+bobbers, and trade proximity use the same finite-distance and same-map
+check without changing their separate range limits. Gear selection and
+final equip checks reuse the base-backpack identity lookup used for
+items such as mana gems. Equipping also requires a confirmed destination
+and rejects a copy already observed on the character.
+
+Restoration Druid Rejuvenation only refreshes a known owned, nearly expired
+aura on an assigned tank under observed PvE pressure. Discipline emergency
+shielding reuses ordinary shielding's aura and retry checks, and does not
+preempt a legal urgent direct heal. Optional Warlock stone crafting checks
+the stock recovery reserve at selection and final validation. The action
+sender fences another optional spend until authoritative counts decrease
+or the proxy rejects that exact action. It does not fence demon summons or
+use of an existing Soulstone.
+
+The combined scoped offline domain, policy, engine, and CLI run passed
+728 tests with three existing ignores. The five previously sandbox-blocked
+socket fixtures were excluded. No game client or realm was started.

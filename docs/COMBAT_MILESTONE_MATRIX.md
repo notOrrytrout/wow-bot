@@ -290,3 +290,15 @@ and sufficient mana. All observed stock aspects are preserved, even if
 a different or higher rank is learned. The same gate is rechecked
 before dispatch, so a newly observed aspect isn't overwritten. There
 is no automatic active-aspect switching or mobility change.
+
+### Follow-up: Discipline and Restoration healing
+
+Discipline sheltering now distinguishes an emergency ally under a confirmed
+direct PvE threat from routine tank prevention. Candidate selection still
+requires the same readiness, full aura observation, safe geometry, and
+retry rules. Legal self-heals and critical direct heals take precedence.
+
+Restoration can refresh its own timed, near-expiry Rejuvenation on an
+assigned tank under observed PvE pressure, without preempting urgent
+casts. It does not infer forms or seed missing auras. Priest, Druid, and
+tank mitigation use the same tank-role name recognition.

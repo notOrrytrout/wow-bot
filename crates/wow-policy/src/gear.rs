@@ -149,10 +149,9 @@ pub fn backpack_equip_candidate(
     inventory: &InventoryState,
     instance: &InventoryItemInstance,
 ) -> bool {
-    inventory.instances_authoritative
-        && inventory.equipment_slots_authoritative
-        && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
-        && instance.count > 0
+    inventory.equipment_slots_authoritative
+        && crate::economy::inventory::observed_backpack_item(inventory, instance.guid)
+            == Some(instance)
         && !inventory
             .equipped_item_instances
             .values()
@@ -864,6 +863,40 @@ mod tests {
             .insert(100, weapon(13, 7, 40.0));
         state.inventory.equipped_items.insert(MAIN_HAND, 100);
         state
+    }
+
+    #[test]
+    fn equipping_uses_the_same_observed_backpack_identity_as_item_use() {
+        let item = InventoryItemInstance {
+            guid: EntityId(17),
+            item: 100,
+            backpack_slot: 24,
+            count: 1,
+        };
+        let mut inventory = InventoryState {
+            equipment_slots_authoritative: true,
+            instances_authoritative: true,
+            ..Default::default()
+        };
+        inventory.instances.insert(EntityId(18), item.clone());
+        assert!(!backpack_equip_candidate(&inventory, &item));
+
+        inventory.instances.insert(item.guid, item.clone());
+        assert!(backpack_equip_candidate(&inventory, &item));
+        let moved_item = InventoryItemInstance {
+            backpack_slot: 25,
+            ..item.clone()
+        };
+        assert!(!backpack_equip_candidate(&inventory, &moved_item));
+        inventory.equipped_item_instances.insert(
+            10,
+            wow_state::inventory::EquippedItemInstance {
+                item: item.item,
+                guid: item.guid,
+                ..Default::default()
+            },
+        );
+        assert!(!backpack_equip_candidate(&inventory, &item));
     }
 
     #[test]

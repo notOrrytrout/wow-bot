@@ -176,11 +176,28 @@
       "regression": "offline_pass"
     },
     {
+      "id": "priest-emergency-group-shield",
+      "area": "combat",
+      "name": "Discipline emergency ally shielding",
+      "stage": "offline_verified",
+      "scope": "A critically injured assigned ally under confirmed direct PvE threat can outrank routine tank shielding. A legal self-heal or urgent direct heal, existing shield, Weakened Soul, readiness, and retry evidence still take precedence.",
+      "evidence": [
+        "crates/wow-policy/src/combat/priest.rs",
+        "crates/wow-engine/src/lane/engine.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-discipline-and-restoration-healing"
+      ],
+      "next": "Verify real cast and aura outcomes on an approved disposable party fixture.",
+      "classes": [
+        5
+      ],
+      "regression": "offline_pass"
+    },
+    {
       "id": "priest-healer-shadow-priority",
       "area": "combat",
       "name": "Priest healer and Shadow decisions",
       "stage": "source_audited",
-      "scope": "General healing and damage choices exist; wider shield selection, healer fallback and Shadowform sequencing are not established.",
+      "scope": "The Discipline tank and emergency ally shields share verified guards. Broader healer fallback, Shadowform sequencing and other role choices remain open.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
@@ -338,7 +355,7 @@
       "area": "combat",
       "name": "Warlock combat Life Tap and shard economy",
       "stage": "source_audited",
-      "scope": "Out-of-combat Life Tap does not establish in-combat spend, Drain Soul experience eligibility or shard reserve policy.",
+      "scope": "Out-of-combat Life Tap and optional stone reserve rules are bounded. In-combat Life Tap, Drain Soul experience eligibility and shard acquisition remain open.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
@@ -349,11 +366,28 @@
       "regression": "needs_matched_evidence"
     },
     {
+      "id": "warlock-optional-stones-shard-reserve",
+      "area": "progression",
+      "name": "Warlock optional stone shard reserve",
+      "stage": "offline_verified",
+      "scope": "Optional Healthstone and Soulstone creation share a recovery-reserve check and cannot spend against the same old count. An observed decrease or explicit transport rejection releases the pending fence. No new shard acquisition logic.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/warlock_stones.rs",
+        "crates/wow-engine/src/lane/engine/warlock_stone_budget.rs",
+        "crates/wow-engine/src/action/validation.rs"
+      ],
+      "next": "Verify authoritative reagent totals and cast outcomes on an approved disposable character.",
+      "classes": [
+        9
+      ],
+      "regression": "offline_pass"
+    },
+    {
       "id": "druid-forms-roles",
       "area": "combat",
       "name": "Druid form, Feral role and HoT sequencing",
       "stage": "source_audited",
-      "scope": "Power-aware priorities and form-aware readiness exist; form transitions and role/HoT sequencing lack matched evidence.",
+      "scope": "Power-aware priorities and form-aware readiness exist, and one owned near-expiry Rejuvenation refresh is verified offline. General form transitions, Feral role support, HoT application, and other sequencing remain open.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
@@ -362,6 +396,23 @@
         11
       ],
       "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "druid-owned-rejuvenation-refresh",
+      "area": "combat",
+      "name": "Restoration refresh of owned Rejuvenation",
+      "stage": "offline_verified",
+      "scope": "Refreshes the Druid’s own timed, near-expiry Rejuvenation on the assigned tank of the observed encounter. Does not seed an absent aura, overwrite another caster, or outrank urgent heals and interrupts.",
+      "evidence": [
+        "crates/wow-policy/src/combat/druid.rs",
+        "crates/wow-policy/src/combat/selector.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-discipline-and-restoration-healing"
+      ],
+      "next": "Verify real HoT renewal and more healing sequences in an approved disposable fixture.",
+      "classes": [
+        11
+      ],
+      "regression": "offline_pass"
     },
     {
       "id": "talents-stock-builds",

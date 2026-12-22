@@ -88,8 +88,44 @@ pub fn ready_owned_bobber(entity: &EntityState, owner: EntityId, from: WorldPosi
     is_owned_bobber(entity, owner)
         && entity.interactable
         && entity.position.is_some_and(|position| {
-            position.map == from.map
-                && Yards::between(from.point, position.point)
-                    .is_some_and(|distance| distance.0 <= 30.0)
+            Yards::between_world(from, position).is_some_and(|distance| distance.0 <= 30.0)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wow_domain::Vec3;
+
+    #[test]
+    fn ready_bobber_requires_observed_owner_and_inclusive_same_map_range() {
+        let owner = EntityId(7);
+        let from = WorldPosition::default();
+        let at = |map, z| WorldPosition {
+            map,
+            point: Vec3::new(0.0, 0.0, z),
+            ..from
+        };
+        let mut bobber = EntityState {
+            id: EntityId(9),
+            entry: fishing::BOBBER_ENTRY,
+            kind: EntityKind::GameObject,
+            summoned_by: Some(owner),
+            interactable: true,
+            ..Default::default()
+        };
+        for (position, expected) in [
+            (Some(at(from.map, 30.0)), true),
+            (Some(at(from.map, 30.1)), false),
+            (Some(at(from.map + 1, 0.0)), false),
+            (Some(at(from.map, f32::NAN)), false),
+            (None, false),
+        ] {
+            bobber.position = position;
+            assert_eq!(ready_owned_bobber(&bobber, owner, from), expected);
+        }
+        bobber.position = Some(from);
+        bobber.summoned_by = None;
+        assert!(!ready_owned_bobber(&bobber, owner, from));
+    }
 }
