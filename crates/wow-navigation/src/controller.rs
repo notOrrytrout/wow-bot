@@ -1192,6 +1192,30 @@ mod tests {
     }
 
     #[test]
+    fn route_integrity_preserves_stair_switchbacks_and_floor_landings() {
+        // Synthetic staircase: two flights turn back above the lower landing.
+        // Its XY trace overlaps, but the actual 3D points do not.
+        let stairs = vec![
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.5),
+            Vec3::new(2., 0., 1.),
+            Vec3::new(2., 1., 1.),
+            Vec3::new(1., 1., 1.5),
+            Vec3::new(0., 1., 2.),
+            Vec3::new(0., 0., 2.),
+        ];
+        let plan = planned_route(1, stairs[6], stairs.clone(), vec![None; stairs.len()]).unwrap();
+        assert_eq!(plan.integrity_issue(), None);
+
+        // A true return to the same three-dimensional landing is still a loop.
+        let mut retraced = stairs;
+        retraced.push(retraced[0]);
+        let plan =
+            planned_route(1, retraced[0], retraced.clone(), vec![None; retraced.len()]).unwrap();
+        assert_eq!(plan.integrity_issue(), Some("route_revisits_point"));
+    }
+
+    #[test]
     fn accepted_route_can_run_out_of_steps_before_the_owned_destination() {
         let directory = std::env::temp_dir();
         let terrain = TerrainSampler::new(&directory).unwrap();
