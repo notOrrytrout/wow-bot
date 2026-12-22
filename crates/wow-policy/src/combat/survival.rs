@@ -220,6 +220,9 @@ pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
 /// First level gap that makes a healthy solo warrior retreat from one attacker.
 pub const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = 3;
 
+/// Critical-health retreat threshold for a solo warrior facing one attacker.
+const WARRIOR_LONE_ENEMY_CRITICAL_HEALTH: f32 = 0.10;
+
 pub fn assess(
     s: &Snapshot,
     is_recent_enemy: impl Fn(u32, Option<WorldPosition>) -> bool,
@@ -344,9 +347,14 @@ pub fn assess_toward(
         out.reason = "missing_position";
         return out;
     };
-    let lone_warrior_level_gap = if solo
-        && state.capabilities.class_id == Some(1)
-        && out.player == 1
+    let lone_warrior =
+        solo && state.capabilities.class_id == Some(1) && out.player == 1 && count == 1;
+    let critical_health = if lone_warrior {
+        hp <= WARRIOR_LONE_ENEMY_CRITICAL_HEALTH
+    } else {
+        hp < 0.25
+    };
+    let lone_warrior_level_gap = if lone_warrior
         && let [enemy] = out.attackers.as_slice()
         && enemy.position.is_some()
         && health.is_some_and(|hp| hp >= 0.75)
@@ -363,7 +371,7 @@ pub fn assess_toward(
         "post_resurrection"
     } else if count >= 5 {
         "outnumbered"
-    } else if hp < 0.25 {
+    } else if critical_health {
         "critical_health"
     } else if ranged && count >= 2 && out.ratio >= 0.7 {
         "solo_ranged_pack"
@@ -767,7 +775,7 @@ mod tests {
             .0
             .get_mut(&EntityId(1))
             .unwrap()
-            .health = Some((20, 100));
+            .health = Some((10, 100));
         assert_eq!(
             assess(&warrior, |_, _| false, false).reason,
             "critical_health"
@@ -778,6 +786,35 @@ mod tests {
             pack.state.entities.0.get_mut(&EntityId(id)).unwrap().level = Some(1);
         }
         assert_eq!(assess(&pack, |_, _| false, false).reason, "encounter_power");
+    }
+
+    #[test]
+    fn single_attacker_warrior_critical_health_boundary() {
+        for (class, enemies, hp, critical) in [
+            (1, 1, 9, true),
+            (1, 1, 10, true),
+            (1, 1, 11, false),
+            (1, 1, 24, false),
+            (1, 2, 24, true),
+            (9, 1, 24, true),
+            (9, 1, 25, false),
+        ] {
+            let mut snapshot = pack(enemies, 70);
+            snapshot.state.capabilities.class_id = Some(class);
+            snapshot
+                .state
+                .entities
+                .0
+                .get_mut(&EntityId(1))
+                .unwrap()
+                .health = Some((hp, 100));
+            let encounter = assess(&snapshot, |_, _| false, false);
+            assert_eq!(
+                encounter.reason == "critical_health",
+                critical,
+                "class {class}, attackers {enemies}, health {hp}%"
+            );
+        }
     }
 
     #[test]
