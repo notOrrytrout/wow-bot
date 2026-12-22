@@ -2,33 +2,44 @@
 //! PvE target. Attempted does not mean applied; only aura observations can
 //! establish that. Silence or leaving visibility never rearms an opener.
 use super::*;
-use wow_policy::combat::selector::DeathKnightDisease;
+use wow_policy::combat::{pestilence::RefreshWindow, selector::DeathKnightDisease};
 
 const MAX_TRACKED_TARGETS: usize = 4_096;
 
 #[derive(Default)]
+struct DiseaseAttempts {
+    openers: u8,
+    glyph_refresh: Option<RefreshWindow>,
+}
+
+#[derive(Default)]
 pub(super) struct DeathKnightOpeners {
-    attempted_by_target: BTreeMap<EntityId, u8>,
+    attempted_by_target: BTreeMap<EntityId, DiseaseAttempts>,
 }
 
 impl DeathKnightOpeners {
     pub(super) fn permits(&self, target: EntityId, disease: DeathKnightDisease) -> bool {
         match self.attempted_by_target.get(&target) {
-            Some(&mask) => mask & bit(disease) == 0,
+            Some(attempts) => attempts.openers & bit(disease) == 0,
             None => self.attempted_by_target.len() < MAX_TRACKED_TARGETS,
         }
     }
 
     pub(super) fn record_queued(&mut self, target: EntityId, disease: DeathKnightDisease) {
         if self.permits(target, disease) {
-            *self.attempted_by_target.entry(target).or_default() |= bit(disease);
+            self.attempted_by_target.entry(target).or_default().openers |= bit(disease);
         }
     }
 
-    fn can_record_all(&self, attempts: &[(EntityId, DeathKnightDisease)]) -> bool {
+    fn can_record_all(
+        &self,
+        refresh_source: Option<EntityId>,
+        attempts: &[(EntityId, DeathKnightDisease)],
+    ) -> bool {
         let new_targets = attempts
             .iter()
             .map(|(target, _)| *target)
+            .chain(refresh_source)
             .filter(|target| !self.attempted_by_target.contains_key(target))
             .collect::<BTreeSet<_>>();
         self.attempted_by_target.len() + new_targets.len() <= MAX_TRACKED_TARGETS
@@ -66,12 +77,16 @@ impl LaneEngine {
             snapshot,
             source,
             Millis::wall_clock_now(),
+            self.death_knight_openers
+                .attempted_by_target
+                .get(&source)
+                .and_then(|attempts| attempts.glyph_refresh),
             |target, disease| self.death_knight_openers.permits(target, disease),
         )?;
-        if !self
-            .death_knight_openers
-            .can_record_all(&plan.possible_applications)
-        {
+        if !self.death_knight_openers.can_record_all(
+            plan.primary_refresh.map(|_| source),
+            &plan.possible_applications,
+        ) {
             return None;
         }
         let command = GameplayCommand::Cast {
@@ -105,6 +120,13 @@ impl LaneEngine {
             } else {
                 self.pending_quest_action = Some(self.combat_pending(source, cycle));
             }
+            if let Some(window) = plan.primary_refresh {
+                self.death_knight_openers
+                    .attempted_by_target
+                    .entry(source)
+                    .or_default()
+                    .glyph_refresh = Some(window);
+            }
             let exposure_count = plan.possible_applications.len();
             for (recipient, disease) in plan.possible_applications {
                 self.death_knight_openers.record_queued(recipient, disease);
@@ -120,7 +142,7 @@ impl LaneEngine {
             self.diagnostic(
                 DiagnosticStream::Transition,
                 "death_knight_pestilence_queued",
-                serde_json::json!({"spell":PESTILENCE, "source":source, "possible_disease_applications":exposure_count}),
+                serde_json::json!({"spell":PESTILENCE, "source":source, "possible_disease_applications":exposure_count, "primary_glyph_refresh_intended":plan.primary_refresh.is_some()}),
             );
         }
         Some(running)
@@ -266,6 +288,66 @@ mod tests {
             );
             assert!(engine.pending_movement.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn glyphed_pestilence_refreshes_primary_once_without_renewed_evidence() {
+        use wow_policy::combat::pestilence::PESTILENCE;
+        let (mut state, player, source) = death_knight_quest_fixture();
+        state.capabilities.spells.insert(PESTILENCE);
+        state.capabilities.active_glyph_properties = Some(vec![772]);
+        let now = Millis::wall_clock_now().0;
+        let auras: Vec<_> = [55095, 55078]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, spell)| wow_state::auras::AuraInstance {
+                slot: slot as u8,
+                spell,
+                positive: Some(false),
+                caster: Some(player),
+                max_duration_ms: Some(15_000),
+                remaining_ms: Some(3_000),
+                observed_at_ms: Some(now),
+            })
+            .collect();
+        wow_state::reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity: source,
+                auras: auras.clone(),
+            },
+        );
+        let (mut engine, mut proxy) =
+            super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("glyphed primary refresh")
+        else {
+            panic!("expected typed Pestilence cast");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::Cast {
+                spell: PESTILENCE,
+                target: Some(source)
+            }
+        );
+        let observed: Vec<_> = engine.state.authoritative.auras.by_entity[&source]
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(observed, auras, "sending never fabricates refreshed timers");
+        engine.last_survival_action = None;
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {
+            panic!("expected combat to continue");
+        };
+        assert!(!matches!(
+            next.command(),
+            GameplayCommand::Cast {
+                spell: PESTILENCE,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

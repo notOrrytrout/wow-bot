@@ -127,7 +127,7 @@ evidence or behavior tests before claiming parity:
 - **Paladin and Priest:** seal/blessing choice, wider shield roles, and heal fallback parity.
 - **Mage and Druid:** Evocation/channel cancellation and form/HoT sequencing.
 - **Shaman:** offensive totems, group coverage and replacement of still-active totems.
-- **Death Knight:** proc state, glyph-specific refresh, and full disease-dependent ordering.
+- **Death Knight:** wider proc state, full disease-dependent ordering, and tank behavior; narrow Glyph of Disease refresh is covered below.
 
 Verified source support for shared interrupts, heals, owned DoTs,
 resources, forms, reagents, runes and all ten class priority sets is not
@@ -260,3 +260,33 @@ and self-cast readiness checks. Shield Wall requires observed Defensive
 Stance and an equipped shield; Divine Protection retains its Paladin aura
 exclusions. Urgent healing and interrupts retain precedence. This does not
 authorize Charge, Intercept, Warbringer, or automatic stance changes.
+
+### Follow-up: Frost Ice Barrier
+
+Frost Mage Ice Barrier shares the direct PvE pressure, observed aura
+snapshot, and cast-readiness gates used by tank mitigation. At 50%
+health or lower, a Frost Mage can use the highest trained rank on
+itself when a nearby NPC is directly engaged with it. An observed Ice
+Barrier of any rank, Mana Shield, or Ice Block suppresses the choice.
+Tank cooldowns retain their own roles and health thresholds. This
+does not change Evocation, channel cancellation or Ice Block casting.
+
+### Follow-up: Glyph of Disease
+
+A Death Knight with the stock Glyph of Disease observed on the active
+talent tab can use Pestilence to refresh a primary target's two owned,
+live diseases when both are soon due. A second target is not required
+for this narrow case, but the same conservative area scan remains
+mandatory. Unknown ownership, duration, or glyph information doesn't
+enable the refresh. A queued request doesn't update either aura; another
+attempt waits until both authoritative projected expiry times advance
+materially. Ordinary disease applications remain the fallback.
+
+### Follow-up: Hunter aspect maintenance
+
+The existing Hawk/Dragonhawk family fills a confirmed empty aspect slot
+only for a stationary, out-of-combat Hunter with a known ranged weapon
+and sufficient mana. All observed stock aspects are preserved, even if
+a different or higher rank is learned. The same gate is rechecked
+before dispatch, so a newly observed aspect isn't overwritten. There
+is no automatic active-aspect switching or mobility change.

@@ -695,6 +695,19 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::MaintainBuff { spell, target } => {
+            if wow_policy::maintenance::hunter_ranged_aspect_maintenance_ready(
+                snapshot,
+                *target,
+                *spell,
+                Millis::wall_clock_now().0,
+            ) == Some(false)
+            {
+                return Err(reject(
+                    "hunter_aspect_not_needed",
+                    "Automatic Hawk or Dragonhawk requires a ready cast and confirmed empty aspect slot",
+                    true,
+                ));
+            }
             if wow_policy::maintenance::is_hunter_pet_recovery_spell(*spell)
                 && wow_policy::maintenance::ready_hunter_pet_recovery(
                     snapshot,
@@ -2019,6 +2032,79 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot::from_state(&in_world_state())
+    }
+
+    #[test]
+    fn hunter_default_aspect_rechecks_aura_state_before_dispatch() {
+        use wow_state::{
+            ProtocolObservation, auras::AuraInstance, inventory::ItemTemplateMetadata, reduce,
+        };
+        let mut state = in_world_state();
+        let hunter = EntityId(7);
+        state.session.character_guid = Some(hunter.0);
+        state.position.player = Some(Default::default());
+        state.capabilities.class_id = Some(3);
+        state.capabilities.spells.insert(61_847);
+        state.entities.0.insert(
+            hunter,
+            EntityState {
+                id: hunter,
+                kind: EntityKind::Player,
+                level: Some(80),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                health: Some((100, 100)),
+                power_type: Some(0),
+                power: Some((1_000, 1_000)),
+                base_mana: Some(1_000),
+                power_cost_modifiers: Some([0; 7]),
+                power_cost_multipliers: Some([0.0; 7]),
+                shapeshift_form: Some(0),
+                ..Default::default()
+            },
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(17, 101);
+        state.inventory.item_metadata.insert(
+            101,
+            ItemTemplateMetadata {
+                item_class: 2,
+                subclass: 2,
+                delay_ms: 2000,
+                ..Default::default()
+            },
+        );
+        state.auras.by_entity.entry(hunter).or_default();
+        state
+            .auras
+            .full_snapshot_revision
+            .insert(hunter, state.revision);
+        let command = GameplayCommand::MaintainBuff {
+            spell: 61_847,
+            target: hunter,
+        };
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_ok());
+
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSlot {
+                entity: hunter,
+                slot: 0,
+                aura: Some(AuraInstance {
+                    slot: 0,
+                    spell: 34_074, // Aspect of the Viper selected after the proposal.
+                    positive: Some(true),
+                    caster: Some(hunter),
+                    max_duration_ms: None,
+                    remaining_ms: None,
+                    observed_at_ms: None,
+                }),
+            },
+        );
+        let rejected = validate_command(&Snapshot::from_state(&state), &command)
+            .expect_err("maintenance must not replace an existing aspect");
+        assert!(matches!(rejected, ValidationOutcome::Rejected(failure)
+            if failure.code == "hunter_aspect_not_needed"));
     }
 
     #[test]

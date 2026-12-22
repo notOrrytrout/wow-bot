@@ -33,7 +33,6 @@ fn ready_mage(snapshot: &Snapshot, player: EntityId, now_ms: u64) -> Option<u32>
         || state.session.character_guid != Some(player.0)
         || state.session.world_entry_revision.is_none()
         || state.capabilities.class_id != Some(8)
-        || !state.inventory.instances_authoritative
         || state.desync.suspect
         || !crate::safety::player_can_do_stationary_work(snapshot)
         || state.active_cast_at(player, now_ms).is_some()
@@ -87,10 +86,7 @@ fn ready_mage(snapshot: &Snapshot, player: EntityId, now_ms: u64) -> Option<u32>
 fn use_spell(snapshot: &Snapshot, instance: &InventoryItemInstance, level: u32) -> Option<u32> {
     let &(_, spell, required_level) = GEMS.iter().find(|gem| gem.0 == instance.item)?;
     let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
-    (instance.guid.0 != 0
-        && instance.count > 0
-        && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
-        && metadata.use_spell_id == spell
+    (metadata.use_spell_id == spell
         && metadata.required_level == required_level
         && level >= required_level
         && (metadata.allowable_class == 0 || metadata.allowable_class & (1 << 7) != 0))
@@ -99,15 +95,8 @@ fn use_spell(snapshot: &Snapshot, instance: &InventoryItemInstance, level: u32) 
 
 pub fn select(snapshot: &Snapshot, player: EntityId, now_ms: u64) -> Option<CombatItemUse> {
     let level = ready_mage(snapshot, player, now_ms)?;
-    snapshot
-        .state
-        .inventory
-        .instances
-        .iter()
-        .filter_map(|(guid, instance)| {
-            if *guid != instance.guid {
-                return None;
-            }
+    crate::economy::inventory::observed_backpack_items(&snapshot.state.inventory)
+        .filter_map(|instance| {
             Some(CombatItemUse {
                 item: instance.item,
                 instance: instance.clone(),
@@ -139,14 +128,9 @@ pub fn validates(
     let Some(level) = ready_mage(snapshot, player, now_ms) else {
         return false;
     };
-    snapshot
-        .state
-        .inventory
-        .instances
-        .get(&item_guid)
+    crate::economy::inventory::observed_backpack_item(&snapshot.state.inventory, item_guid)
         .is_some_and(|instance| {
-            instance.guid == item_guid
-                && instance.item == item
+            instance.item == item
                 && instance.backpack_slot == backpack_slot
                 && use_spell(snapshot, instance, level) == Some(spell)
         })

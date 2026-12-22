@@ -14,15 +14,6 @@ struct Catalog {
     policies: Vec<BuffFamilyPolicy>,
 }
 #[derive(Clone, Debug, Deserialize)]
-struct GlyphCatalog {
-    glyphs: Vec<GlyphDefinition>,
-}
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct GlyphDefinition {
-    property_id: u16,
-    spell_id: u32,
-}
-#[derive(Clone, Debug, Deserialize)]
 pub struct BuffFamilyPolicy {
     pub class_id: u8,
     pub family: String,
@@ -38,7 +29,6 @@ pub struct RankedSpell {
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
-static GLYPHS: OnceLock<BTreeMap<u16, u32>> = OnceLock::new();
 pub const REPAIR_DURABILITY_THRESHOLD_PERCENT: u8 = 25;
 pub const QUEST_OFFER_PRIORITY_RADIUS_YARDS: f32 = 40.0;
 const ETERNAL_WATER_GLYPH_SPELL: u32 = 70_937;
@@ -69,7 +59,6 @@ pub struct PlayerRecoveryItem {
 pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecoveryItem> {
     let player = EntityId(snapshot.state.session.character_guid?);
     if !snapshot.state.session.in_world
-        || !snapshot.state.inventory.instances_authoritative
         || !snapshot.state.auras.by_entity.contains_key(&player)
         || !crate::safety::player_can_do_stationary_work(snapshot)
     {
@@ -95,15 +84,7 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
     }
     let class_id = snapshot.state.capabilities.class_id?;
     let level = player_entity.level?;
-    snapshot
-        .state
-        .inventory
-        .instances
-        .values()
-        .filter(|instance| {
-            crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
-                && instance.count > 0
-        })
+    crate::economy::inventory::observed_backpack_items(&snapshot.state.inventory)
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
             if !recovery_supply_item_is_eligible(metadata, class_id, level) {
@@ -166,19 +147,6 @@ fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| {
         serde_json::from_str(include_str!("../../data/buff-families.json"))
             .expect("embedded buff catalog must parse")
-    })
-}
-
-fn glyph_catalog() -> &'static BTreeMap<u16, u32> {
-    GLYPHS.get_or_init(|| {
-        let catalog: GlyphCatalog =
-            serde_json::from_str(include_str!("../../data/glyph-properties.json"))
-                .expect("embedded glyph catalog must parse");
-        catalog
-            .glyphs
-            .into_iter()
-            .map(|glyph| (glyph.property_id, glyph.spell_id))
-            .collect()
     })
 }
 
@@ -442,6 +410,11 @@ pub fn decide_next_with_nearby_services(
         .iter()
         .filter(|policy| policy.class_id == class_id)
     {
+        if family.family == HUNTER_RANGED_ASPECT_FAMILY
+            && !hunter_ranged_aspect_can_fill_empty_slot(snapshot, player)
+        {
+            continue;
+        }
         let Some(desired) = highest_known(snapshot, family) else {
             continue;
         };
@@ -1361,6 +1334,22 @@ fn poison_count(snapshot: &Snapshot, family: &str) -> u32 {
         .fold(0_u32, u32::saturating_add)
 }
 
+const RANGED_EQUIPMENT_SLOT: u8 = 17;
+
+fn equipped_ranged_template(
+    snapshot: &Snapshot,
+) -> Option<&wow_state::inventory::ItemTemplateMetadata> {
+    let inventory = &snapshot.state.inventory;
+    if !inventory.equipment_slots_authoritative {
+        return None;
+    }
+    let item = inventory
+        .equipped_items
+        .get(&RANGED_EQUIPMENT_SLOT)
+        .filter(|item| **item != 0)?;
+    inventory.item_metadata.get(item)
+}
+
 fn ranged_ammo_maintenance(
     snapshot: &Snapshot,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -1368,13 +1357,11 @@ fn ranged_ammo_maintenance(
     nearby_vendor: Option<EntityId>,
     player: EntityId,
 ) -> Option<MaintenanceDecision> {
-    const RANGED_SLOT: u8 = 17;
-
     let inventory = &snapshot.state.inventory;
     if !inventory.equipment_slots_authoritative || !inventory.instances_authoritative {
         return None;
     }
-    let ranged_item = *inventory.equipped_items.get(&RANGED_SLOT)?;
+    let ranged_item = *inventory.equipped_items.get(&RANGED_EQUIPMENT_SLOT)?;
     if ranged_item == 0 {
         return None;
     }
@@ -1496,18 +1483,7 @@ fn ranged_ammo_target_counts(delay_ms: u32) -> Option<(u32, u32)> {
 /// the currently equipped ranged weapon.
 pub fn ranged_ammo_item_is_compatible(snapshot: &Snapshot, item: u32) -> bool {
     let inventory = &snapshot.state.inventory;
-    if !inventory.equipment_slots_authoritative {
-        return false;
-    }
-    let Some(ranged_item) = inventory
-        .equipped_items
-        .get(&17)
-        .copied()
-        .filter(|item| *item != 0)
-    else {
-        return false;
-    };
-    let Some(ranged) = inventory.item_metadata.get(&ranged_item) else {
+    let Some(ranged) = equipped_ranged_template(snapshot) else {
         return false;
     };
     let Some(metadata) = inventory.item_metadata.get(&item) else {
@@ -2355,7 +2331,7 @@ fn mage_water_elemental_care(
             .capabilities
             .spells
             .contains(&MAGE_WATER_ELEMENTAL_SPELL)
-        || !active_glyph_spell_ids(snapshot)?.contains(&ETERNAL_WATER_GLYPH_SPELL)
+        || !crate::glyphs::has_active_spell(snapshot, ETERNAL_WATER_GLYPH_SPELL)?
     {
         return None;
     }
@@ -2366,17 +2342,6 @@ fn mage_water_elemental_care(
         retry_after,
         now,
     )
-}
-
-fn active_glyph_spell_ids(snapshot: &Snapshot) -> Option<Vec<u32>> {
-    snapshot
-        .state
-        .capabilities
-        .active_glyph_properties
-        .as_ref()?
-        .iter()
-        .map(|property| glyph_catalog().get(property).copied())
-        .collect()
 }
 
 fn persistent_pet_summon(
@@ -2442,6 +2407,94 @@ pub fn battle_stance_missing(snapshot: &Snapshot, player: EntityId) -> bool {
                 && entity.in_combat() == Some(false)
                 && entity.health.is_some_and(|(current, _)| current > 0)
         })
+}
+
+/// Stock SpellInfo::GetSpellSpecific classifies these Hunter family bits as
+/// mutually exclusive aspects. Use that classification, not aura names or
+/// the current spellbook, so manually selected aspects are always preserved.
+fn is_hunter_aspect(spell: u32) -> bool {
+    const HUNTER_SPELL_FAMILY: u32 = 9;
+    const ASPECT_FLAGS: [u32; 3] = [0x0038_0000, 0x0044_0000, 0x0000_1010];
+    crate::combat::spells::metadata(spell).is_some_and(|spell| {
+        spell.spell_family == HUNTER_SPELL_FAMILY
+            && spell
+                .family_flags
+                .into_iter()
+                .zip(ASPECT_FLAGS)
+                .any(|(flags, mask)| flags & mask != 0)
+    })
+}
+
+const HUNTER_RANGED_ASPECT_FAMILY: &str = "aspect_of_the_hawk";
+
+/// Fill a confirmed missing aspect for a ranged Hunter; never upgrade,
+/// replace, or cycle an active aspect. Out-of-combat maintenance only.
+fn hunter_ranged_aspect_can_fill_empty_slot(snapshot: &Snapshot, player: EntityId) -> bool {
+    let state = &snapshot.state;
+    if !state.session.in_world
+        || state.session.character_guid != Some(player.0)
+        || state.capabilities.class_id != Some(3)
+        || state.desync.suspect
+        || !crate::safety::player_can_do_stationary_work(snapshot)
+        || !state.auras.full_snapshot_revision.contains_key(&player)
+        || state
+            .auras
+            .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
+    {
+        return false;
+    }
+    let Some(unit) = state.entities.0.get(&player) else {
+        return false;
+    };
+    let mana_sufficient = unit.power_type == Some(0)
+        && unit.power.is_some_and(|(mana, max)| {
+            mana <= max
+                && whole_percent(mana, max)
+                    .is_some_and(|pct| pct > u64::from(PLAYER_RECOVERY_MANA_TRIGGER_PERCENT))
+        });
+    if unit.in_combat() != Some(false)
+        || unit.mounted() != Some(false)
+        || !unit
+            .health
+            .is_some_and(|(health, max)| 0 < health && health <= max)
+        || !mana_sufficient
+        || !state
+            .auras
+            .by_entity
+            .get(&player)
+            .is_some_and(|auras| auras.values().all(|aura| !is_hunter_aspect(aura.spell)))
+        || !crate::combat::engagement::attackers(snapshot).is_empty()
+    {
+        return false;
+    }
+    equipped_ranged_template(snapshot).is_some_and(|weapon| {
+        // Bows, guns, and crossbows are the stock Hunter ranged weapon subclasses.
+        weapon.item_class == 2 && matches!(weapon.subclass, 2 | 3 | 18) && weapon.delay_ms > 0
+    })
+}
+
+/// Recheck an automatic Hawk/Dragonhawk request against the current state.
+/// None leaves maintenance of every unrelated spell on its existing path.
+pub fn hunter_ranged_aspect_maintenance_ready(
+    snapshot: &Snapshot,
+    player: EntityId,
+    spell: u32,
+    now_ms: u64,
+) -> Option<bool> {
+    let is_default_aspect = catalog().policies.iter().any(|family| {
+        family.family == HUNTER_RANGED_ASPECT_FAMILY
+            && family.spells.iter().any(|rank| rank.spell == spell)
+    });
+    is_default_aspect.then(|| {
+        hunter_ranged_aspect_can_fill_empty_slot(snapshot, player)
+            && crate::combat::readiness::check_spell_readiness(
+                snapshot,
+                spell,
+                Some(player),
+                now_ms,
+            )
+            .is_ok()
+    })
 }
 
 fn cast_decision(
@@ -2816,6 +2869,144 @@ mod tests {
             }],
         });
         (state, vendor)
+    }
+
+    fn hunter_aspect_state() -> AuthoritativeState {
+        let (mut state, _) = ranged_ammo_state(0);
+        let player = EntityId(7);
+        authoritative_caster(&mut state, player);
+        let entity = state.entities.0.get_mut(&player).unwrap();
+        entity.unit_flags = Some(0);
+        entity.mount_display_id = Some(0);
+        entity.level = Some(80);
+        state
+            .inventory
+            .item_metadata
+            .get_mut(&10_001)
+            .unwrap()
+            .subclass = 2; // Bow
+        state
+            .capabilities
+            .spells
+            .extend([13_165, 27_044, 61_846, 61_847]);
+        state
+    }
+
+    fn observe_hunter_aspect(state: &mut AuthoritativeState, spell: Option<u32>) {
+        wow_state::reducer::reduce(
+            state,
+            wow_state::observation::ProtocolObservation::AuraSnapshot {
+                entity: EntityId(7),
+                auras: spell
+                    .map(|spell| AuraInstance {
+                        slot: 0,
+                        spell,
+                        positive: Some(true),
+                        caster: None,
+                        max_duration_ms: None,
+                        remaining_ms: None,
+                        observed_at_ms: None,
+                    })
+                    .into_iter()
+                    .collect(),
+            },
+        );
+    }
+
+    #[test]
+    fn hunter_aspect_fills_only_an_observed_empty_slot_with_the_best_known_ranged_rank() {
+        let mut state = hunter_aspect_state();
+        let player = EntityId(7);
+        let now = Instant::now();
+        let select = |state: &AuthoritativeState, retry| {
+            decide_next(&Snapshot::from_state(state), retry, now, false)
+        };
+        let expected = |spell| MaintenanceDecision::Cast {
+            family: HUNTER_RANGED_ASPECT_FAMILY.into(),
+            spell,
+            target: player,
+        };
+        let no_retry = BTreeMap::new();
+        state.auras.by_entity.entry(player).or_default(); // partial is not authoritative
+        assert_ne!(select(&state, &no_retry), expected(61_847));
+        observe_hunter_aspect(&mut state, None);
+        assert_eq!(select(&state, &no_retry), expected(61_847));
+        let retry = BTreeMap::from([((61_847, player), now + Duration::from_secs(3))]);
+        assert_eq!(select(&state, &retry), MaintenanceDecision::Satisfied);
+        state.capabilities.spell_cooldowns.insert(61_847, u64::MAX);
+        assert_eq!(
+            select(&state, &no_retry),
+            MaintenanceDecision::Deferred {
+                family: HUNTER_RANGED_ASPECT_FAMILY.into(),
+                reason: "spell_cooldown",
+            }
+        );
+        state.capabilities.spell_cooldowns.clear();
+        state.capabilities.spells.remove(&61_847);
+        assert_eq!(select(&state, &no_retry), expected(61_846));
+        state.capabilities.spells.remove(&61_846);
+        state.capabilities.spells.insert(61_848); // unranked spell not a stock aspect
+        assert_eq!(select(&state, &no_retry), expected(27_044));
+
+        // Do not replace lower-ranked or manually selected utility aspects,
+        // whether or not the spell is part of the current spellbook.
+        for active in [
+            13_165, 61_846, 34_074, 13_163, 13_161, 5_118, 13_159, 49_071,
+        ] {
+            observe_hunter_aspect(&mut state, Some(active));
+            assert_eq!(select(&state, &no_retry), MaintenanceDecision::Satisfied);
+        }
+    }
+
+    #[test]
+    fn hunter_aspect_requires_stationary_ranged_role_and_healthy_mana_evidence() {
+        let mut baseline = hunter_aspect_state();
+        let player = EntityId(7);
+        observe_hunter_aspect(&mut baseline, None);
+        let candidate = |state: &AuthoritativeState| {
+            hunter_ranged_aspect_can_fill_empty_slot(&Snapshot::from_state(state), player)
+        };
+        assert!(candidate(&baseline));
+        for power in [
+            None,
+            Some((3_500, 10_000)),
+            Some((1, 0)),
+            Some((10_001, 10_000)),
+        ] {
+            let mut changed = baseline.clone();
+            changed.entities.0.get_mut(&player).unwrap().power = power;
+            assert!(!candidate(&changed));
+        }
+        for flags in [None, Some(0x0008_0000)] {
+            let mut changed = baseline.clone();
+            changed.entities.0.get_mut(&player).unwrap().unit_flags = flags;
+            assert!(!candidate(&changed));
+        }
+        let mut changed = baseline.clone();
+        changed.position.moving = true;
+        assert!(!candidate(&changed));
+        let mut changed = baseline.clone();
+        changed
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .mount_display_id = Some(101);
+        assert!(!candidate(&changed));
+        let mut changed = baseline.clone();
+        changed.inventory.equipment_slots_authoritative = false;
+        assert!(!candidate(&changed));
+        let mut changed = baseline.clone();
+        changed
+            .inventory
+            .item_metadata
+            .get_mut(&10_001)
+            .unwrap()
+            .subclass = 19; // Wand
+        assert!(!candidate(&changed));
+        let mut changed = baseline.clone();
+        changed.capabilities.class_id = Some(1);
+        assert!(!candidate(&changed));
     }
 
     #[test]

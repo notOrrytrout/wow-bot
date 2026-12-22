@@ -16,6 +16,12 @@ use super::{
 };
 
 pub const PESTILENCE: u32 = 50842;
+const GLYPH_OF_DISEASE_SPELL: u32 = 63_334;
+const MIN_SPREAD_DURATION_MS: u32 = 3_000;
+const MIN_REFRESH_DURATION_MS: u32 = 1_200;
+const MAX_REFRESH_DURATION_MS: u32 = 6_000;
+const URGENT_REFRESH_DURATION_MS: u32 = 3_500;
+const MIN_RENEWAL_ADVANCE_MS: u64 = 1_000;
 const BASE_RADIUS_YARDS: f32 = 10.;
 const MAX_STOCK_RADIUS_YARDS: f32 = 15.; // 10 + Glyph of Pestilence (59309)
 const POSITION_PAD_YARDS: f32 = 2.;
@@ -27,8 +33,22 @@ const UNSAFE_FLAGS: u32 =
 const CAST_CONTROL_FLAGS: u32 = 0x2000 | 0x2_0000 | 0x4_0000 | 0x40_0000 | 0x80_0000;
 const ROOTED_MOVEMENT: u32 = 0x0000_0800;
 
+/// Projected expiry of both live source diseases, not proof of a cast.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefreshWindow([u64; 2]);
+
+impl RefreshWindow {
+    fn follows(self, previous: Self) -> bool {
+        self.0
+            .into_iter()
+            .zip(previous.0)
+            .all(|(current, old)| current >= old.saturating_add(MIN_RENEWAL_ADVANCE_MS))
+    }
+}
+
 #[derive(Debug)]
-pub struct SpreadPlan {
+pub struct PestilencePlan {
+    pub primary_refresh: Option<RefreshWindow>,
     /// Recipients that could receive the cast, even at the outer edge of
     /// its footprint. Block another initial attempt for those disease pairs.
     pub possible_applications: Vec<(EntityId, DeathKnightDisease)>,
@@ -38,8 +58,9 @@ pub fn plan_pestilence(
     snapshot: &Snapshot,
     source: EntityId,
     now: Millis,
+    previous_refresh: Option<RefreshWindow>,
     mut can_attempt: impl FnMut(EntityId, DeathKnightDisease) -> bool,
-) -> Option<SpreadPlan> {
+) -> Option<PestilencePlan> {
     let state = &snapshot.state;
     if !death_knight_disease_target(snapshot, source)
         || !crate::safety::player_can_do_stationary_work(snapshot)
@@ -67,11 +88,21 @@ pub fn plan_pestilence(
     {
         return None;
     }
+    let live = DeathKnightDisease::BOTH
+        .map(|disease| owned_disease_remaining(snapshot, source, disease.aura(), now.0));
+    let primary_refresh = primary_refresh_window(snapshot, live, now, previous_refresh);
+    let minimum = if primary_refresh.is_some() {
+        MIN_REFRESH_DURATION_MS
+    } else {
+        MIN_SPREAD_DURATION_MS
+    };
     let diseases: Vec<_> = DeathKnightDisease::BOTH
         .into_iter()
-        .filter(|disease| {
-            owned_disease_remaining(snapshot, source, disease.aura(), now.0)
-                .is_some_and(|remaining| remaining >= 3_000)
+        .zip(live)
+        .filter_map(|(disease, remaining)| {
+            remaining
+                .filter(|ms| *ms >= minimum)
+                .map(|ms| (disease, ms))
         })
         .collect();
     if diseases.is_empty() {
@@ -119,19 +150,47 @@ pub fn plan_pestilence(
         {
             return None;
         }
-        for &disease in &diseases {
+        for &(disease, remaining) in &diseases {
             if !can_attempt(id, disease) || has_usable_disease(snapshot, id, player, disease, now) {
                 continue;
             }
             possible_applications.push((id, disease));
             // Demand a beneficiary inside the base radius; don't rely on
             // a glyph, an extended hitbox, or the padding to reach it.
-            has_inner_recipient |= distance <= BASE_RADIUS_YARDS;
+            has_inner_recipient |=
+                distance <= BASE_RADIUS_YARDS && remaining >= MIN_SPREAD_DURATION_MS;
         }
     }
-    has_inner_recipient.then_some(SpreadPlan {
+    (has_inner_recipient || primary_refresh.is_some()).then_some(PestilencePlan {
+        primary_refresh,
         possible_applications,
     })
+}
+
+fn primary_refresh_window(
+    snapshot: &Snapshot,
+    live: [Option<u32>; 2],
+    now: Millis,
+    previous: Option<RefreshWindow>,
+) -> Option<RefreshWindow> {
+    let [Some(frost), Some(blood)] = live else {
+        return None;
+    };
+    let timers = [frost, blood];
+    // Only replace two soon-needed applications; one healthy or expired
+    // disease leaves the existing single-target disease logic in charge.
+    if !timers
+        .into_iter()
+        .all(|duration| (MIN_REFRESH_DURATION_MS..=MAX_REFRESH_DURATION_MS).contains(&duration))
+        || frost.min(blood) > URGENT_REFRESH_DURATION_MS
+        || crate::glyphs::has_active_spell(snapshot, GLYPH_OF_DISEASE_SPELL) != Some(true)
+    {
+        return None;
+    }
+    let window = RefreshWindow(timers.map(|duration| now.0.saturating_add(u64::from(duration))));
+    previous
+        .is_none_or(|previous| window.follows(previous))
+        .then_some(window)
 }
 
 fn safe_engaged_npc(
@@ -263,10 +322,11 @@ mod tests {
         caster: EntityId,
         remaining: u32,
     ) {
+        let slot = u8::from(spell == 55078);
         state.auras.by_entity.entry(id).or_default().insert(
-            0,
+            slot,
             AuraInstance {
-                slot: 0,
+                slot,
                 spell,
                 positive: Some(false),
                 caster: Some(caster),
@@ -277,10 +337,14 @@ mod tests {
         );
     }
 
-    fn plan(state: &AuthoritativeState) -> Option<SpreadPlan> {
-        plan_pestilence(&Snapshot::from_state(state), SOURCE, Millis(100), |_, _| {
-            true
-        })
+    fn plan(state: &AuthoritativeState) -> Option<PestilencePlan> {
+        plan_pestilence(
+            &Snapshot::from_state(state),
+            SOURCE,
+            Millis(100),
+            None,
+            |_, _| true,
+        )
     }
 
     #[test]
@@ -363,6 +427,95 @@ mod tests {
         );
     }
 
+    fn glyph_refresh_fixture() -> AuthoritativeState {
+        let mut state = encounter();
+        state.entities.0.remove(&ADD);
+        state.capabilities.active_glyph_properties = Some(vec![772]);
+        sample(&mut state, SOURCE, 55095, PLAYER, 2_500);
+        sample(&mut state, SOURCE, 55078, PLAYER, 4_500);
+        state
+    }
+
+    #[test]
+    fn glyph_refresh_requires_both_owned_diseases_and_identified_active_glyph() {
+        let mut state = glyph_refresh_fixture();
+        let refresh = plan(&state).expect("safe primary refresh");
+        assert!(refresh.primary_refresh.is_some());
+        assert!(refresh.possible_applications.is_empty());
+
+        state.capabilities.active_glyph_properties = Some(vec![772, u16::MAX]);
+        assert!(
+            plan(&state).is_none(),
+            "unknown glyph information fails closed"
+        );
+        state.capabilities.active_glyph_properties = Some(vec![63334]);
+        assert!(
+            plan(&state).is_none(),
+            "a spell id is not its GlyphProperties id"
+        );
+        state.capabilities.active_glyph_properties = Some(vec![772]);
+        state
+            .auras
+            .by_entity
+            .get_mut(&SOURCE)
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .caster = Some(BYSTANDER);
+        assert!(
+            plan(&state).is_none(),
+            "do not refresh another caster's disease"
+        );
+        sample(&mut state, SOURCE, 55078, PLAYER, 300);
+        assert!(
+            plan(&state).is_none(),
+            "do not rely on a disease about to expire"
+        );
+        sample(&mut state, SOURCE, 55078, PLAYER, 4500);
+        state.entities.0.insert(
+            BYSTANDER,
+            EntityState {
+                target: None,
+                ..npc(BYSTANDER, 13.)
+            },
+        );
+        assert!(
+            plan(&state).is_none(),
+            "the glyph never bypasses the area scan"
+        );
+    }
+
+    #[test]
+    fn glyph_refresh_needs_materially_renewed_timers_before_retrying() {
+        let mut state = glyph_refresh_fixture();
+        let previous = plan(&state).unwrap().primary_refresh;
+        let replan = |state: &AuthoritativeState, now| {
+            plan_pestilence(
+                &Snapshot::from_state(state),
+                SOURCE,
+                Millis(now),
+                previous,
+                |_, _| true,
+            )
+        };
+        assert!(
+            replan(&state, 200).is_none(),
+            "waiting does not renew disease timers"
+        );
+        sample(&mut state, SOURCE, 55078, PLAYER, 5_000);
+        assert!(
+            replan(&state, 200).is_none(),
+            "one timer's drift does not authorize a new cast"
+        );
+        sample(&mut state, SOURCE, 55095, PLAYER, 15_000);
+        sample(&mut state, SOURCE, 55078, PLAYER, 15_000);
+        assert!(
+            replan(&state, 200).is_none(),
+            "renewed diseases are not yet due"
+        );
+        assert!(replan(&state, 12_000).unwrap().primary_refresh.is_some());
+    }
+
     #[test]
     fn pestilence_does_not_break_observed_control_or_refresh_after_silence() {
         let mut state = encounter();
@@ -390,6 +543,7 @@ mod tests {
                 &Snapshot::from_state(&state),
                 SOURCE,
                 Millis(100),
+                None,
                 |target, disease| !initial.possible_applications.contains(&(target, disease))
             )
             .is_none()

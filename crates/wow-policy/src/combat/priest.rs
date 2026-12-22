@@ -1,5 +1,5 @@
 //! Conservative Discipline pre-shielding for a deliberately observed group tank.
-use wow_domain::{EntityId, StateRevision};
+use wow_domain::{EntityId, StateRevision, distance::Yards};
 use wow_state::{Snapshot, entities::EntityKind};
 
 // Stock client 12340 excludes aura 6788 for all Power Word: Shield ranks.
@@ -50,10 +50,7 @@ pub fn select_tank_shield(
             if cur == 0 || max == 0 || u64::from(cur) * 100 > u64::from(max) * 70 {
                 return None;
             }
-            let at = entity.position?;
-            if at.map != position.map || !at.point.is_finite() || !position.point.is_finite() {
-                return None;
-            }
+            let distance = Yards::between_world(position, entity.position?)?.0;
             let full = *state.auras.full_snapshot_revision.get(&target)?;
             let revision = state
                 .auras
@@ -68,7 +65,7 @@ pub fn select_tank_shield(
             {
                 return None;
             }
-            Some((target, revision, position.point.distance(at.point)))
+            Some((target, revision, distance))
         })
         .collect();
     candidates.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));

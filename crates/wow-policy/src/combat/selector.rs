@@ -697,7 +697,7 @@ pub fn select_action_with_combat_history(
         return Ok(cast_action(spell, heal_target, combat_cycle(snapshot)));
     }
 
-    if let Some((spell, player)) = select_tank_defense(snapshot, target, Millis::wall_clock_now().0)
+    if let Some((spell, player)) = select_self_defense(snapshot, target, Millis::wall_clock_now().0)
     {
         return Ok(cast_action(spell, player, combat_cycle(snapshot)));
     }
@@ -746,35 +746,44 @@ const SHIELD_WALL: u32 = 871;
 const DIVINE_PROTECTION: u32 = 498;
 const DIVINE_SHIELD: u32 = 642;
 const FORBEARANCE: u32 = 25771;
+const ICE_BARRIER_FAMILY: u32 = 11426;
+const MANA_SHIELD_FAMILY: u32 = 1463;
+const ICE_BLOCK: u32 = 45438;
 
-/// Select damage reduction, not an immunity that can make the tank lose
-/// enemy attention. Specialization alone is not proof of a tank assignment.
-fn select_tank_defense(
+/// Select damage mitigation only for verified direct PvE pressure. Tank
+/// cooldowns still require a current tank assignment; Frost's absorb does not.
+fn select_self_defense(
     snapshot: &Snapshot,
     target: EntityId,
     now_ms: u64,
 ) -> Option<(u32, EntityId)> {
-    const EMERGENCY_HEALTH_PERCENT: u64 = 35;
+    const TANK_EMERGENCY_PERCENT: u64 = 35;
+    // Apply the absorb before the lower-health retreat rules can take over.
+    const FROST_BARRIER_PERCENT: u64 = 50;
     const NEARBY_PRESSURE_YARDS: f32 = 8.0;
 
     let state = &snapshot.state;
-    let spell = match (
-        state.capabilities.class_id,
-        state.capabilities.specialization_tree,
-    ) {
-        (Some(1), Some(2)) => SHIELD_WALL,
-        (Some(2), Some(1)) => DIVINE_PROTECTION,
+    let class = state.capabilities.class_id?;
+    let (spell, health_percent, tank_only) = match (class, state.capabilities.specialization_tree) {
+        (1, Some(2)) => (SHIELD_WALL, TANK_EMERGENCY_PERCENT, true),
+        (2, Some(1)) => (DIVINE_PROTECTION, TANK_EMERGENCY_PERCENT, true),
+        (8, Some(2)) => (
+            highest_known_rank(snapshot, ICE_BARRIER_FAMILY)?,
+            FROST_BARRIER_PERCENT,
+            false,
+        ),
         _ => return None,
     };
     let player_id = state.session.character_guid.map(EntityId)?;
     if state.desync.suspect
         || !state.capabilities.spells.contains(&spell)
-        || state.group.roster_identity.is_none()
-        || !state.group.members.iter().any(|member| {
-            member.entity == player_id
-                && member.online
-                && member.role.as_deref().is_some_and(role_is_tank)
-        })
+        || tank_only
+            && (state.group.roster_identity.is_none()
+                || !state.group.members.iter().any(|member| {
+                    member.entity == player_id
+                        && member.online
+                        && member.role.as_deref().is_some_and(role_is_tank)
+                }))
         || !state.auras.full_snapshot_revision.contains_key(&player_id)
         || state.control.mover.is_some()
         || state.transport.attached == Some(true)
@@ -785,12 +794,26 @@ fn select_tank_defense(
     let player = state.entities.0.get(&player_id)?;
     let (health, maximum) = player.health?;
     if health == 0
-        || u64::from(health) * 100 > u64::from(maximum) * EMERGENCY_HEALTH_PERCENT
+        || u64::from(health) * 100 > u64::from(maximum) * health_percent
         || player.in_combat() != Some(true)
         || player.mounted() != Some(false)
         || state.auras.by_entity.get(&player_id)?.values().any(|aura| {
             aura.spell == spell
-                || spell == DIVINE_PROTECTION && matches!(aura.spell, DIVINE_SHIELD | FORBEARANCE)
+                || match class {
+                    2 => matches!(aura.spell, DIVINE_SHIELD | FORBEARANCE),
+                    // Existing lower-rank absorbs (even with no duration)
+                    // protect us already; don't overwrite or stack them.
+                    8 => {
+                        aura.spell == ICE_BLOCK
+                            || crate::combat::spells::metadata(aura.spell).is_some_and(|metadata| {
+                                matches!(
+                                    metadata.family_id,
+                                    ICE_BARRIER_FAMILY | MANA_SHIELD_FAMILY
+                                )
+                            })
+                    }
+                    _ => false,
+                }
         })
     {
         return None;
@@ -804,8 +827,7 @@ fn select_tank_defense(
         || enemy.target != Some(player_id)
         || enemy.in_combat() != Some(true)
         || !enemy.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
-        || from.map != to.map
-        || wow_domain::distance::Yards::between(from.point, to.point)
+        || wow_domain::distance::Yards::between_world(from, to)
             .is_none_or(|distance| distance.0 > NEARBY_PRESSURE_YARDS)
     {
         return None;
@@ -1635,24 +1657,26 @@ mod tests {
         state
     }
 
-    fn tank_under_pressure(
+    fn player_under_pressure(
         class: u8,
         tree: u8,
         power_type: u8,
-        cooldown: u32,
+        spell: u32,
     ) -> (AuthoritativeState, EntityId, EntityId) {
         let player_id = EntityId(1);
         let enemy_id = EntityId(9);
         let mut state = state(class, tree, power_type, 100, enemy_id);
-        state.capabilities.spells.insert(cooldown);
+        state.capabilities.spells.insert(spell);
         state.position.player = Some(wow_domain::WorldPosition::default());
-        state.group.roster_identity = Some((EntityId(20), 1));
-        state.group.members.push(GroupMember {
-            entity: player_id,
-            role: Some("main tank".into()),
-            online: true,
-            ..Default::default()
-        });
+        if matches!(class, 1 | 2) {
+            state.group.roster_identity = Some((EntityId(20), 1));
+            state.group.members.push(GroupMember {
+                entity: player_id,
+                role: Some("main tank".into()),
+                online: true,
+                ..Default::default()
+            });
+        }
         let player = state.entities.0.get_mut(&player_id).unwrap();
         player.health = Some((35, 100));
         player.unit_flags = Some(0x0008_0000);
@@ -1679,7 +1703,7 @@ mod tests {
 
     #[test]
     fn assigned_paladin_tank_proposes_self_damage_reduction() {
-        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        let (state, tank, enemy) = player_under_pressure(2, 1, 0, DIVINE_PROTECTION);
         assert_eq!(
             select_action_without_interrupt(&Snapshot::from_state(&state), enemy)
                 .unwrap()
@@ -1693,9 +1717,9 @@ mod tests {
 
     #[test]
     fn paladin_tank_defense_requires_role_pressure_and_full_aura_evidence() {
-        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        let (state, tank, enemy) = player_under_pressure(2, 1, 0, DIVINE_PROTECTION);
         let selected = |state: &AuthoritativeState| {
-            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+            select_self_defense(&Snapshot::from_state(state), enemy, 1_000)
         };
         assert_eq!(selected(&state), Some((DIVINE_PROTECTION, tank)));
 
@@ -1739,28 +1763,13 @@ mod tests {
 
     #[test]
     fn paladin_tank_defense_honors_forbearance_existing_protection_and_cooldown() {
-        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        let (state, tank, enemy) = player_under_pressure(2, 1, 0, DIVINE_PROTECTION);
         let selected = |state: &AuthoritativeState| {
-            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+            select_self_defense(&Snapshot::from_state(state), enemy, 1_000)
         };
         for spell in [FORBEARANCE, DIVINE_PROTECTION, DIVINE_SHIELD, 61988] {
             let mut blocked = state.clone();
-            wow_state::reduce(
-                &mut blocked,
-                wow_state::observation::ProtocolObservation::AuraSlot {
-                    entity: tank,
-                    slot: 0,
-                    aura: Some(wow_state::auras::AuraInstance {
-                        slot: 0,
-                        spell,
-                        positive: None,
-                        caster: None,
-                        max_duration_ms: None,
-                        remaining_ms: None,
-                        observed_at_ms: None,
-                    }),
-                },
-            );
+            observe_defense_aura(&mut blocked, tank, spell);
             assert_eq!(selected(&blocked), None, "aura {spell}");
         }
 
@@ -1774,9 +1783,9 @@ mod tests {
 
     #[test]
     fn warrior_tank_defense_requires_confirmed_shield_stance_and_cooldown() {
-        let (mut state, tank, enemy) = tank_under_pressure(1, 2, 1, SHIELD_WALL);
+        let (mut state, tank, enemy) = player_under_pressure(1, 2, 1, SHIELD_WALL);
         let selected = |state: &AuthoritativeState| {
-            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+            select_self_defense(&Snapshot::from_state(state), enemy, 1_000)
         };
 
         assert_eq!(
@@ -1820,24 +1829,97 @@ mod tests {
         assert_eq!(selected(&state), None, "cooldown blocks Shield Wall");
         state.capabilities.spell_cooldowns.clear();
 
-        let aura = wow_state::auras::AuraInstance {
-            slot: 0,
-            spell: SHIELD_WALL,
-            positive: Some(true),
-            caster: Some(tank),
-            max_duration_ms: None,
-            remaining_ms: None,
-            observed_at_ms: None,
-        };
+        observe_defense_aura(&mut state, tank, SHIELD_WALL);
+        assert_eq!(selected(&state), None, "already protected");
+    }
+
+    fn observe_defense_aura(state: &mut AuthoritativeState, player: EntityId, spell: u32) {
         wow_state::reduce(
-            &mut state,
+            state,
             wow_state::ProtocolObservation::AuraSlot {
-                entity: tank,
+                entity: player,
                 slot: 0,
-                aura: Some(aura),
+                aura: Some(wow_state::auras::AuraInstance {
+                    slot: 0,
+                    spell,
+                    positive: None,
+                    caster: None,
+                    max_duration_ms: None,
+                    remaining_ms: None,
+                    observed_at_ms: None,
+                }),
             },
         );
-        assert_eq!(selected(&state), None, "already protected");
+    }
+
+    #[test]
+    fn frost_mage_ice_barrier_selects_the_highest_known_rank_under_direct_pressure() {
+        const RANK_8: u32 = 43039;
+        let (mut state, mage, enemy) = player_under_pressure(8, 2, 0, ICE_BARRIER_FAMILY);
+        let player = state.entities.0.get_mut(&mage).unwrap();
+        player.health = Some((50, 100));
+        assert_eq!(
+            select_self_defense(&Snapshot::from_state(&state), enemy, 1_000),
+            Some((ICE_BARRIER_FAMILY, mage)),
+        );
+        state.capabilities.spells.insert(RANK_8);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&state), enemy)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: RANK_8,
+                target: Some(mage),
+            },
+        );
+
+        state.entities.0.get_mut(&mage).unwrap().health = Some((51, 100));
+        assert!(select_self_defense(&Snapshot::from_state(&state), enemy, 1_000).is_none());
+        state.entities.0.get_mut(&mage).unwrap().health = Some((50, 100));
+        state.entities.0.get_mut(&enemy).unwrap().target = Some(EntityId(99));
+        assert!(select_self_defense(&Snapshot::from_state(&state), enemy, 1_000).is_none());
+    }
+
+    #[test]
+    fn frost_mage_ice_barrier_defers_for_aura_readiness_and_specialization() {
+        const RANK_8: u32 = 43039;
+        let (mut state, mage, enemy) = player_under_pressure(8, 2, 0, RANK_8);
+        state.capabilities.spells.insert(ICE_BARRIER_FAMILY);
+        let selected = |state: &AuthoritativeState| {
+            select_self_defense(&Snapshot::from_state(state), enemy, 1_000)
+        };
+        assert_eq!(selected(&state), Some((RANK_8, mage)));
+        for spell in [ICE_BARRIER_FAMILY, RANK_8, 43020, ICE_BLOCK] {
+            let mut protected = state.clone();
+            observe_defense_aura(&mut protected, mage, spell);
+            assert_eq!(
+                selected(&protected),
+                None,
+                "aura {spell} suppresses another absorb"
+            );
+        }
+
+        let mut no_aura_snapshot = state.clone();
+        no_aura_snapshot.auras.full_snapshot_revision.clear();
+        assert_eq!(selected(&no_aura_snapshot), None);
+        let mut not_frost = state.clone();
+        not_frost.capabilities.specialization_tree = Some(1);
+        assert_eq!(selected(&not_frost), None);
+        let mut unlearned = state.clone();
+        unlearned.capabilities.spells.clear();
+        assert_eq!(selected(&unlearned), None);
+        let mut on_cooldown = state.clone();
+        on_cooldown
+            .capabilities
+            .spell_cooldowns
+            .insert(RANK_8, 1_001);
+        assert_eq!(
+            selected(&on_cooldown),
+            None,
+            "do not bypass a cooldown with a lower rank"
+        );
+        state.entities.0.get_mut(&mage).unwrap().power = Some((20, 100));
+        assert_eq!(selected(&state), None);
     }
 
     fn disease_combat() -> (AuthoritativeState, EntityId) {

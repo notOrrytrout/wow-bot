@@ -1,6 +1,6 @@
 //! Conservative stock support totems. Keep damage and emergency utility
 //! outside this policy; a nearby name is not proof of slot ownership.
-use wow_domain::{EntityId, time::Millis};
+use wow_domain::{EntityId, distance::Yards, time::Millis};
 use wow_state::{Snapshot, entities::EntityKind, totems::TotemSlot};
 
 use super::{engagement, readiness, spells};
@@ -76,17 +76,13 @@ pub fn select_support_totem(
     }
     let threat = state.entities.0.get(&enemy)?;
     let (enemy_health, enemy_max) = threat.health?;
-    let from = state.position.player?;
-    let to = threat.position?;
+    let distance = Yards::between_world(state.position.player?, threat.position?)?.0;
     if threat.kind != EntityKind::Unit
         || !threat.hostile
         || enemy_max == 0
         || enemy_health > enemy_max
         || u64::from(enemy_health) * 2 < u64::from(enemy_max)
-        || from.map != to.map
-        || !from.point.is_finite()
-        || !to.point.is_finite()
-        || from.point.distance(to.point) > 20.
+        || distance > 20.
         || !engagement::is_attacking_player_or_group(snapshot, enemy)
     {
         return None;
@@ -262,6 +258,26 @@ mod tests {
             pick(&state, 11).unwrap().vacant_revision,
             plan.vacant_revision
         );
+    }
+
+    #[test]
+    fn support_totem_needs_known_same_map_range() {
+        let mut state = fight();
+        observe_totem(&mut state, 100, 10);
+        let owner_position = state.position.player.unwrap();
+        for (map, point, expected) in [
+            (owner_position.map, Vec3::new(20.0, 0.0, 0.0), true),
+            (owner_position.map, Vec3::new(20.1, 0.0, 0.0), false),
+            (owner_position.map, Vec3::new(0.0, f32::NAN, 0.0), false),
+            (owner_position.map + 1, Vec3::default(), false),
+        ] {
+            state.entities.0.get_mut(&ENEMY).unwrap().position = Some(WorldPosition {
+                map,
+                point,
+                ..owner_position
+            });
+            assert_eq!(pick(&state, 10).is_some(), expected);
+        }
     }
 
     #[test]

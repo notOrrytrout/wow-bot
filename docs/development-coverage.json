@@ -97,15 +97,32 @@
       "regression": "offline_pass"
     },
     {
+      "id": "hunter-empty-ranged-aspect",
+      "area": "progression",
+      "name": "Hunter empty-slot Hawk or Dragonhawk maintenance",
+      "stage": "offline_verified",
+      "scope": "Fills a confirmed empty aspect slot only for a stationary out-of-combat Hunter with a confirmed ranged weapon and enough mana. Existing aspects of every rank are preserved; the same rules are checked before dispatch.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/mod.rs",
+        "crates/wow-engine/src/action/validation.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-hunter-aspect-maintenance"
+      ],
+      "next": "Verify confirmed real aura application and manual aspect preservation on disposable characters.",
+      "classes": [
+        3
+      ],
+      "regression": "offline_pass"
+    },
+    {
       "id": "hunter-range-and-supplies",
       "area": "combat",
-      "name": "Hunter escape and aspect selection",
+      "name": "Hunter escape and active aspect choice",
       "stage": "source_audited",
-      "scope": "Melee fallback and guarded ammunition maintenance are present; close-range escape and aspect switching remain open.",
+      "scope": "Melee fallback, guarded ammunition maintenance and one empty-slot aspect default are present. Close-range escape and active switching are still open.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
-      "next": "Verify close-range escape geometry and aspect choice from scoped observations.",
+      "next": "Require observed recovery geometry before escape, then audit deliberate aspect transitions separately.",
       "classes": [
         3
       ],
@@ -190,15 +207,33 @@
       "regression": "offline_pass"
     },
     {
+      "id": "death-knight-glyph-of-disease-refresh",
+      "area": "combat",
+      "name": "Glyph of Disease primary-target refresh",
+      "stage": "offline_verified",
+      "scope": "Only an observed active Glyph of Disease and two owned, live, soon-due disease timers can prefer a primary Pestilence refresh. The existing area checks still apply. Another attempt requires both observed projected expiries to advance.",
+      "evidence": [
+        "crates/wow-policy/src/combat/pestilence.rs",
+        "crates/wow-engine/src/lane/engine/death_knight_openers.rs",
+        "crates/wow-policy/src/glyphs.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-glyph-of-disease"
+      ],
+      "next": "Verify real timer changes and cast results on an approved disposable private fixture.",
+      "classes": [
+        6
+      ],
+      "regression": "offline_pass"
+    },
+    {
       "id": "death-knight-procs-tanking",
       "area": "combat",
-      "name": "Death Knight glyph, proc and tank ordering",
+      "name": "Death Knight procs and tank ordering",
       "stage": "source_audited",
-      "scope": "Own-disease rotation and self-sustain do not establish glyph-specific refresh, proc interpretation or full tank behavior.",
+      "scope": "Owned diseases, narrow Glyph of Disease refresh and self-sustain do not establish broader proc interpretation or tank rotation.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
-      "next": "Match glyph and proc evidence and add tank-ordering fixtures.",
+      "next": "Match each proc to observed evidence and add separate tank-ordering fixtures.",
       "classes": [
         6
       ],
@@ -252,15 +287,31 @@
       "regression": "offline_pass"
     },
     {
+      "id": "mage-frost-ice-barrier",
+      "area": "combat",
+      "name": "Frost Mage Ice Barrier under observed PvE pressure",
+      "stage": "offline_verified",
+      "scope": "A trained Frost Mage at 50% health or lower can use the highest known Ice Barrier rank under direct nearby PvE pressure. Existing protection, cooldowns, and shared cast-readiness still gate the choice.",
+      "evidence": [
+        "crates/wow-policy/src/combat/selector.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-frost-ice-barrier"
+      ],
+      "next": "Verify the real cast and aura under controlled PvE pressure.",
+      "classes": [
+        8
+      ],
+      "regression": "offline_pass"
+    },
+    {
       "id": "mage-channels-and-defense",
       "area": "combat",
-      "name": "Mage Evocation, defenses and advanced crowd control",
+      "name": "Mage Evocation, wider defenses and advanced crowd control",
       "stage": "source_audited",
-      "scope": "Existing mana recovery and basic choices do not prove safe channel interruption or advanced defensive order.",
+      "scope": "Existing mana gems and one evidence-gated Frost absorb do not establish safe channel interruption, wider defensive priority, or advanced crowd control.",
       "evidence": [
         "docs/COMBAT_MILESTONE_MATRIX.md"
       ],
-      "next": "Verify safe channel cancellation and emergency precedence before extending recovery.",
+      "next": "Verify interruption and emergency precedence before extending channel recovery; audit other defenses separately.",
       "classes": [
         8
       ],

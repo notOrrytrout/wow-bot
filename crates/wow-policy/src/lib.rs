@@ -6,6 +6,7 @@ pub mod dialogue;
 pub mod economy;
 pub mod gathering;
 pub mod gear;
+pub(crate) mod glyphs;
 pub mod group;
 pub mod interaction;
 pub mod maintenance;

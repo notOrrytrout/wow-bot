@@ -162,3 +162,23 @@ The combined macOS suite passed 685 scoped tests, with three existing
 ignores and five previously sandbox-blocked socket fixtures excluded.
 The Windows x64 cross-check passed for policy, engine, and CLI. This did
 not run the game client, a realm, or a Windows binary.
+
+### Hunter, Mage, and Death Knight offline batch
+
+- Hunter aspect maintenance uses the existing Hawk/Dragonhawk family and
+  checks for an empty aspect slot at selection and final validation.
+  Observing a manual aspect before dispatch cancels maintenance.
+- Frost Ice Barrier shares direct-pressure checks with tank mitigation.
+  Checked same-map distance is reused for that defense, Discipline
+  shielding, and Shaman support totems.
+- Death Knight Glyph of Disease uses the same active-glyph catalog as
+  Mage companion maintenance. Primary refresh retains the Pestilence
+  area checks and needs observed timer progress before repeating.
+- Automatic recovery food and drink, combat consumables, and mana gems
+  share the same confirmed base-backpack identity rules. Selection and
+  mana-gem validation use the same slot, GUID, and item-count evidence.
+
+The combined macOS run passed 714 tests across domain, policy, engine
+and CLI, with three existing ignores and five previously sandbox-blocked
+socket fixtures excluded. Those four packages passed the Windows x64
+cross-check. No realm, game client, or Windows executable was run.

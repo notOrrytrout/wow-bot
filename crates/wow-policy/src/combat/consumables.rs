@@ -186,16 +186,7 @@ fn select_backpack_use_item(
     matches: impl Fn(&wow_state::inventory::ItemTemplateMetadata) -> bool,
 ) -> Option<CombatItemUse> {
     let inventory = &snapshot.state.inventory;
-    if !inventory.instances_authoritative {
-        return None;
-    }
-    inventory
-        .instances
-        .values()
-        .filter(|instance| {
-            instance.count > 0
-                && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
-        })
+    crate::economy::inventory::observed_backpack_items(inventory)
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
             matches(metadata).then_some(CombatItemUse {
