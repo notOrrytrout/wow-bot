@@ -7,7 +7,7 @@ impl Default for BootstrapPolicy {
     fn default() -> Self {
         Self {
             empty_journal_radius: 1500.0,
-            active_radius: 300.0,
+            active_radius: 400.0,
         }
     }
 }
