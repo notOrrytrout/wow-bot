@@ -1,28 +1,30 @@
 //! Local retained observations only; no catalog inference or worker control.
 use crate::diagnosis::milestones;
 use serde_json::{Value, json};
+use wow_infra::logging::wait_evidence::{is_wait_record, summarize_wait_evidence};
 
 pub fn progress_record(row: &Value) -> bool {
-    row["stream"] == "transitions"
-        && (matches!(
-            row["record_type"].as_str(),
-            Some(
-                "run_started"
-                    | "quest_work_selected"
-                    | "quest_acceptance_confirmed"
-                    | "quest_progress_confirmed"
-                    | "quest_reward_confirmed"
-                    | "quest_list_confirmed"
-                    | "quest_direct_offer_confirmed"
-                    | "quest_direct_dialog_confirmed"
-                    | "quest_list_timeout"
-                    | "quest_turn_in_result"
-                    | "progress_recovery"
-                    | "progress_watchdog"
-                    | "death_transition"
-                    | "combat_survival_decision"
-            )
-        ))
+    is_wait_record(row)
+        || (row["stream"] == "transitions"
+            && (matches!(
+                row["record_type"].as_str(),
+                Some(
+                    "run_started"
+                        | "quest_work_selected"
+                        | "quest_acceptance_confirmed"
+                        | "quest_progress_confirmed"
+                        | "quest_reward_confirmed"
+                        | "quest_list_confirmed"
+                        | "quest_direct_offer_confirmed"
+                        | "quest_direct_dialog_confirmed"
+                        | "quest_list_timeout"
+                        | "quest_turn_in_result"
+                        | "progress_recovery"
+                        | "progress_watchdog"
+                        | "death_transition"
+                        | "combat_survival_decision"
+                )
+            )))
 }
 
 pub fn progress(
@@ -139,6 +141,7 @@ pub fn progress(
         "age_since_meaningful_progress_ms":last_meaningful.as_ref()
             .and_then(|last|last["evidence"]["age_at_window_end_ms"].as_u64()),
         "acceptance_zero_supported":acceptance_covered,
+        "scheduler_wait_evidence":summarize_wait_evidence(rows),
         "counts":{"work_selections":record_count("quest_work_selected"),"giver_timeouts":record_count("quest_list_timeout"),
             "recoveries":record_count("progress_recovery")},
         "combat":{"observed_dead_entries":positive_count(observed_dead_entries),
@@ -190,4 +193,21 @@ pub fn capability(op: &str, quest: Option<u32>) -> Value {
     }
     json!({"quest":quest,"scope":"quest_catalog","evidence":"unavailable","data":null,
         "reason":"verified_prerequisite_and_chain_edges_not_available"})
+}
+
+#[cfg(test)]
+mod wait_evidence_tests {
+    use super::*;
+    #[test]
+    fn progress_report_includes_only_retained_wait_evidence_without_inferred_idle_time() {
+        let row = json!({"stream":"transitions","record_type":"scheduler_waiting","category":"other","unix_ms":1000});
+        assert!(progress_record(&row));
+        let report = progress(&[row], 1, Some("synthetic"), None, json!({}), false);
+        assert_eq!(
+            report["scheduler_wait_evidence"],
+            json!({"observed_records":1,"specific_category_records":0,"unspecified_category_records":1})
+        );
+        assert!(report["window"]["last_retained_quest_event_ms"].is_null());
+        assert!(report["durations"]["idle"].is_null());
+    }
 }

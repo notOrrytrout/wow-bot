@@ -87,6 +87,8 @@ jobs:
           cargo test --locked --offline -p wow-infra --lib llm::provider::tests
       - name: Test explicit offline review-record utility
         run: cargo test --locked --offline -p wow-infra --example offline-review-records
+      - name: Test read-only retained wait evidence
+        run: cargo test --locked --offline -p wow-infra --lib logging::wait_evidence::tests
       - name: Record revision-specific evidence for successful scoped checks
         run: |
           "$PYTHON" - <<'PY'
@@ -126,6 +128,7 @@ jobs:
               check("review-records", "test", "test", "Synthetic inert metadata, stale writes, retention, explicit clock-rollback clear and private-path behavior; no runtime activation or live persistence claim."),
               check("offline-advisory", "test", "test", "Synthetic shared response validation, bounded advisory context, fallback, cancellation and stale results; no live provider or execution integration."),
               check("review-record-utility", "test", "test", "Offline utility parser and synthetic state transitions; no runtime integration."),
+              check("retained-wait-evidence", "test", "test", "Synthetic retained wait category counts; no runtime state or action inference."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
               check("config-symlink-test", "test", "test", "Existing fixture uses macOS /private/tmp; intentionally not run on this platform.", status="skipped"),

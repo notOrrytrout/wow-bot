@@ -636,6 +636,11 @@ for a wall-clock lower bound. The report shows both the requested lower bound
 and actual retained quest-event bounds. Milestone ages are measured at the
 last retained quest event, not against the current clock. The time span is
 not time spent questing.
+The `scheduler_wait_evidence` object counts retained waiting records with a
+specific category versus a missing, blank or generic `other` category. Null
+counts mean no such records were retained, not proof of zero idleness. These
+counts do not establish current state, the legitimacy of a wait, actual idle
+duration, or an alternative action; quest milestone timing is unchanged.
 
 Journal acceptance, objective credit and completion, and the stock reward
 confirmation are meaningful milestones. A giver response, selected action,
