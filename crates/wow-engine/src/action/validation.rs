@@ -821,9 +821,29 @@ fn validate_spatial_command(
             item,
             item_guid,
             backpack_slot,
+            spell,
             target,
             ..
         } => {
+            if wow_policy::combat::mana_gem::is_stock_mana_gem(*item)
+                && !target.is_some_and(|player| {
+                    wow_policy::combat::mana_gem::validates(
+                        snapshot,
+                        player,
+                        *item,
+                        *item_guid,
+                        *backpack_slot,
+                        *spell,
+                        Millis::wall_clock_now().0,
+                    )
+                })
+            {
+                return Err(reject(
+                    "mana_gem_not_ready",
+                    "mana gem recovery needs a safe low-mana mage and a confirmed stock instance",
+                    true,
+                ));
+            }
             let matches = snapshot
                 .state
                 .inventory
@@ -1659,6 +1679,11 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::RequestQuestReward { .. }
         | GameplayCommand::ChooseQuestReward { .. } => PermissionSet::QUEST,
         GameplayCommand::QueryItem { .. } => PermissionSet::empty(),
+        GameplayCommand::UseItemInstance { item, .. }
+            if wow_policy::combat::mana_gem::is_stock_mana_gem(*item) =>
+        {
+            PermissionSet::MAINTENANCE
+        }
         GameplayCommand::VendorList { .. }
         | GameplayCommand::VendorBuy { .. }
         | GameplayCommand::TrainerList { .. }

@@ -3,6 +3,7 @@ pub mod consumables;
 pub mod crowd_control;
 pub mod engagement;
 pub mod life_tap;
+pub mod mana_gem;
 pub mod mechanics;
 pub mod pestilence;
 pub mod pets;

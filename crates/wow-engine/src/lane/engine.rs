@@ -47,6 +47,7 @@ mod frostmane;
 mod life_tap;
 mod local_search;
 mod loot_lifecycle;
+mod mana_gem;
 mod profession_materials;
 mod talent_progression;
 mod taming;
@@ -815,6 +816,7 @@ pub struct LaneEngine {
     bank_travel_retry_after: Option<Instant>,
     last_maintenance_tick: Option<Instant>,
     last_life_tap: Option<life_tap::RecoveryEvidence>,
+    mage_mana_gem_attempts: BTreeMap<EntityId, mana_gem::Attempt>,
     last_maintenance_status: Option<String>,
     post_combat_loot: Option<(EntityId, Instant, Option<wow_state::entities::EntityState>)>,
     last_battleground_escort: Option<(EntityId, WorldPosition)>,
@@ -972,6 +974,7 @@ impl LaneEngine {
             bank_travel_retry_after: None,
             last_maintenance_tick: None,
             last_life_tap: None,
+            mage_mana_gem_attempts: BTreeMap::new(),
             last_maintenance_status: None,
             post_combat_loot: None,
             last_battleground_escort: None,
@@ -5485,6 +5488,9 @@ impl LaneEngine {
                 }
                 return Some(sent);
             }
+        }
+        if let Some(result) = self.tick_mage_mana_gem(&snapshot, now).await {
+            return Some(result);
         }
         if let Some(result) = self.tick_life_tap_recovery(&snapshot, now).await {
             return Some(result);
