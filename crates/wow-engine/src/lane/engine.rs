@@ -836,6 +836,7 @@ pub struct LaneEngine {
     last_overpower_attempt: Option<(u64, Instant)>,
     shaman_totems: shaman_totems::TotemDispatch,
     death_knight_openers: death_knight_openers::DeathKnightOpeners,
+    rogue_cheap_shot_sent: bool,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
     attempted_skinning: BTreeSet<EntityId>,
@@ -991,6 +992,7 @@ impl LaneEngine {
             last_overpower_attempt: None,
             shaman_totems: Default::default(),
             death_knight_openers: Default::default(),
+            rogue_cheap_shot_sent: false,
             fishing: Default::default(),
             gather_dispatched_until: None,
             attempted_skinning: BTreeSet::new(),
@@ -2195,8 +2197,18 @@ impl LaneEngine {
                     self.observe_gift_trade_motion(*moving);
                 }
                 let talent_update = matches!(&o, ProtocolObservation::PlayerTalents { .. });
+                let own_aura_update = matches!(&o,
+                    ProtocolObservation::AuraSnapshot { entity, .. }
+                    | ProtocolObservation::AuraSlot { entity, .. }
+                    if Some(*entity) == self.authoritative_player_id());
                 self.death_knight_openers.observe(&o);
                 let delta = reduce(&mut self.state.authoritative, o);
+                if self.rogue_cheap_shot_sent
+                    && own_aura_update
+                    && !wow_policy::combat::spells::player_has_stealth(&self.combat_snapshot())
+                {
+                    self.rogue_cheap_shot_sent = false;
+                }
                 if talent_update {
                     self.talent_flow.refresh(
                         &self.state.authoritative,
@@ -10556,9 +10568,24 @@ impl LaneEngine {
             && self.pending_debug.is_none()
             && !self.los_blocked.contains(&target)
             && !self.server_range_recovery.contains_key(&target);
-        let decision = wow_policy::combat::selector::select_action_with_disease_openers(
+        let allow_rogue_opener = !recovery
+            && !self.rogue_cheap_shot_sent
+            && !snapshot.state.position.moving
+            && allow_disease_tactics
+            && snapshot.state.capabilities.class_id == Some(4)
+            && self.player_is_on_foot()
+            && {
+                let command = GameplayCommand::Cast {
+                    spell: wow_policy::combat::selector::ROGUE_CHEAP_SHOT,
+                    target: Some(target),
+                };
+                Self::can_interact_here(&snapshot, &command)
+                    && crate::action::spatial::facing_requirement(&snapshot, &command).is_none()
+            };
+        let decision = wow_policy::combat::selector::select_action_with_openers(
             &snapshot,
             target,
+            allow_rogue_opener,
             |disease| allow_disease_tactics && self.death_knight_openers.permits(target, disease),
         );
         if self.diagnostics.is_some() {
@@ -12037,7 +12064,15 @@ impl LaneEngine {
                 _ => None,
             })
             .flatten();
+        let rogue_cheap_shot = action.origin() == PlanOrigin::SystemPolicy
+            && matches!(action.command(), GameplayCommand::Cast { spell, .. }
+                if *spell == wow_policy::combat::selector::ROGUE_CHEAP_SHOT);
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && rogue_cheap_shot {
+            // A queued opener is not a confirmed cast. Do not repeat it on
+            // the same stealth application while waiting for server evidence.
+            self.rogue_cheap_shot_sent = true;
+        }
         if sent && let Some((target, disease)) = disease_application {
             self.death_knight_openers.record_queued(target, disease);
         }
@@ -12256,6 +12291,7 @@ impl LaneEngine {
         self.last_overpower_attempt = None;
         self.shaman_totems = Default::default();
         self.death_knight_openers = Default::default();
+        self.rogue_cheap_shot_sent = false;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
@@ -19371,6 +19407,100 @@ mod tests {
         neighbor.position.as_mut().unwrap().point.x = 5.;
         entities.insert(neighbor.id, neighbor);
         (engine, proxy)
+    }
+
+    #[tokio::test]
+    async fn quest_rogue_cheap_shot_requires_live_stealth_and_a_safe_stationary_pull() {
+        let target = EntityId(9);
+        let player = EntityId(1);
+        for (stealthed, clustered, expected) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let (mut engine, mut outgoing) = voluntary_pull_fixture();
+            let state = &mut engine.state.authoritative;
+            if !clustered {
+                state.entities.0.remove(&EntityId(10));
+            }
+            state.capabilities.class_id = Some(4);
+            state.capabilities.specialization_tree = Some(1);
+            state.capabilities.spells.extend([1752, 1833]);
+            state.inventory.equipment_slots_authoritative = true;
+            state.inventory.equipped_items.insert(15, 12282);
+            let actor = state.entities.0.get_mut(&player).unwrap();
+            actor.power_type = Some(3);
+            actor.power = Some((100, 100));
+            actor.power_cost_modifiers = Some([0; 7]);
+            actor.power_cost_multipliers = Some([0.; 7]);
+            actor.unit_flags = Some(0);
+            actor.mount_display_id = Some(0);
+            actor.shapeshift_form = Some(30);
+            let opponent = state.entities.0.get_mut(&target).unwrap();
+            opponent.unit_flags = Some(0);
+            opponent.health = Some((80, 80));
+            opponent.entry = 705;
+            state.quests.active.insert(179, Default::default());
+            state.quests.definitions.insert(
+                179,
+                wow_state::quests::QuestDefinition {
+                    quest: 179,
+                    title: "Dwarven Outfitters".into(),
+                    poi_map: None,
+                    poi_x: None,
+                    poi_y: None,
+                    targets: vec![],
+                    items: vec![wow_state::quests::QuestItemObjective {
+                        item: 750,
+                        required: 8,
+                    }],
+                },
+            );
+            if stealthed {
+                state.auras.by_entity.entry(player).or_default().insert(
+                    0,
+                    wow_state::auras::AuraInstance {
+                        slot: 0,
+                        spell: 1784,
+                        positive: Some(true),
+                        caster: None,
+                        max_duration_ms: None,
+                        remaining_ms: None,
+                        observed_at_ms: None,
+                    },
+                );
+            }
+            assert!(engine.tick_selected_quest(179, None).await);
+            if expected {
+                assert!(
+                    matches!(outgoing.try_recv(), Ok(WorkerToProxy::Action(action))
+                    if action.command() == &GameplayCommand::Cast { spell: 1833, target: Some(target) })
+                );
+            }
+            let mut sent = expected;
+            while let Ok(message) = outgoing.try_recv() {
+                if matches!(message, WorkerToProxy::Action(action) if action.command() ==
+                    &GameplayCommand::Cast { spell: 1833, target: Some(target) })
+                {
+                    sent = true;
+                }
+            }
+            assert_eq!(
+                sent, expected,
+                "stealthed={stealthed}, clustered={clustered}"
+            );
+            if expected {
+                assert!(engine.rogue_cheap_shot_sent);
+                engine.pending_quest_action = None;
+                assert!(engine.dispatch_combat_target(target, false).await);
+                while let Ok(message) = outgoing.try_recv() {
+                    assert!(
+                        !matches!(message, WorkerToProxy::Action(action) if action.command() ==
+                        &GameplayCommand::Cast { spell: 1833, target: Some(target) })
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

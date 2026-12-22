@@ -643,12 +643,30 @@ pub fn select_action_with_disease_openers(
     target: EntityId,
     can_open_with: impl FnMut(DeathKnightDisease) -> bool,
 ) -> Result<CombatAction, &'static str> {
+    select_action_with_openers(snapshot, target, false, can_open_with)
+}
+
+/// Ordinary PvE callers may authorize an already-positioned stealth opener.
+pub fn select_action_with_openers(
+    snapshot: &Snapshot,
+    target: EntityId,
+    allow_rogue_opener: bool,
+    can_open_with: impl FnMut(DeathKnightDisease) -> bool,
+) -> Result<CombatAction, &'static str> {
     if let Some((spell, heal_target)) = select_heal(snapshot) {
         return Ok(cast_action(spell, heal_target, combat_cycle(snapshot)));
     }
 
     if let Some((spell, utility_target)) = select_combat_utility(snapshot, target) {
         return Ok(cast_action(spell, utility_target, combat_cycle(snapshot)));
+    }
+
+    if allow_rogue_opener && rogue_cheap_shot_ready(snapshot, target, Millis::wall_clock_now().0) {
+        return Ok(cast_action(
+            ROGUE_CHEAP_SHOT,
+            target,
+            combat_cycle(snapshot),
+        ));
     }
 
     if let Some(spell) = select_class_opportunity(snapshot, target) {
@@ -677,6 +695,46 @@ pub fn select_action_with_disease_openers(
         }),
         CombatDecision::Deferred { reason } => Err(reason),
     }
+}
+
+pub const ROGUE_CHEAP_SHOT: u32 = 1833;
+
+fn rogue_cheap_shot_ready(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> bool {
+    use wow_state::entities::{EntityKind, EntityState};
+    let state = &snapshot.state;
+    let player = state.session.character_guid.map(EntityId);
+    let opponent = state.entities.0.get(&target);
+    state.capabilities.class_id == Some(4)
+        && state.control.mover.is_none()
+        && player
+            .and_then(|id| state.entities.0.get(&id))
+            .and_then(EntityState::in_combat)
+            == Some(false)
+        && opponent.is_some_and(|entity| {
+            entity.kind == EntityKind::Unit
+                && entity.hostile
+                && entity.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
+                && entity.in_combat() == Some(false)
+        })
+        && crate::combat::spells::player_has_stealth(snapshot)
+        && crate::combat::pull::voluntary_pull_is_safe(snapshot, target)
+        && state
+            .position
+            .player
+            .zip(opponent.and_then(|entity| entity.position))
+            .is_some_and(|(from, to)| {
+                from.map == to.map
+                    && crate::combat::spells::range_for(ROGUE_CHEAP_SHOT, true).is_some_and(
+                        |(min, max)| (min..=max).contains(&from.point.distance(to.point)),
+                    )
+            })
+        && crate::combat::readiness::check_spell_readiness(
+            snapshot,
+            ROGUE_CHEAP_SHOT,
+            Some(target),
+            now_ms,
+        )
+        .is_ok()
 }
 
 fn highest_known_rank(snapshot: &Snapshot, family: u32) -> Option<u32> {
