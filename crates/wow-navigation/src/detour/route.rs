@@ -1719,6 +1719,69 @@ mod tests {
         tile
     }
 
+    // Preserve the reference implementation's fail-closed transition checks.
+    // Reuse the existing synthetic surface fixture; no live map is required.
+    fn disconnected_transition_fixture() -> DetourTile {
+        let mut tile = ordinary_surface_grid(&[(0, 0, 0), (5, 0, 0)], 0.);
+        tile.off_mesh_connections.push(OffMeshConnection {
+            start: DetourPoint {
+                x: 3.,
+                y: 0.,
+                z: 2.,
+            },
+            end: DetourPoint {
+                x: 21.,
+                y: 0.,
+                z: 2.,
+            },
+            radius: 0.5,
+            polygon: 0,
+            bidirectional: false,
+            side: 0,
+            user_id: 1,
+        });
+        tile
+    }
+
+    #[test]
+    fn unconfirmed_server_transition_remains_disconnected() {
+        let tile = disconnected_transition_fixture();
+        let connection = &tile.off_mesh_connections[0];
+        let start = connection.start;
+        let end = DetourPoint {
+            x: 23.,
+            ..connection.end
+        };
+        let error = route_loaded_tiles(&[tile], start, end, false, 64)
+            .expect_err("an unconfirmed transition is not a walkable ground connection");
+        assert!(matches!(
+            error.downcast_ref::<NavigationError>(),
+            Some(NavigationError::Disconnected { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_transition_radius_remains_disconnected() {
+        let mut tile = disconnected_transition_fixture();
+        tile.off_mesh_connections[0].start.x = 6.;
+        let start = DetourPoint {
+            x: 1.,
+            y: 0.,
+            z: 2.,
+        };
+        let end = DetourPoint {
+            x: 23.,
+            y: 0.,
+            z: 2.,
+        };
+        let error = route_loaded_tiles(&[tile], start, end, false, 64)
+            .expect_err("a transition outside its authored radius must not be accepted");
+        assert!(matches!(
+            error.downcast_ref::<NavigationError>(),
+            Some(NavigationError::Disconnected { .. })
+        ));
+    }
+
     #[test]
     fn ordinary_flat_and_slope_routes_stay_on_the_connected_surface() {
         for rise in [0., 0.125] {
