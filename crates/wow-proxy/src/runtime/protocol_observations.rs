@@ -273,6 +273,7 @@ mod tests {
             ProtocolObservation::ComboPoints {
                 target: Some(EntityId(0x3400)),
                 points: Some(5),
+                observed_at_ms: Some(_),
             }
         ));
         assert!(matches!(
@@ -280,6 +281,7 @@ mod tests {
             ProtocolObservation::ComboPoints {
                 target: Some(EntityId(0x3400)),
                 points: None,
+                observed_at_ms: None,
             }
         ));
     }
@@ -1232,8 +1234,12 @@ pub(super) fn parse_combo_points(body: &[u8]) -> ProtocolObservation {
     let points = body
         .get(offset)
         .copied()
-        .filter(|_| offset + 1 == body.len());
-    ProtocolObservation::ComboPoints { target, points }
+        .filter(|points| offset + 1 == body.len() && *points <= 5);
+    ProtocolObservation::ComboPoints {
+        target: target.filter(|id| id.0 != 0),
+        points,
+        observed_at_ms: points.map(|_| Millis::wall_clock_now().0),
+    }
 }
 
 pub(super) fn parse_initial_spells(body: &[u8]) -> Option<ProtocolObservation> {

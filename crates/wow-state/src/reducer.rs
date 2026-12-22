@@ -1,5 +1,24 @@
+use crate::capabilities::{OVERPOWER_SPELL, TASTE_FOR_BLOOD_PROC};
 use crate::{AuthoritativeState, ProtocolObservation, StateDelta};
 use wow_domain::EntityId;
+
+fn reset_consumed_taste_for_blood_if_absent(
+    state: &mut AuthoritativeState,
+    entity: EntityId,
+    delta: &mut StateDelta,
+) {
+    if state.session.character_guid == Some(entity.0)
+        && state.capabilities.taste_for_blood_consumed
+        && state
+            .auras
+            .self_cast_auras(entity, TASTE_FOR_BLOOD_PROC)
+            .next()
+            .is_none()
+    {
+        state.capabilities.taste_for_blood_consumed = false;
+        delta.changed.push("capabilities".into());
+    }
+}
 
 fn ensure_quest_giver(state: &mut AuthoritativeState, giver: EntityId) {
     state
@@ -68,6 +87,8 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.totems = Default::default();
     state.trainer = Default::default();
     state.active_casts.clear();
+    state.capabilities.overpower_combo = None;
+    state.capabilities.taste_for_blood_consumed = false;
     state.group.clear_observed_roster();
     state.quests.journal_authoritative = false;
     state.quests.giver_status.clear();
@@ -260,6 +281,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             if state.control.mover != mover || mover.is_none() {
                 state.control.abilities.clear();
             }
+            if mover.is_some() && state.capabilities.overpower_combo.take().is_some() {
+                delta.changed.push("capabilities".into());
+            }
             state.control.mover = mover;
             state.control.mover_position = mover.and(position);
             state.control.movement_flags = if mover.is_some() { flags } else { 0 };
@@ -329,6 +353,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
         }
         ProtocolObservation::CastFinished { caster, spell } => {
+            if spell == OVERPOWER_SPELL && state.session.character_guid == Some(caster.0) {
+                state.capabilities.overpower_combo = None;
+                state.capabilities.taste_for_blood_consumed = state
+                    .auras
+                    .self_cast_auras(caster, TASTE_FOR_BLOOD_PROC)
+                    .next()
+                    .is_some();
+                delta.changed.push("capabilities".into());
+            }
             let matches_spell = spell == 0
                 || state
                     .active_casts
@@ -379,7 +412,13 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 state.life.corpse = None;
                 state.life.recovery_generation = state.life.recovery_generation.wrapping_add(1);
                 state.active_casts.remove(&entity_id);
-                delta.changed.push("life".into());
+                state.capabilities.overpower_combo = None;
+                state.capabilities.taste_for_blood_consumed = state
+                    .auras
+                    .self_cast_auras(entity_id, TASTE_FOR_BLOOD_PROC)
+                    .next()
+                    .is_some();
+                delta.changed.extend(["life".into(), "capabilities".into()]);
             }
             if entity.is_dead()
                 && (if state.session.character_guid == Some(entity_id.0) {
@@ -407,6 +446,17 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             if state.auras.by_entity.remove(&entity).is_some() {
                 delta.changed.push("auras".into());
             }
+            if state
+                .capabilities
+                .overpower_combo
+                .is_some_and(|(target, _)| {
+                    target == entity || state.session.character_guid == Some(entity.0)
+                })
+            {
+                state.capabilities.overpower_combo = None;
+                delta.changed.push("capabilities".into());
+            }
+            reset_consumed_taste_for_blood_if_absent(state, entity, &mut delta);
             if state.capabilities.combo_points.remove(&entity).is_some() {
                 delta.changed.push("capabilities".into());
             }
@@ -727,7 +777,26 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.capabilities.runes = runes;
             delta.changed.push("capabilities".into());
         }
-        ProtocolObservation::ComboPoints { target, points } => {
+        ProtocolObservation::ComboPoints {
+            target,
+            points,
+            observed_at_ms,
+        } => {
+            // The stock warrior dodge reaction uses a combo point on the victim.
+            // A fresh positive observation replaces the previous target; an older
+            // replay without a receive time must not open a new reactive window.
+            state.capabilities.overpower_combo = match (target, points, observed_at_ms) {
+                (Some(target), Some(1..=5), Some(at))
+                    if state.capabilities.class_id == Some(1)
+                        && state.session.in_world
+                        && state.session.character_guid.is_some()
+                        && state.session.character_guid != Some(target.0)
+                        && state.control.mover.is_none() =>
+                {
+                    Some((target, at))
+                }
+                _ => None,
+            };
             match (target, points) {
                 (Some(target), Some(points)) => {
                     state.capabilities.combo_points.insert(target, points);
@@ -740,6 +809,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("capabilities".into());
         }
         ProtocolObservation::PlayerClass { class_id } => {
+            if state.capabilities.class_id != Some(class_id) {
+                state.capabilities.overpower_combo = None;
+            }
             state.capabilities.class_id = Some(class_id);
             state.capabilities.specialization_tree =
                 crate::talents::active_tree(Some(class_id), &state.capabilities.active_talents);
@@ -823,6 +895,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 entity,
                 auras.into_iter().map(|aura| (aura.slot, aura)).collect(),
             );
+            reset_consumed_taste_for_blood_if_absent(state, entity, &mut delta);
             delta.changed.push("auras".into());
         }
         ProtocolObservation::AuraSlot { entity, slot, aura } => {
@@ -830,9 +903,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             if let Some(aura) = aura {
                 let aura = if let Some(previous) = slots.get(&slot).filter(|old| {
                     old.spell == aura.spell
-                        && (old.caster.is_none()
-                            || aura.caster.is_none()
-                            || old.caster == aura.caster)
+                        && (old.caster == aura.caster
+                            || (aura.spell != TASTE_FOR_BLOOD_PROC
+                                && (old.caster.is_none() || aura.caster.is_none())))
                 }) {
                     // A flag-only update must not make an earlier duration sample look fresh.
                     let (remaining_ms, observed_at_ms) = if aura.remaining_ms.is_some() {
@@ -855,6 +928,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             } else {
                 slots.remove(&slot);
             }
+            reset_consumed_taste_for_blood_if_absent(state, entity, &mut delta);
             delta.changed.push("auras".into());
         }
         ProtocolObservation::Skill {
@@ -1008,6 +1082,42 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use wow_domain::{EntityId, Vec3, WorldPosition};
+
+    #[test]
+    fn warrior_dodge_window_replaces_old_target_and_clears_on_world_change() {
+        let mut state = AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 1,
+                position: None,
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+        let sample = |target, points, observed_at_ms| ProtocolObservation::ComboPoints {
+            target: Some(EntityId(target)),
+            points: Some(points),
+            observed_at_ms,
+        };
+        reduce(&mut state, sample(2, 1, Some(5)));
+        assert_eq!(state.capabilities.overpower_combo, Some((EntityId(2), 5)));
+        reduce(&mut state, sample(3, 2, Some(6)));
+        assert_eq!(state.capabilities.overpower_combo, Some((EntityId(3), 6)));
+        reduce(&mut state, sample(3, 0, Some(7)));
+        assert_eq!(state.capabilities.overpower_combo, None);
+        reduce(&mut state, sample(3, 1, None));
+        assert_eq!(state.capabilities.overpower_combo, None);
+        reduce(&mut state, sample(3, 1, Some(8)));
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 1,
+                position: Default::default(),
+            },
+        );
+        assert_eq!(state.capabilities.class_id, Some(1));
+        assert_eq!(state.capabilities.overpower_combo, None);
+    }
 
     #[test]
     fn refreshed_spellbook_and_forgetting_withdraw_stale_capabilities() {

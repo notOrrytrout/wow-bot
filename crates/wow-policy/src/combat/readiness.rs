@@ -1,5 +1,12 @@
 use wow_domain::EntityId;
-use wow_state::{Snapshot, entities::EntityState};
+use wow_state::{
+    Snapshot,
+    capabilities::{OVERPOWER_SPELL, TASTE_FOR_BLOOD_PROC},
+    entities::EntityState,
+};
+
+const OVERPOWER_DODGE_WINDOW_MS: u64 = 5_000; // AzerothCore REACTIVE_TIMER_START
+const TASTE_FOR_BLOOD_MAX_MS: u32 = 9_000; // stock Spell.dbc proc 60503
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpellUnavailableReason {
@@ -126,7 +133,46 @@ fn check_spell_readiness_inner(
 
     check_power(snapshot, player_id, player, metadata)?;
     check_runes(snapshot, metadata)?;
-    if metadata.requires_combo_points {
+    if spell == OVERPOWER_SPELL {
+        let target = target.ok_or(SpellUnavailableReason::TargetNotAuthoritative)?;
+        let state = &snapshot.state;
+        if state.control.mover.is_some()
+            || !player.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
+            || !state.entities.0.get(&target).is_some_and(|unit| {
+                unit.hostile && unit.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
+            })
+        {
+            return Err(SpellUnavailableReason::RequirementNotMet);
+        }
+        let recent_dodge = state
+            .capabilities
+            .overpower_combo
+            .is_some_and(|(victim, at)| {
+                victim == target
+                    && now_ms
+                        .checked_sub(at)
+                        .is_some_and(|age| age < OVERPOWER_DODGE_WINDOW_MS)
+            });
+        // 60503's stock SPELL_AURA_ABILITY_IGNORE_AURASTATE effect applies to
+        // Overpower's family mask, so the proc does not need dodge combo points.
+        let active_taste = !state.capabilities.taste_for_blood_consumed
+            && state
+                .auras
+                .self_cast_auras(player_id, TASTE_FOR_BLOOD_PROC)
+                .any(|aura| {
+                    aura.positive == Some(true)
+                        && aura
+                            .remaining_ms
+                            .is_some_and(|ms| ms <= TASTE_FOR_BLOOD_MAX_MS)
+                        && aura.observed_at_ms.is_some_and(|at| now_ms >= at)
+                        && aura
+                            .remaining_at(now_ms)
+                            .is_some_and(|remaining| remaining > 0)
+                });
+        if !recent_dodge && !active_taste {
+            return Err(SpellUnavailableReason::MissingComboPoints);
+        }
+    } else if metadata.requires_combo_points {
         let target = target.ok_or(SpellUnavailableReason::UnknownState)?;
         let points = snapshot
             .state

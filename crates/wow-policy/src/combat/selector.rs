@@ -4,7 +4,7 @@ use std::{
     sync::OnceLock,
 };
 use wow_domain::{EntityId, GameplayCommand, time::Millis};
-use wow_state::Snapshot;
+use wow_state::{Snapshot, capabilities::OVERPOWER_SPELL};
 
 const CAST_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 const DEFAULT_COMBAT_CYCLE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -85,6 +85,9 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
         let Some(spell) = highest_known_rank(snapshot, family_id) else {
             continue;
         };
+        if spell == OVERPOWER_SPELL && !overpower_in_range(snapshot, target) {
+            continue;
+        }
         if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
             metadata.damage_over_time
                 && owned_dot_is_active(
@@ -311,6 +314,9 @@ fn ordinary_candidate_rejection(
 ) -> Option<String> {
     if hunter_prefers_melee_weapon_attack(snapshot, class_id, target) {
         return Some("hunter_petless_close_range".into());
+    }
+    if spell == OVERPOWER_SPELL && !overpower_in_range(snapshot, target) {
+        return Some("overpower_range_unconfirmed".into());
     }
     if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
         metadata.damage_over_time
@@ -675,7 +681,21 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
     }
     let player_id = state.session.character_guid.map(EntityId)?;
     let player = state.entities.0.get(&player_id)?;
-    let family = match state.capabilities.class_id? {
+    let now_ms = Millis::wall_clock_now().0;
+    let class_id = state.capabilities.class_id?;
+    if class_id == 1
+        && overpower_in_range(snapshot, target)
+        && crate::combat::readiness::check_spell_readiness(
+            snapshot,
+            OVERPOWER_SPELL,
+            Some(target),
+            now_ms,
+        )
+        .is_ok()
+    {
+        return Some(OVERPOWER_SPELL);
+    }
+    let family = match class_id {
         // The readiness gate already requires the observed target aura state
         // plus stance, weapon and rage. Do not infer availability from health %
         // or from a talent merely being learned.
@@ -697,10 +717,7 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
     if matches!(family, 24239 | 6789) {
         // Opportunistic ranged casts should not displace normal movement
         // choices. Let the engine retain final spatial authority.
-        let from = state.position.player?;
-        let to = opponent.position?;
-        let (min, max) = crate::combat::spells::range_for(spell, true)?;
-        if from.map != to.map || !(min..=max).contains(&from.point.distance(to.point)) {
+        if !in_known_hostile_range(snapshot, opponent, spell) {
             return None;
         }
     }
@@ -709,14 +726,32 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
     {
         return None;
     }
-    crate::combat::readiness::check_spell_readiness(
-        snapshot,
-        spell,
-        Some(target),
-        Millis::wall_clock_now().0,
-    )
-    .ok()?;
+    crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms).ok()?;
     Some(spell)
+}
+
+fn overpower_in_range(snapshot: &Snapshot, target: EntityId) -> bool {
+    snapshot
+        .state
+        .entities
+        .0
+        .get(&target)
+        .is_some_and(|opponent| in_known_hostile_range(snapshot, opponent, OVERPOWER_SPELL))
+}
+
+fn in_known_hostile_range(
+    snapshot: &Snapshot,
+    opponent: &wow_state::entities::EntityState,
+    spell: u32,
+) -> bool {
+    let (Some(from), Some(to), Some((min, max))) = (
+        snapshot.state.position.player,
+        opponent.position,
+        crate::combat::spells::range_for(spell, true),
+    ) else {
+        return false;
+    };
+    from.map == to.map && (min..=max).contains(&from.point.distance(to.point))
 }
 
 /// Apply or refresh the highest known DoT in the current combat priorities.
@@ -1798,6 +1833,133 @@ mod tests {
             serde_json::to_value(rotation_evidence(&snapshot, target, &Err("ineligible"))).unwrap();
         assert_eq!(deferred["decision_reason"], "ineligible");
         assert!(deferred["selected"].is_null());
+    }
+
+    #[test]
+    fn overpower_uses_fresh_target_scoped_dodge_or_unspent_self_proc() {
+        use crate::combat::readiness::{SpellUnavailableReason, check_spell_readiness};
+        use wow_state::{ProtocolObservation, capabilities::TASTE_FOR_BLOOD_PROC};
+        let target = EntityId(9);
+        let me = EntityId(1);
+        let mut warrior = state(1, 0, 1, 50, target);
+        warrior.capabilities.spells.insert(OVERPOWER_SPELL);
+        warrior.inventory.equipment_slots_authoritative = true;
+        warrior.inventory.equipped_items.insert(15, 12282);
+        warrior.entities.0.get_mut(&me).unwrap().shapeshift_form = Some(17);
+        warrior.position.player = Some(wow_domain::WorldPosition::default());
+        let opponent = warrior.entities.0.get_mut(&target).unwrap();
+        opponent.hostile = true;
+        opponent.health = Some((90, 100));
+        opponent.position = Some(wow_domain::WorldPosition {
+            point: wow_domain::Vec3::new(3.0, 0.0, 0.0),
+            ..Default::default()
+        });
+
+        let now = Millis::wall_clock_now().0;
+        let permit = |s: &AuthoritativeState, at| {
+            check_spell_readiness(&Snapshot::from_state(s), OVERPOWER_SPELL, Some(target), at)
+        };
+        let missing = Err(SpellUnavailableReason::MissingComboPoints);
+        let record_dodge = |state: &mut AuthoritativeState, victim| {
+            wow_state::reduce(
+                state,
+                ProtocolObservation::ComboPoints {
+                    target: Some(victim),
+                    points: Some(1),
+                    observed_at_ms: Some(now),
+                },
+            );
+        };
+        warrior.capabilities.combo_points.insert(target, 1);
+        assert_eq!(
+            permit(&warrior, now),
+            missing,
+            "old points alone are not a proc"
+        );
+        record_dodge(&mut warrior, EntityId(10));
+        assert_eq!(permit(&warrior, now), missing);
+        record_dodge(&mut warrior, target);
+        assert_eq!(
+            permit(&warrior, now - 1),
+            missing,
+            "future samples are not valid"
+        );
+        assert!(permit(&warrior, now + 4_999).is_ok());
+        assert_eq!(permit(&warrior, now + 5_000), missing);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&warrior), target)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: OVERPOWER_SPELL,
+                target: Some(target),
+            }
+        );
+        let active = select_action_without_interrupt(&Snapshot::from_state(&warrior), target);
+        let mut afar = warrior.clone();
+        afar.entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point = wow_domain::Vec3::new(8.0, 0.0, 0.0);
+        assert_ne!(
+            select_action_without_interrupt(&Snapshot::from_state(&afar), target),
+            active,
+            "the reactive path must not propose Overpower from outside melee range"
+        );
+        warrior.entities.0.get_mut(&me).unwrap().shapeshift_form = Some(18);
+        assert!(permit(&warrior, now).is_err());
+        warrior.entities.0.get_mut(&me).unwrap().shapeshift_form = Some(17);
+        warrior.entities.0.get_mut(&me).unwrap().power = Some((49, 100));
+        assert_eq!(
+            permit(&warrior, now),
+            Err(SpellUnavailableReason::InsufficientPower)
+        );
+        warrior.entities.0.get_mut(&me).unwrap().power = Some((50, 100));
+        let finished = |caster| ProtocolObservation::CastFinished {
+            caster,
+            spell: OVERPOWER_SPELL,
+        };
+        wow_state::reduce(&mut warrior, finished(EntityId(2)));
+        assert!(
+            permit(&warrior, now).is_ok(),
+            "someone else's cast is unrelated"
+        );
+        wow_state::reduce(&mut warrior, finished(me));
+        assert_eq!(permit(&warrior, now), missing);
+
+        let mut proc = wow_state::auras::AuraInstance {
+            slot: 3,
+            spell: TASTE_FOR_BLOOD_PROC,
+            positive: Some(true),
+            caster: Some(EntityId(2)),
+            max_duration_ms: Some(9_000),
+            remaining_ms: Some(7_000),
+            observed_at_ms: Some(now),
+        };
+        let update = |aura| ProtocolObservation::AuraSlot {
+            entity: me,
+            slot: 3,
+            aura,
+        };
+        wow_state::reduce(&mut warrior, update(Some(proc.clone())));
+        assert_eq!(permit(&warrior, now), missing, "not the player's proc");
+        proc.caster = None; // stock self-cast packet flag
+        proc.observed_at_ms = None;
+        wow_state::reduce(&mut warrior, update(Some(proc.clone())));
+        assert_eq!(permit(&warrior, now), missing, "unknown proc age");
+        proc.observed_at_ms = Some(now);
+        wow_state::reduce(&mut warrior, update(Some(proc.clone())));
+        assert!(permit(&warrior, now + 6_999).is_ok());
+        assert_eq!(permit(&warrior, now + 7_000), missing);
+        wow_state::reduce(&mut warrior, finished(me));
+        assert_eq!(permit(&warrior, now), missing, "wait for proc removal");
+        wow_state::reduce(&mut warrior, update(None));
+        wow_state::reduce(&mut warrior, update(Some(proc)));
+        assert!(permit(&warrior, now).is_ok());
     }
 
     #[test]

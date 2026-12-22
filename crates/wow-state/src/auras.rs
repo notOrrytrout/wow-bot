@@ -32,6 +32,19 @@ pub struct AuraState {
 }
 
 impl AuraState {
+    /// An omitted caster GUID is the stock self-cast flag.
+    pub fn self_cast_auras(
+        &self,
+        entity: EntityId,
+        spell: u32,
+    ) -> impl Iterator<Item = &AuraInstance> {
+        self.by_entity
+            .get(&entity)
+            .into_iter()
+            .flat_map(|slots| slots.values())
+            .filter(move |aura| aura.spell == spell && aura.caster.is_none_or(|id| id == entity))
+    }
+
     pub fn spells(&self, entity: EntityId) -> BTreeSet<u32> {
         self.by_entity
             .get(&entity)

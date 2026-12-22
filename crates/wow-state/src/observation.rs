@@ -233,6 +233,8 @@ pub enum ProtocolObservation {
     ComboPoints {
         target: Option<EntityId>,
         points: Option<u8>,
+        #[serde(default)]
+        observed_at_ms: Option<u64>,
     },
     PlayerClass {
         class_id: u8,
