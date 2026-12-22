@@ -81,6 +81,10 @@ jobs:
           done
       - name: Test inert operator review records and bounded local metadata
         run: "cargo test --locked --offline -p wow-infra --lib review_records::"
+      - name: Test neutral offline advisory boundary and shared response validation
+        run: |
+          cargo test --locked --offline -p wow-infra --lib llm::advisory::tests
+          cargo test --locked --offline -p wow-infra --lib llm::provider::tests
       - name: Record revision-specific evidence for successful scoped checks
         run: |
           "$PYTHON" - <<'PY'
@@ -118,6 +122,7 @@ jobs:
               check("private-paths", "test", "test", "Synthetic protected-path helpers and platform-specific unsupported or Unix mode checks; not native Windows ACL verification."),
               check("p1-infra-regressions", "test", "test", "Offline diagnostics, config compatibility, setup and content integrity test groups; counts not captured here."),
               check("review-records", "test", "test", "Synthetic inert review metadata, stale-write, retention and private-path behavior; no runtime activation or live persistence claim."),
+              check("offline-advisory", "test", "test", "Synthetic shared response validation, bounded advisory context, fallback, cancellation and stale results; no live provider or execution integration."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
               check("config-symlink-test", "test", "test", "Existing fixture uses macOS /private/tmp; intentionally not run on this platform.", status="skipped"),
