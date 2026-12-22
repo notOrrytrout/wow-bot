@@ -7034,10 +7034,12 @@ impl LaneEngine {
                     reason,
                     serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0}),
                 );
-                self.stop_owned_movement(&movement, reason).await;
-                self.release_failed_route(&movement);
-                self.state.pause.insert(PauseReasons::SAFETY);
-                self.waiting("lane paused: movement arrival range unconfirmed".into());
+                self.pause_failed_movement(
+                    &movement,
+                    reason,
+                    "lane paused: movement arrival range unconfirmed".into(),
+                )
+                .await;
                 return true;
             }
             tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, remaining=distance, purpose=?movement.purpose, "owned movement work reached interaction envelope");
@@ -7313,6 +7315,9 @@ impl LaneEngine {
                                 return true;
                             }
                             if movement.route_failures >= 3 {
+                                if self.pause_blocked_quest_turn_in(&movement, &error).await {
+                                    return true;
+                                }
                                 let deferred =
                                     self.record_unreachable_combat_approach(&movement, &error);
                                 self.release_failed_route(&movement);
@@ -7773,6 +7778,12 @@ impl LaneEngine {
                 }
                 if genuine_path_failure
                     && movement.route_failures >= 3
+                    && self.pause_blocked_quest_turn_in(&movement, &error).await
+                {
+                    return true;
+                }
+                if genuine_path_failure
+                    && movement.route_failures >= 3
                     && self.record_unreachable_combat_approach(&movement, &error)
                 {
                     self.watch_route_progress(&movement, ProgressOutcome::Unconfirmed);
@@ -7963,6 +7974,57 @@ impl LaneEngine {
                 .propose_command(GameplayCommand::StopMovement, false)
                 .await;
         }
+    }
+
+    async fn pause_failed_movement(
+        &mut self,
+        movement: &PendingMovement,
+        reason: &str,
+        wait_reason: String,
+    ) {
+        self.stop_owned_movement(movement, reason).await;
+        self.release_failed_route(movement);
+        self.state.pause.insert(PauseReasons::SAFETY);
+        self.waiting(wait_reason);
+    }
+
+    /// Exhausted quest turn-in geometry is blocked work, not a failed combat target.
+    async fn pause_blocked_quest_turn_in(
+        &mut self,
+        movement: &PendingMovement,
+        error: &wow_navigation::NavigationError,
+    ) -> bool {
+        let QuestWorkKey::TurnIn { quest } = movement.work.key else {
+            return false;
+        };
+        if movement.purpose != MovementPurpose::ApproachGroundedTarget
+            || movement.route_failures < 3
+            || !error.is_path_failure()
+        {
+            return false;
+        }
+        let reason = navigation_reason(error);
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "quest_turn_in_route_blocked",
+            serde_json::json!({
+                "quest": quest,
+                "movement_id": movement.runtime.id.0,
+                "work_id": movement.work.id.0,
+                "reason": reason,
+                "attempts": movement.route_failures,
+                "outcome": "operator_review_required",
+            }),
+        );
+        tracing::warn!(lane=?self.state.lane, quest, reason, work_id=?movement.work.id,
+            "quest turn-in route blocked; pausing for operator review");
+        self.pause_failed_movement(
+            movement,
+            "quest_turn_in_route_blocked",
+            format!("lane paused: quest {quest} turn-in route blocked ({reason})"),
+        )
+        .await;
+        true
     }
 
     fn defer_combat_target(&mut self, target: EntityId) {
@@ -25294,6 +25356,47 @@ mod tests {
         assert_eq!(candidates.len(), 5);
         assert_eq!(candidates[0], Vec3::new(1.0, 0.0, 0.0));
         assert!(!candidates.contains(&Vec3::new(300.0, 0.0, 0.0)));
+    }
+
+    #[tokio::test]
+    async fn exhausted_turn_in_route_stops_and_reports_blocked_quest() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(Default::default());
+        let (mut engine, mut outgoing) = test_engine(Mission::quest(MissionId(1)), state);
+        let giver = EntityId(2);
+        let destination = WorldPosition {
+            point: Vec3::new(10., 0., 0.),
+            ..Default::default()
+        };
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest: 783 });
+        engine.queue_world_movement(
+            destination,
+            0.75,
+            Some(GameplayCommand::Interact(giver)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let mut movement = engine.pending_movement.take().unwrap();
+        let error = wow_navigation::NavigationError::LocalGeometryBlocked;
+        movement.route_failures = 2;
+        assert!(!engine.pause_blocked_quest_turn_in(&movement, &error).await);
+        movement.route_failures = 3;
+        assert!(engine.pause_blocked_quest_turn_in(&movement, &error).await);
+        assert!(engine.state.pause.contains(PauseReasons::SAFETY));
+        assert!(engine.pending_movement.is_none());
+        assert!(!engine.combat_target_retry_after.contains_key(&giver));
+        assert_eq!(
+            engine.last_wait_reason.as_deref(),
+            Some("lane paused: quest 783 turn-in route blocked (LocalGeometryBlocked)")
+        );
+        let WorkerToProxy::Action(stop) = outgoing.try_recv().expect("stop movement") else {
+            panic!("expected stop action");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(engine.tick_mission().await);
+        assert!(outgoing.try_recv().is_err());
     }
 
     #[test]
