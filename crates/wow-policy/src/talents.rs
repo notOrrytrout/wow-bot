@@ -165,6 +165,7 @@ pub enum TalentBlocked {
     Pending,
     Backoff,
     UnknownState,
+    LevelTooLow,
     NoPoints,
     InvalidCatalog,
     InvalidBuild,
@@ -244,6 +245,11 @@ pub fn next_point(
         return Err(TalentBlocked::Backoff);
     }
     let ranks = ranked(evidence).ok_or(TalentBlocked::UnknownState)?;
+    // Stock characters do not unlock talents before level 10. The talent
+    // packet can arrive before the corresponding unit level update.
+    if evidence.level < 10 {
+        return Err(TalentBlocked::LevelTooLow);
+    }
     if evidence.free_points.ok_or(TalentBlocked::UnknownState)? == 0 {
         return Err(TalentBlocked::NoPoints);
     }

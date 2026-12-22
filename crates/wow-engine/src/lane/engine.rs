@@ -2214,7 +2214,18 @@ impl LaneEngine {
                 {
                     self.rogue_cheap_shot_sent = false;
                 }
-                if talent_update {
+                let talent_level_update = updated_entity.is_some_and(|entity| {
+                    self.authoritative_player_id() == Some(entity)
+                        && self
+                            .state
+                            .authoritative
+                            .entities
+                            .0
+                            .get(&entity)
+                            .and_then(|player| player.level)
+                            != previous_level
+                });
+                if talent_update || talent_level_update {
                     self.talent_flow.refresh(
                         &self.state.authoritative,
                         self.runtime_tuning.character_development,
@@ -15737,6 +15748,127 @@ mod tests {
         assert_eq!(report(&engine)["result"]["status"], "confirmed");
         assert_eq!(engine.tick_character_development().await, None);
         assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn first_level_up_needs_both_level_and_free_point_in_either_order() {
+        use wow_state::{
+            capabilities::{TalentGroupSnapshot, TalentRank},
+            entities::{EntityKind, EntityState},
+        };
+        let player = EntityId(72);
+        let unit = |level| EntityState {
+            id: player,
+            kind: EntityKind::Player,
+            level: Some(level),
+            health: Some((25, 25)),
+            unit_flags: Some(0),
+            ..Default::default()
+        };
+        let talents = |points, talents: Vec<TalentRank>| ProtocolObservation::PlayerTalents {
+            unspent_points: Some(points),
+            group_count: Some(1),
+            active_group: Some(0),
+            groups: Some(vec![TalentGroupSnapshot {
+                talents: talents.clone(),
+                glyph_properties: vec![],
+            }]),
+            talents,
+            glyph_properties: Some(vec![]),
+        };
+
+        for talent_snapshot_first in [false, true] {
+            let mut state = wow_state::AuthoritativeState::default();
+            reduce(
+                &mut state,
+                ProtocolObservation::EnteredWorld {
+                    character_guid: player.0,
+                    position: Some(WorldPosition::default()),
+                },
+            );
+            reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+            reduce(
+                &mut state,
+                ProtocolObservation::EntityUpsert { entity: unit(9) },
+            );
+            reduce(
+                &mut state,
+                ProtocolObservation::AuraSnapshot {
+                    entity: player,
+                    auras: vec![],
+                },
+            );
+            reduce(&mut state, talents(0, vec![]));
+            let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+            engine.runtime_tuning.character_development.auto_talents = true;
+            engine
+                .runtime_tuning
+                .character_development
+                .specialization_tree = Some(0);
+            assert_eq!(engine.tick_character_development().await, None);
+            let level = ProtocolObservation::EntityUpsert { entity: unit(10) };
+            let point = talents(1, vec![]);
+            let (first, second) = if talent_snapshot_first {
+                (point, level)
+            } else {
+                (level, point)
+            };
+            assert!(engine.handle(LaneMessage::Observation(first)).await);
+            assert_eq!(engine.tick_character_development().await, None);
+            assert!(
+                proxy.try_recv().is_err(),
+                "one level-up observation alone is not enough"
+            );
+            assert!(engine.handle(LaneMessage::Observation(second)).await);
+            assert_eq!(engine.tick_character_development().await, Some(true));
+            let WorkerToProxy::Action(action) =
+                proxy.try_recv().expect("one point after both observations")
+            else {
+                panic!("expected typed talent action");
+            };
+            let GameplayCommand::LearnTalent {
+                character,
+                talent,
+                rank,
+                tree,
+                active_group,
+                observation_revision,
+            } = action.command()
+            else {
+                panic!("expected LearnTalent");
+            };
+            assert_eq!((*character, *rank, *tree, *active_group), (player, 0, 0, 0));
+            assert_eq!(
+                Some(*observation_revision),
+                engine
+                    .state
+                    .authoritative
+                    .capabilities
+                    .talent_observation
+                    .map(|seen| seen.observation_revision),
+            );
+            assert_eq!(engine.tick_character_development().await, None);
+            assert!(proxy.try_recv().is_err(), "queued is not learned");
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(talents(
+                        0,
+                        vec![TalentRank {
+                            talent_id: *talent,
+                            rank: *rank,
+                        }]
+                    )))
+                    .await
+            );
+            let report = engine.talent_flow.report(
+                &engine.state.authoritative,
+                engine.runtime_tuning.character_development,
+                Instant::now(),
+            );
+            assert_eq!(report["result"]["status"], "confirmed");
+            assert_eq!(engine.tick_character_development().await, None);
+            assert!(proxy.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

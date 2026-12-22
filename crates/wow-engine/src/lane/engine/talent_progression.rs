@@ -14,7 +14,7 @@ const MAX_FAILED_ATTEMPTS: u8 = 3;
 #[derive(Default)]
 pub(super) struct TalentFlow {
     scope: Option<TalentScope>,
-    last_key: Option<(TalentScope, u64, Option<u8>)>,
+    last_key: Option<(TalentScope, u64, u16, Option<u8>)>,
     candidate: Option<(u8, TalentPoint)>,
     attempted: Option<u64>,
     pending: Option<PendingPoint>,
@@ -54,7 +54,7 @@ impl PendingPoint {
 }
 
 impl TalentFlow {
-    // Cache preview per talent-specific revision, not per movement/aura tick.
+    // Cache preview per talent revision and observed level, not per movement/aura tick.
     pub fn refresh(
         &mut self,
         state: &AuthoritativeState,
@@ -102,7 +102,12 @@ impl TalentFlow {
             }
         }
 
-        let key = (seen.scope, seen.revision, config.specialization_tree);
+        let key = (
+            seen.scope,
+            seen.revision,
+            seen.level,
+            config.specialization_tree,
+        );
         if self.last_key == Some(key) {
             return;
         }
@@ -157,6 +162,7 @@ impl TalentFlow {
             }
             Err(reason) => {
                 let reason = match reason {
+                    TalentBlocked::LevelTooLow => "talents_unlock_at_level_10",
                     TalentBlocked::NoPoints => "no_unspent_points",
                     TalentBlocked::UnknownState => "talent_state_unknown",
                     TalentBlocked::ConflictingBuild => "existing_build_conflict",
@@ -186,7 +192,13 @@ impl TalentFlow {
         }
         let seen = talent_evidence(state)?;
         if self.attempted == Some(seen.revision)
-            || self.last_key != Some((seen.scope, seen.revision, config.specialization_tree))
+            || self.last_key
+                != Some((
+                    seen.scope,
+                    seen.revision,
+                    seen.level,
+                    config.specialization_tree,
+                ))
         {
             return None;
         }
