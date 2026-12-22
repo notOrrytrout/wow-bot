@@ -44,6 +44,7 @@ pub fn view(snap: &Value, group: &str, op: &str) -> Option<Value> {
             "in_combat": combat["in_combat"],
             "observed_form": combat["form"],
             "observed_pet": combat["pet"],
+            "observed_totems": combat["totem_slots"],
             "observed_cast": combat["cast"],
             "observed_power": character["power"],
             "retained_equipment": character["equipment"],
@@ -87,6 +88,18 @@ mod tests {
                 {"spell": 1, "status":"rejected","reason":"ability_cooldown_active"}
             ]))
         );
+    }
+
+    #[test]
+    fn explain_preserves_unknown_totem_slots_without_inventing_activity() {
+        let input = json!({"combat":{"totem_slots":{
+            "source":"server_totem_created","fire":{"spell":3599},"earth":null
+        }}});
+        let result = view(&input, "combat", "explain").unwrap();
+        assert_eq!(result["observed_totems"]["fire"]["spell"], 3599);
+        assert!(result["observed_totems"]["earth"].is_null());
+        let legacy = view(&json!({"combat":{}}), "combat", "explain").unwrap();
+        assert!(legacy["observed_totems"].is_null());
     }
 
     #[test]

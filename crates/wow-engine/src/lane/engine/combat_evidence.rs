@@ -3,7 +3,22 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use wow_domain::{ActionId, EntityId, time::Millis};
 use wow_policy::combat::selector::{CombatAction, rotation_evidence};
-use wow_state::{ProtocolObservation, Snapshot};
+use wow_state::{AuthoritativeState, ProtocolObservation, Snapshot, totems::TotemSlot};
+
+/// Use only confirmed slot events still within their observed duration.
+pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option<Value> {
+    if !state.session.in_world || state.capabilities.class_id != Some(7) {
+        return None;
+    }
+    let slot = |slot| state.totems.observed_active_at(slot, now);
+    Some(json!({
+        "source": "server_totem_created",
+        "fire": slot(TotemSlot::Fire),
+        "earth": slot(TotemSlot::Earth),
+        "water": slot(TotemSlot::Water),
+        "air": slot(TotemSlot::Air),
+    }))
+}
 
 const CAST_EVIDENCE_WINDOW: Duration = Duration::from_secs(15);
 
@@ -108,6 +123,37 @@ impl CombatEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_totems_show_only_current_creation_evidence() {
+        use wow_state::{reduce, totems::OwnedTotem};
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.capabilities.class_id = Some(7);
+        let before = observed_totems(&state, Millis(100)).unwrap();
+        assert!(before["fire"].is_null());
+        reduce(
+            &mut state,
+            ProtocolObservation::OwnedTotemCreated {
+                owner: EntityId(1),
+                totem: OwnedTotem {
+                    slot: TotemSlot::Fire,
+                    guid: EntityId(2),
+                    spell: 3599,
+                    observed_at: Millis(100),
+                    expires_at: Millis(200),
+                },
+            },
+        );
+        assert_eq!(
+            observed_totems(&state, Millis(199)).unwrap()["fire"]["spell"],
+            3599
+        );
+        assert!(observed_totems(&state, Millis(200)).unwrap()["fire"].is_null());
+        state.session.in_world = false;
+        assert!(observed_totems(&state, Millis(199)).is_none());
+    }
 
     #[test]
     fn unrelated_casts_or_manual_takeovers_do_not_confirm_queued_combat() {

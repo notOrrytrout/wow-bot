@@ -1332,6 +1332,7 @@ impl LaneEngine {
                 "remembered_bankers":recent_count(&self.remembered_bankers, BANKER_MEMORY_MAX_AGE),
             },
             "combat":{"pet":{"guid":state.pet.guid,"active":state.pet.has_active_pet(&state.entities),"attackers":self.safety.encounter.companions},"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i)),
+                "totem_slots":combat_evidence::observed_totems(state, Millis::wall_clock_now()),
                 "rotation":self.combat_evidence.rotation.as_ref(),
                 "pending_action":self.combat_evidence.pending(now),
                 "last_confirmed_result":self.combat_evidence.last_result.as_ref(),
