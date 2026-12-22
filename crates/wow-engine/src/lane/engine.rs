@@ -20212,6 +20212,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maintenance_dispatches_zero_score_gear_to_a_confirmed_empty_slot() {
+        use wow_state::inventory::{
+            EquippedItemInstance, InventoryItemInstance, ItemTemplateMetadata,
+        };
+
+        let (mut engine, mut proxy) = combat_engine();
+        let player = EntityId(1);
+        let ring = EntityId(200);
+        let state = &mut engine.state.authoritative;
+        state.entities.0.remove(&EntityId(9));
+        let actor = state.entities.0.get_mut(&player).unwrap();
+        actor.health = Some((100, 100));
+        actor.level = Some(20);
+        actor.unit_flags = Some(0);
+        actor.mount_display_id = Some(0);
+        state.auras.by_entity.entry(player).or_default();
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipment_authoritative = true;
+        state.inventory.instances_authoritative = true;
+        state.inventory.equipped_items.insert(10, 502); // occupied, metadata unknown
+        state.inventory.equipped_items.insert(11, 0); // confirmed empty
+        state.inventory.item_metadata.insert(
+            501,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 11,
+                ..Default::default()
+            },
+        );
+        state.inventory.instances.insert(
+            ring,
+            InventoryItemInstance {
+                item: 501,
+                guid: ring,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+
+        assert_eq!(engine.tick_maintenance().await, Some(true));
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("zero-score ring was queued")
+        else {
+            panic!("expected equipment action");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::EquipItem {
+                item_guid: ring,
+                destination_slot: 11,
+            }
+        );
+
+        let inventory = &mut engine.state.authoritative.inventory;
+        inventory.equipped_items.insert(11, 501);
+        inventory.equipped_item_instances.insert(
+            11,
+            EquippedItemInstance {
+                item: 501,
+                guid: ring,
+                ..Default::default()
+            },
+        );
+        engine.maintenance_retry_after.clear();
+        assert_eq!(engine.tick_maintenance().await, None);
+        assert!(proxy.try_recv().is_err(), "do not re-equip the same copy");
+    }
+
+    #[tokio::test]
     async fn dwarf_warrior_can_start_quest_loot_combat_without_rage_and_keeps_pull_guard() {
         let target = EntityId(9);
         let (mut engine, mut proxy) = voluntary_pull_fixture();

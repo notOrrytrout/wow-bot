@@ -53,18 +53,10 @@ pub fn best_reward_index(snapshot: &Snapshot, reward_items: &[u32]) -> u32 {
         if best_fallback.is_none_or(|(_, score)| fallback > score) {
             best_fallback = Some((index, fallback));
         }
-        let Some((current_score, new_score)) =
-            crate::gear::equipment_score_comparison(snapshot, item_id)
-        else {
+        let Some(delta) = crate::gear::equipment_reward_gain(snapshot, item_id) else {
             continue;
         };
-        let delta = new_score - current_score;
-        if crate::gear::score_improves_by_fraction(
-            new_score,
-            current_score,
-            crate::gear::OWNED_UPGRADE_MINIMUM_FRACTION,
-        ) && best_upgrade.is_none_or(|(_, score)| delta > score)
-        {
+        if best_upgrade.is_none_or(|(_, score)| delta > score) {
             best_upgrade = Some((index, delta));
         }
     }
@@ -213,6 +205,34 @@ mod tests {
             },
         );
         assert_eq!(missing_score_metadata(&snapshot, &[200]), vec![124]);
+    }
+
+    #[test]
+    fn reward_for_a_confirmed_empty_slot_can_beat_the_vendor_fallback_at_zero_score() {
+        let mut snap = snapshot();
+        let ring = 310;
+        let vendor = 311;
+        snap.state.inventory.item_metadata.insert(
+            ring,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 11,
+                ..Default::default()
+            },
+        );
+        snap.state.inventory.item_metadata.insert(
+            vendor,
+            ItemTemplateMetadata {
+                sell_price: 1000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(best_reward_index(&snap, &[vendor, ring]), 1);
+        snap.state
+            .inventory
+            .equipped_items
+            .extend([(10, ring), (11, ring)]);
+        assert_eq!(best_reward_index(&snap, &[vendor, ring]), 0);
     }
 
     #[test]

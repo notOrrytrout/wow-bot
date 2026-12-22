@@ -182,3 +182,15 @@ The combined macOS run passed 714 tests across domain, policy, engine
 and CLI, with three existing ignores and five previously sandbox-blocked
 socket fixtures excluded. Those four packages passed the Windows x64
 cross-check. No realm, game client, or Windows executable was run.
+
+### Empty equipment slots
+
+A confirmed empty destination contributes zero to the current loadout
+score. A usable owned item can fill that vacancy even if its score is
+also zero. The same decision is used for quest rewards and upgrade
+classification. A vacancy never stands in for an unknown equipped
+item, and a hand swap that displaces an off-hand item remains a
+replacement. Vendor upgrades still have to meet their existing score
+and budget thresholds. The lane regression checks that the worker
+queues an actual equip action for a zero-score ring and doesn't
+repeat it once the physical copy is observed equipped.

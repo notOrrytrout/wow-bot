@@ -17,7 +17,48 @@ pub fn score_improves_by_fraction(
     new_score > current_score && new_score >= current_score + minimum_delta
 }
 
-pub(crate) const OWNED_UPGRADE_MINIMUM_FRACTION: f32 = 0.01;
+#[derive(Clone, Copy)]
+pub(crate) enum UpgradePolicy {
+    Owned,
+    Vendor,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SlotComparison {
+    pub slot: u8,
+    current_score: f32,
+    candidate_score: f32,
+    /// No item is replaced in this slot or displaced from another hand.
+    vacant: bool,
+}
+
+impl SlotComparison {
+    pub(crate) fn gain(self) -> f32 {
+        self.candidate_score - self.current_score
+    }
+
+    pub(crate) fn qualifies(self, policy: UpgradePolicy) -> bool {
+        match policy {
+            // A verified empty slot has no gear to improve on. A usable
+            // neutral item may fill it without clearing a percentage floor.
+            UpgradePolicy::Owned if self.vacant => self.candidate_score >= 0.0,
+            UpgradePolicy::Owned => {
+                score_improves_by_fraction(self.candidate_score, self.current_score, 0.01)
+            }
+            // A vacancy alone does not authorize spending money on gear.
+            UpgradePolicy::Vendor => {
+                score_improves_by_fraction(self.candidate_score, self.current_score, 0.05)
+            }
+        }
+    }
+
+    fn selection_key(self, policy: Option<UpgradePolicy>) -> (bool, f32) {
+        (
+            policy.is_some_and(|policy| self.qualifies(policy)),
+            self.gain(),
+        )
+    }
+}
 
 const MAIN_HAND: u8 = 15;
 const OFF_HAND: u8 = 16;
@@ -396,14 +437,27 @@ fn weapon_damage_score(metadata: &ItemTemplateMetadata, class: u8, spec_tree: Op
 /// Compare a usable item with its best observed equipment slot.
 /// Missing equipment, class, level, or item-template facts stay unknown.
 pub fn equipment_score_comparison(snapshot: &Snapshot, item_id: u32) -> Option<(f32, f32)> {
+    let comparison = equipment_comparison(snapshot, item_id, None)?;
+    Some((comparison.current_score, comparison.candidate_score))
+}
+
+fn equipment_comparison(
+    snapshot: &Snapshot,
+    item_id: u32,
+    policy: Option<UpgradePolicy>,
+) -> Option<SlotComparison> {
     let inventory = &snapshot.state.inventory;
-    if !inventory.equipment_authoritative || !inventory.equipment_slots_authoritative {
-        return None;
-    }
+    // The slot snapshot is checked by best_slot; a separate ranged-weapon
+    // observation is not evidence about an empty ring or armor slot.
     let metadata = inventory.item_metadata.get(&item_id)?;
     let player = EntityId(snapshot.state.session.character_guid?);
-    let (_, old, new) = best_slot(snapshot, player, metadata, None)?;
-    Some((old, new))
+    best_slot(snapshot, player, metadata, policy)
+}
+
+pub(crate) fn equipment_reward_gain(snapshot: &Snapshot, item_id: u32) -> Option<f32> {
+    let policy = UpgradePolicy::Owned;
+    let comparison = equipment_comparison(snapshot, item_id, Some(policy))?;
+    comparison.qualifies(policy).then(|| comparison.gain())
 }
 
 /// Share slot conflicts, proficiency and displaced gear costs across
@@ -412,8 +466,8 @@ pub(crate) fn best_slot(
     snapshot: &Snapshot,
     player: EntityId,
     metadata: &ItemTemplateMetadata,
-    minimum: Option<f32>,
-) -> Option<(u8, f32, f32)> {
+    policy: Option<UpgradePolicy>,
+) -> Option<SlotComparison> {
     let inventory = &snapshot.state.inventory;
     if !inventory.equipment_slots_authoritative {
         return None;
@@ -435,19 +489,22 @@ pub(crate) fn best_slot(
             score
         }
     };
-    let mut best: Option<(u8, f32, f32)> = None;
-    for slot in slots {
-        if !equipment_slot_allowed(&snapshot.state, metadata, *slot) {
+    let mut best: Option<SlotComparison> = None;
+    for &slot in slots {
+        if !equipment_slot_allowed(&snapshot.state, metadata, slot) {
             continue;
         }
-        let new_score = slot_score(metadata, *slot);
-        let mut current_score = if let Some(equipped_id) = inventory
-            .equipped_items
-            .get(slot)
-            .filter(|item| **item != 0)
-        {
-            let equipped = inventory.item_metadata.get(equipped_id)?;
-            if *slot == OFF_HAND
+        let mut comparison = SlotComparison {
+            slot,
+            current_score: 0.0,
+            candidate_score: slot_score(metadata, slot),
+            vacant: true,
+        };
+        if let Some(equipped_id) = observed_equipped_item(inventory, slot) {
+            let Some(equipped) = inventory.item_metadata.get(&equipped_id) else {
+                continue;
+            };
+            if slot == OFF_HAND
                 && metadata.item_class == 2
                 && equipped.inventory_type == 14
                 && is_tank_spec(class, spec)
@@ -456,33 +513,40 @@ pub(crate) fn best_slot(
                 // an item's raw stats. Don't trade it for off-hand damage.
                 continue;
             }
-            slot_score(equipped, *slot)
-        } else {
-            0.0
-        };
-        if let Some(displaced) = displaced_hand(metadata, *slot)
-            && let Some(offhand_id) = inventory
-                .equipped_items
-                .get(&displaced)
-                .filter(|item| **item != 0)
+            comparison.current_score = slot_score(equipped, slot);
+            comparison.vacant = false;
+        }
+        if let Some(displaced) = displaced_hand(metadata, slot)
+            && let Some(offhand_id) = observed_equipped_item(inventory, displaced)
         {
-            let offhand = inventory.item_metadata.get(offhand_id)?;
+            let Some(offhand) = inventory.item_metadata.get(&offhand_id) else {
+                continue;
+            };
             if offhand.inventory_type == 14 && is_tank_spec(class, spec) {
                 continue;
             }
-            current_score += slot_score(offhand, displaced);
+            comparison.current_score += slot_score(offhand, displaced);
+            comparison.vacant = false;
         }
-        if current_score.is_finite()
-            && new_score.is_finite()
-            && minimum.is_none_or(|fraction| {
-                score_improves_by_fraction(new_score, current_score, fraction)
+        if comparison.current_score.is_finite()
+            && comparison.candidate_score.is_finite()
+            && comparison.gain().is_finite()
+            && best.is_none_or(|current| {
+                comparison.selection_key(policy) > current.selection_key(policy)
             })
-            && best.is_none_or(|(_, old, new)| new_score - current_score > new - old)
         {
-            best = Some((*slot, current_score, new_score));
+            best = Some(comparison);
         }
     }
     best
+}
+
+fn observed_equipped_item(inventory: &InventoryState, slot: u8) -> Option<u32> {
+    inventory
+        .equipped_items
+        .get(&slot)
+        .copied()
+        .filter(|&id| id != 0)
 }
 
 /// Return whether an observed item is a usable equipment upgrade.
@@ -503,12 +567,9 @@ pub fn usable_equipment_upgrade(snapshot: &Snapshot, item_id: u32) -> Option<boo
     if equipment_blocker(&snapshot.state, metadata, class, level.min(255) as u8).is_some() {
         return Some(false);
     }
-    let (current, new) = equipment_score_comparison(snapshot, item_id)?;
-    Some(score_improves_by_fraction(
-        new,
-        current,
-        OWNED_UPGRADE_MINIMUM_FRACTION,
-    ))
+    let policy = UpgradePolicy::Owned;
+    let comparison = equipment_comparison(snapshot, item_id, Some(policy))?;
+    Some(comparison.qualifies(policy))
 }
 
 fn armor_weight(class: u8, spec_tree: Option<u8>, inventory_type: u32) -> f32 {
@@ -848,9 +909,10 @@ mod tests {
                 &Snapshot::from_state(state),
                 EntityId(1),
                 &candidate,
-                Some(0.01),
+                Some(UpgradePolicy::Owned),
             )
-            .map(|(slot, _, _)| slot)
+            .filter(|comparison| comparison.qualifies(UpgradePolicy::Owned))
+            .map(|comparison| comparison.slot)
         };
         assert_eq!(pick(&state), None);
         assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
@@ -869,6 +931,89 @@ mod tests {
         assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
         state.inventory.equipped_items.remove(&MAIN_HAND);
         assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+    }
+
+    #[test]
+    fn zero_score_only_qualifies_for_a_confirmed_vacant_loadout_slot() {
+        let mut state = hand_state();
+        let ring = 501;
+        let unknown = 502;
+        let item = ItemTemplateMetadata {
+            item_class: 4,
+            inventory_type: 11,
+            ..Default::default()
+        };
+        state.inventory.item_metadata.insert(ring, item.clone());
+        state.inventory.equipped_items.insert(10, unknown);
+        state.inventory.equipped_items.insert(11, 0);
+        state.inventory.equipment_authoritative = false; // separate ranged observation
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            equipment_score_comparison(&snapshot, ring),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(usable_equipment_upgrade(&snapshot, ring), Some(true));
+        assert_eq!(equipment_reward_gain(&snapshot, ring), Some(0.0));
+        let pick = |state: &AuthoritativeState, policy| {
+            best_slot(
+                &Snapshot::from_state(state),
+                EntityId(1),
+                &item,
+                Some(policy),
+            )
+            .filter(|comparison| comparison.qualifies(policy))
+            .map(|comparison| comparison.slot)
+        };
+        assert_eq!(pick(&state, UpgradePolicy::Owned), Some(11));
+        assert_eq!(pick(&state, UpgradePolicy::Vendor), None);
+
+        state.inventory.equipment_slots_authoritative = false;
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), ring),
+            None
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(11, ring);
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), ring),
+            Some(false)
+        );
+        assert_eq!(pick(&state, UpgradePolicy::Owned), None);
+    }
+
+    #[test]
+    fn empty_main_hand_is_not_a_vacancy_if_the_new_item_displaces_a_shield() {
+        let mut state = hand_state();
+        state.inventory.equipped_items.remove(&MAIN_HAND);
+        state.inventory.equipped_items.insert(OFF_HAND, 502);
+        state.inventory.item_metadata.insert(
+            502,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 14,
+                subclass: 6,
+                ..Default::default()
+            },
+        );
+        state.professions.skills.insert(172, (1, 100));
+        state.inventory.item_metadata.insert(
+            501,
+            ItemTemplateMetadata {
+                item_class: 2,
+                inventory_type: 17,
+                subclass: 1,
+                ..Default::default()
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(equipment_score_comparison(&snapshot, 501), Some((0.0, 0.0)));
+        assert_eq!(usable_equipment_upgrade(&snapshot, 501), Some(false));
+
+        state.inventory.equipped_items.remove(&OFF_HAND);
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), 501),
+            Some(true)
+        );
     }
 
     #[test]
@@ -952,9 +1097,10 @@ mod tests {
                 &Snapshot::from_state(state),
                 EntityId(1),
                 &offhand,
-                Some(0.01),
+                Some(UpgradePolicy::Owned),
             )
-            .map(|(slot, _, _)| slot)
+            .filter(|comparison| comparison.qualifies(UpgradePolicy::Owned))
+            .map(|comparison| comparison.slot)
         };
         assert_eq!(pick(&state), None);
         state

@@ -1915,7 +1915,7 @@ fn gear_upgrade(
             snapshot,
             player,
             metadata,
-            crate::gear::OWNED_UPGRADE_MINIMUM_FRACTION,
+            crate::gear::UpgradePolicy::Owned,
         ) else {
             continue;
         };
@@ -2001,7 +2001,12 @@ pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option
         return None;
     }
     let metadata = inventory.item_metadata.get(&item)?;
-    best_gear_destination(snapshot, player, metadata, 0.05)
+    best_gear_destination(
+        snapshot,
+        player,
+        metadata,
+        crate::gear::UpgradePolicy::Vendor,
+    )
 }
 
 /// Keep vendor gear spending within the legacy percentage cap and lane reserve.
@@ -2013,11 +2018,12 @@ fn best_gear_destination(
     snapshot: &Snapshot,
     player: EntityId,
     metadata: &wow_state::inventory::ItemTemplateMetadata,
-    minimum_fraction: f32,
+    policy: crate::gear::UpgradePolicy,
 ) -> Option<(u8, f32)> {
-    let (slot, old, new) =
-        crate::gear::best_slot(snapshot, player, metadata, Some(minimum_fraction))?;
-    Some((slot, new - old))
+    let comparison = crate::gear::best_slot(snapshot, player, metadata, Some(policy))?;
+    comparison
+        .qualifies(policy)
+        .then(|| (comparison.slot, comparison.gain()))
 }
 
 /// Buy an optional gear upgrade only from a current nearby seller and within a small wallet cap.
