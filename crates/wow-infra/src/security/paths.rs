@@ -3,6 +3,23 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Gate protected filesystem operations before any data is read or written.
+/// No platform lacking verified owner-only enforcement may silently downgrade.
+pub fn require_private_fs_support() -> io::Result<()> {
+    require_private_fs_support_for(cfg!(unix))
+}
+
+fn require_private_fs_support_for(supported: bool) -> io::Result<()> {
+    if supported {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private ACL enforcement is not implemented on this platform",
+        ))
+    }
+}
+
 pub fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     if rel.components().any(|c| {
         matches!(
@@ -19,13 +36,16 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
-        if let Ok(md) = fs::symlink_metadata(&current)
-            && md.file_type().is_symlink()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("protected path traverses symlink: {}", current.display()),
-            ));
+        match fs::symlink_metadata(&current) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("protected path traverses symlink: {}", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -33,9 +53,19 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn secure_private_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     reject_symlink_path(path)?;
-    fs::create_dir_all(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    reject_symlink_path(path)?;
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private directory is not a directory",
+        ));
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     let mode = fs::metadata(path)?.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -49,17 +79,29 @@ pub fn secure_private_dir(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub fn secure_private_file(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         secure_private_dir(parent)?;
     }
     reject_symlink_path(path)?;
-    if !path.exists() {
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private file is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .mode(0o600)
+                .write(true)
+                .open(path)?;
+        }
+        Err(error) => return Err(error),
     }
+    reject_symlink_path(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let mode = fs::metadata(path)?.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -73,15 +115,67 @@ pub fn secure_private_file(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub fn secure_private_dir(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "private ACL enforcement is not implemented on this platform",
-    ))
+    require_private_fs_support()
 }
 #[cfg(not(unix))]
 pub fn secure_private_file(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "private ACL enforcement is not implemented on this platform",
-    ))
+    require_private_fs_support()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_private_fs_fails_closed() {
+        let error = require_private_fs_support_for(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(require_private_fs_support_for(true).is_ok());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_platform_leaves_private_target_absent() {
+        let root =
+            std::env::temp_dir().join(format!("private-fs-unsupported-{}", std::process::id()));
+        assert!(!root.exists(), "synthetic location unexpectedly exists");
+        assert_eq!(
+            secure_private_dir(&root).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            secure_private_file(&root.join("fixture"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_paths_have_restricted_modes_and_reject_wrong_type() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::var_os("WOW_PRIVATE_FS_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap());
+        let root = base.join(format!("private-fs-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = root.join("owned").join("fixture");
+        secure_private_file(&fixture).unwrap();
+        assert_eq!(
+            fs::metadata(fixture.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&fixture).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(secure_private_file(fixture.parent().unwrap()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

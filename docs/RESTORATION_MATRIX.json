@@ -1701,12 +1701,13 @@
     }
   ],
   "summary": {
-    "blocked-data": 6,
-    "blocked-proxy": 22,
+    "blocked-data": 4,
+    "blocked-proxy": 17,
     "disabled": 1,
     "improved": 19,
-    "restored": 2,
-    "unresolved": 4
+    "partial": 4,
+    "restored": 6,
+    "unresolved": 3
   },
   "verification_report": "LEGACY_RESTORATION_VERIFICATION.md",
   "continuation_baseline": "723f4c0acc312e93dc1ece0411ea9375d6a0f619",

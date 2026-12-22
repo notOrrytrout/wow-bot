@@ -53,6 +53,9 @@ jobs:
           tools/tests/test_validation_evidence.py
           tools/tests/test_check_release_archive.py
           tools/tests/test_offline_review_lifecycle_contract.py
+          tools/tests/test_restoration_matrix_summary.py
+      - name: Check derived restoration matrix summary
+        run: '"$PYTHON" tools/restoration_matrix_summary.py'
       # Hosted runners may need to retrieve locked dependencies for these library
       # test binaries. Tests themselves run offline; no app or service is started.
       - name: Prepare only domain and infrastructure library tests
@@ -69,6 +72,8 @@ jobs:
       - name: Test protected config and roster inputs
         if: runner.os == 'macOS'
         run: cargo test --locked --offline -p wow-infra --lib toml_config_and_roster_loaders_keep_symlink_error_context
+      - name: Test protected path helpers and unsupported-platform rejection
+        run: cargo test --locked --offline -p wow-infra --lib security::paths::tests
       - name: Test neutral P1 diagnostics, schema, setup and content integrity
         run: |
           for filter in logging::structured::tests config::app::tests::supported config::startup_paths::tests world_knowledge::generate::tests; do
@@ -101,12 +106,14 @@ jobs:
           checks = [
               check("workspace-metadata", "check", "not-applicable", "Locked offline cargo metadata, no dependencies."),
               check("neutral-format", "format", "not-applicable", "Selected domain, security and configuration source files only."),
-              check("standalone-tooling", "test", "not-applicable", "Revision evidence, release archive and offline lifecycle synthetic unittest files; counts not captured here."),
+              check("standalone-tooling", "test", "not-applicable", "Revision evidence, release archive, offline lifecycle and restoration summary synthetic unittest files; counts not captured here."),
               check("neutral-library-build", "build", "test", "Only wow-domain and wow-infra library test binaries; no application builds."),
               check("neutral-library-lint", "lint", "dev", "Offline Clippy for wow-domain and wow-infra libraries; warnings are not promoted to errors."),
               check("domain-unit-tests", "test", "test", "Offline wow-domain library tests; individual counts not captured here."),
               check("workspace-discovery-tests", "test", "test", "Offline wow-infra config::data_dir::tests; individual counts not captured here."),
               check("settings-decoding-tests", "test", "test", "Offline wow-infra settings text decoding test filter; individual counts not captured here."),
+              check("restoration-summary", "check", "not-applicable", "Aggregate matches the current historical row dispositions; no acceptance statuses changed."),
+              check("private-paths", "test", "test", "Synthetic protected-path helpers and platform-specific unsupported or Unix mode checks; not native Windows ACL verification."),
               check("p1-infra-regressions", "test", "test", "Offline diagnostics, config compatibility, setup and content integrity test groups; counts not captured here."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
