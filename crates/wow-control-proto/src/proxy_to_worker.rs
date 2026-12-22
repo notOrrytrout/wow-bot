@@ -17,7 +17,7 @@ pub struct OwnershipSnapshot {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProxyToWorker {
-    Observation(ProtocolObservation),
+    Observation(Box<ProtocolObservation>),
     OwnershipChanged(OwnershipSnapshot),
     MovementFence(MovementEpoch),
     ActionResult {
@@ -35,4 +35,30 @@ pub enum ProxyToWorker {
         character_guid: u64,
         mission_id: MissionId,
     },
+}
+
+impl ProxyToWorker {
+    pub fn observation(value: ProtocolObservation) -> Self {
+        Self::Observation(Box::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_keeps_the_original_wire_format() {
+        let json = r#"{"Observation":{"EnteredWorld":{"character_guid":1,"position":null}}}"#;
+        let message = ProxyToWorker::observation(ProtocolObservation::EnteredWorld {
+            character_guid: 1,
+            position: None,
+        });
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert!(matches!(
+            serde_json::from_str::<ProxyToWorker>(json).unwrap(),
+            ProxyToWorker::Observation(value)
+                if matches!(*value, ProtocolObservation::EnteredWorld { character_guid: 1, position: None })
+        ));
+    }
 }

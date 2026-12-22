@@ -323,7 +323,7 @@ impl ConfiguredSessionActor {
                 };
                 let movement_guard = self.lock_movement_gate().await;
                 if event == "player_talent_takeover" {
-                    self.send_worker(ProxyToWorker::Observation(
+                    self.send_worker(ProxyToWorker::observation(
                         ProtocolObservation::PlayerTalentInput,
                     ))
                     .await;
@@ -540,13 +540,13 @@ impl ConfiguredSessionActor {
                     && world == self.world_generation
                     && !self.state.world_transfer_held
                 {
-                    self.send_worker(ProxyToWorker::Observation(observation))
+                    self.send_worker(ProxyToWorker::observation(observation))
                         .await;
                 }
                 false
             }
             SessionMessage::Observation(observation) => {
-                self.send_worker(ProxyToWorker::Observation(observation))
+                self.send_worker(ProxyToWorker::observation(observation))
                     .await;
                 false
             }
@@ -1638,9 +1638,8 @@ mod tests {
         if matches!(input, HandoffInput::Talent) {
             assert!(matches!(
                 worker_rx.try_recv(),
-                Ok(ProxyToWorker::Observation(
-                    ProtocolObservation::PlayerTalentInput
-                ))
+                Ok(ProxyToWorker::Observation(value))
+                    if matches!(*value, ProtocolObservation::PlayerTalentInput)
             ));
         }
     }

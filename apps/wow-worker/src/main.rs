@@ -322,7 +322,7 @@ async fn read_control(
         match message {
             SupervisorWire::Proxy(ProxyToWorker::Observation(observation)) => {
                 if lane_tx
-                    .send(LaneMessage::Observation(observation))
+                    .send(LaneMessage::Observation(*observation))
                     .await
                     .is_err()
                 {
@@ -628,13 +628,13 @@ mod tests {
         let position = wow_domain::WorldPosition::default();
         let login = tokio::time::Instant::now();
         for frame in [
-            SupervisorWire::Proxy(ProxyToWorker::Observation(
+            SupervisorWire::Proxy(ProxyToWorker::observation(
                 ProtocolObservation::EnteredWorld {
                     character_guid: 1,
                     position: Some(position),
                 },
             )),
-            SupervisorWire::Proxy(ProxyToWorker::Observation(
+            SupervisorWire::Proxy(ProxyToWorker::observation(
                 ProtocolObservation::EntityUpsert {
                     entity: wow_state::entities::EntityState {
                         id: wow_domain::EntityId(1),
@@ -645,7 +645,7 @@ mod tests {
                     },
                 },
             )),
-            SupervisorWire::Proxy(ProxyToWorker::Observation(
+            SupervisorWire::Proxy(ProxyToWorker::observation(
                 ProtocolObservation::QuestProgress {
                     quest: 42,
                     objectives: vec![0],
