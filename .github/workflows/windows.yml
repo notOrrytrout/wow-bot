@@ -36,8 +36,14 @@ jobs:
           $caps = .\target\release\wowctl.exe capabilities --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $caps.local_ipc -ne $false) { throw 'Unexpected CLI capabilities' }
           New-Item -ItemType Directory -Path package
-          Copy-Item -Path target/release/wowctl.exe,target/release/wow-bot-supervisor.exe,target/release/wow-bot-worker.exe,config.example.toml,bots.example.toml,docs/WINDOWS.md -Destination package
+          $packageSources = @(python tools/check_release_archive.py --list-source-paths)
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to determine release package inputs' }
+          Copy-Item -LiteralPath $packageSources -Destination package
           Set-Content -Path package/REVISION.txt -Value $env:GITHUB_SHA
+      - name: Validate release package privacy and revision
+        run: |
+          python tools/check_release_archive.py package --expected-revision $env:GITHUB_SHA --source-root .
+          if ($LASTEXITCODE -ne 0) { throw 'Release package validation failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: wow-bot-windows-x64
