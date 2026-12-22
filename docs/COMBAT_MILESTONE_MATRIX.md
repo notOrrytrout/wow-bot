@@ -113,15 +113,37 @@ petless Hunter close-range melee, and Rogue Eviscerate at four or five
 observed points on the current target. The following still need matched
 evidence or behavior tests before claiming parity:
 
-- **Warrior:** target-scoped Overpower expiry and pending/consumed
-  acknowledgments for additional next-swing abilities.
-- **Warlock:** modified Life Tap costs and Drain Soul XP eligibility.
+- **Warrior:** pending/consumed acknowledgments for additional next-swing
+  abilities outside the tested cases.
+- **Warlock:** in-combat Life Tap, custom health costs, and Drain Soul XP eligibility.
 - **Rogue:** reliable target geometry and stealth for rear openers.
 - **Paladin and Priest:** seal/blessing choice and shield timing.
 - **Mage and Druid:** mana-channel use and form/HoT sequencing.
-- **Shaman and Death Knight:** deployed totem/proc state and
-  disease-dependent ability ordering.
+- **Shaman:** totem package selection, deployment, and range/coverage policy.
+- **Death Knight:** proc state and disease-dependent ability ordering.
 
 Verified source support for shared interrupts, heals, owned DoTs,
 resources, forms, reagents, runes and all ten class priority sets is not
 the same thing as a full legacy class port.
+
+### Follow-up: Life Tap, Overpower, and Shaman totems
+
+- **Life Tap** uses a bounded stock WotLK/AzerothCore health debit for each
+  known rank. It runs only in eligible out-of-combat maintenance at 35% mana
+  or less and retains at least 60% health after the maximum debit. Another
+  attempt needs a newer observation with both health and mana changed in
+  the same player/world scope, plus the retry interval. A dispatch alone is
+  not evidence of a successful tap.
+- **Overpower** accepts a fresh dodge window on the actual target or a live
+  self-applied Taste for Blood proc. Both still require ordinary readiness
+  and known hostile range; successful same-player casts consume the old
+  evidence. Learning the talent alone does not make Overpower available.
+- **Shaman totem tracking** uses the current player’s server slot updates
+  and matches removals to the exact totem. Visibility loss alone does not
+  establish removal. In `wowctl --lane 1 combat explain --json`,
+  `observed_totems` shows the four slots in the retained snapshot. A null
+  slot means no currently supported creation evidence, not proof the slot
+  is empty or that a cast is needed. This change does not deploy totems.
+
+The fixtures are offline; no live cast, totem deployment, or restart is
+part of this verification.
