@@ -75,3 +75,26 @@ metadata entered by the operator, `mission-summary` displays the last saved
 observation, and `mission-clear --confirm` explicitly clears it. Stale local
 handles and older observation timestamps are rejected. This is not full legacy
 assignment persistence and no runtime or live acceptance is claimed.
+
+## Durable reviewed outcome memory
+
+The legacy memory implementation retained outcomes across restarts. This bounded
+operator-reviewed portion uses `ReviewedOutcomeMemory` and the existing private
+versioned record envelope instead of a separate storage implementation. Each
+record retains a closed observation category, outcome label, reviewer-declared
+source kind, complete lowercase source revision, local ID and review timestamp.
+No arbitrary text, targets, credentials, observations of third-party players,
+permissions, executable decisions, or live model context are stored. Source
+labels and revision IDs are provenance assertions, not proof of correctness.
+
+The offline review utility supports `memory-add KIND OUTCOME SOURCE REVISION`,
+`memory-list`, `memory-delete ID`, and `memory-clear --confirm`. Kinds are
+`task_outcome`, `mission_review`, `state_ownership`, `human_handoff`, `data_integrity`.
+Outcome values are `confirmed`, `rejected`, `incomplete`; sources are
+`offline_fixture`, `historical_report`, `operator_observation`. The store rejects
+malformed revisions, over-capacity writes, backwards timestamps, stale local
+handles and invalid persisted records. Retention is bounded to 128 records;
+records are not silently evicted. Explicit deletion is not forensic erasure.
+No automatic learning, live decision consultation or runtime integration is
+provided. This is the inspectable user-reviewed portion of persistence, not
+full legacy learned-memory parity.

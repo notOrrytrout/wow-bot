@@ -30,9 +30,11 @@ const DIRECTORY: &str = "operator-review";
 const ASSIGNMENT_FILE: &str = "assignment-reviews.json";
 const DIAGNOSTIC_FILE: &str = "diagnostic-memory.json";
 const MISSION_REVIEW_FILE: &str = "mission-review.json";
+const REVIEWED_MEMORY_FILE: &str = "reviewed-memory.json";
 const FORMAT_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_ASSIGNMENT_RECORDS: usize = 128;
+pub const MAX_REVIEWED_MEMORY_RECORDS: usize = 128;
 pub const MAX_DIAGNOSTIC_RECORDS: usize = 512;
 pub const MAX_DIAGNOSTIC_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -615,6 +617,148 @@ impl DiagnosticMemory {
     }
 }
 
+/// Closed provenance for an explicitly reviewed, non-operational observation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedEvidenceSource {
+    OfflineFixture,
+    HistoricalReport,
+    OperatorObservation,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedObservationKind {
+    TaskOutcome,
+    MissionReview,
+    StateOwnership,
+    HumanHandoff,
+    DataIntegrity,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedOutcome {
+    Confirmed,
+    Rejected,
+    Incomplete,
+}
+
+/// Complete lowercase source object ID; no paths, arbitrary text, or payloads.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ReviewedSourceRevision(String);
+impl ReviewedSourceRevision {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let revision = Self(value.into());
+        revision.validate()?;
+        Ok(revision)
+    }
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.0.len(), 40 | 64)
+            || !self
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RecordError::InvalidData);
+        }
+        Ok(())
+    }
+}
+
+/// Human-reviewed evidence labels, not autonomous learned instructions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedMemoryRecord {
+    pub id: u64,
+    pub kind: ReviewedObservationKind,
+    pub outcome: ReviewedOutcome,
+    pub source: ReviewedEvidenceSource,
+    pub source_revision: ReviewedSourceRevision,
+    pub reviewed_at_ms: u64,
+}
+
+type ReviewedMemoryState = RecordData<ReviewedMemoryRecord>;
+impl RecordState for ReviewedMemoryState {
+    fn validate(&self) -> Result<()> {
+        if self.records.len() > MAX_REVIEWED_MEMORY_RECORDS
+            || self
+                .records
+                .windows(2)
+                .any(|pair| pair[1].reviewed_at_ms < pair[0].reviewed_at_ms)
+        {
+            return Err(RecordError::InvalidData);
+        }
+        for record in &self.records {
+            record.source_revision.validate()?;
+        }
+        validate_ids(self.next_id, self.records.iter().map(|record| record.id))
+    }
+}
+
+/// Bounded, inert local memory of reviewed outcomes with provenance. Source
+/// labels and revisions are reviewer assertions, not evidence verification.
+/// No live-runtime hooks, retrieval into decision contexts, or actuation exist.
+pub struct ReviewedOutcomeMemory {
+    file: LocalFile<ReviewedMemoryState>,
+}
+impl ReviewedOutcomeMemory {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            file: LocalFile::open(root.as_ref(), REVIEWED_MEMORY_FILE)?,
+        })
+    }
+    pub fn records(&self) -> &[ReviewedMemoryRecord] {
+        &self.file.state.records
+    }
+    pub fn append(
+        &mut self,
+        kind: ReviewedObservationKind,
+        outcome: ReviewedOutcome,
+        source: ReviewedEvidenceSource,
+        source_revision: ReviewedSourceRevision,
+        now_ms: u64,
+    ) -> Result<u64> {
+        source_revision.validate()?;
+        let mut candidate = self.file.state.clone();
+        if candidate.records.len() >= MAX_REVIEWED_MEMORY_RECORDS {
+            return Err(RecordError::Capacity);
+        }
+        if candidate
+            .records
+            .last()
+            .is_some_and(|last| now_ms < last.reviewed_at_ms)
+        {
+            return Err(RecordError::Clock);
+        }
+        let id = allocate_id(&mut candidate.next_id)?;
+        candidate.records.push(ReviewedMemoryRecord {
+            id,
+            kind,
+            outcome,
+            source,
+            source_revision,
+            reviewed_at_ms: now_ms,
+        });
+        self.file.commit(candidate)?;
+        Ok(id)
+    }
+    pub fn delete(&mut self, id: u64) -> Result<bool> {
+        let mut candidate = self.file.state.clone();
+        let previous = candidate.records.len();
+        candidate.records.retain(|record| record.id != id);
+        let removed = candidate.records.len() != previous;
+        self.file.commit(candidate)?;
+        Ok(removed)
+    }
+    pub fn clear(&mut self) -> Result<()> {
+        let mut candidate = self.file.state.clone();
+        candidate.records.clear();
+        self.file.commit(candidate)
+    }
+}
+
 // Pure synthetic local fixtures. Unsupported private-filesystem platforms do
 // not get a fallback that weakens permissions.
 #[cfg(all(test, unix))]
@@ -659,6 +803,124 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reviewed_memory_preserves_outcome_and_provenance_across_reopen() {
+        let root = Fixture::new();
+        let revision = ReviewedSourceRevision::new("a".repeat(40)).unwrap();
+        let mut memory = ReviewedOutcomeMemory::open(&root.0).unwrap();
+        let id = memory
+            .append(
+                ReviewedObservationKind::TaskOutcome,
+                ReviewedOutcome::Incomplete,
+                ReviewedEvidenceSource::OfflineFixture,
+                revision.clone(),
+                10,
+            )
+            .unwrap();
+        drop(memory);
+        let mut reopened = ReviewedOutcomeMemory::open(&root.0).unwrap();
+        let entry = &reopened.records()[0];
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.outcome, ReviewedOutcome::Incomplete);
+        assert_eq!(entry.source_revision, revision);
+        assert!(reopened.delete(id).unwrap());
+        assert!(
+            ReviewedOutcomeMemory::open(&root.0)
+                .unwrap()
+                .records()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reviewed_memory_rejects_invalid_provenance_clock_rollback_and_stale_updates() {
+        let root = Fixture::new();
+        assert!(ReviewedSourceRevision::new("synthetic/private/path").is_err());
+        assert!(ReviewedSourceRevision::new("G".repeat(40)).is_err());
+        let revision = ReviewedSourceRevision::new("b".repeat(64)).unwrap();
+        let mut first = ReviewedOutcomeMemory::open(&root.0).unwrap();
+        let mut stale = ReviewedOutcomeMemory::open(&root.0).unwrap();
+        let id = first
+            .append(
+                ReviewedObservationKind::StateOwnership,
+                ReviewedOutcome::Confirmed,
+                ReviewedEvidenceSource::HistoricalReport,
+                revision.clone(),
+                50,
+            )
+            .unwrap();
+        assert_eq!(
+            first.append(
+                ReviewedObservationKind::TaskOutcome,
+                ReviewedOutcome::Incomplete,
+                ReviewedEvidenceSource::OfflineFixture,
+                revision.clone(),
+                49
+            ),
+            Err(RecordError::Clock)
+        );
+        assert_eq!(stale.clear(), Err(RecordError::Conflict));
+        first.clear().unwrap();
+        assert!(
+            first
+                .append(
+                    ReviewedObservationKind::DataIntegrity,
+                    ReviewedOutcome::Rejected,
+                    ReviewedEvidenceSource::OperatorObservation,
+                    revision,
+                    51
+                )
+                .unwrap()
+                > id
+        );
+    }
+
+    #[test]
+    fn reviewed_memory_capacity_rejects_without_silent_eviction() {
+        let root = Fixture::new();
+        let revision = ReviewedSourceRevision::new("c".repeat(40)).unwrap();
+        let mut memory = ReviewedOutcomeMemory::open(&root.0).unwrap();
+        let mut first = 0;
+        for now in 0..MAX_REVIEWED_MEMORY_RECORDS as u64 {
+            let id = memory
+                .append(
+                    ReviewedObservationKind::MissionReview,
+                    ReviewedOutcome::Incomplete,
+                    ReviewedEvidenceSource::OperatorObservation,
+                    revision.clone(),
+                    now,
+                )
+                .unwrap();
+            if now == 0 {
+                first = id;
+            }
+        }
+        assert_eq!(
+            memory.append(
+                ReviewedObservationKind::TaskOutcome,
+                ReviewedOutcome::Confirmed,
+                ReviewedEvidenceSource::OfflineFixture,
+                revision,
+                1000
+            ),
+            Err(RecordError::Capacity)
+        );
+        assert_eq!(memory.records().len(), MAX_REVIEWED_MEMORY_RECORDS);
+        assert_eq!(memory.records()[0].id, first);
+    }
+
+    #[test]
+    fn reviewed_memory_does_not_accept_invalid_source_revision_from_disk() {
+        let root = Fixture::new();
+        let bad = br#"{"format_version":1,"data":{"next_id":2,"records":[{"id":1,"kind":"task_outcome","outcome":"confirmed","source":"offline_fixture","source_revision":"not-a-revision","reviewed_at_ms":1}]}}"#;
+        root.write_private(REVIEWED_MEMORY_FILE, bad);
+        assert_eq!(
+            ReviewedOutcomeMemory::open(&root.0).err(),
+            Some(RecordError::InvalidData)
+        );
+        assert_eq!(fs::read(root.file(REVIEWED_MEMORY_FILE)).unwrap(), bad);
     }
 
     #[test]

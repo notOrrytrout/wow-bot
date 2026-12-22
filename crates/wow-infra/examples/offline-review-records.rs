@@ -12,11 +12,13 @@ use wow_infra::{
     review_records::{
         AssignmentReviews, DiagnosticKind, DiagnosticMemory, DiagnosticRetention,
         MissionReviewKind, MissionReviewStore, MissionReviewSummary, ReviewKind,
+        ReviewedEvidenceSource, ReviewedObservationKind, ReviewedOutcome, ReviewedOutcomeMemory,
+        ReviewedSourceRevision,
     },
     security::paths::reject_symlink_path,
 };
 
-const USAGE: &str = "offline-review-records --root EXISTING_DIRECTORY <review-list | review-create KIND | review-ack ID | review-cancel ID | review-delete ID | diagnostic-list | diagnostic-add KIND | diagnostic-delete ID | diagnostic-clear --confirm | mission-summary | mission-save-kind KIND ID REVISION | mission-clear --confirm>\nReview kinds: configuration, diagnostics, artifact.\nDiagnostic kinds: configuration_rejected, persistence_failed, schema_rejected, capacity_reached, review_cancelled.\nMission kinds are closed, redacted categories (idle, quest, gather, grind, battleground, party, raid, goal, craft, profession_level).\nAll commands manage inert local metadata only.";
+const USAGE: &str = "offline-review-records --root EXISTING_DIRECTORY <review-list | review-create KIND | review-ack ID | review-cancel ID | review-delete ID | diagnostic-list | diagnostic-add KIND | diagnostic-delete ID | diagnostic-clear --confirm | mission-summary | mission-save-kind KIND ID REVISION | mission-clear --confirm | memory-list | memory-add KIND OUTCOME SOURCE REVISION | memory-delete ID | memory-clear --confirm>\nReview kinds: configuration, diagnostics, artifact.\nDiagnostic kinds: configuration_rejected, persistence_failed, schema_rejected, capacity_reached, review_cancelled.\nMission kinds are closed, redacted categories (idle, quest, gather, grind, battleground, party, raid, goal, craft, profession_level).\nMemory kinds: task_outcome, mission_review, state_ownership, human_handoff, data_integrity. Outcomes: confirmed, rejected, incomplete. Sources: offline_fixture, historical_report, operator_observation. Revision must be a full lowercase object ID.\nAll commands manage inert local metadata only.";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -32,6 +34,15 @@ enum Command {
     MissionSummary,
     MissionSaveKind(MissionReviewKind, MissionId, MissionRevision),
     MissionClear,
+    MemoryList,
+    MemoryAdd(
+        ReviewedObservationKind,
+        ReviewedOutcome,
+        ReviewedEvidenceSource,
+        ReviewedSourceRevision,
+    ),
+    MemoryDelete(u64),
+    MemoryClear,
 }
 
 fn kind<T: DeserializeOwned>(arg: &str) -> Result<T, String> {
@@ -80,6 +91,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, Command),
             MissionRevision(number(revision)?),
         ),
         ["mission-clear", "--confirm"] => Command::MissionClear,
+        ["memory-list"] => Command::MemoryList,
+        ["memory-add", observation, outcome, source, revision] => Command::MemoryAdd(
+            kind(observation)?,
+            kind(outcome)?,
+            kind(source)?,
+            ReviewedSourceRevision::new(*revision).map_err(|_| "invalid source revision")?,
+        ),
+        ["memory-delete", value] => Command::MemoryDelete(id(value)?),
+        ["memory-clear", "--confirm"] => Command::MemoryClear,
         _ => return Err(USAGE.into()),
     };
     Ok((root, command))
@@ -91,6 +111,25 @@ fn run(root: &Path, command: Command, now: u64) -> Result<Value, Box<dyn std::er
         return Err("root must be an existing regular directory".into());
     }
     let result = match command {
+        Command::MemoryList
+        | Command::MemoryAdd(_, _, _, _)
+        | Command::MemoryDelete(_)
+        | Command::MemoryClear => {
+            let mut memory = ReviewedOutcomeMemory::open(root)?;
+            match command {
+                Command::MemoryList => serde_json::to_value(memory.records())?,
+                Command::MemoryAdd(kind, outcome, source, revision) => {
+                    json!({"id":memory.append(kind, outcome, source, revision, now)?})
+                }
+                Command::MemoryDelete(id) => json!({"deleted":memory.delete(id)?}),
+                Command::MemoryClear => {
+                    memory.clear()?;
+                    json!({"cleared":true})
+                }
+                _ => unreachable!("matched reviewed-memory command"),
+            }
+        }
+
         Command::MissionSummary | Command::MissionSaveKind(_, _, _) | Command::MissionClear => {
             let mut store = MissionReviewStore::open(root)?;
             match command {
@@ -189,6 +228,16 @@ mod tests {
             vec!["--root", "test", "review-list", "extra"],
             vec!["--root", "test", "diagnostic-clear"],
             vec!["--root", "test", "mission-clear"],
+            vec!["--root", "test", "memory-clear"],
+            vec![
+                "--root",
+                "test",
+                "memory-add",
+                "task_outcome",
+                "confirmed",
+                "offline_fixture",
+                "not-a-revision",
+            ],
             vec!["--root", "test", "mission-save-kind", "arbitrary", "1", "2"],
         ] {
             assert!(parse(args(&words)).is_err());
@@ -260,6 +309,28 @@ mod tests {
             run(&root, Command::MissionSummary, 22).unwrap(),
             Value::Null
         );
+        let revision = ReviewedSourceRevision::new("a".repeat(40)).unwrap();
+        let result = run(
+            &root,
+            Command::MemoryAdd(
+                ReviewedObservationKind::TaskOutcome,
+                ReviewedOutcome::Incomplete,
+                ReviewedEvidenceSource::OfflineFixture,
+                revision,
+            ),
+            23,
+        )
+        .unwrap();
+        let entry = run(&root, Command::MemoryList, 24).unwrap();
+        assert_eq!(entry[0]["outcome"], "incomplete");
+        assert_eq!(entry[0]["source_revision"], "a".repeat(40));
+        run(
+            &root,
+            Command::MemoryDelete(result["id"].as_u64().unwrap()),
+            25,
+        )
+        .unwrap();
+        assert_eq!(run(&root, Command::MemoryList, 26).unwrap(), json!([]));
     }
     #[cfg(not(unix))]
     #[test]
