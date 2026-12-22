@@ -13,10 +13,10 @@ dispatch, cast completion, damage, or successful maintenance.
 | COM-WAR | `warrior.rs`: stance predicates, Warbringer and next-swing availability. | **Partial.** All three rage profiles include Heroic Strike. Selector chooses a known rank passing readiness; this alone does not establish queued-swing parity. | Known rank, rage, equipment, range, observed form, pending swing/cast result. Scout: matched rank and queued-result regressions. |
 | COM-WLK | `warlock.rs`: range and survival branches, safe Life Tap. | **Partial.** Ranked offensive, pet and maintenance paths exist; no matched Life Tap/survival parity fixture reviewed. | Distinguish health, mana, active summon and target evidence. Scout. |
 | COM-HUN | `hunter.rs`: active pet, distance and close-range escape. | **Partial.** Selector contains a melee preference and typed pet paths; escape parity unverified. | Range, target, pet state and form. Scout. |
-| COM-ROG | `rogue.rs`: stealth opener and defensive paths. | **Partial.** Shared spell readiness and Rogue poison maintenance are present; opener sequencing unverified. | Observed stealth, combo points, weapon and aura. Scout. |
+| COM-ROG | `rogue.rs`: stealth opener and defensive paths. | **Partial.** Shared spell readiness, poison maintenance, and the verified Cheap Shot quest opener are present. Rear openers remain deferred. | Observed stealth, combo points, weapon and aura. Scout. |
 | COM-PAL | `paladin.rs`: class buffs, party tank and loose attacker branches. | **Partial.** Ranked offensive and generic observed group paths exist; no matched class tank/heal fallback replay reviewed. | Role, attacker, aura and equipment evidence. Scout. |
-| COM-PRI | `priest.rs`: healer damage fallback and shadow policy. | **Partial.** Distinct offensive priorities, class buff maintenance and shared safety exist; healer fallback parity unverified. | Party role, target health, mana and aura evidence. Scout. |
-| COM-MAG | `mage.rs`: defensive and specialization-specific branches. | **Partial.** Three mana priority lists, weapon fallback and water elemental maintenance exist; legacy defensive branching not matched here. | Specialization, cooldown, aura and health/mana evidence. Scout. |
+| COM-PRI | `priest.rs`: healer damage fallback and shadow policy. | **Partial.** Distinct offensive priorities, class buff maintenance, and guarded Discipline tank shielding exist. Full healer fallback parity remains open. | Party role, target health, mana and aura evidence. Scout. |
+| COM-MAG | `mage.rs`: defensive and specialization-specific branches. | **Partial.** Three mana priority lists, weapon fallback, water elemental maintenance, and stock mana gem recovery exist. Evocation and legacy defensive branching remain open. | Specialization, cooldown, aura and health/mana evidence. Scout. |
 | COM-DRU | `druid.rs`: cat and bear form predicates, role-aware feral branches. | **Partial.** Per-power feral priorities and form-aware readiness exist; no matched form-transition replay reviewed. | Current power type and observed form, not a cast acknowledgment. Scout. |
 | COM-SHM | `shaman.rs`: nearby totem aura test and desired totem package. | **Partial.** PvE support totems now use confirmed slot state; offensive totems and coverage-aware replacement remain unported. | Totem/aura ownership, range, mana and target evidence. Scout. |
 | COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Single-target openings, own-disease refresh, self-sustain and guarded Pestilence are covered. Full tank behavior remains open. | Rune/role/target-owned aura evidence. Scout. |
@@ -116,9 +116,9 @@ evidence or behavior tests before claiming parity:
 - **Warrior:** pending/consumed acknowledgments for additional next-swing
   abilities outside the tested cases.
 - **Warlock:** in-combat Life Tap, custom health costs, and Drain Soul XP eligibility.
-- **Rogue:** reliable target geometry and stealth for rear openers.
-- **Paladin and Priest:** seal/blessing choice and shield timing.
-- **Mage and Druid:** mana-channel use and form/HoT sequencing.
+- **Rogue:** reliable target-facing provenance for rear openers and automated stealth entry.
+- **Paladin and Priest:** seal/blessing choice, wider shield roles, and heal fallback parity.
+- **Mage and Druid:** Evocation/channel cancellation and form/HoT sequencing.
 - **Shaman:** offensive totems, group coverage and replacement of still-active totems.
 - **Death Knight:** proc state, glyph-specific refresh, and full disease-dependent ordering.
 
@@ -202,3 +202,26 @@ part of this verification.
   Silence does not rearm an initial attempt. Single-target fighting
   continues when the area cast is unavailable. Primary-target glyph
   refresh is not a separate automation in this change.
+
+### Follow-up: Rogue opener, Discipline shield, and Mage recovery
+
+- **Rogue:** Cheap Shot is an ordinary out-of-combat Quest/Goal opener
+  for an already-stealthed, stationary Rogue facing a safe, reachable
+  NPC pull. Normal energy, weapon and spell readiness still apply. One
+  queued Cheap Shot holds the opener until new stealth evidence; the
+  ordinary rotation is not held by silence. No rear-arc inference,
+  automated stealth or chase is added.
+- **Discipline Priest:** An assigned healer can shield an explicitly
+  assigned, online tank in combat at up to 70% health once range and full
+  aura evidence are known. Existing self-heals and legal direct heals
+  for allies at 45% health or less take precedence. An active shield or
+  Weakened Soul blocks the cast. After a queued attempt, a newer full
+  aura observation or the observed removal of Weakened Soul is needed
+  along with the retry interval.
+- **Mage:** After existing food/drink checks, a safe out-of-combat Mage
+  at 20% mana or less can use the strongest validated stock mana gem in
+  an owned base-backpack slot. A two-minute category guard and changed
+  observed mana are needed before another automatic use. An explicit
+  operator item action keeps its ordinary slot and instance validation.
+  Evocation remains deferred until channel interruption can safely yield
+  to an emergency.

@@ -10606,7 +10606,7 @@ impl LaneEngine {
         {
             return true;
         }
-        let allow_disease_tactics = self.state.runnable()
+        let allow_quest_combat_tactics = self.state.runnable()
             && self.state.activation == ActivationStage::Act
             && matches!(
                 self.state.mission.intent,
@@ -10621,7 +10621,7 @@ impl LaneEngine {
         let allow_rogue_opener = !recovery
             && !self.rogue_cheap_shot_sent
             && !snapshot.state.position.moving
-            && allow_disease_tactics
+            && allow_quest_combat_tactics
             && snapshot.state.capabilities.class_id == Some(4)
             && self.player_is_on_foot()
             && {
@@ -10636,7 +10636,9 @@ impl LaneEngine {
             &snapshot,
             target,
             allow_rogue_opener,
-            |disease| allow_disease_tactics && self.death_knight_openers.permits(target, disease),
+            |disease| {
+                allow_quest_combat_tactics && self.death_knight_openers.permits(target, disease)
+            },
         );
         if self.diagnostics.is_some() {
             self.combat_evidence
@@ -10663,7 +10665,7 @@ impl LaneEngine {
         if recovery && self.try_caster_reposition(&snapshot, target, &selected.command) {
             return true;
         }
-        if allow_disease_tactics
+        if allow_quest_combat_tactics
             && ordinary_damage_targets(&selected.command, target)
             && let Some(running) = self.try_pestilence(&snapshot, target, recovery).await
         {

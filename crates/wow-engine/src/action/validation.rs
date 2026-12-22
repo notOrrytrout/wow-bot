@@ -138,11 +138,16 @@ impl ActionValidator {
                         ..
                     }
             );
+        let automated_mana_gem = action.origin != PlanOrigin::Operator
+            && matches!(&action.command, GameplayCommand::UseItemInstance { item, .. }
+                if wow_policy::combat::mana_gem::is_stock_mana_gem(*item));
         let required = if gift_policy {
             PermissionSet::empty()
         } else if debug_vendor || policy_gray_sale {
             // User-authorized, one-shot stock copper transaction. Do not grant
             // economy permissions to other actions or the active mission.
+            PermissionSet::MAINTENANCE
+        } else if automated_mana_gem {
             PermissionSet::MAINTENANCE
         } else {
             required_permission(&action.command)
@@ -155,6 +160,36 @@ impl ActionValidator {
                 "permission_denied",
                 "mission permissions do not authorize the action",
                 false,
+            );
+        }
+
+        // This is a recovery policy constraint, not a ban on deliberate
+        // operator use. Explicit item requests keep normal slot/GUID validation.
+        if automated_mana_gem
+            && let GameplayCommand::UseItemInstance {
+                item,
+                item_guid,
+                backpack_slot,
+                spell,
+                target,
+                ..
+            } = &action.command
+            && !target.is_some_and(|player| {
+                wow_policy::combat::mana_gem::validates(
+                    snapshot,
+                    player,
+                    *item,
+                    *item_guid,
+                    *backpack_slot,
+                    *spell,
+                    Millis::wall_clock_now().0,
+                )
+            })
+        {
+            return reject(
+                "mana_gem_not_ready",
+                "mana gem recovery needs a safe low-mana mage and a confirmed stock instance",
+                true,
             );
         }
 
@@ -821,29 +856,9 @@ fn validate_spatial_command(
             item,
             item_guid,
             backpack_slot,
-            spell,
             target,
             ..
         } => {
-            if wow_policy::combat::mana_gem::is_stock_mana_gem(*item)
-                && !target.is_some_and(|player| {
-                    wow_policy::combat::mana_gem::validates(
-                        snapshot,
-                        player,
-                        *item,
-                        *item_guid,
-                        *backpack_slot,
-                        *spell,
-                        Millis::wall_clock_now().0,
-                    )
-                })
-            {
-                return Err(reject(
-                    "mana_gem_not_ready",
-                    "mana gem recovery needs a safe low-mana mage and a confirmed stock instance",
-                    true,
-                ));
-            }
             let matches = snapshot
                 .state
                 .inventory
@@ -1679,11 +1694,6 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::RequestQuestReward { .. }
         | GameplayCommand::ChooseQuestReward { .. } => PermissionSet::QUEST,
         GameplayCommand::QueryItem { .. } => PermissionSet::empty(),
-        GameplayCommand::UseItemInstance { item, .. }
-            if wow_policy::combat::mana_gem::is_stock_mana_gem(*item) =>
-        {
-            PermissionSet::MAINTENANCE
-        }
         GameplayCommand::VendorList { .. }
         | GameplayCommand::VendorBuy { .. }
         | GameplayCommand::TrainerList { .. }
@@ -3310,6 +3320,71 @@ mod tests {
         assert!(
             matches!(validate(12, 1), ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "stale_item_instance")
         );
+    }
+
+    #[test]
+    fn automatic_mana_gem_gate_does_not_replace_operator_item_validation() {
+        use wow_state::inventory::InventoryItemInstance;
+        let guid = EntityId(10);
+        let mut state = AuthoritativeState::default();
+        state.revision = base_stamp().state;
+        state.session.in_world = true;
+        state.inventory.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 33312,
+                guid,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        let validate = |origin, permissions, item_guid| {
+            ActionValidator::validate(
+                &snapshot,
+                ValidationContext {
+                    current: base_stamp(),
+                    stage: ActivationStage::Act,
+                    bank_keep_item_ids: Vec::new(),
+                    authorized_talent_tree: None,
+                    auto_professions_enabled: true,
+                    professions: Default::default(),
+                    battleground_pvp_authorized: false,
+                    fresh_group_loot_rolls: Vec::new(),
+                    permissions,
+                },
+                ProposedAction {
+                    id: ActionId(1),
+                    task: TaskId(1),
+                    origin,
+                    stamp: base_stamp(),
+                    command: GameplayCommand::UseItemInstance {
+                        item: 33312,
+                        item_guid,
+                        backpack_slot: 23,
+                        spell: 42987,
+                        target: None,
+                        cast_count: 0,
+                    },
+                },
+            )
+        };
+        assert!(matches!(
+            validate(PlanOrigin::Operator, PermissionSet::empty(), guid),
+            ValidationOutcome::Sendable(_)
+        ));
+        assert!(matches!(
+            validate(PlanOrigin::Operator, PermissionSet::empty(), EntityId(11)),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "stale_item_instance"
+        ));
+        assert!(matches!(
+            validate(PlanOrigin::SystemPolicy, PermissionSet::MAINTENANCE, guid),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "mana_gem_not_ready"
+        ));
+        assert!(matches!(
+            validate(PlanOrigin::SystemPolicy, PermissionSet::empty(), guid),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "permission_denied"
+        ));
     }
 
     #[test]
