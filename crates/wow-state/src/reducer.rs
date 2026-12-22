@@ -65,6 +65,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.control = Default::default();
     state.life = Default::default();
     state.pet = Default::default();
+    state.totems = Default::default();
     state.trainer = Default::default();
     state.active_casts.clear();
     state.group.clear_observed_roster();
@@ -131,6 +132,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                         "transport",
                         "control",
                         "pet",
+                        "totems",
                         "active_casts",
                         "group",
                         "quests",
@@ -192,6 +194,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     "transport",
                     "control",
                     "pet",
+                    "totems",
                     "active_casts",
                     "group",
                     "quests",
@@ -225,6 +228,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     "desync",
                     "transport",
                     "pet",
+                    "totems",
                     "active_casts",
                 ]
                 .map(str::to_owned),
@@ -283,6 +287,27 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.pet.reaction = reaction;
             state.pet.abilities = abilities;
             delta.changed.push("pet".into());
+        }
+        ProtocolObservation::OwnedTotemCreated { owner, totem } => {
+            if state.session.in_world
+                && owner.0 != 0
+                && totem.guid != owner
+                && state.session.character_guid == Some(owner.0)
+                && state.totems.record(totem)
+            {
+                delta.changed.push("totems".into());
+            }
+        }
+        ProtocolObservation::AutoRepeatCancelled { owner, unit } => {
+            // The stock owner emits this with the totem's GUID on unsummon.
+            // Generic object removal is also used for visibility loss.
+            if state.session.in_world
+                && state.session.character_guid == Some(owner.0)
+                && owner != unit
+                && state.totems.retire(unit)
+            {
+                delta.changed.push("totems".into());
+            }
         }
         ProtocolObservation::CastFailed { .. } => {}
         ProtocolObservation::CastStarted {
@@ -356,6 +381,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 state.active_casts.remove(&entity_id);
                 delta.changed.push("life".into());
             }
+            if entity.is_dead()
+                && (if state.session.character_guid == Some(entity_id.0) {
+                    state.totems.clear()
+                } else {
+                    state.totems.retire(entity_id)
+                })
+            {
+                delta.changed.push("totems".into());
+            }
             state.entities.0.insert(entity_id, entity);
             if player_leveled {
                 state.trainer = Default::default();
@@ -422,6 +456,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
         }
         ProtocolObservation::CreatureKilled { victim, .. } => {
+            if state.totems.retire(victim) {
+                delta.changed.push("totems".into());
+            }
             if let Some(entity) = state.entities.0.get_mut(&victim) {
                 entity.mark_dead();
                 mark_entity_changed(&mut delta, victim, &["entities"]);

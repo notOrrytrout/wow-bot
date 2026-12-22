@@ -19,7 +19,8 @@ use tentacli::{
     },
 };
 use tokio::sync::RwLock;
-use wow_domain::binary::{array_at, u16_le, u32_le};
+use wow_domain::binary::{array_at, read_packed_guid, u16_le, u32_le};
+use wow_domain::time::Millis;
 use wow_domain::{EntityId, WorldPosition};
 use wow_state::{ProtocolObservation, capabilities::TalentRank, inventory::InventoryItemInstance};
 
@@ -27,6 +28,35 @@ use crate::objects::{object_to_entity, object_to_entity_for_player};
 mod motion;
 
 const SMSG_TALENTS_INFO: u16 = 0x04c0;
+const SMSG_TOTEM_CREATED: u16 = 0x0413;
+const SMSG_CANCEL_AUTO_REPEAT: u16 = 0x029c;
+
+fn parse_totem_created(body: &[u8], observed_at: Millis) -> Option<wow_state::totems::OwnedTotem> {
+    // Stock TotemCreated: elemental slot, full GUID, duration (ms), creating spell ID.
+    if body.len() != 17 {
+        return None;
+    }
+    let slot = wow_state::totems::TotemSlot::from_wire(body[0])?;
+    let guid = EntityId(u64::from_le_bytes(body[1..9].try_into().ok()?));
+    let duration = u32_le(&body[9..13])?;
+    let spell = u32_le(&body[13..17])?;
+    if guid.0 == 0 || spell == 0 || duration == 0 {
+        return None;
+    }
+    Some(wow_state::totems::OwnedTotem {
+        slot,
+        guid,
+        spell,
+        observed_at,
+        expires_at: observed_at.saturating_add(u64::from(duration)),
+    })
+}
+
+fn parse_cancel_auto_repeat(body: &[u8]) -> Option<EntityId> {
+    let mut cursor = 0;
+    let guid = read_packed_guid(body, &mut cursor)?;
+    (guid != 0 && cursor == body.len()).then_some(EntityId(guid))
+}
 const SMSG_PET_SPELLS: u16 = 0x0179;
 // The pinned Tentacli exposes this WotLK opcode, but no typed status accessor.
 const SMSG_BATTLEFIELD_STATUS: u16 = 724;
@@ -352,6 +382,20 @@ impl ObjectObservationRuntime {
                     .is_some_and(|e| e.kind == wow_state::entities::EntityKind::Unit)
                     && Some(*id) != self.known_controlled_mover
             });
+        if self.world_initialized
+            && let Some(owner) = self.player_guid
+        {
+            if opcode == SMSG_TOTEM_CREATED
+                && let Some(totem) = parse_totem_created(body, Millis::wall_clock_now())
+            {
+                // AzerothCore sends this packet directly to the summon owner.
+                observations.push(ProtocolObservation::OwnedTotemCreated { owner, totem });
+            } else if opcode == SMSG_CANCEL_AUTO_REPEAT
+                && let Some(unit) = parse_cancel_auto_repeat(body)
+            {
+                observations.push(ProtocolObservation::AutoRepeatCancelled { owner, unit });
+            }
+        }
         if opcode == SMSG_BATTLEFIELD_STATUS
             && let Some(queue) = parse_battleground_status(body)
         {
@@ -1399,6 +1443,64 @@ impl<'a> TalentPacketReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stock_totem_packets_project_only_for_an_initialized_player() {
+        let mut runtime = ObjectObservationRuntime::new().expect("object observer");
+        let owner = EntityId(42);
+        let guid = EntityId(0xaa00_0000_0000_0012);
+        let mut created = vec![0];
+        created.extend(guid.0.to_le_bytes());
+        created.extend(60_000u32.to_le_bytes());
+        created.extend(3599u32.to_le_bytes());
+        let observations = runtime.observe(SMSG_TOTEM_CREATED, &created).await.unwrap();
+        assert!(!observations.iter().any(|observation| matches!(
+            observation,
+            ProtocolObservation::OwnedTotemCreated { .. }
+        )));
+        runtime.apply_world_position(WorldPosition::default(), Some(owner));
+        let observations = runtime.observe(SMSG_TOTEM_CREATED, &created).await.unwrap();
+        assert!(observations.iter().any(|observation| matches!(
+            observation,
+            ProtocolObservation::OwnedTotemCreated { owner: observed_owner, totem }
+                if *observed_owner == owner && totem.guid == guid &&
+                    totem.slot == wow_state::totems::TotemSlot::Fire &&
+                    totem.spell == 3599 && totem.expires_at.0 - totem.observed_at.0 == 60_000
+        )));
+        let cancelled = [0x81, 0x12, 0xaa];
+        let observations = runtime
+            .observe(SMSG_CANCEL_AUTO_REPEAT, &cancelled)
+            .await
+            .unwrap();
+        assert!(observations.iter().any(|observation| matches!(
+            observation,
+            ProtocolObservation::AutoRepeatCancelled { owner: observed_owner, unit }
+                if *observed_owner == owner && *unit == guid
+        )));
+    }
+
+    #[test]
+    fn malformed_totem_packets_never_update_a_slot() {
+        let mut created = vec![3];
+        created.extend(1u64.to_le_bytes());
+        created.extend(20u32.to_le_bytes());
+        created.extend(5u32.to_le_bytes());
+        assert_eq!(
+            parse_totem_created(&created, Millis(100)).unwrap().slot,
+            wow_state::totems::TotemSlot::Air,
+        );
+        for n in 0..17 {
+            assert!(parse_totem_created(&created[..n], Millis(100)).is_none());
+        }
+        let mut trailing = created.clone();
+        trailing.push(0);
+        assert!(parse_totem_created(&trailing, Millis(100)).is_none());
+        created[0] = 4;
+        assert!(parse_totem_created(&created, Millis(100)).is_none());
+        assert_eq!(parse_cancel_auto_repeat(&[1]), None);
+        assert_eq!(parse_cancel_auto_repeat(&[0]), None);
+        assert_eq!(parse_cancel_auto_repeat(&[1, 3, 4]), None);
+    }
 
     #[tokio::test]
     async fn battlefield_status_packets_project_known_and_unknown_states() {

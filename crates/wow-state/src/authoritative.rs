@@ -34,6 +34,8 @@ pub struct AuthoritativeState {
     #[serde(default)]
     pub trainer: TrainerState,
     pub pet: PetState,
+    #[serde(default)]
+    pub totems: crate::totems::TotemState,
     pub group: GroupState,
     pub capabilities: CapabilityState,
     pub control: ControlState,

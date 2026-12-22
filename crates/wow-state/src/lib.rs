@@ -20,6 +20,7 @@ pub mod reducer;
 pub mod session;
 pub mod snapshot;
 pub mod talents;
+pub mod totems;
 pub mod trainer;
 pub mod transport;
 pub use authoritative::*;

@@ -56,6 +56,14 @@ pub enum ProtocolObservation {
         #[serde(default)]
         abilities: Vec<crate::pets::PetAbilityState>,
     },
+    OwnedTotemCreated {
+        owner: EntityId,
+        totem: crate::totems::OwnedTotem,
+    },
+    AutoRepeatCancelled {
+        owner: EntityId,
+        unit: EntityId,
+    },
     CastFailed {
         spell: u32,
         reason: u8,
