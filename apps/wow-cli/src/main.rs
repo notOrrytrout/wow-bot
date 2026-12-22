@@ -1025,7 +1025,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 .filter(|s| s["run_id"] == status["run_id"])
                 .unwrap_or_default();
             let age = snapshot_age(&snap["unix_ms"]);
-            lanes.push(json!({"lane":id,"age_ms":age,"stale":age.is_none_or(|a|a>2000),"last_in_world":snap["in_world"],"dropped_records":snap["dropped_records"],"pause":snap["pause"],"activation":snap["activation"]}));
+            let pause_command_route = status["pause_command_routes"]
+                .as_array()
+                .and_then(|routes| routes.iter().find(|route| route["lane"] == *id))
+                .and_then(|route| route["state"].as_str());
+            lanes.push(json!({"lane":id,"pause_command_route":pause_command_route,"age_ms":age,"stale":age.is_none_or(|a|a>2000),"last_in_world":snap["in_world"],"dropped_records":snap["dropped_records"],"pause":snap["pause"],"activation":snap["activation"]}));
         }
         return emit(
             m,

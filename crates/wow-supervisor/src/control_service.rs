@@ -27,6 +27,33 @@ impl ControlService {
     }
 }
 
+/// Observable state of the local pause command channel, not worker readiness,
+/// application of a command, available capacity, or a health guarantee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseRouteState {
+    Missing,
+    Closed,
+    Open,
+}
+impl PauseRouteState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Closed => "closed",
+            Self::Open => "open",
+        }
+    }
+}
+pub fn operator_pause_route_state(
+    route: Option<&mpsc::Sender<SupervisorCommand>>,
+) -> PauseRouteState {
+    match route {
+        None => PauseRouteState::Missing,
+        Some(route) if route.is_closed() => PauseRouteState::Closed,
+        Some(_) => PauseRouteState::Open,
+    }
+}
+
 /// Admission failed: an absent, closed or saturated lane must not report success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PauseDispatchUnavailable;
@@ -39,6 +66,9 @@ pub async fn queue_operator_pause(
     paused: bool,
     deadline: Duration,
 ) -> Result<(), PauseDispatchUnavailable> {
+    if operator_pause_route_state(route) != PauseRouteState::Open {
+        return Err(PauseDispatchUnavailable);
+    }
     let route = route.ok_or(PauseDispatchUnavailable)?;
     let service = ControlService::new(route.clone());
     let (set, clear) = if paused {
@@ -68,6 +98,28 @@ impl LaneControlState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_observation_distinguishes_missing_closed_and_open_without_readiness_claim() {
+        let (sender, receiver) = mpsc::channel(1);
+        assert_eq!(operator_pause_route_state(None), PauseRouteState::Missing);
+        assert_eq!(
+            operator_pause_route_state(Some(&sender)),
+            PauseRouteState::Open
+        );
+        sender
+            .try_send(SupervisorCommand::StopLane(LaneId(1)))
+            .unwrap();
+        assert_eq!(
+            operator_pause_route_state(Some(&sender)),
+            PauseRouteState::Open
+        );
+        drop(receiver);
+        assert_eq!(
+            operator_pause_route_state(Some(&sender)),
+            PauseRouteState::Closed
+        );
+    }
+
     #[tokio::test]
     async fn missing_and_closed_worker_routes_never_acknowledge_pause_or_resume() {
         let (closed, receiver) = mpsc::channel(1);

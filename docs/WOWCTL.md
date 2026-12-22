@@ -628,6 +628,15 @@ The commands keep recorded evidence separate from unavailable evidence. Use
 `quality` to check truncated, missing or partial inputs. Bundles stay
 metadata-only; these local evidence payloads are not added to bundle exports.
 
+### Operator pause-channel status
+
+Live `status`, `health`, `doctor`, and `bot list` reports may include
+`pause_command_route` for each selected lane: `open`, `closed`, or `missing`.
+An open local channel is not evidence of worker readiness, queue capacity, a
+successful action, or applied pause. A closed or missing route cannot admit an
+operator pause command. An older supervisor without this field is reported as
+`null`, not inferred to be available. This is read-only operator visibility.
+
 ### Quest intelligence and progress report
 
 `wowctl --lane 7 progress report --json` (also `quest report`) reads retained

@@ -16,7 +16,7 @@ use tokio::{
 use wow_control_proto::{OperatorOperation as Op, OperatorRequest};
 #[cfg(test)]
 use wow_domain::PauseReasons;
-use wow_supervisor::control_service::queue_operator_pause;
+use wow_supervisor::control_service::{operator_pause_route_state, queue_operator_pause};
 
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_CLIENTS: usize = 16;
@@ -35,13 +35,24 @@ struct Operator {
 }
 
 impl Operator {
+    fn operator_status(&self, selected: Option<LaneId>) -> Value {
+        let mut result = self.status.clone();
+        result["pause_command_routes"] = json!(self.lanes.iter().map(|(lane, _)| {
+            json!({"lane": lane, "state": operator_pause_route_state(self.worker_routes.get(lane)).as_str()})
+        }).collect::<Vec<_>>());
+        if let Some(lane) = selected {
+            result["lane"] = json!(lane);
+        }
+        result
+    }
+
     async fn handle(&self, request: OperatorRequest) -> Value {
         if request.version != PROTOCOL_VERSION {
             return json!({"error":"unsupported_version"});
         }
         let Some(key) = request.selector else {
             return match request.operation {
-                Op::Status => self.status.clone(),
+                Op::Status => self.operator_status(None),
                 Op::ActionStatus { request_id } => {
                     let matches: Vec<_> = self
                         .lanes
@@ -72,11 +83,7 @@ impl Operator {
         }
         let lane = *lane;
         match request.operation {
-            Op::Status => {
-                let mut result = self.status.clone();
-                result["lane"] = json!(lane);
-                result
-            }
+            Op::Status => self.operator_status(Some(lane)),
             Op::Pause | Op::Resume => {
                 // Admission is not evidence of an applied worker state. A
                 // slow or unavailable lane must not return a success receipt.
@@ -461,6 +468,33 @@ mod tests {
         assert_eq!(operator.handle(pause("2")).await["error"], "ambiguous_lane");
         assert!(rx.try_recv().is_err());
         assert_eq!(operator.handle(pause("004")).await["lane"], 2);
+    }
+
+    #[tokio::test]
+    async fn status_observes_current_pause_channel_without_claiming_worker_readiness() {
+        let lane = LaneId(2);
+        let (sender, receiver) = mpsc::channel(1);
+        let operator = Operator {
+            lanes: vec![(lane, "fixture".into()), (LaneId(3), "absent".into())],
+            routes: Vec::new(),
+            worker_routes: HashMap::from([(lane, sender)]),
+            status: json!({"lanes":[2,3]}),
+            debug_actions_enabled: false,
+            receipts: Default::default(),
+        };
+        let status = |selector| OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: Op::Status,
+            selector,
+        };
+        assert_eq!(
+            operator.handle(status(None)).await["pause_command_routes"],
+            json!([{"lane":2,"state":"open"},{"lane":3,"state":"missing"}])
+        );
+        drop(receiver);
+        let selected = operator.handle(status(Some("fixture".into()))).await;
+        assert_eq!(selected["lane"], 2);
+        assert_eq!(selected["pause_command_routes"][0]["state"], "closed");
     }
 
     #[test]
