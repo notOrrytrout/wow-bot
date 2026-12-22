@@ -24,6 +24,7 @@ The most important regression areas are:
 - worker action validation rejects stale state, mission, permission, worker, and ownership generations;
 - proxy transport validation rejects stale worker, ownership, and movement generations;
 - player attach/movement/detach changes only the player-control pause reason;
+- reason-scoped updates preserve unrelated pauses, a contradictory update favors asserting the pause, and operator resume cannot clear independent safety, shutdown or human-control reasons (synthetic `wow-domain` pause-state tests);
 - configured sessions remain the sole writers of their authoritative upstream WorldSession;
 - transparent sessions do not acquire local bot authority;
 - reducer state changes only from `ProtocolObservation` input;

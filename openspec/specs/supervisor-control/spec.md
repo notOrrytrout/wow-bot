@@ -13,6 +13,15 @@ The system SHALL expose operator controls for inspecting bots and applying missi
 - **WHEN** an operator pauses one bot lane
 - **THEN** only the selected lane receives that pause reason
 
+#### Scenario: Operator resumes a lane that remains paused for an independent reason
+- **GIVEN** the lane has an operator pause and at least one independently owned pause reason
+- **WHEN** the operator clears its pause reason
+- **THEN** independent pause reasons remain in force and the lane is not runnable
+
+#### Scenario: A reason-scoped update contradicts itself
+- **WHEN** the same pause reason is asserted and cleared in one update
+- **THEN** the asserted pause takes precedence so an ambiguous update cannot resume the lane
+
 ### Requirement: Bounded worker command transport
 The system SHALL prevent high-frequency replaceable control state from causing unbounded supervisor memory growth.
 

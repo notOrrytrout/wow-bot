@@ -2592,8 +2592,7 @@ impl LaneEngine {
             }
             LaneMessage::UpdatePause { set, clear } => {
                 let previous = self.state.pause;
-                self.state.pause.insert(set);
-                self.state.pause.remove(clear);
+                self.state.pause.apply_update(set, clear);
                 if self.state.pause != previous {
                     if !self.state.runnable() {
                         self.finish_pending_facing("cancelled", "paused");
