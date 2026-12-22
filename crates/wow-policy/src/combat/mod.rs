@@ -12,3 +12,5 @@ pub mod selector;
 pub mod shaman;
 pub mod spells;
 pub mod survival;
+
+pub mod priest;

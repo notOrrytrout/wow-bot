@@ -471,6 +471,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             if state.active_casts.remove(&entity).is_some() {
                 delta.changed.push("active_casts".into());
             }
+            state.auras.full_snapshot_revision.remove(&entity);
+            state.auras.weakened_soul_removed_revision.remove(&entity);
             if state.auras.by_entity.remove(&entity).is_some() {
                 delta.changed.push("auras".into());
             }
@@ -919,6 +921,10 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 .extend(["capabilities".into(), "specialization".into()]);
         }
         ProtocolObservation::AuraSnapshot { entity, auras } => {
+            state
+                .auras
+                .full_snapshot_revision
+                .insert(entity, state.revision.next());
             state.auras.by_entity.insert(
                 entity,
                 auras.into_iter().map(|aura| (aura.slot, aura)).collect(),
@@ -928,6 +934,19 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::AuraSlot { entity, slot, aura } => {
             let slots = state.auras.by_entity.entry(entity).or_default();
+            if state.auras.full_snapshot_revision.contains_key(&entity)
+                && slots
+                    .get(&slot)
+                    .is_some_and(|old| old.spell == crate::auras::WEAKENED_SOUL)
+                && aura
+                    .as_ref()
+                    .is_none_or(|new| new.spell != crate::auras::WEAKENED_SOUL)
+            {
+                state
+                    .auras
+                    .weakened_soul_removed_revision
+                    .insert(entity, state.revision.next());
+            }
             if let Some(aura) = aura {
                 let aura = if let Some(previous) = slots.get(&slot).filter(|old| {
                     old.spell == aura.spell
@@ -1566,6 +1585,41 @@ mod tests {
         assert!(state.battleground.queues.is_empty());
     }
 
+    #[test]
+    fn only_full_aura_observation_establishes_negative_aura_evidence() {
+        let mut state = AuthoritativeState::default();
+        let entity = EntityId(19);
+        let delta = || ProtocolObservation::AuraSlot {
+            entity,
+            slot: 1,
+            aura: None,
+        };
+        reduce(&mut state, delta());
+        assert!(state.auras.by_entity.contains_key(&entity));
+        assert!(!state.auras.full_snapshot_revision.contains_key(&entity));
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity,
+                auras: vec![],
+            },
+        );
+        let full = state.revision;
+        assert_eq!(state.auras.full_snapshot_revision.get(&entity), Some(&full));
+        reduce(&mut state, delta());
+        assert_eq!(state.auras.full_snapshot_revision.get(&entity), Some(&full));
+        reduce(&mut state, ProtocolObservation::EntityRemoved { entity });
+        assert!(!state.auras.full_snapshot_revision.contains_key(&entity));
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity,
+                auras: vec![],
+            },
+        );
+        reduce(&mut state, ProtocolObservation::LeftWorld);
+        assert!(state.auras.full_snapshot_revision.is_empty());
+    }
     #[test]
     fn partial_aura_update_keeps_known_caster_and_server_duration() {
         let mut state = AuthoritativeState::default();

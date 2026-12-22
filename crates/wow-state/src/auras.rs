@@ -28,8 +28,15 @@ impl AuraInstance {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuraState {
+    /// Exact Weakened Soul removals after a complete snapshot for this entity.
+    #[serde(default)]
+    pub weakened_soul_removed_revision: BTreeMap<EntityId, wow_domain::StateRevision>,
+    #[serde(default)]
+    pub full_snapshot_revision: BTreeMap<EntityId, wow_domain::StateRevision>,
     pub by_entity: BTreeMap<EntityId, BTreeMap<u8, AuraInstance>>,
 }
+
+pub const WEAKENED_SOUL: u32 = 6788;
 
 impl AuraState {
     /// An omitted caster GUID is the stock self-cast flag.

@@ -842,6 +842,7 @@ pub struct LaneEngine {
     attempted_skinning: BTreeSet<EntityId>,
     group_pull_delay: Option<GroupPullDelay>,
     next_standalone_group_heal: Option<Instant>,
+    priest_shield_attempts: BTreeMap<EntityId, (StateRevision, Instant)>,
 }
 
 impl LaneEngine {
@@ -998,6 +999,7 @@ impl LaneEngine {
             attempted_skinning: BTreeSet::new(),
             group_pull_delay: None,
             next_standalone_group_heal: None,
+            priest_shield_attempts: BTreeMap::new(),
         }
     }
 
@@ -4367,7 +4369,10 @@ impl LaneEngine {
         }
         let player = state.position.player?;
         let mut selected = None;
-        wow_policy::combat::selector::select_heal_where(snapshot, |spell, target| {
+        let now = Instant::now();
+        self.priest_shield_attempts
+            .retain(|target, _| state.entities.0.contains_key(target));
+        let mut accepts = |spell, target| {
             if state.entities.0.get(&target).is_none_or(|member| {
                 member.kind != wow_state::entities::EntityKind::Player
                     || member.hostile
@@ -4419,12 +4424,51 @@ impl LaneEngine {
             } else {
                 false
             }
-        })?;
+        };
+        let discipline = state.capabilities.class_id == Some(5)
+            && state.capabilities.specialization_tree == Some(0);
+        // Never trade self-healing or a critical ally heal for prevention.
+        let player_id = state.session.character_guid.map(EntityId);
+        let urgent = wow_policy::combat::selector::select_heal_where(snapshot, |spell, target| {
+            (!discipline
+                || Some(target) == player_id
+                || state
+                    .entities
+                    .0
+                    .get(&target)
+                    .and_then(|entity| entity.health)
+                    .is_some_and(|(health, max)| u64::from(health) * 100 <= u64::from(max) * 45))
+                && accepts(spell, target)
+        });
+        let shield_revision = if discipline && urgent.is_none() {
+            let shield = wow_policy::combat::priest::select_tank_shield(
+                snapshot,
+                Millis::wall_clock_now().0,
+                |spell, target, revision| {
+                    self.priest_shield_attempts
+                        .get(&target)
+                        .is_none_or(|(previous, sent)| {
+                            revision > *previous
+                                && now.saturating_duration_since(*sent) >= Duration::from_secs(4)
+                        })
+                        && accepts(spell, target)
+                },
+            );
+            if shield.is_none() {
+                wow_policy::combat::selector::select_heal_where(snapshot, &mut accepts);
+            }
+            shield.map(|(_, _, revision)| revision)
+        } else {
+            None
+        };
         let (action, target, retry_positions) = selected?;
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
         let running = self.send_validated_action(action).await;
         if running {
+            if let Some(revision) = shield_revision {
+                self.priest_shield_attempts.insert(target, (revision, now));
+            }
             if let Some(positions) = retry_positions {
                 self.heal_spatial_failures.insert(target, positions);
             }
@@ -12302,6 +12346,7 @@ impl LaneEngine {
         self.attempted_skinning.clear();
         self.group_pull_delay = None;
         self.next_standalone_group_heal = None;
+        self.priest_shield_attempts.clear();
         self.last_quest_step = None;
         self.clear_pending_quest_interactions();
         // A new session forgets checked hubs; replacing a mission or dying does not.
@@ -13359,6 +13404,171 @@ mod tests {
             proxy.try_recv().is_err(),
             "same changed position gets only one bounded attempt"
         );
+    }
+
+    #[tokio::test]
+    async fn discipline_tank_shield_needs_full_auras_respects_heals_and_does_not_repeat_on_silence()
+    {
+        use wow_state::entities::{EntityKind, EntityState};
+        use wow_state::group::{GroupLootMethod, GroupMember, ObservedGroupRoster};
+        let (mut engine, mut proxy, enemy) = interrupt_fixture();
+        engine.state.mission.intent = MissionIntent::Party {
+            role: GroupRole::Healer,
+        };
+        let state = &mut engine.state.authoritative;
+        state.entities.0.remove(&enemy);
+        state.active_casts.clear();
+        state.capabilities.class_id = Some(5);
+        state.capabilities.specialization_tree = Some(0);
+        state.capabilities.spells = [17, 2061].into_iter().collect();
+        let tank = EntityId(51);
+        let at = state.position.player.unwrap();
+        state.entities.0.insert(
+            tank,
+            EntityState {
+                id: tank,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(5., 0., 0.),
+                    ..at
+                }),
+                unit_flags: Some(0x0008_0000),
+                ..Default::default()
+            },
+        );
+        state.group.update_roster(ObservedGroupRoster {
+            group: EntityId(80),
+            counter: 1,
+            leader: tank,
+            raid: false,
+            members: vec![GroupMember {
+                entity: tank,
+                online: true,
+                role: Some("tank".into()),
+                ..Default::default()
+            }],
+            loot_method: GroupLootMethod::NeedBeforeGreed,
+        });
+        let aura_snapshot = |auras| {
+            LaneMessage::Observation(ProtocolObservation::AuraSnapshot {
+                entity: tank,
+                auras,
+            })
+        };
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::AuraSlot {
+                    entity: tank,
+                    slot: 0,
+                    aura: None
+                }))
+                .await
+        );
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "slot silence is not complete evidence"
+        );
+        let weakened = wow_state::auras::AuraInstance {
+            slot: 0,
+            spell: 6788,
+            positive: Some(false),
+            caster: None,
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        assert!(engine.handle(aura_snapshot(vec![weakened])).await);
+        assert!(engine.tick_group_encounter().await);
+        assert!(proxy.try_recv().is_err(), "Weakened Soul blocks shield");
+        assert!(engine.handle(aura_snapshot(vec![])).await);
+        {
+            let target = engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&tank)
+                .unwrap();
+            target.health = Some((67, 100));
+            target.position.as_mut().unwrap().point.x = 42.;
+        }
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "do not move or cast for an out-of-range shield"
+        );
+        assert!(engine.pending_movement.is_none());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 5.;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .health = Some((20, 100));
+        assert!(engine.tick_group_encounter().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 2061, target: Some(tank) }));
+        engine.next_standalone_group_heal = None;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .health = Some((60, 100));
+        assert!(engine.tick_group_encounter().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 17, target: Some(tank) }));
+        engine.state.authoritative.capabilities.spells.remove(&2061);
+        engine.next_standalone_group_heal = None;
+        engine.priest_shield_attempts.get_mut(&tank).unwrap().1 -= Duration::from_secs(5);
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "elapsed time without a new snapshot is not confirmation"
+        );
+        let update = |aura| {
+            LaneMessage::Observation(ProtocolObservation::AuraSlot {
+                entity: tank,
+                slot: 0,
+                aura,
+            })
+        };
+        let aura = wow_state::auras::AuraInstance {
+            slot: 0,
+            spell: 6788,
+            positive: Some(false),
+            caster: None,
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        assert!(engine.handle(update(Some(aura.clone()))).await);
+        assert!(engine.tick_group_encounter().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "known Weakened Soul still prevents redispatch"
+        );
+        assert!(engine.handle(update(None)).await);
+        assert!(engine.tick_group_encounter().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 17, target: Some(tank) }));
     }
 
     fn group_engagement_fixture() -> (LaneEngine, Snapshot, EntityId) {
