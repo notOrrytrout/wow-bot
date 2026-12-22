@@ -7139,6 +7139,27 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
+                            if let Some(reason) = plan.integrity_issue() {
+                                self.diagnostic(
+                                    DiagnosticStream::Navigation,
+                                    MOVEMENT_ROUTE_REJECTED,
+                                    serde_json::json!({
+                                        "movement_id": movement.runtime.id.0,
+                                        "work_id": movement.work.id.0,
+                                        "reason": reason,
+                                        "outcome": "operator_review_required",
+                                    }),
+                                );
+                                tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "rejected invalid route before installation");
+                                controller.clear_route();
+                                self.pause_failed_movement(
+                                    &movement,
+                                    reason,
+                                    format!("lane paused: invalid planned route ({reason})"),
+                                )
+                                .await;
+                                return true;
+                            }
                             if let Some(remembered) = movement.turn_in_danger.as_ref()
                                 && !turn_in_route::route_is_clear(
                                     player.point,

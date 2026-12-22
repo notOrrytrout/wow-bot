@@ -151,6 +151,54 @@ impl PlannedRoute {
     pub fn points(&self) -> &[Vec3] {
         &self.points
     }
+
+    /// Refuse structurally invalid routes before they become movement work.
+    /// Do not infer that a long detour or an indoor hairpin is invalid merely
+    /// because it is not straight; only provable 3D backtracking is rejected.
+    pub fn integrity_issue(&self) -> Option<&'static str> {
+        if self.points.is_empty() || self.points.len() != self.surfaces.len() {
+            return Some("route_shape_invalid");
+        }
+        if !self.destination.is_finite() || self.points.iter().any(|p| !p.is_finite()) {
+            return Some("route_nonfinite");
+        }
+        let key = |p: Vec3| [p.x, p.y, p.z].map(|v| if v == 0. { 0 } else { v.to_bits() });
+        let mut seen = std::collections::HashSet::new();
+        let mut previous = None;
+        let mut before_previous = None;
+        for &point in &self.points {
+            if previous == Some(point) {
+                continue; // Adjacent duplicate samples are not loops.
+            }
+            if !seen.insert(key(point)) {
+                return Some("route_revisits_point");
+            }
+            if let (Some(a), Some(b)) = (before_previous, previous) {
+                if exact_route_reversal(a, b, point) {
+                    return Some("route_retraces_segment");
+                }
+            }
+            before_previous = previous;
+            previous = Some(point);
+        }
+        None
+    }
+}
+
+fn exact_route_reversal(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let delta = |from: Vec3, to: Vec3| {
+        [
+            f64::from(to.x) - f64::from(from.x),
+            f64::from(to.y) - f64::from(from.y),
+            f64::from(to.z) - f64::from(from.z),
+        ]
+    };
+    let [ux, uy, uz] = delta(a, b);
+    let [vx, vy, vz] = delta(b, c);
+    ux * vx + uy * vy + uz * vz < 0.
+        && uy * vz == uz * vy
+        && uz * vx == ux * vz
+        && ux * vy == uy * vx
 }
 
 #[derive(Clone)]
@@ -1115,6 +1163,33 @@ pub fn next_step_with_3d_arrival(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_integrity_rejects_loops_and_exact_retracing_but_keeps_real_detours() {
+        let a = Vec3::new(0., 0., 0.);
+        let b = Vec3::new(4., 0., 0.);
+        let c = Vec3::new(4., 5., 0.);
+        let cases = [
+            (vec![a, b, a], Some("route_revisits_point")),
+            (
+                vec![a, b, Vec3::new(2., 0., 0.)],
+                Some("route_retraces_segment"),
+            ),
+            (vec![a, b, c, a], Some("route_revisits_point")),
+            (vec![a, a, b, c], None),
+            (vec![a, b, c, Vec3::new(0., 5., 0.)], None),
+            (vec![a, b, Vec3::new(0., 0., 4.)], None),
+            (
+                vec![a, Vec3::new(f32::NAN, 0., 0.)],
+                Some("route_nonfinite"),
+            ),
+        ];
+        for (points, expected) in cases {
+            let surfaces = vec![None; points.len()];
+            let plan = planned_route(1, *points.last().unwrap(), points, surfaces).unwrap();
+            assert_eq!(plan.integrity_issue(), expected);
+        }
+    }
 
     #[test]
     fn accepted_route_can_run_out_of_steps_before_the_owned_destination() {
