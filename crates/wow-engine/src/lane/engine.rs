@@ -7016,6 +7016,30 @@ impl LaneEngine {
             movement.last_progress_log = Some(Instant::now());
         }
         if distance <= movement.acceptable_range {
+            // A waypoint arrival is not confirmation that the intended action is
+            // in range. Stop and require operator review rather than repeatedly
+            // dispatching an action that would queue another approach.
+            if movement.purpose == MovementPurpose::ApproachGroundedTarget
+                && movement.resume.as_ref().is_some_and(|command| {
+                    crate::action::spatial::is_in_range(
+                        &Snapshot::from_state(&self.state.authoritative),
+                        command,
+                    ) == Some(false)
+                })
+            {
+                let reason = "arrival_range_unconfirmed";
+                tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "route endpoint reached but interaction range remains unconfirmed; pausing for operator review");
+                self.diagnostic(
+                    DiagnosticStream::Navigation,
+                    reason,
+                    serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0}),
+                );
+                self.stop_owned_movement(&movement, reason).await;
+                self.release_failed_route(&movement);
+                self.state.pause.insert(PauseReasons::SAFETY);
+                self.waiting("lane paused: movement arrival range unconfirmed".into());
+                return true;
+            }
             tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, remaining=distance, purpose=?movement.purpose, "owned movement work reached interaction envelope");
             let mounted = self.observed_mounted() == Some(true);
             if mounted || !self.observed_travel_forms().is_empty() {
@@ -17250,6 +17274,59 @@ mod tests {
         );
         assert!(engine.tick_movement().await);
         assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_interaction_arrival_stops_and_pauses_without_retry() {
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(5.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        let target = EntityId(2);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(position);
+        state.entities.0.insert(
+            target,
+            wow_state::entities::EntityState {
+                id: target,
+                kind: wow_state::entities::EntityKind::Unit,
+                position: Some(WorldPosition {
+                    point: Vec3::new(50.0, 0.0, 0.0),
+                    ..position
+                }),
+                ..Default::default()
+            },
+        );
+        let (mut engine, mut out) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 380,
+            objective: 0,
+            destination: position,
+        });
+        engine.queue_world_movement(
+            position,
+            1.0,
+            Some(GameplayCommand::Interact(target)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.current_work.is_none());
+        assert!(engine.state.pause.contains(PauseReasons::SAFETY));
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("stop movement") else {
+            panic!("expected stop action");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(engine.tick_mission().await);
+        assert!(
+            out.try_recv().is_err(),
+            "paused lane must not retry the action"
+        );
     }
 
     #[tokio::test]
