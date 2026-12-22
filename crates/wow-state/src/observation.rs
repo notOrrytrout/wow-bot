@@ -310,4 +310,7 @@ pub enum ProtocolObservation {
         opcode: u32,
         body: Vec<u8>,
     },
+    /// The attached player requested a talent change. This is not a claim
+    /// of rank, specialization, or successful spending.
+    PlayerTalentInput,
 }

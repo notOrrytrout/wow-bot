@@ -2201,7 +2201,12 @@ impl LaneEngine {
                 if let ProtocolObservation::PlayerPosition { moving, .. } = &o {
                     self.observe_gift_trade_motion(*moving);
                 }
-                let talent_update = matches!(&o, ProtocolObservation::PlayerTalents { .. });
+                let manual_talent = matches!(&o, ProtocolObservation::PlayerTalentInput);
+                let talent_update =
+                    manual_talent || matches!(&o, ProtocolObservation::PlayerTalents { .. });
+                if manual_talent {
+                    self.cancel_talent_progression("manual_talent_input");
+                }
                 let own_aura_update = matches!(&o,
                     ProtocolObservation::AuraSnapshot { entity, .. }
                     | ProtocolObservation::AuraSlot { entity, .. }
@@ -3990,11 +3995,12 @@ impl LaneEngine {
         self.talent_flow
             .refresh(&self.state.authoritative, config, now);
         self.record_talent_progression();
-        if !self
-            .state
-            .mission
-            .permissions
-            .contains(PermissionSet::MAINTENANCE)
+        if !self.state.runnable()
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::MAINTENANCE)
         {
             return None;
         }
@@ -15748,6 +15754,92 @@ mod tests {
         assert_eq!(report(&engine)["result"]["status"], "confirmed");
         assert_eq!(engine.tick_character_development().await, None);
         assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_talent_input_invalidates_old_evidence_even_after_bot_control_resumes() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let player = EntityId(73);
+        let mut state = wow_state::AuthoritativeState::default();
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: player.0,
+                position: Some(WorldPosition::default()),
+            },
+        );
+        reduce(&mut state, ProtocolObservation::PlayerClass { class_id: 1 });
+        reduce(
+            &mut state,
+            ProtocolObservation::EntityUpsert {
+                entity: EntityState {
+                    id: player,
+                    kind: EntityKind::Player,
+                    level: Some(10),
+                    health: Some((20, 20)),
+                    unit_flags: Some(0),
+                    ..Default::default()
+                },
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity: player,
+                auras: vec![],
+            },
+        );
+        let snapshot = || ProtocolObservation::PlayerTalents {
+            unspent_points: Some(1),
+            group_count: Some(1),
+            active_group: Some(0),
+            talents: vec![],
+            glyph_properties: Some(vec![]),
+            groups: None,
+        };
+        reduce(&mut state, snapshot());
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.runtime_tuning.character_development.auto_talents = true;
+        engine
+            .runtime_tuning
+            .character_development
+            .specialization_tree = Some(0);
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::PlayerTalentInput
+                ))
+                .await
+        );
+        assert!(
+            engine
+                .state
+                .authoritative
+                .capabilities
+                .unspent_talent_points
+                .is_none()
+        );
+        assert!(
+            engine
+                .state
+                .authoritative
+                .capabilities
+                .talent_observation
+                .is_none()
+        );
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(
+            proxy.try_recv().is_err(),
+            "old points don't survive manual input"
+        );
+        assert!(engine.handle(LaneMessage::Observation(snapshot())).await);
+        assert_eq!(engine.tick_character_development().await, Some(true));
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("fresh server snapshot") else {
+            panic!("expected a talent action");
+        };
+        assert!(
+            matches!(action.command(), GameplayCommand::LearnTalent { character, .. } if *character == player)
+        );
     }
 
     #[tokio::test]

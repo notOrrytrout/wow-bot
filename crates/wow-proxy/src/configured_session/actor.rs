@@ -299,6 +299,12 @@ impl ConfiguredSessionActor {
                     _ => unreachable!(),
                 };
                 let movement_guard = self.lock_movement_gate().await;
+                if event == "player_talent_takeover" {
+                    self.send_worker(ProxyToWorker::Observation(
+                        ProtocolObservation::PlayerTalentInput,
+                    ))
+                    .await;
+                }
                 self.state.player.moved(at);
                 // A player login places the session in explicit manual-off
                 // mode. Movement from that client must not turn the bot back
@@ -1471,7 +1477,7 @@ mod tests {
 
     async fn assert_handoff_waits_for_inflight_write(input: HandoffInput) {
         let (_, rx) = mpsc::channel(8);
-        let (worker_tx, _worker_rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(8);
         let (upstream_tx, _upstream_rx) = mpsc::channel(8);
         let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
         let mut state =
@@ -1518,6 +1524,14 @@ mod tests {
             .expect("handoff commit should be sent");
         let owner = handoff.await.expect("session actor task should finish");
         assert!(!owner.bot_allowed());
+        if matches!(input, HandoffInput::Talent) {
+            assert!(matches!(
+                worker_rx.try_recv(),
+                Ok(ProxyToWorker::Observation(
+                    ProtocolObservation::PlayerTalentInput
+                ))
+            ));
+        }
     }
 
     #[tokio::test]

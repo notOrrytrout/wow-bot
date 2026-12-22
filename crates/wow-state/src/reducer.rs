@@ -849,6 +849,14 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 .changed
                 .extend(["capabilities".into(), "specialization".into()]);
         }
+        ProtocolObservation::PlayerTalentInput => {
+            // A valid attached-client action may make the previous point
+            // balance stale. Only a new server snapshot can restore trust.
+            state.capabilities.talent_observation = None;
+            state.capabilities.unspent_talent_points = None;
+            state.capabilities.talent_groups = None;
+            delta.changed.push("capabilities".into());
+        }
         ProtocolObservation::PlayerTalents {
             unspent_points,
             groups,
