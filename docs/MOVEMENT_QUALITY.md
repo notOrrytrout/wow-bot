@@ -68,3 +68,13 @@ Use the approved private realm after separate startup approval. Record the same 
 ## Capture cost
 
 The synthetic Test4 profile used 83 records per second. Three 30-second runs per binary gave matching capture data and quality results. Median CLI CPU time increased from 143.4 to 192.7 ms. Other builds ran during the comparison. A separate alternating check with four 3-second runs per binary gave matching digests and medians of 29.4 and 31.4 ms. The reference was the pre-existing release binary. Repeat with isolated builds before attributing the difference to a specific change. These figures exclude the worker and supervisor.
+
+
+## Manual control during a route
+
+A validated manual takeover still fences queued bot movement. During that
+existing player-owned interval, a validated heartbeat with a held direction
+keeps the idle grace alive even if a wall or obstruction prevents any
+displacement. A neutral heartbeat cannot extend the grace by itself, and
+passive feedback never takes movement away from an active bot. The two-second
+idle interval starts from the last recognized manual activity.

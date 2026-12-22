@@ -3,6 +3,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PLAYER_DIRECTION_PAIRS: [u32; 5] = [0x3, 0xC, 0x30, 0xC0, 0x00C0_0000];
+
+pub(crate) fn conflicting_player_directions(flags: u32) -> bool {
+    PLAYER_DIRECTION_PAIRS
+        .iter()
+        .any(|&pair| flags & pair == pair)
+}
+
+/// Continue an already-open manual window. This cannot initiate takeover:
+/// only a validated player frame accepted by the bridge calls this helper.
+/// A direction held against an obstacle can produce no displacement.
+pub(crate) fn refresh_player_movement_grace(
+    player_already_controls: bool,
+    position_changed: bool,
+    heartbeat: bool,
+    flags: u32,
+) -> bool {
+    const ROOTED_OR_UNSUPPORTED: u32 = 0x0000_0800 | 0x8000_0000;
+    player_already_controls
+        && (position_changed
+            || (heartbeat
+                && flags & ROOTED_OR_UNSUPPORTED == 0
+                && !conflicting_player_directions(flags)
+                && PLAYER_DIRECTION_PAIRS.iter().any(|&pair| flags & pair != 0)))
+}
+
 #[derive(Clone, Debug)]
 pub enum PlayerEvent {
     Attached { connection: u64 },
@@ -111,6 +137,34 @@ impl PlayerPresence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_direction_without_displacement_preserves_manual_control_until_idle() {
+        let started = Instant::now();
+        let idle = Duration::from_secs(2);
+        let mut player = PlayerPresence::new(idle);
+        player.bot_on();
+        player.moved(started); // explicit, separately validated takeover
+        let held_at = started + Duration::from_millis(1750);
+        if refresh_player_movement_grace(true, false, true, 0x01) {
+            player.moved(held_at);
+        }
+        assert!(!player.should_resume(started + idle));
+
+        // A resting heartbeat doesn't postpone the newly extended deadline.
+        assert!(!refresh_player_movement_grace(true, false, true, 0));
+        assert!(player.should_resume(held_at + idle));
+    }
+
+    #[test]
+    fn holding_feedback_does_not_take_control_or_accept_impossible_directions() {
+        assert!(!refresh_player_movement_grace(false, true, true, 0x01));
+        assert!(!refresh_player_movement_grace(true, false, false, 0x01));
+        assert!(!refresh_player_movement_grace(true, false, true, 0x03));
+        assert!(!refresh_player_movement_grace(true, false, true, 0x0801));
+        assert!(!refresh_player_movement_grace(true, false, true, 0x1000));
+        assert!(refresh_player_movement_grace(true, true, false, 0));
+    }
 
     #[test]
     fn failed_idle_resume_uses_virtual_time_and_caps_retry_backoff() {

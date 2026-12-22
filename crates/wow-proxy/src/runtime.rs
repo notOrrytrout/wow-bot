@@ -2167,11 +2167,17 @@ async fn configured_world(
                     }
 
                     if !suppress_client_movement_upstream && !explicit_player_intent
-                        && let Some((_, _, _, point, _)) = decoded
-                        && canonical_position.is_some_and(|position| position.point.distance(point) > 0.01)
+                        && let Some((_, flags, _, point, _)) = decoded
                     {
+                        const MSG_MOVE_HEARTBEAT: u32 = 0x00EE;
                         let owner = *ownership_state.borrow();
-                        if owner.attended_control == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving {
+                        let user_moving = owner.attended_control
+                            == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving;
+                        let displaced = canonical_position
+                            .is_some_and(|position| position.point.distance(point) > 0.01);
+                        if crate::configured_session::player::refresh_player_movement_grace(
+                            user_moving, displaced, frame.opcode == MSG_MOVE_HEARTBEAT, flags,
+                        ) {
                             let _ = account.session_tx.send(SessionMessage::PlayerMovementContinued {
                                 at: now,
                                 generation: owner.generation,

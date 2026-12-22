@@ -1828,12 +1828,7 @@ pub(super) fn validate_player_takeover(
     if mover == EntityId(0) || expected_mover != Some(mover) {
         return Err("movement mover GUID does not match the active player");
     }
-    if flags & 0x3 == 0x3
-        || flags & 0xC == 0xC
-        || flags & 0x30 == 0x30
-        || flags & 0xC0 == 0xC0
-        || flags & 0x00C0_0000 == 0x00C0_0000
-    {
+    if crate::configured_session::player::conflicting_player_directions(flags) {
         return Err("movement flags contain contradictory directions");
     }
     const KNOWN_MOVEMENT_FLAGS: u32 = 0x7FFF_FFFF;
