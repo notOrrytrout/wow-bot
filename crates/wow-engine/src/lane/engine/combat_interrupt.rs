@@ -25,6 +25,83 @@ pub(super) struct PveInterrupts {
 }
 
 impl LaneEngine {
+    /// A prior queue request is not a confirmed cast. Only suppress replay of
+    /// the observed opportunity in the decision snapshot; keep server state intact.
+    pub(super) fn combat_snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot::from_state(&self.state.authoritative);
+        if let Some((attempted_at, sent)) = self.last_overpower_attempt
+            && sent.elapsed() < Duration::from_secs(9)
+        {
+            let caps = &mut snapshot.state.capabilities;
+            if caps
+                .overpower_combo
+                .is_some_and(|(_, at)| at <= attempted_at)
+            {
+                caps.overpower_combo = None;
+            }
+            // A re-sent aura duration is not proof of a new proc. Prefer losing
+            // part of an overlapping window over repeating an unconfirmed queue.
+            caps.taste_for_blood_consumed = true;
+        }
+        snapshot
+    }
+
+    /// Only react on the melee target the quest already selected. Unlike an
+    /// ordinary cast proposal this path may not turn, move, or dismount to cast.
+    pub(super) async fn try_pending_overpower(&mut self, target: EntityId) -> Option<bool> {
+        let state = &self.state.authoritative;
+        if state.capabilities.class_id != Some(1)
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || self.pending_debug.is_some()
+            || self.pending_dismount.is_some()
+            || self.pending_movement.is_some()
+            || self.pending_facing.is_some()
+            || state.position.moving
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || !self.player_is_on_foot()
+            || self.los_blocked.contains(&target)
+            || self.server_range_recovery.contains_key(&target)
+        {
+            return None;
+        }
+        let now_ms = Millis::wall_clock_now().0;
+        let snapshot = self.combat_snapshot();
+        let spell = wow_policy::combat::selector::select_overpower(&snapshot, target, now_ms)?;
+        let action_id = ActionId(self.next_action);
+        let command = GameplayCommand::Cast {
+            spell,
+            target: Some(target),
+        };
+        let action = ProposedAction {
+            id: action_id,
+            task: TaskId(self.next_task),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: self.state.stamp(),
+            command: command.clone(),
+        };
+        let ValidationOutcome::Sendable(action) =
+            finalize(&snapshot, self.validation_context(), action)
+        else {
+            return None;
+        };
+        self.next_action = self.next_action.wrapping_add(1).max(1);
+        self.next_task = self.next_task.wrapping_add(1).max(1);
+        if self.diagnostics.is_some() {
+            self.combat_evidence.record_selection(
+                &snapshot,
+                target,
+                &Ok(wow_policy::combat::selector::CombatAction {
+                    command,
+                    cycle: Duration::ZERO, // existing pending combat cycle is unchanged
+                }),
+            );
+        }
+        Some(self.send_validated_action(action).await)
+    }
+
     /// A ready response to the currently selected PvE caster must not wait for
     /// another damage cycle, or schedule movement/facing that could outlive it.
     pub(super) async fn try_pve_interrupt(

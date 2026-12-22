@@ -684,16 +684,9 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
     let now_ms = Millis::wall_clock_now().0;
     let class_id = state.capabilities.class_id?;
     if class_id == 1
-        && overpower_in_range(snapshot, target)
-        && crate::combat::readiness::check_spell_readiness(
-            snapshot,
-            OVERPOWER_SPELL,
-            Some(target),
-            now_ms,
-        )
-        .is_ok()
+        && let Some(spell) = select_overpower(snapshot, target, now_ms)
     {
-        return Some(OVERPOWER_SPELL);
+        return Some(spell);
     }
     let family = match class_id {
         // The readiness gate already requires the observed target aura state
@@ -728,6 +721,19 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
     }
     crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms).ok()?;
     Some(spell)
+}
+
+/// The existing combat target may react while its normal damage cycle waits.
+pub fn select_overpower(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
+    (overpower_in_range(snapshot, target)
+        && crate::combat::readiness::check_spell_readiness(
+            snapshot,
+            OVERPOWER_SPELL,
+            Some(target),
+            now_ms,
+        )
+        .is_ok())
+    .then_some(OVERPOWER_SPELL)
 }
 
 fn overpower_in_range(snapshot: &Snapshot, target: EntityId) -> bool {

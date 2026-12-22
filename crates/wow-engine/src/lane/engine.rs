@@ -818,6 +818,7 @@ pub struct LaneEngine {
     corpse_recovery_generation: u64,
     last_survival_action: Option<(EntityId, Instant)>,
     pve_interrupts: combat_interrupt::PveInterrupts,
+    last_overpower_attempt: Option<(u64, Instant)>,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
     attempted_skinning: BTreeSet<EntityId>,
@@ -970,6 +971,7 @@ impl LaneEngine {
             corpse_recovery_generation,
             last_survival_action: None,
             pve_interrupts: Default::default(),
+            last_overpower_attempt: None,
             fishing: Default::default(),
             gather_dispatched_until: None,
             attempted_skinning: BTreeSet::new(),
@@ -1632,6 +1634,7 @@ impl LaneEngine {
                     self.fishing = Default::default();
                     self.group_pull_delay = None;
                     self.empty_quest_givers.clear();
+                    self.last_overpower_attempt = None;
                 }
                 if let ProtocolObservation::Trade(trade) = &o
                     && (trade.partner.is_none()
@@ -4134,7 +4137,7 @@ impl LaneEngine {
     }
 
     async fn tick_battleground_combat(&mut self) -> bool {
-        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let snapshot = self.combat_snapshot();
         if !self.battleground_pvp_authorized()
             || self.player_life_status() != PlayerLifeStatus::Alive
         {
@@ -8035,10 +8038,13 @@ impl LaneEngine {
             self.empty_quest_hub_goal = None;
             self.empty_quest_hub_pull_until = None;
         }
-        if let Some(PendingQuestAction::Combat { target, .. }) = self.pending_quest_action
-            && let Some(running) = self.try_pve_interrupt(target, false).await
-        {
-            return running;
+        if let Some(PendingQuestAction::Combat { target, .. }) = self.pending_quest_action {
+            if let Some(running) = self.try_pve_interrupt(target, false).await {
+                return running;
+            }
+            if let Some(running) = self.try_pending_overpower(target).await {
+                return running;
+            }
         }
         if self.pending_quest_action_blocks() {
             return true;
@@ -10500,7 +10506,7 @@ impl LaneEngine {
     }
 
     async fn dispatch_combat_target(&mut self, target: EntityId, recovery: bool) -> bool {
-        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let snapshot = self.combat_snapshot();
         if let Some(running) = self
             .try_combat_emergency_item(&snapshot, target, recovery, false)
             .await
@@ -11909,6 +11915,17 @@ impl LaneEngine {
     }
 
     async fn send_validated_action(&mut self, action: SendableAction) -> bool {
+        let overpower_sent_at = if matches!(
+            action.command(),
+            GameplayCommand::Cast {
+                spell: wow_state::capabilities::OVERPOWER_SPELL,
+                ..
+            }
+        ) {
+            Some(Millis::wall_clock_now().0)
+        } else {
+            None
+        };
         let quest_dispatch = (action.origin() == PlanOrigin::SystemPolicy)
             .then(|| self.quest_lifecycle_confirmation(action.command()))
             .flatten();
@@ -11958,6 +11975,9 @@ impl LaneEngine {
             })
             .flatten();
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some(at) = overpower_sent_at {
+            self.last_overpower_attempt = Some((at, Instant::now()));
+        }
         if sent && let Some((spell, target)) = combat_cast {
             self.combat_evidence
                 .record_cast(action_id, spell, target, Instant::now());
@@ -12167,6 +12187,7 @@ impl LaneEngine {
 
     fn reset_session_work(&mut self) {
         self.login_started = None;
+        self.last_overpower_attempt = None;
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
@@ -19108,6 +19129,65 @@ mod tests {
             .started_at_ms += 1;
         assert!(engine.tick_survival(target).await);
         assert_counterspell(&mut proxy, target, PlanOrigin::Recovery);
+    }
+
+    #[tokio::test]
+    async fn overpower_cuts_only_the_matching_pending_combat_wait_once() {
+        use wow_state::capabilities::OVERPOWER_SPELL;
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        engine.pending_quest_action = Some(engine.combat_pending(target, Duration::from_secs(12)));
+        let state = &mut engine.state.authoritative;
+        state.active_casts.clear();
+        state.capabilities.class_id = Some(1);
+        state.capabilities.spells.insert(OVERPOWER_SPELL);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 12282);
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power_type = Some(1);
+        player.power = Some((50, 1000));
+        player.shapeshift_form = Some(17);
+        let now = Millis::wall_clock_now().0;
+        state.capabilities.overpower_combo = Some((EntityId(20), now));
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+
+        engine.state.authoritative.capabilities.overpower_combo = Some((target, now));
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.state.authoritative.active_casts.insert(
+            EntityId(1),
+            wow_state::ActiveCastState {
+                spell: 772,
+                started_at_ms: now,
+                ends_at_ms: u64::MAX,
+            },
+        );
+        assert!(engine.tick_quest().await);
+        assert!(proxy.try_recv().is_err());
+        engine.state.authoritative.active_casts.clear();
+
+        assert!(engine.tick_quest().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("ready reaction") else {
+            panic!("expected the Overpower cast");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::Cast {
+                spell: OVERPOWER_SPELL,
+                target: Some(target)
+            }
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            matches!(engine.pending_quest_action, Some(PendingQuestAction::Combat { target: active, .. }) if active == target)
+        );
+        assert!(engine.tick_quest().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "same window must not queue a duplicate"
+        );
     }
 
     #[tokio::test]
