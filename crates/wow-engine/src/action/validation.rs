@@ -559,6 +559,13 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::Cast { spell, target } => {
+            if wow_policy::combat::life_tap::is_rank(*spell) {
+                return Err(reject(
+                    "typed_life_tap_required",
+                    "Life Tap recovery uses the guarded maintenance cast",
+                    false,
+                ));
+            }
             if wow_policy::gathering::crafting::craft_recipe(*spell).is_some() {
                 return Err(reject(
                     "typed_craft_required",
@@ -653,6 +660,21 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::MaintainBuff { spell, target } => {
+            if wow_policy::combat::life_tap::is_rank(*spell)
+                && wow_policy::combat::life_tap::safe_cost(
+                    snapshot,
+                    *spell,
+                    *target,
+                    Millis::wall_clock_now().0,
+                )
+                .is_none()
+            {
+                return Err(reject(
+                    "life_tap_not_safe",
+                    "Life Tap requires a confirmed safe stock health cost and low mana outside combat",
+                    true,
+                ));
+            }
             if *spell == wow_policy::maintenance::BATTLE_STANCE_SPELL {
                 if !wow_policy::maintenance::battle_stance_missing(snapshot, *target) {
                     return Err(reject(

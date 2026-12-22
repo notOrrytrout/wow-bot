@@ -42,6 +42,7 @@ mod debug_processing;
 mod debug_profession;
 mod fishing;
 mod frostmane;
+mod life_tap;
 mod local_search;
 mod loot_lifecycle;
 mod profession_materials;
@@ -798,6 +799,7 @@ pub struct LaneEngine {
     bank_retry_after: Option<Instant>,
     bank_travel_retry_after: Option<Instant>,
     last_maintenance_tick: Option<Instant>,
+    last_life_tap: Option<life_tap::RecoveryEvidence>,
     last_maintenance_status: Option<String>,
     post_combat_loot: Option<(EntityId, Instant, Option<wow_state::entities::EntityState>)>,
     last_battleground_escort: Option<(EntityId, WorldPosition)>,
@@ -949,6 +951,7 @@ impl LaneEngine {
             bank_retry_after: None,
             bank_travel_retry_after: None,
             last_maintenance_tick: None,
+            last_life_tap: None,
             last_maintenance_status: None,
             post_combat_loot: None,
             last_battleground_escort: None,
@@ -5402,6 +5405,9 @@ impl LaneEngine {
                 }
                 return Some(sent);
             }
+        }
+        if let Some(result) = self.tick_life_tap_recovery(&snapshot, now).await {
+            return Some(result);
         }
         if let Some(result) = self.tick_bank_deposit(&snapshot, now).await {
             return Some(result);

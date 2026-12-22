@@ -2,6 +2,7 @@ pub mod authority;
 pub mod consumables;
 pub mod crowd_control;
 pub mod engagement;
+pub mod life_tap;
 pub mod mechanics;
 pub mod pets;
 pub mod pull;
