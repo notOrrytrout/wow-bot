@@ -283,13 +283,35 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            input @ (SessionMessage::PlayerMovement { .. }
-            | SessionMessage::PlayerCast { .. }
+            SessionMessage::PlayerMovement { at, committed } => {
+                let movement_guard = self.lock_movement_gate().await;
+                let changed = self.state.take_manual_movement(at);
+                // Publish the fence locally before releasing the validated
+                // player input. Worker and supervisor queues must not hold
+                // the human's movement acknowledgement hostage.
+                let notification = changed.then(|| self.publish_local_ownership());
+                let _ = committed.send(());
+                drop(movement_guard);
+                if let Some(owner) = notification {
+                    self.diagnostics.record(
+                        DiagnosticStream::ProxyMovement,
+                        self.state.lane,
+                        "player_movement_takeover",
+                        serde_json::json!({
+                            "generation": owner.generation.get(),
+                            "movement_epoch": owner.movement_epoch.get(),
+                            "manual_until_explicit_enable": true,
+                        }),
+                    );
+                    self.send_worker(ProxyToWorker::OwnershipChanged(owner))
+                        .await;
+                    let _ = self.update_player_pause(true).await;
+                }
+                false
+            }
+            input @ (SessionMessage::PlayerCast { .. }
             | SessionMessage::PlayerTalentInput { .. }) => {
                 let (at, committed, event) = match input {
-                    SessionMessage::PlayerMovement { at, committed } => {
-                        (at, committed, "player_movement_takeover")
-                    }
                     SessionMessage::PlayerCast { at, committed } => {
                         (at, committed, "player_cast_takeover")
                     }
@@ -313,9 +335,8 @@ impl ConfiguredSessionActor {
                     let _ = committed.send(());
                     return false;
                 }
-                // The first real player movement takes control from an active
-                // bot. Later movement packets only refresh the idle deadline;
-                // they must not publish a new ownership generation each time.
+                // Cast and talent input temporarily take control and refresh
+                // an existing idle window. Movement uses the latched handoff.
                 if !self.state.ownership.snapshot().bot_allowed() {
                     let _ = committed.send(());
                     return false;
@@ -831,7 +852,7 @@ impl ConfiguredSessionActor {
         .await;
     }
 
-    async fn publish_ownership(&self) {
+    fn publish_local_ownership(&self) -> WireOwnership {
         let owner = self.state.ownership.snapshot();
         let bot_allowed = owner.bot_allowed() && !self.state.world_transfer_held;
         self.ownership_state.send_replace(owner);
@@ -848,12 +869,18 @@ impl ConfiguredSessionActor {
                 "player_present": owner.player_present(),
             }),
         );
-        self.send_worker(ProxyToWorker::OwnershipChanged(WireOwnership {
+        WireOwnership {
             generation: owner.generation,
             movement_epoch: owner.movement_epoch,
             player_present: owner.player_present(),
             bot_allowed,
-        }))
+        }
+    }
+
+    async fn publish_ownership(&self) {
+        self.send_worker(ProxyToWorker::OwnershipChanged(
+            self.publish_local_ownership(),
+        ))
         .await;
     }
 
@@ -1462,6 +1489,72 @@ mod tests {
         Movement,
         Cast,
         Talent,
+    }
+
+    #[tokio::test]
+    async fn manual_movement_fence_precedes_busy_worker_notification() {
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(1);
+        let (upstream_tx, _upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, mut supervisor_rx) = mpsc::channel(8);
+        let mut state =
+            ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration::ZERO));
+        state.player.bot_on();
+        state.ownership.player_attached_bot_on();
+        let (ownership_state, ownership_rx) =
+            tokio::sync::watch::channel(state.ownership.snapshot());
+        let (assistance_armed, assistance_rx) = tokio::sync::watch::channel(true);
+        worker_tx
+            .try_send(ProxyToWorker::SessionState {
+                connected: true,
+                in_world: true,
+            })
+            .unwrap();
+        let mut actor = ConfiguredSessionActor {
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed,
+            ownership_state,
+            movement_gate: Default::default(),
+            world_generation: 1,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let at = Instant::now();
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        let handoff = tokio::spawn(async move {
+            actor
+                .handle(SessionMessage::PlayerMovement { at, committed })
+                .await;
+            actor
+        });
+        tokio::time::timeout(Duration::from_secs(1), ack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ownership_rx.borrow().permits(ClientKind::Player));
+        assert!(!ownership_rx.borrow().permits(ClientKind::Bot));
+        assert!(!*assistance_rx.borrow());
+        // Drain the deliberately busy worker only after the player is acknowledged.
+        assert!(matches!(
+            worker_rx.recv().await,
+            Some(ProxyToWorker::SessionState { .. })
+        ));
+        assert!(
+            matches!(worker_rx.recv().await, Some(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed)
+        );
+        assert!(
+            matches!(supervisor_rx.recv().await, Some(SupervisorCommand::UpdatePause { set, .. }) if set.contains(PauseReasons::PLAYER_CONTROL))
+        );
+        let mut actor = handoff.await.unwrap();
+        actor
+            .handle(SessionMessage::Tick(at + Duration::from_secs(60)))
+            .await;
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
     }
 
     #[tokio::test]
