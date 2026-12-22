@@ -633,6 +633,16 @@ pub fn select_action_without_interrupt(
     snapshot: &Snapshot,
     target: EntityId,
 ) -> Result<CombatAction, &'static str> {
+    select_action_with_disease_openers(snapshot, target, |_| false)
+}
+
+/// The caller owns the observe/act history for this combat target. Read-only
+/// previews and callers without that history keep the ordinary rotation.
+pub fn select_action_with_disease_openers(
+    snapshot: &Snapshot,
+    target: EntityId,
+    can_open_with: impl FnMut(DeathKnightDisease) -> bool,
+) -> Result<CombatAction, &'static str> {
     if let Some((spell, heal_target)) = select_heal(snapshot) {
         return Ok(cast_action(spell, heal_target, combat_cycle(snapshot)));
     }
@@ -645,7 +655,11 @@ pub fn select_action_without_interrupt(
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
 
-    if let Some(spell) = select_disease_refresh(snapshot, target, Millis::wall_clock_now().0) {
+    let now_ms = Millis::wall_clock_now().0;
+    if let Some(spell) = select_disease_refresh(snapshot, target, now_ms) {
+        return Ok(cast_action(spell, target, combat_cycle(snapshot)));
+    }
+    if let Some(spell) = select_disease_opener(snapshot, target, now_ms, can_open_with) {
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
 
@@ -707,8 +721,8 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
                 || max == 0
                 || u64::from(hp) * 100 > u64::from(max) * 55
                 || !death_knight_disease_target(snapshot, target)
-                || ![55095, 55078].into_iter().any(|disease| {
-                    owned_disease_remaining(snapshot, target, disease, now_ms)
+                || !DeathKnightDisease::BOTH.into_iter().any(|disease| {
+                    owned_disease_remaining(snapshot, target, disease.aura(), now_ms)
                         .is_some_and(|remaining| remaining > 1_000)
                 })
             {
@@ -823,29 +837,108 @@ fn owned_disease_remaining(
         .max()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeathKnightDisease {
+    FrostFever,
+    BloodPlague,
+}
+
+impl DeathKnightDisease {
+    const BOTH: [Self; 2] = [Self::FrostFever, Self::BloodPlague];
+
+    pub fn from_application_spell(spell: u32) -> Option<Self> {
+        let family = crate::combat::spells::metadata(spell)?.family_id;
+        Self::BOTH
+            .into_iter()
+            .find(|disease| disease.application_family() == family)
+    }
+
+    fn application_family(self) -> u32 {
+        match self {
+            Self::FrostFever => 45477,  // Icy Touch
+            Self::BloodPlague => 45462, // Plague Strike
+        }
+    }
+
+    fn aura(self) -> u32 {
+        match self {
+            Self::FrostFever => 55095,
+            Self::BloodPlague => 55078,
+        }
+    }
+
+    fn ready_application(self, snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
+        let opponent = snapshot.state.entities.0.get(&target)?;
+        let spell = highest_known_rank(snapshot, self.application_family())?;
+        if !in_known_hostile_range(snapshot, opponent, spell) {
+            return None;
+        }
+        crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms)
+            .ok()?;
+        Some(spell)
+    }
+}
+
 fn select_disease_refresh(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
     if !death_knight_disease_target(snapshot, target) {
         return None;
     }
-    let opponent = snapshot.state.entities.0.get(&target)?;
     // Stock Icy Touch and Plague Strike trigger different aura IDs, so they
-    // aren't recognized by the same-family DoT selector. Without a fresh
-    // timed own aura, leave the normal rotation alone (no inferred absence).
-    [(55095, 45477), (55078, 45462)]
-        .into_iter()
-        .find_map(|(aura, family)| {
-            let remaining = owned_disease_remaining(snapshot, target, aura, now_ms)?;
-            if !(1..=1_800).contains(&remaining) {
-                return None;
-            }
-            let spell = highest_known_rank(snapshot, family)?;
-            if !in_known_hostile_range(snapshot, opponent, spell) {
-                return None;
-            }
-            crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms)
-                .ok()?;
-            Some(spell)
-        })
+    // aren't recognized by the same-family DoT selector.
+    DeathKnightDisease::BOTH.into_iter().find_map(|disease| {
+        let remaining = owned_disease_remaining(snapshot, target, disease.aura(), now_ms)?;
+        if !(1..=1_800).contains(&remaining) {
+            return None;
+        }
+        disease.ready_application(snapshot, target, now_ms)
+    })
+}
+
+fn select_disease_opener(
+    snapshot: &Snapshot,
+    target: EntityId,
+    now_ms: u64,
+    mut can_open_with: impl FnMut(DeathKnightDisease) -> bool,
+) -> Option<u32> {
+    if !death_knight_disease_target(snapshot, target)
+        || !crate::safety::player_can_do_stationary_work(snapshot)
+    {
+        return None;
+    }
+    let state = &snapshot.state;
+    let owner = EntityId(state.session.character_guid?);
+    let player = state.entities.0.get(&owner)?;
+    let (hp, max) = player.health?;
+    let (enemy_hp, enemy_max) = state.entities.0.get(&target)?.health?;
+    if player.mounted() != Some(false)
+        || u64::from(hp) * 100 <= u64::from(max) * 55
+        || u64::from(enemy_hp) * 2 < u64::from(enemy_max)
+    {
+        return None;
+    }
+    DeathKnightDisease::BOTH.into_iter().find_map(|disease| {
+        if !can_open_with(disease) {
+            return None;
+        }
+        // The missing aura packet is not proof of absence. The opener is
+        // still one ordinary PvE damage cast, bounded by the engine history.
+        // Keep an observed own or unattributed disease with unknown duration.
+        let already_active = state.auras.by_entity.get(&target).is_some_and(|auras| {
+            auras.values().any(|aura| {
+                aura.spell == disease.aura()
+                    && aura.caster.is_none_or(|caster| caster == owner)
+                    && aura
+                        .observed_at_ms
+                        .filter(|at| *at <= now_ms)
+                        .and_then(|_| aura.remaining_at(now_ms))
+                        .is_none_or(|remaining| remaining > 0)
+            })
+        });
+        if already_active {
+            return None;
+        }
+        disease.ready_application(snapshot, target, now_ms)
+    })
 }
 
 /// Apply or refresh the highest known DoT in the current combat priorities.
@@ -1417,6 +1510,34 @@ mod tests {
                 }],
             },
         );
+    }
+
+    #[test]
+    fn death_knight_openers_need_engagement_and_preserve_an_owned_aura_without_duration() {
+        let (mut state, target) = disease_combat();
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.mount_display_id = Some(0);
+        let pick = |state: &AuthoritativeState| {
+            select_disease_opener(&Snapshot::from_state(state), target, 100, |_| true)
+        };
+        assert_eq!(pick(&state), Some(45477));
+        sample_disease(&mut state, target, 55095, EntityId(1), 100, 1200);
+        let aura = state
+            .auras
+            .by_entity
+            .get_mut(&target)
+            .unwrap()
+            .get_mut(&0)
+            .unwrap();
+        aura.remaining_ms = None;
+        aura.observed_at_ms = None;
+        assert_eq!(pick(&state), Some(45462));
+        let enemy = state.entities.0.get_mut(&target).unwrap();
+        enemy.position.as_mut().unwrap().point.x = 10.;
+        assert_eq!(pick(&state), None, "don't move to apply Plague Strike");
+        state.entities.0.get_mut(&target).unwrap().target = None;
+        state.auras.by_entity.clear();
+        assert_eq!(pick(&state), None, "don't pull an unengaged target");
     }
 
     #[test]

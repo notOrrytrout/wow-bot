@@ -19,7 +19,7 @@ dispatch, cast completion, damage, or successful maintenance.
 | COM-MAG | `mage.rs`: defensive and specialization-specific branches. | **Partial.** Three mana priority lists, weapon fallback and water elemental maintenance exist; legacy defensive branching not matched here. | Specialization, cooldown, aura and health/mana evidence. Scout. |
 | COM-DRU | `druid.rs`: cat and bear form predicates, role-aware feral branches. | **Partial.** Per-power feral priorities and form-aware readiness exist; no matched form-transition replay reviewed. | Current power type and observed form, not a cast acknowledgment. Scout. |
 | COM-SHM | `shaman.rs`: nearby totem aura test and desired totem package. | **Partial.** PvE support totems now use confirmed slot state; offensive totems and coverage-aware replacement remain unported. | Totem/aura ownership, range, mana and target evidence. Scout. |
-| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Own diseases can trigger refresh and Death Strike self-sustain. Initial applications, spread and tank parity remain open. | Rune/role/target-owned aura evidence. Scout. |
+| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Single-target openings, own-disease refresh and Death Strike self-sustain are covered. Spreading diseases and tank parity remain open. | Rune/role/target-owned aura evidence. Scout. |
 | PRO-TAL | `bot/src/talents.rs`: historical talent logic; behavior not reclassified without matched evidence. | **Partial.** Baseline retains active talent group/ranks and can infer a specialization; active allocation parity unverified. | Observed group, rank/free points, pending and confirmed state. Atlas. |
 | DIAG-COM | Historical policy decisions are source evidence, not a compatible retained snapshot schema. | **Improved (CLI boundary only).** Retained rotation, candidate, explicit rejection, resource, cooldown and explanation views expose evidence without recomputing policy. | Sage. Offline CLI tests cover legacy absence, stale snapshots, other lanes, rejected vs unknown, and pending vs confirmed. |
 
@@ -120,7 +120,7 @@ evidence or behavior tests before claiming parity:
 - **Paladin and Priest:** seal/blessing choice and shield timing.
 - **Mage and Druid:** mana-channel use and form/HoT sequencing.
 - **Shaman:** offensive totems, group coverage and replacement of still-active totems.
-- **Death Knight:** initial application, spread, proc state and full disease-dependent ordering.
+- **Death Knight:** disease spread, proc state and full disease-dependent ordering.
 
 Verified source support for shared interrupts, heals, owned DoTs,
 resources, forms, reagents, runes and all ten class priority sets is not
@@ -166,6 +166,22 @@ part of this verification.
   near expiry with ready runes and confirmed range. Death Strike can outrank
   ordinary damage at 55% health or lower if its melee target still has the
   Death Knight's own live disease. Another caster's disease, unknown aura
-  ownership or duration, and a queued cast do not qualify. These changes
-  do not force initial disease application when a target's aura state is
-  unavailable or add disease spreading.
+  ownership or duration, and a queued cast do not qualify. This does not
+  add disease spreading.
+
+### Follow-up: single-target Death Knight openings
+
+- The ordinary quest combat path can give Icy Touch and Plague Strike one
+  opening opportunity each on an already-engaged hostile NPC with enough
+  health left to make the disease useful. It checks stationary/on-foot state,
+  known range, runes, cooldowns, and spell requirements; interrupts, healing,
+  control, self-sustain and observed-disease refresh keep their priority.
+- An observed own or unattributed disease with unknown duration is preserved.
+  If no aura packet arrives, a queued opener counts against its preference
+  budget, not as proof that the disease landed. Visibility loss and silence
+  do not rearm it. Observed target death or a new world scope clears the
+  relevant budget. The normal rotation can still use these spells as damage
+  when appropriate; no new pull or disease spread is attempted.
+- Offline mission-tick fixtures cover Icy Touch, Plague Strike, then ordinary
+  combat without an aura reply, plus manual control, range and target scope.
+  No live fight was run.

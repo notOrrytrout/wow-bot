@@ -37,6 +37,7 @@ mod combat_evidence;
 mod combat_interrupt;
 mod companion_recovery;
 mod crafting;
+mod death_knight_openers;
 mod debug_action;
 mod debug_enchant;
 mod debug_processing;
@@ -821,6 +822,7 @@ pub struct LaneEngine {
     pve_interrupts: combat_interrupt::PveInterrupts,
     last_overpower_attempt: Option<(u64, Instant)>,
     shaman_totems: shaman_totems::TotemDispatch,
+    death_knight_openers: death_knight_openers::DeathKnightOpeners,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
     attempted_skinning: BTreeSet<EntityId>,
@@ -975,6 +977,7 @@ impl LaneEngine {
             pve_interrupts: Default::default(),
             last_overpower_attempt: None,
             shaman_totems: Default::default(),
+            death_knight_openers: Default::default(),
             fishing: Default::default(),
             gather_dispatched_until: None,
             attempted_skinning: BTreeSet::new(),
@@ -2179,6 +2182,7 @@ impl LaneEngine {
                     self.observe_gift_trade_motion(*moving);
                 }
                 let talent_update = matches!(&o, ProtocolObservation::PlayerTalents { .. });
+                self.death_knight_openers.observe(&o);
                 let delta = reduce(&mut self.state.authoritative, o);
                 if talent_update {
                     self.talent_flow.refresh(
@@ -10527,8 +10531,23 @@ impl LaneEngine {
         {
             return true;
         }
-        let decision =
-            wow_policy::combat::selector::select_action_without_interrupt(&snapshot, target);
+        let allow_disease_opener = self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+            && matches!(
+                self.state.mission.intent,
+                MissionIntent::Quest | MissionIntent::Goal { .. }
+            )
+            && self.pending_movement.is_none()
+            && self.pending_facing.is_none()
+            && self.pending_dismount.is_none()
+            && self.pending_debug.is_none()
+            && !self.los_blocked.contains(&target)
+            && !self.server_range_recovery.contains_key(&target);
+        let decision = wow_policy::combat::selector::select_action_with_disease_openers(
+            &snapshot,
+            target,
+            |disease| allow_disease_opener && self.death_knight_openers.permits(target, disease),
+        );
         if self.diagnostics.is_some() {
             self.combat_evidence
                 .record_selection(&snapshot, target, &decision);
@@ -11936,6 +11955,21 @@ impl LaneEngine {
         } else {
             None
         };
+        let disease_application = match action.command() {
+            GameplayCommand::Cast {
+                spell,
+                target: Some(target),
+            } if self.state.authoritative.capabilities.class_id == Some(6)
+                && matches!(
+                    action.origin(),
+                    PlanOrigin::SystemPolicy | PlanOrigin::Recovery
+                ) =>
+            {
+                wow_policy::combat::selector::DeathKnightDisease::from_application_spell(*spell)
+                    .map(|disease| (*target, disease))
+            }
+            _ => None,
+        };
         let quest_dispatch = (action.origin() == PlanOrigin::SystemPolicy)
             .then(|| self.quest_lifecycle_confirmation(action.command()))
             .flatten();
@@ -11985,6 +12019,9 @@ impl LaneEngine {
             })
             .flatten();
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some((target, disease)) = disease_application {
+            self.death_knight_openers.record_queued(target, disease);
+        }
         if sent && let Some(at) = overpower_sent_at {
             self.last_overpower_attempt = Some((at, Instant::now()));
         }
@@ -12199,6 +12236,7 @@ impl LaneEngine {
         self.login_started = None;
         self.last_overpower_attempt = None;
         self.shaman_totems = Default::default();
+        self.death_knight_openers = Default::default();
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
