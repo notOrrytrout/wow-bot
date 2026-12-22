@@ -79,6 +79,8 @@ jobs:
           for filter in logging::structured::tests config::app::tests::supported config::startup_paths::tests world_knowledge::generate::tests; do
             cargo test --locked --offline -p wow-infra --lib "$filter"
           done
+      - name: Test inert operator review records and bounded local metadata
+        run: "cargo test --locked --offline -p wow-infra --lib review_records::"
       - name: Record revision-specific evidence for successful scoped checks
         run: |
           "$PYTHON" - <<'PY'
@@ -115,6 +117,7 @@ jobs:
               check("restoration-summary", "check", "not-applicable", "Aggregate matches the current historical row dispositions; no acceptance statuses changed."),
               check("private-paths", "test", "test", "Synthetic protected-path helpers and platform-specific unsupported or Unix mode checks; not native Windows ACL verification."),
               check("p1-infra-regressions", "test", "test", "Offline diagnostics, config compatibility, setup and content integrity test groups; counts not captured here."),
+              check("review-records", "test", "test", "Synthetic inert review metadata, stale-write, retention and private-path behavior; no runtime activation or live persistence claim."),
               check("config-symlink-test", "test", "test", "Offline wow-infra protected config and roster symlink fixture; individual counts not captured here.")
                   if platform == "macos" else
               check("config-symlink-test", "test", "test", "Existing fixture uses macOS /private/tmp; intentionally not run on this platform.", status="skipped"),
