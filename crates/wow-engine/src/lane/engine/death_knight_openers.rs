@@ -25,6 +25,15 @@ impl DeathKnightOpeners {
         }
     }
 
+    fn can_record_all(&self, attempts: &[(EntityId, DeathKnightDisease)]) -> bool {
+        let new_targets = attempts
+            .iter()
+            .map(|(target, _)| *target)
+            .filter(|target| !self.attempted_by_target.contains_key(target))
+            .collect::<BTreeSet<_>>();
+        self.attempted_by_target.len() + new_targets.len() <= MAX_TRACKED_TARGETS
+    }
+
     pub(super) fn observe(&mut self, observation: &ProtocolObservation) {
         match observation {
             ProtocolObservation::EnteredWorld { .. }
@@ -38,6 +47,82 @@ impl DeathKnightOpeners {
             }
             _ => {}
         }
+    }
+}
+
+impl LaneEngine {
+    pub(super) async fn try_pestilence(
+        &mut self,
+        snapshot: &Snapshot,
+        source: EntityId,
+        recovery: bool,
+    ) -> Option<bool> {
+        use wow_policy::combat::pestilence::{PESTILENCE, plan_pestilence};
+
+        if snapshot.state.capabilities.class_id != Some(6) {
+            return None;
+        }
+        let plan = plan_pestilence(
+            snapshot,
+            source,
+            Millis::wall_clock_now(),
+            |target, disease| self.death_knight_openers.permits(target, disease),
+        )?;
+        if !self
+            .death_knight_openers
+            .can_record_all(&plan.possible_applications)
+        {
+            return None;
+        }
+        let command = GameplayCommand::Cast {
+            spell: PESTILENCE,
+            target: Some(source),
+        };
+        let action = ProposedAction {
+            id: ActionId(self.next_action),
+            task: TaskId(self.next_task),
+            origin: if recovery {
+                PlanOrigin::Recovery
+            } else {
+                PlanOrigin::SystemPolicy
+            },
+            stamp: self.state.stamp(),
+            command: command.clone(),
+        };
+        let ValidationOutcome::Sendable(action) =
+            finalize(snapshot, self.validation_context(), action)
+        else {
+            // Do not queue approach or facing for a transient area snapshot.
+            return None;
+        };
+        self.next_action = self.next_action.wrapping_add(1).max(1);
+        self.next_task = self.next_task.wrapping_add(1).max(1);
+        let running = self.send_validated_action(action).await;
+        if self.last_dispatch == DispatchOutcome::Sent {
+            let cycle = Duration::from_secs(3);
+            if recovery {
+                self.last_survival_action = Some((source, Instant::now()));
+            } else {
+                self.pending_quest_action = Some(self.combat_pending(source, cycle));
+            }
+            let exposure_count = plan.possible_applications.len();
+            for (recipient, disease) in plan.possible_applications {
+                self.death_knight_openers.record_queued(recipient, disease);
+            }
+            if self.diagnostics.is_some() {
+                self.combat_evidence.record_selection(
+                    snapshot,
+                    source,
+                    &Ok(wow_policy::combat::selector::CombatAction { command, cycle }),
+                );
+            }
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "death_knight_pestilence_queued",
+                serde_json::json!({"spell":PESTILENCE, "source":source, "possible_disease_applications":exposure_count}),
+            );
+        }
+        Some(running)
     }
 }
 
@@ -93,8 +178,7 @@ mod tests {
         assert_eq!(book.attempted_by_target.len(), MAX_TRACKED_TARGETS);
     }
 
-    #[tokio::test]
-    async fn death_knight_real_quest_tick_opens_once_with_each_disease_then_continues() {
+    fn death_knight_quest_fixture() -> (AuthoritativeState, EntityId, EntityId) {
         let player = EntityId(1);
         let enemy = EntityId(2);
         let at = WorldPosition::default();
@@ -150,6 +234,12 @@ mod tests {
                 ..Default::default()
             },
         );
+        (state, player, enemy)
+    }
+
+    #[tokio::test]
+    async fn death_knight_real_quest_tick_opens_once_with_each_disease_then_continues() {
+        let (state, _, enemy) = death_knight_quest_fixture();
         let (mut engine, mut proxy) =
             super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
         engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
@@ -175,5 +265,74 @@ mod tests {
             );
             assert!(engine.pending_movement.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn pestilence_quest_tick_spreads_once_then_returns_to_combat_without_aura_reply() {
+        use wow_policy::combat::pestilence::PESTILENCE;
+        let (mut state, player, source) = death_knight_quest_fixture();
+        let add = EntityId(3);
+        state.capabilities.spells.insert(PESTILENCE);
+        let mut secondary = state.entities.0[&source].clone();
+        secondary.id = add;
+        secondary.combat_reach_yards = Some(1.5);
+        secondary.position.as_mut().unwrap().point.x = 6.;
+        state.entities.0.insert(add, secondary);
+        wow_state::reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity: source,
+                auras: vec![wow_state::auras::AuraInstance {
+                    slot: 0,
+                    spell: 55095,
+                    positive: Some(false),
+                    caster: Some(player),
+                    max_duration_ms: Some(15_000),
+                    remaining_ms: Some(15_000),
+                    observed_at_ms: Some(Millis::wall_clock_now().0),
+                }],
+            },
+        );
+        let (mut engine, mut proxy) =
+            super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.tick_mission().await);
+        assert!(proxy.try_recv().is_err());
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("ready spread") else {
+            panic!("expected a spell cast");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::Cast {
+                spell: PESTILENCE,
+                target: Some(source)
+            }
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(!engine.death_knight_openers.permits(add, FrostFever));
+        assert!(engine.death_knight_openers.permits(add, BloodPlague));
+        assert!(
+            engine
+                .state
+                .authoritative
+                .auras
+                .by_entity
+                .get(&add)
+                .is_none()
+        );
+        engine.last_survival_action = None;
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {
+            panic!("expected combat to continue");
+        };
+        assert!(!matches!(
+            next.command(),
+            GameplayCommand::Cast {
+                spell: PESTILENCE,
+                ..
+            }
+        ));
     }
 }

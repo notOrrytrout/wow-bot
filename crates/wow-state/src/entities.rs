@@ -27,6 +27,9 @@ pub struct EntityState {
     pub name: Option<String>,
     pub position: Option<WorldPosition>,
     pub health: Option<(u32, u32)>,
+    /// Server UNIT_FIELD_COMBATREACH, used to bound area spell exposure.
+    #[serde(default)]
+    pub combat_reach_yards: Option<f32>,
     pub power: Option<(u32, u32)>,
     pub power_type: Option<u8>,
     pub level: Option<u32>,

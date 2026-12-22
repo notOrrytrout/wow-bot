@@ -778,7 +778,7 @@ fn overpower_in_range(snapshot: &Snapshot, target: EntityId) -> bool {
         .is_some_and(|opponent| in_known_hostile_range(snapshot, opponent, OVERPOWER_SPELL))
 }
 
-fn in_known_hostile_range(
+pub(super) fn in_known_hostile_range(
     snapshot: &Snapshot,
     opponent: &wow_state::entities::EntityState,
     spell: u32,
@@ -793,7 +793,7 @@ fn in_known_hostile_range(
     from.map == to.map && (min..=max).contains(&from.point.distance(to.point))
 }
 
-fn death_knight_disease_target(snapshot: &Snapshot, target: EntityId) -> bool {
+pub(super) fn death_knight_disease_target(snapshot: &Snapshot, target: EntityId) -> bool {
     snapshot.state.session.in_world
         && snapshot.state.capabilities.class_id == Some(6)
         && snapshot.state.control.mover.is_none()
@@ -812,7 +812,7 @@ fn death_knight_disease_target(snapshot: &Snapshot, target: EntityId) -> bool {
         && crate::combat::engagement::is_attacking_player_or_group(snapshot, target)
 }
 
-fn owned_disease_remaining(
+pub(super) fn owned_disease_remaining(
     snapshot: &Snapshot,
     target: EntityId,
     spell: u32,
@@ -844,7 +844,7 @@ pub enum DeathKnightDisease {
 }
 
 impl DeathKnightDisease {
-    const BOTH: [Self; 2] = [Self::FrostFever, Self::BloodPlague];
+    pub(super) const BOTH: [Self; 2] = [Self::FrostFever, Self::BloodPlague];
 
     pub fn from_application_spell(spell: u32) -> Option<Self> {
         let family = crate::combat::spells::metadata(spell)?.family_id;
@@ -860,7 +860,7 @@ impl DeathKnightDisease {
         }
     }
 
-    fn aura(self) -> u32 {
+    pub(super) fn aura(self) -> u32 {
         match self {
             Self::FrostFever => 55095,
             Self::BloodPlague => 55078,

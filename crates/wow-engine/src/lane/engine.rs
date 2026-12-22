@@ -509,6 +509,19 @@ fn combat_item_retry_ready(retry_until: Option<Instant>, now: Instant) -> bool {
     retry_until.is_none_or(|deadline| deadline <= now)
 }
 
+fn ordinary_damage_targets(command: &GameplayCommand, enemy: EntityId) -> bool {
+    match command {
+        GameplayCommand::Attack(target) => *target == enemy,
+        GameplayCommand::Cast {
+            spell,
+            target: Some(target),
+        } if *target == enemy => {
+            wow_policy::combat::spells::metadata(*spell).is_some_and(|data| data.attack_spell)
+        }
+        _ => false,
+    }
+}
+
 fn combat_item_use_authorized(snapshot: &Snapshot, target: EntityId, recovery: bool) -> bool {
     let Some(player) = snapshot.state.session.character_guid.map(EntityId) else {
         return false;
@@ -10531,7 +10544,7 @@ impl LaneEngine {
         {
             return true;
         }
-        let allow_disease_opener = self.state.runnable()
+        let allow_disease_tactics = self.state.runnable()
             && self.state.activation == ActivationStage::Act
             && matches!(
                 self.state.mission.intent,
@@ -10546,7 +10559,7 @@ impl LaneEngine {
         let decision = wow_policy::combat::selector::select_action_with_disease_openers(
             &snapshot,
             target,
-            |disease| allow_disease_opener && self.death_knight_openers.permits(target, disease),
+            |disease| allow_disease_tactics && self.death_knight_openers.permits(target, disease),
         );
         if self.diagnostics.is_some() {
             self.combat_evidence
@@ -10572,6 +10585,12 @@ impl LaneEngine {
         };
         if recovery && self.try_caster_reposition(&snapshot, target, &selected.command) {
             return true;
+        }
+        if allow_disease_tactics
+            && ordinary_damage_targets(&selected.command, target)
+            && let Some(running) = self.try_pestilence(&snapshot, target, recovery).await
+        {
+            return running;
         }
         if let Some(running) = self
             .try_shaman_support_totem(&snapshot, target, &selected.command, recovery)

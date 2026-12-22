@@ -160,6 +160,10 @@ pub(crate) fn object_to_entity_for_player(
             .map(str::to_owned),
         position,
         health,
+        combat_reach_yards: match object.unit_fields.get(&UnitField::CombatReach) {
+            Some(FieldValue::Float(reach)) if reach.is_finite() && *reach >= 0. => Some(*reach),
+            _ => None,
+        },
         power,
         power_type,
         level,
@@ -352,6 +356,21 @@ mod tests {
     use wow_domain::Vec3;
 
     use super::{complete_array, object_to_entity};
+
+    #[test]
+    fn unit_combat_reach_is_projected_only_from_valid_server_values() {
+        let mut npc = object(ObjectTypeId::Unit, None);
+        assert_eq!(object_to_entity(&npc, None, 0).combat_reach_yards, None);
+        npc.unit_fields
+            .insert(UnitField::CombatReach, FieldValue::Float(7.5));
+        assert_eq!(
+            object_to_entity(&npc, None, 0).combat_reach_yards,
+            Some(7.5)
+        );
+        npc.unit_fields
+            .insert(UnitField::CombatReach, FieldValue::Float(f32::NAN));
+        assert_eq!(object_to_entity(&npc, None, 0).combat_reach_yards, None);
+    }
 
     fn object(object_type_id: ObjectTypeId, bytes2: Option<u8>) -> Object {
         let mut unit_fields = BTreeMap::new();

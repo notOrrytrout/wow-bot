@@ -33,15 +33,7 @@ impl LaneEngine {
             || self.pending_dismount.is_some()
             || self.pending_debug.is_some()
             || !self.player_is_on_foot()
-            || !match normal_command {
-                GameplayCommand::Attack(target) => *target == enemy,
-                GameplayCommand::Cast {
-                    spell,
-                    target: Some(target),
-                } if *target == enemy => wow_policy::combat::spells::metadata(*spell)
-                    .is_some_and(|data| data.attack_spell),
-                _ => false,
-            }
+            || !ordinary_damage_targets(normal_command, enemy)
         {
             return None;
         }

@@ -19,7 +19,7 @@ dispatch, cast completion, damage, or successful maintenance.
 | COM-MAG | `mage.rs`: defensive and specialization-specific branches. | **Partial.** Three mana priority lists, weapon fallback and water elemental maintenance exist; legacy defensive branching not matched here. | Specialization, cooldown, aura and health/mana evidence. Scout. |
 | COM-DRU | `druid.rs`: cat and bear form predicates, role-aware feral branches. | **Partial.** Per-power feral priorities and form-aware readiness exist; no matched form-transition replay reviewed. | Current power type and observed form, not a cast acknowledgment. Scout. |
 | COM-SHM | `shaman.rs`: nearby totem aura test and desired totem package. | **Partial.** PvE support totems now use confirmed slot state; offensive totems and coverage-aware replacement remain unported. | Totem/aura ownership, range, mana and target evidence. Scout. |
-| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Single-target openings, own-disease refresh and Death Strike self-sustain are covered. Spreading diseases and tank parity remain open. | Rune/role/target-owned aura evidence. Scout. |
+| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Single-target openings, own-disease refresh, self-sustain and guarded Pestilence are covered. Full tank behavior remains open. | Rune/role/target-owned aura evidence. Scout. |
 | PRO-TAL | `bot/src/talents.rs`: historical talent logic; behavior not reclassified without matched evidence. | **Partial.** Baseline retains active talent group/ranks and can infer a specialization; active allocation parity unverified. | Observed group, rank/free points, pending and confirmed state. Atlas. |
 | DIAG-COM | Historical policy decisions are source evidence, not a compatible retained snapshot schema. | **Improved (CLI boundary only).** Retained rotation, candidate, explicit rejection, resource, cooldown and explanation views expose evidence without recomputing policy. | Sage. Offline CLI tests cover legacy absence, stale snapshots, other lanes, rejected vs unknown, and pending vs confirmed. |
 
@@ -120,7 +120,7 @@ evidence or behavior tests before claiming parity:
 - **Paladin and Priest:** seal/blessing choice and shield timing.
 - **Mage and Druid:** mana-channel use and form/HoT sequencing.
 - **Shaman:** offensive totems, group coverage and replacement of still-active totems.
-- **Death Knight:** disease spread, proc state and full disease-dependent ordering.
+- **Death Knight:** proc state, glyph-specific refresh, and full disease-dependent ordering.
 
 Verified source support for shared interrupts, heals, owned DoTs,
 resources, forms, reagents, runes and all ten class priority sets is not
@@ -166,8 +166,7 @@ part of this verification.
   near expiry with ready runes and confirmed range. Death Strike can outrank
   ordinary damage at 55% health or lower if its melee target still has the
   Death Knight's own live disease. Another caster's disease, unknown aura
-  ownership or duration, and a queued cast do not qualify. This does not
-  add disease spreading.
+  ownership or duration, and a queued cast do not qualify.
 
 ### Follow-up: single-target Death Knight openings
 
@@ -181,7 +180,25 @@ part of this verification.
   budget, not as proof that the disease landed. Visibility loss and silence
   do not rearm it. Observed target death or a new world scope clears the
   relevant budget. The normal rotation can still use these spells as damage
-  when appropriate; no new pull or disease spread is attempted.
+  when appropriate; the opening policy does not initiate a pull.
 - Offline mission-tick fixtures cover Icy Touch, Plague Strike, then ordinary
   combat without an aura reply, plus manual control, range and target scope.
   No live fight was run.
+
+### Follow-up: bounded Pestilence
+
+- Stock Pestilence (50842) can spread a still-live, player-owned Frost
+  Fever or Blood Plague from the current PvE target. It needs at least one
+  useful secondary target within the unglyphed 10-yard base radius and ready
+  runes. It never moves or turns to force the cast.
+- The safety scan uses the stock maximum 15-yard radius (including Glyph
+  of Pestilence), each observed unit's server combat reach, and two extra
+  yards of position padding. An observed idle or neutral unit, possible PvP
+  target, crowd control, unclassified debuff, or unknown unit geometry
+  inside or relevant to the scan defers the cast. This scan is not a
+  guarantee about units the client hasn't observed or custom spell data.
+- The engine records possible recipient/disease pairs on a queued
+  request and waits for authoritative aura evidence for actual effects.
+  Silence does not rearm an initial attempt. Single-target fighting
+  continues when the area cast is unavailable. Primary-target glyph
+  refresh is not a separate automation in this change.
