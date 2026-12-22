@@ -487,6 +487,30 @@ pub(super) fn is_player_cast_request(opcode: u32, body: &[u8]) -> bool {
     opcode == WOTLK_CMSG_CAST_SPELL && body.len() >= 10 && body[1..5].iter().any(|&byte| byte != 0)
 }
 
+const WOTLK_CMSG_LEARN_TALENT: u32 = 0x0251;
+const WOTLK_CMSG_LEARN_PREVIEW_TALENTS: u32 = 0x04C1;
+
+fn complete_talent_request(pair: &[u8]) -> bool {
+    wow_domain::binary::u32_le_at(pair, 0).is_some_and(|talent| talent != 0)
+        && wow_domain::binary::u32_le_at(pair, 4).is_some_and(|rank| rank < 5)
+}
+
+/// Manual spending is real player input, not authority to learn a talent.
+/// The original client packet is still forwarded to the stock server.
+pub(super) fn is_player_talent_request(opcode: u32, body: &[u8]) -> bool {
+    match opcode {
+        WOTLK_CMSG_LEARN_TALENT => body.len() == 8 && complete_talent_request(body),
+        WOTLK_CMSG_LEARN_PREVIEW_TALENTS => {
+            wow_domain::binary::u32_le_at(body, 0).is_some_and(|count| {
+                (1..=150).contains(&count)
+                    && body.len() == 4 + count as usize * 8
+                    && body[4..].chunks_exact(8).all(complete_talent_request)
+            })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn encode_gameplay_command(
     command: GameplayCommand,
     player_guid: Option<EntityId>,
@@ -1233,6 +1257,40 @@ fn player_cast_activity_requires_a_real_spell_request() {
         &encode_cast_spell(0, None, 0)
     ));
     assert!(!is_player_cast_request(0, &spell));
+}
+
+#[cfg(test)]
+#[test]
+fn player_talent_activity_requires_a_complete_character_talent_request() {
+    let pair = [124, 0, 0, 0, 2, 0, 0, 0];
+    assert!(is_player_talent_request(WOTLK_CMSG_LEARN_TALENT, &pair));
+    assert!(!is_player_talent_request(
+        WOTLK_CMSG_LEARN_TALENT,
+        &pair[..7]
+    ));
+    let mut invalid_rank = pair;
+    invalid_rank[4] = 5;
+    assert!(!is_player_talent_request(
+        WOTLK_CMSG_LEARN_TALENT,
+        &invalid_rank
+    ));
+    let mut preview = vec![2, 0, 0, 0];
+    preview.extend_from_slice(&pair);
+    preview.extend_from_slice(&[125, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(is_player_talent_request(
+        WOTLK_CMSG_LEARN_PREVIEW_TALENTS,
+        &preview
+    ));
+    assert!(!is_player_talent_request(
+        WOTLK_CMSG_LEARN_PREVIEW_TALENTS,
+        &preview[..19]
+    ));
+    assert!(!is_player_talent_request(0x04C2, &preview)); // pet talent preview
+    preview[0] = 151;
+    assert!(!is_player_talent_request(
+        WOTLK_CMSG_LEARN_PREVIEW_TALENTS,
+        &preview
+    ));
 }
 
 fn encode_cast_spell(spell: u32, target: Option<EntityId>, target_flag: u32) -> Vec<u8> {

@@ -38,6 +38,10 @@ pub enum SessionMessage {
         at: Instant,
         committed: tokio::sync::oneshot::Sender<()>,
     },
+    PlayerTalentInput {
+        at: Instant,
+        committed: tokio::sync::oneshot::Sender<()>,
+    },
     PlayerMovementContinued {
         at: Instant,
         generation: OwnershipGeneration,
@@ -279,13 +283,18 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            input @ (SessionMessage::PlayerMovement { .. } | SessionMessage::PlayerCast { .. }) => {
+            input @ (SessionMessage::PlayerMovement { .. }
+            | SessionMessage::PlayerCast { .. }
+            | SessionMessage::PlayerTalentInput { .. }) => {
                 let (at, committed, event) = match input {
                     SessionMessage::PlayerMovement { at, committed } => {
                         (at, committed, "player_movement_takeover")
                     }
                     SessionMessage::PlayerCast { at, committed } => {
                         (at, committed, "player_cast_takeover")
+                    }
+                    SessionMessage::PlayerTalentInput { at, committed } => {
+                        (at, committed, "player_talent_takeover")
                     }
                     _ => unreachable!(),
                 };
@@ -1442,14 +1451,25 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum HandoffInput {
+        Movement,
+        Cast,
+        Talent,
+    }
+
     #[tokio::test]
-    async fn movement_and_cast_handoffs_wait_for_inflight_movement_write_gate() {
-        for cast in [false, true] {
-            assert_handoff_waits_for_inflight_write(cast).await;
+    async fn manual_handoffs_wait_for_inflight_movement_write_gate() {
+        for input in [
+            HandoffInput::Movement,
+            HandoffInput::Cast,
+            HandoffInput::Talent,
+        ] {
+            assert_handoff_waits_for_inflight_write(input).await;
         }
     }
 
-    async fn assert_handoff_waits_for_inflight_write(cast: bool) {
+    async fn assert_handoff_waits_for_inflight_write(input: HandoffInput) {
         let (_, rx) = mpsc::channel(8);
         let (worker_tx, _worker_rx) = mpsc::channel(8);
         let (upstream_tx, _upstream_rx) = mpsc::channel(8);
@@ -1479,10 +1499,10 @@ mod tests {
         let (committed, mut receiver) = tokio::sync::oneshot::channel();
         let handoff = tokio::spawn(async move {
             let at = Instant::now();
-            let input = if cast {
-                SessionMessage::PlayerCast { at, committed }
-            } else {
-                SessionMessage::PlayerMovement { at, committed }
+            let input = match input {
+                HandoffInput::Movement => SessionMessage::PlayerMovement { at, committed },
+                HandoffInput::Cast => SessionMessage::PlayerCast { at, committed },
+                HandoffInput::Talent => SessionMessage::PlayerTalentInput { at, committed },
             };
             actor.handle(input).await;
             actor.state.ownership.snapshot()

@@ -2267,13 +2267,17 @@ async fn configured_world(
                 if suppress_client_movement_upstream {
                     continue;
                 }
-                if is_player_cast_request(frame.opcode, &frame.body) {
+                let manual_talent = is_player_talent_request(frame.opcode, &frame.body);
+                if manual_talent || is_player_cast_request(frame.opcode, &frame.body) {
                     let original_owner = ownership_state.borrow().generation;
                     let (committed, receiver) = oneshot::channel();
-                    if account.session_tx.send(SessionMessage::PlayerCast {
-                        at: std::time::Instant::now(),
-                        committed,
-                    }).await.is_ok() && receiver.await.is_ok()
+                    let at = std::time::Instant::now();
+                    let input = if manual_talent {
+                        SessionMessage::PlayerTalentInput { at, committed }
+                    } else {
+                        SessionMessage::PlayerCast { at, committed }
+                    };
+                    if account.session_tx.send(input).await.is_ok() && receiver.await.is_ok()
                         && ownership_state.borrow().generation != original_owner
                     {
                         last_bot_visual = None;
