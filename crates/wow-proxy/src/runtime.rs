@@ -707,6 +707,23 @@ struct AccountRuntime {
     visual_fence: broadcast::Sender<()>,
     movement_gate: Arc<tokio::sync::Mutex<()>>,
     player_worlds: Arc<Mutex<PlayerWorlds>>,
+    #[cfg(debug_assertions)]
+    debug_say_tx: broadcast::Sender<DebugSayRequest>,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug)]
+enum DebugChatKind {
+    Say,
+    Gm,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug)]
+struct DebugSayRequest {
+    kind: DebugChatKind,
+    text: String,
+    reply: Arc<Mutex<Option<oneshot::Sender<Result<String, String>>>>>,
 }
 
 #[derive(Default)]
@@ -1246,6 +1263,8 @@ pub async fn run_with_readiness(
         let (headless_enabled, _) = watch::channel(true);
         let (assistance_armed, _) = watch::channel(false);
         let (visual_fence, _) = broadcast::channel(16);
+        #[cfg(debug_assertions)]
+        let (debug_say_tx, _) = broadcast::channel(16);
         let headless_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let state =
             ConfiguredSessionState::new(lane.config.account, lane.config.lane, lane.config.worker);
@@ -1314,6 +1333,8 @@ pub async fn run_with_readiness(
                 visual_fence,
                 movement_gate,
                 player_worlds: Arc::new(Mutex::new(PlayerWorlds::default())),
+                #[cfg(debug_assertions)]
+                debug_say_tx,
             },
         );
         terminal_command_receivers.push((account_key, lane.terminal_commands));
@@ -1926,6 +1947,12 @@ async fn configured_world(
     let mut warden = WardenBridge::new(&upstream_login.session_key, &downstream_key);
 
     let mut commands = account.command_bus.subscribe();
+    #[cfg(debug_assertions)]
+    let mut debug_say_rx = account.debug_say_tx.subscribe();
+    #[cfg(not(debug_assertions))]
+    let mut debug_say_rx = ();
+    #[cfg(debug_assertions)]
+    let mut debug_social_character: Option<(String, u8)> = None;
     let assistance_armed = account.assistance_armed.subscribe();
     let ownership_state = account.ownership_state.subscribe();
     let mut visual_fence = account.visual_fence.subscribe();
@@ -1984,6 +2011,23 @@ async fn configured_world(
     let result: Result<()> = loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         tokio::select! {
+            debug_say = recv_debug_say(&mut debug_say_rx) => {
+                #[cfg(debug_assertions)]
+                if let Err(error) = handle_debug_say_request(
+                    &shared,
+                    &account_name,
+                    player_guid.is_some() && canonical_position.is_some(),
+                    debug_social_character.as_ref().map(|(_, race)| *race),
+                    debug_say,
+                    &mut uw,
+                    &mut up_enc,
+                ).await
+                {
+                    break Err(error);
+                }
+                #[cfg(not(debug_assertions))]
+                let _ = debug_say;
+            }
             _ = wait_optional_deadline(loot_deadline) => {
                 if let Err(error) = write_due_bot_loot!(bot_loot, account, shared, movement_world_generation, &mut uw, &mut up_enc) { break Err(error); }
             }
@@ -2256,6 +2300,30 @@ async fn configured_world(
                                     handle_log_command(&shared.action_logs, &account_name, log)
                                         .await
                                         .unwrap_or_else(|notice| notice);
+                                let _ = write_bot_notice(&mut dw, &mut down_enc, &notice).await;
+                                continue;
+                            }
+                            #[cfg(debug_assertions)]
+                            Ok(Some(crate::commands::LocalCommand::DebugSay(text))) => {
+                                let notice = match execute_debug_chat(&account, DebugChatKind::Say, &text).await {
+                                    Ok(lines) => format!("[wow-bot] {}", lines.join(" ")),
+                                    Err(error) => {
+                                        tracing::warn!(account=%account_name, %error, "debug chat command failed");
+                                        format!("[wow-bot] {error}")
+                                    }
+                                };
+                                let _ = write_bot_notice(&mut dw, &mut down_enc, &notice).await;
+                                continue;
+                            }
+                            #[cfg(debug_assertions)]
+                            Ok(Some(crate::commands::LocalCommand::DebugGm(command))) => {
+                                let notice = match execute_debug_chat(&account, DebugChatKind::Gm, &command).await {
+                                    Ok(lines) => format!("[wow-bot] {}", lines.join(" ")),
+                                    Err(error) => {
+                                        tracing::warn!(account=%account_name, %error, "debug gm command failed");
+                                        format!("[wow-bot] {error}")
+                                    }
+                                };
                                 let _ = write_bot_notice(&mut dw, &mut down_enc, &notice).await;
                                 continue;
                             }
@@ -2574,6 +2642,13 @@ async fn configured_world(
                     None => break Err(anyhow::anyhow!("attended server frame reader ended")),
                 };
                 let opcode = u32::from(frame.opcode);
+                #[cfg(debug_assertions)]
+                if opcode == 0x003B
+                    && let Some((_, name, race)) =
+                        select_wrath_character(&frame.body, account.config.character.as_deref())
+                {
+                    debug_social_character = Some((name, race));
+                }
                 if matches!(opcode, 0x003E | 0x003F | 0x0236) {
                     let hold_for_server = matches!(opcode, 0x003E | 0x003F);
                     if hold_for_server {
@@ -3005,6 +3080,10 @@ async fn run_headless_world_session(
         shared.config.warden_client_image.as_deref(),
     )?;
     let mut commands = account.command_bus.subscribe();
+    #[cfg(debug_assertions)]
+    let mut debug_say_rx = account.debug_say_tx.subscribe();
+    #[cfg(not(debug_assertions))]
+    let mut debug_say_rx = ();
     let mut object_observer =
         ObjectObservationRuntime::new().context("initialize headless Tentacli object observer")?;
     let mut player_guid = None;
@@ -3050,6 +3129,20 @@ async fn run_headless_world_session(
                 && !world_transfer_pending
         });
         tokio::select! {
+            debug_say = recv_debug_say(&mut debug_say_rx) => {
+                #[cfg(debug_assertions)]
+                handle_debug_say_request(
+                    &shared,
+                    &account.config.account_name,
+                    player_guid.is_some() && canonical_position.is_some(),
+                    social_character.as_ref().map(|(_, race)| *race),
+                    debug_say,
+                    &mut writer,
+                    &mut enc,
+                ).await?;
+                #[cfg(not(debug_assertions))]
+                let _ = debug_say;
+            }
             _ = wait_optional_deadline(trade_deadline) => {
                 // The invite was never serviced, or the requested window
                 // did not open. Never use this timeout on an open window.
@@ -4110,8 +4203,125 @@ async fn execute_terminal_bot_command(
         Some(crate::commands::LocalCommand::Bot(command)) => {
             execute_bot_command(account, command).await
         }
+        #[cfg(debug_assertions)]
+        Some(crate::commands::LocalCommand::DebugSay(text)) => {
+            execute_debug_chat(account, DebugChatKind::Say, &text).await
+        }
+        #[cfg(debug_assertions)]
+        Some(crate::commands::LocalCommand::DebugGm(command)) => {
+            execute_debug_chat(account, DebugChatKind::Gm, &command).await
+        }
         _ => Err("unknown .bot command".into()),
     }
+}
+
+#[cfg(debug_assertions)]
+async fn recv_debug_say(rx: &mut broadcast::Receiver<DebugSayRequest>) -> DebugSayRequest {
+    loop {
+        if let Ok(request) = rx.recv().await {
+            return request;
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+async fn recv_debug_say(_: &mut ()) {
+    std::future::pending().await
+}
+
+#[cfg(debug_assertions)]
+async fn execute_debug_chat(
+    account: &AccountRuntime,
+    kind: DebugChatKind,
+    text: &str,
+) -> Result<Vec<String>, String> {
+    if !account.config.debug_enabled {
+        return Err("debug_actions_disabled".into());
+    }
+    let valid = match kind {
+        DebugChatKind::Say => crate::commands::debug_chat::valid_text(text),
+        DebugChatKind::Gm => crate::commands::debug_chat::valid_gm_command(text),
+    };
+    if !valid {
+        return Err(match kind {
+            DebugChatKind::Say => "invalid_debug_chat_text",
+            DebugChatKind::Gm => "invalid_debug_gm_command",
+        }
+        .into());
+    }
+    if account.debug_say_tx.receiver_count() == 0 {
+        return Err("no active world session".into());
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let request = DebugSayRequest {
+        kind,
+        text: text.to_owned(),
+        reply: Arc::new(Mutex::new(Some(reply_tx))),
+    };
+    account
+        .debug_say_tx
+        .send(request)
+        .map_err(|_| "no active world session".to_owned())?;
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        .await
+        .map_err(|_| "debug chat timed out waiting for world session".to_owned())?
+        .map_err(|_| "debug chat result was lost".to_owned())??;
+    Ok(vec![outcome])
+}
+
+#[cfg(debug_assertions)]
+async fn handle_debug_say_request<W: tokio::io::AsyncWrite + Unpin>(
+    shared: &SharedRuntime,
+    account_name: &str,
+    in_world: bool,
+    race: Option<u8>,
+    request: DebugSayRequest,
+    writer: &mut W,
+    encoder: &mut wow_srp::wrath_header::ClientEncrypterHalf,
+) -> Result<()> {
+    let Some(reply) = request.reply.lock().ok().and_then(|mut slot| slot.take()) else {
+        return Ok(());
+    };
+    if !in_world {
+        let _ = reply.send(Err("character is not in world".into()));
+        return Ok(());
+    }
+    let Some(race) = race else {
+        let _ = reply.send(Err("character race unknown for chat language".into()));
+        return Ok(());
+    };
+    let frame = match request.kind {
+        DebugChatKind::Say => headless_social::encode_debug_say(&request.text, race),
+        DebugChatKind::Gm => headless_social::encode_debug_gm(&request.text, race),
+    };
+    let Some(frame) = frame else {
+        let _ = reply.send(Err(match request.kind {
+            DebugChatKind::Say => "invalid_debug_chat_text",
+            DebugChatKind::Gm => "invalid_debug_gm_command",
+        }
+        .into()));
+        return Ok(());
+    };
+    shared
+        .action_logs
+        .packet(account_name, "debug", "C2S", frame.opcode, &frame.body)
+        .await;
+    write_client_frame(writer, encoder, &frame).await?;
+    let label = match request.kind {
+        DebugChatKind::Say => "say",
+        DebugChatKind::Gm => "gm",
+    };
+    tracing::info!(
+        account = %account_name,
+        kind = label,
+        bytes = request.text.len(),
+        "debug chat frame transmitted"
+    );
+    let _ = reply.send(Ok(format!(
+        "sent debug {label} ({} bytes)",
+        request.text.len()
+    )));
+    Ok(())
 }
 
 async fn execute_bot_command(

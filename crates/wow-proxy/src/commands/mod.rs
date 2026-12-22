@@ -1,5 +1,7 @@
 pub mod chat;
 use wow_domain::MissionId;
+#[cfg(debug_assertions)]
+pub use wow_policy::chat_commands::debug_chat;
 pub use wow_policy::chat_commands::{LocalCommand, bot, log, parse};
 pub fn parse_local(
     text: &str,

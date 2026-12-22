@@ -63,6 +63,26 @@ pub(super) fn encode_fixed_reply(channel: u32, text: &str, race: u8) -> Option<C
     if !wow_policy::dialogue::social::is_fixed_reply(channel, text) {
         return None;
     }
+    encode_chat_frame(channel, text, race)
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn encode_debug_say(text: &str, race: u8) -> Option<ClientFrame> {
+    if !wow_policy::chat_commands::debug_chat::valid_text(text) {
+        return None;
+    }
+    encode_chat_frame(u32::from(SAY), text, race)
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn encode_debug_gm(command: &str, race: u8) -> Option<ClientFrame> {
+    if !wow_policy::chat_commands::debug_chat::valid_gm_command(command) {
+        return None;
+    }
+    encode_chat_frame(u32::from(SAY), command, race)
+}
+
+fn encode_chat_frame(channel: u32, text: &str, race: u8) -> Option<ClientFrame> {
     let language: u32 = match race {
         1 | 3 | 4 | 7 | 11 => 7, // Alliance: LANG_COMMON.
         2 | 5 | 6 | 8 | 10 => 1, // Horde: LANG_ORCISH.
@@ -160,5 +180,33 @@ mod tests {
         assert!(encode_fixed_reply(1, "hey", 0).is_none());
         assert!(encode_fixed_reply(1, ".gm on", 3).is_none());
         assert!(encode_fixed_reply(1, "hey\0", 3).is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_say_encodes_exact_ordinary_text_and_rejects_invalid_inputs() {
+        let hi = encode_debug_say("hi", 3).unwrap();
+        assert_eq!(hi.opcode, 0x0095);
+        assert_eq!(hi.body, b"\x01\0\0\0\x07\0\0\0hi\0");
+        let horde = encode_debug_say("hi", 2).unwrap();
+        assert_eq!(horde.body, b"\x01\0\0\0\x01\0\0\0hi\0");
+        assert!(encode_debug_say("", 3).is_none());
+        assert!(encode_debug_say("   ", 3).is_none());
+        assert!(encode_debug_say(".gm on", 3).is_none());
+        assert!(encode_debug_say("/say hi", 3).is_none());
+        assert!(encode_debug_say("hi\0", 3).is_none());
+        assert!(encode_debug_say("hi", 0).is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_gm_encodes_dot_commands_and_rejects_local_or_plain_text() {
+        let levelup = encode_debug_gm(".levelup Twarrior 10", 3).unwrap();
+        assert_eq!(levelup.opcode, 0x0095);
+        assert_eq!(levelup.body, b"\x01\0\0\0\x07\0\0\0.levelup Twarrior 10\0");
+        assert!(encode_debug_gm("hi", 3).is_none());
+        assert!(encode_debug_gm(".bot on", 3).is_none());
+        assert!(encode_debug_gm(".test-gm .gm on", 3).is_none());
+        assert!(encode_debug_gm(".gm on", 0).is_none());
     }
 }

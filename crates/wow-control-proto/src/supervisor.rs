@@ -81,6 +81,14 @@ pub enum OperatorOperation {
         command: String,
         confirm_forget: bool,
     },
+    #[cfg(debug_assertions)]
+    DebugChatSay {
+        text: String,
+    },
+    #[cfg(debug_assertions)]
+    DebugGmCommand {
+        command: String,
+    },
 }
 
 /// Labels are bounded, single-line operator annotations, never chat commands.

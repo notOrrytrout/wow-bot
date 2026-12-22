@@ -165,6 +165,27 @@ fn cli() -> Command {
             }
             cmd = cmd.subcommand(subcommand);
         }
+        #[cfg(debug_assertions)]
+        if *group == "debug" {
+            cmd = cmd
+                .subcommand(
+                    Command::new("chat-say")
+                        .about("Debug-only: send one exact ordinary /say message")
+                        .arg(Arg::new("selector").required(true))
+                        .arg(Arg::new("text").required(true)),
+                )
+                .subcommand(
+                    Command::new("gm-cmd")
+                        .about("Debug-only: send one GM dot-command to the private realm")
+                        .arg(Arg::new("selector").required(true))
+                        .arg(
+                            Arg::new("command")
+                                .required(true)
+                                .num_args(1..)
+                                .trailing_var_arg(true),
+                        ),
+                );
+        }
         app = app.subcommand(cmd);
     }
     for s in SIMPLE {
@@ -674,6 +695,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
         let parsed = chat_commands::parse(text, wow_domain::MissionId(0))
             .map_err(|detail| anyhow::anyhow!("local_command_failed: {detail}"))?
             .context("invalid_arguments")?;
+        #[cfg(debug_assertions)]
+        anyhow::ensure!(
+            !matches!(parsed, LocalCommand::DebugSay(_) | LocalCommand::DebugGm(_)),
+            "invalid_arguments"
+        );
         let destructive = matches!(parsed, LocalCommand::Bot(BotCommand::Forget));
         let confirm_forget = args.get_flag("confirm-forget");
         if m.get_flag("dry-run") {
@@ -925,8 +951,67 @@ fn execute(m: &ArgMatches) -> Result<()> {
         let result = request(&paths.root, operation, Some(selector))?;
         return emit(m, &result);
     }
+    #[cfg(debug_assertions)]
+    if (group, op) == ("debug", "gm-cmd") {
+        anyhow::ensure!(
+            !offline
+                && !m.get_flag("execute")
+                && !m.get_flag("follow")
+                && val(m, "fields").is_none(),
+            "invalid_arguments"
+        );
+        let selector = selector.context("invalid_arguments")?;
+        let command = args
+            .get_many::<String>("command")
+            .context("invalid_arguments")?
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        anyhow::ensure!(
+            wow_policy::chat_commands::debug_chat::valid_gm_command(&command),
+            "invalid_arguments"
+        );
+        if m.get_flag("dry-run") {
+            return emit(
+                m,
+                &json!({"valid": true, "dispatched": false, "command": command}),
+            );
+        }
+        let result = request(&paths.root, Op::DebugGmCommand { command }, Some(selector))?;
+        return emit(m, &result);
+    }
     if (group, op) == ("debug", "action-submit") {
         return live_action::run(m, &paths, selector, offline, val(args, "action-json"));
+    }
+    #[cfg(debug_assertions)]
+    if (group, op) == ("debug", "chat-say") {
+        anyhow::ensure!(
+            !offline
+                && !m.get_flag("execute")
+                && !m.get_flag("follow")
+                && val(m, "fields").is_none(),
+            "invalid_arguments"
+        );
+        let selector = selector.context("invalid_arguments")?;
+        let text = need(args, "text")?;
+        anyhow::ensure!(
+            wow_policy::chat_commands::debug_chat::valid_text(text),
+            "invalid_arguments"
+        );
+        if m.get_flag("dry-run") {
+            return emit(
+                m,
+                &json!({"valid": true, "dispatched": false, "text": text}),
+            );
+        }
+        let result = request(
+            &paths.root,
+            Op::DebugChatSay {
+                text: text.to_owned(),
+            },
+            Some(selector),
+        )?;
+        return emit(m, &result);
     }
     if group == "debug" && matches!(op, "action-status" | "action-history") {
         anyhow::ensure!(!offline && !m.get_flag("dry-run"), "invalid_arguments");

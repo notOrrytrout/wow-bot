@@ -141,9 +141,35 @@ impl Operator {
                         };
                         self.capture(lane, text, label).await
                     }
+                    #[cfg(debug_assertions)]
+                    Ok(Some(LocalCommand::DebugSay(_) | LocalCommand::DebugGm(_))) => {
+                        json!({"error":"invalid_arguments"})
+                    }
                     Ok(None) => json!({"error":"invalid_arguments"}),
                     Err(detail) => json!({"error":"local_command_failed","detail":detail}),
                 }
+            }
+            #[cfg(debug_assertions)]
+            Op::DebugChatSay { text } => {
+                if !self.debug_actions_enabled {
+                    return json!({"error":"debug_actions_disabled"});
+                }
+                let command = match wow_proxy::commands::debug_chat::format_command(&text) {
+                    Ok(command) => command,
+                    Err(_) => return json!({"error":"invalid_arguments"}),
+                };
+                self.terminal(lane, &command, true, false).await
+            }
+            #[cfg(debug_assertions)]
+            Op::DebugGmCommand { command } => {
+                if !self.debug_actions_enabled {
+                    return json!({"error":"debug_actions_disabled"});
+                }
+                let formatted = match wow_proxy::commands::debug_chat::format_gm_command(&command) {
+                    Ok(command) => command,
+                    Err(_) => return json!({"error":"invalid_arguments"}),
+                };
+                self.terminal(lane, &formatted, true, false).await
             }
             Op::DebugAction(request) => {
                 if !self.debug_actions_enabled {
