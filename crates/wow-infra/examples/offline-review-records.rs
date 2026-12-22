@@ -7,14 +7,16 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use wow_domain::{MissionId, MissionRevision};
 use wow_infra::{
     review_records::{
-        AssignmentReviews, DiagnosticKind, DiagnosticMemory, DiagnosticRetention, ReviewKind,
+        AssignmentReviews, DiagnosticKind, DiagnosticMemory, DiagnosticRetention,
+        MissionReviewKind, MissionReviewStore, MissionReviewSummary, ReviewKind,
     },
     security::paths::reject_symlink_path,
 };
 
-const USAGE: &str = "offline-review-records --root EXISTING_DIRECTORY <review-list | review-create KIND | review-ack ID | review-cancel ID | review-delete ID | diagnostic-list | diagnostic-add KIND | diagnostic-delete ID | diagnostic-clear --confirm>\nReview kinds: configuration, diagnostics, artifact.\nDiagnostic kinds: configuration_rejected, persistence_failed, schema_rejected, capacity_reached, review_cancelled.\nAll commands manage inert local metadata only.";
+const USAGE: &str = "offline-review-records --root EXISTING_DIRECTORY <review-list | review-create KIND | review-ack ID | review-cancel ID | review-delete ID | diagnostic-list | diagnostic-add KIND | diagnostic-delete ID | diagnostic-clear --confirm | mission-summary | mission-save-kind KIND ID REVISION | mission-clear --confirm>\nReview kinds: configuration, diagnostics, artifact.\nDiagnostic kinds: configuration_rejected, persistence_failed, schema_rejected, capacity_reached, review_cancelled.\nMission kinds are closed, redacted categories (idle, quest, gather, grind, battleground, party, raid, goal, craft, profession_level).\nAll commands manage inert local metadata only.";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -27,6 +29,9 @@ enum Command {
     DiagnosticAdd(DiagnosticKind),
     DiagnosticDelete(u64),
     DiagnosticClear,
+    MissionSummary,
+    MissionSaveKind(MissionReviewKind, MissionId, MissionRevision),
+    MissionClear,
 }
 
 fn kind<T: DeserializeOwned>(arg: &str) -> Result<T, String> {
@@ -37,6 +42,10 @@ fn id(arg: &str) -> Result<u64, String> {
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| "expected a positive record ID".into())
+}
+fn number(arg: &str) -> Result<u64, String> {
+    arg.parse::<u64>()
+        .map_err(|_| "expected a nonnegative numeric observation identifier".into())
 }
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, Command), String> {
     let mut args = args.into_iter();
@@ -64,6 +73,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, Command),
         ["diagnostic-add", value] => Command::DiagnosticAdd(kind(value)?),
         ["diagnostic-delete", value] => Command::DiagnosticDelete(id(value)?),
         ["diagnostic-clear", "--confirm"] => Command::DiagnosticClear,
+        ["mission-summary"] => Command::MissionSummary,
+        ["mission-save-kind", value, mission_id, revision] => Command::MissionSaveKind(
+            kind(value)?,
+            MissionId(number(mission_id)?),
+            MissionRevision(number(revision)?),
+        ),
+        ["mission-clear", "--confirm"] => Command::MissionClear,
         _ => return Err(USAGE.into()),
     };
     Ok((root, command))
@@ -75,6 +91,27 @@ fn run(root: &Path, command: Command, now: u64) -> Result<Value, Box<dyn std::er
         return Err("root must be an existing regular directory".into());
     }
     let result = match command {
+        Command::MissionSummary | Command::MissionSaveKind(_, _, _) | Command::MissionClear => {
+            let mut store = MissionReviewStore::open(root)?;
+            match command {
+                Command::MissionSummary => serde_json::to_value(store.last())?,
+                Command::MissionSaveKind(kind, mission_id, observed_revision) => {
+                    store.save(MissionReviewSummary {
+                        mission_id,
+                        observed_revision,
+                        kind,
+                        observed_at_ms: now,
+                    })?;
+                    json!({"saved_for_review": true})
+                }
+                Command::MissionClear => {
+                    store.clear()?;
+                    json!({"cleared": true})
+                }
+                _ => unreachable!("matched mission review command"),
+            }
+        }
+
         Command::ReviewList
         | Command::ReviewCreate(_)
         | Command::ReviewAck(_)
@@ -151,6 +188,8 @@ mod tests {
             vec!["--root", "test", "review-ack", "0"],
             vec!["--root", "test", "review-list", "extra"],
             vec!["--root", "test", "diagnostic-clear"],
+            vec!["--root", "test", "mission-clear"],
+            vec!["--root", "test", "mission-save-kind", "arbitrary", "1", "2"],
         ] {
             assert!(parse(args(&words)).is_err());
         }
@@ -207,6 +246,20 @@ mod tests {
         assert!(run(&root, Command::DiagnosticList, 14).is_err());
         run(&root, Command::DiagnosticClear, 14).unwrap();
         assert_eq!(run(&root, Command::DiagnosticList, 18).unwrap(), json!([]));
+        run(
+            &root,
+            Command::MissionSaveKind(MissionReviewKind::Quest, MissionId(7), MissionRevision(2)),
+            19,
+        )
+        .unwrap();
+        let saved = run(&root, Command::MissionSummary, 20).unwrap();
+        assert_eq!(saved["kind"], "quest");
+        assert_eq!(saved["mission_id"], 7);
+        run(&root, Command::MissionClear, 21).unwrap();
+        assert_eq!(
+            run(&root, Command::MissionSummary, 22).unwrap(),
+            Value::Null
+        );
     }
     #[cfg(not(unix))]
     #[test]

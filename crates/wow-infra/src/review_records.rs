@@ -24,9 +24,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use wow_domain::{Mission, MissionId, MissionIntent, MissionRevision};
+
 const DIRECTORY: &str = "operator-review";
 const ASSIGNMENT_FILE: &str = "assignment-reviews.json";
 const DIAGNOSTIC_FILE: &str = "diagnostic-memory.json";
+const MISSION_REVIEW_FILE: &str = "mission-review.json";
 const FORMAT_VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_ASSIGNMENT_RECORDS: usize = 128;
@@ -199,6 +202,113 @@ fn validate_ids(next: u64, ids: impl IntoIterator<Item = u64>) -> Result<()> {
         previous = id;
     }
     Ok(())
+}
+
+/// Deliberately non-executable classification of an observed mission. Target,
+/// goal text, role, recipe, parameters and permissions are not included.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionReviewKind {
+    Idle,
+    Quest,
+    Gather,
+    Grind,
+    Battleground,
+    Party,
+    Raid,
+    Goal,
+    Craft,
+    ProfessionLevel,
+}
+impl From<&MissionIntent> for MissionReviewKind {
+    fn from(intent: &MissionIntent) -> Self {
+        match intent {
+            MissionIntent::Idle => Self::Idle,
+            MissionIntent::Quest => Self::Quest,
+            MissionIntent::Gather { .. } => Self::Gather,
+            MissionIntent::Grind { .. } => Self::Grind,
+            MissionIntent::Battleground { .. } => Self::Battleground,
+            MissionIntent::Party { .. } => Self::Party,
+            MissionIntent::Raid { .. } => Self::Raid,
+            MissionIntent::Goal { .. } => Self::Goal,
+            MissionIntent::Craft { .. } => Self::Craft,
+            MissionIntent::ProfessionLevel { .. } => Self::ProfessionLevel,
+        }
+    }
+}
+
+/// A record for operator review, never a resumable or runnable mission.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissionReviewSummary {
+    pub mission_id: MissionId,
+    pub observed_revision: MissionRevision,
+    pub kind: MissionReviewKind,
+    pub observed_at_ms: u64,
+}
+impl MissionReviewSummary {
+    pub fn from_observation(mission: &Mission, revision: MissionRevision, now_ms: u64) -> Self {
+        Self {
+            mission_id: mission.id,
+            observed_revision: revision,
+            kind: (&mission.intent).into(),
+            observed_at_ms: now_ms,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MissionReviewState {
+    change: u64,
+    last: Option<MissionReviewSummary>,
+}
+impl RecordState for MissionReviewState {
+    fn validate(&self) -> Result<()> {
+        if self.change == 0 && self.last.is_some() {
+            return Err(RecordError::InvalidData);
+        }
+        Ok(())
+    }
+}
+
+/// One private last-observed mission summary in an explicit review directory.
+/// No runtime hooks, permissions, target data, or reactivation API exist.
+pub struct MissionReviewStore {
+    file: LocalFile<MissionReviewState>,
+}
+impl MissionReviewStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            file: LocalFile::open(root.as_ref(), MISSION_REVIEW_FILE)?,
+        })
+    }
+    pub fn last(&self) -> Option<MissionReviewSummary> {
+        self.file.state.last
+    }
+    pub fn save(&mut self, summary: MissionReviewSummary) -> Result<()> {
+        if self
+            .last()
+            .is_some_and(|last| summary.observed_at_ms < last.observed_at_ms)
+        {
+            return Err(RecordError::Clock);
+        }
+        self.change(Some(summary))
+    }
+    pub fn clear(&mut self) -> Result<()> {
+        self.change(None)
+    }
+    fn change(&mut self, last: Option<MissionReviewSummary>) -> Result<()> {
+        let mut candidate = self.file.state.clone();
+        if candidate.last != last {
+            candidate.change = candidate
+                .change
+                .checked_add(1)
+                .ok_or(RecordError::Capacity)?;
+            candidate.last = last;
+        }
+        self.file.commit(candidate)
+    }
 }
 
 /// Only review categories, never an executable assignment type.
@@ -549,6 +659,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn saved_mission_observation_survives_restart_without_payload_or_permissions() {
+        let root = Fixture::new();
+        let mission = Mission {
+            id: MissionId(9),
+            intent: MissionIntent::Goal {
+                text: "synthetic-private-payload".into(),
+            },
+            permissions: wow_domain::PermissionSet::empty(),
+        };
+        let summary = MissionReviewSummary::from_observation(&mission, MissionRevision(3), 10);
+        let mut store = MissionReviewStore::open(&root.0).unwrap();
+        store.save(summary).unwrap();
+        drop(store);
+        let mut reopened = MissionReviewStore::open(&root.0).unwrap();
+        assert_eq!(reopened.last(), Some(summary));
+        let stored = fs::read_to_string(root.file(MISSION_REVIEW_FILE)).unwrap();
+        assert!(!stored.contains("synthetic-private-payload") && !stored.contains("permissions"));
+        reopened.clear().unwrap();
+        assert_eq!(MissionReviewStore::open(&root.0).unwrap().last(), None);
+    }
+
+    #[test]
+    fn mission_review_rejects_stale_observation_and_stale_store_handle() {
+        let root = Fixture::new();
+        let mut first = MissionReviewStore::open(&root.0).unwrap();
+        let first_summary = MissionReviewSummary {
+            mission_id: MissionId(2),
+            observed_revision: MissionRevision(1),
+            kind: MissionReviewKind::Idle,
+            observed_at_ms: 10,
+        };
+        first.save(first_summary).unwrap();
+        let mut stale = MissionReviewStore::open(&root.0).unwrap();
+        let older = MissionReviewSummary {
+            observed_at_ms: 9,
+            ..first_summary
+        };
+        assert_eq!(first.save(older), Err(RecordError::Clock));
+        first.clear().unwrap();
+        first.save(first_summary).unwrap();
+        assert_eq!(stale.clear(), Err(RecordError::Conflict));
+        assert_eq!(
+            MissionReviewStore::open(&root.0).unwrap().last(),
+            Some(first_summary)
+        );
     }
 
     #[test]

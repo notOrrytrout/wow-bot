@@ -55,3 +55,23 @@ The example's parser and synthetic fixture tests are in the existing offline CI:
 This available offline utility is not an integrated mission store, learned-memory
 runtime, or end-to-end takeover/restart implementation. The advisory boundary is
 also offline-only; see [offline advisory](OFFLINE_ADVISORY_PROVIDER.md).
+
+## Last observed mission (legacy assignment-store reference)
+
+The legacy supervisor had a durable mission assignment store. Main's separate
+`MissionReviewStore` reuses the private local record envelope and atomic
+replacement contract to preserve one **redacted observation** across reopening
+or process restart. `MissionReviewSummary::from_observation` accepts Main's typed
+`Mission` and revision but stores only its category, observed mission ID, revision
+and observation timestamp. Target data, goal text, permissions and executable
+instructions are never saved. Revision values describe the observed process, not
+a new worker's validity stamp. A saved category cannot reconstruct or authorize
+an active mission. This is a partial, operator-review-only port; there is no
+startup hook, automatic resume, assignment dispatch, or live integration.
+
+Use the existing offline review-records utility with an explicitly selected local
+review directory. `mission-save-kind KIND ID REVISION` records closed-category
+metadata entered by the operator, `mission-summary` displays the last saved
+observation, and `mission-clear --confirm` explicitly clears it. Stale local
+handles and older observation timestamps are rejected. This is not full legacy
+assignment persistence and no runtime or live acceptance is claimed.
