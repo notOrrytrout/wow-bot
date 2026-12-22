@@ -1,5 +1,8 @@
 use wow_domain::EntityId;
-use wow_state::{Snapshot, inventory::ItemTemplateMetadata};
+use wow_state::{
+    Snapshot,
+    inventory::{InventoryItemInstance, InventoryState, ItemTemplateMetadata},
+};
 
 pub fn score_improves_by_fraction(
     new_score: f32,
@@ -14,25 +17,137 @@ pub fn score_improves_by_fraction(
     new_score > current_score && new_score >= current_score + minimum_delta
 }
 
+pub(crate) const OWNED_UPGRADE_MINIMUM_FRACTION: f32 = 0.01;
+
+const MAIN_HAND: u8 = 15;
+const OFF_HAND: u8 = 16;
+const DUAL_WIELD_PASSIVE: u32 = 674;
+const SHAMAN_DUAL_WIELD_TALENT_SPELL: u32 = 30798;
+
+/// Structural slots only. Use `equipment_slot_allowed` to check observed
+/// character and hand restrictions before authorizing a destination.
 pub fn destination_slots(metadata: &ItemTemplateMetadata) -> &'static [u8] {
     match metadata.inventory_type {
-        1 => &[0],                  // head
-        2 => &[1],                  // neck
-        3 => &[2],                  // shoulders
-        5 | 20 => &[4],             // chest / robe
-        6 => &[5],                  // waist
-        7 => &[6],                  // legs
-        8 => &[7],                  // feet
-        9 => &[8],                  // wrists
-        10 => &[9],                 // hands
-        11 => &[10, 11],            // fingers
-        12 => &[12, 13],            // trinkets
-        16 => &[14],                // cloak
-        13 | 17 | 21 => &[15],      // weapon / 2h / main hand
-        14 | 22 | 23 => &[16],      // shield / off hand / holdable
-        15 | 25 | 26 | 28 => &[17], // ranged / thrown / ranged-right / relic
+        1 => &[0],                    // head
+        2 => &[1],                    // neck
+        3 => &[2],                    // shoulders
+        5 | 20 => &[4],               // chest / robe
+        6 => &[5],                    // waist
+        7 => &[6],                    // legs
+        8 => &[7],                    // feet
+        9 => &[8],                    // wrists
+        10 => &[9],                   // hands
+        11 => &[10, 11],              // fingers
+        12 => &[12, 13],              // trinkets
+        16 => &[14],                  // cloak
+        13 => &[MAIN_HAND, OFF_HAND], // one-hand weapon
+        17 | 21 => &[MAIN_HAND],      // 2h / main hand
+        14 | 22 | 23 => &[OFF_HAND],  // shield / off hand / holdable
+        15 | 25 | 26 | 28 => &[17],   // ranged / thrown / ranged-right / relic
         _ => &[],
     }
+}
+
+pub(crate) fn observed_destination_slots(
+    state: &wow_state::AuthoritativeState,
+    metadata: &ItemTemplateMetadata,
+) -> &'static [u8] {
+    let capabilities = &state.capabilities;
+    let knows_dual_wield = match capabilities.class_id {
+        Some(1 | 3 | 4 | 6) => capabilities.spells.contains(&DUAL_WIELD_PASSIVE),
+        Some(7) => {
+            capabilities.spells.contains(&DUAL_WIELD_PASSIVE)
+                || capabilities
+                    .spells
+                    .contains(&SHAMAN_DUAL_WIELD_TALENT_SPELL)
+        }
+        _ => false,
+    };
+    match metadata.inventory_type {
+        13 if !knows_dual_wield || matches!(metadata.subclass, 6 | 20) => &[MAIN_HAND],
+        22 if !knows_dual_wield => &[],
+        _ => destination_slots(metadata),
+    }
+}
+
+// AzerothCore removes an occupied off-hand when the main hand becomes
+// two-handed, a polearm, a staff, or a fishing pole. This can include a
+// polearm marked one-handed, so checking only INVTYPE_2HWEAPON is not enough.
+fn blocks_off_hand(metadata: &ItemTemplateMetadata) -> bool {
+    metadata.inventory_type == 17
+        || (metadata.item_class == 2 && matches!(metadata.subclass, 6 | 10 | 20))
+}
+
+fn displaced_hand(metadata: &ItemTemplateMetadata, slot: u8) -> Option<u8> {
+    (slot == MAIN_HAND && blocks_off_hand(metadata)).then_some(OFF_HAND)
+}
+
+/// Equipped templates needed to evaluate this candidate, including both
+/// hand compatibility and equipment removed by a main-hand change.
+pub(crate) fn equipment_comparison_slots(
+    state: &wow_state::AuthoritativeState,
+    metadata: &ItemTemplateMetadata,
+) -> impl Iterator<Item = u8> {
+    observed_destination_slots(state, metadata)
+        .iter()
+        .copied()
+        .flat_map(move |slot| {
+            let other = if slot == OFF_HAND {
+                Some(MAIN_HAND)
+            } else {
+                displaced_hand(metadata, slot)
+            };
+            std::iter::once(slot).chain(other)
+        })
+}
+
+/// A physical item may still appear in a backpack update after a newer
+/// equipment update confirms it is worn. Never plan or validate another
+/// equip from that conflicting row. Different GUIDs may share a template.
+pub fn backpack_equip_candidate(
+    inventory: &InventoryState,
+    instance: &InventoryItemInstance,
+) -> bool {
+    inventory.instances_authoritative
+        && inventory.equipment_slots_authoritative
+        && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
+        && instance.count > 0
+        && !inventory
+            .equipped_item_instances
+            .values()
+            .any(|equipped| equipped.guid == instance.guid)
+}
+
+/// Physical destination restrictions for both automatic and requested gear
+/// changes. Titan's Grip and coordinated two-item swaps are not inferred.
+pub fn equipment_slot_allowed(
+    state: &wow_state::AuthoritativeState,
+    metadata: &ItemTemplateMetadata,
+    slot: u8,
+) -> bool {
+    if !observed_destination_slots(state, metadata).contains(&slot) {
+        return false;
+    }
+    if slot != OFF_HAND {
+        return true;
+    }
+    let inventory = &state.inventory;
+    if !inventory.equipment_slots_authoritative {
+        return false;
+    }
+    let Some(main_hand) = inventory
+        .equipped_items
+        .get(&MAIN_HAND)
+        .filter(|id| **id != 0)
+    else {
+        // Recover the main hand first rather than putting a weapon in the
+        // off-hand of an unarmed character.
+        return !matches!(metadata.inventory_type, 13 | 22);
+    };
+    inventory
+        .item_metadata
+        .get(main_hand)
+        .is_some_and(|main| !blocks_off_hand(main))
 }
 
 pub fn player_can_use(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> bool {
@@ -116,6 +231,14 @@ pub fn equipment_report(state: &wow_state::AuthoritativeState) -> serde_json::Va
         .chain(inv.items.iter().filter(|(_, n)| **n > 0).map(|(&id, _)| id))
         .filter(|id| *id != 0)
         .collect::<std::collections::BTreeSet<_>>();
+    // List all observed item templates, but only call a weapon recoverable
+    // when the same physical-copy check used by selection and validation passes.
+    let confirmed_backpack: std::collections::BTreeSet<_> = inv
+        .instances
+        .values()
+        .filter(|instance| backpack_equip_candidate(inv, instance))
+        .map(|instance| instance.item)
+        .collect();
     let mut rows = Vec::new();
     let mut usable_main_hand = false;
     for id in ids {
@@ -123,16 +246,24 @@ pub fn equipment_report(state: &wow_state::AuthoritativeState) -> serde_json::Va
             rows.push(json!({"item":id,"reason":"metadata_unobserved"}));
             continue;
         };
-        let slots = destination_slots(m);
-        if slots.is_empty() {
+        if destination_slots(m).is_empty() {
             continue;
         }
+        let slots: Vec<_> = observed_destination_slots(state, m)
+            .iter()
+            .copied()
+            .filter(|slot| equipment_slot_allowed(state, m, *slot))
+            .collect();
         let skill = weapon_skill(m);
         let reason = match (class, level) {
-            (Some(c), Some(l)) => equipment_blocker(state, m, c, l),
+            (Some(c), Some(l)) => equipment_blocker(state, m, c, l)
+                .or_else(|| slots.is_empty().then_some("no_confirmed_equipment_slot")),
             _ => Some("character_unobserved"),
         };
-        usable_main_hand |= reason.is_none() && m.item_class == 2 && slots.contains(&15);
+        usable_main_hand |= reason.is_none()
+            && m.item_class == 2
+            && slots.contains(&MAIN_HAND)
+            && confirmed_backpack.contains(&id);
         rows.push(json!({"item":id,"weapon":m.item_class==2,"slots":slots,"skill":skill,"rank":skill.and_then(|s|state.professions.skills.get(&s).map(|v|v.0)),"reason":reason}));
     }
     let recovery = if !inv.equipment_slots_authoritative || class.is_none() {
@@ -250,12 +381,16 @@ pub fn item_score_with_spec(
         score += *value as f32 * stat_weight(class, spec_tree, *stat_type);
     }
 
-    if metadata.item_class == 2 && metadata.delay_ms > 0 {
-        let average_damage = (metadata.damage_min + metadata.damage_max) * 0.5;
-        let dps = average_damage * 1000.0 / metadata.delay_ms as f32;
-        score += dps * weapon_weight(class, spec_tree, metadata.inventory_type);
+    score + weapon_damage_score(metadata, class, spec_tree)
+}
+
+fn weapon_damage_score(metadata: &ItemTemplateMetadata, class: u8, spec_tree: Option<u8>) -> f32 {
+    if metadata.item_class != 2 || metadata.delay_ms == 0 {
+        return 0.0;
     }
-    score
+    let average_damage = (metadata.damage_min + metadata.damage_max) * 0.5;
+    let dps = average_damage * 1000.0 / metadata.delay_ms as f32;
+    dps * weapon_weight(class, spec_tree, metadata.inventory_type)
 }
 
 /// Compare a usable item with its best observed equipment slot.
@@ -283,56 +418,66 @@ pub(crate) fn best_slot(
     if !inventory.equipment_slots_authoritative {
         return None;
     }
-    let slots = destination_slots(metadata);
+    let slots = observed_destination_slots(&snapshot.state, metadata);
     let class = snapshot.state.capabilities.class_id?;
     let level = snapshot.state.entities.0.get(&player)?.level?;
     if equipment_blocker(&snapshot.state, metadata, class, level.min(255) as u8).is_some() {
         return None;
     }
-    let new_score = item_score_with_spec(
-        metadata,
-        class,
-        snapshot.state.capabilities.specialization_tree,
-    );
+    let spec = snapshot.state.capabilities.specialization_tree;
+    let slot_score = |item: &ItemTemplateMetadata, slot: u8| {
+        let score = item_score_with_spec(item, class, spec);
+        if slot == OFF_HAND && item.item_class == 2 {
+            // Only the damage component is reduced; stats and armor still
+            // contribute normally when an item is held in the off-hand.
+            score - weapon_damage_score(item, class, spec) * 0.5
+        } else {
+            score
+        }
+    };
     let mut best: Option<(u8, f32, f32)> = None;
     for slot in slots {
-        if *slot == 16
-            && let Some(main_hand) = inventory.equipped_items.get(&15).filter(|item| **item != 0)
-            && inventory.item_metadata.get(main_hand)?.inventory_type == 17
-        {
+        if !equipment_slot_allowed(&snapshot.state, metadata, *slot) {
             continue;
         }
+        let new_score = slot_score(metadata, *slot);
         let mut current_score = if let Some(equipped_id) = inventory
             .equipped_items
             .get(slot)
             .filter(|item| **item != 0)
         {
             let equipped = inventory.item_metadata.get(equipped_id)?;
-            item_score_with_spec(
-                equipped,
-                class,
-                snapshot.state.capabilities.specialization_tree,
-            )
+            if *slot == OFF_HAND
+                && metadata.item_class == 2
+                && equipped.inventory_type == 14
+                && is_tank_spec(class, spec)
+            {
+                // The shield enables defensive abilities not represented by
+                // an item's raw stats. Don't trade it for off-hand damage.
+                continue;
+            }
+            slot_score(equipped, *slot)
         } else {
             0.0
         };
-        if metadata.inventory_type == 17
-            && *slot == 15
-            && let Some(offhand_id) = inventory.equipped_items.get(&16).filter(|item| **item != 0)
+        if let Some(displaced) = displaced_hand(metadata, *slot)
+            && let Some(offhand_id) = inventory
+                .equipped_items
+                .get(&displaced)
+                .filter(|item| **item != 0)
         {
             let offhand = inventory.item_metadata.get(offhand_id)?;
-            current_score += item_score_with_spec(
-                offhand,
-                class,
-                snapshot.state.capabilities.specialization_tree,
-            );
+            if offhand.inventory_type == 14 && is_tank_spec(class, spec) {
+                continue;
+            }
+            current_score += slot_score(offhand, displaced);
         }
         if current_score.is_finite()
             && new_score.is_finite()
             && minimum.is_none_or(|fraction| {
                 score_improves_by_fraction(new_score, current_score, fraction)
             })
-            && best.is_none_or(|(_, old, _)| current_score < old)
+            && best.is_none_or(|(_, old, new)| new_score - current_score > new - old)
         {
             best = Some((*slot, current_score, new_score));
         }
@@ -359,7 +504,11 @@ pub fn usable_equipment_upgrade(snapshot: &Snapshot, item_id: u32) -> Option<boo
         return Some(false);
     }
     let (current, new) = equipment_score_comparison(snapshot, item_id)?;
-    Some(score_improves_by_fraction(new, current, 0.01))
+    Some(score_improves_by_fraction(
+        new,
+        current,
+        OWNED_UPGRADE_MINIMUM_FRACTION,
+    ))
 }
 
 fn armor_weight(class: u8, spec_tree: Option<u8>, inventory_type: u32) -> f32 {
@@ -611,6 +760,217 @@ mod tests {
             ammo_type: 0,
             use_spell_id: 0,
         }
+    }
+
+    fn weapon(inventory_type: u32, subclass: u32, damage: f32) -> ItemTemplateMetadata {
+        ItemTemplateMetadata {
+            item_class: 2,
+            subclass,
+            inventory_type,
+            item_level: 20,
+            required_level: 1,
+            quality: 2,
+            damage_min: damage,
+            damage_max: damage,
+            delay_ms: 2000,
+            ..ItemTemplateMetadata::default()
+        }
+    }
+
+    fn hand_state() -> AuthoritativeState {
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.capabilities.class_id = Some(1);
+        state.capabilities.specialization_tree = Some(1);
+        state.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                level: Some(60),
+                ..EntityState::default()
+            },
+        );
+        state.inventory.equipment_authoritative = true;
+        state.inventory.equipment_slots_authoritative = true;
+        state
+            .professions
+            .skills
+            .extend([(43, (30, 300)), (55, (30, 300))]);
+        state
+            .inventory
+            .item_metadata
+            .insert(100, weapon(13, 7, 40.0));
+        state.inventory.equipped_items.insert(MAIN_HAND, 100);
+        state
+    }
+
+    #[test]
+    fn unarmed_recovery_report_uses_same_confirmed_physical_item_as_equipping() {
+        let mut state = hand_state();
+        let inventory = &mut state.inventory;
+        let guid = EntityId(2);
+        inventory.instances_authoritative = true;
+        inventory.equipped_items.remove(&MAIN_HAND);
+        inventory.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 100,
+                guid,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        assert_eq!(equipment_report(&state)["recovery"], "check_owned_weapon");
+        state.inventory.equipped_items.insert(OFF_HAND, 100);
+        state.inventory.equipped_item_instances.insert(
+            OFF_HAND,
+            wow_state::inventory::EquippedItemInstance {
+                item: 100,
+                guid,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            equipment_report(&state)["recovery"],
+            "no_confirmed_main_hand"
+        );
+        assert_eq!(equipment_report(&state)["candidates"][0]["item"], 100);
+    }
+
+    #[test]
+    fn one_hand_weapons_can_improve_off_hand_only_with_observed_dual_wield() {
+        let mut state = hand_state();
+        let candidate = weapon(13, 7, 20.0);
+        let offhand_only = weapon(22, 7, 20.0);
+        let pick = |state: &AuthoritativeState| {
+            best_slot(
+                &Snapshot::from_state(state),
+                EntityId(1),
+                &candidate,
+                Some(0.01),
+            )
+            .map(|(slot, _, _)| slot)
+        };
+        assert_eq!(pick(&state), None);
+        assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+        state.capabilities.spells.insert(DUAL_WIELD_PASSIVE);
+        assert_eq!(pick(&state), Some(OFF_HAND));
+        assert!(equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+
+        state
+            .inventory
+            .item_metadata
+            .insert(100, weapon(17, 8, 40.0));
+        assert_eq!(pick(&state), None);
+        assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+
+        state.inventory.item_metadata.remove(&100);
+        assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+        state.inventory.equipped_items.remove(&MAIN_HAND);
+        assert!(!equipment_slot_allowed(&state, &offhand_only, OFF_HAND));
+    }
+
+    #[test]
+    fn two_hander_must_beat_combined_hands_in_the_shared_upgrade_comparison() {
+        let mut state = hand_state();
+        let mut shield = item(14, 90, (7, 50));
+        shield.subclass = 6;
+        state.inventory.item_metadata.insert(200, shield);
+        state
+            .inventory
+            .item_metadata
+            .insert(300, weapon(17, 8, 60.0));
+        state
+            .inventory
+            .item_metadata
+            .insert(400, weapon(17, 8, 200.0));
+        state.inventory.equipped_items.insert(OFF_HAND, 200);
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(usable_equipment_upgrade(&snapshot, 300), Some(false));
+        assert_eq!(usable_equipment_upgrade(&snapshot, 400), Some(true));
+
+        // A recently learned proficiency changes the result only after its
+        // observed rank is available, even for the strongest item.
+        state.professions.skills.remove(&55);
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), 400),
+            Some(false)
+        );
+        state.professions.skills.insert(55, (1, 300));
+        state.inventory.item_metadata.remove(&200);
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), 400),
+            None
+        );
+    }
+
+    #[test]
+    fn one_hand_polearm_costs_displaced_shield_and_does_not_oscillate() {
+        let mut state = hand_state();
+        let mut shield = item(14, 90, (7, 50));
+        shield.subclass = 6;
+        state.professions.skills.insert(229, (30, 300));
+        state.inventory.item_metadata.insert(200, shield);
+        state.inventory.equipped_items.insert(OFF_HAND, 200);
+        state
+            .inventory
+            .item_metadata
+            .insert(300, weapon(13, 6, 60.0));
+        state
+            .inventory
+            .item_metadata
+            .insert(400, weapon(13, 6, 200.0));
+        for _ in 0..2 {
+            let snapshot = Snapshot::from_state(&state);
+            assert_eq!(usable_equipment_upgrade(&snapshot, 300), Some(false));
+            assert_eq!(usable_equipment_upgrade(&snapshot, 400), Some(true));
+        }
+        state.inventory.equipped_items.remove(&OFF_HAND);
+        state.inventory.equipped_items.insert(MAIN_HAND, 400);
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(usable_equipment_upgrade(&snapshot, 100), Some(false));
+        assert!(!equipment_slot_allowed(
+            &state,
+            &state.inventory.item_metadata[&200],
+            OFF_HAND
+        ));
+    }
+
+    #[test]
+    fn protection_does_not_trade_a_shield_for_offhand_weapon_damage() {
+        let mut state = hand_state();
+        state.capabilities.specialization_tree = Some(2);
+        state.capabilities.spells.insert(DUAL_WIELD_PASSIVE);
+        let mut shield = item(14, 10, (7, 2));
+        shield.subclass = 6;
+        state.inventory.item_metadata.insert(200, shield);
+        state.inventory.equipped_items.insert(OFF_HAND, 200);
+        let offhand = weapon(22, 7, 100.0);
+        let pick = |state: &AuthoritativeState| {
+            best_slot(
+                &Snapshot::from_state(state),
+                EntityId(1),
+                &offhand,
+                Some(0.01),
+            )
+            .map(|(slot, _, _)| slot)
+        };
+        assert_eq!(pick(&state), None);
+        state
+            .inventory
+            .item_metadata
+            .insert(300, weapon(17, 8, 150.0));
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), 300),
+            None
+        );
+        state.capabilities.specialization_tree = Some(1);
+        assert_eq!(pick(&state), Some(OFF_HAND));
+        assert_eq!(
+            usable_equipment_upgrade(&Snapshot::from_state(&state), 300),
+            Some(true)
+        );
     }
 
     #[test]

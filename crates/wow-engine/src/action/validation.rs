@@ -695,6 +695,19 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::MaintainBuff { spell, target } => {
+            if wow_policy::maintenance::is_hunter_pet_recovery_spell(*spell)
+                && wow_policy::maintenance::ready_hunter_pet_recovery(
+                    snapshot,
+                    *target,
+                    Millis::wall_clock_now().0,
+                ) != Some(*spell)
+            {
+                return Err(reject(
+                    "unsafe_hunter_pet_recovery",
+                    "Call or Revive Pet requires a safe window and confirmed missing or dead pet",
+                    true,
+                ));
+            }
             if wow_policy::combat::life_tap::is_rank(*spell)
                 && wow_policy::combat::life_tap::safe_cost(
                     snapshot,
@@ -1028,10 +1041,15 @@ fn validate_economy_command_for_selection(
             item_guid,
             destination_slot,
         } => {
-            let Some(instance) = snapshot.state.inventory.instances.get(item_guid) else {
+            let inventory = &snapshot.state.inventory;
+            let Some(instance) = inventory
+                .instances
+                .get(item_guid)
+                .filter(|instance| wow_policy::gear::backpack_equip_candidate(inventory, instance))
+            else {
                 return Err(reject(
                     "stale_equipment",
-                    "equipment or item instance is not authoritative",
+                    "item is not confirmed in the backpack and unequipped",
                     true,
                 ));
             };
@@ -1062,11 +1080,12 @@ fn validate_economy_command_for_selection(
             let gear_candidate =
                 wow_policy::gear::equipment_blocker(&snapshot.state, metadata, class, player_level)
                     .is_none()
-                    && wow_policy::gear::destination_slots(metadata).contains(destination_slot);
-            if !snapshot.state.inventory.equipment_slots_authoritative
-                || instance.backpack_slot < 23
-                || (!bag_candidate && !gear_candidate)
-            {
+                    && wow_policy::gear::equipment_slot_allowed(
+                        &snapshot.state,
+                        metadata,
+                        *destination_slot,
+                    );
+            if !bag_candidate && !gear_candidate {
                 return Err(reject(
                     "invalid_equipment_target",
                     "item cannot equip to the selected authoritative slot",
@@ -2000,6 +2019,61 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot::from_state(&in_world_state())
+    }
+
+    #[test]
+    fn equip_validation_requires_an_authoritative_unequipped_backpack_instance() {
+        use wow_state::inventory::{
+            EquippedItemInstance, InventoryItemInstance, ItemTemplateMetadata,
+        };
+        let mut state = in_world_state();
+        let player = EntityId(7);
+        let ring = EntityId(44);
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(8);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                level: Some(20),
+                ..Default::default()
+            },
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.instances_authoritative = true;
+        state.inventory.item_metadata.insert(
+            100,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 11,
+                ..Default::default()
+            },
+        );
+        state.inventory.instances.insert(
+            ring,
+            InventoryItemInstance {
+                item: 100,
+                guid: ring,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        let command = GameplayCommand::EquipItem {
+            item_guid: ring,
+            destination_slot: 11,
+        };
+        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_ok());
+        state.inventory.equipped_items.insert(10, 100);
+        state.inventory.equipped_item_instances.insert(
+            10,
+            EquippedItemInstance {
+                item: 100,
+                guid: ring,
+                ..Default::default()
+            },
+        );
+        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_err());
     }
 
     #[test]

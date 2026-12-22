@@ -1,0 +1,569 @@
+{
+  "format_version": 1,
+  "source_revision": "b26ecb9",
+  "features": [
+    {
+      "id": "warrior-overpower",
+      "area": "combat",
+      "name": "Evidence-gated Overpower",
+      "stage": "offline_verified",
+      "scope": "Fresh target dodge or an unspent self-applied Taste for Blood, with ordinary readiness.",
+      "evidence": [
+        "crates/wow-policy/src/combat/selector.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-life-tap-overpower-and-shaman-totems"
+      ],
+      "next": "Verify outcome and consumed dodge/proc evidence in a controlled combat scenario.",
+      "classes": [
+        1
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "warrior-next-swing-confirmation",
+      "area": "combat",
+      "name": "Warrior next-swing queue and execution evidence",
+      "stage": "offline_verified",
+      "scope": "Stock Heroic Strike/Cleave ranks share one queue guard. A transport acknowledgment is not execution. A matching local player's spell-go is not proof of damage or a hit. Cleave is not added to the rotation.",
+      "evidence": [
+        "crates/wow-engine/src/lane/engine/warrior_next_swing.rs",
+        "crates/wow-engine/src/lane/engine.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-warrior-next-swing-confirmation"
+      ],
+      "next": "Verify real main-hand execution, failure, and no duplicate request on approved disposable characters.",
+      "classes": [
+        1
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "warrior-shield-wall",
+      "area": "combat",
+      "name": "Protection Warrior emergency Shield Wall",
+      "stage": "offline_verified",
+      "scope": "An assigned low-health Protection tank needs observed Defensive Stance, a shield, direct nearby PvE pressure, and ready spell evidence. Shares the Paladin mitigation selector without adding mobility.",
+      "evidence": [
+        "crates/wow-policy/src/combat/selector.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-shared-tank-mitigation"
+      ],
+      "next": "Verify actual cast and aura on a controlled tank fixture.",
+      "classes": [
+        1
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "warrior-mobility-tanking",
+      "area": "combat",
+      "name": "Warrior mobility, stance and tanking parity",
+      "stage": "source_audited",
+      "scope": "Next-swing confirmation and one assigned Protection defensive are verified offline; Charge, Intercept, Warbringer, stance transitions, and broader tank decisions remain open.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Establish observed movement/path and displacement evidence before adding mobility; audit other tank decisions separately.",
+      "classes": [
+        1
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "paladin-buffs-roles",
+      "area": "combat",
+      "name": "Paladin role and buff decisions",
+      "stage": "source_audited",
+      "scope": "Ranked offensive choices and shared group paths exist; seal, blessing, specialized healing and protection parity remain open.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Map observed roles, known buffs, auras and threat to separate behavior fixtures.",
+      "classes": [
+        2
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "hunter-close-melee",
+      "area": "combat",
+      "name": "Hunter close-range melee fallback",
+      "stage": "offline_verified",
+      "scope": "A close-range Hunter without an eligible pet can choose melee; this is not a retreat or pet-care guarantee.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md#reviewed-builds-and-remaining-class-gaps"
+      ],
+      "next": "Verify current range and action results through normal combat integration.",
+      "classes": [
+        3
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "hunter-range-and-supplies",
+      "area": "combat",
+      "name": "Hunter escape and aspect selection",
+      "stage": "source_audited",
+      "scope": "Melee fallback and guarded ammunition maintenance are present; close-range escape and aspect switching remain open.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Verify close-range escape geometry and aspect choice from scoped observations.",
+      "classes": [
+        3
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "rogue-cheap-shot",
+      "area": "combat",
+      "name": "Already-stealthed Rogue opener",
+      "stage": "offline_verified",
+      "scope": "Safe grounded PvE Cheap Shot from observed stealth; no stealth entry, rear arc inference, or pursuit.",
+      "evidence": [
+        "crates/wow-policy/src/combat/selector.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-rogue-opener-discipline-shield-and-mage-recovery"
+      ],
+      "next": "Verify a confirmed cast and opener re-arming in normal combat integration.",
+      "classes": [
+        4
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "rogue-positioning",
+      "area": "combat",
+      "name": "Rogue stealth entry, positioning and defensive order",
+      "stage": "source_audited",
+      "scope": "Shared readiness and one supported non-positional opener are not full legacy positional and defensive sequencing.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Require position/target-facing provenance before a rear opener; separately cover stealth entry and defensive order.",
+      "classes": [
+        4
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "priest-assigned-tank-shield",
+      "area": "combat",
+      "name": "Discipline shield for the assigned tank",
+      "stage": "offline_verified",
+      "scope": "Guarded shielding of one assigned tank; urgent legal direct heals retain priority.",
+      "evidence": [
+        "crates/wow-policy/src/combat/priest.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-rogue-opener-discipline-shield-and-mage-recovery"
+      ],
+      "next": "Verify refreshed aura evidence and real cast result in a controlled group test.",
+      "classes": [
+        5
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "priest-healer-shadow-priority",
+      "area": "combat",
+      "name": "Priest healer and Shadow decisions",
+      "stage": "source_audited",
+      "scope": "General healing and damage choices exist; wider shield selection, healer fallback and Shadowform sequencing are not established.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Add role-aware direct/absorb/Shadowform decision coverage.",
+      "classes": [
+        5
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "death-knight-own-diseases",
+      "area": "combat",
+      "name": "Death Knight disease opening, refresh and Pestilence",
+      "stage": "offline_verified",
+      "scope": "Own timed disease handling and cautious PvE spread; no claim about glyph refresh or unobserved targets.",
+      "evidence": [
+        "crates/wow-policy/src/combat/pestilence.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-bounded-pestilence"
+      ],
+      "next": "Verify confirmed authoritative disease application and spread separately from queued attempts.",
+      "classes": [
+        6
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "death-knight-procs-tanking",
+      "area": "combat",
+      "name": "Death Knight glyph, proc and tank ordering",
+      "stage": "source_audited",
+      "scope": "Own-disease rotation and self-sustain do not establish glyph-specific refresh, proc interpretation or full tank behavior.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Match glyph and proc evidence and add tank-ordering fixtures.",
+      "classes": [
+        6
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "shaman-support-totems",
+      "area": "combat",
+      "name": "Shaman observed support-totem placement",
+      "stage": "offline_verified",
+      "scope": "Observed owned slot evidence and bounded PvE support placement; no replacement from visibility loss.",
+      "evidence": [
+        "crates/wow-policy/src/combat/shaman.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-support-totem-deployment-and-disease-aware-combat"
+      ],
+      "next": "Verify slot creation and removal in normal runtime integration.",
+      "classes": [
+        7
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "shaman-totem-coverage",
+      "area": "combat",
+      "name": "Shaman offensive and group totem coverage",
+      "stage": "source_audited",
+      "scope": "Offensive choice, coverage-aware replacement and wider specialization choices are not established by support placement.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Audit active owned slots and observed group coverage before any replacement.",
+      "classes": [
+        7
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "mage-stock-mana-gems",
+      "area": "combat",
+      "name": "Mage stock mana-gem recovery",
+      "stage": "offline_verified",
+      "scope": "Bounded, out-of-combat recovery from a verified owned backpack instance.",
+      "evidence": [
+        "crates/wow-policy/src/combat/mana_gem.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-rogue-opener-discipline-shield-and-mage-recovery"
+      ],
+      "next": "Verify authoritative mana and item changes in normal runtime integration.",
+      "classes": [
+        8
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "mage-channels-and-defense",
+      "area": "combat",
+      "name": "Mage Evocation, defenses and advanced crowd control",
+      "stage": "source_audited",
+      "scope": "Existing mana recovery and basic choices do not prove safe channel interruption or advanced defensive order.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Verify safe channel cancellation and emergency precedence before extending recovery.",
+      "classes": [
+        8
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "warlock-bounded-life-tap",
+      "area": "combat",
+      "name": "Warlock bounded Life Tap",
+      "stage": "offline_verified",
+      "scope": "Known stock cost, out-of-combat only and a guarded retained-health floor.",
+      "evidence": [
+        "crates/wow-policy/src/combat/life_tap.rs",
+        "docs/COMBAT_MILESTONE_MATRIX.md#follow-up-life-tap-overpower-and-shaman-totems"
+      ],
+      "next": "Verify both health and mana change from authoritative observations in runtime.",
+      "classes": [
+        9
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "warlock-combat-shards",
+      "area": "combat",
+      "name": "Warlock combat Life Tap and shard economy",
+      "stage": "source_audited",
+      "scope": "Out-of-combat Life Tap does not establish in-combat spend, Drain Soul experience eligibility or shard reserve policy.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Require bounded health cost and explicit shard/experience evidence in fixtures.",
+      "classes": [
+        9
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "druid-forms-roles",
+      "area": "combat",
+      "name": "Druid form, Feral role and HoT sequencing",
+      "stage": "source_audited",
+      "scope": "Power-aware priorities and form-aware readiness exist; form transitions and role/HoT sequencing lack matched evidence.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Verify authoritative form changes before acting on new form and role state.",
+      "classes": [
+        11
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "talents-stock-builds",
+      "area": "progression",
+      "name": "Stock talent builds and rank allocation",
+      "stage": "offline_verified",
+      "scope": "30 historical builds reach 71 confirmed ranks each in offline one-point-at-a-time simulations.",
+      "evidence": [
+        "crates/wow-policy/src/talents.rs",
+        "docs/COMBAT_MILESTONE_VERIFICATION.md#talent-follow-up-3030-stock-builds"
+      ],
+      "next": "Verify real level-up, same-scope allocation confirmation, and no duplicate spend on an approved disposable fixture.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "talents-manual-and-spec",
+      "area": "progression",
+      "name": "Talent re-planning after manual spend and specialization change",
+      "stage": "offline_verified",
+      "scope": "Scope fences, fresh snapshots and active-group sequencing are covered by lane fixtures.",
+      "evidence": [
+        "crates/wow-engine/src/lane/engine/talent_progression.rs",
+        "docs/COMBAT_MILESTONE_VERIFICATION.md#separate-private-realm-acceptance-not-run"
+      ],
+      "next": "Verify the manual handoff and tab switch on an approved disposable fixture.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "trainer-purchases",
+      "area": "progression",
+      "name": "Class trainer discovery and purchases",
+      "stage": "implemented",
+      "scope": "Nearby and remembered class trainers and offered, affordable training exist; this does not establish live learned-spell or proficiency integration.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/mod.rs"
+      ],
+      "next": "Check repair reserves and confirm learned combat ranks and equipped proficiencies from authoritative updates."
+    },
+    {
+      "id": "gear-cross-slot",
+      "area": "progression",
+      "name": "Equipment cross-slot scoring and stability",
+      "stage": "source_audited",
+      "scope": "Combined hand scoring and stale backpack identity now have bounded offline tests. Consistency across all profiles, live gear updates, and broader inventory stability remain open.",
+      "evidence": [
+        "crates/wow-policy/src/gear.rs",
+        "docs/LEGACY_BEHAVIOR_AUDIT.md"
+      ],
+      "next": "Exercise purchase, reward and backpack upgrades for all profiles; verify equipment and bag update ordering."
+    },
+    {
+      "id": "pet-call-revive",
+      "area": "pets",
+      "name": "Observed Hunter pet call and revive gates",
+      "stage": "offline_verified",
+      "scope": "Call requires confirmed absence; Revive needs an observed owned dead controlled unit on the same map. Hunter and Warlock share stationary, threat-free rules; the Hunter recovery decision is rechecked before dispatch.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/mod.rs",
+        "crates/wow-policy/src/combat/pets.rs",
+        "crates/wow-engine/src/action/validation.rs"
+      ],
+      "next": "Verify real pet recovery through an approved stationary and safe runtime fixture.",
+      "classes": [
+        3
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "pet-engagement-retreat",
+      "area": "pets",
+      "name": "Pet engagement, assist and retreat",
+      "stage": "source_audited",
+      "scope": "Typed attacks and observed recall exist; sole-attacker, threat, hazard and owner-separation parity are not established.",
+      "evidence": [
+        "docs/LEGACY_BEHAVIOR_AUDIT.md",
+        "crates/wow-policy/src/combat/pets.rs"
+      ],
+      "next": "Audit exact assist, threat, retreat, and separation conditions before widening scope.",
+      "classes": [
+        3,
+        9
+      ],
+      "regression": "needs_matched_evidence"
+    },
+    {
+      "id": "pet-development",
+      "area": "pets",
+      "name": "Pet food, happiness, taming, training, abilities and demon choice",
+      "stage": "historical_discovery",
+      "scope": "Roadmap audit target; individual behaviors may already exist.",
+      "evidence": [
+        "docs/HISTORICAL_FEATURE_COMMIT_AUDIT.md",
+        "crates/wow-policy/src/combat/pets.rs",
+        "crates/wow-policy/src/maintenance/mod.rs"
+      ],
+      "next": "Inventory by species/class, record existing supported behavior, and verify decisions with observed state.",
+      "classes": [
+        3,
+        9
+      ]
+    },
+    {
+      "id": "class-quests-glyphs",
+      "area": "progression",
+      "name": "Class quests and glyphs",
+      "stage": "historical_discovery",
+      "scope": "Class-specific unlocks and glyph compatibility are audit targets; general quest support does not establish them.",
+      "evidence": [
+        "docs/LEGACY_BEHAVIOR_AUDIT.md",
+        "docs/COMBAT_MILESTONE_MATRIX.md"
+      ],
+      "next": "Trace targeted class and glyph unlocks before marking individual gaps."
+    },
+    {
+      "id": "consumables-inventory",
+      "area": "progression",
+      "name": "Consumables and inventory maintenance",
+      "stage": "historical_discovery",
+      "scope": "Combat recovery items exist; full food, water, potions, reagents, bags, cleanup, retention and banking coverage is not asserted.",
+      "evidence": [
+        "crates/wow-policy/src/combat/consumables.rs",
+        "crates/wow-policy/src/maintenance/mod.rs"
+      ],
+      "next": "Audit availability, exact item evidence, replacement, and removal safeguards."
+    },
+    {
+      "id": "quest-chains-objects",
+      "area": "reliability",
+      "name": "Quest chains, objects, timers and escorts",
+      "stage": "historical_discovery",
+      "scope": "Reward/follow-up and interaction paths exist; breadth and quality need a dedicated audit.",
+      "evidence": [
+        "docs/LEGACY_BEHAVIOR_AUDIT.md"
+      ],
+      "next": "Identify a bounded fixture for each quest objective and cross-zone transition type."
+    },
+    {
+      "id": "travel-recovery",
+      "area": "reliability",
+      "name": "Travel, death and group recovery",
+      "stage": "historical_discovery",
+      "scope": "Navigation and recovery have source evidence, but coverage across transports, repeated deaths and party roles is not asserted.",
+      "evidence": [
+        "docs/HISTORICAL_FEATURE_COMMIT_AUDIT.md",
+        "docs/LEGACY_BEHAVIOR_AUDIT.md"
+      ],
+      "next": "Audit each recovery transition and ensure risk is not reset by silence alone."
+    },
+    {
+      "id": "professions-economy",
+      "area": "progression",
+      "name": "Professions and crafting progression",
+      "stage": "historical_discovery",
+      "scope": "Observed skills, trainer hints and authorized one-recipe completion exist; autonomy across leveling remains an audit target.",
+      "evidence": [
+        "docs/HISTORICAL_FEATURE_COMMIT_AUDIT.md"
+      ],
+      "next": "Audit gathering, authorized spending, material demand and progress under retained observations."
+    },
+    {
+      "id": "retained-long-run",
+      "area": "reliability",
+      "name": "Retained memory and long-running reliability",
+      "stage": "historical_discovery",
+      "scope": "A short capture or single simulated action cannot establish multi-hour performance, memory growth or continuous leveling.",
+      "evidence": [
+        "docs/COMBAT_MILESTONE_VERIFICATION.md",
+        "docs/LEGACY_BEHAVIOR_AUDIT.md"
+      ],
+      "next": "Verify long-run progress, stalls and resource bounds with sanitized, disposable test evidence."
+    },
+    {
+      "id": "paladin-protection-defensive",
+      "area": "combat",
+      "name": "Protection Paladin self-defense",
+      "stage": "offline_verified",
+      "scope": "Divine Protection for an observed low-health, assigned Protection tank facing eligible PvE pressure. Healing and interrupts retain precedence.",
+      "evidence": [
+        "crates/wow-policy/src/combat/selector.rs"
+      ],
+      "next": "Confirm real cast and aura observation in a controlled group fight.",
+      "classes": [
+        2
+      ],
+      "regression": "offline_pass"
+    },
+    {
+      "id": "pet-retreat-geometry",
+      "area": "pets",
+      "name": "Observed pet recall during retreat",
+      "stage": "offline_verified",
+      "scope": "Pet recall requires confirmed same-floor attacker geometry and is blocked by plausible hostile player pressure. The engine already requires observed retreat progress.",
+      "evidence": [
+        "crates/wow-policy/src/combat/pets.rs",
+        "crates/wow-engine/src/lane/engine.rs"
+      ],
+      "next": "Verify actual follow and downstream separation in a controlled retreat.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "equipment-off-hand-eligibility",
+      "area": "equipment",
+      "name": "Off-hand upgrades and combined hand scoring",
+      "stage": "offline_verified",
+      "scope": "Checks learned Dual Wield, known equipment and weapon proficiency. Automatic hand scoring discounts off-hand damage and avoids direct weapon replacement of a tank specialization's shield.",
+      "evidence": [
+        "crates/wow-policy/src/gear.rs",
+        "crates/wow-policy/src/questing/rewards.rs",
+        "crates/wow-engine/src/action/validation.rs"
+      ],
+      "next": "Verify observed skill-to-equip and bag transitions across supported classes.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "equipment-identity-stability",
+      "area": "equipment",
+      "name": "Equipment identity and displaced hand stability",
+      "stage": "offline_verified",
+      "scope": "Do not equip the same physical item again from a stale backpack row after equipment confirms its GUID; distinct copies remain distinct. Scoring and reward evidence both account for a displaced off hand.",
+      "evidence": [
+        "crates/wow-policy/src/gear.rs",
+        "crates/wow-policy/src/questing/rewards.rs",
+        "crates/wow-engine/src/action/validation.rs"
+      ],
+      "next": "Verify observed equipped and backpack updates, including separate copies and shield transitions.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "trainer-authoritative-spending",
+      "area": "progression",
+      "name": "Class trainer spending authority and reserve",
+      "stage": "offline_verified",
+      "scope": "Purchase and diagnostics require authoritative copper from an active, non-suspect session and use the same purchase-plus-reserve formula.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/mod.rs"
+      ],
+      "next": "Validate taught-spell visibility and actual debits on disposable private realm characters.",
+      "regression": "offline_pass"
+    },
+    {
+      "id": "ranged-ammunition-maintenance",
+      "area": "progression",
+      "name": "Observed compatible ranged ammunition maintenance",
+      "stage": "offline_verified",
+      "scope": "Known ammunition compatibility, bag metadata, vendor affordability and observed inventory constrain restocking and selection; not evidence of a live purchase.",
+      "evidence": [
+        "crates/wow-policy/src/maintenance/mod.rs"
+      ],
+      "next": "Verify ranged weapon and ammunition transitions on disposable characters.",
+      "classes": [
+        3
+      ],
+      "regression": "offline_pass"
+    }
+  ]
+}

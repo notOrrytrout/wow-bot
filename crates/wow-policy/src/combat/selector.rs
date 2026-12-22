@@ -65,6 +65,21 @@ pub struct CombatAction {
 }
 
 pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
+    select_with_next_swing_guard(snapshot, target, false)
+}
+
+/// The stock Warrior's Heroic Strike and Cleave rank families replace
+/// the next main-hand swing. This does not add them to any priority list.
+pub fn is_warrior_next_swing(spell: u32) -> bool {
+    crate::combat::spells::metadata(spell)
+        .is_some_and(|data| matches!(data.family_id, 78 | 845) && data.classes.contains(&1))
+}
+
+fn select_with_next_swing_guard(
+    snapshot: &Snapshot,
+    target: EntityId,
+    next_swing_blocked: bool,
+) -> CombatDecision {
     let (class_id, tree, priorities) = match rotation_profile(snapshot) {
         Ok(profile) => profile,
         // A warrior can start auto-attacking before the first rage sample.
@@ -85,7 +100,9 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
         let Some(spell) = highest_known_rank(snapshot, family_id) else {
             continue;
         };
-        if spell == OVERPOWER_SPELL && !overpower_in_range(snapshot, target) {
+        if (class_id == 1 && next_swing_blocked && is_warrior_next_swing(spell))
+            || (spell == OVERPOWER_SPELL && !overpower_in_range(snapshot, target))
+        {
             continue;
         }
         if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
@@ -220,6 +237,15 @@ pub fn rotation_evidence(
     target: EntityId,
     decision: &Result<CombatAction, &'static str>,
 ) -> RotationEvidence {
+    rotation_evidence_with_next_swing_guard(snapshot, target, decision, false)
+}
+
+pub fn rotation_evidence_with_next_swing_guard(
+    snapshot: &Snapshot,
+    target: EntityId,
+    decision: &Result<CombatAction, &'static str>,
+    next_swing_blocked: bool,
+) -> RotationEvidence {
     let (kind, spell, selected_target, reason, fallback) = match decision {
         Ok(action) => match action.command {
             GameplayCommand::Cast {
@@ -263,6 +289,11 @@ pub fn rotation_evidence(
             let (status, reason) = match known {
                 Some(candidate) if Some(candidate) == spell && selected_target == Some(target) => {
                     ("selected", None)
+                }
+                Some(candidate)
+                    if class_id == 1 && next_swing_blocked && is_warrior_next_swing(candidate) =>
+                {
+                    ("rejected", Some("waiting_for_next_swing_evidence".into()))
                 }
                 Some(candidate) => match ordinary_candidate_rejection(
                     snapshot, target, class_id, tree, candidate, now_ms,
@@ -622,10 +653,18 @@ fn player_level_is_authoritative(snapshot: &Snapshot) -> bool {
 
 /// Convert the policy decision to the one shared action shape used by every engine combat path.
 pub fn select_action(snapshot: &Snapshot, target: EntityId) -> Result<CombatAction, &'static str> {
+    select_action_with_next_swing_guard(snapshot, target, false)
+}
+
+pub fn select_action_with_next_swing_guard(
+    snapshot: &Snapshot,
+    target: EntityId,
+    next_swing_blocked: bool,
+) -> Result<CombatAction, &'static str> {
     if let Some(spell) = select_interrupt(snapshot, target, Millis::wall_clock_now().0) {
         return Ok(cast_action(spell, target, CAST_POLL_INTERVAL));
     }
-    select_action_without_interrupt(snapshot, target)
+    select_action_with_combat_history(snapshot, target, false, next_swing_blocked, |_| false)
 }
 
 /// Use the ordinary combat rotation after the caller has handled urgent casts.
@@ -643,18 +682,24 @@ pub fn select_action_with_disease_openers(
     target: EntityId,
     can_open_with: impl FnMut(DeathKnightDisease) -> bool,
 ) -> Result<CombatAction, &'static str> {
-    select_action_with_openers(snapshot, target, false, can_open_with)
+    select_action_with_combat_history(snapshot, target, false, false, can_open_with)
 }
 
 /// Ordinary PvE callers may authorize an already-positioned stealth opener.
-pub fn select_action_with_openers(
+pub fn select_action_with_combat_history(
     snapshot: &Snapshot,
     target: EntityId,
     allow_rogue_opener: bool,
+    next_swing_blocked: bool,
     can_open_with: impl FnMut(DeathKnightDisease) -> bool,
 ) -> Result<CombatAction, &'static str> {
     if let Some((spell, heal_target)) = select_heal(snapshot) {
         return Ok(cast_action(spell, heal_target, combat_cycle(snapshot)));
+    }
+
+    if let Some((spell, player)) = select_tank_defense(snapshot, target, Millis::wall_clock_now().0)
+    {
+        return Ok(cast_action(spell, player, combat_cycle(snapshot)));
     }
 
     if let Some((spell, utility_target)) = select_combat_utility(snapshot, target) {
@@ -686,7 +731,7 @@ pub fn select_action_with_openers(
     }
 
     let cycle = combat_cycle(snapshot);
-    match select(snapshot, target) {
+    match select_with_next_swing_guard(snapshot, target, next_swing_blocked) {
         CombatDecision::Cast { spell, target } => Ok(cast_action(spell, target, cycle)),
         CombatDecision::Wand { target } => Ok(cast_action(5019, target, fallback_cycle(cycle))),
         CombatDecision::Melee { target } => Ok(CombatAction {
@@ -695,6 +740,80 @@ pub fn select_action_with_openers(
         }),
         CombatDecision::Deferred { reason } => Err(reason),
     }
+}
+
+const SHIELD_WALL: u32 = 871;
+const DIVINE_PROTECTION: u32 = 498;
+const DIVINE_SHIELD: u32 = 642;
+const FORBEARANCE: u32 = 25771;
+
+/// Select damage reduction, not an immunity that can make the tank lose
+/// enemy attention. Specialization alone is not proof of a tank assignment.
+fn select_tank_defense(
+    snapshot: &Snapshot,
+    target: EntityId,
+    now_ms: u64,
+) -> Option<(u32, EntityId)> {
+    const EMERGENCY_HEALTH_PERCENT: u64 = 35;
+    const NEARBY_PRESSURE_YARDS: f32 = 8.0;
+
+    let state = &snapshot.state;
+    let spell = match (
+        state.capabilities.class_id,
+        state.capabilities.specialization_tree,
+    ) {
+        (Some(1), Some(2)) => SHIELD_WALL,
+        (Some(2), Some(1)) => DIVINE_PROTECTION,
+        _ => return None,
+    };
+    let player_id = state.session.character_guid.map(EntityId)?;
+    if state.desync.suspect
+        || !state.capabilities.spells.contains(&spell)
+        || state.group.roster_identity.is_none()
+        || !state.group.members.iter().any(|member| {
+            member.entity == player_id
+                && member.online
+                && member.role.as_deref().is_some_and(role_is_tank)
+        })
+        || !state.auras.full_snapshot_revision.contains_key(&player_id)
+        || state.control.mover.is_some()
+        || state.transport.attached == Some(true)
+    {
+        return None;
+    }
+
+    let player = state.entities.0.get(&player_id)?;
+    let (health, maximum) = player.health?;
+    if health == 0
+        || u64::from(health) * 100 > u64::from(maximum) * EMERGENCY_HEALTH_PERCENT
+        || player.in_combat() != Some(true)
+        || player.mounted() != Some(false)
+        || state.auras.by_entity.get(&player_id)?.values().any(|aura| {
+            aura.spell == spell
+                || spell == DIVINE_PROTECTION && matches!(aura.spell, DIVINE_SHIELD | FORBEARANCE)
+        })
+    {
+        return None;
+    }
+
+    let enemy = state.entities.0.get(&target)?;
+    let from = state.position.player?;
+    let to = enemy.position?;
+    if !enemy.hostile
+        || !super::engagement::is_attacking_player_or_group(snapshot, target)
+        || enemy.target != Some(player_id)
+        || enemy.in_combat() != Some(true)
+        || !enemy.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
+        || from.map != to.map
+        || wow_domain::distance::Yards::between(from.point, to.point)
+            .is_none_or(|distance| distance.0 > NEARBY_PRESSURE_YARDS)
+    {
+        return None;
+    }
+
+    crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(player_id), now_ms)
+        .ok()?;
+    Some((spell, player_id))
 }
 
 pub const ROGUE_CHEAP_SHOT: u32 = 1833;
@@ -1516,6 +1635,211 @@ mod tests {
         state
     }
 
+    fn tank_under_pressure(
+        class: u8,
+        tree: u8,
+        power_type: u8,
+        cooldown: u32,
+    ) -> (AuthoritativeState, EntityId, EntityId) {
+        let player_id = EntityId(1);
+        let enemy_id = EntityId(9);
+        let mut state = state(class, tree, power_type, 100, enemy_id);
+        state.capabilities.spells.insert(cooldown);
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        state.group.roster_identity = Some((EntityId(20), 1));
+        state.group.members.push(GroupMember {
+            entity: player_id,
+            role: Some("main tank".into()),
+            online: true,
+            ..Default::default()
+        });
+        let player = state.entities.0.get_mut(&player_id).unwrap();
+        player.health = Some((35, 100));
+        player.unit_flags = Some(0x0008_0000);
+        player.mount_display_id = Some(0);
+        let enemy = state.entities.0.get_mut(&enemy_id).unwrap();
+        enemy.kind = EntityKind::Unit;
+        enemy.hostile = true;
+        enemy.target = Some(player_id);
+        enemy.health = Some((80, 100));
+        enemy.unit_flags = Some(0x0008_0000);
+        enemy.position = Some(wow_domain::WorldPosition {
+            point: wow_domain::Vec3::new(4., 0., 0.),
+            ..Default::default()
+        });
+        wow_state::reduce(
+            &mut state,
+            wow_state::observation::ProtocolObservation::AuraSnapshot {
+                entity: player_id,
+                auras: vec![],
+            },
+        );
+        (state, player_id, enemy_id)
+    }
+
+    #[test]
+    fn assigned_paladin_tank_proposes_self_damage_reduction() {
+        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&state), enemy)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: DIVINE_PROTECTION,
+                target: Some(tank),
+            },
+        );
+    }
+
+    #[test]
+    fn paladin_tank_defense_requires_role_pressure_and_full_aura_evidence() {
+        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        let selected = |state: &AuthoritativeState| {
+            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+        };
+        assert_eq!(selected(&state), Some((DIVINE_PROTECTION, tank)));
+
+        let mut unknown_auras = state.clone();
+        unknown_auras.auras.full_snapshot_revision.clear();
+        assert_eq!(selected(&unknown_auras), None);
+
+        let mut offline_tank = state.clone();
+        offline_tank.group.members[0].online = false;
+        assert_eq!(selected(&offline_tank), None);
+
+        let mut not_assigned_tank = state.clone();
+        not_assigned_tank.group.members[0].role = Some("damage".into());
+        assert_eq!(selected(&not_assigned_tank), None);
+
+        let mut no_danger = state.clone();
+        no_danger.entities.0.get_mut(&tank).unwrap().health = Some((36, 100));
+        assert_eq!(selected(&no_danger), None);
+
+        let mut enemy_targets_other = state.clone();
+        enemy_targets_other
+            .entities
+            .0
+            .get_mut(&enemy)
+            .unwrap()
+            .target = Some(EntityId(90));
+        assert_eq!(selected(&enemy_targets_other), None);
+
+        let mut player_enemy = state.clone();
+        player_enemy.entities.0.get_mut(&enemy).unwrap().kind = EntityKind::Player;
+        assert_eq!(selected(&player_enemy), None);
+
+        let mut distant_enemy = state;
+        distant_enemy.entities.0.get_mut(&enemy).unwrap().position =
+            Some(wow_domain::WorldPosition {
+                point: wow_domain::Vec3::new(8.1, 0., 0.),
+                ..Default::default()
+            });
+        assert_eq!(selected(&distant_enemy), None);
+    }
+
+    #[test]
+    fn paladin_tank_defense_honors_forbearance_existing_protection_and_cooldown() {
+        let (state, tank, enemy) = tank_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        let selected = |state: &AuthoritativeState| {
+            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+        };
+        for spell in [FORBEARANCE, DIVINE_PROTECTION, DIVINE_SHIELD, 61988] {
+            let mut blocked = state.clone();
+            wow_state::reduce(
+                &mut blocked,
+                wow_state::observation::ProtocolObservation::AuraSlot {
+                    entity: tank,
+                    slot: 0,
+                    aura: Some(wow_state::auras::AuraInstance {
+                        slot: 0,
+                        spell,
+                        positive: None,
+                        caster: None,
+                        max_duration_ms: None,
+                        remaining_ms: None,
+                        observed_at_ms: None,
+                    }),
+                },
+            );
+            assert_eq!(selected(&blocked), None, "aura {spell}");
+        }
+
+        let mut on_cooldown = state;
+        on_cooldown
+            .capabilities
+            .spell_cooldowns
+            .insert(DIVINE_PROTECTION, 1_001);
+        assert_eq!(selected(&on_cooldown), None);
+    }
+
+    #[test]
+    fn warrior_tank_defense_requires_confirmed_shield_stance_and_cooldown() {
+        let (mut state, tank, enemy) = tank_under_pressure(1, 2, 1, SHIELD_WALL);
+        let selected = |state: &AuthoritativeState| {
+            select_tank_defense(&Snapshot::from_state(state), enemy, 1_000)
+        };
+
+        assert_eq!(
+            selected(&state),
+            None,
+            "no observed shield or defensive stance"
+        );
+        state.entities.0.get_mut(&tank).unwrap().shapeshift_form = Some(18);
+        state.inventory.equipped_items.insert(16, 2219);
+        assert_eq!(
+            selected(&state),
+            None,
+            "equipment snapshot is not authoritative"
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        assert_eq!(selected(&state), Some((SHIELD_WALL, tank)));
+        assert_eq!(
+            select_action_without_interrupt(&Snapshot::from_state(&state), enemy)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: SHIELD_WALL,
+                target: Some(tank),
+            },
+        );
+
+        state.entities.0.get_mut(&tank).unwrap().shapeshift_form = Some(17);
+        assert_eq!(
+            selected(&state),
+            None,
+            "Battle Stance is not Defensive Stance"
+        );
+        state.entities.0.get_mut(&tank).unwrap().shapeshift_form = Some(18);
+        state.inventory.equipped_items.remove(&16);
+        assert_eq!(selected(&state), None, "equipped shield required");
+        state.inventory.equipped_items.insert(16, 2219);
+        state
+            .capabilities
+            .spell_cooldowns
+            .insert(SHIELD_WALL, 1_001);
+        assert_eq!(selected(&state), None, "cooldown blocks Shield Wall");
+        state.capabilities.spell_cooldowns.clear();
+
+        let aura = wow_state::auras::AuraInstance {
+            slot: 0,
+            spell: SHIELD_WALL,
+            positive: Some(true),
+            caster: Some(tank),
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::AuraSlot {
+                entity: tank,
+                slot: 0,
+                aura: Some(aura),
+            },
+        );
+        assert_eq!(selected(&state), None, "already protected");
+    }
+
     fn disease_combat() -> (AuthoritativeState, EntityId) {
         let target = EntityId(9);
         let mut state = state(6, 1, 6, 40, target);
@@ -2046,58 +2370,179 @@ mod tests {
 
     #[test]
     fn every_wotlk_class_and_tree_has_a_grounded_priority() {
-        let entries: Vec<_> = supported_class_trees().collect();
-        assert_eq!(entries.len(), 30);
-        for (class_id, tree, profiles) in entries {
-            for (power_type, spell) in profiles {
-                let target = EntityId(9);
-                let mut state = state(class_id, tree, power_type, 1000, target);
-                state.capabilities.spells.insert(spell);
-                if let Some(requirement) = crate::combat::spells::metadata(spell)
-                    .map(|metadata| metadata.equipment)
-                    .filter(|requirement| requirement.class_id >= 0)
-                {
-                    state.inventory.equipment_slots_authoritative = true;
-                    let equipped = crate::combat::spells::item_ids().find(|item_id| {
-                        crate::combat::spells::item_metadata(*item_id).is_some_and(|item| {
-                            item.class_id == requirement.class_id as u32
-                                && (requirement.subclass_mask <= 0
-                                    || requirement.subclass_mask as u32
-                                        & (1u32.checked_shl(item.subclass).unwrap_or(0))
-                                        != 0)
-                                && (requirement.inventory_mask <= 0
-                                    || requirement.inventory_mask as u32
-                                        & (1u32.checked_shl(item.inventory_type).unwrap_or(0))
-                                        != 0)
+        // Explicit learned ranks from the stock catalog, rather than whatever
+        // rank currently happens to be first in a family (which may be an NPC
+        // or reactive variant). Feral covers both of its power profiles.
+        let cases = [
+            (1, 0, 1, 47486),  // Arms: Mortal Strike
+            (1, 1, 1, 23881),  // Fury: Bloodthirst
+            (1, 2, 1, 47488),  // Protection: Shield Slam
+            (2, 0, 0, 48825),  // Holy: Holy Shock
+            (2, 1, 0, 53595),  // Protection: Hammer of the Righteous
+            (2, 2, 0, 35395),  // Retribution: Crusader Strike
+            (3, 0, 0, 49052),  // Beast Mastery: Steady Shot
+            (3, 1, 0, 53209),  // Marksmanship: Chimera Shot
+            (3, 2, 0, 60053),  // Survival: Explosive Shot
+            (4, 0, 3, 48663),  // Assassination: Mutilate
+            (4, 1, 3, 48638),  // Combat: Sinister Strike
+            (4, 2, 3, 48660),  // Subtlety: Hemorrhage
+            (5, 0, 0, 48135),  // Discipline: Holy Fire
+            (5, 1, 0, 48123),  // Holy: Smite
+            (5, 2, 0, 48127),  // Shadow: Mind Blast
+            (6, 0, 6, 49924),  // Blood: Death Strike
+            (6, 1, 6, 51425),  // Frost: Obliterate
+            (6, 2, 6, 55271),  // Unholy: Scourge Strike
+            (7, 0, 0, 60043),  // Elemental: Lava Burst
+            (7, 1, 0, 17364),  // Enhancement: Stormstrike
+            (7, 2, 0, 49238),  // Restoration: Lightning Bolt
+            (8, 0, 0, 42897),  // Arcane: Arcane Blast
+            (8, 1, 0, 42833),  // Fire: Fireball
+            (8, 2, 0, 42842),  // Frost: Frostbolt
+            (9, 0, 0, 48181),  // Affliction: Haunt
+            (9, 1, 0, 47838),  // Demonology: Incinerate
+            (9, 2, 0, 59172),  // Destruction: Chaos Bolt
+            (11, 0, 0, 48465), // Balance: Starfire
+            (11, 1, 3, 48566), // Feral: Mangle (Cat)
+            (11, 1, 1, 48564), // Feral: Mangle (Bear)
+            (11, 2, 0, 48461), // Restoration: Wrath
+        ];
+        let fixtures: BTreeSet<_> = cases
+            .iter()
+            .map(|&(class, tree, power, _)| (class, tree, power))
+            .collect();
+        let policies: Vec<_> = supported_class_trees().collect();
+        assert_eq!(policies.len(), 30);
+        assert_eq!(fixtures.len(), cases.len(), "duplicate fixture");
+        assert_eq!(
+            fixtures,
+            policies
+                .into_iter()
+                .flat_map(|(class, tree, powers)| {
+                    powers
+                        .into_iter()
+                        .map(move |(power, _)| (class, tree, power))
+                })
+                .collect(),
+            "every catalogued tree and power profile must have a fixture",
+        );
+
+        const TWO_HAND_AXE: &[(u8, u32)] = &[(15, 12282)];
+        const DUAL_WIELD: &[(u8, u32)] = &[(15, 37), (16, 2490)];
+        const WEAPON_AND_SHIELD: &[(u8, u32)] = &[(15, 36), (16, 2219)];
+        const DAGGERS: &[(u8, u32)] = &[(15, 18805), (16, 23044)];
+        const BOW: &[(u8, u32)] = &[(17, 2504)];
+
+        for (class, tree, power, spell) in cases {
+            let case = format!("class={class}, tree={tree}, power={power}, spell={spell}");
+            let player_id = EntityId(1);
+            let target = EntityId(9);
+            let resource = match power {
+                0 => (5_000, 5_000),   // mana
+                1 | 6 => (400, 1_000), // rage and runic power use tenths
+                3 => (100, 100),       // energy
+                _ => panic!("unhandled power in {case}"),
+            };
+            let mut state = state(class, tree, power, resource.0, target);
+            state.position.player = Some(wow_domain::WorldPosition::default());
+            let player = state.entities.0.get_mut(&player_id).unwrap();
+            player.kind = EntityKind::Player;
+            player.level = Some(80);
+            player.health = Some((10_000, 10_000));
+            player.base_mana = (power == 0).then_some(2_500);
+            player.power = Some(resource);
+            player.unit_flags = Some(0x0008_0000);
+            player.mount_display_id = Some(0);
+            player.shapeshift_form = Some(match (class, tree, power) {
+                (1, 0, _) => 17,  // Battle Stance
+                (1, 1, _) => 19,  // Berserker Stance
+                (1, 2, _) => 18,  // Defensive Stance
+                (5, 2, _) => 28,  // Shadowform
+                (11, 0, _) => 31, // Moonkin Form
+                (11, 1, 3) => 1,  // Cat Form
+                (11, 1, 1) => 8,  // Bear Form
+                _ => 0,
+            });
+            let position = if matches!(class, 1 | 4 | 6)
+                || matches!((class, tree), (2, 1 | 2) | (7, 1) | (11, 1))
+            {
+                3.
+            } else {
+                15.
+            };
+            let enemy = state.entities.0.get_mut(&target).unwrap();
+            enemy.kind = EntityKind::Unit;
+            enemy.hostile = true;
+            enemy.health = Some((9_000, 10_000));
+            enemy.target = Some(player_id);
+            enemy.unit_flags = Some(0x0008_0000);
+            enemy.position = Some(wow_domain::WorldPosition {
+                point: wow_domain::Vec3::new(position, 0., 0.),
+                ..Default::default()
+            });
+            let equipment = match (class, tree) {
+                (1, 0) | (2, 2) | (6, _) => TWO_HAND_AXE,
+                (1, 1) | (7, 1) => DUAL_WIELD,
+                (1 | 2, _) => WEAPON_AND_SHIELD,
+                (3, _) => BOW,
+                (4, _) => DAGGERS,
+                _ => &[],
+            };
+            state.inventory.equipment_slots_authoritative = true;
+            state
+                .inventory
+                .equipped_items
+                .extend(equipment.iter().copied());
+            if class == 6 {
+                state.capabilities.runes = Some(
+                    [0, 0, 1, 1, 2, 2]
+                        .into_iter()
+                        .map(|rune_type| wow_state::capabilities::RuneState {
+                            rune_type,
+                            ready: true,
                         })
-                    });
-                    if let Some(item) = equipped {
-                        state.inventory.equipped_items.insert(15, item);
-                    }
-                }
-                let decision = select(&Snapshot::from_state(&state), target);
-                let readiness = crate::combat::readiness::check_spell_readiness(
-                    &Snapshot::from_state(&state),
+                        .collect(),
+                );
+            }
+
+            let snapshot = Snapshot::from_state(&state);
+            assert!(
+                !matches!(
+                    select_action_without_interrupt(&snapshot, target).map(|action| action.command),
+                    Ok(GameplayCommand::Cast { .. })
+                ),
+                "{case}: cast without learning a spell"
+            );
+
+            state.capabilities.spells.insert(spell);
+            let snapshot = Snapshot::from_state(&state);
+            let (_, _, priorities) = rotation_profile(&snapshot).unwrap();
+            let metadata = crate::combat::spells::metadata(spell).unwrap();
+            assert!(
+                priorities.contains(&metadata.family_id),
+                "{case}: not a rotation priority"
+            );
+            assert!(
+                in_known_hostile_range(&snapshot, &snapshot.state.entities.0[&target], spell),
+                "{case}: fixture target is out of range"
+            );
+            assert_eq!(
+                crate::combat::readiness::check_spell_readiness(
+                    &snapshot,
                     spell,
                     Some(target),
                     Millis::wall_clock_now().0,
-                );
-                if readiness.is_ok() {
-                    assert_eq!(
-                        decision,
-                        CombatDecision::Cast { spell, target },
-                        "class={class_id}, tree={tree}, power={power_type}"
-                    );
-                } else if let Some(metadata) = crate::combat::spells::metadata(spell)
-                    && metadata.requirements.target_creature_type != 0
-                {
-                    assert_ne!(
-                        decision,
-                        CombatDecision::Cast { spell, target },
-                        "class={class_id}, tree={tree}, power={power_type} must not guess target creature type"
-                    );
-                }
-            }
+                ),
+                Ok(crate::combat::readiness::SpellUsePermit),
+                "{case}: fixture does not satisfy readiness",
+            );
+            assert_eq!(
+                select_action_without_interrupt(&snapshot, target).map(|action| action.command),
+                Ok(GameplayCommand::Cast {
+                    spell,
+                    target: Some(target),
+                }),
+                "{case}",
+            );
         }
     }
 
@@ -2132,6 +2577,48 @@ mod tests {
             select(&Snapshot::from_state(&warrior), target),
             deferred("combat_resource_state_unknown")
         );
+    }
+
+    #[test]
+    fn warrior_next_swing_guard_filters_only_reviewed_queue_families() {
+        for family in [78, 845] {
+            let ranks = crate::combat::spells::family_spells(family).unwrap();
+            assert!(ranks.len() > 1);
+            assert!(ranks.iter().copied().all(is_warrior_next_swing));
+        }
+        assert!(!is_warrior_next_swing(772)); // Rend
+        assert!(!is_warrior_next_swing(6807)); // Druid Maul is not handled here.
+        let target = EntityId(9);
+        let mut warrior = state(1, 2, 1, 400, target);
+        warrior.capabilities.spells.insert(78);
+        warrior.inventory.equipment_slots_authoritative = true;
+        warrior.inventory.equipped_items.insert(15, 12282);
+        warrior
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .shapeshift_form = Some(17);
+        let snapshot = Snapshot::from_state(&warrior);
+        let open = select_action_with_next_swing_guard(&snapshot, target, false).unwrap();
+        assert_eq!(
+            open.command,
+            GameplayCommand::Cast {
+                spell: 78,
+                target: Some(target)
+            }
+        );
+        let blocked = select_action_with_next_swing_guard(&snapshot, target, true);
+        assert_eq!(
+            blocked.as_ref().unwrap().command,
+            GameplayCommand::Attack(target)
+        );
+        let diagnostic = rotation_evidence_with_next_swing_guard(&snapshot, target, &blocked, true);
+        assert!(diagnostic.candidates.iter().any(|row| {
+            row.spell == Some(78)
+                && row.status == "rejected"
+                && row.reason.as_deref() == Some("waiting_for_next_swing_evidence")
+        }));
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub fn view(snap: &Value, group: &str, op: &str) -> Option<Value> {
             "rotation": rotation,
             "pending_action": combat["pending_action"],
             "last_confirmed_result": combat["last_confirmed_result"],
+            "next_swing": combat["next_swing"],
         }),
         ("talents", "status") => json!({
             "class_id": character["class_id"],
@@ -100,6 +101,23 @@ mod tests {
         assert!(result["observed_totems"]["earth"].is_null());
         let legacy = view(&json!({"combat":{}}), "combat", "explain").unwrap();
         assert!(legacy["observed_totems"].is_null());
+    }
+
+    #[test]
+    fn explain_keeps_warrior_next_swing_separate_from_other_casts() {
+        let next_swing = json!({
+            "pending": {"spell": 78, "status": "proxy_accepted_awaiting_swing"},
+            "last_result": null
+        });
+        let snap = json!({"combat": {
+            "next_swing": next_swing,
+            "last_confirmed_result": {"spell": 6673, "status": "server_finished"}
+        }});
+        let result = view(&snap, "combat", "explain").unwrap();
+        assert_eq!(result["next_swing"], next_swing);
+        assert_eq!(result["last_confirmed_result"]["spell"], 6673);
+        let legacy = view(&json!({"combat":{}}), "combat", "explain").unwrap();
+        assert!(legacy["next_swing"].is_null());
     }
 
     #[test]

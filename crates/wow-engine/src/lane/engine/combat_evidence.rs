@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use wow_domain::{ActionId, EntityId, time::Millis};
-use wow_policy::combat::selector::{CombatAction, rotation_evidence};
+use wow_policy::combat::selector::{CombatAction, rotation_evidence_with_next_swing_guard};
 use wow_state::{AuthoritativeState, ProtocolObservation, Snapshot, totems::TotemSlot};
 
 /// Use only confirmed slot events still within their observed duration.
@@ -32,6 +32,56 @@ pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option
 
 const CAST_EVIDENCE_WINDOW: Duration = Duration::from_secs(15);
 
+pub(super) fn within_cast_evidence_window(sent: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(sent) <= CAST_EVIDENCE_WINDOW
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FailureTarget {
+    /// The ordinary diagnostics accept a server failure without a target.
+    UnspecifiedAllowed,
+    /// Queue guards must not rearm on an unscoped failure.
+    RequireRequested,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ObservedCast {
+    Finished,
+    Failed(u8),
+}
+
+/// Match only evidence common to all cast trackers. Each caller owns its
+/// scope and policy for whether an outcome ends a pending action.
+pub(super) fn matching_cast_observation(
+    observation: &ProtocolObservation,
+    expected_caster: Option<EntityId>,
+    expected_spell: u32,
+    requested_target: Option<EntityId>,
+    failure_target: FailureTarget,
+) -> Option<ObservedCast> {
+    match observation {
+        ProtocolObservation::CastFinished { caster, spell }
+            if expected_caster == Some(*caster) && *spell == expected_spell =>
+        {
+            Some(ObservedCast::Finished)
+        }
+        ProtocolObservation::CastFailed {
+            spell,
+            reason,
+            target,
+        } if *spell == expected_spell
+            && match (target, failure_target) {
+                (Some(target), _) => Some(*target) == requested_target,
+                (None, FailureTarget::UnspecifiedAllowed) => true,
+                (None, FailureTarget::RequireRequested) => false,
+            } =>
+        {
+            Some(ObservedCast::Failed(*reason))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CombatEvidence {
     pub rotation: Option<Value>,
@@ -54,8 +104,14 @@ impl CombatEvidence {
         snapshot: &Snapshot,
         target: EntityId,
         decision: &Result<CombatAction, &'static str>,
+        next_swing_blocked: bool,
     ) {
-        let mut value = json!(rotation_evidence(snapshot, target, decision));
+        let mut value = json!(rotation_evidence_with_next_swing_guard(
+            snapshot,
+            target,
+            decision,
+            next_swing_blocked
+        ));
         value["observed_unix_ms"] = json!(Millis::wall_clock_now().0);
         value["state_revision"] = json!(snapshot.state.revision);
         self.rotation = Some(value);
@@ -84,10 +140,10 @@ impl CombatEvidence {
 
     pub fn pending(&self, now: Instant) -> Option<Value> {
         let p = self.pending.as_ref()?;
-        let status = if now.saturating_duration_since(p.sent_at) > CAST_EVIDENCE_WINDOW {
-            "confirmation_not_observed"
-        } else {
+        let status = if within_cast_evidence_window(p.sent_at, now) {
             "queued_to_proxy"
+        } else {
+            "confirmation_not_observed"
         };
         Some(
             json!({"action_id":p.id,"spell":p.spell,"target":p.target,"status":status,"unix_ms":p.sent_unix_ms}),
@@ -103,23 +159,19 @@ impl CombatEvidence {
         let Some(p) = self.pending.as_ref() else {
             return;
         };
-        if now.saturating_duration_since(p.sent_at) > CAST_EVIDENCE_WINDOW {
+        if !within_cast_evidence_window(p.sent_at, now) {
             return;
         }
-        let (status, reason) = match observation {
-            ProtocolObservation::CastFinished { caster, spell }
-                if player == Some(*caster) && *spell == p.spell =>
-            {
-                ("server_finished", None)
-            }
-            ProtocolObservation::CastFailed {
-                spell,
-                reason,
-                target,
-            } if *spell == p.spell && (target.is_none() || *target == p.target) => {
-                ("server_rejected", Some(*reason))
-            }
-            _ => return,
+        let (status, reason) = match matching_cast_observation(
+            observation,
+            player,
+            p.spell,
+            p.target,
+            FailureTarget::UnspecifiedAllowed,
+        ) {
+            Some(ObservedCast::Finished) => ("server_finished", None),
+            Some(ObservedCast::Failed(reason)) => ("server_rejected", Some(reason)),
+            None => return,
         };
         self.last_result = Some(json!({
             "action_id":p.id,"spell":p.spell,"target":p.target,"status":status,
@@ -166,6 +218,45 @@ mod tests {
         assert_eq!(expired["last_confirmed_vacant"], json!(["fire"]));
         state.session.in_world = false;
         assert!(observed_totems(&state, Millis(199)).is_none());
+    }
+
+    #[test]
+    fn shared_cast_matching_preserves_strict_and_lenient_failure_target_policies() {
+        let caster = EntityId(1);
+        let victim = EntityId(2);
+        let failure = |spell, target| ProtocolObservation::CastFailed {
+            spell,
+            reason: 7,
+            target,
+        };
+        let correlate = |observation, policy| {
+            matching_cast_observation(&observation, Some(caster), 78, Some(victim), policy)
+        };
+        for policy in [
+            FailureTarget::RequireRequested,
+            FailureTarget::UnspecifiedAllowed,
+        ] {
+            assert_eq!(
+                correlate(failure(78, Some(victim)), policy),
+                Some(ObservedCast::Failed(7))
+            );
+            assert_eq!(correlate(failure(78, Some(caster)), policy), None);
+            assert_eq!(correlate(failure(284, Some(victim)), policy), None);
+        }
+        assert_eq!(
+            correlate(failure(78, None), FailureTarget::RequireRequested),
+            None
+        );
+        assert_eq!(
+            correlate(failure(78, None), FailureTarget::UnspecifiedAllowed),
+            Some(ObservedCast::Failed(7))
+        );
+        let now = Instant::now();
+        assert!(within_cast_evidence_window(now, now + CAST_EVIDENCE_WINDOW));
+        assert!(!within_cast_evidence_window(
+            now,
+            now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1)
+        ));
     }
 
     #[test]

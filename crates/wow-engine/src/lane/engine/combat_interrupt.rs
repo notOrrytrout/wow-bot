@@ -97,6 +97,7 @@ impl LaneEngine {
                     command,
                     cycle: Duration::ZERO, // existing pending combat cycle is unchanged
                 }),
+                self.warrior_next_swing.blocks_another_queue(),
             );
         }
         Some(self.send_validated_action(action).await)

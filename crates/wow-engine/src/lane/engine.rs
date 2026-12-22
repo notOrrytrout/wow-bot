@@ -52,6 +52,7 @@ mod profession_materials;
 mod talent_progression;
 mod taming;
 mod turn_in_route;
+mod warrior_next_swing;
 use debug_action::PendingDebugAction;
 
 #[derive(Clone, Copy, Debug)]
@@ -839,6 +840,7 @@ pub struct LaneEngine {
     shaman_totems: shaman_totems::TotemDispatch,
     death_knight_openers: death_knight_openers::DeathKnightOpeners,
     rogue_cheap_shot_sent: bool,
+    warrior_next_swing: warrior_next_swing::WarriorNextSwing,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
     attempted_skinning: BTreeSet<EntityId>,
@@ -997,6 +999,7 @@ impl LaneEngine {
             shaman_totems: Default::default(),
             death_knight_openers: Default::default(),
             rogue_cheap_shot_sent: false,
+            warrior_next_swing: Default::default(),
             fishing: Default::default(),
             gather_dispatched_until: None,
             attempted_skinning: BTreeSet::new(),
@@ -1367,6 +1370,7 @@ impl LaneEngine {
                 "rotation":self.combat_evidence.rotation.as_ref(),
                 "pending_action":self.combat_evidence.pending(now),
                 "last_confirmed_result":self.combat_evidence.last_result.as_ref(),
+                "next_swing":self.warrior_next_swing.report(now),
                 "target":self.combat_evidence.target,
                 "form":player.and_then(|e|e.shapeshift_form),
                 "resources":{"power_type":player.and_then(|e|e.power_type),"runes":caps.runes,"combo_points":caps.combo_points},
@@ -1470,6 +1474,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 self.observe_debug_action(&o);
+                self.warrior_next_swing.observe(&o, Instant::now());
                 self.combat_evidence.observe(
                     &o,
                     self.state
@@ -2596,6 +2601,7 @@ impl LaneEngine {
                 }
                 if self.state.ownership != generation || !bot_allowed {
                     self.combat_evidence.clear_pending();
+                    self.warrior_next_swing = Default::default();
                     self.cancel_talent_progression("control_changed");
                     self.gift_trade = Default::default();
                 }
@@ -2670,6 +2676,8 @@ impl LaneEngine {
                     }
                 }
                 self.quest_transport_result(action, accepted);
+                self.warrior_next_swing
+                    .transport_result(action, accepted, Instant::now());
                 self.debug_transport_result(action, accepted);
             }
             LaneMessage::Shutdown => {
@@ -4214,7 +4222,11 @@ impl LaneEngine {
             self.stop_active_movement_for_handoff("battleground combat preempts flag escort")
                 .await;
         }
-        let selected = match wow_policy::combat::selector::select_action(&snapshot, target) {
+        let selected = match wow_policy::combat::selector::select_action_with_next_swing_guard(
+            &snapshot,
+            target,
+            self.warrior_next_swing.blocks_another_queue(),
+        ) {
             Ok(selected) => selected,
             Err(reason) => {
                 self.waiting(format!(
@@ -10649,17 +10661,19 @@ impl LaneEngine {
                 Self::can_interact_here(&snapshot, &command)
                     && crate::action::spatial::facing_requirement(&snapshot, &command).is_none()
             };
-        let decision = wow_policy::combat::selector::select_action_with_openers(
+        let next_swing_blocked = self.warrior_next_swing.blocks_another_queue();
+        let decision = wow_policy::combat::selector::select_action_with_combat_history(
             &snapshot,
             target,
             allow_rogue_opener,
+            next_swing_blocked,
             |disease| {
                 allow_quest_combat_tactics && self.death_knight_openers.permits(target, disease)
             },
         );
         if self.diagnostics.is_some() {
             self.combat_evidence
-                .record_selection(&snapshot, target, &decision);
+                .record_selection(&snapshot, target, &decision, next_swing_blocked);
         }
         let selected = match decision {
             Ok(selected) => selected,
@@ -12059,6 +12073,37 @@ impl LaneEngine {
     }
 
     async fn send_validated_action(&mut self, action: SendableAction) -> bool {
+        let state = &self.state.authoritative;
+        let next_swing_cast = match action.command() {
+            GameplayCommand::Cast {
+                spell,
+                target: Some(target),
+            } if state.capabilities.class_id == Some(1)
+                && wow_policy::combat::selector::is_warrior_next_swing(*spell) =>
+            {
+                state.session.character_guid.map(|id| {
+                    let player = EntityId(id);
+                    let in_combat = state
+                        .entities
+                        .0
+                        .get(&player)
+                        .and_then(wow_state::entities::EntityState::in_combat)
+                        == Some(true);
+                    (player, *spell, *target, in_combat)
+                })
+            }
+            _ => None,
+        };
+        let operator_cast = action.origin() == PlanOrigin::Operator;
+        // A deferred/replayed action can reach the sender without being
+        // selected against the latest history. Guard the actual send too.
+        if next_swing_cast.is_some()
+            && !operator_cast
+            && self.warrior_next_swing.blocks_another_queue()
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         let overpower_sent_at = if matches!(
             action.command(),
             GameplayCommand::Cast {
@@ -12129,7 +12174,9 @@ impl LaneEngine {
             .diagnostics
             .is_some()
             .then(|| match action.command() {
-                GameplayCommand::Cast { spell, target } => Some((*spell, *target)),
+                GameplayCommand::Cast { spell, target } if next_swing_cast.is_none() => {
+                    Some((*spell, *target))
+                }
                 _ => None,
             })
             .flatten();
@@ -12137,6 +12184,11 @@ impl LaneEngine {
             && matches!(action.command(), GameplayCommand::Cast { spell, .. }
                 if *spell == wow_policy::combat::selector::ROGUE_CHEAP_SHOT);
         let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        if sent && let Some((player, spell, target, in_combat)) = next_swing_cast {
+            let now = Instant::now();
+            self.warrior_next_swing
+                .record(action_id, player, spell, target, in_combat, now);
+        }
         if sent && rogue_cheap_shot {
             // A queued opener is not a confirmed cast. Do not repeat it on
             // the same stealth application while waiting for server evidence.
@@ -12361,6 +12413,7 @@ impl LaneEngine {
         self.shaman_totems = Default::default();
         self.death_knight_openers = Default::default();
         self.rogue_cheap_shot_sent = false;
+        self.warrior_next_swing = Default::default();
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();
@@ -17193,6 +17246,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maintenance_dispatches_hunter_pet_recovery_only_in_a_safe_window() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut proxy) = combat_engine();
+        let player = EntityId(1);
+        let enemy = EntityId(9);
+        let pet = EntityId(10);
+        {
+            let state = &mut engine.state.authoritative;
+            state.capabilities.class_id = Some(3);
+            state.capabilities.spells.extend([883, 982]);
+            state.auras.by_entity.entry(player).or_default();
+            let caster = state.entities.0.get_mut(&player).unwrap();
+            caster.health = Some((1000, 1000));
+            caster.power_type = Some(0);
+            caster.power = Some((1000, 1000));
+            caster.base_mana = Some(1000);
+            caster.power_cost_modifiers = Some([0; 7]);
+            caster.power_cost_multipliers = Some([0.; 7]);
+            caster.shapeshift_form = Some(0);
+            caster.unit_flags = Some(0);
+            caster.mount_display_id = Some(0);
+            state.pet.control_known = true;
+        }
+        assert_eq!(engine.tick_maintenance().await, None);
+        assert!(proxy.try_recv().is_err(), "hostile unit nearby");
+        engine.state.authoritative.entities.0.remove(&enemy);
+        assert_eq!(engine.tick_maintenance().await, Some(true));
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("typed Call Pet") else {
+            panic!("expected maintenance cast");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::MaintainBuff {
+                spell: 883,
+                target: player
+            }
+        );
+        assert_eq!(engine.tick_maintenance().await, None);
+        assert!(proxy.try_recv().is_err(), "respect bounded retry");
+
+        {
+            let state = &mut engine.state.authoritative;
+            state.pet.guid = Some(pet);
+            state.entities.0.insert(
+                pet,
+                EntityState {
+                    id: pet,
+                    kind: EntityKind::Unit,
+                    summoned_by: Some(player),
+                    position: state.position.player,
+                    health: Some((0, 100)),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(engine.tick_maintenance().await, Some(true));
+        let WorkerToProxy::Action(action) = proxy.try_recv().expect("typed Revive Pet") else {
+            panic!("expected maintenance cast");
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::MaintainBuff {
+                spell: 982,
+                target: player
+            }
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&pet)
+            .unwrap()
+            .health = Some((100, 100));
+        assert!(
+            engine
+                .propose_command(
+                    GameplayCommand::MaintainBuff {
+                        spell: 982,
+                        target: player
+                    },
+                    false
+                )
+                .await
+        );
+        assert_eq!(
+            engine.last_dispatch,
+            DispatchOutcome::Rejected,
+            "late validation rejects the previously selected action after the pet becomes alive"
+        );
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn pet_follow_requires_observed_escape_progress_and_does_not_interrupt_owner_defense() {
         use wow_state::entities::{EntityKind, EntityState};
         let (mut engine, mut proxy) = combat_engine();
@@ -19978,6 +20125,90 @@ mod tests {
         };
         assert_eq!(defense.command(), &GameplayCommand::Attack(target));
         assert_eq!(defense.origin(), PlanOrigin::Recovery);
+    }
+
+    #[tokio::test]
+    async fn warrior_next_swing_does_not_requeue_until_same_rank_is_observed() {
+        let player = EntityId(1);
+        let target = EntityId(9);
+        let (mut engine, mut output) = voluntary_pull_fixture();
+        let state = &mut engine.state.authoritative;
+        state.entities.0.remove(&EntityId(10));
+        state.capabilities.specialization_tree = Some(0);
+        state.capabilities.spells.extend([78, 284]);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 12282);
+        let actor = state.entities.0.get_mut(&player).unwrap();
+        actor.power_type = Some(1);
+        actor.power = Some((400, 1000));
+        actor.power_cost_modifiers = Some([0; 7]);
+        actor.power_cost_multipliers = Some([0.; 7]);
+        actor.unit_flags = Some(0x0008_0000);
+        actor.mount_display_id = Some(0);
+        actor.shapeshift_form = Some(17);
+        let victim = state.entities.0.get_mut(&target).unwrap();
+        victim.target = Some(player);
+        victim.unit_flags = Some(0x0008_0000);
+
+        let command = GameplayCommand::Cast {
+            spell: 284,
+            target: Some(target),
+        };
+        assert!(engine.dispatch_combat_target(target, false).await);
+        let WorkerToProxy::Action(queued) = output.try_recv().expect("initial rank queued") else {
+            panic!("expected typed action");
+        };
+        assert_eq!(queued.command(), &command);
+        assert!(engine.warrior_next_swing.blocks_another_queue());
+
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: queued.id(),
+                    accepted: true
+                })
+                .await
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CastFinished {
+                        caster: player,
+                        spell: 78
+                    }
+                ))
+                .await
+        );
+        assert!(engine.warrior_next_swing.blocks_another_queue());
+        assert!(engine.propose_command(command.clone(), false).await);
+        assert!(
+            output.try_recv().is_err(),
+            "a direct policy send cannot bypass the queue"
+        );
+
+        assert!(engine.dispatch_combat_target(target, false).await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Attack(target))
+        );
+        assert!(engine.warrior_next_swing.blocks_another_queue());
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CastFinished {
+                        caster: player,
+                        spell: 284
+                    }
+                ))
+                .await
+        );
+        assert!(!engine.warrior_next_swing.blocks_another_queue());
+        assert!(engine.dispatch_combat_target(target, false).await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &command)
+        );
     }
 
     #[tokio::test]

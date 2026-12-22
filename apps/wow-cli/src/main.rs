@@ -19,6 +19,7 @@ mod capture_benchmark;
 mod capture_report;
 mod combat_diagnostics;
 mod connection;
+mod development;
 mod diagnosis;
 mod events;
 mod live_action;
@@ -82,6 +83,7 @@ const GROUPS: &[(&str, &str)] = &[
         "status build available next explain history validate",
     ),
     ("training", "missing affordable history"),
+    ("development", "coverage missing classes regressions"),
     (
         "survival",
         "status threats explain escape-routes flee recovery pet decisions",
@@ -114,6 +116,9 @@ fn cli() -> Command {
         if *group == "log" {
             cmd = cmd.about("Control a real-client packet and movement capture");
         }
+        if *group == "development" {
+            cmd = cmd.about("Query the compiled gameplay development inventory offline");
+        }
         for op in ops.split_whitespace() {
             if (*group, op) == ("benchmark", "capture") {
                 cmd = cmd.subcommand(capture_benchmark::command());
@@ -121,6 +126,10 @@ fn cli() -> Command {
             }
             if (*group, op) == ("debug", "report") {
                 cmd = cmd.subcommand(capture_report::command());
+                continue;
+            }
+            if *group == "development" {
+                cmd = cmd.subcommand(Command::new(op).about(development::description(op)));
                 continue;
             }
             let mut subcommand = Command::new(op).arg(Arg::new("selector"));
@@ -641,6 +650,13 @@ fn execute(m: &ArgMatches) -> Result<()> {
         return service_files::run(g);
     }
     let (op, args) = g.subcommand().unwrap_or(("", g));
+    if group == "development" {
+        anyhow::ensure!(
+            !m.get_flag("execute") && !m.get_flag("dry-run") && !m.get_flag("follow"),
+            "invalid_arguments"
+        );
+        return emit(m, &development::view(op)?);
+    }
     let preview_chat = if group == "chat" {
         use wow_policy::chat_commands::{self, LocalCommand, bot::BotCommand};
         anyhow::ensure!(

@@ -1,5 +1,5 @@
 use wow_domain::EntityId;
-use wow_state::Snapshot;
+use wow_state::{Snapshot, inventory::VendorOffer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VendorTrashCandidate {
@@ -77,6 +77,20 @@ fn safe_item_sales(state: &Snapshot, unusable_gear_class: Option<u8>) -> Vec<Ven
     candidates
 }
 
+/// Check a single ordinary copper-priced lot against a caller's budget.
+/// Item suitability, purchase authority, and extra spending caps remain
+/// the caller’s responsibility.
+pub(crate) fn standard_lot_affordable(offer: &VendorOffer, budget_copper: u64) -> bool {
+    offer.extended_cost == 0
+        && offer.buy_count > 0
+        && offer.stock.is_none_or(|stock| stock >= offer.buy_count)
+        && u64::from(offer.price_copper) <= budget_copper
+}
+
+pub(crate) fn copper_after_maintenance_reserve(money_copper: u64) -> u64 {
+    money_copper.saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
+}
+
 pub fn vendor_interaction_valid(state: &Snapshot, vendor: EntityId) -> bool {
     state.state.inventory.vendor == Some(vendor)
         && state
@@ -94,6 +108,46 @@ mod tests {
         AuthoritativeState,
         inventory::{InventoryItemInstance, ItemTemplateMetadata},
     };
+
+    #[test]
+    fn standard_lot_checks_stock_currency_and_budget_independently() {
+        let lot = VendorOffer {
+            slot: 1,
+            item: 2,
+            price_copper: 40,
+            buy_count: 5,
+            stock: Some(5),
+            extended_cost: 0,
+        };
+        assert!(standard_lot_affordable(&lot, 40));
+        assert!(standard_lot_affordable(
+            &VendorOffer {
+                stock: None,
+                ..lot.clone()
+            },
+            40
+        ));
+        assert!(!standard_lot_affordable(&lot, 39));
+        for changed in [
+            VendorOffer {
+                stock: Some(4),
+                ..lot.clone()
+            },
+            VendorOffer {
+                buy_count: 0,
+                ..lot.clone()
+            },
+            VendorOffer {
+                extended_cost: 1,
+                ..lot.clone()
+            },
+        ] {
+            assert!(!standard_lot_affordable(&changed, u64::MAX));
+        }
+        let reserve = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        assert_eq!(copper_after_maintenance_reserve(reserve - 1), 0);
+        assert_eq!(copper_after_maintenance_reserve(reserve + 40), 40);
+    }
 
     #[test]
     fn gray_sales_do_not_use_stale_inventory_or_non_backpack_items() {

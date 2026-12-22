@@ -7,6 +7,8 @@ use std::{
 use wow_domain::{EntityId, WorldPosition, percentage::whole_percent, time::Millis};
 use wow_state::{Snapshot, group::GroupLifecycle};
 
+use crate::economy::vendor::{copper_after_maintenance_reserve, standard_lot_affordable};
+
 #[derive(Clone, Debug, Deserialize)]
 struct Catalog {
     policies: Vec<BuffFamilyPolicy>,
@@ -367,7 +369,7 @@ pub fn decide_next_with_nearby_services(
     {
         return decision;
     }
-    if let Some(pet_decision) = hunter_pet_care(snapshot, class_id, player, retry_after, now) {
+    if let Some(pet_decision) = hunter_pet_care(snapshot, player, retry_after, now) {
         return pet_decision;
     }
     if let Some(pet_decision) = death_knight_pet_care(snapshot, class_id, player, retry_after, now)
@@ -507,6 +509,7 @@ fn class_training(
     {
         return None;
     }
+    let money = class_training_authoritative_money(snapshot)?;
     let player_level = class_training_player_level(snapshot)?;
     let mut offers = snapshot
         .state
@@ -515,9 +518,7 @@ fn class_training(
         .iter()
         .filter(|offer| {
             class_training_offer_is_eligible(snapshot, offer, player_level)
-                && u64::from(offer.cost_copper)
-                    .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-                    <= snapshot.state.inventory.money
+                && class_training_required_budget(offer) <= money
                 && !retry_after
                     .get(&(offer.spell, trainer))
                     .is_some_and(|deadline| *deadline > now)
@@ -552,8 +553,19 @@ pub fn class_training_has_eligible_offer(snapshot: &Snapshot) -> bool {
 }
 
 pub fn class_training_has_affordable_offer(snapshot: &Snapshot) -> bool {
-    class_training_minimum_budget(snapshot)
-        .is_some_and(|budget| budget <= snapshot.state.inventory.money)
+    class_training_authoritative_money(snapshot)
+        .zip(class_training_minimum_budget(snapshot))
+        .is_some_and(|(money, budget)| money >= budget)
+}
+
+fn class_training_authoritative_money(snapshot: &Snapshot) -> Option<u64> {
+    let state = &snapshot.state;
+    (state.session.in_world && !state.desync.suspect && state.inventory.money_authoritative)
+        .then_some(state.inventory.money)
+}
+
+fn class_training_required_budget(offer: &wow_state::trainer::TrainerSpellOffer) -> u64 {
+    u64::from(offer.cost_copper) + wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER
 }
 
 /// Cheapest currently learnable class spell, including the existing cash reserve.
@@ -568,10 +580,7 @@ pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
         .offers
         .iter()
         .filter(|offer| class_training_offer_is_eligible(snapshot, offer, player_level))
-        .map(|offer| {
-            u64::from(offer.cost_copper)
-                .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-        })
+        .map(class_training_required_budget)
         .min()
 }
 
@@ -627,10 +636,7 @@ pub fn class_training_report(
     let mut report = ClassTrainingReport {
         status: ClassTrainingStatus::TrainerUnknown,
         trainer: None,
-        money_copper: (state.session.in_world
-            && !state.desync.suspect
-            && state.inventory.money_authoritative)
-            .then_some(state.inventory.money),
+        money_copper: class_training_authoritative_money(snapshot),
         offers: None,
     };
     let Some(trainer) = nearby_trainer.filter(|id| {
@@ -687,11 +693,7 @@ pub fn class_training_report(
             let affordable_with_reserve = (status == ClassTrainingOfferStatus::Eligible)
                 .then_some(report.money_copper)
                 .flatten()
-                .map(|money| {
-                    u64::from(offer.cost_copper)
-                        .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-                        <= money
-                });
+                .map(|money| money >= class_training_required_budget(offer));
             ClassTrainingOfferReport {
                 spell: offer.spell,
                 status,
@@ -1174,11 +1176,7 @@ fn rogue_poison_restock(
         .and_then(|player| player.level)
         .unwrap_or(0);
     let class_id = u32::from(snapshot.state.capabilities.class_id.unwrap_or_default());
-    let spendable = snapshot
-        .state
-        .inventory
-        .money
-        .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER);
+    let spendable = copper_after_maintenance_reserve(snapshot.state.inventory.money);
     let mut needed = [("instant poison", main_count), ("deadly poison", off_count)];
     needed.sort_by_key(|(_, count)| *count);
     for (family, count) in needed {
@@ -1188,9 +1186,7 @@ fn rogue_poison_restock(
         let candidate = inventory
             .offers
             .iter()
-            .filter(|offer| offer.extended_cost == 0 && offer.buy_count > 0)
-            .filter(|offer| offer.stock.is_none_or(|stock| stock >= offer.buy_count))
-            .filter(|offer| u64::from(offer.price_copper) <= spendable)
+            .filter(|offer| standard_lot_affordable(offer, spendable))
             .filter(|_| {
                 !retry_after
                     .get(&(u32::MAX, vendor))
@@ -1325,9 +1321,7 @@ fn spell_reagent_restock(
     {
         return None;
     }
-    let spendable = inventory
-        .money
-        .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER);
+    let spendable = copper_after_maintenance_reserve(inventory.money);
     let offer = low_reagents
         .iter()
         .flat_map(|(item, _, _, _)| {
@@ -1337,9 +1331,7 @@ fn spell_reagent_restock(
                 .filter(move |offer| offer.item == *item)
         })
         .filter(|offer| inventory.item_metadata.contains_key(&offer.item))
-        .filter(|offer| offer.extended_cost == 0 && offer.buy_count > 0)
-        .filter(|offer| offer.stock.is_none_or(|stock| stock >= offer.buy_count))
-        .filter(|offer| u64::from(offer.price_copper) <= spendable)
+        .filter(|offer| standard_lot_affordable(offer, spendable))
         .min_by_key(|offer| (offer.price_copper, offer.slot))?;
     Some(MaintenanceDecision::RecoveryVendorBuy {
         vendor,
@@ -1451,15 +1443,11 @@ fn ranged_ammo_maintenance(
                 .get(&(u32::MAX, vendor))
                 .is_some_and(|deadline| *deadline > now)
             {
-                let spendable = inventory
-                    .money
-                    .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER);
+                let spendable = copper_after_maintenance_reserve(inventory.money);
                 if let Some(offer) = offers
                     .offers
                     .iter()
-                    .filter(|offer| offer.extended_cost == 0 && offer.buy_count > 0)
-                    .filter(|offer| offer.stock.is_none_or(|stock| stock >= offer.buy_count))
-                    .filter(|offer| u64::from(offer.price_copper) <= spendable)
+                    .filter(|offer| standard_lot_affordable(offer, spendable))
                     .filter(|offer| compatible(offer.item))
                     .min_by_key(|offer| (offer.price_copper, offer.slot))
                 {
@@ -1749,9 +1737,7 @@ fn recovery_supply_restock(
     }) {
         return Some(MaintenanceDecision::QueryItem { item: offer.item });
     }
-    let spendable = inventory
-        .money
-        .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER);
+    let spendable = copper_after_maintenance_reserve(inventory.money);
     let level = snapshot
         .state
         .entities
@@ -1773,9 +1759,7 @@ fn recovery_supply_restock(
         let candidate = offer_list
             .offers
             .iter()
-            .filter(|offer| offer.extended_cost == 0 && offer.buy_count > 0)
-            .filter(|offer| offer.stock.is_none_or(|stock| stock >= offer.buy_count))
-            .filter(|offer| u64::from(offer.price_copper) <= spendable)
+            .filter(|offer| standard_lot_affordable(offer, spendable))
             .filter_map(|offer| {
                 let metadata = inventory.item_metadata.get(&offer.item)?;
                 (matches_recovery_kind(kind, recovery_kinds(metadata))
@@ -1866,8 +1850,7 @@ fn equipment_decision(
 
     if crate::gear::unarmed_warrior(&snapshot.state)
         && inv.instances.values().any(|i| {
-            i.count > 0
-                && i.backpack_slot >= 23
+            crate::gear::backpack_equip_candidate(inv, i)
                 && retry
                     .get(&(i.item, player))
                     .is_some_and(|until| *until > now)
@@ -1907,10 +1890,7 @@ pub fn empty_bag_slot_upgrade(
     }) && let Some(candidate) = inventory
         .instances
         .values()
-        .filter(|instance| {
-            crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
-                && instance.count > 0
-        })
+        .filter(|instance| crate::gear::backpack_equip_candidate(inventory, instance))
         .filter_map(|instance| {
             let metadata = inventory.item_metadata.get(&instance.item)?;
             (crate::gear::container_can_equip(metadata, class, level.min(255) as u8)
@@ -1950,12 +1930,17 @@ fn gear_upgrade(
     for instance in inventory
         .instances
         .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
+        .filter(|instance| crate::gear::backpack_equip_candidate(inventory, instance))
     {
         let Some(metadata) = inventory.item_metadata.get(&instance.item) else {
             continue;
         };
-        let Some((slot, delta)) = best_gear_destination(snapshot, player, metadata, 0.01) else {
+        let Some((slot, delta)) = best_gear_destination(
+            snapshot,
+            player,
+            metadata,
+            crate::gear::OWNED_UPGRADE_MINIMUM_FRACTION,
+        ) else {
             continue;
         };
         if retry_after
@@ -2045,9 +2030,7 @@ pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option
 
 /// Keep vendor gear spending within the legacy percentage cap and lane reserve.
 pub fn vendor_gear_purchase_budget(money_copper: u64) -> u64 {
-    money_copper
-        .saturating_sub(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-        .min(money_copper / 4)
+    copper_after_maintenance_reserve(money_copper).min(money_copper / 4)
 }
 
 fn best_gear_destination(
@@ -2093,11 +2076,11 @@ fn gear_vendor_upgrade(
     let Some(offers) = offers else {
         return Some(MaintenanceDecision::GearVendorList { vendor });
     };
+    let affordable_gear_lot = |offer: &wow_state::inventory::VendorOffer| {
+        offer.buy_count == 1 && standard_lot_affordable(offer, budget)
+    };
     if let Some(offer) = offers.offers.iter().find(|offer| {
-        offer.extended_cost == 0
-            && offer.buy_count == 1
-            && offer.stock.is_none_or(|stock| stock >= offer.buy_count)
-            && u64::from(offer.price_copper) <= budget
+        affordable_gear_lot(offer)
             && !inventory.item_metadata.contains_key(&offer.item)
             && !retry_after
                 .get(&(offer.item, EntityId(0)))
@@ -2115,12 +2098,7 @@ fn gear_vendor_upgrade(
     offers
         .offers
         .iter()
-        .filter(|offer| {
-            offer.extended_cost == 0
-                && offer.buy_count == 1
-                && offer.stock.is_none_or(|stock| stock >= offer.buy_count)
-                && u64::from(offer.price_copper) <= budget
-        })
+        .filter(|offer| affordable_gear_lot(offer))
         .filter_map(|offer| {
             let (destination_slot, score_delta) =
                 vendor_gear_upgrade_destination(snapshot, offer.item)?;
@@ -2142,51 +2120,79 @@ fn gear_vendor_upgrade(
         .map(|(_, _, item, slot, _)| MaintenanceDecision::GearVendorBuy { vendor, item, slot })
 }
 
-/// Restore a hunter's confirmed missing or dead pet before ordinary buffs.
-/// Unknown control state and an unobserved pet entity remain fail-closed.
+const HUNTER_CALL_PET: u32 = 883;
+const HUNTER_REVIVE_PET: u32 = 982;
+
+pub fn is_hunter_pet_recovery_spell(spell: u32) -> bool {
+    matches!(spell, HUNTER_CALL_PET | HUNTER_REVIVE_PET)
+}
+
+/// Reuse the same decision for planning and dispatch: only restore a known
+/// missing pet or a visibly dead controlled Unit in a safe stationary window.
+pub fn ready_hunter_pet_recovery(
+    snapshot: &Snapshot,
+    player: EntityId,
+    now_ms: u64,
+) -> Option<u32> {
+    let state = &snapshot.state;
+    if state.capabilities.class_id != Some(3)
+        || state.desync.suspect
+        || !state.pet.control_known
+        || !state.auras.by_entity.contains_key(&player)
+        || !companion_recovery_window_is_safe(snapshot, player)
+    {
+        return None;
+    }
+    let spell = match state.pet.guid {
+        None => HUNTER_CALL_PET,
+        Some(pet) => {
+            let entity = crate::combat::pets::observed_controlled_pet(snapshot, player, pet)?;
+            if !entity
+                .health
+                .is_some_and(|(current, max)| current == 0 && max > 0)
+                || !entity.position.is_some_and(|position| {
+                    position.point.is_finite()
+                        && Some(position.map) == state.position.player.map(|owner| owner.map)
+                })
+            {
+                return None;
+            }
+            HUNTER_REVIVE_PET
+        }
+    };
+    crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(player), now_ms).ok()?;
+    Some(spell)
+}
+
 fn hunter_pet_care(
     snapshot: &Snapshot,
-    class_id: u8,
     player: EntityId,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
     now: Instant,
 ) -> Option<MaintenanceDecision> {
-    if class_id != 3 || !snapshot.state.pet.control_known {
-        return None;
-    }
-    let (spell, family) = match snapshot.state.pet.guid {
-        None => (883, "call_pet"),
-        Some(pet) => {
-            let entity = snapshot.state.entities.0.get(&pet)?;
-            if !entity.is_dead() {
-                return None;
-            }
-            (982, "revive_pet")
-        }
-    };
+    let spell = ready_hunter_pet_recovery(snapshot, player, Millis::wall_clock_now().0)?;
     if retry_after
         .get(&(spell, player))
         .is_some_and(|deadline| *deadline > now)
     {
         return None;
     }
-    crate::combat::readiness::check_spell_readiness(
-        snapshot,
-        spell,
-        Some(player),
-        Millis::wall_clock_now().0,
-    )
-    .ok()?;
     Some(MaintenanceDecision::Cast {
-        family: family.into(),
+        family: if spell == HUNTER_CALL_PET {
+            "call_pet"
+        } else {
+            "revive_pet"
+        }
+        .into(),
         spell,
         target: player,
     })
 }
 
-/// Confirm a safe stationary window and missing (or visibly dead) demon.
-/// A pet GUID without a visible unit is not proof of death or absence.
-pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId) -> bool {
+/// Confirm the stationary, threat-free window shared by companion recovery.
+/// Independent observed ownership can contradict the control bar; an empty
+/// bar must not cause us to replace an already observed living companion.
+fn companion_recovery_window_is_safe(snapshot: &Snapshot, player: EntityId) -> bool {
     use wow_state::entities::EntityKind;
 
     let state = &snapshot.state;
@@ -2198,8 +2204,6 @@ pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId)
     };
     state.session.in_world
         && state.session.character_guid == Some(player.0)
-        && state.capabilities.class_id == Some(9)
-        && state.pet.has_active_pet(&state.entities) == Some(false)
         && crate::safety::player_can_do_stationary_work(snapshot)
         && caster.health.is_some_and(|(health, _)| health > 0)
         && caster.in_combat() == Some(false)
@@ -2212,7 +2216,6 @@ pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId)
             if entity.is_dead() {
                 return false;
             }
-            // Independent observed ownership can contradict an empty pet bar.
             if entity.kind == EntityKind::Unit && entity.summoned_by == Some(player) {
                 return true;
             }
@@ -2222,6 +2225,15 @@ pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId)
                     enemy.map == position.map && enemy.point.distance(position.point) <= 18.0
                 })
         })
+}
+
+/// Confirm a safe stationary window and missing (or visibly dead) demon.
+/// A pet GUID without a visible unit is not proof of death or absence.
+pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId) -> bool {
+    let state = &snapshot.state;
+    state.capabilities.class_id == Some(9)
+        && state.pet.has_active_pet(&state.entities) == Some(false)
+        && companion_recovery_window_is_safe(snapshot, player)
 }
 
 pub fn select_confirmed_warlock_summon(
@@ -3846,6 +3858,28 @@ mod tests {
         };
         assert_eq!(
             decide(&state, &BTreeMap::new()),
+            MaintenanceDecision::Satisfied,
+            "a retained amount is not authority to spend"
+        );
+        assert!(!class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        state.inventory.money_authoritative = true;
+        state.desync.suspect = true;
+        assert_eq!(
+            decide(&state, &BTreeMap::new()),
+            MaintenanceDecision::Satisfied,
+            "suspect observations cannot authorize a purchase"
+        );
+        assert!(!class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        state.desync.suspect = false;
+        assert!(class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            decide(&state, &BTreeMap::new()),
             MaintenanceDecision::TrainerBuy {
                 trainer,
                 spell: 200,
@@ -3865,6 +3899,15 @@ mod tests {
         assert_eq!(
             decide(&state, &BTreeMap::new()),
             MaintenanceDecision::Satisfied
+        );
+        state.inventory.money = 2_000;
+        assert_eq!(
+            decide(&state, &BTreeMap::new()),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 100,
+            },
+            "an exact remaining reserve is allowed"
         );
         state.inventory.money = 50_000;
         state.trainer.trainer_type = Some(2);
@@ -3947,8 +3990,15 @@ mod tests {
         state.session.in_world = true;
         state.session.character_guid = Some(7);
         state.capabilities.class_id = Some(3);
-        state.capabilities.spells.extend([883, 982]);
+        state
+            .capabilities
+            .spells
+            .extend([HUNTER_CALL_PET, HUNTER_REVIVE_PET]);
         authoritative_caster(&mut state, EntityId(7));
+        let caster = state.entities.0.get_mut(&EntityId(7)).unwrap();
+        caster.unit_flags = Some(0);
+        caster.mount_display_id = Some(0);
+        state.position.player = Some(WorldPosition::default());
         state.auras.by_entity.entry(EntityId(7)).or_default();
         state.pet.control_known = true;
         state
@@ -3989,7 +4039,6 @@ mod tests {
         assert!(
             hunter_pet_care(
                 &Snapshot::from_state(&state),
-                3,
                 EntityId(7),
                 &BTreeMap::new(),
                 Instant::now()
@@ -4001,7 +4050,6 @@ mod tests {
         assert!(
             hunter_pet_care(
                 &Snapshot::from_state(&state),
-                3,
                 EntityId(7),
                 &BTreeMap::new(),
                 Instant::now()
@@ -4017,7 +4065,6 @@ mod tests {
         assert!(matches!(
             hunter_pet_care(
                 &Snapshot::from_state(&state),
-                3,
                 EntityId(7),
                 &BTreeMap::new(),
                 now
@@ -4026,6 +4073,8 @@ mod tests {
         ));
         let mut dead = EntityState {
             id: EntityId(9),
+            kind: wow_state::entities::EntityKind::Unit,
+            position: state.position.player,
             health: Some((0, 100)),
             ..Default::default()
         };
@@ -4035,7 +4084,6 @@ mod tests {
         assert!(matches!(
             hunter_pet_care(
                 &Snapshot::from_state(&state),
-                3,
                 EntityId(7),
                 &BTreeMap::new(),
                 now
@@ -4046,13 +4094,73 @@ mod tests {
         assert!(
             hunter_pet_care(
                 &Snapshot::from_state(&state),
-                3,
                 EntityId(7),
                 &BTreeMap::new(),
                 now
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn hunter_pet_recovery_waits_for_safety_and_rejects_contradictory_corpse_evidence() {
+        use wow_state::entities::EntityKind;
+
+        let player = EntityId(7);
+        let pet = EntityId(9);
+        let mut state = hunter_state();
+        let select = |state: &AuthoritativeState| {
+            ready_hunter_pet_recovery(&Snapshot::from_state(state), player, 0)
+        };
+        assert_eq!(select(&state), Some(HUNTER_CALL_PET));
+        let ready = state.clone();
+        state.position.moving = true;
+        assert_eq!(select(&state), None);
+        state = ready.clone();
+        state.transport.attached = Some(true);
+        assert_eq!(select(&state), None);
+        state = ready.clone();
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
+        assert_eq!(select(&state), None);
+        state = ready.clone();
+        state.entities.0.get_mut(&player).unwrap().unit_flags = None;
+        assert_eq!(select(&state), None);
+        state = ready;
+        state.entities.0.insert(
+            pet,
+            EntityState {
+                id: pet,
+                kind: EntityKind::Unit,
+                summoned_by: Some(player),
+                position: state.position.player,
+                health: Some((1, 100)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            select(&state),
+            None,
+            "an observed living owned unit contradicts an empty bar"
+        );
+        state.pet.guid = Some(pet);
+        let corpse = state.entities.0.get_mut(&pet).unwrap();
+        corpse.health = Some((0, 100));
+        assert_eq!(select(&state), Some(HUNTER_REVIVE_PET));
+        let ready = state.clone();
+        state.entities.0.get_mut(&pet).unwrap().summoned_by = Some(EntityId(55));
+        assert_eq!(select(&state), None);
+        state = ready.clone();
+        state.entities.0.get_mut(&pet).unwrap().kind = EntityKind::Player;
+        assert_eq!(select(&state), None);
+        state = ready.clone();
+        state.entities.0.get_mut(&pet).unwrap().health = Some((0, 0));
+        assert_eq!(select(&state), None);
+        state = ready;
+        state.entities.0.get_mut(&pet).unwrap().position = Some(WorldPosition {
+            map: 1,
+            ..Default::default()
+        });
+        assert_eq!(select(&state), None);
     }
 
     #[test]
@@ -4246,6 +4354,7 @@ mod tests {
     #[test]
     fn gear_maintenance_selects_a_scored_bag_upgrade() {
         let mut state = hunter_state();
+        state.inventory.instances_authoritative = true;
         state.inventory.equipment_slots_authoritative = true;
         state.inventory.instances.insert(
             EntityId(44),
@@ -4305,6 +4414,59 @@ mod tests {
                 player: EntityId(7)
             })
         );
+    }
+
+    #[test]
+    fn equipment_maintenance_does_not_reselect_a_confirmed_equipped_instance() {
+        let (mut state, _, _) = gear_vendor_state();
+        let now = Instant::now();
+        let player = EntityId(7);
+        let ring = EntityId(44);
+        let spare = EntityId(45);
+        state.inventory.item_metadata.insert(
+            100,
+            ItemTemplateMetadata {
+                item_class: 4,
+                inventory_type: 11,
+                item_level: 20,
+                quality: 2,
+                ..Default::default()
+            },
+        );
+        let row = |guid, backpack_slot| InventoryItemInstance {
+            item: 100,
+            guid,
+            backpack_slot,
+            count: 1,
+        };
+        state.inventory.instances.insert(ring, row(ring, 23));
+        let pick = |state: &AuthoritativeState| {
+            gear_upgrade(&Snapshot::from_state(state), player, &BTreeMap::new(), now)
+        };
+        assert!(matches!(pick(&state), Some(MaintenanceDecision::EquipItem {
+            item_guid, destination_slot: 10, ..
+        }) if item_guid == ring));
+
+        // Equipment confirmation can precede the backpack update. The stale
+        // row would otherwise look like an upgrade for the empty other slot.
+        state.inventory.equipped_items.insert(10, 100);
+        state.inventory.equipped_item_instances.insert(
+            10,
+            wow_state::inventory::EquippedItemInstance {
+                item: 100,
+                guid: ring,
+                ..Default::default()
+            },
+        );
+        assert!(pick(&state).is_none());
+        assert!(pick(&state).is_none());
+
+        state.inventory.instances.insert(spare, row(spare, 24));
+        assert!(matches!(pick(&state), Some(MaintenanceDecision::EquipItem {
+            item_guid, destination_slot: 11, ..
+        }) if item_guid == spare));
+        state.inventory.instances_authoritative = false;
+        assert!(pick(&state).is_none());
     }
 
     #[test]

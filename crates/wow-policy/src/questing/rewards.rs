@@ -17,15 +17,7 @@ pub fn missing_score_metadata(snapshot: &Snapshot, reward_items: &[u32]) -> Vec<
             missing.push(item);
             continue;
         };
-        let slots = crate::gear::destination_slots(metadata);
-        let dependency = if metadata.inventory_type == 17 {
-            Some(16) // A two-hander displaces the current offhand.
-        } else if slots.contains(&16) {
-            Some(15) // The offhand must be compatible with the main hand.
-        } else {
-            None
-        };
-        for slot in slots.iter().copied().chain(dependency) {
+        for slot in crate::gear::equipment_comparison_slots(&snapshot.state, metadata) {
             if let Some(equipped) = inventory
                 .equipped_items
                 .get(&slot)
@@ -67,8 +59,11 @@ pub fn best_reward_index(snapshot: &Snapshot, reward_items: &[u32]) -> u32 {
             continue;
         };
         let delta = new_score - current_score;
-        if crate::gear::score_improves_by_fraction(new_score, current_score, 0.01)
-            && best_upgrade.is_none_or(|(_, score)| delta > score)
+        if crate::gear::score_improves_by_fraction(
+            new_score,
+            current_score,
+            crate::gear::OWNED_UPGRADE_MINIMUM_FRACTION,
+        ) && best_upgrade.is_none_or(|(_, score)| delta > score)
         {
             best_upgrade = Some((index, delta));
         }
@@ -201,6 +196,23 @@ mod tests {
         snapshot.state.professions.skills.insert(172, (1, 15));
         assert!(crate::gear::equipment_score_comparison(&snapshot, 200).is_some());
         assert!(crate::gear::equipment_score_comparison(&snapshot, 201).is_none());
+    }
+
+    #[test]
+    fn one_hand_polearm_reward_also_requests_displaced_offhand_metadata() {
+        let mut snapshot = snapshot();
+        let inventory = &mut snapshot.state.inventory;
+        inventory.equipped_items.insert(16, 124);
+        inventory.item_metadata.insert(
+            200,
+            ItemTemplateMetadata {
+                item_class: 2,
+                inventory_type: 13,
+                subclass: 6,
+                ..metadata(60, 20)
+            },
+        );
+        assert_eq!(missing_score_metadata(&snapshot, &[200]), vec![124]);
     }
 
     #[test]

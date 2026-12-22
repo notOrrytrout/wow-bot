@@ -43,6 +43,35 @@ binary, supply the stock DBC/SQL input and output paths explicitly. Generation
 happens only when requested; the bot ships the existing catalog data.
 The `service-files` subcommands are only for the macOS launchd script.
 
+## Development coverage
+
+```sh
+wowctl development coverage --json
+wowctl development missing --json
+wowctl development classes --json
+wowctl development regressions --json
+```
+
+These four commands read [the checked-in inventory](development-coverage.json)
+compiled into the binary. They do not read a runtime home, contact a worker,
+or rerun tests. `source_revision` identifies the audited baseline, not the
+current checkout or a live build.
+
+- `coverage` lists feature rows and counts by highest documented stage.
+- `missing` separates implementation/audit gaps from implemented items
+  lacking runtime or live evidence. An unaudited behavior is not proven absent.
+- `classes` groups class-scoped rows and lists the three stock talent profiles
+  for each class. Reviewing a talent build does not verify combat for that profile.
+- `regressions` separates documented offline passes from historical gaps that
+  need matched evidence. An evidence gap is not a failing test result.
+
+Every row states its scope and cites the evidence for its current stage.
+Stages distinguish historical discovery, source audit, implementation, offline
+verification, runtime integration verification, and live verification. Keep
+feature IDs stable and update the corresponding scope, evidence and next step
+when stronger evidence becomes available. Do not advance stages based on a
+catalog entry, a dispatched action, or an unrelated test.
+
 ## Real-client captures and in-game controls
 
 On macOS or Linux, the CLI can manage the same per-account trace as the
@@ -651,3 +680,13 @@ When a warrior has a confirmed empty main hand, maintenance ranks a usable main-
 History separates `equipment_purchase_selected`, `equipment_selected` and `equipment_observed`. Check slot 15 in the later observation for the expected item ID. Selection alone does not prove purchase or successful equipment. Repeated unconfirmed main-hand selections use delays of 15, 30, 60 and then 120 seconds per item. A filled main hand resets the escalation. Other eligible items can still be selected.
 
 Recovery uses the existing nearby seller and ordinary maintenance opportunities. If no usable weapon is available, the report can show `no_confirmed_main_hand`. The bot can still fight unarmed. This change does not add trainer travel, automatic skill learning or a forced vendor detour.
+
+
+### Warrior next-swing evidence
+
+In `wowctl combat explain --json`, `next_swing` is separate from other
+combat casts. `queued_to_proxy` and `proxy_accepted_awaiting_swing` are
+pending states, not evidence of execution. `matching_swing_cast_observed`
+means the server reported the same local Warrior and spell rank; it does not
+prove the actual target, a hit, or damage. `confirmation_not_observed`
+does not authorize another automatic queue. Older snapshots return null.

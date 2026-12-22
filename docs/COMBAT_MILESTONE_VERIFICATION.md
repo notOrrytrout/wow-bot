@@ -80,3 +80,85 @@ default; opt in only for the test character configuration.
 Use the retained `talents explain --json` and `talents history --json`
 views on the selected lane to distinguish a queued point from a confirmed
 rank. Retain only sanitized state and results, not credentials or raw logs.
+
+## Roadmap follow-up: scoped offline coverage
+
+Baseline: local main `b26ecb9`. This follow-up changes the selector,
+equipment policy and validation, trainer policy, pet recall policy and
+development inventory. It does not change network or game client code.
+
+- Protection Paladin: prefer Divine Protection for an assigned,
+  low-health tank with observed PvE pressure and legal aura/readiness
+  evidence. An urgent heal or interrupt still takes precedence.
+- Pet retreat: require observed same-floor attacker geometry and veto
+  recall when a hostile player targeting the owner or pet may be present.
+- Equipment: compare legal off-hand upgrades and combined hand value.
+  Require observed Dual Wield and ordinary proficiency, discount only
+  off-hand damage, and preserve a tank specialization's shield from
+  automatic off-hand weapon replacements. This does not infer Titan's
+  Grip or perform coordinated two-item swaps.
+- Training: an observed trainer list permits an offer preview, but an
+  automatic purchase still needs an authoritative balance that covers
+  the price plus the normal cash reserve. A stale balance or suspect
+  snapshot is not purchase authority.
+- Development coverage: `wowctl development coverage --json` and its
+  `missing`, `classes`, and `regressions` views report checked-in
+  evidence, not current runtime or realm observations.
+
+### Follow-up verification results
+
+- Apple Silicon host: 667 tests passed across `wow-policy`, `wow-engine`
+  and `wowctl`; three existing tests were ignored. Five additional CLI
+  integration fixtures failed to bind their synthetic Unix sockets under
+  the sandbox on both the unchanged baseline and the patched checkout.
+  A targeted run excluding those five passed.
+- The strengthened combat harness exercises one learned rank and one
+  unlearned case per specialization, with both Feral power profiles:
+  31 fixtures for 30 specializations. This is representative rotation
+  coverage, not complete class behavior. All 30 talent builds still
+  complete their separate 71-point simulations.
+- `cargo check --locked --offline -p wowctl -p wow-policy -p wow-engine
+  --target x86_64-pc-windows-gnu --all-targets` passed as a Windows
+  cross-check. No Windows binary was run.
+- All four `wowctl development` JSON views ran from the local macOS
+  release CLI with no retained state or configured server, and matched
+  debug output. This is not a worker or supervisor release-runtime test.
+
+No full workspace or live-realm run was performed.
+
+### Warrior queue follow-up
+
+The offline lane fixture sends a stock Heroic Strike rank, receives a
+transport acknowledgment and an unrelated rank result, and still sends
+a basic attack instead of requeueing. A matching server cast observation
+then permits the next queue. Separate cases cover failure, timeout,
+scope reset, unlearned or unrelated spells, and retained CLI evidence.
+The scoped policy, engine and CLI suite passed 673 tests, with three
+existing ignores and the same five sandbox-blocked socket fixtures
+excluded. No live cast, hit, or damage was observed.
+
+### Next offline batch: shared gameplay rules
+
+- Warrior Shield Wall reuses the assigned-tank mitigation selector.
+  It needs observed Defensive Stance, an equipped shield, critical
+  health, and direct nearby PvE pressure. Charge, Intercept and
+  Warbringer remain unimplemented by this batch.
+- Equipment maintenance, late action validation, and unarmed recovery
+  diagnostics share the same confirmed-backpack-copy check. Scoring
+  and reward metadata requests share the displaced-hand definition.
+- Five automatic vendor policies use the same one-lot stock and copper
+  checks; equipment still has its lower budget cap and single-item
+  requirement, and trainers keep separate current-balance authority.
+- Ordinary cast and Warrior next-swing evidence share caster/rank
+  matching and a time window, but only the next-swing guard requires a
+  specific requested target for failures. The CLI inventory test now
+  checks that evidence paths resolve inside the checkout.
+- Hunter Call and Revive Pet use the same observed recovery decision for
+  planning and final maintenance validation. The stationary and hostile
+  pressure checks are shared with Warlock recovery. No automatic
+  Mend Pet or Feed Pet was added.
+
+The combined macOS suite passed 685 scoped tests, with three existing
+ignores and five previously sandbox-blocked socket fixtures excluded.
+The Windows x64 cross-check passed for policy, engine, and CLI. This did
+not run the game client, a realm, or a Windows binary.

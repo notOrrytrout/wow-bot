@@ -10,7 +10,7 @@ dispatch, cast completion, damage, or successful maintenance.
 
 | ID / class | Historical behavior / source | Current baseline / limitation | Evidence and next owner |
 |---|---|---|---|
-| COM-WAR | `warrior.rs`: stance predicates, Warbringer and next-swing availability. | **Partial.** All three rage profiles include Heroic Strike. Selector chooses a known rank passing readiness; this alone does not establish queued-swing parity. | Known rank, rage, equipment, range, observed form, pending swing/cast result. Scout: matched rank and queued-result regressions. |
+| COM-WAR | `warrior.rs`: stance predicates, Warbringer and next-swing availability. | **Partial.** All three rage profiles include Heroic Strike. Heroic Strike and Cleave ranks share an offline-tested queue guard; only Heroic Strike is in the ordinary rotation. | Known rank, rage, equipment, range, observed form, pending swing/cast result. Scout: matched rank and queued-result regressions. |
 | COM-WLK | `warlock.rs`: range and survival branches, safe Life Tap. | **Partial.** Ranked offensive, pet and maintenance paths exist; no matched Life Tap/survival parity fixture reviewed. | Distinguish health, mana, active summon and target evidence. Scout. |
 | COM-HUN | `hunter.rs`: active pet, distance and close-range escape. | **Partial.** Selector contains a melee preference and typed pet paths; escape parity unverified. | Range, target, pet state and form. Scout. |
 | COM-ROG | `rogue.rs`: stealth opener and defensive paths. | **Partial.** Shared spell readiness, poison maintenance, and the verified Cheap Shot quest opener are present. Rear openers remain deferred. | Observed stealth, combo points, weapon and aura. Scout. |
@@ -26,6 +26,11 @@ dispatch, cast completion, damage, or successful maintenance.
 The class rows are bounded findings, not completeness claims. Integrations
 and matched regression results belong to their owning helper's milestone
 report. For older broad comparisons, see [legacy behavior](LEGACY_BEHAVIOR_AUDIT.md).
+
+For the current machine-readable stage and evidence index, see the
+[development inventory](development-coverage.json) or run
+`wowctl development coverage --json`. The comparison below preserves
+historical context and does not imply a newer verification result.
 
 ## Retained diagnostics
 
@@ -115,8 +120,8 @@ petless Hunter close-range melee, and Rogue Eviscerate at four or five
 observed points on the current target. The following still need matched
 evidence or behavior tests before claiming parity:
 
-- **Warrior:** pending/consumed acknowledgments for additional next-swing
-  abilities outside the tested cases.
+- **Warrior:** Charge, Intercept, Warbringer, stance transitions, and
+  breadth of tank behavior still need matched coverage.
 - **Warlock:** in-combat Life Tap, custom health costs, and Drain Soul XP eligibility.
 - **Rogue:** reliable target-facing provenance for rear openers and automated stealth entry.
 - **Paladin and Priest:** seal/blessing choice, wider shield roles, and heal fallback parity.
@@ -227,3 +232,31 @@ part of this verification.
   operator item action keeps its ordinary slot and instance validation.
   Evocation remains deferred until channel interruption can safely yield
   to an emergency.
+
+### Follow-up: Warrior next-swing confirmation
+
+Heroic Strike and Cleave stock ranks share one lane-wide next-main-hand queue
+guard. This does not add Cleave or expand area damage selection. A validated
+request queued to the proxy, a transport acceptance, and a cast start are
+not execution. A same-rank, same-player server spell-go is the observed
+execution signal, without proof of the actual target, a hit, or damage.
+Exact transport rejection and a matched cast failure are distinct outcomes.
+
+While confirmation is pending or missing, the ordinary selector still
+tries other legal spells and basic attacks. A timeout is not evidence
+that the server queue is free. An observed combat exit, caster death,
+world change, or control handoff clears the guard. Tests cover false
+confirmations, normal attack fallback, and resuming after matched
+execution; no live behavior was verified.
+
+Inspect `combat explain --json` for `next_swing.pending` and
+`next_swing.last_result`. Older retained snapshots leave this field null.
+
+### Follow-up: shared tank mitigation
+
+Protection Warrior Shield Wall and Protection Paladin Divine Protection
+share the assigned-tank, critical-health, current nearby PvE attacker,
+and self-cast readiness checks. Shield Wall requires observed Defensive
+Stance and an equipped shield; Divine Protection retains its Paladin aura
+exclusions. Urgent healing and interrupts retain precedence. This does not
+authorize Charge, Intercept, Warbringer, or automatic stance changes.

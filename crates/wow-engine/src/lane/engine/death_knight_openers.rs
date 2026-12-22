@@ -114,6 +114,7 @@ impl LaneEngine {
                     snapshot,
                     source,
                     &Ok(wow_policy::combat::selector::CombatAction { command, cycle }),
+                    false,
                 );
             }
             self.diagnostic(
