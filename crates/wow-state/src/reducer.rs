@@ -189,6 +189,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             character_guid,
             position,
         } => {
+            // A socket reconnect can resume an existing character and doesn't
+            // establish vacancy. An observed cross-map transfer is different:
+            // stock RemovePlayerFromMap -> Unit::RemoveFromWorld unsummons.
+            let changed_map = state.session.in_world
+                && state.session.character_guid == Some(character_guid)
+                && state
+                    .position
+                    .player
+                    .is_some_and(|from| from.map != position.map);
             if state.session.in_world || state.session.character_guid.is_some() {
                 enter_character_world(state, character_guid);
             } else {
@@ -198,6 +207,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                 || state.session.world_entry_revision.is_none()
             {
                 state.session.world_entry_revision = Some(state.revision.next());
+            }
+            if changed_map {
+                state.totems.confirm_all_vacant();
             }
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
@@ -353,6 +365,16 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
         }
         ProtocolObservation::CastFinished { caster, spell } => {
+            // Stock 36936 has SPELL_EFFECT_DESTROY_ALL_TOTEMS. A server
+            // spell-go for the local Shaman is distinct from a cast request.
+            if spell == 36936
+                && state.session.in_world
+                && state.capabilities.class_id == Some(7)
+                && state.session.character_guid == Some(caster.0)
+            {
+                state.totems.confirm_all_vacant();
+                delta.changed.push("totems".into());
+            }
             if spell == OVERPOWER_SPELL && state.session.character_guid == Some(caster.0) {
                 state.capabilities.overpower_combo = None;
                 state.capabilities.taste_for_blood_consumed = state
@@ -420,14 +442,20 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
                     .is_some();
                 delta.changed.extend(["life".into(), "capabilities".into()]);
             }
-            if entity.is_dead()
-                && (if state.session.character_guid == Some(entity_id.0) {
-                    state.totems.clear()
-                } else {
-                    state.totems.retire(entity_id)
-                })
-            {
-                delta.changed.push("totems".into());
+            if entity.is_dead() {
+                if state.session.character_guid == Some(entity_id.0) {
+                    if state
+                        .entities
+                        .0
+                        .get(&entity_id)
+                        .is_none_or(|old| !old.is_dead())
+                    {
+                        state.totems.confirm_all_vacant();
+                        delta.changed.push("totems".into());
+                    }
+                } else if state.totems.retire(entity_id) {
+                    delta.changed.push("totems".into());
+                }
             }
             state.entities.0.insert(entity_id, entity);
             if player_leveled {

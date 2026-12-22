@@ -2,6 +2,7 @@ mod gift_trade;
 mod progress_watchdog;
 mod route_turn;
 mod scheduler_timing;
+mod shaman_totems;
 mod social_chat;
 mod survival;
 use super::{LaneMessage, LaneState};
@@ -819,6 +820,7 @@ pub struct LaneEngine {
     last_survival_action: Option<(EntityId, Instant)>,
     pve_interrupts: combat_interrupt::PveInterrupts,
     last_overpower_attempt: Option<(u64, Instant)>,
+    shaman_totems: shaman_totems::TotemDispatch,
     fishing: fishing::FishingCycle,
     gather_dispatched_until: Option<Instant>,
     attempted_skinning: BTreeSet<EntityId>,
@@ -972,6 +974,7 @@ impl LaneEngine {
             last_survival_action: None,
             pve_interrupts: Default::default(),
             last_overpower_attempt: None,
+            shaman_totems: Default::default(),
             fishing: Default::default(),
             gather_dispatched_until: None,
             attempted_skinning: BTreeSet::new(),
@@ -1635,6 +1638,7 @@ impl LaneEngine {
                     self.group_pull_delay = None;
                     self.empty_quest_givers.clear();
                     self.last_overpower_attempt = None;
+                    self.shaman_totems = Default::default();
                 }
                 if let ProtocolObservation::Trade(trade) = &o
                     && (trade.partner.is_none()
@@ -10547,10 +10551,16 @@ impl LaneEngine {
                 return true;
             }
         };
-        tracing::info!(lane=?self.state.lane, ?target, recovery, command=?selected.command, "shared combat selector chose action");
         if recovery && self.try_caster_reposition(&snapshot, target, &selected.command) {
             return true;
         }
+        if let Some(running) = self
+            .try_shaman_support_totem(&snapshot, target, &selected.command, recovery)
+            .await
+        {
+            return running;
+        }
+        tracing::info!(lane=?self.state.lane, ?target, recovery, command=?selected.command, "shared combat selector chose action");
         if recovery {
             self.dispatch_survival_action(selected.command, Some(target))
                 .await
@@ -12188,6 +12198,7 @@ impl LaneEngine {
     fn reset_session_work(&mut self) {
         self.login_started = None;
         self.last_overpower_attempt = None;
+        self.shaman_totems = Default::default();
         self.quest_definition_retry.clear();
         self.progress_watchdog = ProgressWatchdog::default();
         self.gift_trade = Default::default();

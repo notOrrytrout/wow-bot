@@ -8,5 +8,6 @@ pub mod pets;
 pub mod pull;
 pub mod readiness;
 pub mod selector;
+pub mod shaman;
 pub mod spells;
 pub mod survival;

@@ -200,6 +200,37 @@ fn check_power(
     player: &EntityState,
     spell: &crate::combat::spells::SpellMetadata,
 ) -> Result<(), SpellUnavailableReason> {
+    check_power_with_reserve(snapshot, player_id, player, spell, 0)
+}
+
+/// Apply exactly the ordinary resource calculation while reserving mana for
+/// other actions. Unknown modifiers must not be approximated by policy.
+pub(super) fn has_mana_after_cast(
+    snapshot: &Snapshot,
+    player_id: EntityId,
+    spell: &crate::combat::spells::SpellMetadata,
+    reserve: u32,
+) -> bool {
+    spell.power_type == 0
+        && snapshot
+            .state
+            .entities
+            .0
+            .get(&player_id)
+            .is_some_and(|player| {
+                player.power_type == Some(0)
+                    && player.power.is_some_and(|(current, _)| current >= reserve)
+                    && check_power_with_reserve(snapshot, player_id, player, spell, reserve).is_ok()
+            })
+}
+
+fn check_power_with_reserve(
+    snapshot: &Snapshot,
+    player_id: EntityId,
+    player: &EntityState,
+    spell: &crate::combat::spells::SpellMetadata,
+    reserve: u32,
+) -> Result<(), SpellUnavailableReason> {
     let cost = &spell.cost;
     let has_cost = cost.base != 0
         || cost.percent != 0
@@ -245,7 +276,7 @@ fn check_power(
         _ => return Err(SpellUnavailableReason::UnsupportedRequirement),
     };
     if cost.use_all_power {
-        return (current > 0)
+        return (current > 0 && reserve == 0)
             .then_some(())
             .ok_or(SpellUnavailableReason::InsufficientPower);
     }
@@ -308,7 +339,9 @@ fn check_power(
     amount = ((amount as f64) * (1.0 + f64::from(multiplier))).trunc() as i64;
     amount = amount.max(0);
     let current = i64::from(current);
-    if current < amount || (spell.power_type == -2 && current == amount) {
+    if current < amount.saturating_add(i64::from(reserve))
+        || (spell.power_type == -2 && current == amount)
+    {
         return Err(SpellUnavailableReason::InsufficientPower);
     }
     Ok(())
@@ -357,6 +390,9 @@ fn check_runes(
     let Some(cost) = spell.runes else {
         return Ok(());
     };
+    // These legacy JSON labels preserve the raw SpellRuneCost index order.
+    // Stock rune packets use 0=Blood, 1=Unholy, 2=Frost (and 3=Death);
+    // compare raw indices, not the legacy names of the JSON keys.
     let required = [cost.blood, cost.frost, cost.unholy];
     if required.iter().all(|count| *count == 0) {
         return Ok(());

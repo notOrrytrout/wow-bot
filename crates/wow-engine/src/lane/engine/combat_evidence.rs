@@ -11,8 +11,18 @@ pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option
         return None;
     }
     let slot = |slot| state.totems.observed_active_at(slot, now);
+    let confirmed_vacant = [
+        ("fire", TotemSlot::Fire),
+        ("earth", TotemSlot::Earth),
+        ("water", TotemSlot::Water),
+        ("air", TotemSlot::Air),
+    ]
+    .into_iter()
+    .filter_map(|(name, slot)| state.totems.vacant_revision_at(slot, now).map(|_| name))
+    .collect::<Vec<_>>();
     Some(json!({
         "source": "server_totem_created",
+        "last_confirmed_vacant": confirmed_vacant,
         "fire": slot(TotemSlot::Fire),
         "earth": slot(TotemSlot::Earth),
         "water": slot(TotemSlot::Water),
@@ -133,6 +143,7 @@ mod tests {
         state.capabilities.class_id = Some(7);
         let before = observed_totems(&state, Millis(100)).unwrap();
         assert!(before["fire"].is_null());
+        assert_eq!(before["last_confirmed_vacant"], json!([]));
         reduce(
             &mut state,
             ProtocolObservation::OwnedTotemCreated {
@@ -150,7 +161,9 @@ mod tests {
             observed_totems(&state, Millis(199)).unwrap()["fire"]["spell"],
             3599
         );
-        assert!(observed_totems(&state, Millis(200)).unwrap()["fire"].is_null());
+        let expired = observed_totems(&state, Millis(200)).unwrap();
+        assert!(expired["fire"].is_null());
+        assert_eq!(expired["last_confirmed_vacant"], json!(["fire"]));
         state.session.in_world = false;
         assert!(observed_totems(&state, Millis(199)).is_none());
     }

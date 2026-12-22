@@ -18,8 +18,8 @@ dispatch, cast completion, damage, or successful maintenance.
 | COM-PRI | `priest.rs`: healer damage fallback and shadow policy. | **Partial.** Distinct offensive priorities, class buff maintenance and shared safety exist; healer fallback parity unverified. | Party role, target health, mana and aura evidence. Scout. |
 | COM-MAG | `mage.rs`: defensive and specialization-specific branches. | **Partial.** Three mana priority lists, weapon fallback and water elemental maintenance exist; legacy defensive branching not matched here. | Specialization, cooldown, aura and health/mana evidence. Scout. |
 | COM-DRU | `druid.rs`: cat and bear form predicates, role-aware feral branches. | **Partial.** Per-power feral priorities and form-aware readiness exist; no matched form-transition replay reviewed. | Current power type and observed form, not a cast acknowledgment. Scout. |
-| COM-SHM | `shaman.rs`: nearby totem aura test and desired totem package. | **Partial.** Ranked attacks and weapon imbues exist; totem package parity unverified. | Totem/aura ownership, range, mana and target evidence. Scout. |
-| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Ranked attacks, rune/cost readiness and pet support exist; reference disease/tank branches not matched here. | Rune/role/target-owned aura evidence. Scout. |
+| COM-SHM | `shaman.rs`: nearby totem aura test and desired totem package. | **Partial.** PvE support totems now use confirmed slot state; offensive totems and coverage-aware replacement remain unported. | Totem/aura ownership, range, mana and target evidence. Scout. |
+| COM-DK | `death_knight.rs`: diseases, runic power and role-specific branches. | **Partial.** Own diseases can trigger refresh and Death Strike self-sustain. Initial applications, spread and tank parity remain open. | Rune/role/target-owned aura evidence. Scout. |
 | PRO-TAL | `bot/src/talents.rs`: historical talent logic; behavior not reclassified without matched evidence. | **Partial.** Baseline retains active talent group/ranks and can infer a specialization; active allocation parity unverified. | Observed group, rank/free points, pending and confirmed state. Atlas. |
 | DIAG-COM | Historical policy decisions are source evidence, not a compatible retained snapshot schema. | **Improved (CLI boundary only).** Retained rotation, candidate, explicit rejection, resource, cooldown and explanation views expose evidence without recomputing policy. | Sage. Offline CLI tests cover legacy absence, stale snapshots, other lanes, rejected vs unknown, and pending vs confirmed. |
 
@@ -119,8 +119,8 @@ evidence or behavior tests before claiming parity:
 - **Rogue:** reliable target geometry and stealth for rear openers.
 - **Paladin and Priest:** seal/blessing choice and shield timing.
 - **Mage and Druid:** mana-channel use and form/HoT sequencing.
-- **Shaman:** totem package selection, deployment, and range/coverage policy.
-- **Death Knight:** proc state and disease-dependent ability ordering.
+- **Shaman:** offensive totems, group coverage and replacement of still-active totems.
+- **Death Knight:** initial application, spread, proc state and full disease-dependent ordering.
 
 Verified source support for shared interrupts, heals, owned DoTs,
 resources, forms, reagents, runes and all ten class priority sets is not
@@ -142,8 +142,30 @@ the same thing as a full legacy class port.
   and matches removals to the exact totem. Visibility loss alone does not
   establish removal. In `wowctl --lane 1 combat explain --json`,
   `observed_totems` shows the four slots in the retained snapshot. A null
-  slot means no currently supported creation evidence, not proof the slot
-  is empty or that a cast is needed. This change does not deploy totems.
+  slot means no currently supported creation evidence. The separate
+  `last_confirmed_vacant` list is the last slot evidence, not proof that a later
+  unconfirmed request never landed.
 
 The fixtures are offline; no live cast, totem deployment, or restart is
 part of this verification.
+
+### Follow-up: support totem deployment and disease-aware combat
+
+- **Shaman support totems** can place one known passive Fire, Earth, Water,
+  or Air totem at a time during grounded PvE quest combat. The policy uses
+  the observed specialization, checks for the appropriate carried totem or
+  Earthen Ring relic, retains 30% mana after the modeled cost, and yields to
+  interrupts, emergency actions and manual control. It never replaces an
+  active totem just because it is out of view. An unknown reconnect slot
+  remains unknown until the game provides evidence, such as the local
+  player's successful Totemic Recall, a confirmed cross-map transfer,
+  or a previously observed totem's expiry or removal. A request without a
+  reply is not a new vacancy. Another placement also needs changed mana
+  evidence, and ordinary combat continues while a slot is unconfirmed.
+- **Death Knight** can refresh its own timed Frost Fever or Blood Plague
+  near expiry with ready runes and confirmed range. Death Strike can outrank
+  ordinary damage at 55% health or lower if its melee target still has the
+  Death Knight's own live disease. Another caster's disease, unknown aura
+  ownership or duration, and a queued cast do not qualify. These changes
+  do not force initial disease application when a target's aura state is
+  unavailable or add disease spreading.

@@ -645,6 +645,10 @@ pub fn select_action_without_interrupt(
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
 
+    if let Some(spell) = select_disease_refresh(snapshot, target, Millis::wall_clock_now().0) {
+        return Ok(cast_action(spell, target, combat_cycle(snapshot)));
+    }
+
     if let Some(spell) = select_damage_over_time(snapshot, target) {
         return Ok(cast_action(spell, target, combat_cycle(snapshot)));
     }
@@ -697,6 +701,21 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
         4 if (4..=5).contains(state.capabilities.combo_points.get(&target)?) => {
             2098 // Eviscerate, on this target only
         }
+        6 => {
+            let (hp, max) = player.health?;
+            if hp == 0
+                || max == 0
+                || u64::from(hp) * 100 > u64::from(max) * 55
+                || !death_knight_disease_target(snapshot, target)
+                || ![55095, 55078].into_iter().any(|disease| {
+                    owned_disease_remaining(snapshot, target, disease, now_ms)
+                        .is_some_and(|remaining| remaining > 1_000)
+                })
+            {
+                return None;
+            }
+            45463 // Death Strike heals for diseases applied by this caster.
+        }
         9 => {
             let (hp, max) = player.health?;
             if hp == 0 || max == 0 || u64::from(hp) * 100 > u64::from(max) * 35 {
@@ -707,7 +726,7 @@ fn select_class_opportunity(snapshot: &Snapshot, target: EntityId) -> Option<u32
         _ => return None,
     };
     let spell = highest_known_rank(snapshot, family)?;
-    if matches!(family, 24239 | 6789) {
+    if matches!(family, 45463 | 24239 | 6789) {
         // Opportunistic ranged casts should not displace normal movement
         // choices. Let the engine retain final spatial authority.
         if !in_known_hostile_range(snapshot, opponent, spell) {
@@ -758,6 +777,75 @@ fn in_known_hostile_range(
         return false;
     };
     from.map == to.map && (min..=max).contains(&from.point.distance(to.point))
+}
+
+fn death_knight_disease_target(snapshot: &Snapshot, target: EntityId) -> bool {
+    snapshot.state.session.in_world
+        && snapshot.state.capabilities.class_id == Some(6)
+        && snapshot.state.control.mover.is_none()
+        && !snapshot.state.desync.suspect
+        && snapshot.state.session.character_guid.is_some_and(|player| {
+            snapshot
+                .state
+                .entities
+                .0
+                .get(&EntityId(player))
+                .is_some_and(|unit| unit.health.is_some_and(|(hp, max)| hp > 0 && hp <= max))
+        })
+        && snapshot.state.entities.0.get(&target).is_some_and(|unit| {
+            unit.hostile && unit.health.is_some_and(|(hp, max)| hp > 0 && hp <= max)
+        })
+        && crate::combat::engagement::is_attacking_player_or_group(snapshot, target)
+}
+
+fn owned_disease_remaining(
+    snapshot: &Snapshot,
+    target: EntityId,
+    spell: u32,
+    now_ms: u64,
+) -> Option<u32> {
+    let player = EntityId(snapshot.state.session.character_guid?);
+    snapshot
+        .state
+        .auras
+        .by_entity
+        .get(&target)?
+        .values()
+        .filter(|aura| {
+            aura.spell == spell
+                && aura.caster == Some(player)
+                && aura.positive == Some(false)
+                && aura
+                    .observed_at_ms
+                    .is_some_and(|observed| observed <= now_ms)
+        })
+        .filter_map(|aura| aura.remaining_at(now_ms))
+        .max()
+}
+
+fn select_disease_refresh(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
+    if !death_knight_disease_target(snapshot, target) {
+        return None;
+    }
+    let opponent = snapshot.state.entities.0.get(&target)?;
+    // Stock Icy Touch and Plague Strike trigger different aura IDs, so they
+    // aren't recognized by the same-family DoT selector. Without a fresh
+    // timed own aura, leave the normal rotation alone (no inferred absence).
+    [(55095, 45477), (55078, 45462)]
+        .into_iter()
+        .find_map(|(aura, family)| {
+            let remaining = owned_disease_remaining(snapshot, target, aura, now_ms)?;
+            if !(1..=1_800).contains(&remaining) {
+                return None;
+            }
+            let spell = highest_known_rank(snapshot, family)?;
+            if !in_known_hostile_range(snapshot, opponent, spell) {
+                return None;
+            }
+            crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms)
+                .ok()?;
+            Some(spell)
+        })
 }
 
 /// Apply or refresh the highest known DoT in the current combat priorities.
@@ -1275,6 +1363,107 @@ mod tests {
             },
         );
         state
+    }
+
+    fn disease_combat() -> (AuthoritativeState, EntityId) {
+        let target = EntityId(9);
+        let mut state = state(6, 1, 6, 40, target);
+        state.capabilities.spells.extend([45477, 45462, 45463]);
+        state.capabilities.runes = Some(
+            [0, 0, 1, 1, 2, 2]
+                .into_iter()
+                .map(|rune_type| wow_state::capabilities::RuneState {
+                    rune_type,
+                    ready: true,
+                })
+                .collect(),
+        );
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 12282);
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        let enemy = state.entities.0.get_mut(&target).unwrap();
+        enemy.kind = EntityKind::Unit;
+        enemy.hostile = true;
+        enemy.health = Some((90, 100));
+        enemy.target = Some(EntityId(1));
+        enemy.unit_flags = Some(0x0008_0000);
+        enemy.position = Some(wow_domain::WorldPosition {
+            point: wow_domain::Vec3::new(3., 0., 0.),
+            ..Default::default()
+        });
+        (state, target)
+    }
+
+    fn sample_disease(
+        state: &mut AuthoritativeState,
+        target: EntityId,
+        spell: u32,
+        caster: EntityId,
+        now: u64,
+        remaining: u32,
+    ) {
+        wow_state::reduce(
+            state,
+            wow_state::ProtocolObservation::AuraSnapshot {
+                entity: target,
+                auras: vec![wow_state::auras::AuraInstance {
+                    slot: 0,
+                    spell,
+                    caster: Some(caster),
+                    positive: Some(false),
+                    max_duration_ms: Some(15_000),
+                    remaining_ms: Some(remaining),
+                    observed_at_ms: Some(now),
+                }],
+            },
+        );
+    }
+
+    #[test]
+    fn death_knight_refreshes_its_own_near_expiry_disease_with_the_right_rune() {
+        let (mut state, target) = disease_combat();
+        let pick = |state: &AuthoritativeState, now| {
+            select_disease_refresh(&Snapshot::from_state(state), target, now)
+        };
+        assert_eq!(pick(&state, 100), None);
+        sample_disease(&mut state, target, 55095, EntityId(2), 100, 1200);
+        assert_eq!(pick(&state, 100), None);
+        sample_disease(&mut state, target, 55095, EntityId(1), 100, 1200);
+        assert_eq!(pick(&state, 99), None);
+        assert_eq!(pick(&state, 100), Some(45477));
+        assert_eq!(pick(&state, 1300), None);
+        let runes = state.capabilities.runes.as_mut().unwrap();
+        for rune in runes.iter_mut() {
+            rune.ready = rune.rune_type == 1; // stock Unholy, not Frost
+        }
+        assert_eq!(pick(&state, 100), None);
+        sample_disease(&mut state, target, 55078, EntityId(1), 100, 1200);
+        assert_eq!(pick(&state, 100), Some(45462));
+    }
+
+    #[test]
+    fn death_strike_self_sustain_requires_in_range_target_with_own_live_disease() {
+        let (mut state, target) = disease_combat();
+        let now = Millis::wall_clock_now().0;
+        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((55, 100));
+        let pick = |state: &AuthoritativeState| {
+            select_class_opportunity(&Snapshot::from_state(state), target)
+        };
+        sample_disease(&mut state, target, 55078, EntityId(2), now, 8_000);
+        assert_eq!(pick(&state), None);
+        sample_disease(&mut state, target, 55078, EntityId(1), now, 8_000);
+        assert_eq!(pick(&state), Some(45463));
+        state
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 8.;
+        assert_eq!(pick(&state), None);
     }
 
     #[test]
