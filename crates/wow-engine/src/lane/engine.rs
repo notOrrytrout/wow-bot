@@ -755,6 +755,9 @@ pub struct LaneEngine {
     quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
     search_retry_after: BTreeMap<SearchKey, Instant>,
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
+    // An arrival contradictory to current range evidence is not retryable
+    // within the current mission. Other independently valid work is unaffected.
+    unconfirmed_arrival_targets: BTreeSet<EntityId>,
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     combat_evidence: combat_evidence::CombatEvidence,
@@ -915,6 +918,7 @@ impl LaneEngine {
             quest_waypoint_retry_after: BTreeMap::new(),
             search_retry_after: BTreeMap::new(),
             combat_target_retry_after: BTreeMap::new(),
+            unconfirmed_arrival_targets: BTreeSet::new(),
             current_work: None,
             last_wait_reason: None,
             combat_evidence: Default::default(),
@@ -2725,6 +2729,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, m: Mission) {
+        self.unconfirmed_arrival_targets.clear();
         self.combat_evidence = Default::default();
         self.cancel_talent_progression("mission_changed");
         self.quest_discovery_sweep = None;
@@ -3579,6 +3584,12 @@ impl LaneEngine {
     fn target_route_deferred(&self, target: EntityId) -> bool {
         // Callers prune expired entries once before enumerating candidates.
         self.combat_target_retry_after.contains_key(&target)
+            || self.unconfirmed_arrival_targets.contains(&target)
+    }
+
+    fn blocked_arrival_target(&self, command: &GameplayCommand) -> bool {
+        crate::action::spatial::profile(command)
+            .is_some_and(|profile| self.unconfirmed_arrival_targets.contains(&profile.target))
     }
 
     async fn tick_skinning(&mut self) -> bool {
@@ -6459,6 +6470,21 @@ impl LaneEngine {
         if self.login_pending() || self.pending_debug.is_some() {
             return true;
         }
+        if self.pending_movement.as_ref().is_some_and(|movement| {
+            movement
+                .resume
+                .as_ref()
+                .is_some_and(|command| self.blocked_arrival_target(command))
+        }) {
+            let movement = self
+                .pending_movement
+                .take()
+                .expect("blocked movement exists");
+            // A subsequently selected copy of that failed work cannot send a step.
+            self.release_failed_route(&movement);
+            self.waiting("previously unconfirmed interaction remains blocked".into());
+            return true;
+        }
         if let Some(active) = self.pending_movement.as_ref() {
             let now = Instant::now();
             let exhausted_hint = active.quest_starter_hint.as_ref().is_some_and(|hint| {
@@ -7016,30 +7042,27 @@ impl LaneEngine {
             movement.last_progress_log = Some(Instant::now());
         }
         if distance <= movement.acceptable_range {
-            // A waypoint arrival is not confirmation that the intended action is
-            // in range. Stop and require operator review rather than repeatedly
-            // dispatching an action that would queue another approach.
+            // A waypoint arrival is not proof that the intended interaction
+            // is in range. Quarantine the contradictory work, not the lane.
             if movement.purpose == MovementPurpose::ApproachGroundedTarget
-                && movement.resume.as_ref().is_some_and(|command| {
-                    crate::action::spatial::is_in_range(
-                        &Snapshot::from_state(&self.state.authoritative),
-                        command,
-                    ) == Some(false)
-                })
+                && let Some(command) = movement.resume.as_ref()
+                && let Some(profile) = crate::action::spatial::profile(command)
+                && crate::action::spatial::is_in_range(
+                    &Snapshot::from_state(&self.state.authoritative),
+                    command,
+                ) == Some(false)
             {
                 let reason = "arrival_range_unconfirmed";
-                tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "route endpoint reached but interaction range remains unconfirmed; pausing for operator review");
+                self.unconfirmed_arrival_targets.insert(profile.target);
+                tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "route endpoint reached but interaction range remains unconfirmed; failed interaction quarantined");
                 self.diagnostic(
                     DiagnosticStream::Navigation,
                     reason,
-                    serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0}),
+                    serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"outcome":"interaction_blocked"}),
                 );
-                self.pause_failed_movement(
-                    &movement,
-                    reason,
-                    "lane paused: movement arrival range unconfirmed".into(),
-                )
-                .await;
+                self.stop_owned_movement(&movement, reason).await;
+                self.release_failed_route(&movement);
+                self.waiting("movement arrival range unconfirmed; interaction blocked".into());
                 return true;
             }
             tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, remaining=distance, purpose=?movement.purpose, "owned movement work reached interaction envelope");
@@ -9810,6 +9833,11 @@ impl LaneEngine {
                     (deadline > now).then_some((usize::MAX, target))
                 }),
         );
+        excluded.extend(
+            self.unconfirmed_arrival_targets
+                .iter()
+                .map(|&target| (usize::MAX, target)),
+        );
         excluded
     }
 
@@ -11668,6 +11696,11 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if self.blocked_arrival_target(&action.command) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("previously unconfirmed interaction remains blocked".into());
+            return true;
+        }
         if matches!(
             action.command,
             GameplayCommand::Loot(_)
@@ -12809,6 +12842,7 @@ impl LaneEngine {
         self.quest_waypoint_retry_after.clear();
         self.search_retry_after.clear();
         self.combat_target_retry_after.clear();
+        self.unconfirmed_arrival_targets.clear();
         self.current_work = None;
         self.last_wait_reason = None;
         self.last_dispatch = DispatchOutcome::Rejected;
@@ -17360,7 +17394,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfirmed_interaction_arrival_stops_and_pauses_without_retry() {
+    async fn unconfirmed_interaction_arrival_blocks_only_failed_target() {
         let position = WorldPosition {
             map: 1,
             point: Vec3::new(5.0, 0.0, 0.0),
@@ -17400,15 +17434,24 @@ mod tests {
         assert!(engine.tick_movement().await);
         assert!(engine.pending_movement.is_none());
         assert!(engine.current_work.is_none());
-        assert!(engine.state.pause.contains(PauseReasons::SAFETY));
+        assert!(engine.state.runnable());
+        assert!(engine.blocked_arrival_target(&GameplayCommand::Interact(target)));
+        assert!(!engine.blocked_arrival_target(&GameplayCommand::Interact(EntityId(3))));
+        assert!(engine.target_route_deferred(target));
         let WorkerToProxy::Action(stop) = out.try_recv().expect("stop movement") else {
             panic!("expected stop action");
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
-        assert!(engine.tick_mission().await);
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Interact(target), false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(engine.pending_movement.is_none());
         assert!(
             out.try_recv().is_err(),
-            "paused lane must not retry the action"
+            "blocked interaction must not dispatch or requeue movement"
         );
     }
 
