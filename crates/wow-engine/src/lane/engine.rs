@@ -432,6 +432,7 @@ enum MovementPurpose {
     CorpseRun,
     RepairVendor,
     RepairFundingVendor,
+    GearVendor(EntityId),
     ClassTrainer,
     ClassTrainingVendor,
     ProfessionTrainer,
@@ -484,7 +485,7 @@ const BANK_ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const BANK_RETRY_DELAY: Duration = Duration::from_secs(30);
 const QUEST_SEARCH_ARRIVAL_RANGE: f32 = 18.0;
 const QUEST_LOCAL_SEARCH_RADIUS: f32 = 250.0;
-const QUEST_DEFINITION_ATTEMPTS: u8 = 3;
+const DEFINITION_QUERY_ATTEMPTS: u8 = 3;
 const QUEST_GRIND_PULL_INTERVAL: Duration = Duration::from_secs(45);
 const QUEST_EMPTY_FIELD_INTERVAL: Duration = Duration::from_secs(60);
 const QUEST_EMPTY_FIELD_HORIZON: f32 = 90.;
@@ -900,7 +901,7 @@ pub struct LaneEngine {
     bag_relief_sale_pending: Option<(EntityId, u32, Instant, Option<u64>)>,
     bag_relief_rejected_sales: BTreeSet<EntityId>,
     vendor_sale_retry_after: BTreeMap<EntityId, Instant>,
-    queried_item_templates: BTreeSet<u32>,
+    queried_item_templates: BTreeMap<u32, (u8, Instant)>,
     looted_corpses: BTreeSet<EntityId>,
     corpses_ready_to_loot: BTreeSet<EntityId>,
     los_blocked: BTreeSet<EntityId>,
@@ -1081,7 +1082,7 @@ impl LaneEngine {
             bag_relief_sale_pending: None,
             bag_relief_rejected_sales: BTreeSet::new(),
             vendor_sale_retry_after: BTreeMap::new(),
-            queried_item_templates: BTreeSet::new(),
+            queried_item_templates: BTreeMap::new(),
             looted_corpses: BTreeSet::new(),
             corpses_ready_to_loot: BTreeSet::new(),
             los_blocked: BTreeSet::new(),
@@ -1442,8 +1443,8 @@ impl LaneEngine {
                     && !state.quests.definitions.contains_key(&quest)
                 {
                     items.push(json!({"code":"awaiting_quest_definition","quest":quest,
-                        "attempts":attempts,"attempts_exhausted":attempts>=QUEST_DEFINITION_ATTEMPTS,
-                        "retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then(||until.saturating_duration_since(now).as_millis())}));
+                        "attempts":attempts,"attempts_exhausted":attempts>=DEFINITION_QUERY_ATTEMPTS,
+                        "retry_ms":(attempts<DEFINITION_QUERY_ATTEMPTS).then(||until.saturating_duration_since(now).as_millis())}));
                 }
             }
         }
@@ -1875,7 +1876,7 @@ impl LaneEngine {
                                 .inventory
                                 .item_metadata
                                 .contains_key(&item)
-                            && !self.queried_item_templates.contains(&item)
+                            && !self.queried_item_templates.contains_key(&item)
                             && seen_in_observation.insert(item)
                         {
                             self.query_item_template_once(item).await;
@@ -2478,11 +2479,20 @@ impl LaneEngine {
                     ProtocolObservation::WorldChanged { position, .. } => Some(Some(*position)),
                     _ => None,
                 };
+                let item_template_observed = match &o {
+                    ProtocolObservation::ItemTemplate { item, .. } => Some(*item),
+                    _ => None,
+                };
                 let delta = reduce_with_movement_provenance(
                     &mut self.state.authoritative,
                     o,
                     movement_provenance,
                 );
+                if let Some(item) = item_template_observed {
+                    // A real reply closes this request lifecycle. A later
+                    // session handoff that invalidates the template can hydrate again.
+                    self.queried_item_templates.remove(&item);
+                }
                 if let Some(position) = world_pose {
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
@@ -3544,6 +3554,19 @@ impl LaneEngine {
                 .await;
             self.current_work = focus;
         }
+        if self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|movement| matches!(movement.purpose, MovementPurpose::GearVendor(_)))
+            && !self.solo_gear_vendor_travel_allowed(&snapshot)
+        {
+            let focus = self.current_work.clone();
+            self.stop_active_movement_for_handoff(
+                "discretionary gear quote detour no longer safe or affordable",
+            )
+            .await;
+            self.current_work = focus;
+        }
         if let Some(purpose) =
             self.pending_movement
                 .as_ref()
@@ -3976,6 +3999,37 @@ impl LaneEngine {
                 "inventory is full; no authoritative item instances for safe sales".into(),
             );
             return Some(true);
+        }
+        if snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && self
+                .vendor_sale_candidates(snapshot, VendorSalePurpose::BagRelief, now)
+                .is_empty()
+        {
+            // Inventory observations normally issue the first item queries;
+            // after a player handoff they may have been suppressed or lost.
+            // Retry only missing metadata, including equipped comparisons.
+            let inventory = &snapshot.state.inventory;
+            let missing: BTreeSet<_> = inventory
+                .instances
+                .values()
+                .map(|instance| instance.item)
+                .chain(inventory.equipped_items.values().copied())
+                .filter(|item| *item != 0 && !inventory.item_metadata.contains_key(item))
+                .collect();
+            if let Some(item) = missing
+                .iter()
+                .copied()
+                .find(|&item| self.item_template_retry_ready(item, now))
+            {
+                return Some(self.request_item_template(item).await);
+            }
+            if !missing.is_empty() {
+                self.waiting(format!(
+                    "inventory is full; {} item templates are still unobserved for safe sales",
+                    missing.len()
+                ));
+                return Some(true);
+            }
         }
         let result = self
             .tick_vendor_sales(snapshot, VendorSalePurpose::BagRelief)
@@ -5617,7 +5671,7 @@ impl LaneEngine {
         if let Some(result) = self.tick_profession_trainer_travel(snapshot) {
             return Some(result);
         }
-        None
+        self.tick_solo_gear_vendor_visit(snapshot, Instant::now())
     }
 
     fn maintenance_eligible(&self) -> bool {
@@ -6841,10 +6895,15 @@ impl LaneEngine {
                 self.last_maintenance_status = Some(format!("gear_vendor_list:{}", vendor.0));
                 self.maintenance_retry_after
                     .insert((0, vendor), now + Duration::from_secs(10));
-                Some(
-                    self.propose_command(GameplayCommand::VendorList { vendor }, false)
-                        .await,
-                )
+                let running = self
+                    .propose_command(GameplayCommand::VendorList { vendor }, false)
+                    .await;
+                if self.last_dispatch == DispatchOutcome::Sent
+                    && snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+                {
+                    self.record_solo_gear_price_check(vendor, now);
+                }
+                Some(running)
             }
             wow_policy::maintenance::MaintenanceDecision::GearVendorBuy { vendor, item, slot } => {
                 self.diagnostic(
@@ -6977,7 +7036,9 @@ impl LaneEngine {
     fn queue_vendor_detour(&mut self, destination: WorldPosition, purpose: MovementPurpose) {
         let repair_focus = (matches!(
             purpose,
-            MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor
+            MovementPurpose::RepairVendor
+                | MovementPurpose::RepairFundingVendor
+                | MovementPurpose::GearVendor(_)
         ) || (purpose == MovementPurpose::SearchArea
             && self.bag_relief_needed()))
         .then(|| self.current_work.clone());
@@ -6997,6 +7058,81 @@ impl LaneEngine {
         if let Some(focus) = repair_focus {
             self.current_work = focus;
         }
+    }
+
+    fn solo_gear_vendor_travel_allowed(&self, snapshot: &Snapshot) -> bool {
+        let inventory = &snapshot.state.inventory;
+        matches!(self.state.mission.intent, MissionIntent::Quest | MissionIntent::Goal { .. })
+            && self.urgent_maintenance_safe(snapshot)
+            && self.state.mission.permissions.contains(PermissionSet::MOVE)
+            && !self.bag_relief_needed()
+            && !wow_policy::maintenance::equipment_needs_repair(inventory.equipment_condition)
+            && self.repair_funding.is_none()
+            && self.class_training_funding.is_none()
+            && inventory.money_authoritative
+            && inventory.free_slots_authoritative
+            && inventory.free_slots > 0
+            // Discretionary travel reserves the normal wallet buffer even for
+            // low-level characters who may buy cheaper gear while already nearby.
+            && wow_policy::maintenance::vendor_gear_purchase_budget(inventory.money) > 0
+    }
+
+    fn record_solo_gear_price_check(&mut self, vendor: EntityId, now: Instant) {
+        for target in [vendor, EntityId(0)] {
+            self.maintenance_retry_after.insert(
+                (
+                    wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
+                    target,
+                ),
+                now + wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_INTERVAL,
+            );
+        }
+    }
+
+    fn tick_solo_gear_vendor_visit(&mut self, snapshot: &Snapshot, now: Instant) -> Option<bool> {
+        if !self.solo_gear_vendor_travel_allowed(snapshot)
+            || self.pending_movement.is_some()
+            || nearby_sell_vendor(snapshot).is_some()
+            || self
+                .maintenance_retry_after
+                .get(&(
+                    wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
+                    EntityId(0),
+                ))
+                .is_some_and(|deadline| *deadline > now)
+        {
+            return None;
+        }
+        let player = snapshot.state.session.character_guid.map(EntityId)?;
+        if !wow_policy::maintenance::vendor_gear_purchase_allowed(snapshot, player) {
+            return None;
+        }
+        let position = self.active_mover_position()?;
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let (vendor, destination) = nearest_interactable_unit(
+            &snapshot.state.entities.0,
+            position,
+            Some(FUNDING_VENDOR_RADIUS),
+            |entity| {
+                catalog.vendor_offers_service(
+                    entity.entry,
+                    wow_infra::world_knowledge::VendorKind::Sell,
+                ) && catalog.vendor_offers_service(
+                    entity.entry,
+                    wow_infra::world_knowledge::VendorKind::Repair,
+                ) && !self
+                    .maintenance_retry_after
+                    .get(&(
+                        wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
+                        entity.id,
+                    ))
+                    .is_some_and(|deadline| *deadline > now)
+            },
+        )?;
+        self.record_solo_gear_price_check(vendor, now);
+        self.queue_vendor_detour(destination, MovementPurpose::GearVendor(vendor));
+        tracing::info!(lane=?self.state.lane, ?vendor, "solo discretionary gear price check selected an observed repair/sell vendor");
+        Some(true)
     }
 
     fn repair_funding_safe(&self, snapshot: &Snapshot) -> bool {
@@ -8320,10 +8456,32 @@ impl LaneEngine {
                     movement.purpose,
                     MovementPurpose::RepairVendor
                         | MovementPurpose::RepairFundingVendor
+                        | MovementPurpose::GearVendor(_)
                         | MovementPurpose::Mailbox
                 )
             {
                 self.current_work = None;
+            }
+            if let MovementPurpose::GearVendor(vendor) = movement.purpose {
+                let snapshot = Snapshot::from_state(&self.state.authoritative);
+                let mut stopped = snapshot.clone();
+                stopped.state.position.moving = false;
+                if self.solo_gear_vendor_travel_allowed(&snapshot)
+                    && self.authoritative_player_id().is_some_and(|player| {
+                        wow_policy::maintenance::vendor_gear_purchase_allowed(&stopped, player)
+                    })
+                    && nearby_sell_vendor_if(&snapshot, |id| id == vendor).is_some()
+                {
+                    return self
+                        .dispatch_maintenance_decision(
+                            &snapshot,
+                            Instant::now(),
+                            wow_policy::maintenance::MaintenanceDecision::GearVendorList { vendor },
+                        )
+                        .await
+                        .unwrap_or(true);
+                }
+                return true;
             }
             if let Some(resume) = movement.resume.take() {
                 let work_key = movement.work.key.clone();
@@ -10811,7 +10969,7 @@ impl LaneEngine {
                 .quest_definition_retry
                 .get(&quest)
                 .is_some_and(|&(attempts, until)| {
-                    attempts >= QUEST_DEFINITION_ATTEMPTS || now < until
+                    attempts >= DEFINITION_QUERY_ATTEMPTS || now < until
                 })
     }
 
@@ -10831,7 +10989,7 @@ impl LaneEngine {
             self.diagnostic(
                 DiagnosticStream::Transition, "progress_recovery",
                 serde_json::json!({"activity":"quest_definition","quest":quest,"action":"defer_definition",
-                    "attempts":attempts,"retry_ms":(attempts<QUEST_DEFINITION_ATTEMPTS).then_some(delay.as_millis())}),
+                    "attempts":attempts,"retry_ms":(attempts<DEFINITION_QUERY_ATTEMPTS).then_some(delay.as_millis())}),
             );
         }
         running
@@ -11030,7 +11188,7 @@ impl LaneEngine {
                     &snapshot, item, spell,
                 ) {
                     wow_policy::questing::objectives::ItemUseMetadataStatus::Missing => {
-                        if !self.queried_item_templates.contains(&item) {
+                        if !self.queried_item_templates.contains_key(&item) {
                             tracing::info!(lane=?self.state.lane, quest, item, spell, "requesting item metadata before quest item use");
                             return self.query_item_template_once(item).await;
                         }
@@ -11568,7 +11726,7 @@ impl LaneEngine {
                         if let Some(item) = missing
                             .iter()
                             .copied()
-                            .find(|item| !self.queried_item_templates.contains(item))
+                            .find(|item| !self.queried_item_templates.contains_key(item))
                         {
                             tracing::debug!(lane=?self.state.lane, quest, item, "requesting item metadata to compare quest rewards");
                             return self.query_item_template_once(item).await;
@@ -13249,15 +13407,31 @@ impl LaneEngine {
     }
 
     async fn query_item_template_once(&mut self, item: u32) -> bool {
-        if self.queried_item_templates.contains(&item) {
+        if self.queried_item_templates.contains_key(&item) {
             return true;
         }
+        self.request_item_template(item).await
+    }
+
+    fn item_template_retry_ready(&self, item: u32, now: Instant) -> bool {
+        self.queried_item_templates
+            .get(&item)
+            .is_none_or(|&(attempts, until)| attempts < DEFINITION_QUERY_ATTEMPTS && now >= until)
+    }
+
+    async fn request_item_template(&mut self, item: u32) -> bool {
         let running = self
             .propose_command(GameplayCommand::QueryItem { item }, false)
             .await;
         // Worker liveness does not mean the query passed action validation.
         if running && self.last_dispatch == DispatchOutcome::Sent {
-            self.queried_item_templates.insert(item);
+            let attempts = self
+                .queried_item_templates
+                .get(&item)
+                .map_or(1, |(attempts, _)| attempts.saturating_add(1));
+            let delay = Duration::from_secs(if attempts == 1 { 5 } else { 20 });
+            self.queried_item_templates
+                .insert(item, (attempts, Instant::now() + delay));
         }
         running
     }
@@ -19557,6 +19731,219 @@ mod tests {
         );
         let (engine, proxy) = test_engine(Mission::quest(MissionId(1)), state);
         (engine, proxy, vendor, item_guid)
+    }
+
+    #[tokio::test]
+    async fn solo_full_bag_relief_sells_inferior_ordinary_gear_only_after_backpack_enchant_evidence()
+     {
+        use wow_state::inventory::ItemTemplateMetadata;
+        let (mut engine, mut proxy, vendor, item_guid) = vendor_sale_fixture(0);
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(8);
+        state.entities.0.get_mut(&EntityId(1)).unwrap().level = Some(6);
+        state.inventory.equipment_slots_authoritative = true;
+        for (item, armor) in [(39, 10), (40, 100)] {
+            state.inventory.item_metadata.insert(
+                item,
+                ItemTemplateMetadata {
+                    item_class: 4,
+                    subclass: 1,
+                    inventory_type: 1,
+                    quality: 1,
+                    armor,
+                    sell_price: 10,
+                    ..Default::default()
+                },
+            );
+        }
+        state.inventory.equipped_items.insert(0, 40);
+        let snapshot = Snapshot::from_state(state);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "unknown enchant never authorizes sale"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::OwnedItemPermanentEnchants {
+                        slots: BTreeMap::from([(item_guid, 17)]),
+                    }
+                ))
+                .await
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "known enchanted item stays protected"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::OwnedItemPermanentEnchants {
+                        slots: BTreeMap::from([(item_guid, 0)]),
+                    }
+                ))
+                .await
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::VendorSell { vendor, item: 39, item_guid, count: 1 }));
+    }
+
+    #[test]
+    fn solo_gear_quote_visit_uses_observed_local_vendor_and_preserves_quest_focus() {
+        let (mut engine, mut proxy, vendor, _) = vendor_sale_fixture(5);
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let entry = catalog
+            .world()
+            .vendor_services
+            .iter()
+            .find(|service| service.can_repair && service.can_sell)
+            .unwrap()
+            .entry_id;
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(8);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.money_authoritative = true;
+        let npc = state.entities.0.get_mut(&vendor).unwrap();
+        npc.entry = entry;
+        npc.position.as_mut().unwrap().point.x += 30.;
+        let destination = npc.position.unwrap();
+        state.inventory.vendor = None;
+        state.inventory.vendor_inventory = None;
+        state.inventory.money = 1;
+        let now = Instant::now();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_solo_gear_vendor_visit(&snapshot, now), None);
+        engine.state.authoritative.inventory.money = 10_000;
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_solo_gear_vendor_visit(&snapshot, now), None);
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.state.authoritative.inventory.free_slots = 0;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_solo_gear_vendor_visit(&snapshot, now), None);
+        engine.state.authoritative.inventory.free_slots = 5;
+        let original = engine.set_work(QuestWorkKey::TurnIn { quest: 77 });
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            Some(true)
+        );
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .is_some_and(|route| route.purpose == MovementPurpose::GearVendor(vendor)
+                    && route.destination == destination)
+        );
+        assert_eq!(
+            engine.current_work.as_ref().map(|work| work.id),
+            Some(original.id)
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "existing route owns travel; no premature price request"
+        );
+        engine.pending_movement = None;
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "no repeat visit during cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn solo_gear_price_check_records_discretionary_cooldown_on_sent_request() {
+        let (mut engine, mut proxy, vendor, _) = vendor_sale_fixture(5);
+        engine.state.authoritative.inventory.vendor = None;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let now = Instant::now();
+        assert_eq!(
+            engine
+                .dispatch_maintenance_decision(
+                    &snapshot,
+                    now,
+                    wow_policy::maintenance::MaintenanceDecision::GearVendorList { vendor }
+                )
+                .await,
+            Some(true)
+        );
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::VendorList { vendor }));
+        assert_eq!(
+            engine.maintenance_retry_after.get(&(
+                wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
+                vendor
+            )),
+            Some(&(now + wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_INTERVAL))
+        );
+        assert_eq!(
+            engine.maintenance_retry_after.get(&(0, vendor)),
+            Some(&(now + Duration::from_secs(10)))
+        );
+    }
+
+    #[tokio::test]
+    async fn solo_full_bag_relief_retries_unobserved_item_templates_and_sells_proven_junk() {
+        let (mut engine, mut proxy, vendor, item_guid) = vendor_sale_fixture(0);
+        let metadata = engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .remove(&39)
+            .unwrap();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::QueryItem { item: 39 }));
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(proxy.try_recv().is_err(), "do not retry immediately");
+        for _ in 1..DEFINITION_QUERY_ATTEMPTS {
+            engine.queried_item_templates.get_mut(&39).unwrap().1 =
+                Instant::now() - Duration::from_secs(1);
+            assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::QueryItem { item: 39 }));
+        }
+        engine.queried_item_templates.get_mut(&39).unwrap().1 =
+            Instant::now() - Duration::from_secs(1);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "unobserved item never sells; query is bounded"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::ItemTemplate { item: 39, metadata }
+                ))
+                .await
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::VendorSell { vendor, item: 39, item_guid, count: 1 }));
+    }
+
+    #[tokio::test]
+    async fn grouped_bag_relief_does_not_start_solo_item_metadata_retry() {
+        let (mut engine, mut proxy, _, _) = vendor_sale_fixture(0);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .remove(&39);
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_bag_relief(&snapshot).await, Some(true));
+        assert!(proxy.try_recv().is_err());
+        assert!(engine.queried_item_templates.is_empty());
     }
 
     #[tokio::test]
@@ -28531,7 +28918,7 @@ mod tests {
             engine.select_incomplete_quest().map(|(quest, _)| quest),
             Some(43)
         );
-        for _ in 1..QUEST_DEFINITION_ATTEMPTS {
+        for _ in 1..DEFINITION_QUERY_ATTEMPTS {
             engine.quest_definition_retry.get_mut(&42).unwrap().1 =
                 Instant::now() - Duration::from_secs(1);
             assert!(engine.tick_selected_quest(42, None).await);

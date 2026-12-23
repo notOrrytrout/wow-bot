@@ -96,10 +96,8 @@ impl LaneEngine {
         match item_use_metadata_status(&snapshot, lesson.item, lesson.spell) {
             ItemUseMetadataStatus::Matches => {}
             ItemUseMetadataStatus::Missing => {
-                if self.queried_item_templates.insert(lesson.item) {
-                    return self
-                        .propose_command(GameplayCommand::QueryItem { item: lesson.item }, false)
-                        .await;
+                if !self.queried_item_templates.contains_key(&lesson.item) {
+                    return self.query_item_template_once(lesson.item).await;
                 }
                 self.waiting(format!(
                     "hunter quest {quest} is waiting for authoritative rod metadata"

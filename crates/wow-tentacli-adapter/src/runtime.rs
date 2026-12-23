@@ -481,27 +481,8 @@ impl ObjectObservationRuntime {
                     .and_then(|player| player.faction_template());
                 if let Some(player) = self.player_guid
                     && let Some(owner) = map.get(&PackedGuid(player.0))
-                    && let Some(slots) = inventory_slot_guids(owner)
                 {
-                    for (slot, guid) in slots.iter().enumerate().take(39) {
-                        if (19..23).contains(&slot) {
-                            continue;
-                        } // bag containers
-                        let Some(guid) = guid.filter(|guid| *guid != 0) else {
-                            continue;
-                        };
-                        let Some(item) = map.get(&PackedGuid(guid)).filter(|item| {
-                            item.object_type_id() == ObjectTypeId::Item
-                                && item_owned_by(item, player)
-                        }) else {
-                            continue;
-                        };
-                        if let Some(enchant) =
-                            permanent_enchant_id(item.item_fields.get(&ItemField::Enchantment))
-                        {
-                            permanent_enchants.insert(EntityId(guid), enchant);
-                        }
-                    }
+                    permanent_enchants = owned_item_permanent_enchants(owner, map, player);
                 }
 
                 let controlled_mover = self.player_guid.and_then(|player| {
@@ -957,6 +938,29 @@ fn equipped_item_instances_of(
         );
     }
     Some(equipped)
+}
+
+fn owned_item_permanent_enchants(
+    owner: &Object,
+    map: &ObjectMap,
+    player: EntityId,
+) -> BTreeMap<EntityId, u32> {
+    // Equipment and backpack slots are different stock player fields.
+    // Do not infer a backpack item's enchant state from equipment slots.
+    inventory_slot_guids(owner)
+        .into_iter()
+        .flatten()
+        .take(19)
+        .chain(observed_backpack_slots(owner).into_iter().flatten())
+        .filter_map(|guid| guid.filter(|guid| *guid != 0))
+        .filter_map(|guid| {
+            let item = map.get(&PackedGuid(guid)).filter(|item| {
+                item.object_type_id() == ObjectTypeId::Item && item_owned_by(item, player)
+            })?;
+            let enchant = permanent_enchant_id(item.item_fields.get(&ItemField::Enchantment))?;
+            Some((EntityId(guid), enchant))
+        })
+        .collect()
 }
 
 fn permanent_enchant_id(field: Option<&FieldValue>) -> Option<u32> {
@@ -2296,6 +2300,56 @@ mod tests {
         assert_eq!(field_u32(&FieldValue::Integer(12)), Some(12));
         assert_eq!(field_u32(&FieldValue::Integer(-1)), None);
         assert_eq!(field_u32(&FieldValue::Bytes(12)), None);
+    }
+
+    #[test]
+    fn permanent_enchant_projection_uses_separate_owned_equipment_and_backpack_slots() {
+        let owner = EntityId(1);
+        let mut player = inventory_object(owner.0, ObjectTypeId::Player);
+        let mut worn = EMPTY_EQUIPPED.to_vec();
+        worn[0] = Some(10);
+        worn[19] = Some(20); // bag container is not sale gear
+        player
+            .player_fields
+            .insert(PlayerField::InvSlot, FieldValue::LongArray(worn));
+        let mut backpack = EMPTY_BACKPACK.to_vec();
+        for (index, guid) in [11, 12, 13, 14].into_iter().enumerate() {
+            backpack[index] = Some(guid);
+        }
+        player
+            .player_fields
+            .insert(PlayerField::PackSlot, FieldValue::LongArray(backpack));
+        let item = |guid, player, enchant: Option<FieldValue>| {
+            let mut object = inventory_object(guid, ObjectTypeId::Item);
+            object
+                .item_fields
+                .insert(ItemField::Owner, FieldValue::Long(player));
+            if let Some(enchant) = enchant {
+                object.item_fields.insert(ItemField::Enchantment, enchant);
+            }
+            object
+        };
+        let mut map = ObjectMap::default();
+        map.insert(PackedGuid(10), item(10, owner.0, None));
+        map.insert(PackedGuid(11), item(11, owner.0, None));
+        map.insert(
+            PackedGuid(12),
+            item(
+                12,
+                owner.0,
+                Some(FieldValue::CustomArray(vec![vec![Some(
+                    FieldValue::Integer(41),
+                )]])),
+            ),
+        );
+        map.insert(PackedGuid(13), item(13, 2, None)); // wrong owner
+        // Slot 14 has no object evidence. Unreferenced buyback and bag containers must not appear.
+        map.insert(PackedGuid(15), item(15, owner.0, None));
+        map.insert(PackedGuid(20), item(20, owner.0, None));
+        assert_eq!(
+            owned_item_permanent_enchants(&player, &map, owner),
+            BTreeMap::from([(EntityId(10), 0), (EntityId(11), 0), (EntityId(12), 41)])
+        );
     }
 
     #[test]

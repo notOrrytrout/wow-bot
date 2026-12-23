@@ -1987,6 +1987,12 @@ fn best_gear_destination(
 }
 
 /// Buy an optional gear upgrade only from a current nearby seller and within a small wallet cap.
+/// Separate discretionary quote cooldown from the shared short vendor-open
+/// retry, so bag sales, repairs, and essential supplies are not delayed.
+pub const SOLO_GEAR_PRICE_CHECK_RETRY_KEY: u32 = u32::MAX - 1;
+/// An occasional nearby price check, even when only a small budget is available.
+pub const SOLO_GEAR_PRICE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
+
 fn gear_vendor_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
@@ -1997,6 +2003,10 @@ fn gear_vendor_upgrade(
     let inventory = &snapshot.state.inventory;
     let vendor = nearby_vendor?;
     if !vendor_gear_purchase_allowed(snapshot, player) {
+        return None;
+    }
+    let solo = snapshot.state.group.lifecycle == GroupLifecycle::Solo;
+    if solo && (!inventory.money_authoritative || !inventory.free_slots_authoritative) {
         return None;
     }
     if retry_after
@@ -2017,6 +2027,13 @@ fn gear_vendor_upgrade(
         .as_ref()
         .filter(|offers| offers.vendor == vendor && inventory.vendor == Some(vendor));
     let Some(offers) = offers else {
+        if solo
+            && retry_after
+                .get(&(SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor))
+                .is_some_and(|deadline| *deadline > now)
+        {
+            return None;
+        }
         return Some(MaintenanceDecision::GearVendorList { vendor });
     };
     let affordable_gear_lot = |offer: &wow_state::inventory::VendorOffer| {
@@ -4689,7 +4706,9 @@ mod tests {
         state.inventory.instances_authoritative = true;
         state.inventory.equipment_slots_authoritative = true;
         state.inventory.free_slots = 2;
+        state.inventory.free_slots_authoritative = true;
         state.inventory.money = 10_000;
+        state.inventory.money_authoritative = true;
         state.inventory.vendor = Some(vendor);
         state.entities.0.insert(
             EntityId(7),
@@ -4801,6 +4820,58 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(&snapshot, &BTreeMap::new(), now, Some(vendor)),
             None
+        );
+    }
+
+    #[test]
+    fn solo_price_checks_require_wallet_and_reserve_and_are_bounded_per_vendor() {
+        let (mut state, vendor, _) = gear_vendor_state();
+        let player = EntityId(7);
+        let now = Instant::now();
+        let retry = BTreeMap::from([(
+            (SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor),
+            now + SOLO_GEAR_PRICE_CHECK_INTERVAL,
+        )]);
+        let decide = |state: &AuthoritativeState, cooldown: &BTreeMap<_, _>, at| {
+            gear_vendor_upgrade(
+                &Snapshot::from_state(state),
+                player,
+                cooldown,
+                at,
+                Some(vendor),
+            )
+        };
+        state.inventory.money_authoritative = false;
+        assert_eq!(decide(&state, &BTreeMap::new(), now), None);
+        state.inventory.money_authoritative = true;
+        state.inventory.money = 1;
+        assert_eq!(decide(&state, &BTreeMap::new(), now), None);
+        state.inventory.money = 10_000;
+        assert_eq!(decide(&state, &retry, now), None);
+        assert_eq!(
+            decide(&state, &retry, now + SOLO_GEAR_PRICE_CHECK_INTERVAL),
+            Some(MaintenanceDecision::GearVendorList { vendor })
+        );
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 500)],
+        });
+        state.inventory.item_metadata.insert(100, gear_metadata(10));
+        assert_eq!(
+            decide(&state, &retry, now),
+            Some(MaintenanceDecision::GearVendorBuy {
+                vendor,
+                item: 100,
+                slot: 3,
+            }),
+            "existing observed affordable and substantial upgrade remains eligible"
+        );
+        state.inventory.vendor_inventory = None;
+        state.group.lifecycle = GroupLifecycle::Active;
+        assert_eq!(
+            decide(&state, &retry, now),
+            Some(MaintenanceDecision::GearVendorList { vendor }),
+            "solo discretionary cooldown does not change group behavior"
         );
     }
 

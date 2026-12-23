@@ -31,6 +31,7 @@ impl PendingMovement {
             | MovementPurpose::EmptyQuestHub
             | MovementPurpose::RepairVendor
             | MovementPurpose::RepairFundingVendor
+            | MovementPurpose::GearVendor(_)
             | MovementPurpose::ClassTrainer
             | MovementPurpose::ClassTrainingVendor
             | MovementPurpose::ProfessionTrainer
