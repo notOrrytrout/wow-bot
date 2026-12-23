@@ -2095,6 +2095,7 @@ async fn configured_world(
                 let mut player_movement_prediction = None;
                 let mut proxy_handoff_stamp = None;
                 let mut near_transfer_arrival = None;
+                let mut validated_near_teleport_pose = None;
                 if frame.opcode == 0x00C7 {
                     let expected_ack = pending_near_teleport_ack;
                     let decoded_ack = validate_near_teleport_ack(
@@ -2111,17 +2112,9 @@ async fn configured_world(
                         (decoded_ack, pending_near_teleport_position)
                         && mover == expected_mover
                     {
-                        if transfer == AttendedTransfer::Near && player_guid == Some(mover) {
-                            near_transfer_arrival = Some((mover, position, flags, client_time));
-                        }
-                        movement_clock.observe(client_time);
-                        if controlled_mover == Some(mover) {
-                            controlled_position = Some(position);
-                        } else {
-                            canonical_position = Some(position);
-                        }
-                        server_motion.reset_to(mover, position, client_time);
-                        projected_mover = Some(mover);
+                        // The correction is server-owned, but do not advance
+                        // the acknowledged pose until the fenced upstream write.
+                        validated_near_teleport_pose = Some((mover, position, flags, client_time));
                     }
                     let sequence = next_movement_sequence(&mut movement_mirror_sequence);
                     proxy_handoff_stamp = Some(MovementStamp::new(
@@ -2173,31 +2166,19 @@ async fn configured_world(
                         _ => false,
                     };
                     let explicit_opcode = is_explicit_player_movement_intent(frame.opcode);
-                    let mut invalid_player_position = false;
-                    if let Some((_, _, _, point, _)) = decoded
-                        && (explicit_opcode || !matching_bot_echo)
-                        && let Err(reason) = validate_movement_position(
-                            canonical_position,
-                            point,
-                            100,
-                            MovementSource::Player,
-                        )
-                    {
-                        invalid_player_position = true;
-                        suppress_client_movement_upstream = true;
-                        tracing::warn!(account=%account_name, source="player", opcode=frame.opcode, reason, "dropped player movement outside the accepted position bounds");
-                    }
-                    let mut explicit_player_intent = decoded.is_some_and(|(guid, flags, _, _, _)| {
-                        match validate_player_takeover(frame.opcode, guid, flags, player_guid) {
-                            Ok(()) => true,
-                            Err(reason) if is_explicit_player_movement_intent(frame.opcode) => {
-                                tracing::warn!(account=%account_name, source="player", sequence=movement_mirror_sequence, session=movement_session_id, world_generation=movement_world_generation, opcode=frame.opcode, mover=?guid, expected_mover=?player_guid, flags, owner=?ownership_state.borrow().mode, ownership_generation=?ownership_state.borrow().generation, movement_epoch=?ownership_state.borrow().movement_epoch, reason, "dropped invalid player movement takeover packet");
+                    let explicit_player_intent = match decoded {
+                        Some(motion) => match validate_attended_player_movement(
+                            frame.opcode, motion, player_guid, canonical_position,
+                        ) {
+                            Ok(explicit) => explicit,
+                            Err(reason) => {
+                                suppress_client_movement_upstream = true;
+                                tracing::warn!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, mover=?motion.0, expected_mover=?player_guid, reason, "dropped invalid attended player movement");
                                 false
                             }
-                            Err(_) => false,
-                        }
-                    });
-                    explicit_player_intent &= !invalid_player_position;
+                        },
+                        None => false,
+                    };
                     let invalid_explicit_packet = explicit_opcode && !explicit_player_intent;
 
                     if invalid_explicit_packet {
@@ -2234,13 +2215,6 @@ async fn configured_world(
                         suppress_client_movement_upstream = true;
                         let owner = *ownership_state.borrow();
                         tracing::warn!(account=%account_name, source="player", sequence=packet_sequence, session=movement_session_id, opcode=frame.opcode, owner=?owner.mode, attended_control=?owner.attended_control, ownership_generation=owner.generation.get(), movement_epoch=owner.movement_epoch.get(), world_generation=movement_world_generation, reason="malformed movement packet layout", "dropped malformed player movement packet");
-                    } else if decoded.is_some_and(|(guid, _, _, _, _)| player_guid != Some(guid))
-                        && !matching_bot_echo
-                        && !invalid_explicit_packet
-                    {
-                        suppress_client_movement_upstream = true;
-                        let owner = *ownership_state.borrow();
-                        tracing::warn!(account=%account_name, source="player", sequence=packet_sequence, session=movement_session_id, opcode=frame.opcode, mover=?decoded.map(|value| value.0), expected_mover=?player_guid, owner=?owner.mode, attended_control=?owner.attended_control, ownership_generation=owner.generation.get(), movement_epoch=owner.movement_epoch.get(), world_generation=movement_world_generation, reason="mover GUID is not the active player", "dropped player movement packet");
                     }
 
                     if !suppress_client_movement_upstream && !explicit_player_intent
@@ -2375,7 +2349,10 @@ async fn configured_world(
                     continue;
                 }
                 let manual_talent = is_player_talent_request(frame.opcode, &frame.body);
-                if manual_talent || is_player_cast_request(frame.opcode, &frame.body) {
+                let manual_interact = player_guid.is_some()
+                    && canonical_position.is_some()
+                    && is_player_targeted_action_request(frame.opcode, &frame.body);
+                if manual_talent || manual_interact || is_player_cast_request(frame.opcode, &frame.body) {
                     let original_owner = ownership_state.borrow().generation;
                     let (committed, receiver) = oneshot::channel();
                     let at = std::time::Instant::now();
@@ -2449,6 +2426,19 @@ async fn configured_world(
                     }
                 } else if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
                 if frame.opcode == 0x00C7 {
+                    if let Some((mover, position, flags, client_time)) = validated_near_teleport_pose {
+                        if transfer == AttendedTransfer::Near && player_guid == Some(mover) {
+                            near_transfer_arrival = Some((mover, position, flags, client_time));
+                        }
+                        movement_clock.observe(client_time);
+                        if controlled_mover == Some(mover) {
+                            controlled_position = Some(position);
+                        } else {
+                            canonical_position = Some(position);
+                        }
+                        server_motion.reset_to(mover, position, client_time);
+                        projected_mover = Some(mover);
+                    }
                     pending_near_teleport_ack = None;
                     pending_near_teleport_position = None;
                 }
@@ -5291,6 +5281,19 @@ mod runtime_chat_tests {
         assert!(
             validate_near_teleport_ack(&body, Some((EntityId(7), 0x21)), Some(EntityId(7)), None)
                 .is_err()
+        );
+        assert!(
+            validate_near_teleport_ack(&body, Some((EntityId(7), 0x20)), Some(EntityId(8)), None)
+                .is_err()
+        );
+        assert_eq!(
+            validate_near_teleport_ack(
+                &body,
+                Some((EntityId(7), 0x20)),
+                Some(EntityId(8)),
+                Some(EntityId(7))
+            ),
+            Ok((EntityId(7), 0x20, 99)),
         );
         assert!(
             validate_near_teleport_ack(

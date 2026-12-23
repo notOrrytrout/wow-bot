@@ -344,12 +344,9 @@ pub(super) fn parse_server_near_teleport(body: &[u8]) -> Option<(EntityId, u32, 
     let z = f32::from_le_bytes(position.get(8..12)?.try_into().ok()?);
     let orientation = f32::from_le_bytes(position.get(12..16)?.try_into().ok()?);
     let point = Vec3::new(x, y, z);
-    (point.is_finite() && orientation.is_finite()).then_some((
-        EntityId(guid),
-        flags,
-        point,
-        orientation,
-    ))
+    (orientation.is_finite()
+        && validate_movement_position(None, point, 0, MovementSource::Player).is_ok())
+    .then_some((EntityId(guid), flags, point, orientation))
 }
 
 fn timestamp_is_after(candidate: u32, previous: u32) -> bool {
@@ -488,6 +485,14 @@ const WOTLK_CMSG_CAST_SPELL: u32 = 0x012E;
 // This does not accept, reject, or modify the packet sent to the realm.
 pub(super) fn is_player_cast_request(opcode: u32, body: &[u8]) -> bool {
     opcode == WOTLK_CMSG_CAST_SPELL && body.len() >= 10 && body[1..5].iter().any(|&byte| byte != 0)
+}
+
+/// A complete manual targeted action signals player control. The realm still
+/// validates the action and target; this observation grants no gameplay authority.
+pub(super) fn is_player_targeted_action_request(opcode: u32, body: &[u8]) -> bool {
+    matches!(opcode, 0x0141 | 0x015D | 0x00B1 | 0x0481)
+        && body.len() == 8
+        && wow_domain::binary::u64_le_at(body, 0).is_some_and(|guid| guid != 0)
 }
 
 const WOTLK_CMSG_LEARN_TALENT: u32 = 0x0251;
@@ -1353,6 +1358,18 @@ fn player_cast_activity_requires_a_real_spell_request() {
 
 #[cfg(test)]
 #[test]
+fn player_targeted_activity_requires_complete_nonzero_target() {
+    let target = 7_u64.to_le_bytes();
+    for opcode in [0x0141, 0x015D, 0x00B1, 0x0481] {
+        assert!(is_player_targeted_action_request(opcode, &target));
+        assert!(!is_player_targeted_action_request(opcode, &target[..7]));
+        assert!(!is_player_targeted_action_request(opcode, &[0; 8]));
+    }
+    assert!(!is_player_targeted_action_request(0, &target));
+}
+
+#[cfg(test)]
+#[test]
 fn player_talent_activity_requires_a_complete_character_talent_request() {
     let pair = [124, 0, 0, 0, 2, 0, 0, 0];
     assert!(is_player_talent_request(WOTLK_CMSG_LEARN_TALENT, &pair));
@@ -1912,6 +1929,29 @@ pub(super) fn movement_matches_bot_visual(
 
 pub(super) fn should_suppress_bot_echo(matching_echo: bool) -> bool {
     matching_echo
+}
+
+/// Validate position and active-mover evidence before any attended movement
+/// can be forwarded or used as a takeover. Valid feedback is not takeover.
+pub(super) fn validate_attended_player_movement(
+    opcode: u32,
+    (mover, flags, _, point, orientation): (EntityId, u32, u32, Vec3, f32),
+    expected_mover: Option<EntityId>,
+    canonical: Option<WorldPosition>,
+) -> Result<bool, &'static str> {
+    if !is_player_movement_opcode(opcode) || mover == EntityId(0) || expected_mover != Some(mover) {
+        return Err("movement mover GUID does not match the active player");
+    }
+    if !orientation.is_finite() {
+        return Err("movement orientation is not finite");
+    }
+    let canonical = canonical.ok_or("movement has no current canonical position")?;
+    validate_movement_position(Some(canonical), point, 100, MovementSource::Player)?;
+    if is_explicit_player_movement_intent(opcode) {
+        validate_player_takeover(opcode, mover, flags, expected_mover)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Check whether a client movement packet is valid physical takeover input.
@@ -2969,6 +3009,110 @@ mod movement_clock_tests {
         let mut malformed_tail = ack;
         malformed_tail.pop();
         assert!(validate_movement_correction_ack(0x00E3, &malformed_tail, expected).is_err());
+    }
+
+    #[test]
+    fn attended_movement_checks_current_position_and_mover_before_explicit_takeover_or_feedback() {
+        let player = EntityId(7);
+        let canonical = WorldPosition {
+            map: 0,
+            point: Vec3::new(10., 20., 0.),
+            orientation: 0.,
+        };
+        let motion = |mover, flags, point, orientation| (mover, flags, 1, point, orientation);
+        let local = Vec3::new(11., 20., 0.);
+        assert_eq!(
+            validate_attended_player_movement(
+                0x0B5,
+                motion(player, 1, local, 0.),
+                Some(player),
+                Some(canonical)
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_attended_player_movement(
+                0x0EE,
+                motion(player, 0, local, 0.),
+                Some(player),
+                Some(canonical)
+            ),
+            Ok(false)
+        );
+        // Neither a direct command nor passive feedback may establish a new
+        // position from missing, stale, or invalid coordinate evidence.
+        for opcode in [0x0B5, 0x0EE] {
+            let flags = if opcode == 0x0B5 { 1 } else { 0 };
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(player, flags, local, 0.),
+                    Some(player),
+                    None
+                )
+                .is_err()
+            );
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(EntityId(8), flags, local, 0.),
+                    Some(player),
+                    Some(canonical)
+                )
+                .is_err()
+            );
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(player, flags, Vec3::new(f32::NAN, 0., 0.), 0.),
+                    Some(player),
+                    Some(canonical)
+                )
+                .is_err()
+            );
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(player, flags, local, f32::NAN),
+                    Some(player),
+                    Some(canonical)
+                )
+                .is_err()
+            );
+            let stale = Vec3::new(
+                canonical.point.x + MAX_PLAYER_PACKET_DELTA_YARDS + 1.,
+                canonical.point.y,
+                0.,
+            );
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(player, flags, stale, 0.),
+                    Some(player),
+                    Some(canonical)
+                )
+                .is_err()
+            );
+            let outside = Vec3::new(MAX_ABS_COORDINATE + 1., 0., 0.);
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    motion(player, flags, outside, 0.),
+                    Some(player),
+                    Some(canonical)
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_attended_player_movement(
+                0x0B5,
+                motion(player, 0, local, 0.),
+                Some(player),
+                Some(canonical)
+            )
+            .is_err()
+        );
     }
 
     #[test]
