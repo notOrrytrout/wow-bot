@@ -9677,6 +9677,21 @@ impl LaneEngine {
 
     fn release_failed_route(&mut self, movement: &PendingMovement) {
         self.watch_route_progress(movement, ProgressOutcome::Unconfirmed);
+        // A terminated movement must not pass the same failed cached
+        // corridor into a new movement ID on the next bounded retry.
+        if movement.runtime.epoch == self.state.movement_epoch
+            && let Some(position) = self.active_mover_position()
+            && self.movement_controller.as_ref().is_some_and(|controller| {
+                controller.invalidate_matching_route(position, movement.route_target())
+            })
+        {
+            self.diagnostic(
+                DiagnosticStream::Navigation,
+                "failed_route_invalidated",
+                serde_json::json!({"movement_id": movement.runtime.id.0,
+                    "work_id": movement.work.id.0, "destination": movement.destination}),
+            );
+        }
         if movement.purpose == MovementPurpose::SearchArea {
             self.record_failed_search_destination(movement);
         } else if let MovementPurpose::GroupFollow(key) = movement.purpose {

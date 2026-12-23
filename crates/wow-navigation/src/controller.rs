@@ -318,6 +318,23 @@ impl MovementController {
         *lock_recover(&self.geometry) = None;
     }
 
+    /// Invalidate only a corridor that would otherwise be reused by this
+    /// failed movement's current pose and destination. An unrelated installed
+    /// route must survive cleanup of old work.
+    pub fn invalidate_matching_route(&self, current: WorldPosition, destination: Vec3) -> bool {
+        let mut route = lock_recover(&self.route);
+        if !route
+            .as_ref()
+            .is_some_and(|cursor| cursor.matches(current, destination))
+        {
+            return false;
+        }
+        *route = None;
+        drop(route);
+        *lock_recover(&self.geometry) = None;
+        true
+    }
+
     // A summon can move the player within the same map. Never follow the
     // old corridor from the new position, even when the goal is unchanged.
     pub fn route_is_ready(&self, current: WorldPosition, destination: Vec3) -> bool {
@@ -1357,6 +1374,36 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn matching_failed_corridor_is_not_reused_but_unrelated_route_survives() {
+        let controller =
+            MovementController::new(TerrainSampler::new(std::env::temp_dir()).unwrap());
+        let player = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let destination = Vec3::new(10., 0., 0.);
+        let plan = planned_route(
+            1,
+            destination,
+            vec![player.point, Vec3::new(5., 0., 0.), destination],
+            vec![None; 3],
+        )
+        .unwrap();
+        controller.install_route(plan.clone(), player.point);
+        let revision = controller.route_snapshot().unwrap()["revision"].clone();
+        assert!(!controller.invalidate_matching_route(player, Vec3::new(0., 10., 0.)));
+        assert!(
+            !controller.invalidate_matching_route(WorldPosition { map: 2, ..player }, destination)
+        );
+        assert!(controller.route_is_ready(player, destination));
+        assert!(controller.invalidate_matching_route(player, destination));
+        assert!(!controller.route_is_ready(player, destination));
+        assert!(controller.route_snapshot().is_none());
+        controller.install_route(plan, player.point);
+        assert_ne!(controller.route_snapshot().unwrap()["revision"], revision);
     }
 
     #[test]
