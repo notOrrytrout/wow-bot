@@ -265,12 +265,10 @@ impl LaneEngine {
         } else if leg.traversal.transport == EntityId(0)
             && !passenger
             && leg.progress.phase != TransportPhase::Riding
-        {
-            if let Some(id) =
+            && let Some(id) =
                 nearest_visible_transport(&state.entities.0, leg.entry, player.map, player.point)
-            {
-                leg.traversal.transport = id;
-            }
+        {
+            leg.traversal.transport = id;
         }
         let awaiting_passenger =
             leg.progress.phase == TransportPhase::Riding && state.transport.attached != Some(false);

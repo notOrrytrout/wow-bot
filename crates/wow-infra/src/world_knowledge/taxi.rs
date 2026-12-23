@@ -58,7 +58,7 @@ mod tests {
     fn embedded_routes_are_same_map() {
         let c = direct_taxi_catalog();
         assert!(!c.paths.is_empty());
-        for ((a, b), _) in &c.paths {
+        for (a, b) in c.paths.keys() {
             assert_eq!(c.node(*a).unwrap().map, c.node(*b).unwrap().map);
         }
     }

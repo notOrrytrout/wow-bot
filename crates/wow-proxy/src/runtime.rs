@@ -746,11 +746,14 @@ enum DebugChatKind {
 }
 
 #[cfg(debug_assertions)]
+type DebugSayReply = Arc<Mutex<Option<oneshot::Sender<Result<String, String>>>>>;
+
+#[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 struct DebugSayRequest {
     kind: DebugChatKind,
     text: String,
-    reply: Arc<Mutex<Option<oneshot::Sender<Result<String, String>>>>>,
+    reply: DebugSayReply,
 }
 
 #[derive(Default)]

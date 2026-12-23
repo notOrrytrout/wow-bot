@@ -2113,10 +2113,9 @@ impl LaneEngine {
                     &o,
                     ProtocolObservation::QuestLogFull
                         | ProtocolObservation::QuestGiverInvalid { .. }
-                ) {
-                    if let Some((quest, giver, _)) = self.pending_accept {
-                        self.defer_pending_quest_accept(quest, giver);
-                    }
+                ) && let Some((quest, giver, _)) = self.pending_accept
+                {
+                    self.defer_pending_quest_accept(quest, giver);
                 }
                 if let ProtocolObservation::QuestProgress { quest, .. }
                 | ProtocolObservation::QuestAccepted { quest } = &o
@@ -2785,10 +2784,10 @@ impl LaneEngine {
                     self.pending_movement = None;
                     self.pending_quest_action = None;
                 }
-                if !same_owner || (!world_transfer_held && !bot_allowed) {
-                    if self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some()) {
-                        self.pending_movement = None;
-                    }
+                if (!same_owner || (!world_transfer_held && !bot_allowed))
+                    && self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some())
+                {
+                    self.pending_movement = None;
                 }
                 if self.state.ownership != generation || !bot_allowed {
                     self.cancel_travel_recovery(Instant::now());
@@ -10128,14 +10127,12 @@ impl LaneEngine {
             &self.maintenance_retry_after,
             now,
             vendor,
-        ) {
-            if let Some(running) = self
-                .dispatch_maintenance_decision(snapshot, now, decision)
-                .await
-            {
-                self.pending_en_route_vendor = Some((vendor, work_id, until));
-                return Some(running);
-            }
+        ) && let Some(running) = self
+            .dispatch_maintenance_decision(snapshot, now, decision)
+            .await
+        {
+            self.pending_en_route_vendor = Some((vendor, work_id, until));
+            return Some(running);
         }
         // Only wait for a request actually in backoff, not for arbitrary offers.
         let waiting_for_vendor = snapshot
@@ -14168,9 +14165,7 @@ fn refresh_cached_post_combat_corpse(
     if observed.health.is_some_and(|(current, _)| current > 0) {
         return None;
     }
-    let Some((queued_target, _, cached)) = queued else {
-        return None;
-    };
+    let (queued_target, _, cached) = queued?;
     if *queued_target != target {
         return None;
     }

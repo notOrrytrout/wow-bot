@@ -48,23 +48,19 @@ impl LaneEngine {
                     .and_then(|id| state.entities.0.get(&id))
                     .and_then(|e| e.unit_flags)
                     .is_some_and(|f| f & 0x0010_0000 == 0);
-            if grounded
-                && completed
+            let landed_at_destination = completed
                 && state.position.player.is_some_and(|pos| {
                     pos.map == active.landing.map
                         && pos.point.distance(active.landing.point) <= 50.0
-                })
-            {
-                self.taxi_travel.activation = None;
-            } else if grounded
-                && !taxi.blocks_commands()
+                });
+            let activation_not_started = !taxi.blocks_commands()
                 && taxi.flight_generation == active.flight_generation
                 && ((taxi.reply_generation > active.reply_generation
                     && taxi.last_reply == Some(false))
                     || (taxi.reply_generation == active.reply_generation
                         && state.revision > active.state_revision
-                        && Instant::now() >= active.deadline))
-            {
+                        && Instant::now() >= active.deadline));
+            if grounded && (landed_at_destination || activation_not_started) {
                 self.taxi_travel.activation = None;
             } else {
                 self.pending_movement = None;
@@ -119,51 +115,50 @@ impl LaneEngine {
         {
             return false;
         }
-        if let Some(request) = self.taxi_travel.menu.take() {
-            if request.work == work
-                && request.goal == goal
-                && wow_policy::taxi::can_prepare(&snapshot, request.flightmaster)
-            {
-                if snapshot.state.taxi.menu_generation > request.generation {
-                    self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
-                    if let Some((source, destination)) =
-                        wow_policy::taxi::select_direct(&snapshot, request.flightmaster, goal)
-                        && let Some(landing) =
-                            wow_infra::world_knowledge::taxi::direct_taxi_catalog()
-                                .node(destination)
-                    {
-                        let _ = self
-                            .propose_command(
-                                GameplayCommand::TaxiActivate {
-                                    flightmaster: request.flightmaster,
-                                    source,
-                                    destination,
-                                    goal,
-                                },
-                                false,
-                            )
-                            .await;
-                        if self.last_dispatch == DispatchOutcome::Sent {
-                            self.taxi_travel.activation = Some(Activation {
-                                landing,
-                                reply_generation: snapshot.state.taxi.reply_generation,
-                                flight_generation: snapshot.state.taxi.flight_generation,
-                                deadline: now + Duration::from_secs(5),
-                                landing_deadline: now + Duration::from_secs(600),
-                                state_revision: snapshot.revision,
-                            });
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                if now < request.deadline {
-                    self.taxi_travel.menu = Some(request);
-                    return true;
-                }
+        if let Some(request) = self.taxi_travel.menu.take()
+            && request.work == work
+            && request.goal == goal
+            && wow_policy::taxi::can_prepare(&snapshot, request.flightmaster)
+        {
+            if snapshot.state.taxi.menu_generation > request.generation {
                 self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
+                if let Some((source, destination)) =
+                    wow_policy::taxi::select_direct(&snapshot, request.flightmaster, goal)
+                    && let Some(landing) =
+                        wow_infra::world_knowledge::taxi::direct_taxi_catalog()
+                            .node(destination)
+                {
+                    let _ = self
+                        .propose_command(
+                            GameplayCommand::TaxiActivate {
+                                flightmaster: request.flightmaster,
+                                source,
+                                destination,
+                                goal,
+                            },
+                            false,
+                        )
+                        .await;
+                    if self.last_dispatch == DispatchOutcome::Sent {
+                        self.taxi_travel.activation = Some(Activation {
+                            landing,
+                            reply_generation: snapshot.state.taxi.reply_generation,
+                            flight_generation: snapshot.state.taxi.flight_generation,
+                            deadline: now + Duration::from_secs(5),
+                            landing_deadline: now + Duration::from_secs(600),
+                            state_revision: snapshot.revision,
+                        });
+                        return true;
+                    }
+                }
                 return false;
             }
+            if now < request.deadline {
+                self.taxi_travel.menu = Some(request);
+                return true;
+            }
+            self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
+            return false;
         }
         let Some(flightmaster) = snapshot
             .state

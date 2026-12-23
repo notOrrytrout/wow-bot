@@ -256,8 +256,7 @@ impl LaneEngine {
             started,
             cycle,
         }) = self.pending_quest_action
-        {
-            if matches!(
+            && matches!(
                 self.state.mission.intent,
                 MissionIntent::Party { .. } | MissionIntent::Raid { .. }
             ) && (started.elapsed() >= cycle
@@ -266,9 +265,8 @@ impl LaneEngine {
                     .0
                     .get(&target)
                     .is_none_or(|entity| entity.is_dead()))
-            {
-                self.pending_quest_action = None;
-            }
+        {
+            self.pending_quest_action = None;
         }
         if matches!(
             self.pending_quest_action,
@@ -277,10 +275,8 @@ impl LaneEngine {
                     | PendingQuestAction::CorpseLootDelay { .. }
                     | PendingQuestAction::Loot { .. }
             )
-        ) {
-            if self.pending_quest_action_blocks() {
-                return Some(true);
-            }
+        ) && self.pending_quest_action_blocks() {
+            return Some(true);
         }
         if self.pending_quest_action.is_some()
             || self.pending_accept.is_some()
