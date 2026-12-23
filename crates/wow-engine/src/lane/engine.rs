@@ -781,6 +781,7 @@ pub struct LaneEngine {
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
     loot_lifecycle: loot_lifecycle::LootLifecycle,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
+    chest_loot_retry_after: BTreeMap<EntityId, Instant>,
     bag_full_loot_targets: BTreeSet<EntityId>,
     bag_relief_equip_pending: Option<Instant>,
     bag_relief_list_pending: Option<(EntityId, Instant)>,
@@ -942,6 +943,7 @@ impl LaneEngine {
             credited_quest_targets: BTreeSet::new(),
             loot_lifecycle: Default::default(),
             loot_retry_after: BTreeMap::new(),
+            chest_loot_retry_after: BTreeMap::new(),
             bag_full_loot_targets: BTreeSet::new(),
             bag_relief_equip_pending: None,
             bag_relief_list_pending: None,
@@ -7160,24 +7162,8 @@ impl LaneEngine {
                     match result {
                         Ok(Ok((destination, plan))) => {
                             if let Some(reason) = plan.integrity_issue() {
-                                self.diagnostic(
-                                    DiagnosticStream::Navigation,
-                                    MOVEMENT_ROUTE_REJECTED,
-                                    serde_json::json!({
-                                        "movement_id": movement.runtime.id.0,
-                                        "work_id": movement.work.id.0,
-                                        "reason": reason,
-                                        "outcome": "operator_review_required",
-                                    }),
-                                );
-                                tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "rejected invalid route before installation");
                                 controller.clear_route();
-                                self.pause_failed_movement(
-                                    &movement,
-                                    reason,
-                                    format!("lane paused: invalid planned route ({reason})"),
-                                )
-                                .await;
+                                self.reject_invalid_planned_route(&movement, reason).await;
                                 return true;
                             }
                             if let Some(remembered) = movement.turn_in_danger.as_ref()
@@ -8017,19 +8003,45 @@ impl LaneEngine {
         }
     }
 
-    async fn pause_failed_movement(
-        &mut self,
-        movement: &PendingMovement,
-        reason: &str,
-        wait_reason: String,
-    ) {
-        self.stop_owned_movement(movement, reason).await;
-        self.release_failed_route(movement);
-        self.state.pause.insert(PauseReasons::SAFETY);
-        self.waiting(wait_reason);
+    /// Defer the failed movement's underlying target (combat target, quest giver,
+    /// or quest turn-in) so the scheduler selects different work on the next tick.
+    fn defer_failed_movement_target(&mut self, movement: &PendingMovement, reason: &str) -> bool {
+        if let Some(target) = movement
+            .resume
+            .as_ref()
+            .and_then(crate::action::spatial::profile)
+            .map(|profile| profile.target)
+        {
+            match movement.work.key {
+                QuestWorkKey::AcquireQuest { .. } => {
+                    self.defer_quest_giver(target);
+                    tracing::warn!(
+                        lane = ?self.state.lane,
+                        ?target,
+                        reason,
+                        "quest giver route failed; deferring giver so scheduler picks other work"
+                    );
+                    return true;
+                }
+                QuestWorkKey::TurnIn { quest } => {
+                    self.defer_quest_turn_in(quest, Some(target));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.defer_combat_approach_target(movement, reason)
     }
 
-    /// Exhausted quest turn-in geometry is blocked work, not a failed combat target.
+    fn defer_quest_turn_in(&mut self, quest: u32, giver: Option<EntityId>) {
+        if let Some(giver) = giver {
+            self.defer_quest_interaction(quest, giver);
+        }
+        self.opportunistic_turn_in_after
+            .insert(quest, Instant::now() + OPPORTUNISTIC_TURN_IN_RETRY_DELAY);
+    }
+
+    /// Exhausted quest turn-in geometry defers the quest instead of pausing the bot.
     async fn pause_blocked_quest_turn_in(
         &mut self,
         movement: &PendingMovement,
@@ -8054,17 +8066,23 @@ impl LaneEngine {
                 "work_id": movement.work.id.0,
                 "reason": reason,
                 "attempts": movement.route_failures,
-                "outcome": "operator_review_required",
+                "outcome": "deferred_quest_turn_in",
             }),
         );
         tracing::warn!(lane=?self.state.lane, quest, reason, work_id=?movement.work.id,
-            "quest turn-in route blocked; pausing for operator review");
-        self.pause_failed_movement(
-            movement,
-            "quest_turn_in_route_blocked",
-            format!("lane paused: quest {quest} turn-in route blocked ({reason})"),
-        )
-        .await;
+            "quest turn-in route blocked; deferring quest while scheduler picks other work");
+        self.stop_owned_movement(movement, "quest_turn_in_route_blocked")
+            .await;
+        self.release_failed_route(movement);
+        let giver = movement
+            .resume
+            .as_ref()
+            .and_then(crate::action::spatial::profile)
+            .map(|profile| profile.target);
+        self.defer_quest_turn_in(quest, giver);
+        self.waiting(format!(
+            "quest {quest} turn-in route blocked ({reason}); deferring to other work"
+        ));
         true
     }
 
@@ -8073,12 +8091,57 @@ impl LaneEngine {
             .insert(target, Instant::now() + Duration::from_secs(30));
     }
 
+    async fn reject_invalid_planned_route(
+        &mut self,
+        movement: &PendingMovement,
+        reason: &'static str,
+    ) {
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            MOVEMENT_ROUTE_REJECTED,
+            serde_json::json!({
+                "movement_id": movement.runtime.id.0,
+                "work_id": movement.work.id.0,
+                "reason": reason,
+                "outcome": "deferred_invalid_route",
+            }),
+        );
+        tracing::warn!(
+            lane = ?self.state.lane,
+            work_id = ?movement.work.id,
+            movement_id = ?movement.runtime.id,
+            reason,
+            "rejected invalid planned route; deferring work without pausing lane"
+        );
+        if movement.turn_in_danger.is_some() {
+            self.abandon_unsafe_turn_in_alternate(movement, reason).await;
+            return;
+        }
+        self.stop_owned_movement(movement, reason).await;
+        let deferred = self.defer_failed_movement_target(movement, reason);
+        self.release_failed_route(movement);
+        if deferred {
+            self.last_wait_reason = None;
+        } else {
+            self.waiting(format!(
+                "invalid planned route rejected ({reason}); scheduler will choose other work"
+            ));
+        }
+    }
+
     fn record_unreachable_combat_approach(
         &mut self,
         movement: &PendingMovement,
         error: &wow_navigation::NavigationError,
     ) -> bool {
-        if movement.purpose != MovementPurpose::ApproachGroundedTarget || !error.is_path_failure() {
+        if !error.is_path_failure() {
+            return false;
+        }
+        self.defer_combat_approach_target(movement, navigation_reason(error))
+    }
+
+    fn defer_combat_approach_target(&mut self, movement: &PendingMovement, reason: &str) -> bool {
+        if movement.purpose != MovementPurpose::ApproachGroundedTarget {
             return false;
         }
         let Some(target) = movement
@@ -8097,16 +8160,16 @@ impl LaneEngine {
                 "movement_id": movement.runtime.id.0,
                 "work_id": movement.work.id.0,
                 "purpose": "ApproachGroundedTarget",
-                "reason": navigation_reason(error),
+                "reason": reason,
                 "outcome": "deferred_target",
                 "attempts": movement.route_failures
             }),
         );
         tracing::warn!(
-            lane=?self.state.lane,
+            lane = ?self.state.lane,
             ?target,
-            ?error,
-            "all combat approach routes failed; target deferred while quest search continues"
+            reason,
+            "combat approach route failed; target deferred while quest search continues"
         );
         true
     }
@@ -8451,6 +8514,9 @@ impl LaneEngine {
                     .await;
             }
             self.post_combat_loot = None;
+        }
+        if self.try_opportunistic_chest_loot().await {
+            return true;
         }
         if self
             .last_quest_step
@@ -10622,17 +10688,28 @@ impl LaneEngine {
                     self.post_combat_loot = None;
                     return false;
                 }
+                let wait = if self
+                    .state
+                    .authoritative
+                    .entities
+                    .0
+                    .get(&target)
+                    .is_some_and(|e| e.kind == wow_state::entities::EntityKind::GameObject)
+                {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(6)
+                };
                 if self
                     .loot_lifecycle
                     .awaits_close(target, baseline_generation)
-                    || started.elapsed() < Duration::from_secs(6)
+                    || started.elapsed() < wait
                 {
                     self.waiting(format!(
                         "post-combat loot on {target} is awaiting authoritative loot transaction"
                     ));
                     return true;
                 }
-                let wait = Duration::from_secs(6);
                 self.record_scheduler_deadline(
                     "corpse_loot_open",
                     Some(wait),
@@ -11277,6 +11354,76 @@ impl LaneEngine {
         } else {
             self.propose_command(command, true).await
         }
+    }
+
+    async fn try_opportunistic_chest_loot(&mut self) -> bool {
+        let Some(player) = self.state.authoritative.session.character_guid.map(EntityId) else {
+            return false;
+        };
+        if !self.state.mission.permissions.contains(PermissionSet::LOOT) {
+            return false;
+        }
+        let now = Instant::now();
+        self.chest_loot_retry_after.retain(|_, until| *until > now);
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let inv_items = &self.state.authoritative.inventory.items;
+        let satisfied_quest_objects: std::collections::BTreeSet<u32> = self
+            .state
+            .authoritative
+            .quests
+            .active
+            .iter()
+            .filter_map(|(quest_id, progress)| catalog.quest(*quest_id).map(|q| (progress, q)))
+            .flat_map(|(progress, quest)| {
+                quest.items.iter().filter_map(move |req| {
+                    let have = inv_items.get(&req.item).copied().unwrap_or(0);
+                    (progress.complete || have >= req.required).then_some(req.item)
+                })
+            })
+            .flat_map(|item| {
+                catalog.item_source_entries(item).into_iter().filter_map(
+                    |(kind, entry)| {
+                        matches!(kind, wow_state::quests::QuestTargetKind::GameObject)
+                            .then_some(entry)
+                    },
+                )
+            })
+            .collect();
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let Some(chest) = wow_policy::economy::loot::nearest_opportunistic_chest(
+            &snapshot,
+            player,
+            wow_policy::economy::loot::OPPORTUNISTIC_CHEST_RANGE_YARDS,
+            &|id| {
+                self.chest_loot_retry_after.contains_key(&id)
+                    || self
+                        .state
+                        .authoritative
+                        .entities
+                        .0
+                        .get(&id)
+                        .is_some_and(|e| satisfied_quest_objects.contains(&e.entry))
+            },
+        ) else {
+            return false;
+        };
+        self.chest_loot_retry_after
+            .insert(chest, now + Duration::from_secs(60));
+        let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
+        tracing::info!(lane=?self.state.lane, ?chest, baseline_generation, "opportunistic chest/crate loot selected while out of combat");
+        self.dispatch_quest_semantic(
+            GameplayCommand::CastGameObject {
+                spell: wow_domain::QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID,
+                target: chest,
+                report_use: true,
+            },
+            PendingQuestAction::CorpseLoot {
+                target: chest,
+                baseline_generation,
+                started: now,
+            },
+        )
+        .await
     }
 
     async fn dispatch_quest_semantic(
@@ -25420,6 +25567,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_planned_route_defers_work_instead_of_pausing_lane() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(Default::default());
+        let (mut engine, mut outgoing) = test_engine(Mission::quest(MissionId(1)), state);
+        let target = EntityId(42);
+        let destination = WorldPosition {
+            point: Vec3::new(12., 0., 0.),
+            ..Default::default()
+        };
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest: 783 });
+        engine.queue_world_movement(
+            destination,
+            0.75,
+            Some(GameplayCommand::Interact(target)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let movement = engine.pending_movement.take().unwrap();
+        engine
+            .reject_invalid_planned_route(&movement, "route_revisits_point")
+            .await;
+        assert!(!engine.state.pause.contains(PauseReasons::SAFETY));
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = outgoing.try_recv().expect("stop movement") else {
+            panic!("expected stop action");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+    }
+
+    #[tokio::test]
     async fn exhausted_turn_in_route_stops_and_reports_blocked_quest() {
         let mut state = wow_state::AuthoritativeState::default();
         state.session.in_world = true;
@@ -25445,19 +25624,19 @@ mod tests {
         assert!(!engine.pause_blocked_quest_turn_in(&movement, &error).await);
         movement.route_failures = 3;
         assert!(engine.pause_blocked_quest_turn_in(&movement, &error).await);
-        assert!(engine.state.pause.contains(PauseReasons::SAFETY));
+        assert!(!engine.state.pause.contains(PauseReasons::SAFETY));
         assert!(engine.pending_movement.is_none());
         assert!(!engine.combat_target_retry_after.contains_key(&giver));
+        assert!(engine.opportunistic_turn_in_after.contains_key(&783));
         assert_eq!(
             engine.last_wait_reason.as_deref(),
-            Some("lane paused: quest 783 turn-in route blocked (LocalGeometryBlocked)")
+            Some("quest 783 turn-in route blocked (LocalGeometryBlocked); deferring to other work")
         );
         let WorkerToProxy::Action(stop) = outgoing.try_recv().expect("stop movement") else {
             panic!("expected stop action");
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         assert!(engine.tick_mission().await);
-        assert!(outgoing.try_recv().is_err());
     }
 
     #[test]

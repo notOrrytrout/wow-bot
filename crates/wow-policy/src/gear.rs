@@ -32,9 +32,29 @@ pub(crate) struct SlotComparison {
     vacant: bool,
 }
 
+/// Equipment slots that typically have no normal sub-10 gear (head, neck, shoulders, trinkets).
+pub const SUB_10_EXEMPT_SLOTS: &[u8] = &[0, 1, 2, 12, 13];
+
+/// Authoritative observed level of the local player, if known.
+pub fn player_level(snapshot: &Snapshot, player: EntityId) -> Option<u32> {
+    snapshot
+        .state
+        .entities
+        .0
+        .get(&player)
+        .and_then(|entity| entity.level)
+}
+
 impl SlotComparison {
     pub(crate) fn gain(self) -> f32 {
         self.candidate_score - self.current_score
+    }
+
+    pub(crate) fn is_vacant_sub_10_fillable(self, level: Option<u32>) -> bool {
+        level.is_some_and(|lvl| lvl < 10)
+            && self.vacant
+            && self.candidate_score >= 0.0
+            && !SUB_10_EXEMPT_SLOTS.contains(&self.slot)
     }
 
     pub(crate) fn qualifies(self, policy: UpgradePolicy) -> bool {

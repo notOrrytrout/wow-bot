@@ -224,6 +224,32 @@ async fn abandon_bot_loot(account: &AccountRuntime, current: &mut Option<BotLoot
     }
 }
 
+const SMSG_STANDSTATE_UPDATE: u16 = 0x029D;
+const UNIT_STAND_STATE_STAND: u8 = 0;
+const UNIT_STAND_STATE_KNEEL: u8 = 8;
+
+async fn sync_bot_loot_visual_kneel<W: tokio::io::AsyncWrite + Unpin>(
+    should_kneel: bool,
+    kneeling: &mut bool,
+    writer: &mut W,
+    encoder: &mut wow_srp::wrath_header::ServerEncrypterHalf,
+) -> Result<()> {
+    if *kneeling == should_kneel {
+        return Ok(());
+    }
+    let frame = crate::framing::ServerFrame {
+        opcode: SMSG_STANDSTATE_UPDATE,
+        body: vec![if should_kneel {
+            UNIT_STAND_STATE_KNEEL
+        } else {
+            UNIT_STAND_STATE_STAND
+        }],
+    };
+    write_server_frame(writer, encoder, &frame).await?;
+    *kneeling = should_kneel;
+    Ok(())
+}
+
 async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1991,6 +2017,7 @@ async fn configured_world(
     let mut last_player_sequence = 0_u64;
     let mut last_server_sequence = 0_u64;
     let mut bot_loot: Option<BotLootLease> = None;
+    let mut bot_loot_visual_kneel = false;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let (mut dr, mut dw) = downstream.into_split();
     let (mut ur, mut uw) = upstream.into_split();
@@ -2355,6 +2382,16 @@ async fn configured_world(
                 log_loot_wire_packet(&account_name, "client_to_server", frame.opcode, &frame.body);
                 if matches!(frame.opcode, 0x015D | 0x015F | 0x00B1 | 0x012F | 0x00AB | 0x0481) {
                     abandon_bot_loot(&account, &mut bot_loot).await;
+                    if let Err(error) = sync_bot_loot_visual_kneel(
+                        false,
+                        &mut bot_loot_visual_kneel,
+                        &mut dw,
+                        &mut down_enc,
+                    )
+                    .await
+                    {
+                        break Err(error);
+                    }
                 }
                 if frame.opcode == 0x015D && frame.body.len() >= 8 {
                     let guid = u64::from_le_bytes(frame.body[0..8].try_into().unwrap());
@@ -2765,6 +2802,19 @@ async fn configured_world(
                         && current.generation == loot_owner.generation
                         && current.movement_epoch == loot_owner.movement_epoch
                 };
+                let should_kneel = suppress_bot_loot_frame
+                    && bot_loot.as_ref().is_some_and(|lease| lease.opened)
+                    || (bot_loot_visual_kneel && bot_loot.is_some());
+                if let Err(error) = sync_bot_loot_visual_kneel(
+                    should_kneel,
+                    &mut bot_loot_visual_kneel,
+                    &mut dw,
+                    &mut down_enc,
+                )
+                .await
+                {
+                    break Err(error);
+                }
                 const SMSG_CAST_FAILED_OPCODE: u32 = 0x0130;
                 if u32::from(frame.opcode) == SMSG_CAST_FAILED_OPCODE
                     && let Some((cast_count, spell, reason, target)) =

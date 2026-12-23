@@ -106,7 +106,11 @@ pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
             Some(MELEE_FACING_TOLERANCE),
             true,
         ),
-        GameplayCommand::Loot(target) => (
+        GameplayCommand::Loot(target)
+        | GameplayCommand::UseGameObject(target)
+        | GameplayCommand::CastGameObject { target, .. }
+        | GameplayCommand::GatherResource { target, .. }
+        | GameplayCommand::SkinCorpse { target, .. } => (
             *target,
             0.0,
             INTERACTION_MAX_RANGE,
@@ -115,10 +119,6 @@ pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
             false,
         ),
         GameplayCommand::Interact(target)
-        | GameplayCommand::UseGameObject(target)
-        | GameplayCommand::CastGameObject { target, .. }
-        | GameplayCommand::GatherResource { target, .. }
-        | GameplayCommand::SkinCorpse { target, .. }
         | GameplayCommand::Gather(target)
         | GameplayCommand::EnterVehicle(target)
         | GameplayCommand::UseItem {

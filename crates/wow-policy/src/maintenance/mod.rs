@@ -1871,6 +1871,19 @@ pub fn vendor_gear_purchase_budget(money_copper: u64) -> u64 {
     copper_after_maintenance_reserve(money_copper).min(money_copper / 4)
 }
 
+/// Reserve kept while a level < 10 bot actively fills empty non-exempt gear slots.
+pub const SUB_10_GEAR_RESERVE_COPPER: u64 = 100;
+
+/// Budget for vendor gear purchases; levels `< 10` may spend above a 1-silver
+/// reserve to fill empty non-exempt gear slots.
+pub fn vendor_gear_purchase_budget_for_level(money_copper: u64, level: Option<u32>) -> u64 {
+    if level.is_some_and(|lvl| lvl < 10) {
+        money_copper.saturating_sub(SUB_10_GEAR_RESERVE_COPPER)
+    } else {
+        vendor_gear_purchase_budget(money_copper)
+    }
+}
+
 fn best_gear_destination(
     snapshot: &Snapshot,
     player: EntityId,
@@ -1878,9 +1891,10 @@ fn best_gear_destination(
     policy: crate::gear::UpgradePolicy,
 ) -> Option<(u8, f32)> {
     let comparison = crate::gear::best_slot(snapshot, player, metadata, Some(policy))?;
-    comparison
-        .qualifies(policy)
-        .then(|| (comparison.slot, comparison.gain()))
+    let level = crate::gear::player_level(snapshot, player);
+    let sub_10_fill = matches!(policy, crate::gear::UpgradePolicy::Vendor)
+        && comparison.is_vacant_sub_10_fillable(level);
+    (comparison.qualifies(policy) || sub_10_fill).then(|| (comparison.slot, comparison.gain()))
 }
 
 /// Buy an optional gear upgrade only from a current nearby seller and within a small wallet cap.
@@ -1903,7 +1917,10 @@ fn gear_vendor_upgrade(
         return None;
     }
     let money = inventory.money;
-    let budget = vendor_gear_purchase_budget(money);
+    let budget = vendor_gear_purchase_budget_for_level(
+        money,
+        crate::gear::player_level(snapshot, player),
+    );
     if budget == 0 {
         return None;
     }

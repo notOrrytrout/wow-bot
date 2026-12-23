@@ -10,6 +10,55 @@ pub fn can_attempt_observed_loot(entity: &EntityState) -> bool {
     entity.kind == EntityKind::GameObject || entity.is_dead()
 }
 
+/// Default range (yards) to opportunistically open a nearby unlocked chest/crate.
+pub const OPPORTUNISTIC_CHEST_RANGE_YARDS: f32 = 25.0;
+
+/// Select the nearest observed, ready chest/crate when safe and out of combat.
+pub fn nearest_opportunistic_chest(
+    snapshot: &Snapshot,
+    player: EntityId,
+    max_distance: f32,
+    ignore: &dyn Fn(EntityId) -> bool,
+) -> Option<EntityId> {
+    if !crate::safety::player_can_do_stationary_work(snapshot)
+        || snapshot.state.inventory.free_slots == 0
+        || snapshot
+            .state
+            .entities
+            .0
+            .get(&player)
+            .and_then(EntityState::in_combat)
+            != Some(false)
+    {
+        return None;
+    }
+    let origin = snapshot
+        .state
+        .control
+        .active_position(snapshot.state.position.player)?;
+    snapshot
+        .state
+        .entities
+        .0
+        .values()
+        .filter(|entity| {
+            entity.kind == EntityKind::GameObject
+                && entity.resource_node_ready
+                && entity.interactable
+                && !ignore(entity.id)
+        })
+        .filter_map(|entity| {
+            let pos = entity.position?;
+            if pos.map != origin.map || !pos.point.is_finite() {
+                return None;
+            }
+            let dist = origin.point.distance(pos.point);
+            (dist.is_finite() && dist <= max_distance).then_some((dist, entity.id))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id)| id)
+}
+
 /// A server-observed group loot method. Unknown values must stay `Unknown` so
 /// policy cannot treat master loot or an unsupported method as a roll method.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -352,6 +401,71 @@ mod tests {
                 policy,
             ),
             Some(LootRollVote::Greed)
+        );
+    }
+
+    #[test]
+    fn nearest_opportunistic_chest_respects_combat_bags_distance_and_ignore() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.inventory.free_slots = 4;
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        let player = EntityId(1);
+        state.session.character_guid = Some(player.0);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        let chest = |id, x| EntityState {
+            id: EntityId(id),
+            kind: EntityKind::GameObject,
+            position: Some(wow_domain::WorldPosition {
+                point: wow_domain::Vec3::new(x, 0.0, 0.0),
+                ..Default::default()
+            }),
+            interactable: true,
+            resource_node_ready: true,
+            ..Default::default()
+        };
+        state.entities.0.insert(EntityId(10), chest(10, 20.0));
+        state.entities.0.insert(EntityId(11), chest(11, 8.0));
+        state.entities.0.insert(EntityId(12), chest(12, 40.0));
+
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            nearest_opportunistic_chest(&snap, player, OPPORTUNISTIC_CHEST_RANGE_YARDS, &|_| false),
+            Some(EntityId(11))
+        );
+        assert_eq!(
+            nearest_opportunistic_chest(&snap, player, OPPORTUNISTIC_CHEST_RANGE_YARDS, &|id| id
+                == EntityId(11)),
+            Some(EntityId(10))
+        );
+
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
+        let combat = Snapshot::from_state(&state);
+        assert_eq!(
+            nearest_opportunistic_chest(
+                &combat,
+                player,
+                OPPORTUNISTIC_CHEST_RANGE_YARDS,
+                &|_| false
+            ),
+            None
+        );
+
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0);
+        state.inventory.free_slots = 0;
+        let full = Snapshot::from_state(&state);
+        assert_eq!(
+            nearest_opportunistic_chest(&full, player, OPPORTUNISTIC_CHEST_RANGE_YARDS, &|_| false),
+            None
         );
     }
 }

@@ -1320,8 +1320,14 @@ fn validate_economy_command_for_selection(
                 })
                 && offer.is_some_and(|offer| offer.buy_count == 1)
                 && u64::from(offer.map_or(0, |offer| offer.price_copper))
-                    <= wow_policy::maintenance::vendor_gear_purchase_budget(
+                    <= wow_policy::maintenance::vendor_gear_purchase_budget_for_level(
                         snapshot.state.inventory.money,
+                        snapshot
+                            .state
+                            .session
+                            .character_guid
+                            .map(EntityId)
+                            .and_then(|player| wow_policy::gear::player_level(snapshot, player)),
                     )
                 && wow_policy::maintenance::vendor_gear_upgrade_destination(snapshot, *item)
                     .is_some();
