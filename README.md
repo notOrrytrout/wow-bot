@@ -71,9 +71,9 @@ In a configured account's chat session through the proxy, use:
 | `.log status` | Show trace status and its path. |
 | `.log stop` | Stop the trace. |
 
-When the supervisor runs in an interactive terminal, type `.bot help` to see bot commands. Add the character name after the command to select the configured character, for example `.bot on Twarlock`, `.bot status Twarlock`, or `.bot gather Twarlock "Copper Vein"`. Terminal commands use the same parser and proxy command handling as in-game bot commands.
+When the supervisor runs in an interactive terminal, type `.bot` or `.bot help` to see bot commands. Use `.bot <command> <character> [arguments]` to select the configured character, for example `.bot on Twarlock`, `.bot gather Twarlock "Copper Vein"`, or `.bot pvp Twarlock bg`. Terminal commands use the same parser and proxy command handling as in-game bot commands. See the [complete .bot command reference](docs/BOT_COMMANDS.md) for all commands, argument conventions, compatibility aliases, and equivalent CLI examples.
 
-For the initial quest smoke test, put the character near an available quest giver, then use `.bot on` and `.bot quest`. See [Testing](docs/TESTING.md) for expected events and live test procedures.
+For the initial quest smoke test, put the character near an available quest giver, then use `.bot quest` (mission commands enable automation automatically). See [Testing](docs/TESTING.md) for expected events and live test procedures.
 
 ## Runtime files
 

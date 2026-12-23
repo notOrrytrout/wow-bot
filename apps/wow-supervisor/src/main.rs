@@ -664,8 +664,8 @@ async fn run_terminal_commands(routes: HashMap<String, Vec<TerminalRoute>>) -> R
 
         match input {
             TerminalBotInput::Help => {
-                println!("Terminal syntax: .bot <command> <character> [arguments]");
-                for line in bot::BOT_HELP_LINES {
+                println!("Terminal syntax: .bot <verb> <character> [arguments]");
+                for line in bot::TERMINAL_BOT_HELP_LINES {
                     println!("{line}");
                 }
                 println!("Example: .bot on Twarlock");

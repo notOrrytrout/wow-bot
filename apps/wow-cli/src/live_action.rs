@@ -13,7 +13,56 @@ use std::{
 const MAX_ACTION_BYTES: usize = 8 * 1024;
 
 use wow_domain::gathering::ProfessionItemSelection;
-use wow_domain::{DebugGameplayAction, DebugGameplayRequest, EntityId, Vec3, WorkerGeneration};
+use wow_domain::{
+    DebugEmote, DebugGameplayAction, DebugGameplayRequest, DebugPosture, EntityId,
+    MAX_DEBUG_HOLD_SECONDS, Vec3, WorkerGeneration,
+};
+
+/// Parse aliases through the exact same closed enum as JSON debug requests.
+pub fn parse_emote_name(name: &str) -> std::result::Result<DebugEmote, String> {
+    serde_json::from_value(Value::String(name.to_owned()))
+        .map_err(|_| format!("unsupported emote; use one of {}", json!(DebugEmote::ALL)))
+}
+
+pub fn is_alias(op: &str) -> bool {
+    matches!(op, "emote" | "hold" | "sit" | "stand" | "replan-route")
+}
+
+pub fn alias_description(op: &str) -> &'static str {
+    match op {
+        "emote" => "Send one named self emote through the existing local debug action path",
+        "hold" => "Request a bounded local hold",
+        "sit" => "Request one sitting posture change",
+        "stand" => "Request one standing posture change",
+        "replan-route" => "Replan the current route without choosing a new destination",
+        _ => "Typed local debug action",
+    }
+}
+
+pub fn alias_action(op: &str, args: &ArgMatches) -> Result<DebugGameplayAction> {
+    let action = match op {
+        "emote" => DebugGameplayAction::Emote {
+            emote: *args
+                .get_one::<DebugEmote>("emote")
+                .context("invalid_arguments")?,
+        },
+        "hold" => DebugGameplayAction::Hold {
+            seconds: *args
+                .get_one::<u16>("seconds")
+                .context("invalid_arguments")?,
+        },
+        "sit" => DebugGameplayAction::Posture {
+            posture: DebugPosture::Sit,
+        },
+        "stand" => DebugGameplayAction::Posture {
+            posture: DebugPosture::Stand,
+        },
+        "replan-route" => DebugGameplayAction::ReplanRoute {},
+        _ => anyhow::bail!("invalid_arguments"),
+    };
+    check(&action)?;
+    Ok(action)
+}
 
 pub fn schema() -> Value {
     json!({
@@ -22,6 +71,10 @@ pub fn schema() -> Value {
         "requires":["--execute","exactly one of --input or --action-json","explicit lane or bot selector","supervisor debug opt-in","authorized in-world session"],
         "actions":{
             "cast_self":["spell"],
+            "emote":["emote"],
+            "hold":["seconds"],
+            "posture":["posture"],
+            "replan_route":[],
             "fish":[],
             "gather_profession":["profession","resource (required for mining/herbalism)"],
             "level_profession":["recipe","target_rank","max_crafts","max_material_copper (optional, default zero)"],
@@ -34,6 +87,9 @@ pub fn schema() -> Value {
             "vendor_sell":["vendor","item","item_guid","count","min_total_copper"],
             "use_backpack_item":["item","item_guid","backpack_slot","channel_spell","arrival"]
         },
+        "emote_names":DebugEmote::ALL,
+        "posture_names":DebugPosture::ALL,
+        "hold_seconds":{"min":1,"max":MAX_DEBUG_HOLD_SECONDS},
         "result":"queued is not applied; the terminal worker observation is separate",
         "outcomes":{
             "gather_profession":"installs a replacement mission; does not confirm gathering or loot",
@@ -43,6 +99,10 @@ pub fn schema() -> Value {
             "process_profession_item":"one disenchant, milling, or prospecting cast; consumes the selected input and confirms its matching loot window, not the specific output",
             "enchant_equipment":"one reviewed permanent enchant; requires matching cast and observed permanent ID on the exact item GUID; expected_current_enchant 0 requires a proven empty slot",
             "pet_follow":"transport acceptance only; pet movement is not confirmed",
+            "emote":"one self emote by closed name; transport acceptance only, visible animation is not confirmed",
+            "hold":"bounded local hold; safety and recovery can preempt it",
+            "posture":"one requested posture change; use terminal evidence to distinguish transport acceptance from observed posture",
+            "replan_route":"request recalculation of the retained semantic destination; does not confirm arrival",
             "vendor_buy":"one observed vendor offer; explicit total copper cap; success requires observed backpack and copper deltas",
             "vendor_sell":"one exact unprotected backpack stack; explicit minimum total copper; success requires observed backpack and copper deltas"
         }
@@ -79,7 +139,14 @@ fn check(action: &DebugGameplayAction) -> Result<()> {
                 "invalid_profession_level"
             );
         }
-        DebugGameplayAction::Fish => {}
+        DebugGameplayAction::Hold { seconds } => ensure!(
+            wow_domain::valid_debug_hold_seconds(*seconds),
+            "invalid_arguments"
+        ),
+        DebugGameplayAction::Fish
+        | DebugGameplayAction::Emote { .. }
+        | DebugGameplayAction::Posture { .. }
+        | DebugGameplayAction::ReplanRoute {} => {}
         DebugGameplayAction::VendorList { vendor } => {
             ensure!(*vendor != EntityId(0), "invalid_arguments")
         }
@@ -309,6 +376,71 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_control_payloads_admit_only_closed_shapes() {
+        for input in [
+            r#"{"type":"hold","seconds":1}"#,
+            r#"{"type":"hold","seconds":30}"#,
+            r#"{"type":"posture","posture":"sit"}"#,
+            r#"{"type":"posture","posture":"stand"}"#,
+            r#"{"type":"replan_route"}"#,
+        ] {
+            let action = read_action(None, Some(input)).unwrap();
+            assert!(check(&action).is_ok());
+            assert_eq!(
+                serde_json::to_value(action).unwrap(),
+                serde_json::from_str::<Value>(input).unwrap()
+            );
+        }
+        for input in [
+            r#"{"type":"hold","seconds":0}"#,
+            r#"{"type":"hold","seconds":31}"#,
+            r#"{"type":"hold","seconds":1,"force":true}"#,
+            r#"{"type":"posture","posture":"sleep"}"#,
+            r#"{"type":"posture","posture":1}"#,
+            r#"{"type":"replan_route","destination":{"x":1}}"#,
+            r#"{"type":"follow_selected_group_member"}"#,
+            r#"{"type":"follow_selected_group_member","target":123}"#,
+        ] {
+            assert!(
+                read_action(None, Some(input))
+                    .and_then(|action| check(&action))
+                    .is_err(),
+                "accepted {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn emote_debug_action_accepts_only_named_single_self_emotes() {
+        let names = schema()["emote_names"].as_array().unwrap().clone();
+        assert_eq!(names.len(), 8);
+        for name in names {
+            let input = json!({"type":"emote", "emote":name}).to_string();
+            let action = read_action(None, Some(&input)).expect("advertised emote must be typed");
+            assert!(matches!(action, DebugGameplayAction::Emote { .. }));
+            assert!(check(&action).is_ok());
+            assert_eq!(
+                serde_json::to_value(&action).unwrap(),
+                serde_json::from_str::<Value>(&input).unwrap()
+            );
+        }
+        for input in [
+            r#"{"type":"emote","emote":"unknown"}"#,
+            r#"{"type":"emote","emote":1}"#,
+            r#"{"type":"emote","emote":"wave","target":123}"#,
+            r#"{"type":"emote","emote":"wave","text":"hello"}"#,
+            r#"{"type":"emote","emote":"wave","id":3}"#,
+            r#"{"type":"emote","emote":"wave","count":2}"#,
+            r#"{"type":"emote","emote":["wave","bow"]}"#,
+        ] {
+            assert!(
+                read_action(None, Some(input)).is_err(),
+                "unexpected emote payload accepted: {input}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_matching_terminal_worker_event_completes_wait() {

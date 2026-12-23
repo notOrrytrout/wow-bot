@@ -1,4 +1,8 @@
 //! Adapted from ref-wow-bot-old's encounter power assessment and escape search.
+use crate::risk::encounter_power::{
+    creature_rank_pressure_multiplier, equipment_pressure_multiplier,
+    observed_class_pressure_multiplier, solo_ranged_profile,
+};
 use serde::Serialize;
 use wow_domain::{EntityId, GameplayCommand, Vec3, WorldPosition};
 use wow_state::{Snapshot, entities::EntityKind};
@@ -248,7 +252,9 @@ pub fn assess_toward(
     let solo = crate::group::state::online_members_except(s, player)
         .next()
         .is_none();
-    let ranged = solo && matches!(state.capabilities.class_id, Some(3 | 5 | 8 | 9));
+    let ranged = solo_ranged_profile(state.capabilities.class_id, solo);
+    let equipment_pressure = equipment_pressure_multiplier(state.inventory.equipment_condition);
+    let class_pressure = observed_class_pressure_multiplier(&state.capabilities, solo);
     let mut out = Encounter {
         health,
         mana,
@@ -261,6 +267,7 @@ pub fn assess_toward(
     let origin = position.map(|p| p.point);
     let mut power = 0.;
     let mut recent_death_risk = false;
+    let mut ranked_threat = false;
     let mut danger = Vec::new();
     for id in super::engagement::attackers(s) {
         let e = &state.entities.0[&id];
@@ -304,13 +311,15 @@ pub fn assess_toward(
         } else {
             1.
         };
-        power +=
-            enemy * pressure * recent * (0.6 + 0.4 * fraction(e.health).unwrap_or(1.).max(0.1));
+        let rank_pressure = creature_rank_pressure_multiplier(e.entry);
+        ranked_threat |= rank_pressure > 1.0;
+        power += enemy
+            * pressure
+            * recent
+            * rank_pressure
+            * (0.6 + 0.4 * fraction(e.health).unwrap_or(1.).max(0.1));
     }
     let count = out.attackers.len();
-    if count == 0 {
-        return out;
-    }
     let bystanders: Vec<_> = state
         .entities
         .0
@@ -333,8 +342,13 @@ pub fn assess_toward(
         })
         .collect();
     out.escape_danger = danger.iter().chain(&bystanders).copied().collect();
+    // Even an environmental retreat with no attacker needs clearance from
+    // observed bystanders. Keep the no-attacker decision and ratio unchanged.
+    if count == 0 {
+        return out;
+    }
     let hp = health.unwrap_or(0.5);
-    out.ratio = power * (if ranged { 1.15 } else { 1. })
+    out.ratio = power * class_pressure * equipment_pressure
         / (level * (0.6 + 0.4 * hp) * (0.75 + 0.25 * mana.unwrap_or(1.))).max(1.);
     out.band = match out.ratio {
         r if r < 0.7 => "low",
@@ -359,6 +373,11 @@ pub fn assess_toward(
         && enemy.position.is_some()
         && health.is_some_and(|hp| hp >= 0.75)
         && !recent_death_risk
+        // Preserve the existing healthy normal-enemy level rule unless new
+        // verified evidence establishes materially worse pressure. Ordinary
+        // wear still increases the risk ratio, but does not override it.
+        && !ranked_threat
+        && equipment_pressure < 1.2
     {
         me.and_then(|player| player.level)
             .zip(state.entities.0.get(&enemy.id).and_then(|unit| unit.level))
@@ -518,6 +537,47 @@ mod tests {
         }
         Snapshot::from_state(&s)
     }
+    #[test]
+    fn non_engaged_hostile_bystanders_are_clearance_evidence_without_an_attacker() {
+        let mut snapshot = pack(0, 7);
+        let hostile_position = Vec3::new(20., 0., 0.);
+        for (id, hostile, health, map, point) in [
+            (2, true, Some((100, 100)), 0, hostile_position),
+            (3, false, Some((100, 100)), 0, Vec3::new(-20., 0., 0.)),
+            (4, true, Some((0, 100)), 0, Vec3::new(0., 20., 0.)),
+            (5, true, Some((100, 100)), 1, Vec3::new(0., -20., 0.)),
+            (6, true, Some((100, 100)), 0, Vec3::new(f32::NAN, 0., 0.)),
+        ] {
+            snapshot.state.entities.0.insert(
+                EntityId(id),
+                EntityState {
+                    id: EntityId(id),
+                    kind: EntityKind::Unit,
+                    hostile,
+                    health,
+                    position: Some(WorldPosition {
+                        map,
+                        point,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let encounter = assess(&snapshot, |_, _| false, false);
+        assert!(encounter.attackers.is_empty());
+        assert_eq!(encounter.decision, "continue");
+        assert_eq!(encounter.reason, "no_attackers");
+        assert_eq!(encounter.ratio, 0.0);
+        assert_eq!(encounter.escape_danger, vec![hostile_position]);
+        assert!(encounter.escape_routes.is_empty());
+        assert!(!escape_route_is_safe(
+            Vec3::default(),
+            &[Vec3::new(40., 0., 0.)],
+            &encounter.escape_danger
+        ));
+    }
+
     #[test]
     fn escape_prefers_progress_toward_goal_without_crossing_the_threat() {
         let snapshot = pack(5, 7);
@@ -725,6 +785,53 @@ mod tests {
                 .any(|p| p.distance(Vec3::new(0., 0., 0.)) < 17.)
         );
     }
+    #[test]
+    fn verified_rank_and_broken_equipment_increase_defensive_pressure() {
+        let mut snapshot = pack(1, 7);
+        snapshot.state.capabilities.class_id = Some(1);
+        let target = EntityId(2);
+        let normal = assess(&snapshot, |_, _| false, false);
+        assert_eq!(normal.decision, "continue");
+        // An unknown rank is neutral; a known elite can override the ordinary
+        // healthy-warrior level gap without changing direct-defense authority.
+        snapshot.state.entities.0.get_mut(&target).unwrap().entry = 193;
+        let elite = assess(&snapshot, |_, _| false, false);
+        assert_eq!(elite.ratio, normal.ratio * 2.5);
+        assert_eq!(elite.reason, "encounter_power");
+        assert_eq!(elite.decision, "flee");
+        snapshot.state.entities.0.get_mut(&target).unwrap().entry = 19833;
+        assert_eq!(assess(&snapshot, |_, _| false, false).ratio, normal.ratio);
+
+        snapshot.state.inventory.equipment_condition = wow_state::inventory::EquipmentCondition {
+            observed: true,
+            lowest_durability_percent: Some(0),
+            broken_items: 3,
+        };
+        let damaged = assess(&snapshot, |_, _| false, false);
+        assert!(damaged.ratio > normal.ratio);
+        snapshot.state.inventory.equipment_condition.observed = false;
+        assert_eq!(assess(&snapshot, |_, _| false, false).ratio, normal.ratio);
+    }
+
+    #[test]
+    fn observed_caster_hybrid_spec_adds_pressure_without_doubling_ranged_profile() {
+        let mut snapshot = pack(1, 7);
+        snapshot.state.capabilities.class_id = Some(7);
+        let unknown_spec = assess(&snapshot, |_, _| false, false);
+        snapshot.state.capabilities.specialization_tree = Some(0);
+        let caster = assess(&snapshot, |_, _| false, false);
+        assert!(caster.ratio > unknown_spec.ratio);
+        snapshot.state.capabilities.specialization_tree = Some(1);
+        assert_eq!(
+            assess(&snapshot, |_, _| false, false).ratio,
+            unknown_spec.ratio
+        );
+        snapshot.state.capabilities.class_id = Some(5);
+        let ranged = assess(&snapshot, |_, _| false, false);
+        snapshot.state.capabilities.specialization_tree = Some(2);
+        assert_eq!(assess(&snapshot, |_, _| false, false).ratio, ranged.ratio);
+    }
+
     #[test]
     fn healthy_solo_warrior_uses_three_level_gap_against_lone_attacker() {
         for (level, enemy_level, expected) in [

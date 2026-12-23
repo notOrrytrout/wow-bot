@@ -654,6 +654,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn debug_controls_use_existing_one_lane_admission_and_queue_only_receipts() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            true,
+        )
+        .unwrap();
+        for (id, action, kind) in [
+            (
+                61,
+                wow_domain::DebugGameplayAction::Hold { seconds: 10 },
+                "hold",
+            ),
+            (
+                62,
+                wow_domain::DebugGameplayAction::Posture {
+                    posture: wow_domain::DebugPosture::Sit,
+                },
+                "posture",
+            ),
+            (
+                63,
+                wow_domain::DebugGameplayAction::ReplanRoute {},
+                "replan_route",
+            ),
+        ] {
+            let request = wow_domain::DebugGameplayRequest {
+                request_id: id,
+                expected_run_id: "test-run".into(),
+                expected_worker: WorkerGeneration(1),
+                expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                action,
+            };
+            assert_eq!(
+                send(&server.path, Op::DebugAction(request.clone()), "all").await["error"],
+                "unknown_lane"
+            );
+            let result = send(&server.path, Op::DebugAction(request.clone()), "sample").await;
+            assert_eq!(result["queued"], true);
+            assert!(result["applied"].is_null());
+            assert!(
+                matches!(rx.try_recv(), Ok(SupervisorCommand::DebugAction {lane: LaneId(2), request: got}) if got == request)
+            );
+            let receipt = send(&server.path, Op::ActionStatus { request_id: id }, "sample").await;
+            assert_eq!(receipt["receipt"]["action_type"], kind);
+            assert_eq!(receipt["receipt"]["phase"], "queued");
+            assert_eq!(
+                send(&server.path, Op::DebugAction(request), "sample").await["error"],
+                "duplicate_request"
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn debug_emote_uses_same_opt_in_single_lane_and_receipt_admission() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let expires = Millis::wall_clock_now().0 + 5000;
+        let emote_request = wow_domain::DebugGameplayRequest {
+            request_id: 42,
+            expected_run_id: "test-run".into(),
+            expected_worker: WorkerGeneration(1),
+            expires_unix_ms: expires,
+            action: wow_domain::DebugGameplayAction::Emote {
+                emote: wow_domain::DebugEmote::Wave,
+            },
+        };
+        let disabled = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx.clone())]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            send(
+                &disabled.path,
+                Op::DebugAction(emote_request.clone()),
+                "sample"
+            )
+            .await["error"],
+            "debug_actions_disabled"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(disabled);
+        let root = TestRoot::new();
+        let enabled = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            true,
+        )
+        .unwrap();
+        let without_selector = OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: Op::DebugAction(emote_request.clone()),
+            selector: None,
+        };
+        assert_eq!(
+            raw(
+                &enabled.path,
+                &serde_json::to_vec(&without_selector).unwrap()
+            )
+            .await["error"],
+            "selector_required"
+        );
+        assert_eq!(
+            send(&enabled.path, Op::DebugAction(emote_request.clone()), "all").await["error"],
+            "unknown_lane"
+        );
+        let mut stale = emote_request.clone();
+        stale.expires_unix_ms = 0;
+        assert_eq!(
+            send(&enabled.path, Op::DebugAction(stale), "sample").await["error"],
+            "debug_action_expired"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let result = send(
+            &enabled.path,
+            Op::DebugAction(emote_request.clone()),
+            "sample",
+        )
+        .await;
+        assert_eq!(result["queued"], true);
+        assert!(result["applied"].is_null());
+        assert!(
+            matches!(rx.try_recv(), Ok(SupervisorCommand::DebugAction { lane: LaneId(2), request }) if request.request_id == 42 && request.expected_worker == WorkerGeneration(1) && request.action == emote_request.action)
+        );
+        assert_eq!(
+            send(&enabled.path, Op::DebugAction(emote_request), "sample").await["error"],
+            "duplicate_request"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let receipt = send(&enabled.path, Op::ActionStatus { request_id: 42 }, "sample").await;
+        assert_eq!(receipt["receipt"]["action_type"], "emote");
+        assert_eq!(receipt["receipt"]["phase"], "queued");
+    }
+
+    #[tokio::test]
     async fn debug_command_requires_one_lane_and_queues_only_fresh_requests() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);

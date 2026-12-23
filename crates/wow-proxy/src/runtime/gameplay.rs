@@ -1,7 +1,10 @@
 use anyhow::Result;
 use std::time::{Duration, Instant};
 use wow_domain::orientation::Radians;
-use wow_domain::{EntityId, GameplayCommand, Vec3, WorldPosition};
+use wow_domain::{
+    CMSG_EMOTE_OPCODE, CMSG_STANDSTATECHANGE_OPCODE, CMSG_TEXT_EMOTE_OPCODE, DebugEmote,
+    DebugPosture, EntityId, GameplayCommand, Vec3, WorldPosition,
+};
 use wow_srp::wrath_header::ServerEncrypterHalf;
 
 use super::packet::{
@@ -561,7 +564,61 @@ pub(super) fn encode_gameplay_command(
             opcode: WOTLK_CMSG_LEARN_TALENT,
             ..
         } => Err("talent learning requires a typed gameplay command".into()),
+        GameplayCommand::Raw {
+            opcode: CMSG_EMOTE_OPCODE | CMSG_TEXT_EMOTE_OPCODE,
+            ..
+        } => Err("emotes require a typed gameplay command".into()),
+        GameplayCommand::Raw {
+            opcode: CMSG_STANDSTATECHANGE_OPCODE,
+            ..
+        } => Err("posture changes require a typed gameplay command".into()),
         GameplayCommand::Raw { opcode, body } => Ok(Some((ClientFrame { opcode, body }, None))),
+        GameplayCommand::Posture { posture } => {
+            if player_guid.is_none_or(|guid| guid == EntityId(0)) {
+                return Err("posture change requires a selected player".into());
+            }
+            // Stock HandleStandStateChangeOpcode accepts the UnitStandStateType value.
+            // The server applies the posture; this command does not project local state.
+            let state: u32 = match posture {
+                DebugPosture::Stand => 0,
+                DebugPosture::Sit => 1,
+            };
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_STANDSTATECHANGE_OPCODE,
+                    body: state.to_le_bytes().to_vec(),
+                },
+                None,
+            )))
+        }
+        GameplayCommand::Emote { emote } => {
+            if player_guid.is_none_or(|guid| guid == EntityId(0)) {
+                return Err("emote requires a selected player".into());
+            }
+            // Creature-independent stock text emotes (SharedDefines.h and EmotesText.dbc).
+            // The server handles ordinary animation, chat throttling, and eligibility.
+            let text_emote: u32 = match emote {
+                DebugEmote::Wave => 101,
+                DebugEmote::Bow => 17,
+                DebugEmote::Cheer => 21,
+                DebugEmote::Clap => 24,
+                DebugEmote::Laugh => 60,
+                DebugEmote::Salute => 78,
+                DebugEmote::Dance => 34,
+                DebugEmote::Shrug => 83,
+            };
+            let mut body = Vec::with_capacity(16);
+            body.extend_from_slice(&text_emote.to_le_bytes());
+            body.extend_from_slice(&0_u32.to_le_bytes()); // emote number
+            body.extend_from_slice(&0_u64.to_le_bytes()); // no target
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_TEXT_EMOTE_OPCODE,
+                    body,
+                },
+                None,
+            )))
+        }
         GameplayCommand::BattlegroundJoinRandom => {
             let mut body = Vec::with_capacity(17);
             body.extend_from_slice(&0_u64.to_le_bytes()); // battlemaster GUID
@@ -2003,6 +2060,121 @@ mod movement_clock_tests {
             now + Duration::from_millis(100),
         );
         assert_eq!(step, Vec3::new(0.3, 0., 0.4));
+    }
+
+    #[test]
+    fn debug_posture_encodes_stock_standstate_without_projection() {
+        let mut clock = MovementClock::default();
+        for (posture, expected) in [(DebugPosture::Sit, 1_u32), (DebugPosture::Stand, 0)] {
+            let (packet, motion) = encode_gameplay_command(
+                GameplayCommand::Posture { posture },
+                Some(EntityId(7)),
+                None,
+                0,
+                &mut clock,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(packet.opcode, 0x0101);
+            assert_eq!(packet.body, expected.to_le_bytes());
+            assert!(motion.is_none());
+        }
+    }
+
+    #[test]
+    fn debug_posture_encoder_requires_selected_character_and_rejects_raw_posture() {
+        let mut clock = MovementClock::default();
+        for player in [None, Some(EntityId(0))] {
+            assert!(
+                encode_gameplay_command(
+                    GameplayCommand::Posture {
+                        posture: DebugPosture::Sit
+                    },
+                    player,
+                    None,
+                    0,
+                    &mut clock,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            encode_gameplay_command(
+                GameplayCommand::Raw {
+                    opcode: 0x0101,
+                    body: 1_u32.to_le_bytes().to_vec(),
+                },
+                Some(EntityId(7)),
+                None,
+                0,
+                &mut clock,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn debug_emotes_encode_only_known_untargeted_text_emotes() {
+        let mut clock = MovementClock::default();
+        for (emote, expected_id) in [
+            (DebugEmote::Wave, 101_u32),
+            (DebugEmote::Bow, 17),
+            (DebugEmote::Cheer, 21),
+            (DebugEmote::Clap, 24),
+            (DebugEmote::Laugh, 60),
+            (DebugEmote::Salute, 78),
+            (DebugEmote::Dance, 34),
+            (DebugEmote::Shrug, 83),
+        ] {
+            let (packet, motion) = encode_gameplay_command(
+                GameplayCommand::Emote { emote },
+                Some(EntityId(7)),
+                None,
+                0,
+                &mut clock,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(packet.opcode, 0x0104);
+            assert_eq!(packet.body.len(), 16);
+            assert_eq!(&packet.body[..4], &expected_id.to_le_bytes());
+            assert_eq!(&packet.body[4..], &[0; 12]);
+            assert!(motion.is_none());
+        }
+    }
+
+    #[test]
+    fn debug_emote_encoder_requires_selected_character_and_rejects_raw_emotes() {
+        let mut clock = MovementClock::default();
+        for player in [None, Some(EntityId(0))] {
+            assert!(
+                encode_gameplay_command(
+                    GameplayCommand::Emote {
+                        emote: DebugEmote::Wave
+                    },
+                    player,
+                    None,
+                    0,
+                    &mut clock,
+                )
+                .is_err()
+            );
+        }
+        for opcode in [0x0102, 0x0104] {
+            assert!(
+                encode_gameplay_command(
+                    GameplayCommand::Raw {
+                        opcode,
+                        body: vec![0; 16],
+                    },
+                    Some(EntityId(7)),
+                    None,
+                    0,
+                    &mut clock,
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

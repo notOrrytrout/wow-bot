@@ -11,9 +11,9 @@ Start the supervisor with `--attended-only` to wait for player login. Check the 
 
 For a remote client, use the reachable supervisor host. Use the configured player authentication port. Omitting the port can send the client directly to the game server. Log in again with an enabled roster account and enter the world.
 
-Run `wowctl --lane 1 connection status --json` with your lane number. Wait for `player_in_world`, then try `.bot status` in Say chat. Check the response before you use `.bot on`. The supervisor terminal uses a separate command path.
+Run `wowctl connection status 1 --json` with your lane number. Wait for `player_in_world`, then try `.bot status` in Say chat. Check the response before selecting a mission, which enables bot control automatically. The supervisor terminal uses a separate command path.
 
-Use `.bot auto` in game or `.bot auto <character>` in the terminal to replace the current mission with the unattended questing default, including chat permission. The mission appears as `Quest`. Use `.bot on` to keep the selected mission and its progress. If no mission is selected, `.bot on` leaves the character idle. Manual movement still takes priority.
+Use `.bot auto` in game or `.bot auto <character>` in the terminal to replace the current mission with the unattended questing default, including chat permission. The mission appears as `Quest`. Mission commands enable control automatically; use `.bot on` after `.bot off` to resume the retained mission. If no mission is selected, `.bot on` leaves the character idle. Manual movement still takes priority.
 
 In attended mode the supervisor reports an error after 30 seconds without a configured player bridge. If a player attached and world entry is still pending after 30 seconds, it prints a warning. Each alert fires once per wait. The supervisor stays available for a retry. A slow login can also trigger the alert. See [connection diagnostics](docs/WOWCTL.md#check-the-player-connection).
 
@@ -92,9 +92,9 @@ Set `RUST_LOG=debug` or `RUST_LOG=trace` for more diagnostics.
 Use the same data root for the supervisor and CLI. Replace lane 1 with the numeric lane in your roster. The examples read recorded state and do not send commands.
 
 ```sh
-./target/release/wowctl --offline --lane 1 equipment status --json
-./target/release/wowctl --offline --lane 1 equipment history --json
-./target/release/wowctl --offline --lane 1 progress report --json
+./target/release/wowctl equipment status 1 --offline --json
+./target/release/wowctl equipment history 1 --offline --json
+./target/release/wowctl progress report 1 --offline --json
 ```
 
 For an empty main hand, compare the selected item with the next observed slot 15. See [equipment diagnostics](docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) for missing proficiency data. For travel with an empty journal, see [quest hub search](docs/QUEST_AUTONOMY.md#empty-journal-hub-search). Windows users can follow the [PowerShell examples](docs/WINDOWS.md#check-an-empty-weapon-slot).

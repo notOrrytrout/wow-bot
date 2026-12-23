@@ -1,7 +1,7 @@
 use super::state::ConfiguredSessionState;
 use crate::{
     ownership::{ClientKind, ControlMode},
-    transport_gate::authorize,
+    transport_gate::{authorize, is_explicit_debug_command},
 };
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -125,7 +125,7 @@ impl GameplayDispatch {
         world_generation: u64,
     ) -> bool {
         match self {
-            Self::Unfenced(_) => true,
+            Self::Unfenced(command) => !is_explicit_debug_command(command),
             Self::BotAction {
                 generation,
                 movement_epoch,

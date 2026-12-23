@@ -10,7 +10,7 @@ use tentacli::{
         CtxMap, HandlerOutput, Packet, PacketOpcode, PacketType, Processor, Request,
     },
     plugins::wow::wotlk::realm::object::{
-        Object, ObjectMap, ObjectProcessor, ObjectTypeId, object_names, objects,
+        Object, ObjectMap, ObjectProcessor, ObjectTypeId, object_lifecycle, object_names, objects,
         types::{
             movement::{MovementFlags, MovementInfo, ObjectUpdateFlags, UnitMoveType},
             packed_guid::PackedGuid,
@@ -473,6 +473,7 @@ impl ObjectObservationRuntime {
                 object_count = Some(map.len() as u64);
                 let inventory_started = measure.then(Instant::now);
                 let names = object_names(&guard);
+                let lifecycle = object_lifecycle(&guard);
                 let player_faction = self
                     .player_guid
                     .and_then(|player| map.get(&PackedGuid(player.0)))
@@ -582,8 +583,16 @@ impl ObjectObservationRuntime {
                 }
                 inventory_us = inventory_started.map(elapsed_us);
                 for object in map.values() {
-                    let mut entity =
-                        object_to_entity_for_player(object, names, self.map_id, player_faction);
+                    let complete_create_observed = lifecycle
+                        .and_then(|registry| registry.get(&object.guid()))
+                        .is_some_and(|entry| !entry.is_removed());
+                    let mut entity = object_to_entity_for_player(
+                        object,
+                        names,
+                        self.map_id,
+                        player_faction,
+                        complete_create_observed,
+                    );
                     if incoming_motion
                         .as_ref()
                         .is_some_and(|(id, _)| *id == entity.id)
@@ -771,6 +780,14 @@ impl ObjectObservationRuntime {
                             observations.push(ProtocolObservation::Money { copper: money });
                             self.last_money = Some(money);
                         }
+                    }
+                    if let Some(effect) = entity.ground_effect.as_mut()
+                        && let Some(previous) = self
+                            .known
+                            .get(&entity.id)
+                            .and_then(|previous| previous.ground_effect.as_ref())
+                    {
+                        effect.retain_observation_time(previous);
                     }
                     if self.known.get(&entity.id) != Some(&entity) {
                         observations.push(ProtocolObservation::EntityUpsert {
@@ -1715,6 +1732,76 @@ mod tests {
             observations.first(),
             Some(ProtocolObservation::PetControl { pet: None, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn complete_unit_create_establishes_zero_flags_and_partial_updates_preserve_them() {
+        use tentacli::plugins::wow::wotlk::{
+            opcodes::Opcode,
+            realm::object::{
+                objects_mut,
+                types::{update_data::ObjectTypeMask, update_fields::ObjectField},
+            },
+        };
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        // A manually inserted object has no CREATE lifecycle evidence, even
+        // when it otherwise looks like a valid Unit.
+        {
+            let mut context = adapter.context.write().await;
+            let mut npc = inventory_object(43, ObjectTypeId::Unit);
+            npc.object_type_mask = ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT;
+            npc.object_fields
+                .insert(ObjectField::Guid, FieldValue::Long(npc.guid.0));
+            objects_mut(&mut context).unwrap().insert(npc.guid, npc);
+        }
+        let flags = |observations: &[ProtocolObservation], id| {
+            observations.iter().find_map(|row| match row {
+                ProtocolObservation::EntityUpsert { entity } if entity.id == EntityId(id) => {
+                    Some(entity.unit_flags)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(
+            flags(&adapter.observe(0, &[]).await.unwrap(), 43),
+            Some(None)
+        );
+
+        // Local parser fixture only: the CREATE has public unit type and its
+        // default-zero flags field omitted. No network or server is involved.
+        let mut create = 1_u32.to_le_bytes().to_vec();
+        create.extend([2, 1, 42, 3]); // CREATE, packed guid, Unit
+        create.extend(0_u16.to_le_bytes()); // movement flags
+        create.push(2); // update mask blocks
+        create.extend(0x0d_u32.to_le_bytes()); // guid, type, entry
+        create.extend(0_u32.to_le_bytes());
+        create.extend(42_u32.to_le_bytes());
+        create.extend(9_u32.to_le_bytes()); // Object | Unit
+        create.extend(113_u32.to_le_bytes());
+        let opcode = Opcode::SMSG_UPDATE_OBJECT;
+        assert_eq!(
+            flags(&adapter.observe(opcode, &create).await.unwrap(), 42),
+            Some(Some(0))
+        );
+        let update = |value: u32| {
+            let mut values = 1_u32.to_le_bytes().to_vec();
+            values.extend([0, 1, 42, 2]); // VALUES, packed guid, two mask blocks
+            values.extend(0_u32.to_le_bytes());
+            values.extend((1_u32 << (59 - 32)).to_le_bytes()); // UNIT_FIELD_FLAGS
+            values.extend(value.to_le_bytes());
+            values
+        };
+        assert_eq!(
+            flags(
+                &adapter.observe(opcode, &update(0x8000_0002)).await.unwrap(),
+                42
+            ),
+            Some(Some(0x8000_0002))
+        );
+        assert_eq!(
+            flags(&adapter.observe(opcode, &update(0)).await.unwrap(), 42),
+            Some(Some(0))
+        );
     }
 
     #[tokio::test]

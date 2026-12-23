@@ -1,8 +1,11 @@
 pub mod azerothcore;
+mod creature_rank;
 pub mod generate;
 pub mod loader;
 pub mod taxi;
 pub mod validation;
+
+pub use creature_rank::{CreatureRank, creature_rank};
 
 pub use azerothcore::{
     AzerothCoreCatalog, CatalogProvenance, FishingItem, GatherNode, GatheringKind, GeneratorSource,

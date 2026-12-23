@@ -56,6 +56,8 @@ pub struct GroupMember {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObservedGroupRoster {
+    #[serde(default)]
+    pub self_role: Option<String>,
     pub group: EntityId,
     pub counter: u32,
     pub leader: EntityId,
@@ -77,10 +79,14 @@ pub enum GroupLifecycle {
     Forming,
     Active,
     Leaving,
+    /// Roster evidence was invalidated; not confirmed solo.
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupState {
+    #[serde(default)]
+    pub self_role: Option<String>,
     pub generation: u64,
     pub members: Vec<GroupMember>,
     pub leader: Option<EntityId>,
@@ -114,7 +120,8 @@ impl GroupState {
         let changed = group_changed
             || self.leader != Some(roster.leader)
             || self.members != roster.members
-            || self.raid != roster.raid;
+            || self.raid != roster.raid
+            || self.self_role != roster.self_role;
         if changed {
             self.generation = self.generation.wrapping_add(1);
             self.encounter_target = None;
@@ -125,10 +132,25 @@ impl GroupState {
         }
         self.roster_identity = Some((roster.group, roster.counter));
         self.members = roster.members;
+        self.self_role = roster.self_role;
         self.leader = Some(roster.leader);
         self.raid = roster.raid;
         self.lifecycle = GroupLifecycle::Active;
         self.loot_method = Some(roster.loot_method);
+    }
+
+    pub fn invalidate_observed_roster(&mut self) {
+        self.clear_observed_roster();
+        self.lifecycle = GroupLifecycle::Unknown;
+    }
+
+    pub fn observe_roster_leave(&mut self, group: EntityId, counter: u32) {
+        if let Some((current, last_counter)) = self.roster_identity
+            && (current != group || counter.wrapping_sub(last_counter) >= 0x8000_0000)
+        {
+            return;
+        }
+        self.clear_observed_roster();
     }
 
     pub fn clear_observed_roster(&mut self) {
@@ -145,6 +167,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_roster_is_unknown_and_only_matching_newer_leave_confirms_solo() {
+        let roster = ObservedGroupRoster {
+            self_role: None,
+            group: EntityId(41),
+            counter: 9,
+            leader: EntityId(7),
+            raid: false,
+            members: vec![GroupMember {
+                entity: EntityId(7),
+                online: true,
+                ..Default::default()
+            }],
+            loot_method: GroupLootMethod::GroupLoot,
+        };
+        let mut state = crate::AuthoritativeState::default();
+        use crate::{ProtocolObservation, reduce};
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster.clone())),
+        );
+        for (group, counter) in [(EntityId(42), 10), (EntityId(41), 8)] {
+            reduce(
+                &mut state,
+                ProtocolObservation::GroupRosterLeft { group, counter },
+            );
+            assert_eq!(state.group.lifecycle, GroupLifecycle::Active);
+            assert_eq!(state.group.members.len(), 1);
+        }
+        reduce(&mut state, ProtocolObservation::GroupRosterUncertain);
+        assert_eq!(state.group.lifecycle, GroupLifecycle::Unknown);
+        assert!(state.group.members.is_empty());
+        assert!(state.group.roster_identity.is_none());
+        reduce(
+            &mut state,
+            ProtocolObservation::ObservedGroupRoster(Some(roster)),
+        );
+        assert_eq!(state.group.lifecycle, GroupLifecycle::Active);
+        // A map change invalidates the local member objects without proving a leave.
+        state.session.in_world = true;
+        state.session.character_guid = Some(99);
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 99,
+                position: wow_domain::WorldPosition {
+                    map: 2,
+                    point: wow_domain::Vec3::new(1., 2., 3.),
+                    orientation: 0.,
+                },
+            },
+        );
+        assert_eq!(state.group.lifecycle, GroupLifecycle::Unknown);
+        assert!(state.group.members.is_empty());
+        reduce(
+            &mut state,
+            ProtocolObservation::GroupRosterLeft {
+                group: EntityId(41),
+                counter: 9,
+            },
+        );
+        assert_eq!(state.group.lifecycle, GroupLifecycle::Solo);
+        assert!(state.group.members.is_empty());
+    }
+
+    #[test]
     fn roster_refresh_preserves_live_threat_but_membership_change_and_leave_clear_it() {
         use crate::{ProtocolObservation, reduce};
         let player = EntityId(7);
@@ -158,6 +245,7 @@ mod tests {
             },
         );
         let mut roster = ObservedGroupRoster {
+            self_role: None,
             group: EntityId(18),
             counter: 4,
             leader: player,

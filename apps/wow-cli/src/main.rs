@@ -42,7 +42,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("benchmark", "capture"),
     (
         "debug",
-        "errors timeline bundle capture report explain action-preview action-run action-submit action-status action-history",
+        "errors timeline bundle capture report explain action-preview action-run action-submit action-status action-history emote hold sit stand replan-route",
     ),
     (
         "navigation",
@@ -104,9 +104,76 @@ const SIMPLE: &[&str] = &[
     "capabilities",
     "version",
 ];
+/// The first positional slot usually selects a bot/lane. A few historical
+/// commands give that slot another meaning; keep those operands distinct
+/// from the lane selector and preserve their ordering.
+fn positional_value_name(group: &str, op: &str) -> &'static str {
+    match (group, op) {
+        ("schema", _) => "TOPIC",
+        ("craft", "recipes") => "RECIPE_FILTER",
+        ("quest", "explain" | "chain" | "prerequisites" | "prereqs") => "QUEST_ID",
+        ("equipment", "explain") => "ITEM_ID",
+        ("facing", "explain") => "FACING_ID",
+        ("navigation" | "movement", "explain") => "MOVEMENT_ID",
+        ("connection", "status") => "LANE",
+        // These file/catalog operations have always ignored the optional
+        // positional value. Keep accepting it for compatibility, not as a
+        // documented lane selector.
+        ("debug", "action-preview" | "action-run")
+        | ("navigation", "replay")
+        | ("replay", _)
+        | ("chat", "list")
+        | ("quest", "capabilities")
+        | ("config", "validate" | "diff")
+        | ("version" | "capabilities", _) => "UNUSED",
+        _ => "SELECTOR",
+    }
+}
+
+fn selector_arg(group: &str, op: &str) -> Arg {
+    let name = positional_value_name(group, op);
+    if name == "UNUSED" {
+        return Arg::new("selector").hide(true);
+    }
+    let help = match name {
+        "SELECTOR" => "Bot alias or numeric lane (alternatively --bot or --lane where unambiguous)",
+        "LANE" => "Numeric lane (alternatively --lane)",
+        "TOPIC" => "Schema topic; omitted defaults to event",
+        "RECIPE_FILTER" => "Recipe name, spell ID or profession skill ID",
+        "QUEST_ID" => "Quest ID; use --bot or --lane for a separate lane selection when applicable",
+        "ITEM_ID" => "Item ID; select the lane separately with --bot or --lane",
+        "FACING_ID" => "Facing action ID; select the lane separately with --bot or --lane",
+        "MOVEMENT_ID" => "Movement ID; select the lane separately with --bot or --lane",
+        _ => unreachable!("known positional value name"),
+    };
+    Arg::new("selector").value_name(name).help(help)
+}
+
+/// Resolve only actual lane selectors. Historically the positional form took
+/// priority over --bot and --lane; retain repeated identical values but
+/// reject conflicting requests before contacting the supervisor.
+fn resolve_selector<'a>(
+    positional: Option<&'a str>,
+    bot: Option<&'a str>,
+    lane: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    anyhow::ensure!(
+        lane.is_none_or(|value| value.parse::<u64>().is_ok()),
+        "invalid_lane_selector"
+    );
+    let mut values = [positional, bot, lane].into_iter().flatten();
+    let first = values.next();
+    anyhow::ensure!(
+        values.all(|value| Some(value) == first),
+        "conflicting_selectors"
+    );
+    Ok(first)
+}
+
 fn cli() -> Command {
     let mut app = Command::new("wowctl")
-        .about("Local WoW Bot diagnostics. Use --home for detached or historical runs.")
+        .about("Local WoW Bot diagnostics and controls. Use --home for detached or historical runs.")
+        .after_help("Canonical: wowctl <group> <command> [SELECTOR] [arguments] [options]. Select one bot by alias or numeric lane; --bot and --lane are alternatives where unambiguous. Use --help on a command for its exact arguments.")
         .subcommand_required(true);
     for (group, ops) in GROUPS {
         let mut cmd = Command::new(*group).subcommand_required(true);
@@ -132,28 +199,77 @@ fn cli() -> Command {
                 cmd = cmd.subcommand(Command::new(op).about(development::description(op)));
                 continue;
             }
-            let mut subcommand = Command::new(op).arg(Arg::new("selector"));
+            let mut subcommand = Command::new(op).arg(selector_arg(group, op));
             if (*group, op) == ("talents", "history") {
                 subcommand = subcommand.about(
                     "Show bounded retained talent progression events for the selected lane and run",
                 );
             }
             if (*group, op) == ("debug", "action-submit") {
-                subcommand = subcommand.arg(
+                subcommand = subcommand
+                    .about("Submit one typed local debug action; requires --execute and an explicit selector")
+                    .arg(
                     Arg::new("action-json")
                         .long("action-json")
                         .help("One explicitly typed JSON debug action; use instead of --input"),
                 );
             }
+            if *group == "debug" && live_action::is_alias(op) {
+                subcommand = subcommand
+                    .about(live_action::alias_description(op))
+                    .after_help("Requires --execute and an explicit selector.")
+                    .mut_arg("selector", |arg| {
+                        let arg = arg.required(matches!(op, "emote" | "hold"));
+                        if matches!(op, "emote" | "hold") {
+                            arg.help(
+                                "Bot alias or numeric lane; required before the action argument",
+                            )
+                        } else {
+                            arg
+                        }
+                    });
+            }
+            if (*group, op) == ("debug", "emote") {
+                subcommand = subcommand.arg(
+                    Arg::new("emote")
+                        .required(true)
+                        .value_name("EMOTE")
+                        .value_parser(clap::builder::ValueParser::new(
+                            live_action::parse_emote_name,
+                        ))
+                        .help("wave, bow, cheer, clap, laugh, salute, dance, or shrug"),
+                );
+            }
+            if (*group, op) == ("debug", "hold") {
+                subcommand = subcommand.arg(
+                    Arg::new("seconds")
+                        .required(true)
+                        .value_name("SECONDS")
+                        .value_parser(
+                            clap::value_parser!(u16)
+                                .range(1..=i64::from(wow_domain::MAX_DEBUG_HOLD_SECONDS)),
+                        )
+                        .help("Bounded hold duration in seconds"),
+                );
+            }
             if (*group, op) == ("debug", "action-status") {
-                subcommand =
-                    subcommand.arg(Arg::new("request-id").long("request-id").required(true));
+                subcommand = subcommand
+                    .about("Inspect the receipt for one debug action")
+                    .arg(
+                        Arg::new("request-id")
+                            .long("request-id")
+                            .value_name("REQUEST_ID")
+                            .required(true),
+                    );
             }
             if (*group, op) == ("chat", "run") {
                 subcommand = subcommand
                     .about("Run a recognized local command; use --dry-run to validate only")
-                    .mut_arg("selector", |arg| arg.required(true))
-                    .arg(Arg::new("command").required(true))
+                    .mut_arg("selector", |arg| {
+                        arg.required(true)
+                            .help("Bot alias or numeric lane; required before the command")
+                    })
+                    .arg(Arg::new("command").value_name("COMMAND").required(true))
                     .arg(
                         Arg::new("confirm-forget")
                             .long("confirm-forget")
@@ -171,13 +287,21 @@ fn cli() -> Command {
                 .subcommand(
                     Command::new("chat-say")
                         .about("Debug-only: send one exact ordinary /say message")
-                        .arg(Arg::new("selector").required(true))
+                        .arg(
+                            selector_arg("debug", "").required(true).help(
+                                "Bot alias or numeric lane; required before the debug argument",
+                            ),
+                        )
                         .arg(Arg::new("text").required(true)),
                 )
                 .subcommand(
                     Command::new("gm-cmd")
                         .about("Debug-only: send one GM dot-command to the private realm")
-                        .arg(Arg::new("selector").required(true))
+                        .arg(
+                            selector_arg("debug", "").required(true).help(
+                                "Bot alias or numeric lane; required before the debug argument",
+                            ),
+                        )
                         .arg(
                             Arg::new("command")
                                 .required(true)
@@ -189,7 +313,7 @@ fn cli() -> Command {
         app = app.subcommand(cmd);
     }
     for s in SIMPLE {
-        let mut cmd = Command::new(*s).arg(Arg::new("selector"));
+        let mut cmd = Command::new(*s).arg(selector_arg(s, ""));
         if *s == "compare" {
             cmd = cmd
                 .about("Compare two retained runs on one lane")
@@ -207,8 +331,14 @@ fn cli() -> Command {
     }
     for (name, hint) in [
         ("home", "Bot data root"),
-        ("bot", "Live alias or numeric lane"),
-        ("lane", "Numeric lane for offline use"),
+        (
+            "bot",
+            "Bot alias or numeric lane (alternative to the positional selector)",
+        ),
+        (
+            "lane",
+            "Numeric lane, including offline queries (alternative to the positional selector)",
+        ),
         ("run", "Historical run ID"),
         (
             "type",
@@ -238,7 +368,12 @@ fn cli() -> Command {
         ("expect", "Expected JSON value for test assert"),
         ("format", "json, svg or geojson"),
     ] {
-        app = app.arg(Arg::new(name).long(name).global(true).help(hint));
+        let arg = Arg::new(name).long(name).global(true).help(hint);
+        app = app.arg(match name {
+            "bot" => arg.value_name("SELECTOR"),
+            "lane" => arg.value_name("LANE"),
+            _ => arg,
+        });
     }
     for flag in ["json", "jsonl", "follow", "offline", "dry-run", "execute"] {
         app = app.arg(
@@ -431,7 +566,11 @@ fn main() {
     if let Err(e) = execute(&m) {
         let reason = e.to_string();
         let code = match reason.as_str() {
-            "invalid_arguments" | "unknown_schema" | "confirmation_required" => 2,
+            "invalid_arguments"
+            | "unknown_schema"
+            | "confirmation_required"
+            | "conflicting_selectors"
+            | "invalid_lane_selector" => 2,
             "timeout" => 5,
             "supervisor_unavailable"
             | "unsafe_operator_endpoint"
@@ -443,10 +582,15 @@ fn main() {
             "assertion_failed" => 9,
             _ => 1,
         };
-        let message = if reason == "local_controls_unsupported" {
-            "Live controls require a Unix supervisor socket. For saved reports use --offline --lane <number>."
-        } else {
-            &reason
+        let message = match reason.as_str() {
+            "local_controls_unsupported" => {
+                "Live controls require a Unix supervisor socket. For saved reports use --offline --lane <number>."
+            }
+            "invalid_lane_selector" => "--lane requires a numeric lane; use --bot for a bot alias.",
+            "conflicting_selectors" => {
+                "Conflicting lane selectors: use one positional selector, --bot or --lane."
+            }
+            _ => &reason,
         };
         eprintln!(
             "{}",
@@ -538,6 +682,36 @@ fn read_snapshot(paths: &AppPaths, lane: u64) -> Result<Value> {
         "snapshot_unavailable"
     );
     Ok(snapshot)
+}
+
+/// A read-only explanation from recorded fields, not a reconstruction of policy.
+fn why_status(snapshot: &Value, rows: &[Value], lane: u64, run: Option<&str>) -> Value {
+    let waiting = rows.iter().rev().find(|row| {
+        row["stream"] == "transitions"
+            && row["record_type"] == "scheduler_waiting"
+            && row["lane"].as_u64() == Some(lane)
+            && run.is_some()
+            && row["run_id"].as_str() == run
+            && row["category"].is_string()
+    });
+    json!({
+        "lane": lane,
+        "run_id": run,
+        "snapshot_unix_ms": snapshot["unix_ms"],
+        "snapshot_age_ms": snapshot["age_ms"],
+        "snapshot_available": !snapshot.is_null(),
+        "offline": snapshot["offline"],
+        "activation": snapshot["activation"],
+        "last_recorded_wait": waiting.map(|row| json!({
+            "category": row["category"],
+            "unix_ms": row["unix_ms"],
+            "mission_id": row["mission_id"],
+            "scope": "historical_lane_run_record",
+        })),
+        "snapshot_wait_category": snapshot["decision"]["wait_category"],
+        "snapshot_hold_remaining_ms": snapshot["decision"]["debug_hold_remaining_ms"],
+        "confirmation": "recorded_evidence_only",
+    })
 }
 
 fn snapshot_age(ts: &Value) -> Option<u64> {
@@ -678,6 +852,31 @@ fn execute(m: &ArgMatches) -> Result<()> {
         );
         return emit(m, &development::view(op)?);
     }
+    let typed_debug = group == "debug" && (op == "action-submit" || live_action::is_alias(op));
+    // A clap positional requires("execute") fires before a global flag
+    // placed earlier in the command is propagated. Validate once here,
+    // after parsing and before any state access, regardless of flag order.
+    anyhow::ensure!(!typed_debug || m.get_flag("execute"), "invalid_arguments");
+    let positional = val(args, "selector");
+    let bot = val(m, "bot");
+    let lane = val(m, "lane");
+    // Catalog-only arguments historically accepted a fallback global flag.
+    // Preserve that compatibility without treating the actual operand as a lane.
+    let positional_kind = positional_value_name(group, op);
+    let selector = if matches!(positional_kind, "TOPIC" | "RECIPE_FILTER" | "UNUSED")
+        || matches!(
+            (group, op),
+            ("quest", "chain" | "prerequisites" | "prereqs")
+        )
+        || ((group, op) == ("performance", "capture") && val(m, "input").is_some())
+    {
+        positional.or(bot).or(lane)
+    } else {
+        let lane_positional = matches!(positional_kind, "SELECTOR" | "LANE")
+            .then_some(positional)
+            .flatten();
+        resolve_selector(lane_positional, bot, lane)?
+    };
     let preview_chat = if group == "chat" {
         use wow_policy::chat_commands::{self, LocalCommand, bot::BotCommand};
         anyhow::ensure!(
@@ -778,13 +977,6 @@ fn execute(m: &ArgMatches) -> Result<()> {
     } else {
         None
     };
-    let selector = (if explain_quest.is_some() || evidence_id.is_some() {
-        None
-    } else {
-        val(args, "selector")
-    })
-    .or(val(m, "bot"))
-    .or(val(m, "lane"));
     let capture = (group, op) == ("debug", "capture");
     let poll_override = val(m, "poll-ms")
         .map(str::parse::<u64>)
@@ -808,10 +1000,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 || quest_report
                 || explain_quest.is_some()
                 || matches!(group, "survival" | "equipment")));
-    anyhow::ensure!(
-        !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
-        "invalid_arguments"
-    );
+    anyhow::ensure!(!m.get_flag("execute") || typed_debug, "invalid_arguments");
     anyhow::ensure!(
         !(m.get_flag("json") && m.get_flag("jsonl"))
             && !(val(m, "fields").is_some() && val(m, "include").is_some())
@@ -905,13 +1094,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
     };
     if group == "connection" {
         anyhow::ensure!(
-            !m.get_flag("dry-run")
-                && !m.get_flag("follow")
-                && val(m, "bot").is_none()
-                && val(args, "selector").is_none(),
+            !m.get_flag("dry-run") && !m.get_flag("follow") && val(m, "bot").is_none(),
             "invalid_arguments"
         );
-        let lane = need(m, "lane")?
+        let lane = selector
+            .context("invalid_arguments")?
             .parse::<u64>()
             .context("invalid_arguments")?;
         return connection::status(m, &paths, lane, offline);
@@ -982,6 +1169,11 @@ fn execute(m: &ArgMatches) -> Result<()> {
     }
     if (group, op) == ("debug", "action-submit") {
         return live_action::run(m, &paths, selector, offline, val(args, "action-json"));
+    }
+    if group == "debug" && live_action::is_alias(op) {
+        let action = live_action::alias_action(op, args)?;
+        let inline = serde_json::to_string(&action)?;
+        return live_action::run(m, &paths, selector, offline, Some(&inline));
     }
     #[cfg(debug_assertions)]
     if (group, op) == ("debug", "chat-say") {
@@ -1123,10 +1315,12 @@ fn execute(m: &ArgMatches) -> Result<()> {
     }
     let lane = if offline {
         selector
-            .context("offline queries require --lane")?
+            .context("offline queries require a numeric positional selector or --lane")?
             .parse()?
     } else {
-        status["lane"].as_u64().context("select --bot or --lane")?
+        status["lane"]
+            .as_u64()
+            .context("select a positional bot/lane, --bot or --lane")?
     };
     let run = val(m, "run").or(status["run_id"].as_str());
     if matches!(group, "diagnose" | "compare") {
@@ -1563,7 +1757,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
                         return emit(
                             m,
                             &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats(),"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
-                        "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" }}),
+                        "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" },
+                        "status":why_status(&snap,&rows,lane,selected_run.as_deref())}),
                         );
                     }
                     _ => {
@@ -1692,6 +1887,162 @@ fn lines(rows: &[Value]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_one_unambiguous_selector_and_treats_lane_as_numeric() {
+        assert_eq!(
+            resolve_selector(Some("bot"), None, None).unwrap(),
+            Some("bot")
+        );
+        assert_eq!(
+            resolve_selector(None, Some("bot"), None).unwrap(),
+            Some("bot")
+        );
+        assert_eq!(resolve_selector(None, None, Some("7")).unwrap(), Some("7"));
+        assert_eq!(
+            resolve_selector(Some("7"), Some("7"), Some("7")).unwrap(),
+            Some("7")
+        );
+        assert_eq!(resolve_selector(None, None, None).unwrap(), None);
+        assert_eq!(
+            resolve_selector(Some("7"), Some("8"), None)
+                .unwrap_err()
+                .to_string(),
+            "conflicting_selectors"
+        );
+        assert_eq!(
+            resolve_selector(None, Some("7"), Some("8"))
+                .unwrap_err()
+                .to_string(),
+            "conflicting_selectors"
+        );
+        assert_eq!(
+            resolve_selector(None, None, Some("bot"))
+                .unwrap_err()
+                .to_string(),
+            "invalid_lane_selector"
+        );
+        let invalid = cli()
+            .try_get_matches_from(["wowctl", "debug", "sit", "--lane", "bot", "--execute"])
+            .unwrap();
+        assert_eq!(
+            execute(&invalid).unwrap_err().to_string(),
+            "invalid_lane_selector"
+        );
+    }
+
+    #[test]
+    fn control_aliases_require_execution_and_match_closed_actions() {
+        for (name, payload, expected) in [
+            ("hold", Some("15"), json!({"type":"hold","seconds":15})),
+            ("sit", None, json!({"type":"posture","posture":"sit"})),
+            ("stand", None, json!({"type":"posture","posture":"stand"})),
+            ("replan-route", None, json!({"type":"replan_route"})),
+        ] {
+            let mut argv = vec!["wowctl", "debug", name, "1"];
+            argv.extend(payload);
+            let missing_execute = cli().try_get_matches_from(&argv).unwrap();
+            assert_eq!(
+                execute(&missing_execute).unwrap_err().to_string(),
+                "invalid_arguments"
+            );
+            argv.push("--execute");
+            let parsed = cli().try_get_matches_from(&argv).unwrap();
+            let action = live_action::alias_action(
+                name,
+                parsed
+                    .subcommand_matches("debug")
+                    .unwrap()
+                    .subcommand_matches(name)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), expected);
+        }
+        for seconds in ["0", "31", "forever"] {
+            assert!(
+                cli()
+                    .try_get_matches_from(["wowctl", "debug", "hold", "1", seconds, "--execute"])
+                    .is_err()
+            );
+        }
+        assert!(
+            cli()
+                .try_get_matches_from([
+                    "wowctl",
+                    "debug",
+                    "follow-selected-group-member",
+                    "1",
+                    "123",
+                    "--execute"
+                ])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn why_reports_historical_wait_without_inventing_current_reason() {
+        let snap = json!({"unix_ms":200,"age_ms":1,"decision":{"last_wait_recorded":false}});
+        let rows = [
+            json!({"stream":"transitions","record_type":"scheduler_waiting","lane":1,"run_id":"run","unix_ms":100,"category":"cooldown","mission_id":5}),
+            json!({"stream":"transitions","record_type":"scheduler_waiting","lane":2,"run_id":"run","unix_ms":110,"category":"quest"}),
+            json!({"stream":"transitions","record_type":"scheduler_waiting","lane":1,"run_id":"other","unix_ms":120,"category":"combat"}),
+        ];
+        let result = why_status(&snap, &rows, 1, Some("run"));
+        assert_eq!(result["last_recorded_wait"]["category"], "cooldown");
+        assert_eq!(
+            result["last_recorded_wait"]["scope"],
+            "historical_lane_run_record"
+        );
+        assert!(result["snapshot_wait_category"].is_null());
+        assert!(result["snapshot_hold_remaining_ms"].is_null());
+        let recorded = json!({"stale":true,"decision":{"wait_category":"activation","debug_hold_remaining_ms":1500}});
+        let observed = why_status(&recorded, &rows, 1, Some("run"));
+        assert_eq!(observed["snapshot_wait_category"], "activation");
+        assert_eq!(observed["snapshot_hold_remaining_ms"], 1500);
+        assert!(why_status(&Value::Null, &[], 1, Some("run"))["last_recorded_wait"].is_null());
+    }
+
+    #[test]
+    fn emote_alias_requires_execution_and_accepts_only_domain_names() {
+        let args = cli()
+            .try_get_matches_from(["wowctl", "debug", "emote", "1", "wave", "--execute"])
+            .unwrap();
+        let emote = args
+            .subcommand_matches("debug")
+            .unwrap()
+            .subcommand_matches("emote")
+            .unwrap();
+        assert_eq!(
+            emote.get_one::<wow_domain::DebugEmote>("emote"),
+            Some(&wow_domain::DebugEmote::Wave)
+        );
+        assert!(args.get_flag("execute"));
+        let missing_execute = cli()
+            .try_get_matches_from(["wowctl", "debug", "emote", "1", "wave"])
+            .unwrap();
+        assert_eq!(
+            execute(&missing_execute).unwrap_err().to_string(),
+            "invalid_arguments"
+        );
+        assert!(
+            cli()
+                .try_get_matches_from([
+                    "wowctl",
+                    "debug",
+                    "emote",
+                    "1",
+                    "not_an_emote",
+                    "--execute"
+                ])
+                .is_err()
+        );
+        assert!(
+            cli()
+                .try_get_matches_from(["wowctl", "debug", "emote", "1", "wave", "bow", "--execute"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn config_diff_detects_queue_and_timeout_drift_with_identical_tuning() {

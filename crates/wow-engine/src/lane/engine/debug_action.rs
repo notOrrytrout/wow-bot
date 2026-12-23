@@ -12,6 +12,14 @@ const VENDOR_QUOTE_TTL: Duration = Duration::from_secs(10);
 // Spell-go can precede a channel start. Give the matching cast observations time to settle.
 const CAST_SETTLE: Duration = Duration::from_millis(500);
 
+/// A local voluntary-work hold, separate from the debug transport receipt so
+/// safety, emergency recovery and manual ownership can always take precedence.
+pub(super) struct DebugHold {
+    player: EntityId,
+    stamp: ValidityStamp,
+    until: Instant,
+}
+
 pub(super) struct PendingDebugAction {
     id: u64,
     until: Instant,
@@ -44,6 +52,8 @@ struct PreparedDebugAction {
 /// request never changes how that action's server result is confirmed.
 enum DebugEvidence {
     Standard,
+    /// The proxy can acknowledge routing but not a server animation/posture.
+    StationaryControl,
     Craft(super::crafting::CraftEvidence),
     Processing(ProcessingEvidence),
     Enchant(super::debug_enchant::EnchantEvidence),
@@ -190,6 +200,8 @@ impl LaneEngine {
             task,
             origin: match command {
                 GameplayCommand::PetFollow { .. }
+                | GameplayCommand::Emote { .. }
+                | GameplayCommand::Posture { .. }
                 | GameplayCommand::Fish
                 | GameplayCommand::CraftRecipe { .. }
                 | GameplayCommand::ProcessProfessionItem { .. }
@@ -210,6 +222,13 @@ impl LaneEngine {
             crate::action::validation::ActionValidator::validate_debug_vendor(
                 snapshot, context, action,
             )
+        } else if matches!(
+            action.command,
+            GameplayCommand::Emote { .. } | GameplayCommand::Posture { .. }
+        ) {
+            crate::action::validation::ActionValidator::validate_debug_stationary_control(
+                snapshot, context, action,
+            )
         } else {
             finalize(snapshot, context, action)
         };
@@ -218,6 +237,170 @@ impl LaneEngine {
             ValidationOutcome::Rejected(failure) => Err(failure.code),
             _ => Err("action_not_directly_sendable".into()),
         }
+    }
+
+    fn debug_hold_valid(&self, hold: &DebugHold, now: Instant) -> bool {
+        let stamp = self.state.stamp();
+        now < hold.until
+            && self.debug_player() == Ok(hold.player)
+            && !self.world_transfer_held
+            && hold.stamp.mission == stamp.mission
+            && hold.stamp.permission == stamp.permission
+            && hold.stamp.worker == stamp.worker
+            && hold.stamp.ownership == stamp.ownership
+            && hold.stamp.movement == stamp.movement
+    }
+
+    pub(super) fn clear_debug_hold(&mut self) {
+        self.debug_hold = None;
+    }
+
+    pub(super) fn debug_hold_active(&mut self) -> bool {
+        if self
+            .debug_hold
+            .as_ref()
+            .is_some_and(|hold| self.debug_hold_valid(hold, Instant::now()))
+        {
+            true
+        } else {
+            self.clear_debug_hold();
+            false
+        }
+    }
+
+    pub(super) fn debug_hold_remaining_ms(&self, now: Instant) -> Option<u64> {
+        self.debug_hold
+            .as_ref()
+            .filter(|hold| self.debug_hold_valid(hold, now))
+            .map(|hold| hold.until.saturating_duration_since(now).as_millis() as u64)
+    }
+
+    fn debug_local_route_control_safe(&self, snapshot: &Snapshot) -> bool {
+        let state = &snapshot.state;
+        let surface = state.position.player.and_then(|position| {
+            self.movement_controller
+                .as_ref()
+                .and_then(|controller| controller.surface_kind_at(position))
+        });
+        !self.world_transfer_held
+            && !self.taxi_travel.holds_activation()
+            && self.pending_dismount.is_none()
+            && self.pending_facing.is_none()
+            && self.pending_quest_action.is_none()
+            && self.pending_travel_preparation.is_none()
+            && self.pending_travel_recovery.is_none()
+            && self.active_player_recovery.is_none()
+            && !self.craft.pending()
+            && !self.fishing.waiting_for_bobber()
+            && !self.travel_cleanup_required()
+            && crate::action::validation::debug_local_character_is_safe(snapshot, false)
+            && wow_policy::travel::surface_safety(Some(state.position.flags), surface)
+                != wow_policy::travel::SurfaceSafety::Unsafe
+    }
+
+    fn debug_owned_voluntary_route(&self, movement: &PendingMovement) -> bool {
+        movement.runtime.epoch == self.state.movement_epoch
+            && movement.runtime.owner == TaskId(movement.work.id.0)
+            && !movement.purpose.recovery()
+            && movement.transport.is_none()
+            && movement.airborne_hold.is_none()
+    }
+
+    fn enqueue_debug_route_stop(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+        let id = ActionId(self.next_action);
+        let task = TaskId(self.next_task);
+        let stop =
+            self.validate_debug_command(snapshot, id, task, GameplayCommand::StopMovement)?;
+        self.proxy
+            .try_send(WorkerToProxy::Action(stop))
+            .map_err(|_| "worker_transport_unavailable".to_owned())?;
+        self.next_action = self.next_action.wrapping_add(1).max(1);
+        self.next_task = self.next_task.wrapping_add(1).max(1);
+        Ok(())
+    }
+
+    fn arm_debug_hold(&mut self, player: EntityId, seconds: u16) -> Result<(), String> {
+        if !valid_debug_hold_seconds(seconds) {
+            return Err("invalid_hold_duration".into());
+        }
+        if self.debug_hold_active() {
+            return Err("hold_already_active".into());
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        if !self.debug_local_route_control_safe(&snapshot) {
+            return Err("hold_requires_calm_grounded_character".into());
+        }
+        if let Some(movement) = self.pending_movement.as_ref() {
+            if !self.debug_owned_voluntary_route(movement) {
+                return Err("hold_cannot_preempt_recovery_or_unowned_movement".into());
+            }
+            // Stop only an owned route, not a manually moving character.
+            // Enqueue before revoking the lease so unavailable transport
+            // cannot masquerade as a successful hold request.
+            self.enqueue_debug_route_stop(&snapshot)?;
+            self.cancel_route_job();
+            if let Some(controller) = &self.movement_controller {
+                controller.clear_route();
+            }
+            self.local_vision.clear();
+            self.pending_movement = None;
+        } else if snapshot.state.position.moving {
+            return Err("movement_not_safe_to_preempt".into());
+        }
+        self.debug_hold = Some(DebugHold {
+            player,
+            stamp: self.state.stamp(),
+            until: Instant::now() + Duration::from_secs(u64::from(seconds)),
+        });
+        Ok(())
+    }
+
+    fn request_debug_replan(&mut self) -> Result<(), String> {
+        if self.debug_hold_active() {
+            return Err("hold_already_active".into());
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        if !self.debug_local_route_control_safe(&snapshot)
+            || !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self
+                .movement_controller
+                .as_ref()
+                .is_none_or(|controller| !controller.has_navigation_data())
+        {
+            return Err("replan_requires_calm_grounded_navigation".into());
+        }
+        let movement = self
+            .pending_movement
+            .as_ref()
+            .ok_or("owned_route_unavailable")?;
+        if !self.debug_owned_voluntary_route(movement)
+            || !movement.destination_map_known
+            || !movement.destination.point.is_finite()
+            || !snapshot
+                .state
+                .position
+                .player
+                .is_some_and(|position| position.map == movement.destination.map)
+        {
+            return Err("route_not_safe_to_replan".into());
+        }
+        if movement.awaiting_progress || snapshot.state.position.moving {
+            self.enqueue_debug_route_stop(&snapshot)?;
+        }
+        self.cancel_route_job();
+        if let Some(controller) = &self.movement_controller {
+            controller.clear_route();
+        }
+        self.local_vision.clear();
+        if let Some(movement) = self.pending_movement.as_mut() {
+            // Preserve semantic work, destination, retries, operation budget
+            // and resume action. Only route-local evidence is invalidated.
+            movement.reset_route_progress();
+            movement.vision_via = None;
+            movement.vision_blocked_since = None;
+            movement.lifecycle = Default::default();
+        }
+        Ok(())
     }
 
     pub(super) fn start_debug_action(&mut self, request: DebugGameplayRequest) {
@@ -260,6 +443,30 @@ impl LaneEngine {
             Ok(player) => player,
             Err(reason) => return reject(self, reason),
         };
+        let local = match &request.action {
+            DebugGameplayAction::Hold { seconds } => Some(
+                self.arm_debug_hold(player, *seconds)
+                    .map(|_| ("hold_armed", "local_scheduler_hold_armed")),
+            ),
+            DebugGameplayAction::ReplanRoute {} => Some(self.request_debug_replan().map(|_| {
+                (
+                    "replan_requested",
+                    "current_route_invalidated_destination_preserved",
+                )
+            })),
+            _ => None,
+        };
+        if let Some(result) = local {
+            match result {
+                Ok((status, reason)) => {
+                    self.debug_request_history
+                        .push((request.request_id, request.expires_unix_ms));
+                    self.debug_status(request.request_id, status, reason, true);
+                }
+                Err(reason) => reject(self, &reason),
+            }
+            return;
+        }
         if let Some(result) =
             super::debug_profession::mission(&request.action, MissionId(request.request_id))
         {
@@ -326,6 +533,11 @@ impl LaneEngine {
         }
         let request_id = request.request_id;
         let expires_unix_ms = request.expires_unix_ms;
+        let receipt_timeout = if matches!(prepared.evidence, DebugEvidence::StationaryControl) {
+            OBSERVATION_TIMEOUT.min(Duration::from_millis(remaining_ms))
+        } else {
+            OBSERVATION_TIMEOUT
+        };
         let (awaiting_stop, until, status, reason) = if needs_stop {
             let stop = match self.validate_debug_command(
                 &snapshot,
@@ -361,7 +573,7 @@ impl LaneEngine {
             permit.send(WorkerToProxy::Action(validated));
             (
                 None,
-                Instant::now() + OBSERVATION_TIMEOUT,
+                Instant::now() + receipt_timeout,
                 "queued",
                 "worker_transport_enqueued",
             )
@@ -404,6 +616,53 @@ impl LaneEngine {
         }
         if self.observed_mounted() == Some(true) {
             return Err("dismount_required");
+        }
+        let stationary_control = match *action {
+            DebugGameplayAction::Emote { emote } => Some((
+                GameplayCommand::Emote { emote },
+                "emote_requires_stationary_idle_character",
+                "emote_requires_grounded_character",
+            )),
+            DebugGameplayAction::Posture { posture } => Some((
+                GameplayCommand::Posture { posture },
+                "posture_requires_stationary_idle_character",
+                "posture_requires_grounded_character",
+            )),
+            _ => None,
+        };
+        if let Some((command, idle_reason, grounded_reason)) = stationary_control {
+            // Optional stationary controls never acquire a route, stop a
+            // player, dismount, or interrupt an already active action.
+            if self.pending_movement.is_some()
+                || self.pending_facing.is_some()
+                || self.pending_quest_action.is_some()
+                || self.pending_travel_preparation.is_some()
+                || self.pending_travel_recovery.is_some()
+                || self.active_player_recovery.is_some()
+                || self.craft.pending()
+                || self.fishing.waiting_for_bobber()
+                || self.world_transfer_held
+                || self.taxi_travel.holds_activation()
+                || !self.observed_travel_forms().is_empty()
+            {
+                return Err(idle_reason);
+            }
+            let surface = state.position.player.and_then(|position| {
+                self.movement_controller
+                    .as_ref()
+                    .and_then(|controller| controller.surface_kind_at(position))
+            });
+            if wow_policy::travel::surface_safety(Some(state.position.flags), surface)
+                == wow_policy::travel::SurfaceSafety::Unsafe
+            {
+                return Err(grounded_reason);
+            }
+            return Ok(PreparedDebugAction {
+                command,
+                spell: None,
+                arrival: None,
+                evidence: DebugEvidence::StationaryControl,
+            });
         }
         if let DebugGameplayAction::VendorList { vendor } = *action {
             if self.craft.pending()
@@ -697,6 +956,27 @@ impl LaneEngine {
             self.pending_debug = Some(pending);
         } else if !accepted {
             self.debug_status(pending.id, "transport_rejected", "action_rejected", true);
+        } else if matches!(pending.evidence, DebugEvidence::StationaryControl) {
+            let stamp = self.state.stamp();
+            if Instant::now() >= pending.until {
+                self.debug_status(pending.id, "timeout", "required_observation_missing", true);
+            } else if self.debug_player() != Ok(pending.player)
+                || self.world_transfer_held
+                || pending.stamp.mission != stamp.mission
+                || pending.stamp.permission != stamp.permission
+                || pending.stamp.worker != stamp.worker
+                || pending.stamp.ownership != stamp.ownership
+                || pending.stamp.movement != stamp.movement
+            {
+                self.debug_status(pending.id, "cancelled", "lane_authority_changed", true);
+            } else {
+                self.debug_status(
+                    pending.id,
+                    "transport_accepted",
+                    "command_routed_no_gameplay_effect_confirmed",
+                    true,
+                );
+            }
         } else if pending.spell.is_none() && matches!(pending.evidence, DebugEvidence::Standard) {
             self.debug_status(
                 pending.id,
@@ -876,9 +1156,10 @@ impl LaneEngine {
                     .observe(observation)
                     .map(|result| ("craft_unconfirmed", result)),
             ),
-            DebugEvidence::Standard | DebugEvidence::Enchant(_) | DebugEvidence::VendorQuote(_) => {
-                None
-            }
+            DebugEvidence::Standard
+            | DebugEvidence::StationaryControl
+            | DebugEvidence::Enchant(_)
+            | DebugEvidence::VendorQuote(_) => None,
         };
         if let Some(terminal) = tracked {
             if let Some((status, reason)) = terminal {
@@ -1103,6 +1384,342 @@ mod tests {
             expected_worker: WorkerGeneration(3),
             action,
         }
+    }
+
+    fn emote_fixture(moving_route: bool) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, output) = fixture(8, moving_route);
+        let state = &mut engine.state.authoritative;
+        state.session.world_entry_revision = Some(state.revision);
+        state.position.moving = false;
+        state.transport.attached = Some(false);
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.kind = wow_state::entities::EntityKind::Player;
+        player.position = state.position.player;
+        player.unit_flags = Some(0);
+        player.mount_display_id = Some(0);
+        player.movement_flags = Some(0);
+        (engine, output)
+    }
+
+    #[tokio::test]
+    async fn bounded_hold_stops_only_the_owned_route_and_suppresses_voluntary_work() {
+        let (engine, mut output) = emote_fixture(true);
+        let (receipts_tx, mut receipts) = mpsc::channel(8);
+        let mut engine = engine.with_debug_receipts(receipts_tx);
+        engine.start_debug_action(request(31, DebugGameplayAction::Hold { seconds: 5 }));
+        assert!(engine.debug_hold_active());
+        assert!(
+            engine
+                .debug_hold_remaining_ms(Instant::now())
+                .is_some_and(|ms| ms <= 5_000)
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            engine.pending_debug.is_none(),
+            "hold must not block emergency recovery via the debug transport wait"
+        );
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::StopMovement)
+        );
+        let receipt = receipts.try_recv().unwrap();
+        assert_eq!(
+            (
+                receipt.status.as_str(),
+                receipt.reason.as_str(),
+                receipt.terminal
+            ),
+            ("hold_armed", "local_scheduler_hold_armed", true)
+        );
+        assert!(engine.tick_mission().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(output.try_recv().is_err());
+        engine.debug_hold.as_mut().unwrap().until = Instant::now();
+        assert!(!engine.debug_hold_active());
+        assert!(engine.debug_hold.is_none());
+    }
+
+    #[tokio::test]
+    async fn hold_does_not_block_death_recovery_or_survive_authority_fence() {
+        for fence in [false, true] {
+            let (mut engine, mut output) = emote_fixture(false);
+            engine.start_debug_action(request(1, DebugGameplayAction::Hold { seconds: 10 }));
+            assert!(engine.debug_hold_active());
+            assert!(output.try_recv().is_err(), "idle hold requires no packet");
+            if fence {
+                engine
+                    .handle(LaneMessage::MovementFence(
+                        engine.state.movement_epoch.next(),
+                    ))
+                    .await;
+                assert!(engine.debug_hold.is_none());
+            } else {
+                engine
+                    .state
+                    .authoritative
+                    .entities
+                    .0
+                    .get_mut(&EntityId(1))
+                    .unwrap()
+                    .health = Some((0, 100));
+                engine.tick_mission().await;
+                assert!(engine.debug_hold.is_none());
+                assert!(
+                    matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::ReleaseSpirit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hold_rejects_invalid_duration_unowned_motion_and_recovery_route() {
+        for seconds in [0, 31, u16::MAX] {
+            let (mut engine, mut output) = emote_fixture(false);
+            engine.start_debug_action(request(1, DebugGameplayAction::Hold { seconds }));
+            assert!(engine.debug_hold.is_none());
+            assert!(output.try_recv().is_err());
+        }
+        let (mut engine, mut output) = emote_fixture(false);
+        engine.state.authoritative.position.moving = true;
+        engine.start_debug_action(request(1, DebugGameplayAction::Hold { seconds: 5 }));
+        assert!(engine.debug_hold.is_none());
+        assert!(output.try_recv().is_err());
+        let (mut engine, mut output) = emote_fixture(true);
+        engine.pending_movement.as_mut().unwrap().purpose = MovementPurpose::Escape;
+        engine.start_debug_action(request(1, DebugGameplayAction::Hold { seconds: 5 }));
+        assert!(engine.debug_hold.is_none());
+        assert!(engine.pending_movement.is_some());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn route_replan_preserves_owned_work_destination_and_budget_without_direct_move() {
+        let (engine, mut output) = emote_fixture(true);
+        let (receipts_tx, mut receipts) = mpsc::channel(8);
+        let mut engine = engine.with_debug_receipts(receipts_tx);
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        let movement = engine.pending_movement.as_mut().unwrap();
+        movement.runtime.route = Some(wow_navigation::Route::direct(
+            Vec3::default(),
+            movement.destination.point,
+        ));
+        movement.runtime.waypoint = 1;
+        movement.route_failures = 1;
+        movement.lifecycle.dispatched = Some((ActionId(99), StateRevision(7)));
+        let (id, work, destination, started, budget) = (
+            movement.runtime.id,
+            movement.work.id,
+            movement.destination,
+            movement.started_at,
+            movement.operation_budget,
+        );
+        engine.start_debug_action(request(1, DebugGameplayAction::ReplanRoute {}));
+        let updated = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(
+            (
+                updated.runtime.id,
+                updated.work.id,
+                updated.destination,
+                updated.started_at,
+                updated.operation_budget
+            ),
+            (id, work, destination, started, budget)
+        );
+        assert_eq!(updated.route_failures, 1);
+        assert!(updated.runtime.route.is_none());
+        assert_eq!(updated.runtime.waypoint, 0);
+        assert!(updated.lifecycle.dispatched.is_none());
+        assert!(
+            output.try_recv().is_err(),
+            "request only invalidates the local route; normal planner owns movement"
+        );
+        let receipt = receipts.try_recv().unwrap();
+        assert_eq!(
+            (
+                receipt.status.as_str(),
+                receipt.reason.as_str(),
+                receipt.terminal
+            ),
+            (
+                "replan_requested",
+                "current_route_invalidated_destination_preserved",
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn typed_posture_uses_same_stationary_gate_and_transport_only_receipt() {
+        for posture in [DebugPosture::Sit, DebugPosture::Stand] {
+            let (engine, mut output) = emote_fixture(false);
+            let (receipts_tx, mut receipts) = mpsc::channel(8);
+            let mut engine = engine.with_debug_receipts(receipts_tx);
+            engine.start_debug_action(request(1, DebugGameplayAction::Posture { posture }));
+            let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+                panic!("missing typed posture");
+            };
+            assert_eq!(action.command(), &GameplayCommand::Posture { posture });
+            engine.debug_transport_result(action.id(), true);
+            let receipt = std::iter::from_fn(|| receipts.try_recv().ok())
+                .find(|receipt| receipt.terminal)
+                .unwrap();
+            assert_eq!(
+                (receipt.status.as_str(), receipt.reason.as_str()),
+                (
+                    "transport_accepted",
+                    "command_routed_no_gameplay_effect_confirmed"
+                )
+            );
+        }
+        let (mut moving, mut output) = emote_fixture(true);
+        moving.start_debug_action(request(
+            1,
+            DebugGameplayAction::Posture {
+                posture: DebugPosture::Sit,
+            },
+        ));
+        assert!(moving.pending_movement.is_some());
+        assert!(moving.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_emote_is_one_shot_and_receipt_only_reports_matching_transport_acceptance() {
+        let (engine, mut output) = emote_fixture(false);
+        let (receipts_tx, mut receipts) = mpsc::channel(16);
+        let mut engine = engine.with_debug_receipts(receipts_tx);
+        engine.start_debug_action(request(
+            1,
+            DebugGameplayAction::Emote {
+                emote: DebugEmote::Wave,
+            },
+        ));
+        let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+            panic!("missing emote action");
+        };
+        assert_eq!(action.origin(), PlanOrigin::Operator);
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::Emote {
+                emote: DebugEmote::Wave
+            }
+        );
+        assert!(engine.pending_debug.is_some());
+        engine.debug_transport_result(ActionId(action.id().0 + 1), true);
+        assert!(engine.pending_debug.is_some());
+        engine.debug_transport_result(action.id(), true);
+        assert!(engine.pending_debug.is_none());
+        let terminal = std::iter::from_fn(|| receipts.try_recv().ok())
+            .filter(|receipt| receipt.terminal)
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].status, "transport_accepted");
+        assert_eq!(
+            terminal[0].reason,
+            "command_routed_no_gameplay_effect_confirmed"
+        );
+        engine.start_debug_action(request(
+            1,
+            DebugGameplayAction::Emote {
+                emote: DebugEmote::Wave,
+            },
+        ));
+        assert!(engine.pending_debug.is_none());
+        assert!(
+            output.try_recv().is_err(),
+            "duplicate request cannot send a second emote"
+        );
+        let rejected = receipts.try_recv().unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.reason, "duplicate_request");
+    }
+
+    #[test]
+    fn debug_emote_does_not_stop_an_owned_route_or_accept_expired_request() {
+        let (mut moving, mut output) = emote_fixture(true);
+        let route = moving.pending_movement.as_ref().unwrap().runtime.id;
+        moving.start_debug_action(request(
+            1,
+            DebugGameplayAction::Emote {
+                emote: DebugEmote::Cheer,
+            },
+        ));
+        assert!(moving.pending_debug.is_none());
+        assert_eq!(moving.pending_movement.as_ref().unwrap().runtime.id, route);
+        assert!(
+            output.try_recv().is_err(),
+            "optional animation must not issue StopMovement"
+        );
+        let (mut idle, mut output) = emote_fixture(false);
+        let mut expired = request(
+            2,
+            DebugGameplayAction::Emote {
+                emote: DebugEmote::Bow,
+            },
+        );
+        expired.expires_unix_ms = Millis::wall_clock_now().0;
+        idle.start_debug_action(expired);
+        assert!(idle.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn emote_receipt_does_not_accept_stale_fenced_or_expired_authority() {
+        for expired in [false, true] {
+            let (engine, mut output) = emote_fixture(false);
+            let (receipts_tx, mut receipts) = mpsc::channel(16);
+            let mut engine = engine.with_debug_receipts(receipts_tx);
+            engine.start_debug_action(request(
+                1,
+                DebugGameplayAction::Emote {
+                    emote: DebugEmote::Salute,
+                },
+            ));
+            let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+                panic!("missing emote action");
+            };
+            if expired {
+                engine.pending_debug.as_mut().unwrap().until = Instant::now();
+            } else {
+                engine.state.movement_epoch = engine.state.movement_epoch.next();
+            }
+            engine.debug_transport_result(action.id(), true);
+            let final_receipt = std::iter::from_fn(|| receipts.try_recv().ok())
+                .find(|receipt| receipt.terminal)
+                .unwrap();
+            assert_eq!(
+                final_receipt.status,
+                if expired { "timeout" } else { "cancelled" }
+            );
+            assert!(engine.pending_debug.is_none());
+            assert!(output.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn rejected_emote_transport_is_terminal_and_not_retried() {
+        let (engine, mut output) = emote_fixture(false);
+        let (receipts_tx, mut receipts) = mpsc::channel(16);
+        let mut engine = engine.with_debug_receipts(receipts_tx);
+        engine.start_debug_action(request(
+            1,
+            DebugGameplayAction::Emote {
+                emote: DebugEmote::Shrug,
+            },
+        ));
+        let WorkerToProxy::Action(action) = output.try_recv().unwrap() else {
+            panic!("missing emote action");
+        };
+        engine.debug_transport_result(action.id(), false);
+        let final_receipt = std::iter::from_fn(|| receipts.try_recv().ok())
+            .find(|receipt| receipt.terminal)
+            .unwrap();
+        assert_eq!(final_receipt.status, "transport_rejected");
+        assert!(engine.pending_debug.is_none());
+        engine.update_debug_action();
+        assert!(output.try_recv().is_err());
     }
 
     fn vendor_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {

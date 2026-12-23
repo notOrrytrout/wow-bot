@@ -178,8 +178,12 @@ pub fn holds_for_observed_threat(
         return false;
     }
     let state = &snapshot.state;
-    let player = state.session.character_guid.map(EntityId);
-    let Some(player_position) = state.position.player else {
+    let Some((player, player_position)) = state
+        .session
+        .character_guid
+        .map(EntityId)
+        .zip(state.position.player)
+    else {
         return false;
     };
     let Some(table) = state.group.observed_threat.get(&target).filter(|table| {
@@ -188,8 +192,9 @@ pub fn holds_for_observed_threat(
     }) else {
         return false;
     };
-    let Some(own) = player
-        .and_then(|id| table.entries_x100.get(&id))
+    let Some(own) = table
+        .entries_x100
+        .get(&player)
         .copied()
         .filter(|value| *value > 0)
     else {
@@ -199,16 +204,13 @@ pub fn holds_for_observed_threat(
         .group
         .members
         .iter()
-        .filter(|m| {
-            m.online
-                && Some(m.entity) != player
-                && m.role.as_deref() == Some("tank")
-                && state.entities.0.get(&m.entity).is_some_and(|e| {
-                    e.kind == EntityKind::Player
-                        && e.health.is_some_and(|(hp, _)| hp > 0)
-                        && e.position
-                            .is_some_and(|p| p.map == player_position.map && p.point.is_finite())
-                })
+        .filter(|member| {
+            member
+                .role
+                .as_deref()
+                .is_some_and(super::state::role_is_tank)
+                && super::state::visible_living_peer(snapshot, member, player, player_position)
+                    .is_some()
         })
         .filter_map(|m| table.entries_x100.get(&m.entity).copied())
         .max();
@@ -228,6 +230,7 @@ mod tests {
         state.session.character_guid = Some(player.0);
         state.position.player = Some(Default::default());
         state.group.update_roster(ObservedGroupRoster {
+            self_role: None,
             group: EntityId(41),
             counter: 1,
             raid: false,

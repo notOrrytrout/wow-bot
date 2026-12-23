@@ -22,6 +22,29 @@ pub const MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER: u64 = 1_000;
 /// Limit each automatic vendor purchase to one server-defined lot.
 pub const MAX_MAINTENANCE_VENDOR_BUY_LOTS: u32 = 1;
 pub const MAX_DEBUG_VENDOR_QUANTITY: u32 = 20;
+/// A debug hold may delay ordinary work briefly, never suspend safety handling.
+pub const MAX_DEBUG_HOLD_SECONDS: u16 = 30;
+pub const fn valid_debug_hold_seconds(seconds: u16) -> bool {
+    seconds > 0 && seconds <= MAX_DEBUG_HOLD_SECONDS
+}
+
+fn deserialize_debug_hold_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u16, D::Error> {
+    let seconds = u16::deserialize(deserializer)?;
+    if valid_debug_hold_seconds(seconds) {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "hold must be between 1 and {MAX_DEBUG_HOLD_SECONDS} seconds"
+        )))
+    }
+}
+
+/// Raw equivalents of typed debug posture and emote paths are forbidden to automation.
+pub const CMSG_STANDSTATECHANGE_OPCODE: u32 = 0x0101;
+pub const CMSG_EMOTE_OPCODE: u32 = 0x0102;
+pub const CMSG_TEXT_EMOTE_OPCODE: u32 = 0x0104;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LootRollChoice {
@@ -120,6 +143,21 @@ pub enum DebugGameplayAction {
     CastSelf {
         spell: u32,
     },
+    /// Send one reviewed self emote; there is no target or repetition payload.
+    Emote {
+        emote: DebugEmote,
+    },
+    /// Briefly hold ordinary work; urgent safety handling still owns the lane.
+    Hold {
+        #[serde(deserialize_with = "deserialize_debug_hold_seconds")]
+        seconds: u16,
+    },
+    /// Change only the local player's reviewed posture.
+    Posture {
+        posture: DebugPosture,
+    },
+    /// Replan the already-owned route without supplying a new destination.
+    ReplanRoute {},
     UseBackpackItem {
         item: u32,
         item_guid: EntityId,
@@ -136,6 +174,45 @@ pub enum DebugGatherProfession {
     Herbalism,
     Fishing,
     Skinning,
+}
+
+/// Reviewed debug-only self emotes. Only these names are representable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugEmote {
+    Wave,
+    Bow,
+    Cheer,
+    Clap,
+    Laugh,
+    Salute,
+    Dance,
+    Shrug,
+}
+
+impl DebugEmote {
+    pub const ALL: [Self; 8] = [
+        Self::Wave,
+        Self::Bow,
+        Self::Cheer,
+        Self::Clap,
+        Self::Laugh,
+        Self::Salute,
+        Self::Dance,
+        Self::Shrug,
+    ];
+}
+
+/// Closed debug-only self posture changes. No raw stand-state value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugPosture {
+    Sit,
+    Stand,
+}
+
+impl DebugPosture {
+    pub const ALL: [Self; 2] = [Self::Sit, Self::Stand];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -361,6 +438,14 @@ pub enum GameplayCommand {
         channel: u32,
         text: String,
     },
+    /// One reviewed self emote from the bound local debug operator path.
+    Emote {
+        emote: DebugEmote,
+    },
+    /// One reviewed self posture change from the bound debug operator path.
+    Posture {
+        posture: DebugPosture,
+    },
     Raw {
         opcode: u32,
         body: Vec<u8>,
@@ -422,6 +507,8 @@ impl GameplayCommand {
                 | Self::SkinCorpse { .. }
                 | Self::ProcessProfessionItem { .. }
                 | Self::LearnTalent { .. }
+                | Self::Emote { .. }
+                | Self::Posture { .. }
                 | Self::TradeRespond { .. }
                 | Self::TradeAccept { .. }
         )
@@ -435,8 +522,15 @@ impl PlanOrigin {
             GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. } => {
                 return self == Self::SystemPolicy;
             }
-            // Talent spending must use the typed authorization path.
-            GameplayCommand::Raw { opcode: 0x0251, .. } => return false,
+            // Talent spending, posture and emotes must use typed authorization paths.
+            GameplayCommand::Raw {
+                opcode:
+                    0x0251 | CMSG_STANDSTATECHANGE_OPCODE | CMSG_EMOTE_OPCODE | CMSG_TEXT_EMOTE_OPCODE,
+                ..
+            } => return false,
+            GameplayCommand::Emote { .. } | GameplayCommand::Posture { .. } => {
+                return self == Self::Operator;
+            }
             GameplayCommand::TradeRespond { .. }
             | GameplayCommand::TradeAccept {
                 gift_only: true, ..
@@ -590,4 +684,162 @@ pub enum ActivationStage {
     Maintain,
     Move,
     Act,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer, StrDeserializer, U16Deserializer};
+
+    #[test]
+    fn debug_emote_names_are_closed_and_requests_reject_extra_payloads() {
+        let names = [
+            "wave", "bow", "cheer", "clap", "laugh", "salute", "dance", "shrug",
+        ];
+        for (name, expected) in names.into_iter().zip(DebugEmote::ALL) {
+            assert_eq!(
+                DebugEmote::deserialize(StrDeserializer::<Error>::new(name)).unwrap(),
+                expected
+            );
+            let action = DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                [("type", "emote"), ("emote", name)].into_iter(),
+            ))
+            .unwrap();
+            assert_eq!(action, DebugGameplayAction::Emote { emote: expected });
+        }
+        for unknown in ["Wave", "123", "unknown", "wave;dance"] {
+            assert!(DebugEmote::deserialize(StrDeserializer::<Error>::new(unknown)).is_err());
+        }
+        for forbidden in ["target", "id", "repeat", "text"] {
+            assert!(
+                DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                    [("type", "emote"), ("emote", "wave"), (forbidden, "1"),].into_iter()
+                ))
+                .is_err(),
+                "unexpected field {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_debug_control_requests_are_closed_and_hold_is_bounded() {
+        for seconds in [
+            0,
+            1,
+            MAX_DEBUG_HOLD_SECONDS,
+            MAX_DEBUG_HOLD_SECONDS + 1,
+            u16::MAX,
+        ] {
+            let accepted = (1..=MAX_DEBUG_HOLD_SECONDS).contains(&seconds);
+            assert_eq!(valid_debug_hold_seconds(seconds), accepted);
+            assert_eq!(
+                deserialize_debug_hold_seconds(U16Deserializer::<Error>::new(seconds)).is_ok(),
+                accepted
+            );
+        }
+        for (name, expected) in [("replan_route", DebugGameplayAction::ReplanRoute {})] {
+            assert_eq!(
+                DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                    [("type", name)].into_iter()
+                ))
+                .unwrap(),
+                expected
+            );
+            for forbidden in ["target", "guid", "name", "destination", "repeat"] {
+                assert!(
+                    DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                        [("type", name), (forbidden, "1"),].into_iter()
+                    ))
+                    .is_err(),
+                    "unexpected field {forbidden}"
+                );
+            }
+        }
+        // Selected-member follow has no shared movement-lease authority yet.
+        assert!(
+            DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                [("type", "follow_selected_group_member")].into_iter()
+            ))
+            .is_err()
+        );
+        for (name, expected) in ["sit", "stand"].into_iter().zip(DebugPosture::ALL) {
+            assert_eq!(
+                DebugPosture::deserialize(StrDeserializer::<Error>::new(name)).unwrap(),
+                expected
+            );
+            assert_eq!(
+                DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                    [("type", "posture"), ("posture", name),].into_iter()
+                ))
+                .unwrap(),
+                DebugGameplayAction::Posture { posture: expected }
+            );
+        }
+        for invalid in ["kneel", "sleep", "1", "Sit"] {
+            assert!(DebugPosture::deserialize(StrDeserializer::<Error>::new(invalid)).is_err());
+        }
+        assert!(
+            DebugGameplayAction::deserialize(MapDeserializer::<_, Error>::new(
+                [("type", "posture"), ("posture", "sit"), ("target", "1"),].into_iter()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn posture_is_operator_only_movement_fenced_and_cannot_be_sent_as_raw() {
+        let origins = [
+            PlanOrigin::Deterministic,
+            PlanOrigin::SystemPolicy,
+            PlanOrigin::Llm,
+            PlanOrigin::Dialogue,
+            PlanOrigin::Operator,
+            PlanOrigin::Recovery,
+            PlanOrigin::GroupPolicy,
+        ];
+        for posture in DebugPosture::ALL {
+            let command = GameplayCommand::Posture { posture };
+            assert!(command.requires_movement_fence());
+            for origin in origins {
+                assert_eq!(origin.permits(&command), origin == PlanOrigin::Operator);
+            }
+        }
+        let raw = GameplayCommand::Raw {
+            opcode: CMSG_STANDSTATECHANGE_OPCODE,
+            body: vec![],
+        };
+        assert!(origins.into_iter().all(|origin| !origin.permits(&raw)));
+    }
+
+    #[test]
+    fn emote_is_operator_only_movement_fenced_and_cannot_be_sent_as_raw() {
+        let origins = [
+            PlanOrigin::Deterministic,
+            PlanOrigin::SystemPolicy,
+            PlanOrigin::Llm,
+            PlanOrigin::Dialogue,
+            PlanOrigin::Operator,
+            PlanOrigin::Recovery,
+            PlanOrigin::GroupPolicy,
+        ];
+        for emote in DebugEmote::ALL {
+            let command = GameplayCommand::Emote { emote };
+            assert!(command.requires_movement_fence());
+            for origin in origins {
+                assert_eq!(origin.permits(&command), origin == PlanOrigin::Operator);
+            }
+        }
+        for opcode in [CMSG_EMOTE_OPCODE, CMSG_TEXT_EMOTE_OPCODE] {
+            let raw = GameplayCommand::Raw {
+                opcode,
+                body: vec![],
+            };
+            assert!(origins.into_iter().all(|origin| !origin.permits(&raw)));
+        }
+        // Unrelated operator raw behavior remains unchanged.
+        assert!(PlanOrigin::Operator.permits(&GameplayCommand::Raw {
+            opcode: 0x095,
+            body: vec![]
+        }));
+    }
 }

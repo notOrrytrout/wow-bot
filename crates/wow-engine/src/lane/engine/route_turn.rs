@@ -25,6 +25,7 @@ impl PendingMovement {
                 })
             }
             MovementPurpose::SearchArea
+            | MovementPurpose::GroupFollow(_)
             | MovementPurpose::LocalExploration
             | MovementPurpose::EmptyQuestField(_)
             | MovementPurpose::EmptyQuestHub

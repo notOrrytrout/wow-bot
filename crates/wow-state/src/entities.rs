@@ -69,6 +69,10 @@ pub struct EntityState {
     /// reported reference position, not a verified current deck location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_source: Option<crate::transport::TransportSource>,
+    /// Raw server-declared area spell object; harmfulness and caster hostility
+    /// are independently classified by policy from current observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_effect: Option<Box<crate::ground_effects::GroundEffectObservation>>,
 }
 
 impl EntityState {

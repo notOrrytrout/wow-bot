@@ -295,6 +295,11 @@ pub enum ProtocolObservation {
     },
     Group(crate::group::GroupState),
     ObservedGroupRoster(Option<crate::group::ObservedGroupRoster>),
+    GroupRosterUncertain,
+    GroupRosterLeft {
+        group: EntityId,
+        counter: u32,
+    },
     GroupThreatObserved {
         enemy: EntityId,
         table: crate::group::ObservedThreatTable,

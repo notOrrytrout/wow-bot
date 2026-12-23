@@ -599,6 +599,184 @@ fn mock_live_debug_send(expected: Value, terminal_status: &'static str) {
 
 #[cfg(unix)]
 fn mock_live_debug_send_mode(expected: Value, terminal_status: &'static str, inline: bool) {
+    mock_live_debug_send_args(expected, terminal_status, inline, None, "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_control_aliases_preserve_selector_and_typed_action() {
+    for (argv, selector, action, status) in [
+        (
+            &["--execute", "debug", "emote", "tester", "wave", "--json"][..],
+            "tester",
+            json!({"type":"emote","emote":"wave"}),
+            "transport_accepted",
+        ),
+        (
+            &["debug", "hold", "1", "--execute", "15", "--json"][..],
+            "1",
+            json!({"type":"hold","seconds":15}),
+            "hold_armed",
+        ),
+        (
+            &["--lane", "1", "debug", "sit", "--execute", "--json"][..],
+            "1",
+            json!({"type":"posture","posture":"sit"}),
+            "transport_accepted",
+        ),
+        (
+            &["debug", "stand", "--bot", "tester", "--execute", "--json"][..],
+            "tester",
+            json!({"type":"posture","posture":"stand"}),
+            "transport_accepted",
+        ),
+        (
+            &[
+                "debug",
+                "replan-route",
+                "1",
+                "--lane",
+                "1",
+                "--execute",
+                "--json",
+            ][..],
+            "1",
+            json!({"type":"replan_route"}),
+            "replan_requested",
+        ),
+    ] {
+        mock_live_debug_send_args(action, status, true, Some(argv), selector);
+    }
+}
+
+#[test]
+fn conflicting_debug_selectors_and_missing_execution_fail_before_connecting() {
+    let fixture = Fixture::new();
+    for (i, argv) in [
+        &["debug", "hold", "1", "10", "--lane", "2", "--execute"][..],
+        &["--bot", "one", "debug", "emote", "two", "wave", "--execute"][..],
+        &["debug", "sit", "--lane", "1", "--bot", "two", "--execute"][..],
+        &[
+            "debug",
+            "action-submit",
+            "one",
+            "--bot",
+            "two",
+            "--execute",
+            "--action-json",
+            r#"{"type":"fish"}"#,
+        ][..],
+        &["debug", "stand", "--lane", "1"][..],
+        &[
+            "debug",
+            "replan-route",
+            "1",
+            "--execute",
+            "--input",
+            "unused",
+        ][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = fixture.cli().args(argv).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "argv={argv:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        if i < 4 {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["error"]["code"], "conflicting_selectors");
+        }
+    }
+}
+
+#[test]
+fn connection_status_accepts_only_numeric_lane_and_agreeing_selector_sources() {
+    let fixture = Fixture::new();
+    let path = wow_infra::logging::structured::connection_path(&fixture.0.join("state"), LaneId(7));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        json!({"format_version":1,"lane":7,"run_id":"synthetic","unix_ms":1}).to_string(),
+    )
+    .unwrap();
+    for argv in [
+        &["connection", "status", "7", "--offline", "--json"][..],
+        &["--lane", "7", "connection", "status", "--offline", "--json"][..],
+        &[
+            "connection",
+            "status",
+            "7",
+            "--lane",
+            "7",
+            "--offline",
+            "--json",
+        ][..],
+    ] {
+        let result = success(fixture.cli().args(argv).output().unwrap());
+        assert_eq!(result["lane"], 7);
+        assert!(result["ready_for_player_commands"].is_null());
+    }
+    for argv in [
+        &["connection", "status", "7", "--lane", "8", "--offline"][..],
+        &["connection", "status", "tester", "--offline"][..],
+        &["connection", "status", "--bot", "7", "--offline"][..],
+    ] {
+        let output = fixture.cli().args(argv).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "argv={argv:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn semantic_positionals_are_not_lane_selectors() {
+    let fixture = Fixture::new();
+    for op in ["chain", "prereqs", "prerequisites"] {
+        let result = success(
+            fixture
+                .cli()
+                .args(["quest", op, "81", "--lane", "7", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(result["quest"], 81);
+    }
+    let result = success(
+        fixture
+            .cli()
+            .args(["craft", "recipes", "2330", "--lane", "7", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        result["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|recipe| recipe["spell"] == 2330)
+    );
+    let result = success(
+        fixture
+            .cli()
+            .args(["schema", "debug.action_submit", "--lane", "7", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(result["actions"]["hold"].is_array());
+}
+
+#[cfg(unix)]
+fn mock_live_debug_send_args(
+    expected: Value,
+    terminal_status: &'static str,
+    inline: bool,
+    argv: Option<&[&str]>,
+    selector: &str,
+) {
     use std::{
         io::{Read, Write},
         os::unix::{fs::DirBuilderExt, net::UnixListener},
@@ -637,14 +815,14 @@ fn mock_live_debug_send_mode(expected: Value, terminal_status: &'static str, inl
         "format_version":1,"lane":1,"run_id":"synthetic","worker":3,
         "unix_ms":wow_domain::time::Millis::wall_clock_now().0,"authenticated":true,"in_world":true
     }).to_string()).unwrap();
+    let selector = selector.to_owned();
     let controller = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
         let mut input = String::new();
         sock.read_to_string(&mut input).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&input).unwrap()["operation"],
-            "status"
-        );
+        let call = serde_json::from_str::<Value>(&input).unwrap();
+        assert_eq!(call["operation"], "status");
+        assert_eq!(call["selector"], selector);
         sock.write_all(
             br#"{"version":1,"lane":1,"run_id":"synthetic","debug_actions_enabled":true}"#,
         )
@@ -654,6 +832,7 @@ fn mock_live_debug_send_mode(expected: Value, terminal_status: &'static str, inl
         input.clear();
         sock.read_to_string(&mut input).unwrap();
         let call: Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(call["selector"], selector);
         let action = &call["operation"]["debug_action"];
         assert_eq!(action["action"], expected);
         assert_eq!(action["expected_run_id"], "synthetic");
@@ -681,11 +860,16 @@ fn mock_live_debug_send_mode(expected: Value, terminal_status: &'static str, inl
         logger.flush();
     });
     let mut cli = home.cli();
-    cli.args(["debug", "action-submit", "1", "--execute", "--timeout", "3"]);
-    if inline {
-        cli.args(["--action-json", &inline_json]);
+    cli.args(["--timeout", "3"]);
+    if let Some(argv) = argv {
+        cli.args(argv);
     } else {
-        cli.arg("--input").arg(&path);
+        cli.args(["debug", "action-submit", "1", "--execute"]);
+        if inline {
+            cli.args(["--action-json", &inline_json]);
+        } else {
+            cli.arg("--input").arg(&path);
+        }
     }
     let actual = success(cli.output().unwrap());
     controller.join().unwrap();

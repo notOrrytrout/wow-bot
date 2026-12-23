@@ -14,6 +14,50 @@ Use the executable from the Cargo target directory, or put it on your
 PATH. Use `--home /absolute/bot-data` if the workspace is not the current
 directory and `WOW_BOT_HOME` is not set.
 
+## Command syntax and selectors
+
+Use the command first, then the bot selector, then any action arguments:
+
+```text
+wowctl <group> <verb> [LANE_OR_BOT] [ACTION_ARGUMENTS] [OPTIONS]
+wowctl <verb> [LANE_OR_BOT] [OPTIONS]
+```
+
+For example, `wowctl bot snapshot 1 --json` or
+`wowctl bot snapshot Test4 --json` selects one bot. A numeric lane is the
+portable choice for retained evidence and `connection status`, which reads a
+lane-specific file rather than contacting the supervisor. Bot aliases are
+resolved by a running supervisor; use the exact configured bot ID.
+
+For a command that takes only a bot selector, `--bot Test4` or `--lane 1`
+remains an alternative to the positional selector. Specify the target once.
+Repeated identical selector values remain accepted for older scripts, but
+conflicting values are rejected before dispatch.
+Commands with additional positional action arguments keep their required
+lane first (`debug emote 1 wave`, `debug hold 1 15`, `chat run 1 '.bot status'`).
+
+Some commands have a positional **identifier rather than a bot selector**.
+Use the lane option separately for those that inspect retained/live evidence:
+
+```sh
+wowctl quest explain 81 --lane 7 --json
+wowctl equipment explain 49778 --offline --lane 1 --json
+wowctl schema debug.action_submit --json
+```
+
+`quest explain` takes a quest ID; `facing`, `navigation`, `movement`, and
+`equipment explain` take a recorded evidence/item identifier. `quest chain`,
+`quest prerequisites` (also `prereqs`), `craft recipes`, and `schema` use a
+quest ID, recipe filter, or schema topic rather than a lane selector. The
+selector-free development/config/generator tools do not need a selected bot.
+
+`--json` requests structured output. `--offline` reads retained evidence
+where that command supports it; `--run ID` selects a retained run. Neither
+option sends a debug action. `--execute` is required for the typed
+`debug action-submit` and action shortcuts; it is not a general read-only or
+operator-control flag. `--dry-run` is supported only by the documented
+commands and is not a replacement for typed debug-action authorization.
+
 ## Native offline tools
 
 These tools use the same `wowctl` binary (`wowctl.exe` on Windows) and
@@ -96,8 +140,9 @@ wowctl chat run 1 '.bot status'
 wowctl chat run 1 '.bot gather "Copper Vein"' --dry-run
 ```
 
-`chat run` uses the same parser and handlers as in-game chat. It accepts only
-recognized local `.bot` and `.log` commands, not ordinary chat or realm GM
+`chat run` uses the same parser and handlers as in-game chat. See the
+[`.bot` command reference](BOT_COMMANDS.md) for the canonical command forms.
+It accepts only recognized local `.bot` and `.log` commands, not ordinary chat or realm GM
 commands. Gameplay commands require an attached real client in attended-only
 mode. `--dry-run` validates the syntax without contacting the supervisor.
 `.bot forget` additionally requires `--confirm-forget` and still honors
@@ -106,8 +151,8 @@ the existing debug authorization. These commands never start a supervisor.
 ## Check the player connection
 
 ```sh
-wowctl --lane 1 connection status --json
-wowctl --offline --lane 1 connection status --json
+wowctl connection status 1 --json
+wowctl connection status 1 --offline --json
 ```
 
 This read-only check uses the latest supervisor report in `state/connection-<lane>.json` on all platforms. Select a numeric lane. Use the same data root as the supervisor. The supervisor replaces the file when observations change and refreshes it every five seconds.
@@ -152,15 +197,19 @@ a local step rejection and shows the observed and sampled floor heights.
 It does not identify the cause of a server correction. Policy candidate
 traces are not available. The `why` command gives
 recorded scheduler and decision evidence, not an inferred explanation.
+Its `status` includes snapshot availability and age, any recorded
+snapshot wait category and hold time, and the latest retained scheduler
+wait category for the selected lane/run. Snapshot and historical evidence
+are not asserted to be current, and missing observations remain null.
 
 ## Inspect quest and memory evidence
 
 ```sh
-wowctl --lane 7 quest search --json
-wowctl --lane 7 quest objectives --json
-wowctl --lane 7 quest blockers --json
-wowctl --lane 7 memory inspect --json
-wowctl --offline --lane 7 --run RUN_ID quest search --json
+wowctl quest search 7 --json
+wowctl quest objectives 7 --json
+wowctl quest blockers 7 --json
+wowctl memory inspect 7 --json
+wowctl quest search 7 --offline --run RUN_ID --json
 ```
 
 These views read the selected lane and run's worker snapshot. Quest
@@ -238,11 +287,11 @@ Tentacli 15.3.2 pin. No live realm was contacted.
 ## Read, follow, and wait
 
 ```sh
-wowctl events query --bot Test4 --category navigation --since 60s --limit 200 --json
-wowctl events tail --bot Test4 --category navigation,movement-heartbeats --follow --timeout 60s --jsonl
-wowctl events wait --bot Test4 --type movement_step_rejected --timeout 30s --json
-wowctl events wait --bot Test4 --type movement_route_rejected --since 5s --timeout 30s --json
-wowctl events query --offline --lane 7 --run RUN_ID --type movement_step_rejected --json
+wowctl events query Test4 --category navigation --since 60s --limit 200 --json
+wowctl events tail Test4 --category navigation,movement-heartbeats --follow --timeout 60s --jsonl
+wowctl events wait Test4 --type movement_step_rejected --timeout 30s --json
+wowctl events wait Test4 --type movement_route_rejected --since 5s --timeout 30s --json
+wowctl events query 7 --offline --run RUN_ID --type movement_step_rejected --json
 ```
 
 `wait` looks for records timestamped at or after command initialization.
@@ -290,8 +339,8 @@ complete roster, credentials or worker overrides.
 ## Export and replay
 
 ```sh
-wowctl debug bundle --offline --lane 7 --run RUN_ID --output shareable-debug --json
-wowctl navigation export --offline --lane 7 --run RUN_ID --format svg --output selected-steps.svg --json
+wowctl debug bundle 7 --offline --run RUN_ID --output shareable-debug --json
+wowctl navigation export 7 --offline --run RUN_ID --format svg --output selected-steps.svg --json
 wowctl replay run --input local-rejection.json --data-root /absolute/local-map-data --json
 wowctl replay verify --input expected.json --candidate actual.json --json
 ```
@@ -429,7 +478,14 @@ Use this on an approved private test realm.
 ```sh
 wowctl schema debug.action_submit --json
 wowctl debug action-submit 1 --execute --input action.json --timeout 40 --json
+# Equivalent action admission using inline JSON instead of a file:
+wowctl debug action-submit 1 --execute --action-json '{"type":"emote","emote":"wave"}' --json
 ```
+
+The selector comes before action arguments. Submit exactly one of `--input`
+(file) or `--action-json` (inline JSON); typed shortcuts below already supply
+an action and do not take either input flag. `--timeout` is the observation
+wait limit in seconds (1–60; default 40). The request is still one action.
 
 For a known self-cast, the action has the form
 `{"type":"cast_self","spell":41}`. Here `41` is an example, not a spell
@@ -438,7 +494,7 @@ GUID, slot, on-use spell ID, and an expected arrival position (a map,
 `point` with `x`, `y`, and `z`, and an orientation). Use only observations
 from the current character; do not guess identifiers or coordinates.
 
-Two more requests use the same local socket and permission checks:
+Other requests use the same local socket and permission checks:
 
 - `{"type":"fish"}` performs one cast with the known spell and an observed
   equipped fishing pole. It reports only the cast result. It never clicks a
@@ -447,13 +503,63 @@ Two more requests use the same local socket and permission checks:
   of a calm character. Replace `123` with the current pet GUID. A terminal
   `transport_accepted` means the proxy accepted the command for routing,
   not that the pet actually moved.
+- `{"type":"emote","emote":"wave"}` requests one self emote for the selected
+  authorized character. Supported names are `wave`, `bow`, `cheer`, `clap`,
+  `laugh`, `salute`, `dance`, and `shrug`. There is no target, free-form text,
+  numeric ID, or repeat count. A terminal `transport_accepted` reports the
+  proxy accepted the command for routing; the visible animation is unconfirmed.
+
+For example, with an already authorized debug-enabled supervisor on your private
+realm and a fresh lane snapshot:
+
+```sh
+wowctl debug emote 1 wave --execute --json
+# Equivalent typed JSON request:
+wowctl debug action-submit 1 --execute --action-json '{"type":"emote","emote":"wave"}' --json
+```
+
+Replace `1` with the exact lane or bot selector. This uses the existing
+one-request admission and receipt path, and does not grant additional authority.
+
+Other one-request local debug controls use the same explicit opt-in and
+fresh selected lane:
+
+```sh
+wowctl debug hold 1 15 --execute --json
+wowctl debug sit 1 --execute --json
+wowctl debug stand 1 --execute --json
+wowctl debug replan-route 1 --execute --json
+wowctl why 1 --json
+```
+
+`hold` takes 1–30 seconds; urgent safety/recovery can preempt it. A terminal
+`hold_armed` means the local scheduler armed the hold, not physical stopping.
+Sit/stand request one posture change, not a persistent mode; `transport_accepted`
+does not confirm posture. A terminal `replan_requested` means the route was
+invalidated while preserving the existing destination, not that a new route was
+found or that the character arrived. These are not gameplay confirmation.
+Selected-member debug follow is not available; ordinary party follow remains
+in the normal group policy.
+`why` is read-only and requires no debug authorization. JSON
+equivalents are `{"type":"hold","seconds":15}`,
+`{"type":"posture","posture":"sit"}`, `{"type":"posture","posture":"stand"}`,
+and `{"type":"replan_route"}`.
 
 Automatic self-resurrection, Quest 287 exploration, and the bobber
 interaction stay in the normal policy loop; the debug sender cannot force
 them or send raw packets.
 
 A queue acknowledgment does not mean the worker executed the action.
-The CLI waits for a terminal worker event for its request only. If that
+The CLI waits for a terminal worker event for its request only. Use the returned
+request ID to inspect that same request or list recent receipts:
+
+```sh
+wowctl debug action-status 1 --request-id 123 --json
+wowctl debug action-history 1 --limit 20 --json
+```
+
+`123` is an illustrative request ID; replace it with the returned ID. These
+receipt queries are read-only and do not require `--execute`. If a request’s
 outcome is unknown, inspect the worker before retrying. A self-cast finish
 is the observed cast result, not proof it affected a target. A Hearthstone
 channel finish alone does not confirm arrival. After the matching spell fires,
@@ -470,7 +576,7 @@ require the supervisor flag and do not dispatch.
 
 ### Profession selection and visibility
 
-`wowctl character professions --lane <lane> --json` shows observed profession names
+`wowctl character professions <lane> --json` shows observed profession names
 and ranks and the lane's configured choices. An unobserved skill table reports
 `observed: false` and `trained: null`, not an empty list of learned professions.
 The existing `character skills` command still shows the general skill table.
@@ -502,10 +608,9 @@ Trainer availability and prerequisites still depend on the observed game state.
 
 ### Recorded quest priorities and decisions
 
-`wowctl quest priorities --lane 7` lists recorded work selections.
-`wowctl quest plan --lane 7` shows the latest recorded selection, not a
-prediction or proof the worker is still executing it. `wowctl quest turn-ins
---lane 7` adds recorded turn-in outcomes when the worker attributed them to
+`wowctl quest priorities 7` lists recorded work selections.
+`wowctl quest plan 7` shows the latest recorded selection, not a
+prediction or proof the worker is still executing it. `wowctl quest turn-ins 7` adds recorded turn-in outcomes when the worker attributed them to
 a quest. `wowctl quest explain 81 --lane 7` filters the retained evidence to
 quest 81. Each view accepts `--offline --run <id>`, reports diagnostic quality,
 and uses `not_observed` when the retained history cannot answer the question.
@@ -530,9 +635,9 @@ These commands accept the usual lane and historical run selection. For example:
 ### Diagnose a lane and compare runs
 
 ```sh
-wowctl --lane 4 diagnose --json
-wowctl --home "$DATA" --lane 4 diagnose --run "$RUN" --json
-wowctl --home "$DATA" --lane 4 compare --before "$OLD" --after "$RUN" --json
+wowctl diagnose 4 --json
+wowctl diagnose 4 --home "$DATA" --run "$RUN" --json
+wowctl compare 4 --home "$DATA" --before "$OLD" --after "$RUN" --json
 ```
 
 Use `--before-home "$OLD_DATA"` after `compare` if the earlier run has a
@@ -572,12 +677,12 @@ before attributing a change to code.
 ### Survival and recovery
 
 ```sh
-wowctl --lane 4 survival explain --json
-wowctl --lane 4 survival threats --json
-wowctl --lane 4 survival flee --json
-wowctl --lane 4 survival recovery --json
-wowctl --lane 4 survival pet --json
-wowctl --lane 4 survival decisions --limit 50 --json
+wowctl survival explain 4 --json
+wowctl survival threats 4 --json
+wowctl survival flee 4 --json
+wowctl survival recovery 4 --json
+wowctl survival pet 4 --json
+wowctl survival decisions 4 --limit 50 --json
 ```
 
 For saved evidence, use `--offline --run RUN_ID` with the matching data
@@ -594,11 +699,11 @@ Historical feature classifications are in
 See the [movement guide](MOVEMENT_QUALITY.md) for units, limits and observer checks. Use a numeric lane with saved evidence. Windows selects the file reader automatically for these reports, facing, navigation evidence, scheduler, watchdog, survival, quest explain and progress reports. Other file queries can require `--offline`. Unix live controls require an active supervisor. On Windows use the [supervisor terminal](WINDOWS.md). The CLI reports `local_controls_unsupported` for socket requests.
 
 ```sh
-wowctl --offline --lane 1 movement quality --json
-wowctl --offline --lane 1 movement transitions --json
-wowctl --offline --lane 1 movement turns --json
-wowctl --offline --lane 1 movement terrain --json
-wowctl --offline --lane 1 movement interruptions --json
+wowctl movement quality 1 --offline --json
+wowctl movement transitions 1 --offline --json
+wowctl movement turns 1 --offline --json
+wowctl movement terrain 1 --offline --json
+wowctl movement interruptions 1 --offline --json
 ```
 
 Old runs can lack stop reasons and surface height fields. A selected step does not confirm arrival.
@@ -639,7 +744,7 @@ operator pause command. An older supervisor without this field is reported as
 
 ### Quest intelligence and progress report
 
-`wowctl --lane 7 progress report --json` (also `quest report`) reads retained
+`wowctl progress report 7 --json` (also `quest report`) reads retained
 quest evidence. Use `--offline --run <id>` for saved runs and `--since <seconds>`
 for a wall-clock lower bound. The report shows both the requested lower bound
 and actual retained quest-event bounds. Milestone ages are measured at the
@@ -675,14 +780,14 @@ not establish relationships.
 Use the numeric lane from your roster. These commands read retained evidence on Windows, Linux and macOS.
 
 ```sh
-wowctl --offline --lane 1 equipment status --json
-wowctl --offline --lane 1 equipment weapons --json
-wowctl --offline --lane 1 equipment proficiencies --json
-wowctl --offline --lane 1 equipment candidates --json
-wowctl --offline --lane 1 equipment rejected --json
-wowctl --offline --lane 1 equipment explain 49778 --json
-wowctl --offline --lane 1 equipment recovery --json
-wowctl --offline --lane 1 equipment history --json
+wowctl equipment status 1 --offline --json
+wowctl equipment weapons 1 --offline --json
+wowctl equipment proficiencies 1 --offline --json
+wowctl equipment candidates 1 --offline --json
+wowctl equipment rejected 1 --offline --json
+wowctl equipment explain 49778 --offline --lane 1 --json
+wowctl equipment recovery 1 --offline --json
+wowctl equipment history 1 --offline --json
 ```
 
 The snapshot lists owned equipment candidates and IDs with missing metadata. A null reason means the character checks passed. The slot comparison, score, retry and safety checks still apply. The rejected view includes pending evidence. Missing snapshots or older runs can lack the new fields.

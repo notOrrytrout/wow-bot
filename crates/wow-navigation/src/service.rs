@@ -17,6 +17,9 @@ pub enum NavigationError {
     LocalGeometryBlocked,
     LocalGeometryUnknown,
     LocalGeometryStale,
+    /// A currently observed ground effect invalidated the planned route.
+    /// This is transient, not a persistent navigation/path failure.
+    ObservedGroundEffect,
     FloorDiscontinuity,
     RetryExhausted,
     RoutePlannerBusy,

@@ -566,11 +566,12 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     match opcode {
         SMSG_INIT_WORLD_STATES => parse_initial_world_states(body).into_iter().collect(),
         SMSG_UPDATE_WORLD_STATE => parse_world_state_update(body).into_iter().collect(),
-        SMSG_GROUP_LIST => vec![ProtocolObservation::ObservedGroupRoster(
-            parse_group_roster(body),
-        )],
-        SMSG_GROUP_UNINVITE | SMSG_GROUP_DESTROYED => {
+        SMSG_GROUP_LIST => vec![group_roster_observation(body)],
+        SMSG_GROUP_UNINVITE | SMSG_GROUP_DESTROYED if body.is_empty() => {
             vec![ProtocolObservation::ObservedGroupRoster(None)]
+        }
+        SMSG_GROUP_UNINVITE | SMSG_GROUP_DESTROYED => {
+            vec![ProtocolObservation::GroupRosterUncertain]
         }
         0x0482 | 0x0483 => parse_group_threat(body, opcode == 0x0482)
             .into_iter()
@@ -648,6 +649,35 @@ fn parse_world_state_update(body: &[u8]) -> Option<ProtocolObservation> {
     })
 }
 
+// Stock removal broadcasts a complete 28-byte leave record, not a malformed list.
+fn group_roster_observation(body: &[u8]) -> ProtocolObservation {
+    if body.len() == 28 && body[..4] == [0x10, 0, 0, 0] && body[16..].iter().all(|byte| *byte == 0)
+    {
+        let group = EntityId(u64::from_le_bytes(
+            body[4..12].try_into().expect("fixed group GUID"),
+        ));
+        let counter = u32::from_le_bytes(body[12..16].try_into().expect("fixed group counter"));
+        if group.0 != 0 {
+            return ProtocolObservation::GroupRosterLeft { group, counter };
+        }
+    }
+    parse_group_roster(body).map_or(ProtocolObservation::GroupRosterUncertain, |roster| {
+        ProtocolObservation::ObservedGroupRoster(Some(roster))
+    })
+}
+
+// Only exclusive LFG role evidence or the explicit main tank flag.
+// Damage doesn't establish melee vs ranged; preferences may be ambiguous.
+fn observed_group_role(flags: u8, roles: u8) -> Option<String> {
+    match (flags & 2 != 0, roles & 0x0e) {
+        (true, _) | (false, 2) => Some("tank"),
+        (false, 4) => Some("healer"),
+        (false, 8) => Some("damage"),
+        _ => None,
+    }
+    .map(str::to_owned)
+}
+
 // The stock 3.3.5 SMSG_GROUP_LIST describes the other members (not self).
 fn parse_group_roster(body: &[u8]) -> Option<wow_state::group::ObservedGroupRoster> {
     use wow_state::group::{GroupLootMethod, GroupMember, ObservedGroupRoster};
@@ -679,13 +709,7 @@ fn parse_group_roster(body: &[u8]) -> Option<wow_state::group::ObservedGroupRost
         if entity.0 == 0 || !ids.insert(entity) {
             return None;
         }
-        // Keep only an explicitly assigned tank. Ambiguous multi-role
-        // preferences and raw class IDs do not identify a tank.
-        let role = if flags & 2 != 0 || (roles & 0x0e) == 2 {
-            Some("tank".to_owned())
-        } else {
-            None
-        };
+        let role = observed_group_role(flags, roles);
         members.push(GroupMember {
             entity,
             name: name.to_owned(),
@@ -700,6 +724,7 @@ fn parse_group_roster(body: &[u8]) -> Option<wow_state::group::ObservedGroupRost
         return None;
     }
     Some(ObservedGroupRoster {
+        self_role: observed_group_role(body[2], body[3]),
         group,
         counter,
         leader,
@@ -787,7 +812,7 @@ mod group_loot_observation_tests {
     use super::*;
 
     fn group_list(method: u8) -> Vec<u8> {
-        let mut body = vec![2, 0, 0, 0]; // raid, subgroup, flags, roles
+        let mut body = vec![2, 0, 0, 4]; // raid, subgroup, flags, self healer role
         body.extend_from_slice(&41_u64.to_le_bytes());
         body.extend_from_slice(&9_u32.to_le_bytes());
         body.extend_from_slice(&2_u32.to_le_bytes());
@@ -817,6 +842,7 @@ mod group_loot_observation_tests {
             (EntityId(41), 9, EntityId(7))
         );
         assert!(roster.raid);
+        assert_eq!(roster.self_role.as_deref(), Some("healer"));
         assert_eq!(roster.loot_method, GroupLootMethod::NeedBeforeGreed);
         assert!(roster.members[0].online);
         assert_eq!(roster.members[0].role.as_deref(), Some("tank"));
@@ -828,9 +854,25 @@ mod group_loot_observation_tests {
         for cut in 0..body.len() {
             assert!(matches!(
                 maintenance_observations(0x007d, &body[..cut]).as_slice(),
-                [ProtocolObservation::ObservedGroupRoster(None)]
+                [ProtocolObservation::GroupRosterUncertain]
             ));
         }
+        let mut leave = vec![0x10, 0, 0, 0];
+        leave.extend(41_u64.to_le_bytes());
+        leave.extend(9_u32.to_le_bytes());
+        leave.extend([0; 12]);
+        assert!(matches!(
+            maintenance_observations(0x007d, &leave).as_slice(),
+            [ProtocolObservation::GroupRosterLeft {
+                group: EntityId(41),
+                counter: 9
+            }]
+        ));
+        leave[27] = 1;
+        assert!(matches!(
+            maintenance_observations(0x007d, &leave).as_slice(),
+            [ProtocolObservation::GroupRosterUncertain]
+        ));
         assert!(matches!(
             maintenance_observations(0x007c, &[]).as_slice(),
             [ProtocolObservation::ObservedGroupRoster(None)]

@@ -1,5 +1,8 @@
 use crate::ownership::{ClientKind, OwnershipSnapshot};
-use wow_domain::{SendableAction, WorkerGeneration};
+use wow_domain::{
+    CMSG_EMOTE_OPCODE, CMSG_STANDSTATECHANGE_OPCODE, CMSG_TEXT_EMOTE_OPCODE, GameplayCommand,
+    SendableAction, WorkerGeneration,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GateRejection {
@@ -7,6 +10,20 @@ pub enum GateRejection {
     StaleOwnership,
     StaleMovement,
     SourceNotPermitted,
+}
+
+/// Explicit debug gesture/posture actions and their forbidden generic raw equivalents.
+/// These features are admitted by the typed debug path only.
+pub(crate) fn is_explicit_debug_command(command: &GameplayCommand) -> bool {
+    matches!(
+        command,
+        GameplayCommand::Emote { .. }
+            | GameplayCommand::Posture { .. }
+            | GameplayCommand::Raw {
+                opcode: CMSG_EMOTE_OPCODE | CMSG_TEXT_EMOTE_OPCODE | CMSG_STANDSTATECHANGE_OPCODE,
+                ..
+            }
+    )
 }
 
 pub fn authorize(
@@ -26,6 +43,11 @@ pub fn authorize(
     }
     if stamp.movement != owner.movement_epoch {
         return Err(GateRejection::StaleMovement);
+    }
+    // Defense in depth: do not route explicit debug gestures from an autonomous origin or
+    // a generic raw action, even if its ownership stamp is otherwise current.
+    if is_explicit_debug_command(action.command()) && !action.origin().permits(action.command()) {
+        return Err(GateRejection::SourceNotPermitted);
     }
     Ok(())
 }
@@ -47,6 +69,75 @@ mod tests {
             stamp,
             command,
         })
+    }
+
+    #[test]
+    fn debug_gesture_requires_operator_origin_and_current_movement_epoch() {
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let worker = WorkerGeneration(1);
+        let stamp = ValidityStamp {
+            worker,
+            ownership: owner.generation,
+            movement: owner.movement_epoch,
+            ..Default::default()
+        };
+        for command in [
+            GameplayCommand::Emote {
+                emote: wow_domain::DebugEmote::Wave,
+            },
+            GameplayCommand::Posture {
+                posture: wow_domain::DebugPosture::Sit,
+            },
+            GameplayCommand::Posture {
+                posture: wow_domain::DebugPosture::Stand,
+            },
+        ] {
+            assert!(
+                !crate::configured_session::GameplayDispatch::Unfenced(command.clone())
+                    .is_current(owner, 1)
+            );
+            assert_eq!(
+                authorize(&action(stamp, command.clone()), worker, owner),
+                Ok(())
+            );
+            let autonomous = SendableAction::from_validated(ValidatedAction {
+                id: ActionId(2),
+                task: TaskId(1),
+                origin: PlanOrigin::SystemPolicy,
+                stamp,
+                command: command.clone(),
+            });
+            assert_eq!(
+                authorize(&autonomous, worker, owner),
+                Err(GateRejection::SourceNotPermitted)
+            );
+            let stale = ValidityStamp {
+                movement: MovementEpoch(stamp.movement.get().wrapping_add(1)),
+                ..stamp
+            };
+            assert_eq!(
+                authorize(&action(stale, command), worker, owner),
+                Err(GateRejection::StaleMovement)
+            );
+        }
+        for opcode in [
+            CMSG_EMOTE_OPCODE,
+            CMSG_TEXT_EMOTE_OPCODE,
+            CMSG_STANDSTATECHANGE_OPCODE,
+        ] {
+            let raw = GameplayCommand::Raw {
+                opcode,
+                body: Vec::new(),
+            };
+            assert!(
+                !crate::configured_session::GameplayDispatch::Unfenced(raw.clone())
+                    .is_current(owner, 1)
+            );
+            assert_eq!(
+                authorize(&action(stamp, raw), worker, owner),
+                Err(GateRejection::SourceNotPermitted)
+            );
+        }
     }
 
     #[test]

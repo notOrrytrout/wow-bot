@@ -215,6 +215,100 @@ mod tests {
     }
 
     #[test]
+    fn local_control_receipts_do_not_claim_physical_stop_or_arrival() {
+        let receipts = Receipts::default();
+        let lane = LaneId(3);
+        let worker = WorkerGeneration(2);
+        for (request_id, action, status, reason) in [
+            (
+                50,
+                DebugGameplayAction::Hold { seconds: 10 },
+                "hold_armed",
+                "local_scheduler_hold_armed",
+            ),
+            (
+                51,
+                DebugGameplayAction::ReplanRoute {},
+                "replan_requested",
+                "current_route_invalidated_destination_preserved",
+            ),
+            (
+                52,
+                DebugGameplayAction::Posture {
+                    posture: wow_domain::DebugPosture::Sit,
+                },
+                "transport_accepted",
+                "command_routed_no_gameplay_effect_confirmed",
+            ),
+        ] {
+            receipts
+                .queue(
+                    lane,
+                    &DebugGameplayRequest {
+                        request_id,
+                        expected_run_id: "test".into(),
+                        expected_worker: worker,
+                        expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                        action,
+                    },
+                )
+                .unwrap();
+            let update = DebugReceiptUpdate {
+                request_id,
+                status: status.into(),
+                reason: reason.into(),
+                terminal: true,
+                vendor_quote: None,
+            };
+            receipts.update(lane, WorkerGeneration(1), update.clone());
+            assert_eq!(
+                receipts.query(lane, Some(request_id), 1)[0]["phase"],
+                "queued"
+            );
+            receipts.update(lane, worker, update);
+            let result = &receipts.query(lane, Some(request_id), 1)[0];
+            assert_eq!(result["status"], status);
+            assert_eq!(result["reason"], reason);
+            assert_eq!(result["phase"], "unknown");
+            assert_eq!(result["terminal"], true);
+            assert!(result["completion_evidence"].is_null());
+        }
+    }
+
+    #[test]
+    fn emote_transport_acceptance_is_not_animation_confirmation() {
+        let receipts = Receipts::default();
+        let lane = LaneId(3);
+        let worker = WorkerGeneration(2);
+        let request = DebugGameplayRequest {
+            request_id: 63,
+            expected_run_id: "test".into(),
+            expected_worker: worker,
+            expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+            action: DebugGameplayAction::Emote {
+                emote: wow_domain::DebugEmote::Cheer,
+            },
+        };
+        receipts.queue(lane, &request).unwrap();
+        assert_eq!(receipts.query(lane, Some(63), 1)[0]["action_type"], "emote");
+        let update = DebugReceiptUpdate {
+            request_id: 63,
+            status: "transport_accepted".into(),
+            reason: "command_routed_no_gameplay_effect_confirmed".into(),
+            terminal: true,
+            vendor_quote: None,
+        };
+        receipts.update(lane, WorkerGeneration(1), update.clone());
+        assert_eq!(receipts.query(lane, Some(63), 1)[0]["phase"], "queued");
+        receipts.update(lane, worker, update);
+        let terminal = &receipts.query(lane, Some(63), 1)[0];
+        assert_eq!(terminal["terminal"], true);
+        assert_eq!(terminal["phase"], "unknown");
+        assert_eq!(terminal["dispatch_outcome"], "transport_accepted");
+        assert!(terminal["completion_evidence"].is_null());
+    }
+
+    #[test]
     fn deduplicates_and_ignores_an_earlier_worker_without_using_logs() {
         let receipts = Receipts::default();
         let lane = LaneId(1);

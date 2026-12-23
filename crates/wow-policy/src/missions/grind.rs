@@ -1,45 +1,169 @@
 use wow_domain::{EntityId, distance::Yards};
-use wow_state::{Snapshot, entities::EntityKind};
+use wow_state::{
+    Snapshot,
+    entities::{EntityKind, EntityState, FactionReaction},
+};
 
 /// Keep voluntary Grind pulls within the legacy bounded observation horizon.
 pub const GRIND_TARGET_MAX_DISTANCE_YARDS: f32 = 400.0;
 
-/// Select the nearest safe, exact-name hostile for a named Grind mission.
-///
-/// The current lane state does not expose creature elite/boss rank or an
-/// observation timestamp. This selector does not infer either value. It uses
-/// only retained, same-map entity observations and the latest positions; the
-/// caller's action validation remains responsible for rechecking current state.
-pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<EntityId> {
-    let creature = creature.trim();
-    if creature.is_empty() {
-        return None;
-    }
-    select_named_grind_target_matching(snapshot, |entity| {
-        entity.name.as_deref().is_some_and(|name| {
-            !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(creature)
+/// Resolve the current observed creature name first. A missing or empty
+/// observation may use the existing stock name catalog for that exact entry.
+pub fn observed_grind_creature_name(entity: &EntityState) -> Option<&str> {
+    entity
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            wow_infra::world_knowledge::embedded_azerothcore_catalog().creature_name(entity.entry)
         })
-    })
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// An explicit named mission never uses partial/fuzzy matching.
+pub fn named_grind_creature_matches(entity: &EntityState, creature: &str) -> bool {
+    let creature = creature.trim();
+    !creature.is_empty()
+        && observed_grind_creature_name(entity)
+            .is_some_and(|name| name.eq_ignore_ascii_case(creature))
+}
+
+/// Select the nearest safe exact-name creature for an explicit named Grind.
+pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<EntityId> {
+    select_named_grind_target_matching(snapshot, creature, |_| true)
 }
 
 /// Named Grind requires a target at or above the player level when both are known.
-/// The caller provides name matching and any additional eligibility checks.
+/// The caller provides the explicit name and any additional eligibility checks.
 pub fn select_named_grind_target_matching(
     snapshot: &Snapshot,
-    eligible: impl Fn(&wow_state::entities::EntityState) -> bool,
+    creature: &str,
+    eligible: impl Fn(&EntityState) -> bool,
 ) -> Option<EntityId> {
+    if creature.trim().is_empty() {
+        return None;
+    }
     select_grind_target_with_safety(
         snapshot,
         GRIND_TARGET_MAX_DISTANCE_YARDS,
         eligible,
         |snapshot, target| {
-            crate::combat::pull::voluntary_pull_is_safe_with_level_rule(
-                snapshot,
-                target,
-                |player, target| target >= player,
-            )
+            snapshot
+                .state
+                .entities
+                .0
+                .get(&target)
+                .is_some_and(|entity| {
+                    if !entity.hostile && entity.faction_reaction == FactionReaction::Neutral {
+                        named_neutral_grind_target_is_eligible(snapshot, creature, target)
+                    } else {
+                        named_grind_creature_matches(entity, creature)
+                            && named_pull_is_safe(snapshot, target)
+                    }
+                })
         },
     )
+}
+
+fn named_pull_is_safe(snapshot: &Snapshot, target: EntityId) -> bool {
+    crate::combat::pull::voluntary_pull_is_safe_with_level_rule(
+        snapshot,
+        target,
+        |player, target| target >= player,
+    )
+}
+
+// Explicit stock UNIT_FIELD_FLAGS evidence is required for the new neutral
+// exception. Reject nonattackable, player-controlled, not-attackable-1,
+// immunity-to-player/NPC, pet combat, PvP, nonattackable-2, already engaged,
+// taxi, possessed, not selectable, and damage-immune flags.
+const INVALID_NEUTRAL_GRIND_FLAGS: u32 = 0x0000_0002
+    | 0x0000_0008
+    | 0x0000_0080
+    | 0x0000_0100
+    | 0x0000_0200
+    | 0x0000_0800
+    | 0x0000_1000
+    | 0x0001_0000
+    | 0x0008_0000
+    | 0x0010_0000
+    | 0x0100_0000
+    | 0x0200_0000
+    | 0x8000_0000;
+
+/// Shared selection/final-validation predicate for a deliberately named
+/// neutral PvE creature. This is not general attack permission: the caller
+/// must own a current nonempty named Grind mission and ordinary combat rights.
+/// A neutral reaction alone is not sufficient evidence of attackability.
+pub fn named_neutral_grind_target_is_eligible(
+    snapshot: &Snapshot,
+    creature: &str,
+    target: EntityId,
+) -> bool {
+    let state = &snapshot.state;
+    let Some(player) = state
+        .session
+        .character_guid
+        .filter(|id| *id != 0)
+        .map(EntityId)
+    else {
+        return false;
+    };
+    let Some((local, entity)) = state
+        .entities
+        .0
+        .get(&player)
+        .zip(state.entities.0.get(&target))
+    else {
+        return false;
+    };
+    // The new neutral authority exception requires an observed living player
+    // and both real levels. Existing generic/hostile pulls retain their older
+    // behavior for unknown levels and resource observations.
+    if local.id != player
+        || local.kind != EntityKind::Player
+        || !local
+            .health
+            .is_some_and(|(current, maximum)| current > 0 && current <= maximum)
+        || !local
+            .level
+            .zip(entity.level)
+            .is_some_and(|(player, target)| player > 0 && target > 0 && target >= player)
+        || !state.session.in_world
+        || player_is_engaged(snapshot)
+        || state.control.mover.is_some()
+        || target.0 == 0
+        || target == player
+        || entity.id != target
+        || entity.entry == 0
+        || entity.kind != EntityKind::Unit
+        || entity.hostile
+        || entity.faction_reaction != FactionReaction::Neutral
+        || !entity
+            .health
+            .is_some_and(|(current, maximum)| current > 0 && current <= maximum)
+        || !entity
+            .unit_flags
+            .is_some_and(|flags| flags & INVALID_NEUTRAL_GRIND_FLAGS == 0)
+        || entity.npc_flags.is_some_and(|flags| flags != 0)
+        || entity.interactable
+        || entity.summoned_by.is_some()
+        || state.pet.guid == Some(target)
+        || !named_grind_creature_matches(entity, creature)
+    {
+        return false;
+    }
+    let Some(distance) = state
+        .position
+        .player
+        .zip(entity.position)
+        .and_then(|(from, to)| Yards::between_world(from, to))
+    else {
+        return false;
+    };
+    distance.0 <= GRIND_TARGET_MAX_DISTANCE_YARDS && named_pull_is_safe(snapshot, target)
 }
 
 /// Reuse the same observed-hostile and voluntary-pull checks within a caller's local envelope.
@@ -351,5 +475,160 @@ mod tests {
         let attacker = hostile(&mut state, 3, "Boar", 2.0);
         state.entities.0.get_mut(&attacker).unwrap().target = Some(player);
         assert!(select_named_grind_target(&Snapshot::from_state(&state), "Wolf").is_none());
+    }
+
+    #[test]
+    fn named_neutral_selection_and_authority_share_exact_current_evidence() {
+        let (mut state, player) = snapshot();
+        state.session.in_world = true;
+        let target = hostile(&mut state, 2, "Pig", 7.);
+        let entity = state.entities.0.get_mut(&target).unwrap();
+        entity.hostile = false;
+        entity.faction_reaction = FactionReaction::Neutral;
+        entity.unit_flags = Some(0);
+        let selected = |state: &AuthoritativeState, name| {
+            select_named_grind_target(&Snapshot::from_state(state), name)
+        };
+        let eligible = |state: &AuthoritativeState, name| {
+            named_neutral_grind_target_is_eligible(&Snapshot::from_state(state), name, target)
+        };
+        assert_eq!(selected(&state, " pig "), Some(target));
+        assert!(eligible(&state, "Pig"));
+        for name in ["", "boar", "Dire Pig"] {
+            assert_eq!(selected(&state, name), None);
+            assert!(!eligible(&state, name));
+        }
+        state.entities.0.get_mut(&target).unwrap().level = Some(9);
+        assert_eq!(selected(&state, "Pig"), None);
+        assert!(!eligible(&state, "Pig"));
+        state.entities.0.get_mut(&target).unwrap().level = Some(10);
+        state.entities.0.get_mut(&player).unwrap().health = Some((44, 100));
+        assert_eq!(selected(&state, "Pig"), None);
+        assert!(!eligible(&state, "Pig"));
+        state.entities.0.get_mut(&player).unwrap().health = Some((100, 100));
+        state
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .map = 2;
+        assert_eq!(selected(&state, "Pig"), None);
+        assert!(!eligible(&state, "Pig"));
+    }
+
+    #[test]
+    fn named_neutral_refuses_unknown_flags_and_nonordinary_units() {
+        let (mut state, _) = snapshot();
+        state.session.in_world = true;
+        let target = hostile(&mut state, 2, "Pig", 7.);
+        let entity = state.entities.0.get_mut(&target).unwrap();
+        entity.hostile = false;
+        entity.faction_reaction = FactionReaction::Neutral;
+        entity.unit_flags = Some(0);
+        let original = entity.clone();
+        let denied = |state: &AuthoritativeState| {
+            let snapshot = Snapshot::from_state(state);
+            assert_eq!(select_named_grind_target(&snapshot, "Pig"), None);
+            assert!(!named_neutral_grind_target_is_eligible(
+                &snapshot, "Pig", target
+            ));
+        };
+        for flags in [
+            None,
+            Some(0x2),
+            Some(0x8),
+            Some(0x80),
+            Some(0x100),
+            Some(0x200),
+            Some(0x1000),
+            Some(0x10000),
+            Some(0x80000),
+            Some(0x1000000),
+            Some(0x2000000),
+            Some(0x80000000),
+        ] {
+            state.entities.0.get_mut(&target).unwrap().unit_flags = flags;
+            denied(&state);
+        }
+        state.entities.0.insert(target, original.clone());
+        state.entities.0.get_mut(&target).unwrap().npc_flags = Some(1);
+        denied(&state);
+        state.entities.0.insert(target, original.clone());
+        state.entities.0.get_mut(&target).unwrap().summoned_by = Some(EntityId(3));
+        denied(&state);
+        state.entities.0.insert(target, original.clone());
+        state.entities.0.get_mut(&target).unwrap().health = None;
+        denied(&state);
+        state.entities.0.insert(target, original.clone());
+        state.entities.0.get_mut(&target).unwrap().faction_reaction = FactionReaction::Unknown;
+        denied(&state);
+        state.entities.0.insert(target, original);
+        state.pet.guid = Some(target);
+        denied(&state);
+    }
+
+    #[test]
+    fn exact_grind_name_uses_catalog_only_without_observed_name() {
+        let mut entity = EntityState {
+            entry: 6,
+            ..Default::default()
+        };
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let stock_name = catalog.creature_name(entity.entry).expect("known template");
+        assert!(named_grind_creature_matches(&entity, stock_name));
+        entity.name = Some("Private Pig".into());
+        assert!(!named_grind_creature_matches(&entity, stock_name));
+        assert!(named_grind_creature_matches(&entity, "Private Pig"));
+        entity.name = Some("".into());
+        assert!(named_grind_creature_matches(&entity, stock_name));
+    }
+
+    #[test]
+    fn named_neutral_requires_living_local_player_and_both_real_levels() {
+        let (mut state, player) = snapshot();
+        state.session.in_world = true;
+        let target = hostile(&mut state, 2, "Pig", 7.);
+        let entity = state.entities.0.get_mut(&target).unwrap();
+        entity.hostile = false;
+        entity.faction_reaction = FactionReaction::Neutral;
+        entity.unit_flags = Some(0);
+        let local = state.entities.0[&player].clone();
+        let check = |state: &AuthoritativeState, expected: bool| {
+            let snapshot = Snapshot::from_state(state);
+            assert_eq!(
+                select_named_grind_target(&snapshot, "Pig"),
+                expected.then_some(target)
+            );
+            assert_eq!(
+                named_neutral_grind_target_is_eligible(&snapshot, "Pig", target),
+                expected
+            );
+        };
+        check(&state, true);
+        state.entities.0.remove(&player);
+        check(&state, false);
+        state.entities.0.insert(player, local.clone());
+        state.entities.0.get_mut(&player).unwrap().kind = EntityKind::Unit;
+        check(&state, false);
+        state.entities.0.insert(player, local.clone());
+        for health in [None, Some((0, 100)), Some((10, 0)), Some((101, 100))] {
+            state.entities.0.get_mut(&player).unwrap().health = health;
+            check(&state, false);
+        }
+        state.entities.0.insert(player, local.clone());
+        for level in [None, Some(0)] {
+            state.entities.0.get_mut(&player).unwrap().level = level;
+            check(&state, false);
+        }
+        state.entities.0.insert(player, local);
+        for level in [None, Some(0)] {
+            state.entities.0.get_mut(&target).unwrap().level = level;
+            check(&state, false);
+        }
+        state.entities.0.get_mut(&target).unwrap().level = Some(10);
+        check(&state, true);
     }
 }

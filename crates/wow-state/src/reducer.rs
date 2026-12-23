@@ -94,7 +94,13 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.active_casts.clear();
     state.capabilities.overpower_combo = None;
     state.capabilities.taste_for_blood_consumed = false;
-    state.group.clear_observed_roster();
+    // A world transition drops local member objects, not server membership.
+    // A previously observed group remains uncertain until a fresh roster or leave.
+    if state.group.lifecycle == crate::group::GroupLifecycle::Solo {
+        state.group.clear_observed_roster();
+    } else {
+        state.group.invalidate_observed_roster();
+    }
     state.quests.journal_authoritative = false;
     state.quests.giver_status.clear();
     state.quests.offers.clear();
@@ -1112,6 +1118,14 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             } else {
                 state.group.clear_observed_roster();
             }
+            delta.changed.push("group".into());
+        }
+        ProtocolObservation::GroupRosterUncertain => {
+            state.group.invalidate_observed_roster();
+            delta.changed.push("group".into());
+        }
+        ProtocolObservation::GroupRosterLeft { group, counter } => {
+            state.group.observe_roster_leave(group, counter);
             delta.changed.push("group".into());
         }
         ProtocolObservation::GroupThreatObserved { enemy, table } => {

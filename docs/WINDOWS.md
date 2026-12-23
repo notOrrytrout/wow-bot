@@ -62,9 +62,9 @@ try {
 }
 ```
 
-Use the interactive supervisor terminal for `.bot help` and `.bot status`. Check the selected character before using `.bot on` and `.bot quest`. Use `.bot off` to disable bot control. Press Ctrl+C to close the supervisor.
+Use the interactive supervisor terminal for `.bot help` and `.bot status`. Check the selected character before selecting a mission with `.bot quest`. Use `.bot off` to disable bot control and `.bot on` to resume the retained mission. Press Ctrl+C to close the supervisor.
 
-For in-game commands, follow the [player login instructions](../RUNNING.md#connect-a-player-for-in-game-commands). In a second PowerShell window with the same data root, run `.\wowctl.exe --lane 1 connection status --json`. The check uses a local file and works without a Unix socket.
+For in-game commands, follow the [player login instructions](../RUNNING.md#connect-a-player-for-in-game-commands). In a second PowerShell window with the same data root, run `.\wowctl.exe connection status 1 --json`. The check uses a local file and works without a Unix socket.
 
 ## Review the run
 
@@ -72,13 +72,13 @@ Open another PowerShell window in the program folder. These commands read retain
 
 ```powershell
 $env:WOW_BOT_HOME = Join-Path $env:LOCALAPPDATA 'WoWBot'
-.\wowctl.exe --lane 1 movement quality --json
-.\wowctl.exe --lane 1 movement interruptions --json
-.\wowctl.exe --lane 1 movement turns --json
-.\wowctl.exe --lane 1 movement terrain --json
-.\wowctl.exe --lane 1 movement transitions --json
-.\wowctl.exe --lane 1 progress report --json
-.\wowctl.exe --lane 1 survival decisions --json
+.\wowctl.exe movement quality 1 --json
+.\wowctl.exe movement interruptions 1 --json
+.\wowctl.exe movement turns 1 --json
+.\wowctl.exe movement terrain 1 --json
+.\wowctl.exe movement transitions 1 --json
+.\wowctl.exe progress report 1 --json
+.\wowctl.exe survival decisions 1 --json
 ```
 
 Check the data root, numeric lane and run ID if evidence is missing. Use `--run ID` to select an older run. Windows has no Unix operator socket. Live wowctl controls, debug action submission and live configuration queries are unavailable. Use the terminal for control. Configuration inspection that requires Unix file permissions is also unavailable.
@@ -90,9 +90,9 @@ For movement testing, watch from another character. Record the revision, route, 
 Use the current lane number. These commands work with saved observations from the updated worker.
 
 ```powershell
-.\wowctl.exe --offline --lane 1 equipment status --json
-.\wowctl.exe --offline --lane 1 equipment explain 49778 --json
-.\wowctl.exe --offline --lane 1 equipment history --json
+.\wowctl.exe equipment status 1 --offline --json
+.\wowctl.exe equipment explain 49778 --offline --lane 1 --json
+.\wowctl.exe equipment history 1 --offline --json
 ```
 
 For a warrior, check the skill rank and the most recent observed slot 15. Compare the selected item with the later observed item. See the [equipment reference](https://github.com/notOrrytrout/wow-bot/blob/main/docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) for retry and budget rules.

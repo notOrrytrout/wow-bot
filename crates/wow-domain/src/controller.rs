@@ -178,7 +178,10 @@ impl ControllerRequest {
 
 fn choice_is_grounded(command: &GameplayCommand, state: &ControllerStateView) -> bool {
     let target = match command {
-        GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. } => return false,
+        GameplayCommand::TaxiMenu { .. }
+        | GameplayCommand::TaxiActivate { .. }
+        | GameplayCommand::Emote { .. }
+        | GameplayCommand::Posture { .. } => return false,
         GameplayCommand::Attack(target)
         | GameplayCommand::PetAttack { target, .. }
         | GameplayCommand::Interact(target)

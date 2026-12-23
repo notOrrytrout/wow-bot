@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
-use wow_policy::combat::survival::{Encounter, assess, assess_toward, ring};
+use wow_policy::combat::survival::{Encounter, assess, assess_toward, escape_route_is_safe, ring};
+use wow_policy::risk::ground_effects::{
+    GroundEffectRisk, GroundEffectSource, GroundEffects, observed_hostile_ground_effects,
+};
 
 const ESCAPE_FAILURE_TTL: Duration = Duration::from_secs(15);
 // The policy generates at most three 16-direction rings per attempt.
@@ -35,6 +38,34 @@ fn nearby_escape_exit(a: WorldPosition, b: WorldPosition) -> bool {
     a.map == b.map
         && (a.point.x - b.point.x).hypot(a.point.y - b.point.y) <= ESCAPE_FAILURE_RADIUS
         && (a.point.z - b.point.z).abs() <= 5.
+}
+
+/// Reuse the encounter's bounded direction-rings and shared hazard/hostile
+/// clearance. These are planner candidates, never a path or a movement step.
+fn environmental_escape_candidates(
+    start: WorldPosition,
+    effects: &GroundEffects,
+    combat_danger: &[Vec3],
+) -> Vec<Vec3> {
+    // The same three bounded rings also cover an observed large-radius
+    // effect. Extend the search only by the minimum distance to the edge of
+    // the areas touching the player; the shared route checks still reject
+    // every unverified direction and endpoint.
+    let nearest_exit = effects
+        .areas
+        .iter()
+        .filter(|area| area.center.map == start.map)
+        .map(|area| (area.radius_yards - area.center.point.distance(start.point)).max(0.))
+        .fold(0.0_f32, f32::max);
+    let offset = (nearest_exit + 2. - 8.).max(0.);
+    [8., 16., 32.]
+        .into_iter()
+        .flat_map(|radius| ring(start.point, radius + offset))
+        .filter(|&point| {
+            effects.route_exits_danger(start, &[point])
+                && escape_route_is_safe(start.point, &[point], combat_danger)
+        })
+        .collect()
 }
 
 // Local, session-only avoidance evidence; never persisted or logged.
@@ -158,6 +189,42 @@ struct EscapePetRecall {
 }
 
 #[derive(Default)]
+struct EnvironmentalEscape {
+    // Keep only exact previously exposed sources. An unrelated uncertain
+    // replacement cannot inherit a confirmed environmental episode.
+    sources: Vec<GroundEffectSource>,
+    movement: Option<MovementId>,
+}
+
+impl EnvironmentalEscape {
+    fn confirmed(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    fn observe(&mut self, effects: &GroundEffects, position: Option<WorldPosition>) {
+        self.sources.retain(|&source| {
+            position.map_or_else(
+                || effects.contains_source(source),
+                |position| {
+                    effects.source_position_risk(source, position)
+                        != GroundEffectRisk::ClearOfObserved
+                },
+            )
+        });
+        if let Some(position) = position {
+            for source in effects
+                .confirmed_exposures(position)
+                .map(|area| area.source())
+            {
+                if !self.sources.contains(&source) {
+                    self.sources.push(source);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
     pub(super) corpse_target: Option<WorldPosition>,
@@ -173,6 +240,7 @@ pub(super) struct Safety {
     escape_failures: EscapeFailures,
     escape_travel_goal: Option<(MissionRevision, WorldPosition)>,
     escape_pet_recall: EscapePetRecall,
+    environmental_escape: EnvironmentalEscape,
     death_risks: DeathRisks,
     caster_engagement: CasterEngagement,
     mode: &'static str,
@@ -285,6 +353,7 @@ impl Safety {
                     self.escape_failures = EscapeFailures::default();
                     self.escape_travel_goal = None;
                     self.escape_pet_recall = EscapePetRecall::default();
+                    self.environmental_escape = EnvironmentalEscape::default();
                     self.caster_engagement = CasterEngagement::default();
                     self.release = Retry::default();
                     self.self_resurrection_until = None;
@@ -352,6 +421,7 @@ impl Safety {
     pub(super) fn status(&self) -> Value {
         let mut data = json!(self.encounter);
         data["mode"] = json!(self.mode);
+        data["environmental_escape"] = json!(self.environmental_escape.confirmed());
         let now = Instant::now();
         data["assessment_age_ms"] = json!(
             self.last_assessed
@@ -568,7 +638,12 @@ impl LaneEngine {
         "route_attempts":self.safety.route.attempts,"reclaim_attempts":self.corpse_reclaim_attempts,"reclaim_radius":self.safety.reclaim_radius()})
     }
 
-    fn safety_route(&mut self, purpose: MovementPurpose, destinations: Vec<Vec3>) {
+    fn safety_route(
+        &mut self,
+        purpose: MovementPurpose,
+        destinations: Vec<Vec3>,
+        acceptable_range: f32,
+    ) {
         let Some((&point, others)) = destinations.split_first() else {
             return;
         };
@@ -578,7 +653,14 @@ impl LaneEngine {
             objective: 0,
             destination,
         });
-        self.queue_movement(point, 3., None, PlanOrigin::Recovery, work, purpose);
+        self.queue_movement(
+            point,
+            acceptable_range,
+            None,
+            PlanOrigin::Recovery,
+            work,
+            purpose,
+        );
         if let Some(m) = self.pending_movement.as_mut() {
             m.alternate_destinations = others.to_vec();
         }
@@ -640,12 +722,250 @@ impl LaneEngine {
             .map(|p| p.point)
             .collect();
         points.sort_by(|a, b| from.point.distance(*a).total_cmp(&from.point.distance(*b)));
-        self.safety_route(MovementPurpose::CorpseRun, points);
+        self.safety_route(MovementPurpose::CorpseRun, points, 3.);
         self.diagnostic(
             DiagnosticStream::Transition,
             "death_route",
             self.death_status(),
         );
+    }
+
+    pub(super) fn owns_environmental_escape(&self, movement: &PendingMovement) -> bool {
+        movement.purpose == MovementPurpose::Escape
+            && self.safety.environmental_escape.movement == Some(movement.runtime.id)
+    }
+
+    /// Ownership, mission, permission and world fences revoke this episode
+    /// without a movement command. An unrelated route (including ordinary
+    /// combat escape) is never discarded simply because an old tag exists.
+    pub(super) fn clear_environmental_escape(&mut self) {
+        if let Some(movement) = self
+            .pending_movement
+            .as_ref()
+            .filter(|m| self.owns_environmental_escape(m))
+        {
+            let id = movement.runtime.id;
+            let work = movement.work.id;
+            if self
+                .route_job
+                .as_ref()
+                .is_some_and(|job| job.token.movement == id)
+            {
+                self.cancel_route_job();
+            }
+            self.pending_movement = None;
+            if self
+                .current_work
+                .as_ref()
+                .is_some_and(|current| current.id == work)
+            {
+                self.current_work = None;
+            }
+        }
+        self.safety.environmental_escape = EnvironmentalEscape::default();
+        if self.safety.mode == "environmental_escape" {
+            self.safety.mode = "";
+            self.safety.encounter = Encounter::default();
+            self.safety.last_event = None;
+            self.safety.last_assessed = None;
+        }
+    }
+
+    fn environmental_ground_control(&self, snapshot: &Snapshot) -> bool {
+        let state = &snapshot.state;
+        let locomotion = wow_navigation::LocomotionMode::from_server_flags(
+            state.control.mover.is_some(),
+            state.position.flags,
+        );
+        state.control.mover.is_none()
+            && state
+                .position
+                .player
+                .is_some_and(|position| position.point.is_finite())
+            && !self.transport_passenger_hold(self.pending_movement.as_ref())
+            && locomotion == wow_navigation::LocomotionMode::Ground
+            && !locomotion.blocks_ground_steps(state.position.flags)
+    }
+
+    async fn relinquish_environmental_movement(
+        &mut self,
+        ground_control: bool,
+        reason: &'static str,
+    ) {
+        if ground_control {
+            self.stop_active_movement_for_handoff(reason).await;
+        } else if self.pending_movement.is_some() {
+            // Passenger/airborne/controlled mover observations are not proof
+            // that a grounded stop is valid. Cancel only our local route lease.
+            self.cancel_route_job();
+            self.pending_movement = None;
+            self.current_work = None;
+        }
+        self.safety.environmental_escape.movement = None;
+    }
+
+    async fn preempt_work_for_environmental_escape(&mut self, now: Instant) {
+        self.finish_debug_action("cancelled", "environmental_danger");
+        self.finish_pending_facing("cancelled", "environmental_danger");
+        self.cancel_travel_recovery(now);
+        if let Some(active) = self.active_player_recovery.take() {
+            self.maintenance_retry_after.insert(
+                (active.selection.spell, active.selection.player),
+                now + PLAYER_RECOVERY_RETRY,
+            );
+            self.last_maintenance_status = Some("player_recovery_preempted".into());
+        }
+        self.pending_quest_action = None;
+        self.fishing = Default::default();
+        self.pending_dismount = None;
+        self.safety.caster_engagement.active = None;
+        self.cancel_owned_gift_trade().await;
+    }
+
+    /// Confirmed harmful ground-effect exposure has its own priority, even if
+    /// no creature is targeting the player. It leases the existing recovery
+    /// movement/route planner; no direct movement or new combat action is sent.
+    /// Unclassified nearby effects alone do not cancel ordinary recovery. An
+    /// established escape remains held only while its exact source is still
+    /// relevant or uncertain; unrelated unknown evidence cannot inherit it.
+    pub(super) async fn tick_environmental_safety(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        let now = Instant::now();
+        let effects = observed_hostile_ground_effects(snapshot, Millis::wall_clock_now().0);
+        let position = snapshot
+            .state
+            .position
+            .player
+            .filter(|p| p.point.is_finite());
+        let risk = position.map_or(GroundEffectRisk::Unknown, |p| effects.position_risk(p));
+        let owned_escape = self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|m| self.owns_environmental_escape(m));
+        let ground_control = self.environmental_ground_control(snapshot);
+        self.safety.environmental_escape.observe(&effects, position);
+        if !self.safety.environmental_escape.confirmed() {
+            if owned_escape {
+                self.relinquish_environmental_movement(
+                    ground_control,
+                    "environmental exposure cleared",
+                )
+                .await;
+            }
+            self.clear_environmental_escape();
+            return None;
+        }
+        if self.player_life_status() != PlayerLifeStatus::Alive
+            || !snapshot.state.session.in_world
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+        {
+            return Some(true);
+        }
+        self.preempt_work_for_environmental_escape(now).await;
+        let protected = self
+            .safety
+            .protection
+            .is_some_and(|deadline| now < deadline);
+        let owner = confirmed_death_risk_owner(&snapshot.state);
+        let mut encounter = assess(
+            snapshot,
+            |entry, position| self.safety.death_risks.matches(owner, entry, position, now),
+            protected,
+        );
+        encounter.decision = if risk == GroundEffectRisk::Intersects {
+            "flee"
+        } else {
+            "hold"
+        };
+        encounter.reason = if risk == GroundEffectRisk::Intersects {
+            "hostile_ground_effect"
+        } else {
+            "ground_effect_unconfirmed"
+        };
+        encounter.escape_routes.clear();
+        self.safety.encounter = encounter;
+        self.safety.mode = "environmental_escape";
+        self.safety.last_assessed = Some(now);
+        let event = (
+            self.safety.mode,
+            self.safety.encounter.attackers.first().map(|a| a.id),
+            self.safety.encounter.player,
+            self.safety.encounter.companions,
+        );
+        if self.safety.last_event != Some(event) {
+            self.safety.last_event = Some(event);
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "combat_survival_decision",
+                self.safety.status(),
+            );
+        }
+        let can_escape = ground_control
+            && risk == GroundEffectRisk::Intersects
+            && self.state.mission.permissions.contains(PermissionSet::MOVE)
+            && self
+                .movement_controller
+                .as_ref()
+                .is_some_and(|controller| controller.has_navigation_data());
+        if can_escape
+            && owned_escape
+            && self.pending_movement.as_ref().is_some_and(|movement| {
+                position.is_some_and(|from| from.map == movement.destination.map)
+                    && effects.position_risk(movement.destination)
+                        == GroundEffectRisk::ClearOfObserved
+            })
+        {
+            // The existing grounded route/step checks validate the remaining
+            // path against live hazard evidence. Do not restart it each tick.
+            return Some(true);
+        }
+        if self.pending_movement.is_some() {
+            self.relinquish_environmental_movement(
+                ground_control,
+                "environmental safety took control",
+            )
+            .await;
+        }
+        if !can_escape {
+            self.waiting(
+                "environmental escape is waiting for confirmed grounded safety and navigation"
+                    .into(),
+            );
+            return Some(true);
+        }
+        let Some(position) = position else {
+            return Some(true);
+        };
+        if self
+            .safety
+            .escape_retry
+            .is_some_and(|deadline| now < deadline)
+        {
+            return Some(true);
+        }
+        self.safety.escape_retry = Some(now + Duration::from_secs(2));
+        let candidates = environmental_escape_candidates(
+            position,
+            &effects,
+            &self.safety.encounter.escape_danger,
+        )
+        .into_iter()
+        .filter(|&point| {
+            !self
+                .safety
+                .escape_failures
+                .blocked(WorldPosition { point, ..position }, now)
+        })
+        .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            self.waiting("no verified environmental escape destination available".into());
+            return Some(true);
+        }
+        self.safety.encounter.escape_routes.clone_from(&candidates);
+        self.safety_route(MovementPurpose::Escape, candidates, 0.75);
+        self.safety.environmental_escape.movement =
+            self.pending_movement.as_ref().map(|m| m.runtime.id);
+        Some(true)
     }
 
     pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> bool {
@@ -831,7 +1151,7 @@ impl LaneEngine {
                     self.waiting("no safer escape route available".into());
                     return self.safety.encounter.player == 0;
                 }
-                self.safety_route(MovementPurpose::Escape, routes);
+                self.safety_route(MovementPurpose::Escape, routes, 3.);
                 true
             }
             "recover" => {
@@ -851,6 +1171,356 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ground_effect_engine(with_navigation: bool) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        use wow_state::{
+            entities::{EntityKind, EntityState},
+            ground_effects::GroundEffectObservation,
+        };
+        let player = EntityId(1);
+        let caster = EntityId(7);
+        let effect = EntityId(8);
+        let start = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(start);
+        state.transport.attached = Some(false);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(start),
+                health: Some((100, 100)),
+                level: Some(10),
+                power_type: Some(0),
+                power: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        // The hostile caster is visible but not attacking the player (or pet).
+        state.entities.0.insert(
+            caster,
+            EntityState {
+                id: caster,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition {
+                    point: Vec3::new(50., 0., 0.),
+                    ..start
+                }),
+                hostile: true,
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            effect,
+            EntityState {
+                id: effect,
+                position: Some(start),
+                ground_effect: Some(Box::new(GroundEffectObservation {
+                    caster,
+                    spell_id: 5740,
+                    position: start,
+                    radius_yards: 5.,
+                    server_cast_time_ms: None,
+                    observed_at_ms: Millis::wall_clock_now().0,
+                    expires_at_ms: None,
+                })),
+                ..Default::default()
+            },
+        );
+        let (mut engine, messages) =
+            super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
+        if with_navigation {
+            // These tests validate the route lease, not simulated ground
+            // traversal. Actual path/step safety is the existing controller.
+            let directory = std::env::temp_dir();
+            let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+            engine.movement_controller = Some(
+                wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap(),
+            );
+        }
+        (engine, messages)
+    }
+
+    fn queue_voluntary_route(engine: &mut LaneEngine) -> MovementId {
+        let destination = WorldPosition {
+            map: 1,
+            point: Vec3::new(40., 0., 0.),
+            orientation: 0.,
+        };
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            1.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        engine.pending_movement.as_ref().unwrap().runtime.id
+    }
+
+    #[tokio::test]
+    async fn hostile_ground_effect_without_attacker_preempts_and_reuses_escape_lease() {
+        let (mut engine, mut output) = ground_effect_engine(true);
+        let original = queue_voluntary_route(&mut engine);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(wow_policy::combat::engagement::attackers(&snapshot).is_empty());
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        let escape = engine.pending_movement.as_ref().unwrap();
+        let escape_id = escape.runtime.id;
+        assert_ne!(escape_id, original);
+        assert_eq!(escape.purpose, MovementPurpose::Escape);
+        assert!(engine.owns_environmental_escape(escape));
+        let effects = observed_hostile_ground_effects(&snapshot, Millis::wall_clock_now().0);
+        assert_eq!(
+            effects.position_risk(escape.destination),
+            GroundEffectRisk::ClearOfObserved
+        );
+        assert!(effects.route_exits_danger(
+            snapshot.state.position.player.unwrap(),
+            &[escape.destination.point]
+        ));
+        assert_eq!(engine.safety.encounter.reason, "hostile_ground_effect");
+        // No movement is emitted before the ordinary route planner/step
+        // validation; only the previously owned route may be stopped.
+        while let Ok(message) = output.try_recv() {
+            if let WorkerToProxy::Action(action) = message {
+                assert_eq!(action.command(), &GameplayCommand::StopMovement);
+            }
+        }
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().runtime.id,
+            escape_id
+        );
+        // Exact authoritative disappearance releases only this escape lease.
+        engine.state.authoritative.entities.0.remove(&EntityId(8));
+        let cleared = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&cleared).await, None);
+        assert!(engine.pending_movement.is_none());
+        assert!(!engine.safety.environmental_escape.confirmed());
+    }
+
+    #[tokio::test]
+    async fn unclassified_ground_effect_does_not_preempt_but_missing_evidence_holds_established_escape()
+     {
+        let (mut engine, mut output) = ground_effect_engine(true);
+        let existing = queue_voluntary_route(&mut engine);
+        let caster = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .remove(&EntityId(7))
+            .unwrap();
+        let unknown = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&unknown).await, None);
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().runtime.id,
+            existing
+        );
+        assert!(output.try_recv().is_err());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(caster.id, caster);
+        let exposed = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+        assert!(engine.owns_environmental_escape(engine.pending_movement.as_ref().unwrap()));
+        engine.state.authoritative.entities.0.remove(&EntityId(7));
+        let unknown_again = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&unknown_again).await,
+            Some(true)
+        );
+        assert!(engine.safety.environmental_escape.confirmed());
+        assert!(
+            engine.pending_movement.is_none(),
+            "cannot continue a stale escape route without hazard evidence"
+        );
+        engine.state.authoritative.entities.0.remove(&EntityId(8));
+        let cleared = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&cleared).await, None);
+        assert!(!engine.safety.environmental_escape.confirmed());
+    }
+
+    #[tokio::test]
+    async fn unknown_replacement_cannot_inherit_removed_or_changed_exposure_source() {
+        for reuse_guid in [false, true] {
+            let (mut engine, _) = ground_effect_engine(true);
+            let exposed = Snapshot::from_state(&engine.state.authoritative);
+            assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+            assert!(engine.owns_environmental_escape(engine.pending_movement.as_ref().unwrap()));
+            let mut unrelated = engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .remove(&EntityId(8))
+                .unwrap();
+            unrelated.id = if reuse_guid { EntityId(8) } else { EntityId(9) };
+            // A different caster makes this replacement unclassified, even
+            // if the dynamic object's GUID was reused and geometry is equal.
+            unrelated.ground_effect.as_mut().unwrap().caster = EntityId(99);
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .insert(unrelated.id, unrelated);
+            let replacement = Snapshot::from_state(&engine.state.authoritative);
+            let effects = observed_hostile_ground_effects(&replacement, Millis::wall_clock_now().0);
+            assert_eq!(
+                effects.position_risk(replacement.state.position.player.unwrap()),
+                GroundEffectRisk::Unknown
+            );
+            assert_eq!(engine.tick_environmental_safety(&replacement).await, None);
+            assert!(!engine.safety.environmental_escape.confirmed());
+            assert!(engine.pending_movement.is_none());
+            // Further ordinary work is no longer captured by the old episode.
+            let work = queue_voluntary_route(&mut engine);
+            assert_eq!(engine.tick_environmental_safety(&replacement).await, None);
+            assert_eq!(engine.pending_movement.as_ref().unwrap().runtime.id, work);
+        }
+    }
+
+    #[tokio::test]
+    async fn old_visible_but_clear_source_cannot_inherit_unrelated_unknown() {
+        let (mut engine, _) = ground_effect_engine(true);
+        let exposed = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+        let outside = WorldPosition {
+            point: Vec3::new(20., 0., 0.),
+            ..exposed.state.position.player.unwrap()
+        };
+        engine.state.authoritative.position.player = Some(outside);
+        let mut unrelated = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get(&EntityId(8))
+            .unwrap()
+            .clone();
+        unrelated.id = EntityId(9);
+        unrelated.position = Some(outside);
+        let effect = unrelated.ground_effect.as_mut().unwrap();
+        effect.position = outside;
+        effect.caster = EntityId(99);
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(unrelated.id, unrelated);
+        let replacement = Snapshot::from_state(&engine.state.authoritative);
+        let effects = observed_hostile_ground_effects(&replacement, Millis::wall_clock_now().0);
+        assert_eq!(effects.position_risk(outside), GroundEffectRisk::Unknown);
+        assert_eq!(engine.tick_environmental_safety(&replacement).await, None);
+        assert!(!engine.safety.environmental_escape.confirmed());
+        assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn environmental_fence_clears_only_matching_owned_movement_without_dispatch() {
+        for replace_movement in [false, true] {
+            let (mut engine, mut output) = ground_effect_engine(true);
+            let exposed = Snapshot::from_state(&engine.state.authoritative);
+            assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+            assert!(engine.owns_environmental_escape(engine.pending_movement.as_ref().unwrap()));
+            let replacement = replace_movement.then(|| queue_voluntary_route(&mut engine));
+            engine.clear_environmental_escape();
+            assert_eq!(
+                engine.pending_movement.as_ref().map(|m| m.runtime.id),
+                replacement
+            );
+            assert!(!engine.safety.environmental_escape.confirmed());
+            assert!(
+                output.try_recv().is_err(),
+                "fence revocation must not send a movement command"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_pose_holds_only_an_exact_visible_source() {
+        let (mut engine, _) = ground_effect_engine(true);
+        let exposed = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+        engine.state.authoritative.position.player = None;
+        let missing = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&missing).await, Some(true));
+        assert!(engine.safety.environmental_escape.confirmed());
+        engine.state.authoritative.entities.0.remove(&EntityId(8));
+        let removed = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&removed).await, None);
+        assert!(!engine.safety.environmental_escape.confirmed());
+    }
+
+    #[tokio::test]
+    async fn large_confirmed_ground_effect_keeps_escape_candidates_bounded() {
+        let (mut engine, _) = ground_effect_engine(true);
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(8))
+            .unwrap()
+            .ground_effect
+            .as_mut()
+            .unwrap()
+            .radius_yards = 80.;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let start = snapshot.state.position.player.unwrap();
+        let effects = observed_hostile_ground_effects(&snapshot, Millis::wall_clock_now().0);
+        let candidates = environmental_escape_candidates(start, &effects, &[]);
+        assert!(!candidates.is_empty());
+        assert!(candidates.len() <= MAX_ESCAPE_FAILURES);
+        assert!(
+            candidates
+                .iter()
+                .all(|&candidate| effects.route_exits_danger(start, &[candidate]))
+        );
+    }
+
+    #[tokio::test]
+    async fn environmental_escape_without_nav_or_ground_control_holds_without_moving() {
+        for with_navigation in [false, true] {
+            let (mut engine, mut output) = ground_effect_engine(with_navigation);
+            if with_navigation {
+                // A controlled mover is not the confirmed grounded player.
+                engine.state.authoritative.control.mover = Some(EntityId(33));
+            }
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            assert_eq!(
+                engine.tick_environmental_safety(&snapshot).await,
+                Some(true)
+            );
+            assert!(engine.pending_movement.is_none());
+            assert!(engine.safety.environmental_escape.confirmed());
+            assert!(output.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn active_escape_reassesses_new_opponents_and_yields_once_danger_clears() {
         use wow_state::entities::{EntityKind, EntityState};

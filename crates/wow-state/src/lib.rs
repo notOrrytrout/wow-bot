@@ -8,6 +8,7 @@ pub mod delta;
 pub mod desync;
 pub mod diagnostic_performance;
 pub mod entities;
+pub mod ground_effects;
 pub mod group;
 pub mod inventory;
 pub mod life;

@@ -13,10 +13,39 @@ pub struct ValidationContext {
     pub auto_professions_enabled: bool,
     pub professions: ProfessionTrainingSelection,
     pub battleground_pvp_authorized: bool,
+    /// Current explicitly named Grind mission; never derived from a proposal.
+    pub named_grind_creature: Option<String>,
     pub fresh_group_loot_rolls: Vec<(EntityId, u32)>,
 }
 
 pub struct ActionValidator;
+
+#[derive(Clone, Copy)]
+enum NamedGrindAuthority<'a> {
+    Inactive,
+    Restricted,
+    Authorized(&'a str),
+}
+
+impl<'a> NamedGrindAuthority<'a> {
+    fn creature(self) -> Option<&'a str> {
+        match self {
+            Self::Authorized(creature) => Some(creature),
+            Self::Inactive | Self::Restricted => None,
+        }
+    }
+
+    fn active(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalDebugAuthority {
+    None,
+    Vendor,
+    StationaryControl,
+}
 
 impl ActionValidator {
     pub fn validate(
@@ -33,7 +62,13 @@ impl ActionValidator {
         action: ProposedAction,
         materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
     ) -> ValidationOutcome {
-        Self::validate_inner(snapshot, context, action, materials, false)
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            materials,
+            LocalDebugAuthority::None,
+        )
     }
 
     /// One explicit operator quote prepared by the opt-in local debug sender.
@@ -43,7 +78,23 @@ impl ActionValidator {
         context: ValidationContext,
         action: ProposedAction,
     ) -> ValidationOutcome {
-        Self::validate_inner(snapshot, context, action, None, true)
+        Self::validate_inner(snapshot, context, action, None, LocalDebugAuthority::Vendor)
+    }
+
+    /// One typed, one-shot local debug stationary control. Operator origin by itself is
+    /// not proof that the request came through the explicit debug endpoint.
+    pub(crate) fn validate_debug_stationary_control(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+    ) -> ValidationOutcome {
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            None,
+            LocalDebugAuthority::StationaryControl,
+        )
     }
 
     fn validate_inner(
@@ -51,7 +102,7 @@ impl ActionValidator {
         context: ValidationContext,
         action: ProposedAction,
         materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
-        debug_vendor: bool,
+        debug_authority: LocalDebugAuthority,
     ) -> ValidationOutcome {
         let current = context.current;
         if snapshot.revision != current.state || action.stamp.state != current.state {
@@ -95,7 +146,34 @@ impl ActionValidator {
                 true,
             );
         }
-        let debug_vendor = debug_vendor
+        let stationary_debug_codes = match action.command {
+            GameplayCommand::Emote { .. } => {
+                Some(("debug_emote_required", "emote_character_unavailable"))
+            }
+            GameplayCommand::Posture { .. } => {
+                Some(("debug_posture_required", "posture_character_unavailable"))
+            }
+            _ => None,
+        };
+        if let Some((authority_code, character_code)) = stationary_debug_codes {
+            if debug_authority != LocalDebugAuthority::StationaryControl
+                || action.origin != PlanOrigin::Operator
+            {
+                return reject(
+                    authority_code,
+                    "requires the explicit local debug operator request",
+                    false,
+                );
+            }
+            if !debug_local_character_is_safe(snapshot, true) {
+                return reject(
+                    character_code,
+                    "requires a confirmed living, calm, stationary, grounded own character",
+                    true,
+                );
+            }
+        }
+        let debug_vendor = debug_authority == LocalDebugAuthority::Vendor
             && action.origin == PlanOrigin::Operator
             && matches!(
                 action.command,
@@ -306,6 +384,20 @@ impl ActionValidator {
             snapshot,
             &action.command,
             context.battleground_pvp_authorized,
+            match context
+                .named_grind_creature
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+            {
+                Some(creature)
+                    if action.origin == PlanOrigin::SystemPolicy
+                        && context.permissions.contains(PermissionSet::COMBAT) =>
+                {
+                    NamedGrindAuthority::Authorized(creature)
+                }
+                Some(_) => NamedGrindAuthority::Restricted,
+                None => NamedGrindAuthority::Inactive,
+            },
             &context.fresh_group_loot_rolls,
             &context.professions,
             if debug_vendor {
@@ -393,6 +485,7 @@ fn validate_command(
         snapshot,
         command,
         false,
+        NamedGrindAuthority::Inactive,
         &[],
         &Default::default(),
         VendorPurchaseSource::Maintenance,
@@ -403,6 +496,7 @@ fn validate_command_with_battleground(
     snapshot: &Snapshot,
     command: &GameplayCommand,
     battleground_pvp_authorized: bool,
+    named_grind: NamedGrindAuthority<'_>,
     fresh_group_loot_rolls: &[(EntityId, u32)],
     professions: &ProfessionTrainingSelection,
     vendor_purchase_source: VendorPurchaseSource,
@@ -433,7 +527,7 @@ fn validate_command_with_battleground(
         }
         _ => {}
     }
-    validate_spatial_command(snapshot, command, battleground_pvp_authorized)?;
+    validate_spatial_command(snapshot, command, battleground_pvp_authorized, named_grind)?;
     validate_battleground_command(snapshot, command)?;
     validate_group_loot_command(snapshot, command, fresh_group_loot_rolls)?;
     validate_quest_command(snapshot, command)?;
@@ -520,6 +614,7 @@ fn validate_spatial_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
     battleground_pvp_authorized: bool,
+    named_grind: NamedGrindAuthority<'_>,
 ) -> Result<(), ValidationOutcome> {
     if snapshot.state.transport.attached == Some(true)
         && matches!(
@@ -568,11 +663,16 @@ fn validate_spatial_command(
             ));
         }
         GameplayCommand::Attack(entity)
-            if !attack_authorized(snapshot, *entity, battleground_pvp_authorized) =>
+            if !attack_authorized(
+                snapshot,
+                *entity,
+                battleground_pvp_authorized,
+                named_grind.creature(),
+            ) =>
         {
             return Err(reject(
                 "combat_authority",
-                "target is not an authoritative hostile, active quest target, or engaged survival attacker",
+                "target is not an authoritative hostile, active quest target, engaged survival attacker, or eligible named grind target",
                 false,
             ));
         }
@@ -606,7 +706,12 @@ fn validate_spatial_command(
                     true,
                 ));
             }
-            if !attack_authorized(snapshot, *target, battleground_pvp_authorized) {
+            if !attack_authorized(
+                snapshot,
+                *target,
+                battleground_pvp_authorized,
+                named_grind.creature(),
+            ) {
                 return Err(reject(
                     "combat_authority",
                     "target is not authorized for pet attack",
@@ -696,10 +801,12 @@ fn validate_spatial_command(
                 "spell target is not authoritative",
             )?;
             if let Some(target) = target {
-                validate_hostile_player_spell_target(
+                validate_combat_spell_target(
                     snapshot,
+                    *spell,
                     *target,
                     battleground_pvp_authorized,
+                    named_grind,
                 )?;
             }
         }
@@ -1722,6 +1829,7 @@ fn attack_authorized(
     snapshot: &Snapshot,
     target: EntityId,
     battleground_pvp_authorized: bool,
+    named_grind_creature: Option<&str>,
 ) -> bool {
     snapshot
         .state
@@ -1739,7 +1847,14 @@ fn attack_authorized(
                             wow_policy::battleground::is_wotlk_battleground_map(position.map)
                         }));
             }
-            entity.hostile || active_quest_authorizes_attack(snapshot, entity.entry) || engaged
+            entity.hostile
+                || active_quest_authorizes_attack(snapshot, entity.entry)
+                || engaged
+                || named_grind_creature.is_some_and(|creature| {
+                    wow_policy::missions::grind::named_neutral_grind_target_is_eligible(
+                        snapshot, creature, target,
+                    )
+                })
         })
 }
 
@@ -1756,11 +1871,49 @@ fn validate_hostile_player_spell_target(
         .is_some_and(|entity| {
             entity.kind == wow_state::entities::EntityKind::Player && entity.hostile
         })
-        && !attack_authorized(snapshot, target, battleground_pvp_authorized)
+        && !attack_authorized(snapshot, target, battleground_pvp_authorized, None)
     {
         return Err(reject(
             "combat_authority",
             "hostile player spell target is not authorized for battleground combat",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Keep the existing hostile-player guard, and give known damaging spells the
+/// same ordinary NPC target authority as melee and pet attacks during an explicit
+/// named Grind mission. Non-Grind, beneficial, unclassified and vehicle casts
+/// retain their existing spell validation.
+fn validate_combat_spell_target(
+    snapshot: &Snapshot,
+    spell: u32,
+    target: EntityId,
+    battleground_pvp_authorized: bool,
+    named_grind: NamedGrindAuthority<'_>,
+) -> Result<(), ValidationOutcome> {
+    validate_hostile_player_spell_target(snapshot, target, battleground_pvp_authorized)?;
+    if named_grind.active()
+        && (spell == 5019
+            || wow_policy::combat::spells::metadata(spell)
+                .is_some_and(|metadata| metadata.attack_spell))
+        && snapshot
+            .state
+            .entities
+            .0
+            .get(&target)
+            .is_some_and(|entity| entity.kind == wow_state::entities::EntityKind::Unit)
+        && !attack_authorized(
+            snapshot,
+            target,
+            battleground_pvp_authorized,
+            named_grind.creature(),
+        )
+    {
+        return Err(reject(
+            "combat_authority",
+            "damaging spell target is not authorized for combat",
             false,
         ));
     }
@@ -1824,7 +1977,9 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::TurnInQuest { .. }
         | GameplayCommand::RequestQuestReward { .. }
         | GameplayCommand::ChooseQuestReward { .. } => PermissionSet::QUEST,
-        GameplayCommand::QueryItem { .. } => PermissionSet::empty(),
+        GameplayCommand::QueryItem { .. }
+        | GameplayCommand::Emote { .. }
+        | GameplayCommand::Posture { .. } => PermissionSet::empty(),
         GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. } => {
             PermissionSet::MOVE | PermissionSet::MAINTENANCE
         }
@@ -1856,6 +2011,67 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::UseItem { .. }
         | GameplayCommand::UseItemInstance { .. } => PermissionSet::empty(),
     }
+}
+
+/// The debug action has no target or arbitrary text. It still requires
+/// positive character/session evidence and the shared travel safety flags,
+/// rather than treating unobserved combat/mount/transport state as safe.
+pub(crate) fn debug_local_character_is_safe(snapshot: &Snapshot, require_stationary: bool) -> bool {
+    use wow_policy::travel::{SurfaceSafety, surface_safety};
+    let state = &snapshot.state;
+    let Some(character) = state
+        .session
+        .character_guid
+        .filter(|id| *id != 0)
+        .map(EntityId)
+    else {
+        return false;
+    };
+    let Some(player) = state.entities.0.get(&character) else {
+        return false;
+    };
+    let Some(position) = state
+        .position
+        .player
+        .filter(|position| position.point.is_finite() && position.orientation.is_finite())
+    else {
+        return false;
+    };
+    state.session.in_world
+        && !state.session.awaiting_world_entry
+        && state
+            .session
+            .world_entry_revision
+            .is_some_and(|entry| entry <= snapshot.revision)
+        && player.id == character
+        && player.kind == wow_state::entities::EntityKind::Player
+        && player
+            .position
+            .is_some_and(|observed| observed.map == position.map && observed.point.is_finite())
+        && player
+            .health
+            .is_some_and(|(health, maximum)| health > 0 && maximum >= health)
+        && player.in_combat() == Some(false)
+        && player.mounted() == Some(false)
+        && !state
+            .auras
+            .has_any(character, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        && (!require_stationary || !state.position.moving)
+        && state.control.mover.is_none()
+        && state.transport.attached == Some(false)
+        && !state.taxi.blocks_commands()
+        && surface_safety(Some(state.position.flags), None) != SurfaceSafety::Unsafe
+        && player
+            .movement_flags
+            .is_some_and(|flags| surface_safety(Some(flags), None) != SurfaceSafety::Unsafe)
+        && !state.active_casts.contains_key(&character)
+        && wow_policy::combat::engagement::attackers(snapshot).is_empty()
+        && wow_policy::risk::ground_effects::observed_hostile_ground_effects_from_state(
+            state,
+            Millis::wall_clock_now().0,
+        )
+        .position_risk(position)
+            != wow_policy::risk::ground_effects::GroundEffectRisk::Intersects
 }
 
 pub(crate) fn talent_spend_is_idle(
@@ -2101,14 +2317,24 @@ mod tests {
         s.position.flags = 0x2000;
         let step = wow_domain::GameplayCommand::MoveTo(wow_domain::Vec3::new(1., 2., 3.));
         assert!(
-            super::validate_spatial_command(&wow_state::Snapshot::from_state(&s), &step, false)
-                .is_err()
+            super::validate_spatial_command(
+                &wow_state::Snapshot::from_state(&s),
+                &step,
+                false,
+                NamedGrindAuthority::Inactive
+            )
+            .is_err()
         );
         s.control.mover = Some(wow_domain::EntityId(10));
         s.control.movement_flags = 0x0200_0000 | 0x2000;
         assert!(
-            super::validate_spatial_command(&wow_state::Snapshot::from_state(&s), &step, false)
-                .is_ok()
+            super::validate_spatial_command(
+                &wow_state::Snapshot::from_state(&s),
+                &step,
+                false,
+                NamedGrindAuthority::Inactive
+            )
+            .is_ok()
         );
     }
 
@@ -2142,6 +2368,237 @@ mod tests {
         Snapshot::from_state(&in_world_state())
     }
 
+    fn emote_validation_state() -> AuthoritativeState {
+        let mut state = in_world_state();
+        let player = EntityId(1);
+        let position = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        state.session.character_guid = Some(player.0);
+        state.session.world_entry_revision = Some(state.revision);
+        state.position.player = Some(position);
+        state.transport.attached = Some(false);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(position),
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                movement_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    fn emote_validation_context() -> ValidationContext {
+        ValidationContext {
+            current: base_stamp(),
+            stage: ActivationStage::Act,
+            permissions: PermissionSet::empty(),
+            bank_keep_item_ids: Vec::new(),
+            authorized_talent_tree: None,
+            auto_professions_enabled: false,
+            professions: Default::default(),
+            battleground_pvp_authorized: false,
+            named_grind_creature: None,
+            fresh_group_loot_rolls: Vec::new(),
+        }
+    }
+
+    fn emote_proposal(origin: PlanOrigin) -> ProposedAction {
+        ProposedAction {
+            id: ActionId(1),
+            task: TaskId(1),
+            origin,
+            stamp: base_stamp(),
+            command: GameplayCommand::Emote {
+                emote: DebugEmote::Wave,
+            },
+        }
+    }
+
+    #[test]
+    fn emotes_need_explicit_local_debug_authority_and_fresh_movement_stamp() {
+        let snapshot = Snapshot::from_state(&emote_validation_state());
+        let operator = emote_proposal(PlanOrigin::Operator);
+        assert!(
+            matches!(ActionValidator::validate(&snapshot, emote_validation_context(), operator.clone()),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "debug_emote_required")
+        );
+        assert!(matches!(
+            ActionValidator::validate_debug_stationary_control(
+                &snapshot,
+                emote_validation_context(),
+                operator.clone()
+            ),
+            ValidationOutcome::Sendable(_)
+        ));
+        for origin in [
+            PlanOrigin::Llm,
+            PlanOrigin::SystemPolicy,
+            PlanOrigin::Recovery,
+            PlanOrigin::Dialogue,
+        ] {
+            assert!(
+                matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), emote_proposal(origin)),
+                ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "origin_forbidden")
+            );
+        }
+        let mut stale = operator.clone();
+        stale.stamp.movement = MovementEpoch(5);
+        assert!(
+            matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), stale),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "stale_movement")
+        );
+        let mut stage = emote_validation_context();
+        stage.stage = ActivationStage::Move;
+        assert!(
+            matches!(ActionValidator::validate_debug_stationary_control(&snapshot, stage, operator),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "activation_stage")
+        );
+    }
+
+    #[test]
+    fn debug_emote_rejects_unknown_or_unsafe_current_character_evidence() {
+        let safe = emote_validation_state();
+        let mut probes: Vec<AuthoritativeState> = Vec::new();
+        for attached in [None, Some(true)] {
+            let mut state = safe.clone();
+            state.transport.attached = attached;
+            probes.push(state);
+        }
+        for flag in [0x0000_1000, 0x0020_0000, 0x0200_0000] {
+            let mut state = safe.clone();
+            state.position.flags = flag;
+            probes.push(state);
+        }
+        let mut moving = safe.clone();
+        moving.position.moving = true;
+        probes.push(moving);
+        let mut controlled = safe.clone();
+        controlled.control.mover = Some(EntityId(6));
+        probes.push(controlled);
+        let mut stale_world = safe.clone();
+        stale_world.session.world_entry_revision = None;
+        probes.push(stale_world);
+        let mut wrong_kind = safe.clone();
+        wrong_kind.entities.0.get_mut(&EntityId(1)).unwrap().kind = EntityKind::Unit;
+        probes.push(wrong_kind);
+        let mut dead = safe.clone();
+        dead.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((0, 100));
+        probes.push(dead);
+        let mut combat = safe.clone();
+        combat.entities.0.get_mut(&EntityId(1)).unwrap().unit_flags = Some(0x0008_0000);
+        probes.push(combat);
+        let mut mounted = safe.clone();
+        mounted
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .mount_display_id = Some(7);
+        probes.push(mounted);
+        let mut unknown_mount = safe.clone();
+        unknown_mount
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .mount_display_id = None;
+        probes.push(unknown_mount);
+        let mut cast = safe.clone();
+        cast.active_casts.insert(
+            EntityId(1),
+            wow_state::ActiveCastState {
+                spell: 7,
+                started_at_ms: 1,
+                ends_at_ms: u64::MAX,
+            },
+        );
+        probes.push(cast);
+        let mut direct_attacker = safe.clone();
+        direct_attacker.entities.0.insert(
+            EntityId(2),
+            EntityState {
+                id: EntityId(2),
+                kind: EntityKind::Unit,
+                hostile: true,
+                target: Some(EntityId(1)),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        probes.push(direct_attacker);
+        for state in probes {
+            let snapshot = Snapshot::from_state(&state);
+            assert!(
+                matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), emote_proposal(PlanOrigin::Operator)),
+                ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "emote_character_unavailable")
+            );
+        }
+        let mut taxi = safe;
+        taxi.taxi.in_flight = true;
+        assert!(
+            matches!(ActionValidator::validate_debug_stationary_control(&Snapshot::from_state(&taxi), emote_validation_context(), emote_proposal(PlanOrigin::Operator)),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "taxi_in_transit")
+        );
+    }
+
+    #[test]
+    fn debug_emote_rejects_confirmed_hostile_ground_exposure_without_direct_attacker() {
+        let mut state = emote_validation_state();
+        let position = state.position.player.unwrap();
+        let caster = EntityId(2);
+        state.entities.0.insert(
+            caster,
+            EntityState {
+                id: caster,
+                kind: EntityKind::Unit,
+                hostile: true,
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(3),
+            EntityState {
+                id: EntityId(3),
+                position: Some(position),
+                ground_effect: Some(Box::new(
+                    wow_state::ground_effects::GroundEffectObservation {
+                        caster,
+                        spell_id: 5740,
+                        position,
+                        radius_yards: 5.,
+                        server_cast_time_ms: None,
+                        observed_at_ms: Millis::wall_clock_now().0,
+                        expires_at_ms: None,
+                    },
+                )),
+                ..Default::default()
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        assert!(wow_policy::combat::engagement::attackers(&snapshot).is_empty());
+        assert!(
+            matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), emote_proposal(PlanOrigin::Operator)),
+            ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "emote_character_unavailable")
+        );
+        state.entities.0.remove(&caster);
+        assert!(matches!(
+            ActionValidator::validate_debug_stationary_control(
+                &Snapshot::from_state(&state),
+                emote_validation_context(),
+                emote_proposal(PlanOrigin::Operator)
+            ),
+            ValidationOutcome::Sendable(_)
+        ));
+    }
+
     #[test]
     fn transport_passenger_rejects_ordinary_motion_even_without_a_route() {
         let mut state = in_world_state();
@@ -2152,7 +2609,7 @@ mod tests {
             GameplayCommand::StopMovement,
         ] {
             assert!(
-                matches!(validate_spatial_command(&Snapshot::from_state(&state), &command, false),
+                matches!(validate_spatial_command(&Snapshot::from_state(&state), &command, false, NamedGrindAuthority::Inactive),
                 Err(ValidationOutcome::Rejected(ActionFailure { code, .. })) if code == "transport_passenger")
             );
         }
@@ -2351,6 +2808,7 @@ mod tests {
                     auto_professions_enabled: false,
                     professions: ProfessionTrainingSelection::default(),
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: vec![],
                 },
                 ProposedAction {
@@ -2500,6 +2958,7 @@ mod tests {
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: Vec::new(),
                 },
                 ProposedAction {
@@ -2652,6 +3111,190 @@ mod tests {
         );
     }
 
+    fn named_grind_validation_state() -> AuthoritativeState {
+        use wow_state::entities::FactionReaction;
+        let mut state = emote_validation_state();
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.level = Some(5);
+        player.power_type = Some(1);
+        state.entities.0.insert(
+            EntityId(44),
+            EntityState {
+                id: EntityId(44),
+                entry: 113,
+                name: Some("Stonetusk Boar".into()),
+                kind: EntityKind::Unit,
+                faction_reaction: FactionReaction::Neutral,
+                unit_flags: Some(0),
+                npc_flags: Some(0),
+                level: Some(5),
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    map: 1,
+                    point: Vec3::new(2.0, 0.0, 0.0),
+                    orientation: 0.0,
+                }),
+                ..Default::default()
+            },
+        );
+        state.capabilities.spells.insert(116);
+        state
+    }
+
+    fn validate_named_grind_command(
+        state: &AuthoritativeState,
+        creature: Option<&str>,
+        origin: PlanOrigin,
+        command: GameplayCommand,
+    ) -> ValidationOutcome {
+        let mut context = emote_validation_context();
+        context.permissions = PermissionSet::COMBAT;
+        context.named_grind_creature = creature.map(str::to_owned);
+        ActionValidator::validate(
+            &Snapshot::from_state(state),
+            context,
+            ProposedAction {
+                id: ActionId(1),
+                task: TaskId(1),
+                origin,
+                stamp: base_stamp(),
+                command,
+            },
+        )
+    }
+
+    #[test]
+    fn named_grind_neutral_attack_and_damage_require_current_exact_mission() {
+        let state = named_grind_validation_state();
+        for command in [
+            GameplayCommand::Attack(EntityId(44)),
+            GameplayCommand::Cast {
+                spell: 116,
+                target: Some(EntityId(44)),
+            },
+        ] {
+            let validate = |creature, origin| {
+                validate_named_grind_command(&state, creature, origin, command.clone())
+            };
+            assert!(matches!(
+                validate(Some(" stonetusk boar "), PlanOrigin::SystemPolicy),
+                ValidationOutcome::Sendable(_)
+            ));
+            for creature in [Some("Boar"), Some("Young Wolf")] {
+                assert!(
+                    matches!(validate(creature, PlanOrigin::SystemPolicy), ValidationOutcome::Rejected(failure) if failure.code == "combat_authority")
+                );
+            }
+            assert!(
+                matches!(validate(Some("Stonetusk Boar"), PlanOrigin::Operator), ValidationOutcome::Rejected(failure) if failure.code == "combat_authority")
+            );
+            for creature in [None, Some("")] {
+                let outcome = validate(creature, PlanOrigin::SystemPolicy);
+                if matches!(command, GameplayCommand::Attack(_)) {
+                    assert!(
+                        matches!(outcome, ValidationOutcome::Rejected(failure) if failure.code == "combat_authority")
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, ValidationOutcome::Sendable(_)),
+                        "legacy non-Grind cast validation is unchanged"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_grind_revalidates_neutral_evidence_and_ordinary_defense() {
+        use wow_state::entities::FactionReaction;
+        let base = named_grind_validation_state();
+        let validates = |state: &AuthoritativeState| {
+            attack_authorized(
+                &Snapshot::from_state(state),
+                EntityId(44),
+                false,
+                Some("Stonetusk Boar"),
+            )
+        };
+        for (reaction, flags, level, health) in [
+            (FactionReaction::Unknown, Some(0), Some(5), Some((100, 100))),
+            (
+                FactionReaction::Friendly,
+                Some(0),
+                Some(5),
+                Some((100, 100)),
+            ),
+            (FactionReaction::Neutral, Some(2), Some(5), Some((100, 100))),
+            (FactionReaction::Neutral, None, Some(5), Some((100, 100))),
+            (FactionReaction::Neutral, Some(0), Some(4), Some((100, 100))),
+            (FactionReaction::Neutral, Some(0), Some(5), None),
+        ] {
+            let mut state = base.clone();
+            let target = state.entities.0.get_mut(&EntityId(44)).unwrap();
+            target.faction_reaction = reaction;
+            target.unit_flags = flags;
+            target.level = level;
+            target.health = health;
+            assert!(!validates(&state));
+        }
+        let mut state = base.clone();
+        state.entities.0.remove(&EntityId(44));
+        assert!(!validates(&state));
+        let mut state = base.clone();
+        state
+            .entities
+            .0
+            .get_mut(&EntityId(44))
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .map = 2;
+        assert!(!validates(&state));
+        let mut state = base;
+        let target = state.entities.0.get_mut(&EntityId(44)).unwrap();
+        target.target = Some(EntityId(1));
+        target.unit_flags = Some(0x0008_0000);
+        target.level = Some(1);
+        assert!(attack_authorized(
+            &Snapshot::from_state(&state),
+            EntityId(44),
+            false,
+            None
+        ));
+        state.entities.0.get_mut(&EntityId(44)).unwrap().hostile = true;
+        assert!(attack_authorized(
+            &Snapshot::from_state(&state),
+            EntityId(44),
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn named_grind_does_not_bypass_mission_permission_or_stale_stamp() {
+        let state = named_grind_validation_state();
+        let mut context = emote_validation_context();
+        context.named_grind_creature = Some("Stonetusk Boar".into());
+        let mut action = ProposedAction {
+            id: ActionId(1),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: base_stamp(),
+            command: GameplayCommand::Attack(EntityId(44)),
+        };
+        assert!(
+            matches!(ActionValidator::validate(&Snapshot::from_state(&state), context, action.clone()), ValidationOutcome::Rejected(failure) if failure.code == "permission_denied")
+        );
+        let mut context = emote_validation_context();
+        context.named_grind_creature = Some("Stonetusk Boar".into());
+        context.permissions = PermissionSet::COMBAT;
+        action.stamp.mission = MissionRevision(1);
+        assert!(
+            matches!(ActionValidator::validate(&Snapshot::from_state(&state), context, action), ValidationOutcome::Rejected(failure) if failure.code == "stale_mission")
+        );
+    }
+
     #[test]
     fn proactive_player_attacks_require_authorized_battleground_context() {
         let mut state = in_world_state();
@@ -2690,6 +3333,7 @@ mod tests {
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized,
+            named_grind_creature: None,
             fresh_group_loot_rolls: Vec::new(),
             permissions: PermissionSet::COMBAT,
         };
@@ -2755,6 +3399,7 @@ mod tests {
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized: false,
+            named_grind_creature: None,
             fresh_group_loot_rolls,
             permissions: PermissionSet::GROUP,
         };
@@ -2923,6 +3568,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
             },
@@ -2957,6 +3603,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
             },
@@ -2989,6 +3636,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
             },
@@ -3194,6 +3842,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
             },
             action,
@@ -3230,6 +3879,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ECONOMY,
             },
@@ -3250,6 +3900,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ECONOMY | PermissionSet::ASSET_TRANSFER,
             },
@@ -3409,6 +4060,7 @@ mod tests {
                 auto_professions_enabled: false,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
             },
             action,
@@ -3461,6 +4113,7 @@ mod tests {
                     auto_professions_enabled: true,
                     professions,
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: Vec::new(),
                 },
                 ProposedAction {
@@ -3545,6 +4198,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::MAINTENANCE,
             },
@@ -3585,6 +4239,7 @@ mod tests {
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: Vec::new(),
                     permissions: PermissionSet::ALL,
                 },
@@ -3639,6 +4294,7 @@ mod tests {
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: Vec::new(),
                     permissions,
                 },
@@ -3926,6 +4582,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::empty(),
             },
@@ -3999,6 +4656,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 battleground_pvp_authorized: false,
+                named_grind_creature: None,
                 fresh_group_loot_rolls: Vec::new(),
                 permissions: PermissionSet::ALL,
             },
@@ -4043,6 +4701,7 @@ mod tests {
             auto_professions_enabled: true,
             professions: Default::default(),
             battleground_pvp_authorized: false,
+            named_grind_creature: None,
             fresh_group_loot_rolls: Vec::new(),
             permissions: PermissionSet::MOVE,
         };
@@ -4057,6 +4716,7 @@ mod tests {
                     auto_professions_enabled: true,
                     professions: Default::default(),
                     battleground_pvp_authorized: false,
+                    named_grind_creature: None,
                     fresh_group_loot_rolls: Vec::new(),
                     permissions: PermissionSet::MOVE,
                 },

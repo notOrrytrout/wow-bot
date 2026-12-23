@@ -1,5 +1,9 @@
 mod gift_trade;
+mod ground_effect_route;
+mod group_follow;
 mod local_vision;
+#[cfg(test)]
+mod named_grind_regression;
 mod progress_watchdog;
 mod route_turn;
 mod scheduler_timing;
@@ -11,6 +15,7 @@ mod transport_travel;
 mod vision_travel;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
+use group_follow::{GroupFollowKey, GroupFollowRetry};
 use progress_watchdog::{
     Activity as ProgressActivity, Outcome as ProgressOutcome, ProgressWatchdog,
 };
@@ -100,6 +105,7 @@ struct PendingMovement {
     vision_repair_attempted: bool,
     vision_blocked_since: Option<Instant>,
     vision_via: Option<vision_travel::VisionVia>,
+    ground_effect_retry_at: Option<Instant>,
     quest_starter_hint: Option<wow_policy::questing::static_hints::QuestStartLocation>,
     operation_budget: Duration,
     purpose: MovementPurpose,
@@ -140,19 +146,11 @@ fn quest_item_gameobject_open_command(target: EntityId) -> GameplayCommand {
     }
 }
 
-fn group_follow_stop_distance(intent: &MissionIntent) -> f32 {
-    let role = match intent {
-        MissionIntent::Party { role } | MissionIntent::Raid { role } => *role,
-        _ => GroupRole::Auto,
-    };
-    wow_policy::group::follow::role_stop_distance(role)
-}
-
 fn repair_detour_should_continue(
     condition: wow_state::inventory::EquipmentCondition,
     group: wow_state::group::GroupLifecycle,
 ) -> bool {
-    group != wow_state::group::GroupLifecycle::Active
+    group == wow_state::group::GroupLifecycle::Solo
         && wow_policy::maintenance::equipment_needs_repair(condition)
 }
 
@@ -370,6 +368,7 @@ struct PendingTravelPreparation {
 enum MovementPurpose {
     SearchArea,
     BattlegroundEscort(EntityId),
+    GroupFollow(GroupFollowKey),
     LocalExploration,
     EmptyQuestField(EntityId),
     EmptyQuestHub,
@@ -825,6 +824,7 @@ pub struct LaneEngine {
     mission_character: Option<u64>,
     debug_receipts: Option<mpsc::Sender<wow_control_proto::DebugReceiptUpdate>>,
     pending_debug: Option<PendingDebugAction>,
+    debug_hold: Option<debug_action::DebugHold>,
     craft: crafting::CraftFlow,
     profession_materials: profession_materials::MaterialFlow,
     debug_vendor_quote: Option<(EntityId, Instant)>,
@@ -893,6 +893,7 @@ pub struct LaneEngine {
     last_maintenance_status: Option<String>,
     post_combat_loot: VecDeque<loot_lifecycle::QueuedCorpse>,
     last_battleground_escort: Option<(EntityId, WorldPosition)>,
+    group_follow_retry: Option<GroupFollowRetry>,
     battleground_status_retry_after: Option<Instant>,
     battleground_status_requested_at: Option<Instant>,
     battleground_queue_retry_after: Option<Instant>,
@@ -1003,6 +1004,7 @@ impl LaneEngine {
             mission_character: None,
             debug_receipts: None,
             pending_debug: None,
+            debug_hold: None,
             craft: Default::default(),
             profession_materials: Default::default(),
             debug_vendor_quote: None,
@@ -1071,6 +1073,7 @@ impl LaneEngine {
             last_maintenance_status: None,
             post_combat_loot: VecDeque::new(),
             last_battleground_escort: None,
+            group_follow_retry: None,
             battleground_status_retry_after: None,
             battleground_status_requested_at: None,
             battleground_queue_retry_after: None,
@@ -1426,7 +1429,7 @@ impl LaneEngine {
             "position_evidence":{"source":state.position.player.map(|_| "reduced_player_state"),"age_ms":null,"age_unavailable_reason":"no_position_observation_timestamp"},
             "moving":state.position.moving,"speed_yards_per_second":state.position.run_speed_yards_per_second,
             "mission":{"id":self.state.mission.id,"kind":self.mission_kind(),"revision":self.state.mission_revision},
-            "decision":{"last_dispatch":format!("{:?}",self.last_dispatch),"last_wait_recorded":self.last_wait_reason.is_some()},
+            "decision":{"last_dispatch":format!("{:?}",self.last_dispatch),"last_wait_recorded":self.last_wait_reason.is_some(),"wait_category":self.last_wait_reason.as_deref().map(wait_category),"debug_hold_remaining_ms":self.debug_hold_remaining_ms(now)},
             "navigation":{"route":controller.and_then(|c|c.route_snapshot()),"geometry":controller.and_then(|c|c.geometry_snapshot()),"local_vision":self.local_vision_snapshot(),
                 "movement":self.pending_movement.as_ref().map(|m|json!({"id":m.runtime.id.0,"purpose":format!("{:?}",m.purpose),"destination":m.destination,"failures":m.route_failures,"acceptable_range":m.acceptable_range,
                     "position_evidence":{"source":m.progress_source,"revision":m.progress_revision.map(StateRevision::get),
@@ -1927,14 +1930,9 @@ impl LaneEngine {
                         self.maintenance_retry_after
                             .insert((*spell, *target), retry);
                         if matches!(*reason, 47 | 97 | 128)
-                            && matches!(
-                                self.state.mission.intent,
-                                MissionIntent::Party {
-                                    role: GroupRole::Healer
-                                } | MissionIntent::Raid {
-                                    role: GroupRole::Healer
-                                }
-                            )
+                            && self.effective_mission_group_role(&Snapshot::from_state(
+                                &self.state.authoritative,
+                            )) == Some(GroupRole::Healer)
                         {
                             let state = &self.state.authoritative;
                             if let Some(positions) = state.position.player.zip(
@@ -2340,6 +2338,8 @@ impl LaneEngine {
                 };
                 let delta = reduce(&mut self.state.authoritative, o);
                 if let Some(position) = world_pose {
+                    self.clear_environmental_escape();
+                    self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
                     if let Some(position) = position
@@ -2722,6 +2722,8 @@ impl LaneEngine {
                 if self.state.pause != p {
                     self.state.pause = p;
                     if !self.state.runnable() {
+                        self.clear_environmental_escape();
+                        self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
                     }
                     self.diagnostic(
@@ -2736,6 +2738,8 @@ impl LaneEngine {
                 self.state.pause.apply_update(set, clear);
                 if self.state.pause != previous {
                     if !self.state.runnable() {
+                        self.clear_environmental_escape();
+                        self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
                     }
                     self.diagnostic(
@@ -2753,6 +2757,10 @@ impl LaneEngine {
                     let previous = self.state.activation;
                     self.state.activation = stage;
                     self.state.permission_revision = self.state.permission_revision.next();
+                    if stage != ActivationStage::Act {
+                        self.clear_environmental_escape();
+                        self.clear_debug_hold();
+                    }
                     self.diagnostic(
                         DiagnosticStream::Transition,
                         "activation_stage_changed",
@@ -2782,6 +2790,8 @@ impl LaneEngine {
                     || self.state.movement_epoch != movement
                     || !bot_allowed
                 {
+                    self.clear_environmental_escape();
+                    self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
                 }
@@ -2840,6 +2850,8 @@ impl LaneEngine {
             }
             LaneMessage::MovementFence(epoch) => {
                 if self.state.movement_epoch != epoch {
+                    self.clear_environmental_escape();
+                    self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
                     self.suspended_transport = None;
@@ -2912,15 +2924,7 @@ impl LaneEngine {
         {
             return None;
         }
-        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
-        unit.name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .or_else(|| catalog.creature_name(unit.entry))
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
+        wow_policy::missions::grind::observed_grind_creature_name(unit).map(str::to_owned)
     }
 
     fn install_mission(&mut self, mut m: Mission) {
@@ -2956,6 +2960,8 @@ impl LaneEngine {
             self.post_combat_loot.clear();
         }
         self.state.mission_revision = self.state.mission_revision.next();
+        self.clear_environmental_escape();
+        self.clear_debug_hold();
         self.local_vision.clear();
         self.suspended_transport = None;
         self.group_pull_delay = None;
@@ -3120,6 +3126,7 @@ impl LaneEngine {
             self.last_logged_player_life_status = Some(life_status);
         }
         if life_status.requires_recovery() {
+            self.clear_debug_hold();
             self.cancel_owned_gift_trade().await;
             self.debug_vendor_quote = None;
             self.finish_debug_action("cancelled", "death_recovery");
@@ -3135,6 +3142,12 @@ impl LaneEngine {
         }
         self.corpse_reclaim_attempts = 0;
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        // A confirmed hostile area can require recovery without an attacker.
+        // It precedes all voluntary work and debug/recovery waits.
+        if let Some(running) = self.tick_environmental_safety(&snapshot).await {
+            self.clear_debug_hold();
+            return running;
+        }
         let trade_urgent = life_status != PlayerLifeStatus::Alive
             || self.authoritative_player_id().and_then(|player| {
                 snapshot
@@ -3223,6 +3236,7 @@ impl LaneEngine {
             return running;
         }
         if self.tick_safety(&snapshot).await {
+            self.clear_debug_hold();
             self.cancel_travel_recovery(Instant::now());
             self.finish_pending_facing("cancelled", "survival_took_control");
             return true;
@@ -3235,6 +3249,7 @@ impl LaneEngine {
             .find(|a| !self.observed_group_mission() || a.victim != "group")
             .map(|a| a.id)
         {
+            self.clear_debug_hold();
             if self
                 .pending_dismount
                 .as_ref()
@@ -3279,6 +3294,21 @@ impl LaneEngine {
             return false;
         }
         if self.pending_dismount.is_some() {
+            return true;
+        }
+        if self.debug_hold_active() {
+            if self.maintenance_eligible()
+                && let Some(running) = self.start_player_recovery(&snapshot, Instant::now()).await
+            {
+                return running;
+            }
+            if self.observed_group_mission()
+                && self.effective_mission_group_role(&snapshot) == Some(GroupRole::Healer)
+                && let Some(running) = self.tick_standalone_group_heal(&snapshot).await
+            {
+                return running;
+            }
+            self.waiting("debug hold active".into());
             return true;
         }
         if !trade_urgent && let Some(running) = self.tick_gift_trade().await {
@@ -4185,23 +4215,17 @@ impl LaneEngine {
             return self.tick_grind_own_level().await;
         }
         let snapshot = Snapshot::from_state(&self.state.authoritative);
-        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
         let now = Instant::now();
-        if let Some(target) =
-            wow_policy::missions::grind::select_named_grind_target_matching(&snapshot, |entity| {
+        if let Some(target) = wow_policy::missions::grind::select_named_grind_target_matching(
+            &snapshot,
+            creature,
+            |entity| {
                 !self
                     .combat_target_retry_after
                     .get(&entity.id)
                     .is_some_and(|until| *until > now)
-                    && entity
-                        .name
-                        .as_deref()
-                        .or_else(|| catalog.creature_name(entity.entry))
-                        .is_some_and(|name| {
-                            !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(creature)
-                        })
-            })
-        {
+            },
+        ) {
             return self
                 .propose_command(GameplayCommand::Attack(target), false)
                 .await;
@@ -4555,6 +4579,12 @@ impl LaneEngine {
             auto_professions_enabled: maintenance.auto_professions_enabled,
             professions: maintenance.professions.clone(),
             battleground_pvp_authorized: self.battleground_pvp_authorized(),
+            named_grind_creature: match &self.state.mission.intent {
+                MissionIntent::Grind { creature } if !creature.trim().is_empty() => {
+                    Some(creature.clone())
+                }
+                _ => None,
+            },
             fresh_group_loot_rolls: self.fresh_group_loot_rolls(Instant::now()),
             authorized_talent_tree: self.talent_flow.authorized_tree,
         }
@@ -4778,14 +4808,29 @@ impl LaneEngine {
 
     fn observed_group_mission(&self) -> bool {
         self.state.authoritative.group.roster_identity.is_some()
+            && self.state.authoritative.group.lifecycle == wow_state::group::GroupLifecycle::Active
             && matches!(
                 self.state.mission.intent,
                 MissionIntent::Party { .. } | MissionIntent::Raid { .. }
             )
     }
 
+    fn effective_mission_group_role(&self, snapshot: &Snapshot) -> Option<GroupRole> {
+        let configured = match self.state.mission.intent {
+            MissionIntent::Party { role } | MissionIntent::Raid { role } => role,
+            _ => return None,
+        };
+        wow_policy::group::roles::resolve_group_role(snapshot, configured)
+            .or((configured == GroupRole::Auto).then_some(GroupRole::Auto))
+    }
+
     async fn tick_group_encounter(&mut self) -> bool {
         let snapshot = Snapshot::from_state(&self.state.authoritative);
+        let Some(role) = self.effective_mission_group_role(&snapshot) else {
+            self.group_pull_delay = None;
+            self.waiting("group role is incompatible with observed capabilities".into());
+            return true;
+        };
         let player = self
             .state
             .authoritative
@@ -4793,9 +4838,10 @@ impl LaneEngine {
             .character_guid
             .map(EntityId);
         let has_observed_group_member =
-            wow_policy::group::state::online_members_except(&snapshot, player)
-                .next()
-                .is_some();
+            wow_policy::group::state::has_authoritative_roster(&snapshot)
+                && wow_policy::group::state::online_members_except(&snapshot, player)
+                    .next()
+                    .is_some();
         if !has_observed_group_member {
             self.group_pull_delay = None;
             self.waiting("group mission is waiting for an observed online group member".into());
@@ -4822,14 +4868,7 @@ impl LaneEngine {
         }
 
         if self.observed_group_mission()
-            && matches!(
-                self.state.mission.intent,
-                MissionIntent::Party {
-                    role: GroupRole::Healer
-                } | MissionIntent::Raid {
-                    role: GroupRole::Healer
-                }
-            )
+            && role == GroupRole::Healer
             && let Some(running) = self.tick_standalone_group_heal(&snapshot).await
         {
             return running;
@@ -4853,10 +4892,15 @@ impl LaneEngine {
             return true;
         }
 
-        let role = match &self.state.mission.intent {
-            MissionIntent::Party { role } | MissionIntent::Raid { role } => *role,
-            _ => GroupRole::Auto,
-        };
+        if role == GroupRole::Healer
+            && wow_policy::group::state::has_living_nearby_tank(&snapshot, 40.)
+        {
+            self.group_pull_delay = None;
+            self.waiting(
+                "healer is preserving resources for the observed living group tank".into(),
+            );
+            return true;
+        }
         let threat_delay_elapsed =
             self.group_pull_delay_elapsed(&snapshot, role, player, target, Instant::now());
         match wow_policy::group::encounter::pull_decision(
@@ -5047,55 +5091,6 @@ impl LaneEngine {
         };
         now.duration_since(started_at)
             >= Duration::from_millis(self.runtime_tuning.group.threat_delay_ms())
-    }
-
-    async fn tick_group_follow(&mut self, snapshot: &Snapshot, player: Option<EntityId>) -> bool {
-        let Some(player) = player else {
-            self.waiting("group follow is waiting for player GUID".into());
-            return true;
-        };
-        let Some(member) = wow_policy::group::follow::target_position(snapshot, player) else {
-            self.waiting("group follow is waiting for an observed online member position".into());
-            return true;
-        };
-        let Some(from) = self
-            .state
-            .authoritative
-            .control
-            .active_position(self.state.authoritative.position.player)
-        else {
-            self.waiting("group follow is waiting for authoritative player position".into());
-            return true;
-        };
-        let Some(destination) = wow_policy::group::follow::follow_destination(
-            from,
-            member,
-            group_follow_stop_distance(&self.state.mission.intent),
-        ) else {
-            return true;
-        };
-        let Some(controller) = self.movement_controller.as_ref() else {
-            self.waiting("group follow requires navigation controller".into());
-            return true;
-        };
-        let controlled_mover = self.state.authoritative.control.mover.is_some();
-        let flags = if controlled_mover {
-            self.state.authoritative.control.movement_flags
-        } else {
-            self.state.authoritative.position.flags
-        };
-        let mode = wow_navigation::LocomotionMode::from_server_flags(controlled_mover, flags);
-        match controller.next_step(from, destination, 1.0, mode) {
-            Ok(Some(step)) => {
-                self.propose_command(GameplayCommand::MoveTo(step.next), false)
-                    .await
-            }
-            Ok(None) => true,
-            Err(error) => {
-                self.waiting(format!("group follow navigation failed: {error:?}"));
-                true
-            }
-        }
     }
 
     async fn tick_survival(&mut self, target: EntityId) -> bool {
@@ -7121,6 +7116,7 @@ impl LaneEngine {
             vision_repair_attempted: false,
             vision_blocked_since: None,
             vision_via: None,
+            ground_effect_retry_at: None,
             quest_starter_hint: None,
             operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
@@ -7437,6 +7433,15 @@ impl LaneEngine {
             self.local_vision.clear();
             return true;
         }
+        if self.debug_hold_active()
+            && self
+                .pending_movement
+                .as_ref()
+                .is_some_and(|movement| !movement.purpose.recovery())
+        {
+            self.local_vision.clear();
+            return true;
+        }
         // A riding leg is not a ground quest approach. Do not apply ground-only
         // mission prerequisites to an attached/uncertain passenger, especially
         // during the fresh-world journal and object re-synchronization.
@@ -7467,6 +7472,9 @@ impl LaneEngine {
                     None,
                 )
                 .await;
+        }
+        if self.reconcile_group_follow_movement().await {
+            return true;
         }
         if self.pending_movement.as_ref().is_some_and(|movement| {
             movement.resume_origin != PlanOrigin::Recovery
@@ -7757,6 +7765,15 @@ impl LaneEngine {
                 .await;
         }
         let controlled_mover = mover.is_some();
+        let ground_risk = self.ground_route_risk(&movement, locomotion);
+        if ground_risk.requires_environmental_handoff(player) {
+            self.pending_movement = Some(movement);
+            let snapshot = Snapshot::from_state(&self.state.authoritative);
+            return self
+                .tick_environmental_safety(&snapshot)
+                .await
+                .unwrap_or(true);
+        }
         if movement.purpose == MovementPurpose::LocalExploration
             && locomotion != wow_navigation::LocomotionMode::Ground
         {
@@ -7780,6 +7797,7 @@ impl LaneEngine {
                 movement.purpose,
                 MovementPurpose::LocalExploration
                     | MovementPurpose::BattlegroundEscort(_)
+                    | MovementPurpose::GroupFollow(_)
                     | MovementPurpose::EmptyQuestField(_)
                     | MovementPurpose::EmptyQuestHub
                     | MovementPurpose::FrostmaneExploration
@@ -7841,6 +7859,14 @@ impl LaneEngine {
             return true;
         }
 
+        if movement
+            .ground_effect_retry_at
+            .is_some_and(|until| Instant::now() < until)
+        {
+            self.pending_movement = Some(movement);
+            return true;
+        }
+        movement.ground_effect_retry_at = None;
         let vision_route_state = if route_planning_for_movement {
             local_vision::VisionRouteState::Planning
         } else if movement_failure == Some(MovementFailure::Stalled) {
@@ -7930,7 +7956,9 @@ impl LaneEngine {
             }
             tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, remaining=distance, purpose=?movement.purpose, "owned movement work reached interaction envelope");
             let mounted = self.observed_mounted() == Some(true);
-            if mounted || !self.observed_travel_forms().is_empty() {
+            if !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+                && (mounted || !self.observed_travel_forms().is_empty())
+            {
                 self.begin_travel_cleanup();
             }
             if self.diagnostics.is_some() {
@@ -8032,6 +8060,14 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan))) => {
+                            if !ground_risk.allows_route(player, plan.points()) {
+                                return self
+                                    .defer_ground_effect_route(
+                                        movement,
+                                        "ground_effect_route_latest_rejected",
+                                    )
+                                    .await;
+                            }
                             if let Some(reason) = plan.integrity_issue() {
                                 controller.clear_route();
                                 self.reject_invalid_planned_route(&movement, reason).await;
@@ -8057,6 +8093,7 @@ impl LaneEngine {
                                     player.point,
                                     plan.points(),
                                     &self.safety.encounter.escape_danger,
+                                    ground_risk.escape_route_limit(),
                                 ))
                                 || (movement.purpose == MovementPurpose::TacticalReposition
                                     && !self
@@ -8126,6 +8163,7 @@ impl LaneEngine {
                                 self.local_vision.clear();
                                 let installation_us = install_start.elapsed().as_micros();
                                 if !field_move
+                                    && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
                                     && !movement.replanned_without_step
                                     && !movement.vision_repair_attempted
                                 {
@@ -8154,6 +8192,17 @@ impl LaneEngine {
                             }
                         }
                         Ok(Err(error)) => {
+                            if matches!(
+                                error,
+                                wow_navigation::NavigationError::ObservedGroundEffect
+                            ) {
+                                return self
+                                    .defer_ground_effect_route(
+                                        movement,
+                                        "ground_effect_route_rejected",
+                                    )
+                                    .await;
+                            }
                             if movement.turn_in_danger.is_some() {
                                 let reason = match error {
                                     wow_navigation::NavigationError::RetryExhausted => {
@@ -8342,6 +8391,7 @@ impl LaneEngine {
             let worker_token = cancellation.clone();
             let worker_controller = controller.clone();
             let purpose = movement.purpose;
+            let planning_ground_risk = ground_risk.clone();
             let combat_danger = purpose
                 .checks_combat_route_risk()
                 .then(|| self.safety.encounter.escape_danger.clone());
@@ -8388,17 +8438,21 @@ impl LaneEngine {
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
                 if let Some((attempt, danger)) = turn_in_alternate {
-                    return turn_in_route::plan_alternate(
+                    let plan = turn_in_route::plan_alternate(
                         &worker_controller,
                         route_start,
                         center,
                         &attempt,
                         &danger,
                         &|| worker_token.is_cancelled(),
-                    )
-                    .map(|plan| (center, plan));
+                    )?;
+                    if !planning_ground_risk.allows_route(route_start, plan.points()) {
+                        return Err(wow_navigation::NavigationError::ObservedGroundEffect);
+                    }
+                    return Ok((center, plan));
                 }
                 let mut last_error = None;
+                let mut ground_effect_blocked = false;
                 for (index, destination) in route_destinations.into_iter().enumerate() {
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
@@ -8459,6 +8513,10 @@ impl LaneEngine {
                     }
                     match result {
                         Ok(plan) => {
+                            if !planning_ground_risk.allows_route(route_start, plan.points()) {
+                                ground_effect_blocked = true;
+                                continue;
+                            }
                             if let Some(danger) = &combat_danger {
                                 let points = plan.points();
                                 if !combat_movement_route_is_safe(
@@ -8466,6 +8524,7 @@ impl LaneEngine {
                                     route_start.point,
                                     points,
                                     danger,
+                                    planning_ground_risk.escape_route_limit(),
                                 ) {
                                     if let Some(logger) = &diagnostics {
                                         logger.record(
@@ -8491,6 +8550,9 @@ impl LaneEngine {
                     if worker_token.is_cancelled() {
                         return Err(wow_navigation::NavigationError::RoutePlanningCancelled);
                     }
+                }
+                if ground_effect_blocked {
+                    return Err(wow_navigation::NavigationError::ObservedGroundEffect);
                 }
                 if combat_danger.is_some() {
                     return Err(wow_navigation::NavigationError::RetryExhausted);
@@ -8540,6 +8602,11 @@ impl LaneEngine {
         let next = match step_result {
             Ok(Some(step)) => {
                 movement.vision_blocked_since = None;
+                if !ground_risk.allows_step(player, step.next) {
+                    return self
+                        .defer_ground_effect_route(movement, "ground_effect_step_rejected")
+                        .await;
+                }
                 if let Some(remembered) = movement.turn_in_danger.as_ref()
                     && !turn_in_route::route_is_clear(
                         player.point,
@@ -8557,6 +8624,7 @@ impl LaneEngine {
                         player.point,
                         &[step.next],
                         &self.safety.encounter.escape_danger,
+                        ground_risk.escape_route_limit(),
                     ))
                     || (movement.purpose == MovementPurpose::TacticalReposition
                         && !self.tactical_cast_envelope_contains(player.map, &[step.next]))
@@ -8881,6 +8949,8 @@ impl LaneEngine {
         self.watch_route_progress(movement, ProgressOutcome::Unconfirmed);
         if movement.purpose == MovementPurpose::SearchArea {
             self.record_failed_search_destination(movement);
+        } else if let MovementPurpose::GroupFollow(key) = movement.purpose {
+            self.record_failed_group_follow(key);
         } else if movement.purpose == MovementPurpose::EmptyQuestHub {
             self.finish_empty_quest_hub(movement.destination);
         } else if movement.purpose == MovementPurpose::Escape {
@@ -12543,10 +12613,17 @@ impl LaneEngine {
         pending: PendingQuestAction,
     ) -> bool {
         if let PendingQuestAction::Combat { target, .. } = &pending
-            && let MissionIntent::Party { role } | MissionIntent::Raid { role } =
-                self.state.mission.intent
+            && matches!(
+                self.state.mission.intent,
+                MissionIntent::Party { .. } | MissionIntent::Raid { .. }
+            )
         {
             let snapshot = Snapshot::from_state(&self.state.authoritative);
+            let Some(role) = self.effective_mission_group_role(&snapshot) else {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting("group role is incompatible with observed capabilities".into());
+                return true;
+            };
             if !wow_policy::group::encounter::observed_group_enemy(&snapshot, *target) {
                 self.last_dispatch = DispatchOutcome::Rejected;
                 self.waiting(
@@ -12557,6 +12634,16 @@ impl LaneEngine {
             let damage = matches!(command, GameplayCommand::Attack(_))
                 || matches!(command, GameplayCommand::Cast { spell, .. }
                     if wow_policy::combat::spells::metadata(spell).is_some_and(|s| s.attack_spell));
+            if damage
+                && role == GroupRole::Healer
+                && wow_policy::group::state::has_living_nearby_tank(&snapshot, 40.)
+            {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting(
+                    "healer is preserving resources for the observed living group tank".into(),
+                );
+                return true;
+            }
             if damage
                 && wow_policy::group::encounter::holds_for_observed_threat(
                     &snapshot,
@@ -12889,7 +12976,18 @@ impl LaneEngine {
     }
 
     async fn submit(&mut self, action: ProposedAction) -> bool {
-        if self.pending_debug.is_some() {
+        if self.pending_debug.is_some()
+            || (action.origin != PlanOrigin::Recovery
+                && matches!(
+                    action.command,
+                    GameplayCommand::MoveTo(_)
+                        | GameplayCommand::FaceDirection { .. }
+                        | GameplayCommand::TaxiMenu { .. }
+                        | GameplayCommand::TaxiActivate { .. }
+                        | GameplayCommand::EnterVehicle(_)
+                )
+                && self.debug_hold_active())
+        {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
         }
@@ -14075,22 +14173,7 @@ impl LaneEngine {
 
     fn waiting(&mut self, reason: String) {
         if self.last_wait_reason.as_deref() != Some(reason.as_str()) {
-            // Free-form reasons can contain user text. Publish only known categories.
-            let category = match reason.as_str() {
-                "login_player_missing" | "login_position_missing" | "login_settling" => {
-                    reason.as_str()
-                }
-                "configured world session is not yet authoritative" => "session_not_ready",
-                s if s.starts_with("lane paused") => "paused",
-                s if s.starts_with("activation stage") => "activation",
-                s if s.starts_with("movement step rejected") => "movement_step_rejected",
-                s if s.starts_with("movement route planning") => "route_planning",
-                s if s.contains("inventory is full") => "inventory_full",
-                s if s.contains("cooldown") => "cooldown",
-                s if s.contains("quest") => "quest",
-                s if s.contains("combat") => "combat",
-                _ => "other",
-            };
+            let category = wait_category(&reason);
             self.diagnostic(
                 DiagnosticStream::Transition,
                 "scheduler_waiting",
@@ -14123,6 +14206,8 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.clear_environmental_escape();
+        self.clear_debug_hold();
         self.local_vision.clear();
         self.observed_vision_pose = None;
         self.suspended_transport = None;
@@ -14466,6 +14551,7 @@ fn navigation_reason(error: &wow_navigation::NavigationError) -> &'static str {
         LocalGeometryBlocked => "LocalGeometryBlocked",
         LocalGeometryUnknown => "LocalGeometryUnknown",
         LocalGeometryStale => "LocalGeometryStale",
+        ObservedGroundEffect => "ObservedGroundEffect",
         FloorDiscontinuity => "FloorDiscontinuity",
         RetryExhausted => "RetryExhausted",
         RoutePlannerBusy => "RoutePlannerBusy",
@@ -14502,6 +14588,7 @@ fn combat_movement_route_is_safe(
     from: Vec3,
     points: &[Vec3],
     danger: &[Vec3],
+    escape_route_limit: f32,
 ) -> bool {
     use wow_policy::combat::survival::{escape_route_is_safe, tactical_route_is_safe};
     match purpose {
@@ -14512,7 +14599,7 @@ fn combat_movement_route_is_safe(
                 .zip(points.iter().copied())
                 .map(|(from, to)| from.distance(to))
                 .sum::<f32>()
-                <= 60.
+                <= escape_route_limit
                 && escape_route_is_safe(from, points, danger)
         }
         _ => false,
@@ -14563,6 +14650,43 @@ fn quest_start_search_point_key(map: u32, point: Vec3) -> SearchWaypoint {
     let (x, y, z) = search_point_key(point);
     (map, x, y, z)
 }
+// Free-form scheduler reasons can contain user text; expose only stable,
+// known categories in the existing diagnostic and read-only lane snapshot.
+fn wait_category(reason: &str) -> &'static str {
+    match reason {
+        "login_player_missing" => "login_player_missing",
+        "login_position_missing" => "login_position_missing",
+        "login_settling" => "login_settling",
+        "configured world session is not yet authoritative" => "session_not_ready",
+        "debug hold active" => "debug_hold",
+        "group recovery: low player health" => "group_recovery_low_health",
+        "group recovery: low healer mana" => "group_recovery_low_healer_mana",
+        "group role is incompatible with observed capabilities" => "group_role_incompatible",
+        "healer is preserving resources for the observed living group tank" => "group_healer_hold",
+        s if s.starts_with("group follow") || s.starts_with("group_follow_") => "group_follow",
+        s if s.starts_with("group mission") => "group_roster",
+        s if s.starts_with("group role") || s.starts_with("holding group damage") => {
+            "group_engagement"
+        }
+        s if s.starts_with("environmental escape")
+            || s.starts_with("no verified environmental escape")
+            || s.starts_with("hostile ground effect")
+            || s.starts_with("temporary hostile ground effect") =>
+        {
+            "environmental_risk"
+        }
+        s if s.starts_with("lane paused") => "paused",
+        s if s.starts_with("activation stage") => "activation",
+        s if s.starts_with("movement step rejected") => "movement_step_rejected",
+        s if s.starts_with("movement route planning") => "route_planning",
+        s if s.contains("inventory is full") => "inventory_full",
+        s if s.contains("cooldown") => "cooldown",
+        s if s.contains("quest") => "quest",
+        s if s.contains("combat") => "combat",
+        _ => "other",
+    }
+}
+
 fn turn_in_search_arrived(player: Vec3, destination: Vec3) -> bool {
     player.distance(destination) <= TURN_IN_SEARCH_RANGE
 }
@@ -15401,35 +15525,15 @@ mod tests {
     use crate::activity::ActivityArbiter;
 
     #[test]
-    fn group_follow_spacing_uses_party_and_raid_roles() {
-        for (intent, expected) in [
-            (
-                MissionIntent::Party {
-                    role: GroupRole::Tank,
-                },
-                4.0,
-            ),
-            (
-                MissionIntent::Raid {
-                    role: GroupRole::Healer,
-                },
-                20.0,
-            ),
-            (
-                MissionIntent::Party {
-                    role: GroupRole::Ranged,
-                },
-                17.0,
-            ),
-            (
-                MissionIntent::Raid {
-                    role: GroupRole::Melee,
-                },
-                5.0,
-            ),
-            (MissionIntent::Idle, 17.0),
+    fn group_follow_spacing_uses_effective_roles() {
+        use wow_policy::group::follow::role_stop_distance;
+        for (role, expected) in [
+            (GroupRole::Tank, 4.0),
+            (GroupRole::Healer, 20.0),
+            (GroupRole::Ranged, 17.0),
+            (GroupRole::Melee, 5.0),
         ] {
-            assert_eq!(group_follow_stop_distance(&intent), expected);
+            assert_eq!(role_stop_distance(role), expected);
         }
     }
 
@@ -15467,6 +15571,7 @@ mod tests {
             );
         }
         state.group.update_roster(ObservedGroupRoster {
+            self_role: None,
             group: EntityId(80),
             counter: 1,
             leader: tank,
@@ -15580,6 +15685,7 @@ mod tests {
             },
         );
         state.group.update_roster(ObservedGroupRoster {
+            self_role: None,
             group: EntityId(80),
             counter: 1,
             leader: tank,
@@ -15593,6 +15699,25 @@ mod tests {
             loot_method: GroupLootMethod::NeedBeforeGreed,
         });
         (engine, proxy, tank)
+    }
+
+    #[tokio::test]
+    async fn auto_role_uses_observed_healer_specialization_for_group_heal() {
+        let (mut engine, mut proxy, tank) = discipline_group_shield_fixture("tank");
+        engine.state.mission.intent = MissionIntent::Party {
+            role: GroupRole::Auto,
+        };
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&tank)
+            .unwrap()
+            .health = Some((20, 100));
+        assert!(engine.tick_group_encounter().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Cast { spell: 2061, target: Some(tank) }));
     }
 
     #[tokio::test]
@@ -17248,6 +17373,41 @@ mod tests {
         assert!(!repair_detour_should_continue(
             damaged,
             wow_state::group::GroupLifecycle::Active
+        ));
+    }
+
+    #[test]
+    fn why_status_names_group_and_risk_waits_without_exposing_arbitrary_reason_text() {
+        assert_eq!(
+            wait_category("group recovery: low healer mana"),
+            "group_recovery_low_healer_mana"
+        );
+        assert_eq!(
+            wait_category("group recovery: low player health"),
+            "group_recovery_low_health"
+        );
+        assert_eq!(
+            wait_category("group follow requires navigation data"),
+            "group_follow"
+        );
+        assert_eq!(
+            wait_category(
+                "temporary hostile ground effect blocks the route; waiting before replanning"
+            ),
+            "environmental_risk"
+        );
+        assert_eq!(wait_category("some arbitrary detail"), "other");
+    }
+
+    #[test]
+    fn uncertain_group_roster_stops_repair_detour() {
+        assert!(!repair_detour_should_continue(
+            wow_state::inventory::EquipmentCondition {
+                observed: true,
+                lowest_durability_percent: Some(10),
+                broken_items: 0,
+            },
+            wow_state::group::GroupLifecycle::Unknown,
         ));
     }
 
@@ -23211,6 +23371,7 @@ mod tests {
             engine
                 .handle(LaneMessage::Observation(
                     ProtocolObservation::ObservedGroupRoster(Some(ObservedGroupRoster {
+                        self_role: None,
                         group: EntityId(41),
                         counter: 1,
                         leader: ally,

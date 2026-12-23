@@ -120,6 +120,7 @@ impl LaneEngine {
             && matches!(
                 movement.purpose,
                 MovementPurpose::SearchArea
+                    | MovementPurpose::GroupFollow(_)
                     | MovementPurpose::ApproachGroundedTarget
                     | MovementPurpose::EmptyQuestHub
                     | MovementPurpose::RepairVendor
@@ -149,6 +150,15 @@ impl LaneEngine {
         local_leg: Option<(u32, AuthoredTransportLeg)>,
     ) -> bool {
         let passenger = self.state.authoritative.transport.attached == Some(true);
+        if !passenger
+            && movement
+                .ground_effect_retry_at
+                .is_some_and(|until| Instant::now() < until)
+        {
+            self.pending_movement = Some(movement);
+            return true;
+        }
+        movement.ground_effect_retry_at = None;
         use crate::movement::transport::{
             TransportAction, TransportEvidence, TransportPhase, TransportProgress,
             TransportTraversal, advance_transport_with_evidence,
@@ -350,6 +360,17 @@ impl LaneEngine {
                     })
                     .map(|step| step.next);
                 if let Some(next) = next {
+                    if !self
+                        .ground_route_risk(&movement, wow_navigation::LocomotionMode::Ground)
+                        .allows_step(player, next)
+                    {
+                        return self
+                            .defer_ground_effect_route(
+                                movement,
+                                "ground_effect_transport_approach_rejected",
+                            )
+                            .await;
+                    }
                     movement.last_step = Some(Instant::now());
                     self.pending_movement = Some(movement);
                     return self

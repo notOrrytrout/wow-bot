@@ -2361,7 +2361,17 @@ async fn configured_world(
                                 continue;
                             }
                             Ok(None) => {}
-                            Err(error) => { tracing::warn!(account=%account_name, %error, command=%text, "invalid local proxy command"); continue; }
+                            Err(error) => {
+                                tracing::warn!(account=%account_name, %error, command=%text, "invalid local proxy command");
+                                // Recognized malformed bot commands give local usage
+                                // feedback instead of becoming ordinary upstream chat.
+                                // Existing debug/log namespaces retain their behavior.
+                                if crate::commands::bot::is_namespace(text) {
+                                    let notice = format!("[wow-bot] {error}");
+                                    let _ = write_bot_notice(&mut dw, &mut down_enc, &notice).await;
+                                }
+                                continue;
+                            }
                         }
                     }
                 }

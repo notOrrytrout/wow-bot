@@ -1,12 +1,16 @@
 use tentacli::plugins::wow::wotlk::realm::object::{
     Object, ObjectNameRegistry, ObjectTypeId,
     types::movement::{MovementFlags, ObjectUpdateFlags, Point3D},
-    types::update_fields::{FieldValue, GameObjectField, UnitField},
+    types::update_data::ObjectTypeMask,
+    types::update_fields::{
+        DynamicObjectField, FieldValue, GameObjectField, ObjectField, UnitField,
+    },
 };
-use wow_domain::{EntityId, Vec3, WorldPosition};
+use wow_domain::{EntityId, Vec3, WorldPosition, time::Millis};
 use wow_state::{
     ProtocolObservation,
     entities::{EntityKind, EntityState, FactionReaction},
+    ground_effects::GroundEffectObservation,
     transport::{TransportKind, TransportSource},
 };
 
@@ -15,7 +19,7 @@ pub fn object_to_entity(
     names: Option<&ObjectNameRegistry>,
     map_id: u32,
 ) -> EntityState {
-    object_to_entity_for_player(object, names, map_id, None)
+    object_to_entity_for_player(object, names, map_id, None, false)
 }
 
 pub(crate) fn object_to_entity_for_player(
@@ -23,6 +27,7 @@ pub(crate) fn object_to_entity_for_player(
     names: Option<&ObjectNameRegistry>,
     map_id: u32,
     player_faction: Option<u32>,
+    complete_create_observed: bool,
 ) -> EntityState {
     let id = EntityId(object.guid().0);
     let entry = object.entry_id().unwrap_or_default();
@@ -70,9 +75,22 @@ pub(crate) fn object_to_entity_for_player(
     };
     let aura_state =
         unit_integer(object, UnitField::AuraState).and_then(|value| u32::try_from(value).ok());
-    let unit_flags = unit_integer(object, UnitField::Flags)
-        .and_then(|value| u32::try_from(value).ok())
-        .or_else(|| (object.object_type_id() == ObjectTypeId::Player).then_some(0));
+    // Stock public UNIT_FIELD_FLAGS omits zero on complete CREATE, while
+    // subsequent VALUES updates merge explicit changes (including zero).
+    // Only a lifecycle-backed, coherent Unit establishes that omitted zero.
+    let unit_flags = match object.unit_fields.get(&UnitField::Flags) {
+        Some(FieldValue::Integer(value)) => Some(*value as u32),
+        None if object.object_type_id() == ObjectTypeId::Player => Some(0),
+        None if complete_create_observed
+            && object.object_type_id() == ObjectTypeId::Unit
+            && object.object_type_mask == (ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT)
+            && id.0 != 0
+            && matches!(object.object_fields.get(&ObjectField::Guid), Some(FieldValue::Long(guid)) if *guid == id.0) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    };
     let mount_display_id = unit_integer(object, UnitField::MountDisplayId)
         .and_then(|value| u32::try_from(value).ok())
         .or_else(|| (object.object_type_id() == ObjectTypeId::Player).then_some(0));
@@ -188,7 +206,68 @@ pub(crate) fn object_to_entity_for_player(
         interactable,
         resource_node_ready,
         transport_source: transport_source(object),
+        ground_effect: ground_effect_of(object, map_id).map(Box::new),
     }
+}
+
+/// Project only explicit stock AreaSpell dynamic objects. Farsight/portal
+/// objects and attached/relative poses are not ground-hazard observations.
+/// DynamicObject update fields carry no duration or hostile bit.
+fn ground_effect_of(object: &Object, map_id: u32) -> Option<GroundEffectObservation> {
+    if object.object_type_id() != ObjectTypeId::DynamicObject || object.guid().0 == 0 {
+        return None;
+    }
+    let fields = &object.dynamic_object_fields;
+    let Some(FieldValue::Bytes(bytes)) = fields.get(&DynamicObjectField::Bytes) else {
+        return None;
+    };
+    if bytes & 0xff != 1 {
+        return None;
+    }
+    let Some(FieldValue::Long(caster)) = fields.get(&DynamicObjectField::Caster) else {
+        return None;
+    };
+    let Some(FieldValue::Integer(spell_id)) = fields.get(&DynamicObjectField::SpellId) else {
+        return None;
+    };
+    let Some(FieldValue::Float(radius_yards)) = fields.get(&DynamicObjectField::Radius) else {
+        return None;
+    };
+    let movement = object.movement.as_ref()?;
+    if movement
+        .object_update_flags
+        .intersects(ObjectUpdateFlags::LIVING | ObjectUpdateFlags::TRANSPORT)
+    {
+        return None;
+    }
+    let (point, orientation) = if let Some(info) = movement.position_info.as_ref() {
+        if info.transport_guid.0 != 0 {
+            return None;
+        }
+        (info.world_object_point, info.location.direction)
+    } else {
+        let position = movement.world_object_position.as_ref()?;
+        (position.point, position.direction)
+    };
+    let effect = GroundEffectObservation {
+        caster: EntityId(*caster),
+        spell_id: u32::try_from(*spell_id).ok()?,
+        position: WorldPosition {
+            map: map_id,
+            point: Vec3::new(point.x, point.y, point.z),
+            orientation,
+        },
+        radius_yards: *radius_yards,
+        // This is an unsigned wrapping server tick, encoded as an Integer by
+        // Tentacli. Preserve all bits; never convert to a local deadline.
+        server_cast_time_ms: match fields.get(&DynamicObjectField::CastTime) {
+            Some(FieldValue::Integer(time)) => Some(u32::from_le_bytes(time.to_le_bytes())),
+            _ => None,
+        },
+        observed_at_ms: Millis::wall_clock_now().0,
+        expires_at_ms: None,
+    };
+    effect.is_valid().then_some(effect)
 }
 
 /// Preserve stock game-object type, state and path-progress fields as raw
@@ -383,6 +462,39 @@ mod tests {
     use super::{complete_array, object_to_entity};
 
     #[test]
+    fn unit_flags_require_complete_create_or_explicit_integer() {
+        let mut npc = object(ObjectTypeId::Unit, None);
+        npc.object_type_mask = ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT;
+        npc.object_fields
+            .insert(super::ObjectField::Guid, FieldValue::Long(npc.guid.0));
+        let flags = |object: &Object, complete| {
+            super::object_to_entity_for_player(object, None, 0, None, complete).unit_flags
+        };
+        assert_eq!(object_to_entity(&npc, None, 0).unit_flags, None);
+        assert_eq!(flags(&npc, false), None);
+        assert_eq!(flags(&npc, true), Some(0));
+        npc.object_fields
+            .insert(super::ObjectField::Guid, FieldValue::Long(123));
+        assert_eq!(flags(&npc, true), None);
+        npc.object_fields
+            .insert(super::ObjectField::Guid, FieldValue::Long(npc.guid.0));
+        npc.object_type_mask = ObjectTypeMask::default();
+        assert_eq!(flags(&npc, true), None);
+        npc.object_type_mask = ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT;
+        for explicit in [0, 2, 0x8000_0002_u32] {
+            npc.unit_fields
+                .insert(UnitField::Flags, FieldValue::Integer(explicit as i32));
+            assert_eq!(flags(&npc, false), Some(explicit));
+            assert_eq!(flags(&npc, true), Some(explicit));
+        }
+        npc.unit_fields
+            .insert(UnitField::Flags, FieldValue::Float(0.0));
+        assert_eq!(flags(&npc, true), None);
+        assert_eq!(flags(&object(ObjectTypeId::Player, None), false), Some(0));
+        assert_eq!(flags(&object(ObjectTypeId::GameObject, None), true), None);
+    }
+
+    #[test]
     fn unit_combat_reach_is_projected_only_from_valid_server_values() {
         let mut npc = object(ObjectTypeId::Unit, None);
         assert_eq!(object_to_entity(&npc, None, 0).combat_reach_yards, None);
@@ -486,7 +598,7 @@ mod tests {
                 .unit_fields
                 .insert(UnitField::Target, FieldValue::Long(member.0));
             let mut entity =
-                super::object_to_entity_for_player(&object, None, at.map, player_faction);
+                super::object_to_entity_for_player(&object, None, at.map, player_faction, false);
             assert_eq!(entity.faction_reaction, reaction);
             assert_eq!(entity.hostile, reaction == FactionReaction::Hostile);
             entity.position = Some(at);
@@ -551,6 +663,101 @@ mod tests {
             .game_object_fields
             .insert(GameObjectField::Bytes1, FieldValue::Bytes(3 << 8 | 1));
         assert_eq!(object_to_entity(&transport, None, 0).transport_source, None);
+    }
+
+    #[test]
+    fn ground_effect_requires_exact_area_spell_and_unattached_server_envelope() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::{
+            movement::{Movement, ObjectUpdateFlags, OrientedPoint3D, Point3D, PositionInfo},
+            update_fields::DynamicObjectField,
+        };
+        use wow_domain::EntityId;
+        let mut object = object(ObjectTypeId::DynamicObject, None);
+        object.movement = Some(Movement {
+            object_update_flags: ObjectUpdateFlags::POSITION,
+            position_info: Some(PositionInfo {
+                transport_guid: PackedGuid(0),
+                world_object_point: Point3D {
+                    x: 1.,
+                    y: 2.,
+                    z: 3.,
+                },
+                location: OrientedPoint3D {
+                    point: Point3D {
+                        x: 1.,
+                        y: 2.,
+                        z: 3.,
+                    },
+                    direction: 0.5,
+                },
+                corpse_direction: 0.,
+            }),
+            ..Default::default()
+        });
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Caster, FieldValue::Long(7));
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::SpellId, FieldValue::Integer(123));
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Radius, FieldValue::Float(8.));
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::CastTime, FieldValue::Integer(-1));
+        assert!(object_to_entity(&object, None, 1).ground_effect.is_none());
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Bytes, FieldValue::Bytes(2));
+        assert!(
+            object_to_entity(&object, None, 1).ground_effect.is_none(),
+            "farsight is not an area spell"
+        );
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Bytes, FieldValue::Bytes(1));
+        let entity = object_to_entity(&object, None, 1);
+        let effect = entity.ground_effect.unwrap();
+        assert_eq!(effect.caster, EntityId(7));
+        assert_eq!(effect.spell_id, 123);
+        assert_eq!(effect.position.map, 1);
+        assert_eq!(effect.position.point, Vec3::new(1., 2., 3.));
+        assert_eq!(effect.radius_yards, 8.);
+        assert_eq!(effect.server_cast_time_ms, Some(u32::MAX));
+        assert_eq!(effect.expires_at_ms, None);
+        assert!(
+            !entity.hostile,
+            "raw area object itself has no hostile reaction"
+        );
+        object
+            .movement
+            .as_mut()
+            .unwrap()
+            .position_info
+            .as_mut()
+            .unwrap()
+            .transport_guid = PackedGuid(99);
+        assert!(object_to_entity(&object, None, 1).ground_effect.is_none());
+        object
+            .movement
+            .as_mut()
+            .unwrap()
+            .position_info
+            .as_mut()
+            .unwrap()
+            .transport_guid = PackedGuid(0);
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Radius, FieldValue::Float(f32::NAN));
+        assert!(object_to_entity(&object, None, 1).ground_effect.is_none());
+        object
+            .dynamic_object_fields
+            .insert(DynamicObjectField::Radius, FieldValue::Float(8.));
+        object
+            .dynamic_object_fields
+            .remove(&DynamicObjectField::Caster);
+        assert!(object_to_entity(&object, None, 1).ground_effect.is_none());
     }
 
     #[test]
