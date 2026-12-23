@@ -740,7 +740,11 @@ pub(super) fn encode_gameplay_command(
             )))
         }
         GameplayCommand::BindInn { innkeeper } => Ok(Some((
-            ClientFrame { opcode: CMSG_BINDER_ACTIVATE, body: raw_guid_body(innkeeper) }, None,
+            ClientFrame {
+                opcode: CMSG_BINDER_ACTIVATE,
+                body: raw_guid_body(innkeeper),
+            },
+            None,
         ))),
         GameplayCommand::BankActivate { banker } => Ok(Some((
             ClientFrame {
@@ -756,6 +760,30 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
+        GameplayCommand::TaxiMenu { flightmaster } => Ok(Some((
+            ClientFrame {
+                opcode: 0x01ac,
+                body: raw_guid_body(flightmaster),
+            },
+            None,
+        ))),
+        GameplayCommand::TaxiActivate {
+            flightmaster,
+            source,
+            destination,
+            ..
+        } => {
+            let mut body = raw_guid_body(flightmaster);
+            body.extend_from_slice(&source.to_le_bytes());
+            body.extend_from_slice(&destination.to_le_bytes());
+            Ok(Some((
+                ClientFrame {
+                    opcode: 0x01ad,
+                    body,
+                },
+                None,
+            )))
+        }
         GameplayCommand::MailboxList { mailbox } => Ok(Some((
             ClientFrame {
                 opcode: CMSG_GET_MAIL_LIST,

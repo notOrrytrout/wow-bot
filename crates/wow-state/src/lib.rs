@@ -20,6 +20,7 @@ pub mod reducer;
 pub mod session;
 pub mod snapshot;
 pub mod talents;
+pub mod taxi;
 pub mod totems;
 pub mod trainer;
 pub mod transport;

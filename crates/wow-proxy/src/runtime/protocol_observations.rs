@@ -13,14 +13,21 @@ mod tests {
     #[test]
     fn homebind_and_new_mail_require_well_formed_server_observations() {
         let mut body = Vec::new();
-        for coordinate in [1.0_f32, 2.0, 3.0] { body.extend_from_slice(&coordinate.to_le_bytes()); }
+        for coordinate in [1.0_f32, 2.0, 3.0] {
+            body.extend_from_slice(&coordinate.to_le_bytes());
+        }
         body.extend_from_slice(&1_u32.to_le_bytes());
         body.extend_from_slice(&2_u32.to_le_bytes());
-        assert!(matches!(maintenance_observations(0x0155, &body).as_slice(), [ProtocolObservation::HomebindObserved { position }] if position.map == 1 && position.point == Vec3::new(1.0, 2.0, 3.0)));
+        assert!(
+            matches!(maintenance_observations(0x0155, &body).as_slice(), [ProtocolObservation::HomebindObserved { position }] if position.map == 1 && position.point == Vec3::new(1.0, 2.0, 3.0))
+        );
         assert!(maintenance_observations(0x0155, &body[..19]).is_empty());
         body[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(maintenance_observations(0x0155, &body).is_empty());
-        assert!(matches!(maintenance_observations(0x0285, &[0; 4]).as_slice(), [ProtocolObservation::NewMailObserved]));
+        assert!(matches!(
+            maintenance_observations(0x0285, &[0; 4]).as_slice(),
+            [ProtocolObservation::NewMailObserved]
+        ));
         assert!(maintenance_observations(0x0285, &[0; 3]).is_empty());
     }
 
@@ -491,6 +498,41 @@ mod tests {
     }
 }
 
+pub(super) fn taxi_observations(opcode: u32, body: &[u8]) -> Option<ProtocolObservation> {
+    match opcode {
+        0x01a9 if (20..=80).contains(&body.len()) && (body.len() - 16).is_multiple_of(4) => {
+            if u32_le_at(body, 0)? != 1 {
+                return None;
+            }
+            let flightmaster = EntityId(u64::from_le_bytes(body.get(4..12)?.try_into().ok()?));
+            let source = u32_le_at(body, 12)?;
+            if flightmaster.0 == 0 || source == 0 {
+                return None;
+            }
+            let mut known_nodes = Vec::new();
+            for (index, word) in body[16..].chunks_exact(4).enumerate() {
+                let mask = u32::from_le_bytes(word.try_into().ok()?);
+                for bit in 0..32 {
+                    if mask & (1u32 << bit) != 0 {
+                        known_nodes.push(index as u32 * 32 + bit + 1);
+                    }
+                }
+            }
+            known_nodes
+                .contains(&source)
+                .then_some(ProtocolObservation::TaxiMenu(wow_state::taxi::TaxiMenu {
+                    flightmaster,
+                    source,
+                    known_nodes,
+                }))
+        }
+        0x01ae if body.len() == 4 => Some(ProtocolObservation::TaxiActivationReply {
+            accepted: u32_le_at(body, 0)? == 0,
+        }),
+        _ => None,
+    }
+}
+
 pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObservation> {
     const SMSG_INIT_WORLD_STATES: u32 = 0x02C2;
     const SMSG_UPDATE_WORLD_STATE: u32 = 0x02C3;
@@ -864,11 +906,23 @@ fn parse_bank_opened(body: &[u8]) -> Option<ProtocolObservation> {
 }
 
 fn parse_homebind(body: &[u8]) -> Option<ProtocolObservation> {
-    if body.len() != 20 { return None; }
-    let point = Vec3::new(f32::from_bits(u32_le_at(body, 0)?), f32::from_bits(u32_le_at(body, 4)?), f32::from_bits(u32_le_at(body, 8)?));
-    point.is_finite().then_some(ProtocolObservation::HomebindObserved {
-        position: WorldPosition { map: u32_le_at(body, 12)?, point, orientation: 0.0 },
-    })
+    if body.len() != 20 {
+        return None;
+    }
+    let point = Vec3::new(
+        f32::from_bits(u32_le_at(body, 0)?),
+        f32::from_bits(u32_le_at(body, 4)?),
+        f32::from_bits(u32_le_at(body, 8)?),
+    );
+    point
+        .is_finite()
+        .then_some(ProtocolObservation::HomebindObserved {
+            position: WorldPosition {
+                map: u32_le_at(body, 12)?,
+                point,
+                orientation: 0.0,
+            },
+        })
 }
 
 fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {

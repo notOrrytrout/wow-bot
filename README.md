@@ -135,3 +135,6 @@ detours use recent same-map service memory only when mail is observed and the
 mission already authorizes economy, asset transfer, maintenance and movement.
 Memory is never authority for interacting with a missing mailbox. No unobserved
 homebind or inventory state is guessed.
+
+`auto_taxi_enabled` also defaults to `false`. It is limited to direct,
+server-confirmed flights on an attached client; see [Attended direct taxis](docs/attended-taxi.md).

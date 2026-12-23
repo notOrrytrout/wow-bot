@@ -28,6 +28,13 @@ pub enum ProtocolObservation {
         position: WorldPosition,
     },
     LeftWorld,
+    TaxiClientAvailable {
+        attended: bool,
+    },
+    TaxiMenu(crate::taxi::TaxiMenu),
+    TaxiActivationReply {
+        accepted: bool,
+    },
     PlayerPosition {
         position: WorldPosition,
         moving: bool,
@@ -170,7 +177,9 @@ pub enum ProtocolObservation {
     Trade(crate::inventory::TradeState),
     Auction(crate::inventory::AuctionState),
     Mailbox(crate::inventory::MailboxState),
-    HomebindObserved { position: WorldPosition },
+    HomebindObserved {
+        position: WorldPosition,
+    },
     NewMailObserved,
     BankOpened {
         banker: EntityId,

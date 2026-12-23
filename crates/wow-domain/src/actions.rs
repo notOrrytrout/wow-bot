@@ -277,6 +277,15 @@ pub enum GameplayCommand {
     VendorList {
         vendor: EntityId,
     },
+    TaxiMenu {
+        flightmaster: EntityId,
+    },
+    TaxiActivate {
+        flightmaster: EntityId,
+        source: u32,
+        destination: u32,
+        goal: WorldPosition,
+    },
     SetAmmo {
         item: u32,
     },
@@ -296,7 +305,9 @@ pub enum GameplayCommand {
     RepairEquipment {
         vendor: EntityId,
     },
-    BindInn { innkeeper: EntityId },
+    BindInn {
+        innkeeper: EntityId,
+    },
     BankActivate {
         banker: EntityId,
     },
@@ -402,6 +413,8 @@ impl GameplayCommand {
                 | Self::Fish
                 | Self::UseFishingBobber(_)
                 | Self::CraftRecipe { .. }
+                | Self::TaxiMenu { .. }
+                | Self::TaxiActivate { .. }
                 | Self::VendorBuy { .. }
                 | Self::VendorSell { .. }
                 | Self::BindInn { .. }
@@ -419,6 +432,9 @@ impl PlanOrigin {
     /// Check command classes that are forbidden to an action origin.
     pub fn permits(self, command: &GameplayCommand) -> bool {
         match command {
+            GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. } => {
+                return self == Self::SystemPolicy;
+            }
             // Talent spending must use the typed authorization path.
             GameplayCommand::Raw { opcode: 0x0251, .. } => return false,
             GameplayCommand::TradeRespond { .. }

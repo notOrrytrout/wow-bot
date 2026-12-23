@@ -82,6 +82,9 @@ impl ActionValidator {
         if !snapshot.state.session.in_world {
             return reject("not_in_world", "character is not in world", true);
         }
+        if snapshot.state.taxi.blocks_commands() {
+            return reject("taxi_in_transit", "server taxi transit owns movement", true);
+        }
         if !origin_authorized(action.origin, &action.command) {
             return reject("origin_forbidden", "plan origin lacks authority", false);
         }
@@ -141,10 +144,23 @@ impl ActionValidator {
                 if wow_policy::combat::mana_gem::is_stock_mana_gem(*item));
         let automated_hearth = action.origin != PlanOrigin::Operator
             && matches!(&action.command, GameplayCommand::UseItemInstance { item, .. } if *item == wow_policy::travel::HEARTHSTONE_ITEM);
-        if automated_hearth && (action.origin != PlanOrigin::SystemPolicy || snapshot.state.session.homebind.is_none_or(|home| {
-            wow_policy::travel::hearthstone_for_service(snapshot, home, wow_domain::time::Millis::wall_clock_now().0).as_ref() != Some(&action.command)
-        })) {
-            return reject("hearth_not_available", "automatic Hearthstone requires an observed safe bind and ready item", true);
+        if automated_hearth
+            && (action.origin != PlanOrigin::SystemPolicy
+                || snapshot.state.session.homebind.is_none_or(|home| {
+                    wow_policy::travel::hearthstone_for_service(
+                        snapshot,
+                        home,
+                        wow_domain::time::Millis::wall_clock_now().0,
+                    )
+                    .as_ref()
+                        != Some(&action.command)
+                }))
+        {
+            return reject(
+                "hearth_not_available",
+                "automatic Hearthstone requires an observed safe bind and ready item",
+                true,
+            );
         }
         let required = if automated_hearth {
             PermissionSet::MAINTENANCE | PermissionSet::MOVE
@@ -391,6 +407,32 @@ fn validate_command_with_battleground(
     professions: &ProfessionTrainingSelection,
     vendor_purchase_source: VendorPurchaseSource,
 ) -> Result<(), ValidationOutcome> {
+    match command {
+        GameplayCommand::TaxiMenu { flightmaster }
+            if !wow_policy::taxi::can_prepare(snapshot, *flightmaster) =>
+        {
+            return Err(reject(
+                "unsafe_taxi_menu",
+                "requires an observed nearby flightmaster and attached client",
+                true,
+            ));
+        }
+        GameplayCommand::TaxiActivate {
+            flightmaster,
+            source,
+            destination,
+            goal,
+        } if wow_policy::taxi::select_direct(snapshot, *flightmaster, *goal)
+            != Some((*source, *destination)) =>
+        {
+            return Err(reject(
+                "unsafe_taxi_route",
+                "requires current server menu, affordable reviewed same-map path",
+                true,
+            ));
+        }
+        _ => {}
+    }
     validate_spatial_command(snapshot, command, battleground_pvp_authorized)?;
     validate_battleground_command(snapshot, command)?;
     validate_group_loot_command(snapshot, command, fresh_group_loot_rolls)?;
@@ -1393,8 +1435,16 @@ fn validate_economy_command_for_selection(
             ));
         }
         GameplayCommand::BindInn { innkeeper } => {
-            if wow_policy::travel::nearby_bind_inn(snapshot, wow_domain::time::Millis::wall_clock_now().0) != Some(*innkeeper) {
-                return Err(reject("inn_not_available", "innkeeper or safe bind state is no longer authoritative", true));
+            if wow_policy::travel::nearby_bind_inn(
+                snapshot,
+                wow_domain::time::Millis::wall_clock_now().0,
+            ) != Some(*innkeeper)
+            {
+                return Err(reject(
+                    "inn_not_available",
+                    "innkeeper or safe bind state is no longer authoritative",
+                    true,
+                ));
             }
         }
         GameplayCommand::RepairEquipment { vendor } => {
@@ -1761,6 +1811,9 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::RequestQuestReward { .. }
         | GameplayCommand::ChooseQuestReward { .. } => PermissionSet::QUEST,
         GameplayCommand::QueryItem { .. } => PermissionSet::empty(),
+        GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. } => {
+            PermissionSet::MOVE | PermissionSet::MAINTENANCE
+        }
         GameplayCommand::VendorList { .. }
         | GameplayCommand::VendorBuy { .. }
         | GameplayCommand::TrainerList { .. }

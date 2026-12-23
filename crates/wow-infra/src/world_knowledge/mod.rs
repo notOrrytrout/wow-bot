@@ -1,6 +1,7 @@
 pub mod azerothcore;
 pub mod generate;
 pub mod loader;
+pub mod taxi;
 pub mod validation;
 
 pub use azerothcore::{

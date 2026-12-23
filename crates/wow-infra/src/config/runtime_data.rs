@@ -92,6 +92,8 @@ pub struct MovementTuning {
 pub struct MaintenanceTuning {
     /// Disabled by default to preserve the behavior of existing JSON configs.
     pub auto_mount_enabled: bool,
+    /// Use only same-map direct routes on an attached client; default off.
+    pub auto_taxi_enabled: bool,
     /// Opt in to setting a distant homebind at a nearby confirmed innkeeper.
     pub auto_bind_inn_enabled: bool,
     /// Opt in to using an owned Hearthstone for a substantially shorter service trip.
@@ -235,6 +237,7 @@ impl Default for MaintenanceTuning {
     fn default() -> Self {
         Self {
             auto_mount_enabled: false,
+            auto_taxi_enabled: false,
             auto_bind_inn_enabled: false,
             auto_hearthstone_enabled: false,
             auto_mailbox_travel_enabled: false,

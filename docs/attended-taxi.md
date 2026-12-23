@@ -1,0 +1,9 @@
+# Attended direct taxis (opt-in)
+
+Set `runtime.runtime_tuning.maintenance.auto_taxi_enabled` to `true` only for a session with a real attached WotLK client. The default is `false`. A headless connection cannot take a taxi, because its ordinary client flight-completion lifecycle is not implemented.
+
+When an existing long quest travel goal has a currently observed nearby flightmaster, the worker may request the normal server taxi menu. The source and destination must both be in that freshly confirmed menu. The path must be a direct same-map route in the reviewed local DBC-derived catalog and save at least 250 yards on a trip of at least 600 yards, leave the ordinary maintenance copper reserve intact, and not compete with a repair-funding obligation. No mount, combat, trade, other cast, controlled mover, or transport authorizes preparation. No flight paths are chained or invented.
+
+The attached client plays the server's flight movement and submits its ordinary completion. Bot actions remain stopped during transit. The lane resumes the original goal only after server flight completion plus observed arrival near the reviewed destination. If observations are incomplete or contradictory, the bot stays safely stopped and reports that manual control is available; it does not assert success or fabricate arrival or movement acknowledgements.
+
+`taxi-direct.json` was extracted from the supplied local 3.3.5a `TaxiNodes.dbc`, `TaxiPath.dbc`, and `TaxiPathNode.dbc`, with SHA-256 provenance in the file. The catalog excludes cross-map routes, including direct routes with any path node on a different map. It is route/cost knowledge, never a permission to act without the server menu and server acceptance. A server with different DBC data may reject a request; no follow-up retries are automatic within the same travel opportunity.

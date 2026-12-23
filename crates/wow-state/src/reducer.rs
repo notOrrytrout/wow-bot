@@ -79,6 +79,9 @@ fn enter_character_world(state: &mut AuthoritativeState, character: u64) {
 }
 
 fn clear_world_transients(state: &mut AuthoritativeState) {
+    state.taxi.menu = None;
+    state.taxi.in_flight = false;
+    state.taxi.awaiting_flight = false;
     state.entities = Default::default();
     state.auras = Default::default();
     state.battleground = Default::default();
@@ -178,6 +181,24 @@ fn reset_session_observations(
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
     let mut delta = StateDelta::default();
     match observation {
+        ProtocolObservation::TaxiClientAvailable { attended } if state.session.in_world => {
+            state.taxi.attended = attended;
+            delta.changed.push("taxi".into());
+        }
+        ProtocolObservation::TaxiMenu(menu)
+            if state.session.in_world && !state.taxi.blocks_commands() =>
+        {
+            state.taxi.menu_generation = state.taxi.menu_generation.wrapping_add(1);
+            state.taxi.menu = Some(menu);
+            delta.changed.push("taxi".into());
+        }
+        ProtocolObservation::TaxiActivationReply { accepted } if state.session.in_world => {
+            state.taxi.observe_reply(accepted);
+            delta.changed.push("taxi".into());
+        }
+        ProtocolObservation::TaxiClientAvailable { .. }
+        | ProtocolObservation::TaxiMenu(_)
+        | ProtocolObservation::TaxiActivationReply { .. } => {}
         ProtocolObservation::ProjectionPerformance(_) | ProtocolObservation::SocialChat { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
             let reset = state.session.in_world
@@ -435,6 +456,12 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::EntityUpsert { entity } => {
             let entity_id = entity.id;
+            if state.session.character_guid == Some(entity_id.0)
+                && let Some(flags) = entity.unit_flags
+            {
+                state.taxi.observe_unit_flags(flags);
+                delta.changed.push("taxi".into());
+            }
             let player_leveled = state.session.character_guid == Some(entity_id.0)
                 && state
                     .entities
@@ -1891,19 +1918,50 @@ mod tests {
     #[test]
     fn service_observations_are_character_scoped() {
         let mut state = AuthoritativeState::default();
-        let position = wow_domain::WorldPosition { map: 1, point: wow_domain::Vec3::new(10.0, 20.0, 30.0), orientation: 0.0 };
-        reduce(&mut state, ProtocolObservation::HomebindObserved { position });
+        let position = wow_domain::WorldPosition {
+            map: 1,
+            point: wow_domain::Vec3::new(10.0, 20.0, 30.0),
+            orientation: 0.0,
+        };
+        reduce(
+            &mut state,
+            ProtocolObservation::HomebindObserved { position },
+        );
         assert!(state.session.homebind.is_none());
-        reduce(&mut state, ProtocolObservation::EnteredWorld { character_guid: 1, position: Some(position) });
-        reduce(&mut state, ProtocolObservation::HomebindObserved { position });
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 1,
+                position: Some(position),
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::HomebindObserved { position },
+        );
         reduce(&mut state, ProtocolObservation::NewMailObserved);
         assert_eq!(state.session.homebind, Some(position));
         assert!(state.session.new_mail);
-        reduce(&mut state, ProtocolObservation::Mailbox(crate::inventory::MailboxState::default()));
+        reduce(
+            &mut state,
+            ProtocolObservation::Mailbox(crate::inventory::MailboxState::default()),
+        );
         assert!(!state.session.new_mail);
-        reduce(&mut state, ProtocolObservation::WorldChanged { character_guid: 1, position });
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 1,
+                position,
+            },
+        );
         assert_eq!(state.session.homebind, Some(position));
-        reduce(&mut state, ProtocolObservation::EnteredWorld { character_guid: 2, position: Some(position) });
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 2,
+                position: Some(position),
+            },
+        );
         assert!(state.session.homebind.is_none());
         assert!(!state.session.new_mail);
     }

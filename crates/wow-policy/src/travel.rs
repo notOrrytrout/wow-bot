@@ -493,6 +493,7 @@ mod tests {
         let enabled = RuntimeTuning {
             maintenance: wow_infra::config::runtime_data::MaintenanceTuning {
                 auto_mount_enabled: true,
+                auto_taxi_enabled: false,
                 mount_min_travel_yards: 80,
                 auto_bank_deposit_enabled: true,
                 auto_professions_enabled: true,

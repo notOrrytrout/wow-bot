@@ -14,6 +14,7 @@ pub mod missions;
 pub mod questing;
 pub mod risk;
 pub(crate) mod safety;
+pub mod taxi;
 pub mod travel;
 
 pub(crate) mod selection;

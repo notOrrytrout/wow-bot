@@ -2018,6 +2018,8 @@ async fn configured_world(
     let mut last_server_sequence = 0_u64;
     let mut bot_loot: Option<BotLootLease> = None;
     let mut bot_loot_visual_kneel = false;
+    let mut taxi_guard = wow_state::taxi::TaxiState::default();
+    let mut taxi_request_until: Option<std::time::Instant> = None;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let (mut dr, mut dw) = downstream.into_split();
     let (mut ur, mut uw) = upstream.into_split();
@@ -2462,6 +2464,8 @@ async fn configured_world(
                             continue;
                         }
                         let command = dispatch.command().clone();
+                        if taxi_guard.blocks_commands() || taxi_request_until.is_some_and(|until| std::time::Instant::now()<until) {continue;}
+                        let taxi_activation=matches!(&command,GameplayCommand::TaxiActivate{..});
                         {
                         let loot_candidate = BotLootLease::for_command(&command, &dispatch);
                         let bot_cast = bot_targeted_cast(&command);
@@ -2514,6 +2518,7 @@ async fn configured_world(
                                     continue;
                                 }
                                 if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
+                                if taxi_activation { taxi_request_until=Some(std::time::Instant::now()+Duration::from_secs(5)); }
                                 if let Some(lease) = loot_candidate {
                                     bot_loot = Some(lease);
                                 }
@@ -2839,6 +2844,7 @@ async fn configured_world(
                                 }
                                 tracing::info!(account=%account_name, ?guid, "authoritative world-entry observation received");
                                 let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
+                                let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: true })).await;
                                 let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
                                 let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
                                 transfer = AttendedTransfer::None;
@@ -2852,11 +2858,13 @@ async fn configured_world(
                         }
                     }
                 }
+                if let Some(ProtocolObservation::TaxiActivationReply {accepted})=protocol_observations::taxi_observations(u32::from(frame.opcode),&frame.body){taxi_guard.observe_reply(accepted);taxi_request_until=None;}
                 forward_protocol_observations(&account, player_guid, &account_name, u32::from(frame.opcode), &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => {
                         replaces_projection |= observations.iter().any(is_movement_observation);
                         for observation in observations {
+                            if let ProtocolObservation::EntityUpsert{entity}=&observation && Some(entity.id)==player_guid && let Some(flags)=entity.unit_flags {taxi_guard.observe_unit_flags(flags);}
                             match &observation {
                             ProtocolObservation::PlayerPosition { position, flags, moving, .. } => {
                                 canonical_position = Some(*position);
@@ -2864,6 +2872,7 @@ async fn configured_world(
                                 if let Some(guid) = player_guid {
                                     let time = movement_clock.current_timestamp();
                                     client_correction = if !*moving && *flags == 0 && !mover_spline
+                                        && !taxi_guard.blocks_commands() && !taxi_request_until.is_some_and(|until|std::time::Instant::now()<until)
                                         && controlled_mover.is_none() && !transfer.holds_bot_actions()
                                         && pending_near_teleport_ack.is_none()
                                     {
@@ -3228,6 +3237,7 @@ async fn run_headless_world_session(
                             continue;
                         }
                         let mut command = dispatch.command().clone();
+                        if matches!(command, GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. }) { continue; }
                         if world_transfer_pending {
                             tracing::debug!(account=%account.config.account_name, "discarded bot action during world transfer");
                             continue;
@@ -4148,6 +4158,12 @@ async fn forward_protocol_observations(
             .send(SessionMessage::Observation(
                 ProtocolObservation::RunSpeedChanged { yards_per_second },
             ))
+            .await;
+    }
+    if let Some(observation) = protocol_observations::taxi_observations(opcode, body) {
+        let _ = account
+            .session_tx
+            .send(SessionMessage::Observation(observation))
             .await;
     }
     for observation in quest_observations(opcode, body) {

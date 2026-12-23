@@ -19,6 +19,7 @@
       },
       "maintenance": {
         "auto_mount_enabled": false,
+        "auto_taxi_enabled": false,
         "auto_bind_inn_enabled": false,
         "auto_hearthstone_enabled": false,
         "auto_mailbox_travel_enabled": false,

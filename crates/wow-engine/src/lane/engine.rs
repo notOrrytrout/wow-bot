@@ -5,6 +5,7 @@ mod scheduler_timing;
 mod shaman_totems;
 mod social_chat;
 mod survival;
+mod taxi_travel;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
 use progress_watchdog::{
@@ -248,7 +249,13 @@ fn remembered_class_trainer_destination(
     remembered: &BTreeMap<u32, (WorldPosition, Instant)>,
     now: Instant,
 ) -> Option<WorldPosition> {
-    wow_policy::travel::remembered_service_destination(snapshot, remembered, now, CLASS_TRAINER_MEMORY_MAX_AGE, CLASS_TRAINER_DETOUR_RADIUS_YARDS)
+    wow_policy::travel::remembered_service_destination(
+        snapshot,
+        remembered,
+        now,
+        CLASS_TRAINER_MEMORY_MAX_AGE,
+        CLASS_TRAINER_DETOUR_RADIUS_YARDS,
+    )
 }
 
 struct RoutePlanJob {
@@ -817,6 +824,7 @@ pub struct LaneEngine {
     transport_routes: Option<wow_navigation::transports::ValidatedTransportRoutes>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
     pending_travel_preparation: Option<PendingTravelPreparation>,
+    taxi_travel: taxi_travel::TaxiTravel,
     travel_preparation_skipped: Option<(QuestWorkId, WorldPosition)>,
     diagnostics: Option<DiagnosticLogger>,
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
@@ -989,6 +997,7 @@ impl LaneEngine {
             transport_routes: None,
             runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning::default(),
             pending_travel_preparation: None,
+            taxi_travel: Default::default(),
             travel_preparation_skipped: None,
             diagnostics: None,
             credited_quest_targets: BTreeSet::new(),
@@ -2982,6 +2991,9 @@ impl LaneEngine {
         if self.login_pending() {
             return true;
         }
+        if self.hold_taxi_travel() {
+            return true;
+        }
         let life_status = self.player_life_status();
         if life_status != PlayerLifeStatus::Alive
             || self
@@ -3220,15 +3232,18 @@ impl LaneEngine {
                 .await;
             self.current_work = focus;
         }
-        if let Some(purpose) = self.pending_movement.as_ref().and_then(|movement| {
-            match movement.purpose {
-                MovementPurpose::ClassTrainingVendor => Some(FundingPurpose::ClassTraining),
-                MovementPurpose::RepairFundingVendor => Some(FundingPurpose::Repair),
-                _ => None,
-            }
-        }) && !self.funding_detour_needed(purpose, &snapshot)
+        if let Some(purpose) =
+            self.pending_movement
+                .as_ref()
+                .and_then(|movement| match movement.purpose {
+                    MovementPurpose::ClassTrainingVendor => Some(FundingPurpose::ClassTraining),
+                    MovementPurpose::RepairFundingVendor => Some(FundingPurpose::Repair),
+                    _ => None,
+                })
+            && !self.funding_detour_needed(purpose, &snapshot)
         {
-            let repair_focus = (purpose == FundingPurpose::Repair).then(|| self.current_work.clone());
+            let repair_focus =
+                (purpose == FundingPurpose::Repair).then(|| self.current_work.clone());
             self.stop_active_movement_for_handoff("vendor funding detour is no longer needed")
                 .await;
             if let Some(focus) = repair_focus {
@@ -3272,17 +3287,25 @@ impl LaneEngine {
             self.stop_active_movement_for_handoff("banker detour is no longer safe or needed")
                 .await;
         }
-        if self.pending_movement.as_ref().is_some_and(|route| route.purpose == MovementPurpose::Mailbox)
-            && (!self.mailbox_travel_allowed(&snapshot) || crate::trusted::unique_nearby_mailbox(&snapshot).is_some())
+        if self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|route| route.purpose == MovementPurpose::Mailbox)
+            && (!self.mailbox_travel_allowed(&snapshot)
+                || crate::trusted::unique_nearby_mailbox(&snapshot).is_some())
         {
             let focus = self.current_work.clone();
-            self.stop_active_movement_for_handoff("mailbox detour no longer needed").await;
+            self.stop_active_movement_for_handoff("mailbox detour no longer needed")
+                .await;
             self.current_work = focus;
         }
         if self.waiting_for_hearth(&snapshot, Instant::now()) {
             return true;
         }
-        if let Some(running) = self.service_travel_recovery(&snapshot, Instant::now()).await {
+        if let Some(running) = self
+            .service_travel_recovery(&snapshot, Instant::now())
+            .await
+        {
             return running;
         }
         if self
@@ -3398,7 +3421,10 @@ impl LaneEngine {
         if let Some(running) = self.tick_global_corpse_loot().await {
             return running;
         }
-        if let Some(result) = self.service_quest_batch_maintenance(&snapshot, Instant::now()).await {
+        if let Some(result) = self
+            .service_quest_batch_maintenance(&snapshot, Instant::now())
+            .await
+        {
             return result;
         }
         if self.maintenance_eligible()
@@ -5850,7 +5876,12 @@ impl LaneEngine {
     }
 
     async fn tick_mailbox(&mut self, snapshot: &Snapshot) -> Option<bool> {
-        if !self.state.mission.permissions.contains(PermissionSet::ECONOMY) {
+        if !self
+            .state
+            .mission
+            .permissions
+            .contains(PermissionSet::ECONOMY)
+        {
             return None;
         }
         let now = Instant::now();
@@ -5891,14 +5922,22 @@ impl LaneEngine {
                 return Some(true);
             }
         }
-        if !snapshot.state.inventory.mailbox.authoritative || self.mailbox_source != Some(mailbox) || snapshot.state.session.new_mail {
+        if !snapshot.state.inventory.mailbox.authoritative
+            || self.mailbox_source != Some(mailbox)
+            || snapshot.state.session.new_mail
+        {
             self.mailbox_list_pending = Some((mailbox, generation, now + MAILBOX_ACTION_TIMEOUT));
             return Some(
                 self.propose_command(GameplayCommand::MailboxList { mailbox }, false)
                     .await,
             );
         }
-        if !self.state.mission.permissions.contains(PermissionSet::ASSET_TRANSFER) {
+        if !self
+            .state
+            .mission
+            .permissions
+            .contains(PermissionSet::ASSET_TRANSFER)
+        {
             return None;
         }
         for mail in snapshot.state.inventory.mailbox.mails.values() {
@@ -6891,8 +6930,15 @@ impl LaneEngine {
             self.repair_retry_after = Some(now + REPAIR_RETRY_DELAY);
             return None;
         }
-        let service_position = WorldPosition { map: position.map, point: destination, orientation: 0.0 };
-        if let Some(running) = self.try_service_hearth(snapshot, service_position, now).await {
+        let service_position = WorldPosition {
+            map: position.map,
+            point: destination,
+            orientation: 0.0,
+        };
+        if let Some(running) = self
+            .try_service_hearth(snapshot, service_position, now)
+            .await
+        {
             return Some(running);
         }
         self.queue_vendor_detour(service_position, MovementPurpose::RepairVendor);
@@ -7043,6 +7089,12 @@ impl LaneEngine {
             return;
         }
 
+        if self
+            .maybe_prepare_taxi(self.local_world_position(destination), work.id)
+            .await
+        {
+            return;
+        }
         if let Some(pending) = self.pending_travel_preparation {
             if pending.destination != self.local_world_position(destination)
                 || pending.work_id != work.id
@@ -7284,6 +7336,9 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
+        if self.hold_taxi_travel() {
+            return true;
+        }
         if self.login_pending() || self.pending_debug.is_some() {
             return true;
         }
@@ -7908,7 +7963,9 @@ impl LaneEngine {
             if !is_quest_search_work(&movement)
                 && !matches!(
                     movement.purpose,
-                    MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor | MovementPurpose::Mailbox
+                    MovementPurpose::RepairVendor
+                        | MovementPurpose::RepairFundingVendor
+                        | MovementPurpose::Mailbox
                 )
             {
                 self.current_work = None;
@@ -8797,7 +8854,10 @@ impl LaneEngine {
             self.complete_local_candidate(movement, Some("movement_failed"));
         } else if movement.purpose == MovementPurpose::FrostmaneExploration {
             self.defer_frostmane_exploration();
-        } else if matches!(movement.purpose, MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor) {
+        } else if matches!(
+            movement.purpose,
+            MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor
+        ) {
             self.repair_funding = None;
             self.repair_retry_after = Some(Instant::now() + REPAIR_RETRY_DELAY);
         }
@@ -12854,6 +12914,18 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if self.taxi_travel.holds_activation()
+            || (matches!(
+                &action.command,
+                GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. }
+            ) && (!self.runtime_tuning.maintenance.auto_taxi_enabled
+                || self.repair_funds_need_protection(&Snapshot::from_state(
+                    &self.state.authoritative,
+                ))))
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         if action.origin == PlanOrigin::SystemPolicy
             && (matches!(&action.command, GameplayCommand::BindInn { .. })
                 && !self.runtime_tuning.maintenance.auto_bind_inn_enabled
@@ -13024,7 +13096,9 @@ impl LaneEngine {
                 && wow_policy::economy::vendor::safe_nearby_vendor_sales(&snapshot)
                     .iter()
                     .any(|candidate| candidate.allows_sale(*item, *item_guid, *count));
-            if self.bag_relief_sale_pending.is_some() || !(funding_sale || repair_funding_sale || nearby_sale) {
+            if self.bag_relief_sale_pending.is_some()
+                || !(funding_sale || repair_funding_sale || nearby_sale)
+            {
                 self.last_dispatch = DispatchOutcome::Rejected;
                 return true;
             }
@@ -14001,6 +14075,7 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.taxi_travel = Default::default();
         self.login_started = None;
         self.last_overpower_attempt = None;
         self.shaman_totems = Default::default();
@@ -17369,7 +17444,9 @@ mod tests {
         mob.health = Some((90, 100));
         let mut stale_corpse = mob.clone();
         stale_corpse.mark_dead();
-        engine.post_combat_loot.push_back((target, Instant::now(), Some(stale_corpse.clone())));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), Some(stale_corpse.clone())));
         let snapshot = engine.snapshot_with_post_combat_corpse(
             Snapshot::from_state(&engine.state.authoritative),
             target,
@@ -17441,7 +17518,9 @@ mod tests {
             },
         );
         let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), authoritative);
-        engine.post_combat_loot.push_back((target, Instant::now(), Some(corpse)));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), Some(corpse)));
 
         let actual_snapshot = engine.snapshot_with_post_combat_corpse(
             Snapshot::from_state(&engine.state.authoritative),
@@ -20849,7 +20928,9 @@ mod tests {
             },
         );
         let (mut engine, mut proxy_rx) = test_engine(Mission::quest(MissionId(1)), authoritative);
-        engine.post_combat_loot.push_back((target, Instant::now(), None));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), None));
         engine.pending_quest_action = Some(PendingQuestAction::CorpseLoot {
             target,
             baseline_generation: 0,
@@ -20924,7 +21005,9 @@ mod tests {
     async fn third_loot_rejection_releases_quest_work() {
         let (mut engine, _rx) = test_engine(Mission::quest(MissionId(1)), Default::default());
         let target = EntityId(77);
-        engine.post_combat_loot.push_back((target, Instant::now(), None));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), None));
         for attempt in 1..=3 {
             engine.pending_quest_action = Some(PendingQuestAction::CorpseLoot {
                 target,
@@ -20969,7 +21052,9 @@ mod tests {
             baseline_generation: 0,
             started: Instant::now(),
         });
-        engine.post_combat_loot.push_back((target, Instant::now(), None));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), None));
 
         assert!(
             engine
@@ -21421,7 +21506,9 @@ mod tests {
             baseline_generation: 0,
             started: Instant::now(),
         });
-        engine.post_combat_loot.push_back((target, Instant::now(), None));
+        engine
+            .post_combat_loot
+            .push_back((target, Instant::now(), None));
 
         assert!(
             engine

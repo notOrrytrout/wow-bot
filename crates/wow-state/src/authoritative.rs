@@ -23,6 +23,8 @@ pub struct AuthoritativeState {
     pub battleground: BattlegroundState,
     pub revision: StateRevision,
     pub session: SessionState,
+    #[serde(default)]
+    pub taxi: crate::taxi::TaxiState,
     pub position: PositionState,
     #[serde(default)]
     pub transport: TransportState,
