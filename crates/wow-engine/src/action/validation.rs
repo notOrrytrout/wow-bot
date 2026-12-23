@@ -115,13 +115,11 @@ impl ActionValidator {
                             wow_infra::world_knowledge::VendorKind::Sell,
                         )
             }) || !wow_policy::economy::vendor::safe_bag_relief_sales(snapshot)
-                .iter()
-                .any(|candidate| {
-                    candidate.guid == *item_guid
-                        && candidate.item == *item
-                        && *count > 0
-                        && *count <= candidate.count
-                }))
+                .into_iter()
+                .chain(wow_policy::economy::vendor::safe_nearby_vendor_sales(
+                    snapshot,
+                ))
+                .any(|candidate| candidate.allows_sale(*item, *item_guid, *count)))
         {
             return reject(
                 "unsafe_gray_sale",

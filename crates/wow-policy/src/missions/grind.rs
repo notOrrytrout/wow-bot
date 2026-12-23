@@ -15,11 +15,31 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
     if creature.is_empty() {
         return None;
     }
-    select_grind_target(snapshot, GRIND_TARGET_MAX_DISTANCE_YARDS, |entity| {
+    select_named_grind_target_matching(snapshot, |entity| {
         entity.name.as_deref().is_some_and(|name| {
             !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(creature)
         })
     })
+}
+
+/// Named Grind requires a target at or above the player level when both are known.
+/// The caller provides name matching and any additional eligibility checks.
+pub fn select_named_grind_target_matching(
+    snapshot: &Snapshot,
+    eligible: impl Fn(&wow_state::entities::EntityState) -> bool,
+) -> Option<EntityId> {
+    select_grind_target_with_safety(
+        snapshot,
+        GRIND_TARGET_MAX_DISTANCE_YARDS,
+        eligible,
+        |snapshot, target| {
+            crate::combat::pull::voluntary_pull_is_safe_with_level_rule(
+                snapshot,
+                target,
+                |player, target| target >= player,
+            )
+        },
+    )
 }
 
 /// Reuse the same observed-hostile and voluntary-pull checks within a caller's local envelope.
@@ -27,6 +47,20 @@ pub fn select_grind_target(
     snapshot: &Snapshot,
     max_distance: f32,
     eligible: impl Fn(&wow_state::entities::EntityState) -> bool,
+) -> Option<EntityId> {
+    select_grind_target_with_safety(
+        snapshot,
+        max_distance,
+        eligible,
+        crate::combat::pull::voluntary_pull_is_safe,
+    )
+}
+
+fn select_grind_target_with_safety(
+    snapshot: &Snapshot,
+    max_distance: f32,
+    eligible: impl Fn(&wow_state::entities::EntityState) -> bool,
+    pull_is_safe: impl Fn(&Snapshot, EntityId) -> bool,
 ) -> Option<EntityId> {
     if !max_distance.is_finite() || max_distance < 0. || player_is_engaged(snapshot) {
         return None;
@@ -51,7 +85,9 @@ pub fn select_grind_target(
             .filter(|entity| {
                 entity.id != player_id
                     && entity.kind == EntityKind::Unit
-                    && entity.hostile
+                    && (entity.hostile
+                        || entity.faction_reaction
+                            == wow_state::entities::FactionReaction::Neutral)
                     && !entity.is_dead()
                     && eligible(entity)
             })
@@ -61,7 +97,7 @@ pub fn select_grind_target(
                 if distance > max_distance {
                     return None;
                 }
-                if !crate::combat::pull::voluntary_pull_is_safe(snapshot, target.id) {
+                if !pull_is_safe(snapshot, target.id) {
                     return None;
                 }
                 Some((target.id, distance))
@@ -200,12 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dead_player_non_hostile_and_level_unsafe_targets_but_allows_unknown_level() {
+    fn rejects_dead_player_non_hostile_and_below_level_targets_but_allows_unknown_level() {
         let (mut state, player) = snapshot();
         let dead = hostile(&mut state, 2, "Wolf", 2.0);
         state.entities.0.get_mut(&dead).unwrap().health = Some((0, 100));
-        let too_high = hostile(&mut state, 3, "Wolf", 3.0);
-        state.entities.0.get_mut(&too_high).unwrap().level = Some(13);
+        let too_low = hostile(&mut state, 3, "Wolf", 3.0);
+        state.entities.0.get_mut(&too_low).unwrap().level = Some(9);
         let non_hostile = hostile(&mut state, 4, "Wolf", 4.0);
         state.entities.0.get_mut(&non_hostile).unwrap().hostile = false;
         let player_entity = EntityId(5);
@@ -229,16 +265,41 @@ mod tests {
         state.entities.0.get_mut(&player).unwrap().level = None;
         assert_eq!(
             select_named_grind_target(&Snapshot::from_state(&state), "Wolf"),
-            Some(too_high),
-            "missing player level leaves the old relative-level limit unapplied"
+            Some(too_low),
+            "missing player level leaves the relative-level rule unapplied"
         );
 
-        state.entities.0.get_mut(&too_high).unwrap().level = None;
+        state.entities.0.get_mut(&too_low).unwrap().level = None;
         assert_eq!(
             select_named_grind_target(&Snapshot::from_state(&state), "Wolf"),
-            Some(too_high),
+            Some(too_low),
             "unknown target level is allowed; entity rank is not available to infer"
         );
+    }
+
+    #[test]
+    fn named_grind_accepts_equal_and_higher_levels_without_changing_generic_pulls() {
+        let (mut state, _) = snapshot();
+        let target = hostile(&mut state, 2, "Wolf", 30.0);
+        for (level, named_eligible, generic_eligible) in [
+            (9, false, true),
+            (10, true, true),
+            (11, true, true),
+            (13, true, false),
+        ] {
+            state.entities.0.get_mut(&target).unwrap().level = Some(level);
+            let snapshot = Snapshot::from_state(&state);
+            assert_eq!(
+                select_named_grind_target(&snapshot, "Wolf"),
+                named_eligible.then_some(target),
+                "named grind at level {level}"
+            );
+            assert_eq!(
+                select_grind_target(&snapshot, GRIND_TARGET_MAX_DISTANCE_YARDS, |_| true),
+                generic_eligible.then_some(target),
+                "generic pull at level {level}"
+            );
+        }
     }
 
     #[test]

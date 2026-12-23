@@ -394,7 +394,9 @@ pub fn decide_next_with_nearby_services(
     {
         return decision;
     }
-    if let Some(decision) = recovery_supply_restock(snapshot, retry_after, now, nearby_sell_vendor)
+    if gear_ready_for_recovery_purchase(snapshot, player, now, nearby_sell_vendor)
+        && let Some(decision) =
+            recovery_supply_restock(snapshot, retry_after, now, nearby_sell_vendor)
     {
         return decision;
     }
@@ -1696,6 +1698,35 @@ fn equipment_decision(
         return None;
     }
     gear_vendor_upgrade(snapshot, player, retry, now, vendor)
+}
+
+/// Discretionary recovery purchases follow the same observed gear policy.
+/// A retry delay is not evidence that a known usable upgrade has been handled.
+fn gear_ready_for_recovery_purchase(
+    snapshot: &Snapshot,
+    player: EntityId,
+    now: Instant,
+    vendor: Option<EntityId>,
+) -> bool {
+    let inventory = &snapshot.state.inventory;
+    let Some(vendor) = vendor else {
+        return false;
+    };
+    inventory.money_authoritative
+        && inventory.free_slots_authoritative
+        && snapshot.state.capabilities.class_id.is_some()
+        && crate::gear::player_level(snapshot, player).is_some()
+        && vendor_gear_purchase_allowed(snapshot, player)
+        && inventory
+            .equipped_items
+            .values()
+            .all(|item| *item == 0 || inventory.item_metadata.contains_key(item))
+        && inventory.vendor == Some(vendor)
+        && inventory
+            .vendor_inventory
+            .as_ref()
+            .is_some_and(|list| list.vendor == vendor)
+        && equipment_decision(snapshot, player, &BTreeMap::new(), now, Some(vendor)).is_none()
 }
 
 /// Reused for regular equipment maintenance and urgent full-bag relief.
@@ -4635,6 +4666,86 @@ mod tests {
             required_level: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn recovery_purchases_wait_for_observed_gear_and_then_use_existing_stock_budget() {
+        let (mut state, vendor, _) = gear_vendor_state();
+        let player = EntityId(7);
+        let now = Instant::now();
+        state.inventory.money_authoritative = true;
+        state.inventory.free_slots_authoritative = true;
+        state.auras.by_entity.entry(player).or_default();
+        state.inventory.item_metadata.insert(100, gear_metadata(10));
+        state.inventory.item_metadata.insert(
+            119,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Lesser Healing Potion".into(),
+                item_class: 0,
+                subclass: 1,
+                use_spell_id: 112,
+                required_level: 1,
+                ..Default::default()
+            },
+        );
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 500), gear_offer(119, 4, 100)],
+        });
+        let snapshot = Snapshot::from_state(&state);
+        assert!(!gear_ready_for_recovery_purchase(
+            &snapshot,
+            player,
+            now,
+            Some(vendor)
+        ));
+        assert_eq!(
+            decide_next_with_nearby_services(
+                &snapshot,
+                &BTreeMap::new(),
+                now,
+                false,
+                Some(vendor),
+                None,
+                false
+            ),
+            MaintenanceDecision::GearVendorBuy {
+                vendor,
+                item: 100,
+                slot: 3
+            }
+        );
+        state.inventory.equipped_items.insert(0, 100);
+        let snapshot = Snapshot::from_state(&state);
+        assert!(gear_ready_for_recovery_purchase(
+            &snapshot,
+            player,
+            now,
+            Some(vendor)
+        ));
+        assert_eq!(
+            decide_next_with_nearby_services(
+                &snapshot,
+                &BTreeMap::new(),
+                now,
+                false,
+                Some(vendor),
+                None,
+                false
+            ),
+            MaintenanceDecision::RecoveryVendorBuy {
+                vendor,
+                item: 119,
+                slot: 4,
+                lots: 1
+            }
+        );
+        state.inventory.money = 1_099;
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            recovery_supply_restock(&snapshot, &BTreeMap::new(), now, Some(vendor)),
+            None
+        );
     }
 
     #[test]

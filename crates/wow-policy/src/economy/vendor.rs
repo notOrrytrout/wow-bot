@@ -9,22 +9,51 @@ pub struct VendorTrashCandidate {
     pub unit_sell_price: u32,
 }
 
+impl VendorTrashCandidate {
+    pub fn allows_sale(&self, item: u32, guid: EntityId, count: u32) -> bool {
+        self.item == item && self.guid == guid && count > 0 && count <= self.count
+    }
+}
+
 /// Return only known gray items that are safe to sell. Unknown items and
 /// protected item classes remain in the bags.
 pub fn safe_gray_item_sales(state: &Snapshot) -> Vec<VendorTrashCandidate> {
-    safe_item_sales(state, None)
+    safe_item_sales(state, None, false)
 }
 
-/// Broader cleanup is only authorized by an observed full inventory.
+/// Broader cleanup is authorized by an observed full inventory, or at
+/// level `< 10` to sell clearly inferior worn-slot gear for money.
 pub fn safe_bag_relief_sales(state: &Snapshot) -> Vec<VendorTrashCandidate> {
     let inventory = &state.state.inventory;
-    let class = (inventory.free_slots_authoritative && inventory.free_slots == 0)
+    let is_sub_10 = state
+        .state
+        .session
+        .character_guid
+        .map(EntityId)
+        .and_then(|player| crate::gear::player_level(state, player))
+        .is_some_and(|lvl| lvl < 10);
+    let class = ((inventory.free_slots_authoritative && inventory.free_slots == 0) || is_sub_10)
         .then_some(state.state.capabilities.class_id)
         .flatten();
-    safe_item_sales(state, class)
+    safe_item_sales(state, class, is_sub_10)
 }
 
-fn safe_item_sales(state: &Snapshot, unusable_gear_class: Option<u8>) -> Vec<VendorTrashCandidate> {
+/// Routine cleanup can sell proven unusable or inferior ordinary gear at any
+/// level, even when bags have space. Keep upgrades and unknown equipment.
+pub fn safe_nearby_vendor_sales(state: &Snapshot) -> Vec<VendorTrashCandidate> {
+    safe_item_sales(state, state.state.capabilities.class_id, true)
+        .into_iter()
+        .filter(|candidate| {
+            crate::gear::usable_equipment_upgrade(state, candidate.item) == Some(false)
+        })
+        .collect()
+}
+
+fn safe_item_sales(
+    state: &Snapshot,
+    unusable_gear_class: Option<u8>,
+    sell_inferior_gear: bool,
+) -> Vec<VendorTrashCandidate> {
     if !state.state.inventory.instances_authoritative {
         return Vec::new();
     }
@@ -32,6 +61,7 @@ fn safe_item_sales(state: &Snapshot, unusable_gear_class: Option<u8>) -> Vec<Ven
     else {
         return Vec::new();
     };
+    let player = state.state.session.character_guid.map(EntityId);
     let mut candidates: Vec<_> = state
         .state
         .inventory
@@ -40,20 +70,35 @@ fn safe_item_sales(state: &Snapshot, unusable_gear_class: Option<u8>) -> Vec<Ven
         .filter_map(|instance| {
             let metadata = state.state.inventory.item_metadata.get(&instance.item)?;
             let protected_class = matches!(metadata.item_class, 0 | 1 | 5 | 7 | 12 | 13);
+            let unenchanted = state
+                .state
+                .inventory
+                .owned_item_permanent_enchants
+                .get(&instance.guid)
+                == Some(&0);
             let unusable_gear = matches!(metadata.quality, 1 | 2)
                 && unusable_gear_class.is_some_and(|class| {
                     crate::gear::permanently_unusable_equipment(metadata, class)
                 })
-                && state
-                    .state
-                    .inventory
-                    .owned_item_permanent_enchants
-                    .get(&instance.guid)
-                    == Some(&0);
+                && unenchanted;
+            let inferior_gear = sell_inferior_gear
+                && state.state.inventory.equipment_slots_authoritative
+                && matches!(metadata.item_class, 2 | 4)
+                && matches!(metadata.quality, 1 | 2)
+                && unenchanted
+                && player.is_some_and(|p| {
+                    crate::gear::best_slot(
+                        state,
+                        p,
+                        metadata,
+                        Some(crate::gear::UpgradePolicy::Owned),
+                    )
+                    .is_some_and(|c| !c.qualifies(crate::gear::UpgradePolicy::Owned))
+                });
             if instance.count == 0
                 || !super::bank::BACKPACK_SLOT_RANGE.contains(&instance.backpack_slot)
                 || protected_class
-                || (metadata.quality != 0 && !unusable_gear)
+                || (metadata.quality != 0 && !unusable_gear && !inferior_gear)
                 || metadata.sell_price == 0
                 || quest_items.contains(&instance.item)
                 || instance.item == 6948
@@ -147,6 +192,160 @@ mod tests {
         let reserve = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
         assert_eq!(copper_after_maintenance_reserve(reserve - 1), 0);
         assert_eq!(copper_after_maintenance_reserve(reserve + 40), 40);
+    }
+
+    #[test]
+    fn nearby_cleanup_preserves_gray_upgrades_and_unknown_equipment() {
+        use wow_state::entities::EntityState;
+        let mut state = AuthoritativeState::default();
+        let player = EntityId(7);
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(8);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                level: Some(10),
+                ..Default::default()
+            },
+        );
+        state.inventory.instances_authoritative = true;
+        state.inventory.instances.insert(
+            EntityId(5),
+            InventoryItemInstance {
+                item: 42,
+                guid: EntityId(5),
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            42,
+            ItemTemplateMetadata {
+                item_class: 4,
+                subclass: 1,
+                inventory_type: 1,
+                armor: 10,
+                sell_price: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            safe_bag_relief_sales(&Snapshot::from_state(&state)).len(),
+            1
+        );
+        assert!(safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty());
+        state.inventory.equipment_slots_authoritative = true;
+        assert!(safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty());
+        state.inventory.item_metadata.insert(
+            43,
+            ItemTemplateMetadata {
+                item_class: 4,
+                subclass: 1,
+                inventory_type: 1,
+                armor: 100,
+                ..Default::default()
+            },
+        );
+        state.inventory.equipped_items.insert(0, 43);
+        assert_eq!(
+            safe_nearby_vendor_sales(&Snapshot::from_state(&state)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn nearby_cleanup_sells_proven_inferior_ordinary_gear_at_higher_levels() {
+        use wow_state::entities::EntityState;
+        let mut state = AuthoritativeState::default();
+        let player = EntityId(7);
+        let guid = EntityId(5);
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(8);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                level: Some(20),
+                ..Default::default()
+            },
+        );
+        state.inventory.instances_authoritative = true;
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.free_slots_authoritative = true;
+        state.inventory.free_slots = 8;
+        state.inventory.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 42,
+                guid,
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        state.inventory.item_metadata.insert(
+            42,
+            ItemTemplateMetadata {
+                name: "Old cloth hood".into(),
+                item_class: 4,
+                subclass: 1,
+                inventory_type: 1,
+                armor: 10,
+                quality: 2,
+                sell_price: 10,
+                ..Default::default()
+            },
+        );
+        state.inventory.item_metadata.insert(
+            43,
+            ItemTemplateMetadata {
+                item_class: 4,
+                subclass: 1,
+                inventory_type: 1,
+                armor: 100,
+                quality: 2,
+                ..Default::default()
+            },
+        );
+        state.inventory.equipped_items.insert(0, 43);
+        assert!(
+            safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty(),
+            "unknown enchant"
+        );
+        state
+            .inventory
+            .owned_item_permanent_enchants
+            .insert(guid, 0);
+        for quality in [1, 2] {
+            state.inventory.item_metadata.get_mut(&42).unwrap().quality = quality;
+            let snapshot = Snapshot::from_state(&state);
+            assert!(
+                safe_bag_relief_sales(&snapshot).is_empty(),
+                "no bag pressure"
+            );
+            assert_eq!(safe_nearby_vendor_sales(&snapshot).len(), 1);
+        }
+        state.inventory.item_metadata.get_mut(&42).unwrap().quality = 3;
+        assert!(
+            safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty(),
+            "rare gear protected"
+        );
+        state.inventory.item_metadata.get_mut(&42).unwrap().quality = 2;
+        state
+            .inventory
+            .owned_item_permanent_enchants
+            .insert(guid, 42);
+        assert!(
+            safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty(),
+            "enchanted gear protected"
+        );
+        state
+            .inventory
+            .owned_item_permanent_enchants
+            .insert(guid, 0);
+        state.inventory.item_metadata.get_mut(&42).unwrap().armor = 200;
+        assert!(
+            safe_nearby_vendor_sales(&Snapshot::from_state(&state)).is_empty(),
+            "upgrade protected"
+        );
     }
 
     #[test]

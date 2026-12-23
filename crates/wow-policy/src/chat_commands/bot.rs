@@ -71,7 +71,7 @@ fn take_word(text: &str) -> Option<(&str, &str)> {
 }
 
 pub const BOT_HELP_LINES: &[&str] = &[
-    ".bot quest | .bot gather \"resource\" | .bot grind \"creature\" | .bot pvp bg | .bot goal \"text\"",
+    ".bot quest | .bot gather \"resource\" | .bot grind [\"creature\"] (current observed target if omitted) | .bot pvp bg | .bot goal \"text\"",
     ".bot party [auto|tank|healer|melee|ranged|support] | .bot raid [auto|tank|healer|melee|ranged|support]",
     ".bot auto (default questing with chat) | .bot on | .bot off | .bot clear | .bot forget | .bot status | .bot help",
     ".bot craft <recipe-spell-id> (one craft)",
@@ -175,6 +175,9 @@ pub fn parse(text: &str, mission_id: MissionId) -> Result<Option<BotCommand>, St
             Mission::profession_level(mission_id, recipe, target_rank, max_crafts)
                 .with_material_budget(budget),
         )));
+    }
+    if rest.eq_ignore_ascii_case("grind") {
+        return Ok(Some(BotCommand::Mission(Mission::grind(mission_id, ""))));
     }
     if let Some(arg) = command_arg(rest, "grind") {
         return Ok(Some(BotCommand::Mission(Mission::grind(mission_id, arg))));

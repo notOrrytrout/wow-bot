@@ -6,6 +6,16 @@ const CLUSTER_RADIUS_YARDS: f32 = 9.;
 /// Apply survival limits to an optional pull, not to a defensive response.
 /// Intent, target authorization, range, and spell validation stay with callers.
 pub fn voluntary_pull_is_safe(snapshot: &Snapshot, target: EntityId) -> bool {
+    voluntary_pull_is_safe_with_level_rule(snapshot, target, |player, target| {
+        target <= player.saturating_add(2)
+    })
+}
+
+pub(crate) fn voluntary_pull_is_safe_with_level_rule(
+    snapshot: &Snapshot,
+    target: EntityId,
+    level_eligible: impl FnOnce(u32, u32) -> bool,
+) -> bool {
     let state = &snapshot.state;
     let Some(target) = state.entities.0.get(&target) else {
         return false;
@@ -38,11 +48,14 @@ pub fn voluntary_pull_is_safe(snapshot: &Snapshot, target: EntityId) -> bool {
         .filter(|player| player.power_type == Some(0))
         .and_then(|player| player.power)
         .and_then(percentage);
-    let overtuned = matches!(
+    let level_ineligible = matches!(
         (player.and_then(|player| player.level), target.level),
-        (Some(player), Some(target)) if target > player.saturating_add(2)
+        (Some(player), Some(target)) if !level_eligible(player, target)
     );
-    if overtuned || health.is_some_and(|health| health < 45) || mana.is_some_and(|mana| mana < 20) {
+    if level_ineligible
+        || health.is_some_and(|health| health < 45)
+        || mana.is_some_and(|mana| mana < 20)
+    {
         return false;
     }
     let clustered = state
