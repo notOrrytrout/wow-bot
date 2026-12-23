@@ -34,7 +34,7 @@ pub struct Threat {
 /// Test an already planned route against the same nearby hostile observations
 /// used to select escape destinations.
 pub fn escape_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> bool {
-    crate::risk::routing::route_avoids_threats(start, points, danger, 18., 3.)
+    crate::risk::routing::route_avoids_threats(start, points, danger, 22., 3.)
 }
 
 const CASTER_REPOSITION_DISTANCE: f32 = 6.;

@@ -895,6 +895,8 @@ pub struct LaneEngine {
     loot_lifecycle: loot_lifecycle::LootLifecycle,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     chest_loot_retry_after: BTreeMap<EntityId, Instant>,
+    recent_deaths: std::collections::VecDeque<Instant>,
+    grind_recovery_until: Option<Instant>,
     bag_full_loot_targets: BTreeSet<EntityId>,
     bag_relief_equip_pending: Option<Instant>,
     bag_relief_list_pending: Option<(EntityId, Instant)>,
@@ -1076,6 +1078,8 @@ impl LaneEngine {
             loot_lifecycle: Default::default(),
             loot_retry_after: BTreeMap::new(),
             chest_loot_retry_after: BTreeMap::new(),
+            recent_deaths: std::collections::VecDeque::new(),
+            grind_recovery_until: None,
             bag_full_loot_targets: BTreeSet::new(),
             bag_relief_equip_pending: None,
             bag_relief_list_pending: None,
@@ -3308,6 +3312,27 @@ impl LaneEngine {
             match life_status {
                 PlayerLifeStatus::Dead => {
                     tracing::warn!(lane=?self.state.lane, "player death detected from authoritative health");
+                    let now = Instant::now();
+                    const DEATH_WINDOW: Duration = Duration::from_secs(600);
+                    const REPEAT_DEATH_THRESHOLD: usize = 3;
+                    const GRIND_FALLBACK_DURATION: Duration = Duration::from_secs(300);
+                    while self
+                        .recent_deaths
+                        .front()
+                        .is_some_and(|at| now.saturating_duration_since(*at) > DEATH_WINDOW)
+                    {
+                        self.recent_deaths.pop_front();
+                    }
+                    self.recent_deaths.push_back(now);
+                    if self.recent_deaths.len() >= REPEAT_DEATH_THRESHOLD {
+                        self.grind_recovery_until = Some(now + GRIND_FALLBACK_DURATION);
+                        tracing::warn!(
+                            lane = ?self.state.lane,
+                            deaths = self.recent_deaths.len(),
+                            grind_minutes = 5,
+                            "repeat deaths detected; temporarily grinding before resuming questing"
+                        );
+                    }
                 }
                 PlayerLifeStatus::Ghost => {
                     tracing::warn!(lane=?self.state.lane, ghost_aura_spell=wow_state::life::GHOST_AURA_SPELL_ID, "player ghost aura observed; entering death recovery");
@@ -3806,7 +3831,20 @@ impl LaneEngine {
         }
         match self.state.mission.intent.clone() {
             MissionIntent::Idle => true,
-            MissionIntent::Quest => self.tick_quest().await,
+            MissionIntent::Quest => {
+                if let Some(until) = self.grind_recovery_until {
+                    if Instant::now() < until {
+                        return self.tick_grind_own_level().await;
+                    }
+                    self.grind_recovery_until = None;
+                    self.recent_deaths.clear();
+                    tracing::info!(
+                        lane = ?self.state.lane,
+                        "repeat-death grind window elapsed; resuming questing"
+                    );
+                }
+                self.tick_quest().await
+            }
             MissionIntent::Gather { resource } => {
                 if resource.eq_ignore_ascii_case("fishing") {
                     self.tick_fishing().await
@@ -8500,6 +8538,47 @@ impl LaneEngine {
                 // than waiting for the next periodic scheduler pass.
                 return self.tick_mission().await;
             }
+            return true;
+        }
+        // On a long non-recovery travel leg, stop to turn in any ready quest
+        // giver we pass within 40 yards instead of walking right by them.
+        if distance > 40.0
+            && !movement.purpose.recovery()
+            && !matches!(movement.purpose, MovementPurpose::Escape)
+            && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+            && self
+                .state
+                .authoritative
+                .entities
+                .0
+                .get(
+                    &self
+                        .state
+                        .authoritative
+                        .session
+                        .character_guid
+                        .map(EntityId)
+                        .unwrap_or(EntityId(0)),
+                )
+                .and_then(wow_state::entities::EntityState::in_combat)
+                == Some(false)
+            && let Some((nearby_quest, nearby_giver, reason, _)) =
+                self.nearby_quest_turn_in(Instant::now(), Some(distance))
+            && !matches!(movement.work.key, QuestWorkKey::TurnIn { quest } if quest == nearby_quest)
+        {
+            tracing::info!(
+                lane = ?self.state.lane,
+                quest = nearby_quest,
+                giver = ?nearby_giver,
+                reason,
+                remaining = distance,
+                "interrupting long walk to turn in nearby ready quest"
+            );
+            self.stop_owned_movement(&movement, "nearby_quest_turn_in")
+                .await;
+            self.pending_movement = None;
+            self.cancel_route_job();
+            self.last_wait_reason = None;
             return true;
         }
         if locomotion == wow_navigation::LocomotionMode::Ground

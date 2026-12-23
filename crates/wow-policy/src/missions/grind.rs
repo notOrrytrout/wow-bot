@@ -309,9 +309,9 @@ mod tests {
     #[test]
     fn selects_nearest_exact_name_and_breaks_equal_distance_by_id() {
         let (mut state, _) = snapshot();
-        let farther = hostile(&mut state, 3, "Wolf", 12.0);
-        let nearer_high_id = hostile(&mut state, 9, "wolf", 7.0);
-        let nearer_low_id = hostile(&mut state, 2, "WOLF", -7.0);
+        let farther = hostile(&mut state, 3, "Wolf", 50.0);
+        let nearer_high_id = hostile(&mut state, 9, "wolf", 30.0);
+        let nearer_low_id = hostile(&mut state, 2, "WOLF", -30.0);
         hostile(&mut state, 1_000, "Dire Wolf", 1.0);
         let snapshot = Snapshot::from_state(&state);
 
@@ -452,12 +452,13 @@ mod tests {
         assert!(select_named_grind_target(&snapshot, "Wolf").is_none());
 
         state.entities.0.remove(&EntityId(5));
-        state.entities.0.get_mut(&player).unwrap().health = Some((74, 100));
+        state.entities.0.remove(&EntityId(4));
+        state.entities.0.get_mut(&player).unwrap().health = Some((84, 100));
         assert!(select_named_grind_target(&Snapshot::from_state(&state), "Wolf").is_none());
-        state.entities.0.get_mut(&player).unwrap().health = Some((75, 100));
-        state.entities.0.get_mut(&player).unwrap().power = Some((44, 100));
+        state.entities.0.get_mut(&player).unwrap().health = Some((85, 100));
+        state.entities.0.get_mut(&player).unwrap().power = Some((59, 100));
         assert!(select_named_grind_target(&Snapshot::from_state(&state), "Wolf").is_none());
-        state.entities.0.get_mut(&player).unwrap().power = Some((45, 100));
+        state.entities.0.get_mut(&player).unwrap().power = Some((60, 100));
         assert_eq!(
             select_named_grind_target(&Snapshot::from_state(&state), "Wolf"),
             Some(target)

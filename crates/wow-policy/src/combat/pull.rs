@@ -1,7 +1,7 @@
 use wow_domain::{EntityId, percentage::whole_percent};
 use wow_state::{Snapshot, entities::EntityKind};
 
-const CLUSTER_RADIUS_YARDS: f32 = 9.;
+const CLUSTER_RADIUS_YARDS: f32 = 18.;
 
 /// Apply survival limits to an optional pull, not to a defensive response.
 /// Intent, target authorization, range, and spell validation stay with callers.
@@ -148,9 +148,9 @@ fn voluntary_pull_rejection_with_level_rule(
         target_rank_pressure > 1. || equipment_pressure > 1.,
     ));
     (!(clustered == 0
-        || (clustered < 3
-            && health.is_none_or(|health| health >= 75)
-            && mana.is_none_or(|mana| mana >= 45))))
+        || (clustered == 1
+            && health.is_none_or(|health| health >= 85)
+            && mana.is_none_or(|mana| mana >= 60))))
     .then_some("cluster_or_resource_reserve")
 }
 
