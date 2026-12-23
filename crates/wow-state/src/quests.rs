@@ -69,16 +69,30 @@ pub struct QuestDefinition {
     pub items: Vec<QuestItemObjective>,
 }
 
+pub const QUEST_JOURNAL_CAPACITY: usize = 25;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuestState {
     #[serde(default)]
     pub journal_authoritative: bool,
+    #[serde(default)]
+    pub log_full_reported: bool,
     pub active: BTreeMap<u32, QuestProgress>,
     pub completed: Vec<u32>,
     pub giver_status: BTreeMap<EntityId, u8>,
     pub offers: BTreeMap<u32, QuestOffer>,
     pub definitions: BTreeMap<u32, QuestDefinition>,
     pub turn_in: BTreeMap<u32, QuestTurnInDialog>,
+}
+
+impl QuestState {
+    pub fn is_log_full(&self) -> bool {
+        self.log_full_reported || self.active.len() >= QUEST_JOURNAL_CAPACITY
+    }
+
+    pub fn has_authoritative_log_space(&self) -> bool {
+        self.journal_authoritative && !self.is_log_full()
+    }
 }
 
 #[cfg(test)]

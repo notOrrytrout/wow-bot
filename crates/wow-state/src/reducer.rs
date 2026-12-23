@@ -757,6 +757,11 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.quests.offers.remove(&quest);
             delta.changed.push("quests".into());
         }
+        ProtocolObservation::QuestLogFull => {
+            state.quests.log_full_reported = true;
+            delta.changed.push("quests".into());
+        }
+        ProtocolObservation::QuestGiverInvalid { .. } => {}
         ProtocolObservation::QuestDefinition { definition } => {
             state
                 .quests
@@ -770,6 +775,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::QuestJournalObserved => {
             state.quests.journal_authoritative = true;
+            state.quests.log_full_reported = false;
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestProgress {
@@ -788,12 +794,16 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestRemoved { quest } => {
-            state.quests.active.remove(&quest);
+            if state.quests.active.remove(&quest).is_some() {
+                state.quests.log_full_reported = false;
+            }
             state.quests.turn_in.remove(&quest);
             delta.changed.push("quests".into());
         }
         ProtocolObservation::QuestCompleted { quest } => {
-            state.quests.active.remove(&quest);
+            if state.quests.active.remove(&quest).is_some() {
+                state.quests.log_full_reported = false;
+            }
             state.quests.offers.remove(&quest);
             state.quests.turn_in.remove(&quest);
             record_quest_completion(state, quest);

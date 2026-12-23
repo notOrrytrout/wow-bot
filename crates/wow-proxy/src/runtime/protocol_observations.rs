@@ -394,11 +394,25 @@ mod tests {
     fn questgiver_reward_requires_complete_stock_payload() {
         let mut reward = [0; 24];
         reward[..4].copy_from_slice(&170_u32.to_le_bytes());
-        assert!(quest_observations(0x018F, &reward[..4]).is_empty());
+        assert!(quest_observations(0x0191, &reward[..4]).is_empty());
         assert!(matches!(
-            quest_observations(0x018F, &reward).as_slice(),
+            quest_observations(0x0191, &reward).as_slice(),
             [ProtocolObservation::QuestCompleted { quest: 170 }]
         ));
+    }
+
+    #[test]
+    fn quest_rejection_packets_are_not_reward_completion() {
+        assert!(matches!(
+            quest_observations(0x018F, &5_u32.to_le_bytes()).as_slice(),
+            [ProtocolObservation::QuestGiverInvalid { reason: 5 }]
+        ));
+        assert!(matches!(
+            quest_observations(0x0195, &[]).as_slice(),
+            [ProtocolObservation::QuestLogFull]
+        ));
+        assert!(quest_observations(0x018F, &[0; 24]).is_empty());
+        assert!(quest_observations(0x0195, &[0]).is_empty());
     }
 
     #[test]
@@ -1381,7 +1395,9 @@ pub(super) fn quest_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObserv
     const SMSG_GOSSIP_MESSAGE: u32 = 0x017D;
     const SMSG_QUESTGIVER_REQUEST_ITEMS: u32 = 0x018B;
     const SMSG_QUESTGIVER_OFFER_REWARD: u32 = 0x018D;
-    const SMSG_QUESTGIVER_QUEST_COMPLETE: u32 = 0x018F;
+    const SMSG_QUESTGIVER_QUEST_INVALID: u32 = 0x018F;
+    const SMSG_QUESTGIVER_QUEST_COMPLETE: u32 = 0x0191;
+    const SMSG_QUESTLOG_FULL: u32 = 0x0195;
     const SMSG_QUESTGIVER_STATUS_MULTIPLE: u32 = 0x0418;
     const SMSG_QUEST_QUERY_RESPONSE: u32 = 0x005D;
     match opcode {
@@ -1391,6 +1407,12 @@ pub(super) fn quest_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObserv
         SMSG_GOSSIP_MESSAGE => parse_gossip_message(body),
         SMSG_QUESTGIVER_REQUEST_ITEMS => parse_quest_request_items(body).into_iter().collect(),
         SMSG_QUESTGIVER_OFFER_REWARD => parse_quest_offer_reward(body).into_iter().collect(),
+        SMSG_QUESTGIVER_QUEST_INVALID => u32_le_at(body, 0)
+            .filter(|_| body.len() == 4)
+            .map(|reason| ProtocolObservation::QuestGiverInvalid { reason })
+            .into_iter()
+            .collect(),
+        SMSG_QUESTLOG_FULL if body.is_empty() => vec![ProtocolObservation::QuestLogFull],
         // Stock AzerothCore sends the complete 24-byte form from SendQuestReward.
         SMSG_QUESTGIVER_QUEST_COMPLETE => u32_le_at(body, 0)
             .filter(|quest| body.len() == 24 && *quest != 0)

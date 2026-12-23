@@ -3,6 +3,10 @@
 use super::*;
 use wow_state::LootOwnership;
 
+pub(super) type QueuedCorpse = (EntityId, Instant, Option<wow_state::entities::EntityState>);
+const CORPSE_QUEUE_CAPACITY: usize = 32;
+const CORPSE_QUEUE_LIFETIME: Duration = Duration::from_secs(60);
+
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // Stock UNIT_FLAG_LOOTING represents the visible corpse-loot pose. It is
 // not a window identity, inventory receipt, or close acknowledgement.
@@ -127,6 +131,255 @@ impl LootLifecycle {
 }
 
 impl LaneEngine {
+    pub(super) fn queue_post_combat_corpse(
+        &mut self,
+        target: EntityId,
+        corpse: Option<wow_state::entities::EntityState>,
+    ) {
+        if !self.state.mission.permissions.contains(PermissionSet::LOOT)
+            || self.looted_corpses.contains(&target)
+            || corpse.as_ref().is_some_and(|entity| {
+                matches!(
+                    entity.kind,
+                    wow_state::entities::EntityKind::Player
+                        | wow_state::entities::EntityKind::GameObject
+                )
+            })
+        {
+            return;
+        }
+        if let Some((_, _, cached)) = self
+            .post_combat_loot
+            .iter_mut()
+            .find(|(id, _, _)| *id == target)
+        {
+            if corpse.is_some() {
+                *cached = corpse;
+            }
+            return;
+        }
+        if self.post_combat_loot.len() < CORPSE_QUEUE_CAPACITY {
+            self.post_combat_loot
+                .push_back((target, Instant::now(), corpse));
+        }
+    }
+
+    pub(super) fn remove_queued_corpse(&mut self, target: EntityId) {
+        self.post_combat_loot.retain(|(id, _, _)| *id != target);
+        self.corpses_ready_to_loot.remove(&target);
+    }
+
+    /// The existing lifecycle is the confirmation authority even if urgent
+    /// combat cleared the pending action before its matching close arrived.
+    pub(super) fn confirm_interrupted_corpse_loot(&mut self, observation: &ProtocolObservation) {
+        if !matches!(
+            observation,
+            ProtocolObservation::LootClosed {
+                ownership: LootOwnership::Bot
+            }
+        ) {
+            return;
+        }
+        let inventory = &self.state.authoritative.inventory;
+        let Some(target) = inventory.current_loot else {
+            return;
+        };
+        if inventory.current_loot_owner != Some(LootOwnership::Bot)
+            || self.loot_lifecycle.completed != Some((target, inventory.bot_loot_generation))
+            || !self.post_combat_loot.iter().any(|(id, _, _)| *id == target)
+            || matches!(self.pending_quest_action, Some(PendingQuestAction::CorpseLoot { target: pending, .. } | PendingQuestAction::Loot { target: pending, .. }) if pending == target)
+        {
+            return;
+        }
+        self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Confirmed);
+        self.looted_corpses.insert(target);
+        self.remove_queued_corpse(target);
+    }
+
+    /// Shared post-combat scheduler. Mission-specific collection work uses the same
+    /// arrival, dispatch, and server-confirmation paths as these ordinary corpses.
+    pub(super) async fn tick_global_corpse_loot(&mut self) -> Option<bool> {
+        if !self.state.mission.permissions.contains(PermissionSet::LOOT) {
+            self.post_combat_loot.clear();
+            return None;
+        }
+        if self.post_combat_loot.is_empty()
+            && !matches!(
+                self.pending_quest_action,
+                Some(
+                    PendingQuestAction::CorpseLoot { .. }
+                        | PendingQuestAction::CorpseLootDelay { .. }
+                        | PendingQuestAction::Loot { .. }
+                )
+            )
+        {
+            return None;
+        }
+        let state = &self.state.authoritative;
+        let snapshot = Snapshot::from_state(state);
+        if self.player_is_dead()
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || state.inventory.trade.open
+            || self.fishing.waiting_for_bobber()
+            || state
+                .session
+                .character_guid
+                .map(EntityId)
+                .is_some_and(|player| {
+                    state
+                        .entities
+                        .0
+                        .get(&player)
+                        .and_then(|entity| entity.in_combat())
+                        == Some(true)
+                        || state
+                            .active_casts
+                            .get(&player)
+                            .is_some_and(|cast| cast.ends_at_ms > Millis::wall_clock_now().0)
+                })
+            || !wow_policy::combat::engagement::attackers(&snapshot).is_empty()
+        {
+            return None;
+        }
+        if self.observed_group_mission()
+            && wow_policy::group::encounter::from_observed(&snapshot)
+                .preferred_target
+                .is_some()
+        {
+            return None;
+        }
+        // A group combat cycle is not proof of kill ownership. Only the kill
+        // observation adds its corpse; allow a finished cycle to yield to it.
+        if let Some(PendingQuestAction::Combat {
+            target,
+            started,
+            cycle,
+        }) = self.pending_quest_action
+        {
+            if matches!(
+                self.state.mission.intent,
+                MissionIntent::Party { .. } | MissionIntent::Raid { .. }
+            ) && (started.elapsed() >= cycle
+                || state
+                    .entities
+                    .0
+                    .get(&target)
+                    .is_none_or(|entity| entity.is_dead()))
+            {
+                self.pending_quest_action = None;
+            }
+        }
+        if matches!(
+            self.pending_quest_action,
+            Some(
+                PendingQuestAction::CorpseLoot { .. }
+                    | PendingQuestAction::CorpseLootDelay { .. }
+                    | PendingQuestAction::Loot { .. }
+            )
+        ) {
+            if self.pending_quest_action_blocks() {
+                return Some(true);
+            }
+        }
+        if self.pending_quest_action.is_some()
+            || self.pending_accept.is_some()
+            || self.pending_turn_in.is_some()
+            || self.pending_giver_interaction.is_some()
+            || self
+                .loot_lifecycle
+                .blocks_open(&self.state.authoritative.inventory)
+        {
+            return None;
+        }
+        // Keep each corpse independent: a rejection, respawn, or stale target
+        // must not discard a different kill. Bound the queue and stale waits.
+        let now = Instant::now();
+        let state = &self.state.authoritative;
+        let player_map = self.active_mover_position().map(|position| position.map);
+        let stale: Vec<_> = self
+            .post_combat_loot
+            .iter()
+            .filter_map(|(target, queued_at, cached)| {
+                let observed = state.entities.0.get(target);
+                let dead = observed.is_some_and(|entity| entity.is_dead());
+                let stale = now.saturating_duration_since(*queued_at) >= CORPSE_QUEUE_LIFETIME
+                    || self.looted_corpses.contains(target)
+                    || (!self.bag_full_loot_targets.contains(target)
+                        && self
+                            .loot_retry_after
+                            .get(target)
+                            .is_some_and(|(_, retry)| retry.is_none()))
+                    || observed.is_some_and(|entity| {
+                        entity.health.is_some_and(|(hp, _)| hp > 0)
+                            || matches!(
+                                entity.kind,
+                                wow_state::entities::EntityKind::Player
+                                    | wow_state::entities::EntityKind::GameObject
+                            )
+                    })
+                    || observed
+                        .or(cached.as_ref())
+                        .and_then(|entity| entity.position)
+                        .zip(player_map)
+                        .is_some_and(|(position, map)| position.map != map)
+                    || (!dead
+                        && queued_at.elapsed() >= Duration::from_secs(2)
+                        && !cached.as_ref().is_some_and(|entity| entity.is_dead()));
+                stale.then_some(*target)
+            })
+            .collect();
+        for target in stale {
+            self.remove_queued_corpse(target);
+        }
+        let state = &self.state.authoritative;
+        if (state.inventory.free_slots_authoritative && state.inventory.free_slots == 0)
+            || !self.bag_full_loot_targets.is_empty()
+        {
+            return None;
+        }
+        // Prefer an arrival already in progress, then the first ready kill. A
+        // delayed retry must not keep another eligible corpse from being looted.
+        let ready = |(target, queued_at, cached): &QueuedCorpse| {
+            !self
+                .loot_retry_after
+                .get(target)
+                .is_some_and(|(_, retry)| retry.is_some_and(|deadline| deadline > now))
+                && (state
+                    .entities
+                    .0
+                    .get(target)
+                    .is_some_and(|entity| entity.is_dead())
+                    || queued_at.elapsed() >= Duration::from_secs(2)
+                        && cached.as_ref().is_some_and(|entity| entity.is_dead()))
+        };
+        let selected = self
+            .post_combat_loot
+            .iter()
+            .find(|queued| self.corpses_ready_to_loot.contains(&queued.0) && ready(queued))
+            .or_else(|| self.post_combat_loot.iter().find(|queued| ready(queued)));
+        let Some(&(target, _, _)) = selected else {
+            let (target, _, _) = self.post_combat_loot.front()?;
+            self.waiting(format!(
+                "post-combat corpse {target} is waiting for death evidence or its loot retry delay"
+            ));
+            return Some(true);
+        };
+        let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
+        tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "global post-combat corpse loot selected before next mission target");
+        Some(
+            self.dispatch_quest_semantic(
+                GameplayCommand::Loot(target),
+                PendingQuestAction::CorpseLoot {
+                    target,
+                    baseline_generation,
+                    started: now,
+                },
+            )
+            .await,
+        )
+    }
+
     pub(super) fn defer_unconfirmed_bot_loot(&mut self, target: EntityId) {
         if self.bag_full_loot_targets.contains(&target) {
             return;
@@ -171,13 +424,7 @@ impl LaneEngine {
         {
             self.pending_quest_action = None;
         }
-        if self
-            .post_combat_loot
-            .as_ref()
-            .is_some_and(|(id, _, _)| *id == target)
-        {
-            self.post_combat_loot = None;
-        }
+        self.remove_queued_corpse(target);
         self.expire_debug_processing_loot(target);
         self.defer_unconfirmed_bot_loot(target);
         let state = &self.state.authoritative;

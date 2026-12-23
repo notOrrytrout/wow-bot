@@ -189,6 +189,10 @@ pub enum ProtocolObservation {
     QuestAccepted {
         quest: u32,
     },
+    QuestLogFull,
+    QuestGiverInvalid {
+        reason: u32,
+    },
     QuestDefinition {
         definition: crate::quests::QuestDefinition,
     },

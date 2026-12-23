@@ -460,6 +460,64 @@ pub fn decide_next_with_nearby_services(
     MaintenanceDecision::Satisfied
 }
 
+/// Reuse the ordinary gear and supply selectors for a bounded nearby vendor
+/// visit. The caller still checks the observed vendor and stationary work.
+pub fn nearby_vendor_maintenance_decision(
+    snapshot: &Snapshot,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    vendor: EntityId,
+) -> Option<MaintenanceDecision> {
+    let player = EntityId(snapshot.state.session.character_guid?);
+    let class = snapshot.state.capabilities.class_id?;
+    let inventory = &snapshot.state.inventory;
+    if !snapshot.state.session.in_world
+        || !inventory.instances_authoritative
+        || !inventory.money_authoritative
+        || !inventory.free_slots_authoritative
+        || inventory.free_slots == 0
+        || inventory.trade.open
+        || !crate::safety::player_can_do_stationary_work(snapshot)
+        || snapshot
+            .state
+            .entities
+            .0
+            .get(&player)
+            .is_none_or(|unit| unit.is_dead() || unit.in_combat() != Some(false))
+    {
+        return None;
+    }
+    if let Some(decision) = equipment_decision(snapshot, player, retry_after, now, Some(vendor)) {
+        return Some(decision);
+    }
+    if class == 4
+        && let Some(decision) = rogue_poison_restock(snapshot, retry_after, now, Some(vendor))
+    {
+        return Some(decision);
+    }
+    if let Some(decision) = spell_reagent_restock(snapshot, retry_after, now, Some(vendor)) {
+        return Some(decision);
+    }
+    if gear_ready_for_recovery_purchase(snapshot, player, now, Some(vendor))
+        && let Some(decision) = recovery_supply_restock(snapshot, retry_after, now, Some(vendor))
+    {
+        return Some(decision);
+    }
+    ranged_ammo_maintenance(snapshot, retry_after, now, Some(vendor), player)
+}
+
+pub fn is_vendor_maintenance_decision(decision: &MaintenanceDecision) -> bool {
+    matches!(
+        decision,
+        MaintenanceDecision::VendorList { .. }
+            | MaintenanceDecision::VendorBuy { .. }
+            | MaintenanceDecision::GearVendorList { .. }
+            | MaintenanceDecision::GearVendorBuy { .. }
+            | MaintenanceDecision::RecoveryVendorBuy { .. }
+            | MaintenanceDecision::QueryItem { .. }
+    )
+}
+
 fn class_training(
     snapshot: &Snapshot,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -1948,10 +2006,8 @@ fn gear_vendor_upgrade(
         return None;
     }
     let money = inventory.money;
-    let budget = vendor_gear_purchase_budget_for_level(
-        money,
-        crate::gear::player_level(snapshot, player),
-    );
+    let budget =
+        vendor_gear_purchase_budget_for_level(money, crate::gear::player_level(snapshot, player));
     if budget == 0 {
         return None;
     }

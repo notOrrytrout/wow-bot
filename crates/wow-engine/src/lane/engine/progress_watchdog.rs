@@ -236,6 +236,7 @@ impl LaneEngine {
             MovementPurpose::Escape => "escape",
             MovementPurpose::CorpseRun => "corpse_run",
             MovementPurpose::RepairVendor => "repair",
+            MovementPurpose::RepairFundingVendor => "repair_funding_vendor",
             MovementPurpose::ClassTrainer => "class_trainer",
             MovementPurpose::ClassTrainingVendor => "class_training_vendor",
             MovementPurpose::ProfessionTrainer => "profession_trainer",

@@ -977,6 +977,13 @@ fn validate_quest_command(
 ) -> Result<(), ValidationOutcome> {
     match command {
         GameplayCommand::AcceptQuest { quest, giver } => {
+            if snapshot.state.quests.is_log_full() {
+                return Err(reject(
+                    "quest_log_full",
+                    "quest log has no available slot",
+                    true,
+                ));
+            }
             require_authoritative_entity(
                 snapshot,
                 Some(*giver),

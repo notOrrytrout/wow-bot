@@ -55,7 +55,7 @@ impl LaneEngine {
             || self.pending_turn_in.is_some()
             || self.pending_giver_interaction.is_some()
             || self.active_player_recovery.is_some()
-            || self.post_combat_loot.is_some()
+            || !self.post_combat_loot.is_empty()
             || state.active_casts.contains_key(&player)
             || state.control.mover.is_some()
             || state.position.moving
