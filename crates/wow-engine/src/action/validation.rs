@@ -522,9 +522,18 @@ fn validate_spatial_command(
     battleground_pvp_authorized: bool,
 ) -> Result<(), ValidationOutcome> {
     if snapshot.state.transport.attached == Some(true)
-        && matches!(command, GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } | GameplayCommand::StopMovement)
+        && matches!(
+            command,
+            GameplayCommand::MoveTo(_)
+                | GameplayCommand::FaceDirection { .. }
+                | GameplayCommand::StopMovement
+        )
     {
-        return Err(reject("transport_passenger", "ordinary ground movement is unavailable to an attached passenger", true));
+        return Err(reject(
+            "transport_passenger",
+            "ordinary ground movement is unavailable to an attached passenger",
+            true,
+        ));
     }
     match command {
         GameplayCommand::MoveTo(point) if !point.is_finite() => {
@@ -2137,9 +2146,15 @@ mod tests {
     fn transport_passenger_rejects_ordinary_motion_even_without_a_route() {
         let mut state = in_world_state();
         state.transport.attached = Some(true);
-        for command in [GameplayCommand::MoveTo(Vec3::new(1., 2., 3.)), GameplayCommand::FaceDirection { orientation: 1. }, GameplayCommand::StopMovement] {
-            assert!(matches!(validate_spatial_command(&Snapshot::from_state(&state), &command, false),
-                Err(ValidationOutcome::Rejected(ActionFailure { code, .. })) if code == "transport_passenger"));
+        for command in [
+            GameplayCommand::MoveTo(Vec3::new(1., 2., 3.)),
+            GameplayCommand::FaceDirection { orientation: 1. },
+            GameplayCommand::StopMovement,
+        ] {
+            assert!(
+                matches!(validate_spatial_command(&Snapshot::from_state(&state), &command, false),
+                Err(ValidationOutcome::Rejected(ActionFailure { code, .. })) if code == "transport_passenger")
+            );
         }
     }
 

@@ -451,12 +451,9 @@ mod tests {
         state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
         let combat = Snapshot::from_state(&state);
         assert_eq!(
-            nearest_opportunistic_chest(
-                &combat,
-                player,
-                OPPORTUNISTIC_CHEST_RANGE_YARDS,
-                &|_| false
-            ),
+            nearest_opportunistic_chest(&combat, player, OPPORTUNISTIC_CHEST_RANGE_YARDS, &|_| {
+                false
+            }),
             None
         );
 

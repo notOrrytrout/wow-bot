@@ -259,7 +259,8 @@ impl LaneEngine {
             && matches!(
                 self.state.mission.intent,
                 MissionIntent::Party { .. } | MissionIntent::Raid { .. }
-            ) && (started.elapsed() >= cycle
+            )
+            && (started.elapsed() >= cycle
                 || state
                     .entities
                     .0
@@ -275,7 +276,8 @@ impl LaneEngine {
                     | PendingQuestAction::CorpseLootDelay { .. }
                     | PendingQuestAction::Loot { .. }
             )
-        ) && self.pending_quest_action_blocks() {
+        ) && self.pending_quest_action_blocks()
+        {
             return Some(true);
         }
         if self.pending_quest_action.is_some()

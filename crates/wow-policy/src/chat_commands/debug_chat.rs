@@ -57,10 +57,8 @@ pub fn valid_gm_command(text: &str) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    !matches!(
-        lower.as_str(),
-        ".bot" | ".log" | ".test-say" | ".test-gm"
-    ) && !lower.starts_with(".bot ")
+    !matches!(lower.as_str(), ".bot" | ".log" | ".test-say" | ".test-gm")
+        && !lower.starts_with(".bot ")
         && !lower.starts_with(".log ")
         && !lower.starts_with(".test-say ")
         && !lower.starts_with(".test-gm ")
@@ -149,10 +147,7 @@ mod tests {
             parse_gm(".test-gm .levelup Twarrior 10").unwrap(),
             Some(".levelup Twarrior 10".into())
         );
-        assert_eq!(
-            parse_gm(".TEST-GM .gm on").unwrap(),
-            Some(".gm on".into())
-        );
+        assert_eq!(parse_gm(".TEST-GM .gm on").unwrap(), Some(".gm on".into()));
         assert_eq!(
             format_gm_command(".levelup Twarrior 10").unwrap(),
             ".test-gm .levelup Twarrior 10"

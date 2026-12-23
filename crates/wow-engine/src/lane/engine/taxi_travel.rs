@@ -125,8 +125,7 @@ impl LaneEngine {
                 if let Some((source, destination)) =
                     wow_policy::taxi::select_direct(&snapshot, request.flightmaster, goal)
                     && let Some(landing) =
-                        wow_infra::world_knowledge::taxi::direct_taxi_catalog()
-                            .node(destination)
+                        wow_infra::world_knowledge::taxi::direct_taxi_catalog().node(destination)
                 {
                     let _ = self
                         .propose_command(

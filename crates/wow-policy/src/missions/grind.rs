@@ -86,8 +86,7 @@ fn select_grind_target_with_safety(
                 entity.id != player_id
                     && entity.kind == EntityKind::Unit
                     && (entity.hostile
-                        || entity.faction_reaction
-                            == wow_state::entities::FactionReaction::Neutral)
+                        || entity.faction_reaction == wow_state::entities::FactionReaction::Neutral)
                     && !entity.is_dead()
                     && eligible(entity)
             })

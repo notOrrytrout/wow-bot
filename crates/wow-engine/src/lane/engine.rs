@@ -1,4 +1,5 @@
 mod gift_trade;
+mod local_vision;
 mod progress_watchdog;
 mod route_turn;
 mod scheduler_timing;
@@ -7,9 +8,7 @@ mod social_chat;
 mod survival;
 mod taxi_travel;
 mod transport_travel;
-mod local_vision;
 mod vision_travel;
-use transport_travel::{ActiveTransportLeg, SuspendedTransportIntent};
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
 use progress_watchdog::{
@@ -22,6 +21,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use transport_travel::{ActiveTransportLeg, SuspendedTransportIntent};
 use wow_control_proto::WorkerToProxy;
 use wow_domain::*;
 use wow_domain::{distance::Yards, percentage::whole_percent, time::Millis};
@@ -2327,7 +2327,10 @@ impl LaneEngine {
                         && self.state.authoritative.quests.active.contains_key(quest));
                 let transport_observation = matches!(&o, ProtocolObservation::Transport { .. });
                 let world_change = match &o {
-                    ProtocolObservation::WorldChanged { character_guid, position } => Some((*character_guid, *position)),
+                    ProtocolObservation::WorldChanged {
+                        character_guid,
+                        position,
+                    } => Some((*character_guid, *position)),
                     _ => None,
                 };
                 let world_pose = match &o {
@@ -2342,7 +2345,11 @@ impl LaneEngine {
                     if let Some(position) = position
                         && self.state.authoritative.position.player == Some(position)
                     {
-                        self.observe_vision_player_pose(position, self.state.authoritative.position.client_time, true);
+                        self.observe_vision_player_pose(
+                            position,
+                            self.state.authoritative.position.client_time,
+                            true,
+                        );
                     }
                 }
                 if transport_observation {
@@ -2771,7 +2778,10 @@ impl LaneEngine {
                     self.suspend_transport_for_world_change();
                 }
                 self.world_transfer_held = world_transfer_held;
-                if self.state.ownership != generation || self.state.movement_epoch != movement || !bot_allowed {
+                if self.state.ownership != generation
+                    || self.state.movement_epoch != movement
+                    || !bot_allowed
+                {
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
                 }
@@ -2785,7 +2795,10 @@ impl LaneEngine {
                     self.pending_quest_action = None;
                 }
                 if (!same_owner || (!world_transfer_held && !bot_allowed))
-                    && self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some())
+                    && self
+                        .pending_movement
+                        .as_ref()
+                        .is_some_and(|movement| movement.transport.is_some())
                 {
                     self.pending_movement = None;
                 }
@@ -7360,7 +7373,9 @@ impl LaneEngine {
         flags: u32,
         revision: StateRevision,
     ) {
-        if source == "player" && let Some(client_time) = client_time {
+        if source == "player"
+            && let Some(client_time) = client_time
+        {
             self.observe_vision_player_pose(position, client_time, false);
         }
         let Some(movement) = self.pending_movement.as_mut() else {
@@ -7426,17 +7441,32 @@ impl LaneEngine {
         // mission prerequisites to an attached/uncertain passenger, especially
         // during the fresh-world journal and object re-synchronization.
         if !self.player_life_status().requires_recovery()
-            && self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some_and(|leg|
-                leg.progress.phase == crate::movement::transport::TransportPhase::Riding))
+            && self.pending_movement.as_ref().is_some_and(|movement| {
+                movement.transport.is_some_and(|leg| {
+                    leg.progress.phase == crate::movement::transport::TransportPhase::Riding
+                })
+            })
             && self.transport_passenger_hold(self.pending_movement.as_ref())
         {
-            let Some(player) = self.state.authoritative.control.active_position(self.state.authoritative.position.player) else {
+            let Some(player) = self
+                .state
+                .authoritative
+                .control
+                .active_position(self.state.authoritative.position.player)
+            else {
                 self.waiting("waiting for authoritative passenger position".into());
                 return true;
             };
             let movement = self.pending_movement.take().expect("riding leg exists");
             self.local_vision.clear();
-            return self.tick_transport_leg(movement, player, self.state.authoritative.control.mover, None).await;
+            return self
+                .tick_transport_leg(
+                    movement,
+                    player,
+                    self.state.authoritative.control.mover,
+                    None,
+                )
+                .await;
         }
         if self.pending_movement.as_ref().is_some_and(|movement| {
             movement.resume_origin != PlanOrigin::Recovery
@@ -7708,16 +7738,23 @@ impl LaneEngine {
         // Prefer ordinary grounded navigation whenever it can reach the goal.
         // A local platform is a fallback after a failed grounded route, not
         // a reason to abandon an available walk or misread another floor.
-        let crosses_floor = local_candidate.as_ref().is_some_and(|(_, leg)|
-            (leg.boarding.point.z - leg.exit.point.z).abs() > 3.0);
-        let local_leg = if movement.route_failures > 0 { local_candidate } else { None };
+        let crosses_floor = local_candidate
+            .as_ref()
+            .is_some_and(|(_, leg)| (leg.boarding.point.z - leg.exit.point.z).abs() > 3.0);
+        let local_leg = if movement.route_failures > 0 {
+            local_candidate
+        } else {
+            None
+        };
         if player.map != movement.destination.map
             || movement.transport.is_some()
             || self.state.authoritative.transport.attached == Some(true)
             || local_leg.is_some()
         {
             self.local_vision.clear();
-            return self.tick_transport_leg(movement, player, mover, local_leg).await;
+            return self
+                .tick_transport_leg(movement, player, mover, local_leg)
+                .await;
         }
         let controlled_mover = mover.is_some();
         if movement.purpose == MovementPurpose::LocalExploration
@@ -7728,7 +7765,8 @@ impl LaneEngine {
                 .await;
             return true;
         }
-        let use_3d_arrival = crosses_floor || matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
+        let use_3d_arrival = crosses_floor
+            || matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
             || (movement.purpose == MovementPurpose::SearchArea
                 && matches!(
                     movement.work.key,
@@ -7772,12 +7810,16 @@ impl LaneEngine {
             });
         // Advisory sensing is bounded and asynchronous. Skip starting scans
         // during pending route planning and keep the authoritative step checks.
-        if distance > movement.acceptable_range && !route_planning_for_movement
+        if distance > movement.acceptable_range
+            && !route_planning_for_movement
             && let Some(context) = self.navigation_vision_context(&movement, player, locomotion)
             && let Some(controller) = self.movement_controller.clone()
         {
             self.local_vision.update(&controller, context).await;
-        } else if self.navigation_vision_context(&movement, player, locomotion).is_none() {
+        } else if self
+            .navigation_vision_context(&movement, player, locomotion)
+            .is_none()
+        {
             self.local_vision.clear();
         }
         let movement_failure = movement_failure(
@@ -7799,10 +7841,17 @@ impl LaneEngine {
             return true;
         }
 
-        let vision_route_state = if route_planning_for_movement { local_vision::VisionRouteState::Planning }
-            else if movement_failure == Some(MovementFailure::Stalled) { local_vision::VisionRouteState::Stalled }
-            else { local_vision::VisionRouteState::Progressing };
-        if self.try_vision_route_repair(&mut movement, player, locomotion, vision_route_state).await {
+        let vision_route_state = if route_planning_for_movement {
+            local_vision::VisionRouteState::Planning
+        } else if movement_failure == Some(MovementFailure::Stalled) {
+            local_vision::VisionRouteState::Stalled
+        } else {
+            local_vision::VisionRouteState::Progressing
+        };
+        if self
+            .try_vision_route_repair(&mut movement, player, locomotion, vision_route_state)
+            .await
+        {
             self.pending_movement = Some(movement);
             return true;
         }
@@ -8076,7 +8125,10 @@ impl LaneEngine {
                                 controller.install_route(plan, player.point);
                                 self.local_vision.clear();
                                 let installation_us = install_start.elapsed().as_micros();
-                                if !field_move && !movement.replanned_without_step && !movement.vision_repair_attempted {
+                                if !field_move
+                                    && !movement.replanned_without_step
+                                    && !movement.vision_repair_attempted
+                                {
                                     movement.operation_budget =
                                         movement.operation_budget.max(route_budget(cost));
                                 }
@@ -8380,9 +8432,18 @@ impl LaneEngine {
                         // the same normal planner and existing bounded retry policy.
                         if destination == vision_goal
                             && let Some(via) = vision_via
-                            && worker_controller.validate_grounded_waypoint(WorldPosition { point: via, ..route_start }).is_ok()
+                            && worker_controller
+                                .validate_grounded_waypoint(WorldPosition {
+                                    point: via,
+                                    ..route_start
+                                })
+                                .is_ok()
                             && let Ok(plan) = worker_controller.plan_ground_route_via(
-                                route_start, via, destination, &|| worker_token.is_cancelled())
+                                route_start,
+                                via,
+                                destination,
+                                &|| worker_token.is_cancelled(),
+                            )
                         {
                             return Ok(plan);
                         }
@@ -8573,11 +8634,22 @@ impl LaneEngine {
             Ok(None) => return self.handle_step_free_movement(movement).await,
             Err(error) => {
                 if matches!(error, wow_navigation::NavigationError::LocalGeometryBlocked) {
-                    if self.try_vision_route_repair(&mut movement, player, locomotion, local_vision::VisionRouteState::Failed).await {
+                    if self
+                        .try_vision_route_repair(
+                            &mut movement,
+                            player,
+                            locomotion,
+                            local_vision::VisionRouteState::Failed,
+                        )
+                        .await
+                    {
                         self.pending_movement = Some(movement);
                         return true;
                     }
-                    if self.wait_for_vision_confirmation(&mut movement, player, locomotion).await {
+                    if self
+                        .wait_for_vision_confirmation(&mut movement, player, locomotion)
+                        .await
+                    {
                         self.pending_movement = Some(movement);
                         return true;
                     }
@@ -8832,7 +8904,8 @@ impl LaneEngine {
     async fn abandon_transport(&mut self, movement: &PendingMovement, reason: String) -> bool {
         self.release_failed_route(movement);
         // Do not send a stop command to a passenger still attached to a transport.
-        if movement.transport.is_some() && self.state.authoritative.transport.attached == Some(false)
+        if movement.transport.is_some()
+            && self.state.authoritative.transport.attached == Some(false)
         {
             self.stop_owned_movement(movement, "transport_abandoned")
                 .await;
@@ -12879,7 +12952,12 @@ impl LaneEngine {
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
         if self.transport_passenger_hold(self.pending_movement.as_ref())
-            && matches!(action.command, GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } | GameplayCommand::StopMovement)
+            && matches!(
+                action.command,
+                GameplayCommand::MoveTo(_)
+                    | GameplayCommand::FaceDirection { .. }
+                    | GameplayCommand::StopMovement
+            )
         {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;

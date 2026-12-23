@@ -33,7 +33,8 @@ impl PendingMovement {
             | MovementPurpose::ClassTrainer
             | MovementPurpose::ClassTrainingVendor
             | MovementPurpose::ProfessionTrainer
-            | MovementPurpose::Banker | MovementPurpose::Mailbox => true,
+            | MovementPurpose::Banker
+            | MovementPurpose::Mailbox => true,
             _ => false,
         };
         if !routine || self.resume_origin == PlanOrigin::Recovery || self.awaiting_progress {
