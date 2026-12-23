@@ -360,7 +360,7 @@ fn timestamp_is_after_or_equal(candidate: u32, previous: u32) -> bool {
     candidate == previous || timestamp_is_after(candidate, previous)
 }
 
-fn movement_pose_is_finite(position: WorldPosition) -> bool {
+pub(super) fn movement_pose_is_finite(position: WorldPosition) -> bool {
     position.point.is_finite() && position.orientation.is_finite()
 }
 

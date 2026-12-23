@@ -464,6 +464,7 @@ mod tests {
         let owner = owner();
         GameplayDispatch::BotAction {
             command,
+            action_id: None,
             generation: owner.generation,
             movement_epoch: owner.movement_epoch,
             sequence: 1,

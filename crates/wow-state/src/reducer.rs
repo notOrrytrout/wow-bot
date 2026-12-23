@@ -209,7 +209,9 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         ProtocolObservation::TaxiClientAvailable { .. }
         | ProtocolObservation::TaxiMenu(_)
         | ProtocolObservation::TaxiActivationReply { .. } => {}
-        ProtocolObservation::ProjectionPerformance(_) | ProtocolObservation::SocialChat { .. } => {}
+        ProtocolObservation::ProjectionPerformance(_)
+        | ProtocolObservation::SocialChat { .. }
+        | ProtocolObservation::FacingWritten { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
             let reset = state.session.in_world
                 || state.session.character_guid.is_some()

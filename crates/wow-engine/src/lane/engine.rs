@@ -341,6 +341,9 @@ struct PendingFacing {
     blocked_command: GameplayCommand,
     samples: FacingSamples,
     initial_orientation: Option<f32>,
+    request_stamp: ValidityStamp,
+    written_pose: Option<WorldPosition>,
+    written_seen: bool,
     player_client_time_at_dispatch: u32,
     origin: PlanOrigin,
     target: Option<EntityId>,
@@ -351,8 +354,49 @@ struct PendingFacing {
     tolerance: f32,
     started_at: Instant,
     confirmed: bool,
-    quest: Option<(GameplayCommand, ValidityStamp, WorldPosition)>,
+    quest: Option<(GameplayCommand, WorldPosition)>,
     en_route_giver: bool,
+}
+
+impl PendingFacing {
+    fn authority_matches(&self, current: ValidityStamp) -> bool {
+        let stamp = self.request_stamp;
+        (
+            stamp.worker,
+            stamp.mission,
+            stamp.permission,
+            stamp.ownership,
+            stamp.movement,
+        ) == (
+            current.worker,
+            current.mission,
+            current.permission,
+            current.ownership,
+            current.movement,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AssumedFacing {
+    mover: EntityId,
+    orientation: f32,
+    expires_at: Instant,
+    // A written combat receipt is only usable for the associated combat target.
+    // None preserves the pre-existing bounded timeout fallback semantics.
+    combat_target: Option<EntityId>,
+}
+
+impl AssumedFacing {
+    fn applies_to(self, command: &GameplayCommand) -> bool {
+        self.combat_target.is_none_or(|target| {
+            matches!(
+                command,
+                GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
+            ) && crate::action::spatial::profile(command)
+                .is_some_and(|profile| profile.target == target)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -797,7 +841,7 @@ pub struct LaneEngine {
     facing_trace: Option<FacingTrace>,
     facing_transport_trace: Option<(ActionId, ActionId, Instant)>,
     pending_dismount: Option<PendingDismount>,
-    assumed_facing: Option<(EntityId, f32, Instant)>,
+    assumed_facing: Option<AssumedFacing>,
     pending_quest_action: Option<PendingQuestAction>,
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
     local_search: BTreeMap<SearchKey, local_search::LocalSweep>,
@@ -1530,6 +1574,15 @@ impl LaneEngine {
                     .await;
             }
             LaneMessage::Observation(o) => {
+                if let ProtocolObservation::FacingWritten {
+                    action,
+                    mover,
+                    position,
+                } = &o
+                {
+                    self.observe_written_facing(*action, *mover, *position);
+                    return true;
+                }
                 if let ProtocolObservation::ProjectionPerformance(report) = &o {
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2576,6 +2629,11 @@ impl LaneEngine {
                         pending.orientation,
                         pending.tolerance,
                     );
+                    // A subsequent matching-mover observation supersedes a local
+                    // write receipt, even if it contradicts the written heading.
+                    if pending.mover == mover {
+                        pending.written_pose = None;
+                    }
                 }
                 let mut wake_quest_facing = false;
                 if let (Some(pending), Some((mover, orientation))) =
@@ -2608,7 +2666,7 @@ impl LaneEngine {
                 }
                 if facing_observation.is_some_and(|(mover, _)| {
                     self.assumed_facing
-                        .is_some_and(|(assumed_mover, _, _)| Some(assumed_mover) == mover)
+                        .is_some_and(|assumed| Some(assumed.mover) == mover)
                 }) {
                     self.assumed_facing = None;
                 }
@@ -2725,6 +2783,7 @@ impl LaneEngine {
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
+                        self.assumed_facing = None;
                     }
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2741,6 +2800,7 @@ impl LaneEngine {
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
+                        self.assumed_facing = None;
                     }
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2760,6 +2820,8 @@ impl LaneEngine {
                     if stage != ActivationStage::Act {
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
+                        self.finish_pending_facing("cancelled", "activation_changed");
+                        self.assumed_facing = None;
                     }
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2794,6 +2856,8 @@ impl LaneEngine {
                     self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
+                    self.finish_pending_facing("cancelled", "control_changed");
+                    self.assumed_facing = None;
                 }
                 if self.state.ownership != generation || self.state.movement_epoch != movement {
                     self.fishing = Default::default();
@@ -2855,6 +2919,8 @@ impl LaneEngine {
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
                     self.suspended_transport = None;
+                    self.finish_pending_facing("cancelled", "movement_fence");
+                    self.assumed_facing = None;
                     self.state.movement_epoch = epoch;
                     self.cancel_route_job();
                     self.pending_movement = None;
@@ -3131,6 +3197,7 @@ impl LaneEngine {
             self.debug_vendor_quote = None;
             self.finish_debug_action("cancelled", "death_recovery");
             self.finish_pending_facing("cancelled", "death_recovery");
+            self.assumed_facing = None;
             self.clear_pending_quest_interactions();
             self.pending_quest_action = None;
             self.post_combat_loot.clear();
@@ -13155,7 +13222,19 @@ impl LaneEngine {
         }
         if crate::action::spatial::profile(&original_command).is_some() {
             if let Some(pending) = self.pending_facing.as_ref() {
-                if pending.quest.is_some() || pending.started_at.elapsed() < Duration::from_secs(1)
+                let written = pending.written_pose.is_some_and(|pose| {
+                    self.written_facing_is_current(pending, pose)
+                        && pending.origin == action_origin
+                        && crate::action::spatial::profile(&original_command)
+                            .is_some_and(|profile| pending.target == Some(profile.target))
+                        && matches!(
+                            original_command,
+                            GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
+                        )
+                });
+                if !written
+                    && (pending.quest.is_some()
+                        || pending.started_at.elapsed() < Duration::from_secs(1))
                 {
                     self.waiting(
                         "targeted action is waiting for authoritative facing confirmation".into(),
@@ -13163,32 +13242,36 @@ impl LaneEngine {
                     self.last_dispatch = DispatchOutcome::DeferredSpatial;
                     return true;
                 }
-                tracing::warn!(lane=?self.state.lane, mover=?pending.mover, orientation=pending.orientation, "facing request had no authoritative update after one second; using the sent direction for action validation");
+                let (outcome, reason) = if written {
+                    ("written_fallback", "local_facing_written")
+                } else {
+                    tracing::warn!(lane=?self.state.lane, mover=?pending.mover, orientation=pending.orientation, "facing request had no authoritative update after one second; using the sent direction for action validation");
+                    ("timeout_fallback", "timeout")
+                };
                 if let Some(mover) = pending.mover {
-                    self.assumed_facing = Some((
+                    self.assumed_facing = Some(AssumedFacing {
                         mover,
-                        pending.orientation,
-                        Instant::now() + Duration::from_secs(30),
-                    ));
+                        orientation: pending
+                            .written_pose
+                            .filter(|_| written)
+                            .map_or(pending.orientation, |pose| pose.orientation),
+                        expires_at: Instant::now() + Duration::from_secs(30),
+                        combat_target: if written { pending.target } else { None },
+                    });
                 }
-                self.finish_pending_facing("timeout_fallback", "timeout");
+                self.finish_pending_facing(outcome, reason);
             }
-            if let (Some((mover, orientation, expires_at)), Some(player)) =
+            if let (Some(assumed), Some(player)) =
                 (self.assumed_facing, snapshot.state.position.player.as_mut())
-                && expires_at > Instant::now()
+                && assumed.expires_at > Instant::now()
+                && assumed.applies_to(&original_command)
                 && self.state.authoritative.control.mover.is_none()
-                && self
-                    .state
-                    .authoritative
-                    .session
-                    .character_guid
-                    .map(EntityId)
-                    == Some(mover)
+                && self.authoritative_player_id() == Some(assumed.mover)
             {
-                player.orientation = orientation;
+                player.orientation = assumed.orientation;
             } else if self
                 .assumed_facing
-                .is_some_and(|(_, _, expires_at)| expires_at <= Instant::now())
+                .is_some_and(|assumed| assumed.expires_at <= Instant::now())
             {
                 self.assumed_facing = None;
             }
@@ -13567,9 +13650,58 @@ impl LaneEngine {
         }
     }
 
+    fn facing_pose_matches(&self, position: WorldPosition) -> bool {
+        self.active_mover_position().is_some_and(|current| {
+            current.map == position.map && current.point.distance(position.point) <= 0.75
+        })
+    }
+
+    fn written_facing_is_current(&self, pending: &PendingFacing, position: WorldPosition) -> bool {
+        pending.quest.is_none()
+            && matches!(
+                pending.blocked_command,
+                GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
+            )
+            && pending.authority_matches(self.state.stamp())
+            && self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+            && self.state.authoritative.session.in_world
+            && !self.world_transfer_held
+            && self.state.authoritative.control.mover.is_none()
+            && !self.state.authoritative.position.moving
+            && self.pending_movement.is_none()
+            && pending.mover == self.authoritative_player_id()
+            && position.point.is_finite()
+            && position.orientation.is_finite()
+            && crate::action::spatial::angular_distance(position.orientation, pending.orientation)
+                <= pending.tolerance
+            && self.facing_pose_matches(position)
+    }
+
+    fn observe_written_facing(
+        &mut self,
+        action: ActionId,
+        mover: EntityId,
+        position: WorldPosition,
+    ) {
+        if self.pending_facing.as_ref().is_some_and(|pending| {
+            !pending.written_seen
+                && pending.facing_action_id == action
+                && pending.mover == Some(mover)
+                && self.written_facing_is_current(pending, position)
+        }) && let Some(pending) = self.pending_facing.as_mut()
+        {
+            pending.written_pose = Some(position);
+            pending.written_seen = true;
+        }
+    }
+
     fn finish_pending_facing(&mut self, outcome: &'static str, reason: &'static str) {
         if let Some(pending) = self.pending_facing.take() {
-            if matches!(outcome, "observed" | "timeout_fallback") {
+            if matches!(
+                outcome,
+                "observed" | "timeout_fallback" | "written_fallback"
+            ) {
                 self.arm_facing_trace(&pending);
             } else {
                 self.facing_trace = None;
@@ -13591,7 +13723,7 @@ impl LaneEngine {
         if let Some(target) = pending.target {
             let result = match outcome {
                 "observed" => Some(ProgressOutcome::Confirmed),
-                "timeout_fallback" => Some(ProgressOutcome::Unconfirmed),
+                "timeout_fallback" | "written_fallback" => Some(ProgressOutcome::Unconfirmed),
                 _ => None,
             };
             if let Some(result) = result {
@@ -13671,6 +13803,7 @@ impl LaneEngine {
             "outcome": outcome, "reason": reason,
             "elapsed_ms": observed.duration_since(pending.started_at).as_millis() as u64,
             "authoritatively_confirmed": pending.confirmed,
+            "local_write_received": pending.written_seen,
             "target_movement_yards": target_movement_yards,
             "target_map_changed": pending.target_at_dispatch.zip(current).map(|(a,b)| a.map != b.map),
         }));
@@ -13678,21 +13811,7 @@ impl LaneEngine {
 
     async fn service_quest_facing(&mut self) -> Option<bool> {
         let pending = self.pending_facing.as_ref()?;
-        let (command, stamp, position) = pending.quest.as_ref()?;
-        let now = self.state.stamp();
-        let authority_unchanged = (
-            stamp.worker,
-            stamp.mission,
-            stamp.permission,
-            stamp.ownership,
-            stamp.movement,
-        ) == (
-            now.worker,
-            now.mission,
-            now.permission,
-            now.ownership,
-            now.movement,
-        );
+        let (command, position) = pending.quest.as_ref()?;
         let mover = self
             .state
             .authoritative
@@ -13706,12 +13825,10 @@ impl LaneEngine {
                 .0
                 .contains_key(&profile.target)
         });
-        if !authority_unchanged
+        if !pending.authority_matches(self.state.stamp())
             || pending.mover != mover
             || !present
-            || self.active_mover_position().is_none_or(|now| {
-                now.map != position.map || now.point.distance(position.point) > 0.75
-            })
+            || !self.facing_pose_matches(*position)
             || self.pending_movement.is_some()
         {
             self.finish_pending_facing("cancelled", "quest_prerequisite_changed");
@@ -13768,15 +13885,16 @@ impl LaneEngine {
                 "timeout"
             },
         );
-        let (command, _, _) = pending.quest.expect("checked quest prerequisite");
+        let (command, _) = pending.quest.expect("checked quest prerequisite");
         if !pending.confirmed
             && let Some(mover) = pending.mover
         {
-            self.assumed_facing = Some((
+            self.assumed_facing = Some(AssumedFacing {
                 mover,
-                pending.orientation,
-                Instant::now() + Duration::from_secs(1),
-            ));
+                orientation: pending.orientation,
+                expires_at: Instant::now() + Duration::from_secs(1),
+                combat_target: None,
+            });
         }
         self.diagnostic(DiagnosticStream::Transition, "quest_facing_resumed", serde_json::json!({
             "elapsed_ms": pending.started_at.elapsed().as_millis(), "confirmed": pending.confirmed,
@@ -14108,6 +14226,9 @@ impl LaneEngine {
                         blocked_action_id,
                         blocked_command: original_command.clone(),
                         initial_orientation,
+                        request_stamp: self.state.stamp(),
+                        written_pose: None,
+                        written_seen: false,
                         player_client_time_at_dispatch: self
                             .state
                             .authoritative
@@ -14143,9 +14264,8 @@ impl LaneEngine {
                         quest: self
                             .quest_lifecycle_confirmation(original_command)
                             .and_then(|_| {
-                                self.active_mover_position().map(|position| {
-                                    (original_command.clone(), self.state.stamp(), position)
-                                })
+                                self.active_mover_position()
+                                    .map(|position| (original_command.clone(), position))
                             }),
                         en_route_giver: false,
                         started_at: Instant::now(),
@@ -23507,6 +23627,263 @@ mod tests {
             (1, 1, 1, 1)
         );
         assert_eq!(samples.last_orientation, Some(1.));
+    }
+
+    #[tokio::test]
+    async fn written_combat_facing_reuses_validation_without_claiming_authoritative_confirmation() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        let player = engine.state.authoritative.position.player.unwrap();
+        let entity = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap();
+        entity.position = Some(WorldPosition {
+            point: Vec3::new(-2., 0., 0.),
+            ..player
+        });
+        entity.target = Some(EntityId(1));
+        entity.unit_flags = Some(0x0008_0000);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: std::f32::consts::PI,
+                        tolerance: std::f32::consts::FRAC_PI_6,
+                    },
+                    PlanOrigin::Recovery,
+                    &GameplayCommand::Attack(target),
+                    ActionId(535)
+                )
+                .await
+        );
+        let id = engine.pending_facing.as_ref().unwrap().facing_action_id;
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.id() == id));
+        let pose = WorldPosition {
+            orientation: std::f32::consts::PI,
+            ..player
+        };
+        // A queue receipt and a sample with the old heading cannot release the gate.
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: id,
+                accepted: true,
+            })
+            .await;
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position: player,
+                    moving: false,
+                    flags: 0,
+                    client_time: 1,
+                },
+            ))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_none()
+        );
+        for (bad_action, bad_mover, bad_pose) in [
+            (ActionId(id.get() + 1), EntityId(1), pose),
+            (id, EntityId(2), pose),
+            (id, EntityId(1), player),
+            (id, EntityId(1), WorldPosition { map: 1, ..pose }),
+        ] {
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::FacingWritten {
+                        action: bad_action,
+                        mover: bad_mover,
+                        position: bad_pose,
+                    },
+                ))
+                .await;
+            assert!(
+                engine
+                    .pending_facing
+                    .as_ref()
+                    .unwrap()
+                    .written_pose
+                    .is_none()
+            );
+        }
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::FacingWritten {
+                    action: id,
+                    mover: EntityId(1),
+                    position: pose,
+                },
+            ))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_some()
+        );
+        assert!(!engine.pending_facing.as_ref().unwrap().confirmed);
+        assert_eq!(
+            engine
+                .state
+                .authoritative
+                .position
+                .player
+                .unwrap()
+                .orientation,
+            player.orientation
+        );
+        assert!(
+            engine
+                .propose_recovery(GameplayCommand::Attack(target))
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Attack(target))
+        );
+        assert!(engine.pending_facing.is_none());
+        let assumed = engine.assumed_facing.unwrap();
+        assert!(assumed.applies_to(&GameplayCommand::Attack(target)));
+        assert!(!assumed.applies_to(&GameplayCommand::Attack(EntityId(target.0 + 1))));
+        assert!(!assumed.applies_to(&GameplayCommand::Interact(target)));
+        assert_eq!(
+            engine
+                .state
+                .authoritative
+                .position
+                .player
+                .unwrap()
+                .orientation,
+            player.orientation
+        );
+    }
+
+    #[tokio::test]
+    async fn subsequent_position_evidence_supersedes_written_facing_and_replay_cannot_rearm_it() {
+        let (mut engine, mut proxy, target) = interrupt_fixture();
+        let player = engine.state.authoritative.position.player.unwrap();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let pose = WorldPosition {
+            orientation: 1.,
+            ..player
+        };
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: pose.orientation,
+                        tolerance: 0.1,
+                    },
+                    PlanOrigin::Recovery,
+                    &GameplayCommand::Attack(target),
+                    ActionId(535)
+                )
+                .await
+        );
+        let id = engine.pending_facing.as_ref().unwrap().facing_action_id;
+        assert!(proxy.try_recv().is_ok());
+        let receipt = ProtocolObservation::FacingWritten {
+            action: id,
+            mover: EntityId(1),
+            position: pose,
+        };
+        engine
+            .handle(LaneMessage::Observation(receipt.clone()))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_some()
+        );
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position: player,
+                    moving: false,
+                    flags: 0,
+                    client_time: 1,
+                },
+            ))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_none()
+        );
+        engine.handle(LaneMessage::Observation(receipt)).await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_none()
+        );
+        assert!(!engine.pending_facing.as_ref().unwrap().confirmed);
+    }
+
+    #[tokio::test]
+    async fn written_facing_does_not_release_quest_or_fenced_work() {
+        let (mut engine, mut proxy) = en_route_quest_giver_fixture();
+        let giver = EntityId(44);
+        engine.pending_movement = None;
+        engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        let player = engine.state.authoritative.position.player.as_mut().unwrap();
+        player.orientation = 0.;
+        let player = *player;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Interact(giver), true)
+                .await
+        );
+        let id = engine.pending_facing.as_ref().unwrap().facing_action_id;
+        assert!(proxy.try_recv().is_ok());
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::FacingWritten {
+                    action: id,
+                    mover: engine.authoritative_player_id().unwrap(),
+                    position: WorldPosition {
+                        orientation: std::f32::consts::PI,
+                        ..player
+                    },
+                },
+            ))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_none()
+        );
+        assert!(proxy.try_recv().is_err());
+        engine
+            .handle(LaneMessage::MovementFence(
+                engine.state.movement_epoch.next(),
+            ))
+            .await;
+        assert!(engine.pending_facing.is_none());
+        assert!(engine.assumed_facing.is_none());
     }
 
     #[tokio::test]

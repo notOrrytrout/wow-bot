@@ -9,7 +9,7 @@ use wow_control_proto::{
     ActionTransportResult, OwnershipSnapshot as WireOwnership, ProxyToWorker, SupervisorCommand,
     WorkerToProxy,
 };
-use wow_domain::{GameplayCommand, MovementEpoch, OwnershipGeneration, PauseReasons};
+use wow_domain::{ActionId, GameplayCommand, MovementEpoch, OwnershipGeneration, PauseReasons};
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
 use wow_state::ProtocolObservation;
 
@@ -86,6 +86,7 @@ pub enum GameplayDispatch {
     Unfenced(GameplayCommand),
     BotAction {
         command: GameplayCommand,
+        action_id: Option<ActionId>,
         generation: OwnershipGeneration,
         movement_epoch: MovementEpoch,
         sequence: u64,
@@ -658,6 +659,7 @@ impl ConfiguredSessionActor {
                         let sequence = self.next_movement_sequence();
                         let dispatch = GameplayDispatch::BotAction {
                             command: action.into_command(),
+                            action_id: Some(id),
                             generation: owner.generation,
                             movement_epoch,
                             sequence,
@@ -743,6 +745,7 @@ impl ConfiguredSessionActor {
                         .upstream_tx
                         .send(GameplayDispatch::BotAction {
                             command: GameplayCommand::MoveTo(destination),
+                            action_id: None,
                             generation: owner.generation,
                             movement_epoch: owner.movement_epoch,
                             sequence,
@@ -789,6 +792,7 @@ impl ConfiguredSessionActor {
                         .upstream_tx
                         .send(GameplayDispatch::BotAction {
                             command: GameplayCommand::StopMovement,
+                            action_id: None,
                             generation: owner.generation,
                             movement_epoch: owner.movement_epoch,
                             sequence,
@@ -1376,6 +1380,7 @@ mod tests {
         let current_owner = actor.state.ownership.snapshot();
         let stale_world_dispatch = GameplayDispatch::BotAction {
             command: GameplayCommand::StopMovement,
+            action_id: None,
             generation: current_owner.generation,
             movement_epoch: current_owner.movement_epoch,
             sequence: 3,

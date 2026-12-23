@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use wow_domain::{EntityId, WorldPosition};
+use wow_domain::{ActionId, EntityId, WorldPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LootOwnership {
@@ -42,6 +42,12 @@ pub enum ProtocolObservation {
         moving: bool,
         flags: u32,
         client_time: u32,
+    },
+    /// Local facing packet was written under the bot movement fence; not a server observation.
+    FacingWritten {
+        action: ActionId,
+        mover: EntityId,
+        position: WorldPosition,
     },
     RunSpeedChanged {
         yards_per_second: f32,

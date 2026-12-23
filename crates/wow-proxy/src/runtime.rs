@@ -2555,12 +2555,14 @@ async fn configured_world(
                                 let written_owner = *account.ownership_state.borrow();
                                 drop(movement_guard);
                                 if let Some((position, moving, flags, client_time)) = movement {
-                                    // A set-facing packet is only a request. Keep the last
-                                    // server-observed orientation until the upstream object
-                                    // update confirms the turn.
                                     let current_owner = *ownership_state.borrow();
                                     let bot_visual_stamp = dispatch.bot_stamp();
-                                    if publish_movement_prediction
+                                    if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
+                                        // Keep the local encoding pose aligned with what was written;
+                                        // the worker receives a distinct non-authoritative receipt.
+                                        canonical_position = Some(position);
+                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation }).await;
+                                    } else if publish_movement_prediction
                                         && (bot_visual_stamp.is_none() || dispatch.is_current(current_owner, movement_world_generation))
                                     {
                                         shared.action_logs.position(
@@ -3390,20 +3392,26 @@ async fn run_headless_world_session(
                                 }
                                 let written_owner = *account.ownership_state.borrow();
                                 drop(movement_guard);
-                                if should_publish_movement_prediction(&command)
-                                    && let Some((position, moving, flags, client_time)) = movement
-                                {
-                                    shared.action_logs.position(
-                                        &account.config.account_name, "bot_prediction", position,
-                                        PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
-                                    ).await;
-                                    if controlled_mover.is_some() {
-                                        controlled_position = Some(position);
-                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
-                                    } else {
+                                if let Some((position, moving, flags, client_time)) = movement {
+                                    let current_owner = *account.ownership_state.borrow();
+                                    if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
                                         canonical_position = Some(position);
-                                        canonical_flags = flags;
-                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
+                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation }).await;
+                                    } else if should_publish_movement_prediction(&command)
+                                        && (dispatch.bot_stamp().is_none() || dispatch.is_current(current_owner, movement_world_generation))
+                                    {
+                                        shared.action_logs.position(
+                                            &account.config.account_name, "bot_prediction", position,
+                                            PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
+                                        ).await;
+                                        if controlled_mover.is_some() {
+                                            controlled_position = Some(position);
+                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
+                                        } else {
+                                            canonical_position = Some(position);
+                                            canonical_flags = flags;
+                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
+                                        }
                                     }
                                 }
                             }
@@ -3892,6 +3900,37 @@ fn should_publish_movement_prediction(command: &GameplayCommand) -> bool {
     !matches!(command, GameplayCommand::FaceDirection { .. })
 }
 
+/// Call only after the movement frame was successfully written. Do not publish
+/// a facing request as a server position observation or accept a stale owner.
+fn written_player_facing(
+    dispatch: &crate::configured_session::GameplayDispatch,
+    owner: crate::ownership::OwnershipSnapshot,
+    world_generation: u64,
+    controlled_mover: Option<EntityId>,
+    mover: Option<EntityId>,
+    position: WorldPosition,
+) -> Option<ProtocolObservation> {
+    let crate::configured_session::GameplayDispatch::BotAction {
+        command: GameplayCommand::FaceDirection { .. },
+        action_id: Some(action),
+        ..
+    } = dispatch
+    else {
+        return None;
+    };
+    if controlled_mover.is_some()
+        || !dispatch.is_current(owner, world_generation)
+        || !movement_pose_is_finite(position)
+    {
+        return None;
+    }
+    Some(ProtocolObservation::FacingWritten {
+        action: *action,
+        mover: mover?,
+        position,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct GameplayMovementContext {
     mover: Option<EntityId>,
@@ -4010,6 +4049,7 @@ mod bot_loot_target_tests {
         let command = GameplayCommand::Loot(EntityId(22));
         let dispatch = GameplayDispatch::BotAction {
             command: command.clone(),
+            action_id: None,
             generation: original.generation,
             movement_epoch: original.movement_epoch,
             sequence: 1,
@@ -4169,6 +4209,65 @@ mod gameplay_movement_context_tests {
         assert_eq!(context.mover, Some(EntityId(1)));
         assert_eq!(context.position, Some(player_position));
         assert_eq!(context.flags, 0x10);
+    }
+
+    #[test]
+    fn written_facing_receipt_requires_a_current_worker_action_and_player_mover() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        use wow_domain::ActionId;
+        let mut ownership = AccountOwnership::new(ControlMode::Bot);
+        let current = ownership.snapshot();
+        let action = ActionId(536);
+        let mover = EntityId(3163);
+        let position = WorldPosition {
+            map: 0,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 2.417,
+        };
+        let dispatch = GameplayDispatch::BotAction {
+            command: GameplayCommand::FaceDirection {
+                orientation: position.orientation,
+            },
+            action_id: Some(action),
+            generation: current.generation,
+            movement_epoch: current.movement_epoch,
+            sequence: 1,
+            world_generation: 7,
+        };
+        assert!(
+            matches!(written_player_facing(&dispatch, current, 7, None, Some(mover), position),
+            Some(ProtocolObservation::FacingWritten { action: id, mover: id_mover, position: pose })
+                if id == action && id_mover == mover && pose == position)
+        );
+        assert!(
+            written_player_facing(&dispatch, current, 8, None, Some(mover), position).is_none()
+        );
+        assert!(
+            written_player_facing(&dispatch, current, 7, Some(mover), Some(mover), position)
+                .is_none()
+        );
+        assert!(written_player_facing(&dispatch, current, 7, None, None, position).is_none());
+        let unfenced = GameplayDispatch::Unfenced(GameplayCommand::FaceDirection {
+            orientation: position.orientation,
+        });
+        assert!(
+            written_player_facing(&unfenced, current, 7, None, Some(mover), position).is_none()
+        );
+        ownership.player_attached_manual_off();
+        assert!(
+            written_player_facing(
+                &dispatch,
+                ownership.snapshot(),
+                7,
+                None,
+                Some(mover),
+                position
+            )
+            .is_none()
+        );
     }
 
     #[test]
