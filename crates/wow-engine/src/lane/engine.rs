@@ -36,6 +36,7 @@ mod battleground_escort;
 mod combat_evidence;
 mod combat_interrupt;
 mod companion_recovery;
+mod convenience;
 mod crafting;
 mod death_knight_openers;
 mod debug_action;
@@ -247,19 +248,7 @@ fn remembered_class_trainer_destination(
     remembered: &BTreeMap<u32, (WorldPosition, Instant)>,
     now: Instant,
 ) -> Option<WorldPosition> {
-    let position = snapshot
-        .state
-        .control
-        .active_position(snapshot.state.position.player)?;
-    remembered
-        .get(&position.map)
-        .filter(|(_, observed_at)| {
-            now.saturating_duration_since(*observed_at) <= CLASS_TRAINER_MEMORY_MAX_AGE
-        })
-        .map(|(trainer, _)| *trainer)
-        .filter(|trainer| {
-            trainer.point.distance(position.point) <= CLASS_TRAINER_DETOUR_RADIUS_YARDS
-        })
+    wow_policy::travel::remembered_service_destination(snapshot, remembered, now, CLASS_TRAINER_MEMORY_MAX_AGE, CLASS_TRAINER_DETOUR_RADIUS_YARDS)
 }
 
 struct RoutePlanJob {
@@ -385,6 +374,7 @@ enum MovementPurpose {
     ClassTrainingVendor,
     ProfessionTrainer,
     Banker,
+    Mailbox,
 }
 
 const TURN_IN_SEARCH_RANGE: f32 = 5.0;
@@ -865,6 +855,7 @@ pub struct LaneEngine {
     repair_extra_funding_attempted: bool,
     remembered_class_trainers: BTreeMap<u32, (WorldPosition, Instant)>,
     remembered_bankers: BTreeMap<u32, (WorldPosition, Instant)>,
+    convenience: convenience::ConvenienceState,
     class_training_character: Option<u64>,
     last_player_level: Option<u32>,
     class_training_due: bool,
@@ -1036,6 +1027,7 @@ impl LaneEngine {
             repair_extra_funding_attempted: false,
             remembered_class_trainers: BTreeMap::new(),
             remembered_bankers: BTreeMap::new(),
+            convenience: Default::default(),
             class_training_character: None,
             last_player_level: None,
             class_training_due: false,
@@ -1141,6 +1133,7 @@ impl LaneEngine {
                 | GameplayCommand::VendorBuy { .. }
                 | GameplayCommand::VendorSell { .. }
                 | GameplayCommand::RepairEquipment { .. }
+                | GameplayCommand::BindInn { .. }
                 | GameplayCommand::TrainerList { .. }
                 | GameplayCommand::TrainerBuy { .. }
                 | GameplayCommand::BankActivate { .. }
@@ -1744,6 +1737,10 @@ impl LaneEngine {
                     self.empty_quest_givers.clear();
                     self.last_overpower_attempt = None;
                     self.shaman_totems = Default::default();
+                    self.mailbox_list_pending = None;
+                    self.mailbox_source = None;
+                    self.mail_action_pending = None;
+                    self.mail_retry_after = None;
                 }
                 if let ProtocolObservation::Trade(trade) = &o
                     && (trade.partner.is_none()
@@ -2382,6 +2379,9 @@ impl LaneEngine {
                     self.remembered_bankers
                         .insert(position.map, (position, Instant::now()));
                 }
+                if let Some(id) = updated_entity {
+                    self.observe_service_memory(id, Instant::now());
+                }
                 let character = self.state.authoritative.session.character_guid;
                 if character != self.class_training_character {
                     let character_changed = self.class_training_character.is_some();
@@ -2393,6 +2393,7 @@ impl LaneEngine {
                     if character_changed {
                         self.remembered_class_trainers.clear();
                         self.remembered_bankers.clear();
+                        self.convenience = Default::default();
                         self.bank_travel_retry_after = None;
                     }
                 }
@@ -3270,6 +3271,16 @@ impl LaneEngine {
         {
             self.stop_active_movement_for_handoff("banker detour is no longer safe or needed")
                 .await;
+        }
+        if self.pending_movement.as_ref().is_some_and(|route| route.purpose == MovementPurpose::Mailbox)
+            && (!self.mailbox_travel_allowed(&snapshot) || crate::trusted::unique_nearby_mailbox(&snapshot).is_some())
+        {
+            let focus = self.current_work.clone();
+            self.stop_active_movement_for_handoff("mailbox detour no longer needed").await;
+            self.current_work = focus;
+        }
+        if self.waiting_for_hearth(&snapshot, Instant::now()) {
+            return true;
         }
         if let Some(running) = self.service_travel_recovery(&snapshot, Instant::now()).await {
             return running;
@@ -5199,6 +5210,9 @@ impl LaneEngine {
         if let Some(result) = self.tick_maintenance().await {
             return Some(result);
         }
+        if let Some(result) = self.tick_inn_bind(snapshot, Instant::now()).await {
+            return Some(result);
+        }
         if let Some(result) = self.tick_mailbox(snapshot).await {
             return Some(result);
         }
@@ -5836,6 +5850,9 @@ impl LaneEngine {
     }
 
     async fn tick_mailbox(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        if !self.state.mission.permissions.contains(PermissionSet::ECONOMY) {
+            return None;
+        }
         let now = Instant::now();
         let generation = snapshot.state.inventory.mailbox.generation;
         if let Some((pending_generation, deadline)) = self.mail_action_pending {
@@ -5857,7 +5874,9 @@ impl LaneEngine {
         if self.mail_retry_after.is_some_and(|deadline| deadline > now) {
             return None;
         }
-        let mailbox = crate::trusted::unique_nearby_mailbox(snapshot)?;
+        let Some(mailbox) = crate::trusted::unique_nearby_mailbox(snapshot) else {
+            return self.tick_mailbox_travel(snapshot, now).await;
+        };
         if let Some((requested_mailbox, request_generation, deadline)) = self.mailbox_list_pending {
             if !waiting_for_mail_observation(request_generation, generation, deadline, now) {
                 if generation == request_generation {
@@ -5872,12 +5891,15 @@ impl LaneEngine {
                 return Some(true);
             }
         }
-        if !snapshot.state.inventory.mailbox.authoritative || self.mailbox_source != Some(mailbox) {
+        if !snapshot.state.inventory.mailbox.authoritative || self.mailbox_source != Some(mailbox) || snapshot.state.session.new_mail {
             self.mailbox_list_pending = Some((mailbox, generation, now + MAILBOX_ACTION_TIMEOUT));
             return Some(
                 self.propose_command(GameplayCommand::MailboxList { mailbox }, false)
                     .await,
             );
+        }
+        if !self.state.mission.permissions.contains(PermissionSet::ASSET_TRANSFER) {
+            return None;
         }
         for mail in snapshot.state.inventory.mailbox.mails.values() {
             if mail.cod_copper != Some(0) {
@@ -6869,14 +6891,11 @@ impl LaneEngine {
             self.repair_retry_after = Some(now + REPAIR_RETRY_DELAY);
             return None;
         }
-        self.queue_vendor_detour(
-            WorldPosition {
-                map: position.map,
-                point: destination,
-                orientation: 0.0,
-            },
-            MovementPurpose::RepairVendor,
-        );
+        let service_position = WorldPosition { map: position.map, point: destination, orientation: 0.0 };
+        if let Some(running) = self.try_service_hearth(snapshot, service_position, now).await {
+            return Some(running);
+        }
+        self.queue_vendor_detour(service_position, MovementPurpose::RepairVendor);
         tracing::info!(lane=?self.state.lane, entry=vendor_entry, x=destination.x, y=destination.y, z=destination.z, "equipment repair selected a trusted local repair vendor hint");
         Some(true)
     }
@@ -7889,7 +7908,7 @@ impl LaneEngine {
             if !is_quest_search_work(&movement)
                 && !matches!(
                     movement.purpose,
-                    MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor
+                    MovementPurpose::RepairVendor | MovementPurpose::RepairFundingVendor | MovementPurpose::Mailbox
                 )
             {
                 self.current_work = None;
@@ -12835,6 +12854,15 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if action.origin == PlanOrigin::SystemPolicy
+            && (matches!(&action.command, GameplayCommand::BindInn { .. })
+                && !self.runtime_tuning.maintenance.auto_bind_inn_enabled
+                || matches!(&action.command, GameplayCommand::UseItemInstance { item, .. } if *item == wow_policy::travel::HEARTHSTONE_ITEM)
+                    && !self.runtime_tuning.maintenance.auto_hearthstone_enabled)
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         if action.origin != PlanOrigin::Recovery && self.blocked_arrival_target(&action.command) {
             self.last_dispatch = DispatchOutcome::Rejected;
             self.waiting("previously unconfirmed interaction remains blocked".into());
@@ -14053,6 +14081,11 @@ impl LaneEngine {
         self.repair_extra_funding_attempted = false;
         self.remembered_class_trainers.clear();
         self.remembered_bankers.clear();
+        self.convenience = Default::default();
+        self.mailbox_list_pending = None;
+        self.mailbox_source = None;
+        self.mail_action_pending = None;
+        self.mail_retry_after = None;
         self.bank_travel_retry_after = None;
         self.bank_open_pending = None;
         self.bank_deposit_pending = None;

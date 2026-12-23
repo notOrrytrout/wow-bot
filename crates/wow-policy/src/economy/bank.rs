@@ -85,20 +85,7 @@ pub fn remembered_banker_destination(
     max_age: std::time::Duration,
     max_distance: f32,
 ) -> Option<wow_domain::WorldPosition> {
-    let position = snapshot
-        .state
-        .control
-        .active_position(snapshot.state.position.player)?;
-    remembered
-        .get(&position.map)
-        .filter(|(_, observed_at)| {
-            now.checked_duration_since(*observed_at)
-                .is_some_and(|age| age <= max_age)
-        })
-        .map(|(banker, _)| *banker)
-        .filter(|banker| {
-            banker.map == position.map && banker.point.distance(position.point) <= max_distance
-        })
+    crate::travel::remembered_service_destination(snapshot, remembered, now, max_age, max_distance)
 }
 
 /// Choose backpack trade goods for one validated deposit action.

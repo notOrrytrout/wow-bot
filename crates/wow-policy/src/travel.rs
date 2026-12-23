@@ -139,6 +139,147 @@ pub fn select_travel_action(
     })
 }
 
+/// Optional service detours may use recent locations as navigation hints, never
+/// as authority to interact with an object that is absent from the current snapshot.
+pub fn remembered_service_destination(
+    snapshot: &wow_state::Snapshot,
+    remembered: &std::collections::BTreeMap<u32, (wow_domain::WorldPosition, std::time::Instant)>,
+    now: std::time::Instant,
+    max_age: std::time::Duration,
+    max_distance: f32,
+) -> Option<wow_domain::WorldPosition> {
+    let from = snapshot
+        .state
+        .control
+        .active_position(snapshot.state.position.player)?;
+    let (destination, observed_at) = remembered.get(&from.map)?;
+    (destination.map == from.map
+        && from.point.is_finite()
+        && destination.point.is_finite()
+        && now
+            .checked_duration_since(*observed_at)
+            .is_some_and(|age| age <= max_age)
+        && max_distance.is_finite()
+        && from.point.distance(destination.point) <= max_distance)
+        .then_some(*destination)
+}
+
+/// Voluntary service travel never interrupts combat, another cast, a group, a
+/// vehicle or transport, a mounted character, or uncertain player health.
+pub fn service_travel_safe(snapshot: &wow_state::Snapshot, now_ms: u64) -> bool {
+    let state = &snapshot.state;
+    let Some(player_id) = state.session.character_guid.map(wow_domain::EntityId) else {
+        return false;
+    };
+    let Some(player) = state.entities.0.get(&player_id) else {
+        return false;
+    };
+    state.session.in_world
+        && state.position.player.is_some_and(|p| p.point.is_finite())
+        && state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+        && state.control.mover.is_none()
+        && state.transport.attached != Some(true)
+        && surface_safety(Some(state.position.flags), None) != SurfaceSafety::Unsafe
+        && player.health.is_some_and(|(health, _)| health > 0)
+        && player.in_combat() == Some(false)
+        && player.mounted() == Some(false)
+        && !state
+            .auras
+            .has_any(player_id, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        && state.active_cast_at(player_id, now_ms).is_none()
+        && crate::combat::engagement::survival_attacker(snapshot).is_none()
+        && !state.inventory.trade.open
+        && state.inventory.current_loot.is_none()
+        && !state.desync.suspect
+}
+
+pub fn nearby_bind_inn(
+    snapshot: &wow_state::Snapshot,
+    now_ms: u64,
+) -> Option<wow_domain::EntityId> {
+    let state = &snapshot.state;
+    if !service_travel_safe(snapshot, now_ms) || state.position.moving {
+        return None;
+    }
+    let from = state.position.player?;
+    // The server has the final say; do not overwrite an unknown homebind or
+    // repeatedly rebind at nearby inns when the current home is already useful.
+    let home = state.session.homebind?;
+    if home.map == from.map && home.point.distance(from.point) < 3000.0 {
+        return None;
+    }
+    let mut inns = state.entities.0.values().filter(|entity| {
+        entity
+            .npc_flags
+            .is_some_and(|flags| flags & 0x0001_0000 != 0)
+            && !entity.hostile
+            && entity.faction_reaction != wow_state::entities::FactionReaction::Hostile
+            && crate::interaction::is_nearby_interactable_unit(entity, from, 5.0)
+    });
+    let inn = inns.next()?.id;
+    inns.next().is_none().then_some(inn)
+}
+
+pub const HEARTHSTONE_ITEM: u32 = 6948;
+pub const HEARTHSTONE_SPELL: u32 = 8690;
+
+/// Choose an owned, authoritative Hearthstone only when the observed bind
+/// point substantially cuts a requested same-map service journey.
+pub fn hearthstone_for_service(
+    snapshot: &wow_state::Snapshot,
+    destination: wow_domain::WorldPosition,
+    now_ms: u64,
+) -> Option<wow_domain::GameplayCommand> {
+    let state = &snapshot.state;
+    if !service_travel_safe(snapshot, now_ms)
+        || state.position.moving
+        || !state.inventory.instances_authoritative
+    {
+        return None;
+    }
+    let from = state.position.player?;
+    let home = state.session.homebind?;
+    if home.map != from.map
+        || destination.map != from.map
+        || !home.point.is_finite()
+        || !destination.point.is_finite()
+        || from.point.distance(destination.point) < 1200.0
+        || home.point.distance(destination.point) > 250.0
+        || state
+            .capabilities
+            .spell_cooldowns
+            .get(&HEARTHSTONE_SPELL)
+            .is_some_and(|deadline| *deadline > now_ms)
+    {
+        return None;
+    }
+    (state
+        .inventory
+        .item_metadata
+        .get(&HEARTHSTONE_ITEM)?
+        .use_spell_id
+        == HEARTHSTONE_SPELL)
+        .then_some(())?;
+    let stack = state
+        .inventory
+        .instances
+        .values()
+        .filter(|item| {
+            item.item == HEARTHSTONE_ITEM
+                && item.count > 0
+                && crate::economy::bank::BACKPACK_SLOT_RANGE.contains(&item.backpack_slot)
+        })
+        .min_by_key(|item| (item.backpack_slot, item.guid.0))?;
+    Some(wow_domain::GameplayCommand::UseItemInstance {
+        item: HEARTHSTONE_ITEM,
+        item_guid: stack.guid,
+        backpack_slot: stack.backpack_slot,
+        spell: HEARTHSTONE_SPELL,
+        target: None,
+        cast_count: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +288,96 @@ mod tests {
         AuthoritativeState, Snapshot,
         entities::{EntityKind, EntityState},
     };
+
+    fn service_fixture() -> AuthoritativeState {
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(wow_domain::WorldPosition {
+            map: 1,
+            point: wow_domain::Vec3::new(4000.0, 0.0, 0.0),
+            orientation: 0.0,
+        });
+        state.session.homebind = Some(wow_domain::WorldPosition {
+            map: 1,
+            point: wow_domain::Vec3::default(),
+            orientation: 0.0,
+        });
+        state.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn inn_bind_requires_authoritative_nearby_inn_and_distant_home() {
+        let mut state = service_fixture();
+        let inn = EntityState {
+            id: EntityId(9),
+            kind: EntityKind::Unit,
+            interactable: true,
+            npc_flags: Some(0x10000),
+            position: state.position.player,
+            ..Default::default()
+        };
+        state.entities.0.insert(inn.id, inn);
+        assert_eq!(
+            nearby_bind_inn(&Snapshot::from_state(&state), 0),
+            Some(EntityId(9))
+        );
+        state.session.homebind = state.position.player;
+        assert_eq!(nearby_bind_inn(&Snapshot::from_state(&state), 0), None);
+        state.session.homebind = None;
+        assert_eq!(nearby_bind_inn(&Snapshot::from_state(&state), 0), None);
+    }
+
+    #[test]
+    fn hearthstone_requires_a_ready_owned_instance_and_shorter_same_map_service_trip() {
+        let mut state = service_fixture();
+        let destination = state.session.homebind.unwrap();
+        state.inventory.instances_authoritative = true;
+        state.inventory.item_metadata.insert(
+            HEARTHSTONE_ITEM,
+            wow_state::inventory::ItemTemplateMetadata {
+                use_spell_id: HEARTHSTONE_SPELL,
+                ..Default::default()
+            },
+        );
+        state.inventory.instances.insert(
+            EntityId(8),
+            wow_state::inventory::InventoryItemInstance {
+                item: HEARTHSTONE_ITEM,
+                guid: EntityId(8),
+                backpack_slot: 23,
+                count: 1,
+            },
+        );
+        assert!(hearthstone_for_service(&Snapshot::from_state(&state), destination, 0).is_some());
+        assert!(
+            hearthstone_for_service(
+                &Snapshot::from_state(&state),
+                state.position.player.unwrap(),
+                0
+            )
+            .is_none()
+        );
+        state
+            .capabilities
+            .spell_cooldowns
+            .insert(HEARTHSTONE_SPELL, 5);
+        assert!(hearthstone_for_service(&Snapshot::from_state(&state), destination, 0).is_none());
+        state.capabilities.spell_cooldowns.clear();
+        state.position.moving = true;
+        assert!(hearthstone_for_service(&Snapshot::from_state(&state), destination, 0).is_none());
+    }
 
     fn safe_context(
         distance_yards: f32,
@@ -267,6 +498,7 @@ mod tests {
                 auto_professions_enabled: true,
                 professions: Default::default(),
                 bank_keep_item_ids: Vec::new(),
+                ..Default::default()
             },
             ..RuntimeTuning::default()
         };

@@ -296,6 +296,7 @@ pub enum GameplayCommand {
     RepairEquipment {
         vendor: EntityId,
     },
+    BindInn { innkeeper: EntityId },
     BankActivate {
         banker: EntityId,
     },
@@ -403,6 +404,7 @@ impl GameplayCommand {
                 | Self::CraftRecipe { .. }
                 | Self::VendorBuy { .. }
                 | Self::VendorSell { .. }
+                | Self::BindInn { .. }
                 | Self::GatherResource { .. }
                 | Self::SkinCorpse { .. }
                 | Self::ProcessProfessionItem { .. }
@@ -427,6 +429,7 @@ impl PlanOrigin {
                 gift_only: false, ..
             } => return false,
             GameplayCommand::SelfResurrect { .. } => return self == Self::Recovery,
+            GameplayCommand::BindInn { .. } => return self == Self::SystemPolicy,
             GameplayCommand::ExploreFrostmaneHold { .. }
             | GameplayCommand::SkinCorpse { .. }
             | GameplayCommand::GatherResource { .. }

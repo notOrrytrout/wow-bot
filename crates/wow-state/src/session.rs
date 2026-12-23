@@ -10,4 +10,9 @@ pub struct SessionState {
     #[serde(default)]
     pub world_entry_revision: Option<wow_domain::StateRevision>,
     pub realm: Option<String>,
+    /// The last server-confirmed homebind, not a predicted bind location.
+    #[serde(default)]
+    pub homebind: Option<wow_domain::WorldPosition>,
+    #[serde(default)]
+    pub new_mail: bool,
 }

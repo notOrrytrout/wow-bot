@@ -549,6 +549,7 @@ pub(super) fn encode_gameplay_command(
     const CMSG_MAIL_TAKE_MONEY: u32 = 0x0245;
     const CMSG_MAIL_TAKE_ITEM: u32 = 0x0246;
     const CMSG_SET_AMMO: u32 = 0x0268;
+    const CMSG_BINDER_ACTIVATE: u32 = 0x01B5;
     const CMSG_BANKER_ACTIVATE: u32 = 0x01B7;
     const CMSG_AUTOBANK_ITEM: u32 = 0x0283;
     const CMSG_BATTLEFIELD_STATUS: u32 = 0x02D3;
@@ -738,6 +739,9 @@ pub(super) fn encode_gameplay_command(
                 None,
             )))
         }
+        GameplayCommand::BindInn { innkeeper } => Ok(Some((
+            ClientFrame { opcode: CMSG_BINDER_ACTIVATE, body: raw_guid_body(innkeeper) }, None,
+        ))),
         GameplayCommand::BankActivate { banker } => Ok(Some((
             ClientFrame {
                 opcode: CMSG_BANKER_ACTIVATE,

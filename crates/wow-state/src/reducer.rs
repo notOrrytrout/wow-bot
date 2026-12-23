@@ -67,6 +67,8 @@ fn enter_character_world(state: &mut AuthoritativeState, character: u64) {
         clear_world_transients(state);
         if previous != Some(character) || character == 0 {
             state.position = Default::default();
+            state.session.homebind = None;
+            state.session.new_mail = false;
             state.quests = Default::default();
             state.inventory = Default::default();
             state.professions = Default::default();
@@ -714,7 +716,21 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.inventory.auction = auction;
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::HomebindObserved { position } => {
+            if state.session.in_world && position.point.is_finite() {
+                state.session.homebind = Some(position);
+                delta.changed.push("session".into());
+            }
+        }
+        ProtocolObservation::NewMailObserved => {
+            if state.session.in_world {
+                state.session.new_mail = true;
+                delta.changed.push("session".into());
+            }
+        }
         ProtocolObservation::Mailbox(mailbox) => {
+            state.session.new_mail = false;
+            delta.changed.push("session".into());
             let generation = state.inventory.mailbox.generation.saturating_add(1);
             state.inventory.mailbox = mailbox;
             state.inventory.mailbox.generation = generation;
@@ -1870,6 +1886,26 @@ mod tests {
             ProtocolObservation::QuestGiverStatus { giver, status: 5 },
         );
         assert!(state.quests.offers.is_empty());
+    }
+
+    #[test]
+    fn service_observations_are_character_scoped() {
+        let mut state = AuthoritativeState::default();
+        let position = wow_domain::WorldPosition { map: 1, point: wow_domain::Vec3::new(10.0, 20.0, 30.0), orientation: 0.0 };
+        reduce(&mut state, ProtocolObservation::HomebindObserved { position });
+        assert!(state.session.homebind.is_none());
+        reduce(&mut state, ProtocolObservation::EnteredWorld { character_guid: 1, position: Some(position) });
+        reduce(&mut state, ProtocolObservation::HomebindObserved { position });
+        reduce(&mut state, ProtocolObservation::NewMailObserved);
+        assert_eq!(state.session.homebind, Some(position));
+        assert!(state.session.new_mail);
+        reduce(&mut state, ProtocolObservation::Mailbox(crate::inventory::MailboxState::default()));
+        assert!(!state.session.new_mail);
+        reduce(&mut state, ProtocolObservation::WorldChanged { character_guid: 1, position });
+        assert_eq!(state.session.homebind, Some(position));
+        reduce(&mut state, ProtocolObservation::EnteredWorld { character_guid: 2, position: Some(position) });
+        assert!(state.session.homebind.is_none());
+        assert!(!state.session.new_mail);
     }
 
     #[test]

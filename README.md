@@ -122,3 +122,16 @@ cargo run -p wow-infra --example generate-config-example
 ## Development checks
 
 Use the full local and live verification checklist in [Testing](docs/TESTING.md). A successful build does not prove that all gameplay features work; see [Project details](docs/PROJECT_DETAILS.md) for known limits.
+
+### Optional service travel
+
+The runtime `runtime.runtime_tuning.maintenance` settings `auto_bind_inn_enabled`,
+`auto_hearthstone_enabled`, and `auto_mailbox_travel_enabled` default to `false`.
+Inn binding requires a current, safe observed innkeeper and a server-confirmed
+distant homebind. Hearthstone use requires an authoritative owned item, matching use spell,
+and no observed active cooldown, plus a materially shorter same-map repair or
+mailbox service journey. Mailbox
+detours use recent same-map service memory only when mail is observed and the
+mission already authorizes economy, asset transfer, maintenance and movement.
+Memory is never authority for interacting with a missing mailbox. No unobserved
+homebind or inventory state is guessed.

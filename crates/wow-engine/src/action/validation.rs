@@ -139,7 +139,16 @@ impl ActionValidator {
         let automated_mana_gem = action.origin != PlanOrigin::Operator
             && matches!(&action.command, GameplayCommand::UseItemInstance { item, .. }
                 if wow_policy::combat::mana_gem::is_stock_mana_gem(*item));
-        let required = if gift_policy {
+        let automated_hearth = action.origin != PlanOrigin::Operator
+            && matches!(&action.command, GameplayCommand::UseItemInstance { item, .. } if *item == wow_policy::travel::HEARTHSTONE_ITEM);
+        if automated_hearth && (action.origin != PlanOrigin::SystemPolicy || snapshot.state.session.homebind.is_none_or(|home| {
+            wow_policy::travel::hearthstone_for_service(snapshot, home, wow_domain::time::Millis::wall_clock_now().0).as_ref() != Some(&action.command)
+        })) {
+            return reject("hearth_not_available", "automatic Hearthstone requires an observed safe bind and ready item", true);
+        }
+        let required = if automated_hearth {
+            PermissionSet::MAINTENANCE | PermissionSet::MOVE
+        } else if gift_policy {
             PermissionSet::empty()
         } else if debug_vendor || policy_gray_sale {
             // User-authorized, one-shot stock copper transaction. Do not grant
@@ -1383,6 +1392,11 @@ fn validate_economy_command_for_selection(
                 false,
             ));
         }
+        GameplayCommand::BindInn { innkeeper } => {
+            if wow_policy::travel::nearby_bind_inn(snapshot, wow_domain::time::Millis::wall_clock_now().0) != Some(*innkeeper) {
+                return Err(reject("inn_not_available", "innkeeper or safe bind state is no longer authoritative", true));
+            }
+        }
         GameplayCommand::RepairEquipment { vendor } => {
             let Some(entity) = snapshot.state.entities.0.get(vendor) else {
                 return Err(reject(
@@ -1726,6 +1740,7 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         | GameplayCommand::EquipItem { .. }
         | GameplayCommand::SetAmmo { .. } => PermissionSet::MAINTENANCE,
         GameplayCommand::RepairEquipment { .. } => PermissionSet::MAINTENANCE,
+        GameplayCommand::BindInn { .. } => PermissionSet::MAINTENANCE | PermissionSet::MOVE,
         GameplayCommand::PetSetReaction { .. } | GameplayCommand::PetSetAutocast { .. } => {
             PermissionSet::MAINTENANCE
         }

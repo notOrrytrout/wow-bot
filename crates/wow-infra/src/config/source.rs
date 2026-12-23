@@ -152,8 +152,6 @@ fn parse_runtime_tuning(
                 "rogue_poison_vendor_retry_seconds",
                 "rogue_poison_apply_retry_seconds",
                 "mail_auto_collect_enabled",
-                "auto_bind_inn_enabled",
-                "auto_hearthstone_enabled",
                 "auto_craft_enabled",
                 "auto_craft_spell_ids",
             ],

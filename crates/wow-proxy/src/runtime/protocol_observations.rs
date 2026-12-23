@@ -11,6 +11,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn homebind_and_new_mail_require_well_formed_server_observations() {
+        let mut body = Vec::new();
+        for coordinate in [1.0_f32, 2.0, 3.0] { body.extend_from_slice(&coordinate.to_le_bytes()); }
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.extend_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(maintenance_observations(0x0155, &body).as_slice(), [ProtocolObservation::HomebindObserved { position }] if position.map == 1 && position.point == Vec3::new(1.0, 2.0, 3.0)));
+        assert!(maintenance_observations(0x0155, &body[..19]).is_empty());
+        body[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(maintenance_observations(0x0155, &body).is_empty());
+        assert!(matches!(maintenance_observations(0x0285, &[0; 4]).as_slice(), [ProtocolObservation::NewMailObserved]));
+        assert!(maintenance_observations(0x0285, &[0; 3]).is_empty());
+    }
+
+    #[test]
     fn battleground_world_state_packets_decode_full_snapshots_and_updates() {
         let mut packet = Vec::new();
         packet.extend_from_slice(&30_i32.to_le_bytes());
@@ -500,6 +514,8 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_BUY_ITEM: u32 = 0x01A4;
     const SMSG_TRAINER_LIST: u32 = 0x01B1;
     const SMSG_MAIL_LIST_RESULT: u32 = 0x023B;
+    const SMSG_BINDPOINTUPDATE: u32 = 0x0155;
+    const SMSG_RECEIVED_MAIL: u32 = 0x0285;
     const SMSG_SHOW_BANK: u32 = 0x01B8;
     const SMSG_GROUP_UNINVITE: u32 = 0x0077;
     const SMSG_GROUP_DESTROYED: u32 = 0x007C;
@@ -526,6 +542,8 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
         SMSG_BUY_ITEM => parse_vendor_buy_response(body).into_iter().collect(),
         SMSG_TRAINER_LIST => parse_trainer_list(body).into_iter().collect(),
         SMSG_MAIL_LIST_RESULT => parse_mail_list(body).into_iter().collect(),
+        SMSG_BINDPOINTUPDATE => parse_homebind(body).into_iter().collect(),
+        SMSG_RECEIVED_MAIL if body == [0, 0, 0, 0] => vec![ProtocolObservation::NewMailObserved],
         SMSG_SHOW_BANK => parse_bank_opened(body).into_iter().collect(),
         SMSG_INITIAL_SPELLS => parse_initial_spells(body).into_iter().collect(),
         SMSG_LEARNED_SPELL => u32_le_at(body, 0)
@@ -843,6 +861,14 @@ fn parse_bank_opened(body: &[u8]) -> Option<ProtocolObservation> {
     }
     let banker = EntityId(u64_le_at(body, 0)?);
     (banker.0 != 0).then_some(ProtocolObservation::BankOpened { banker })
+}
+
+fn parse_homebind(body: &[u8]) -> Option<ProtocolObservation> {
+    if body.len() != 20 { return None; }
+    let point = Vec3::new(f32::from_bits(u32_le_at(body, 0)?), f32::from_bits(u32_le_at(body, 4)?), f32::from_bits(u32_le_at(body, 8)?));
+    point.is_finite().then_some(ProtocolObservation::HomebindObserved {
+        position: WorldPosition { map: u32_le_at(body, 12)?, point, orientation: 0.0 },
+    })
 }
 
 fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {

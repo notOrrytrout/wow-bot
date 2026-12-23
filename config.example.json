@@ -19,6 +19,9 @@
       },
       "maintenance": {
         "auto_mount_enabled": false,
+        "auto_bind_inn_enabled": false,
+        "auto_hearthstone_enabled": false,
+        "auto_mailbox_travel_enabled": false,
         "mount_min_travel_yards": 80,
         "auto_bank_deposit_enabled": true,
         "auto_professions_enabled": true,

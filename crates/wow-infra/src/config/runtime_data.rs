@@ -92,6 +92,12 @@ pub struct MovementTuning {
 pub struct MaintenanceTuning {
     /// Disabled by default to preserve the behavior of existing JSON configs.
     pub auto_mount_enabled: bool,
+    /// Opt in to setting a distant homebind at a nearby confirmed innkeeper.
+    pub auto_bind_inn_enabled: bool,
+    /// Opt in to using an owned Hearthstone for a substantially shorter service trip.
+    pub auto_hearthstone_enabled: bool,
+    /// Detour to recent mailboxes only with observed pending mail and economy permissions.
+    pub auto_mailbox_travel_enabled: bool,
     pub mount_min_travel_yards: u32,
     /// Deposit safe profession materials when backpack space is critically low.
     pub auto_bank_deposit_enabled: bool,
@@ -229,6 +235,9 @@ impl Default for MaintenanceTuning {
     fn default() -> Self {
         Self {
             auto_mount_enabled: false,
+            auto_bind_inn_enabled: false,
+            auto_hearthstone_enabled: false,
+            auto_mailbox_travel_enabled: false,
             mount_min_travel_yards: 80,
             auto_bank_deposit_enabled: true,
             auto_professions_enabled: true,
@@ -387,6 +396,9 @@ mod character_development_tests {
     fn auto_talents_is_disabled_and_specialization_is_validated() {
         let defaults: RuntimeTuning = serde_json::from_str("{}").unwrap();
         assert!(!defaults.character_development.auto_talents);
+        assert!(!defaults.maintenance.auto_bind_inn_enabled);
+        assert!(!defaults.maintenance.auto_hearthstone_enabled);
+        assert!(!defaults.maintenance.auto_mailbox_travel_enabled);
         assert!(defaults.character_development.specialization_tree.is_none());
         let config: RuntimeTuning =
             toml::from_str("[character_development]\nauto_talents = true\nspecialization_tree = 2")

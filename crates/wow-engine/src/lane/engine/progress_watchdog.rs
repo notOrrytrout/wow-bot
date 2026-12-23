@@ -241,6 +241,7 @@ impl LaneEngine {
             MovementPurpose::ClassTrainingVendor => "class_training_vendor",
             MovementPurpose::ProfessionTrainer => "profession_trainer",
             MovementPurpose::Banker => "banker",
+            MovementPurpose::Mailbox => "mailbox",
         };
         let cell = [p.x, p.y, p.z].map(|value| value.round() as i32);
         self.watch_progress(

@@ -170,6 +170,8 @@ pub enum ProtocolObservation {
     Trade(crate::inventory::TradeState),
     Auction(crate::inventory::AuctionState),
     Mailbox(crate::inventory::MailboxState),
+    HomebindObserved { position: WorldPosition },
+    NewMailObserved,
     BankOpened {
         banker: EntityId,
     },
