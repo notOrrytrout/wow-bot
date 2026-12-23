@@ -21,9 +21,14 @@ unchanged observation and command interface. Use the
   waits between attempts; an observed definition releases the hold. If nothing
   viable remains, the ordinary fallback giver scan runs no more often than
   every ten seconds and records a waiting reason between queries.
-- Movement, facing, and inventory updates still rely on their existing
-  authorities. The generic watchdog does not change movement, treat a facing
-  fallback as objective progress, or preempt death/survival.
+- Local movement predictions support operational navigation and revalidation,
+  but cannot establish authoritative quest-facing confirmation, quest credit,
+  inventory gains, or reward. Retained quest-facing work keeps the bounded
+  timeout fallback and stricter en-route giver rule; genuine inbound heading
+  evidence can wake it early. Local successful movement/facing can end an
+  operational failure streak without granting confirmed progress. The watchdog
+  does not change movement policy or preempt death/survival. See
+  [facing and movement provenance](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
 
 ## Server status before starter hints
 

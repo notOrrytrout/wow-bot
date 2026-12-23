@@ -208,7 +208,7 @@ the first record and then in batches. Other streams flush every record.
 
 ### Worker binary discovery
 
-When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 4.
+When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 4. Rebuild the matching `wowctl` as well when movement or observation diagnostics change; older captures do not acquire the new evidence fields.
 
 ## Project details and generated runtime data
 
@@ -270,6 +270,24 @@ range -> authoritative LOS/range recovery -> facing -> action
 When the target is out of range, the original action becomes the resume intent of owned movement work. When AzerothCore reports `SPELL_FAILED_LINE_OF_SIGHT`, `SPELL_FAILED_OUT_OF_RANGE`, or `SPELL_FAILED_TOO_CLOSE` for a recent bot-targeted spell/item-use/control cast, the same shared spatial layer performs deterministic repositioning through the normal movement controller. If only facing is missing, the worker emits `MSG_MOVE_SET_FACING` through the same movement-generation/transport fencing path and revalidates the original action afterward.
 
 This path is shared by questing (including Lazy Peons and Eye of Acherus), ordinary casts/interactions, gathering, combat, and future group/PvP callers. Mission-specific code should not implement separate range/facing/LOS mechanics.
+
+AzerothCore normally updates the server-side mover orientation without echoing
+ordinary movement to the originating session. The worker therefore distinguishes
+inbound server observations from local motion written by the bot, an attached
+player, or the proxy. Local movement advances the operational pose used by the
+shared route planner and action validator; it is not a server acknowledgment.
+Ownership, world, movement, mover, and ordering checks still apply.
+
+For eligible ordinary combat on the stationary player, a correlated successful
+facing write can release the local facing gate through a target-scoped
+revalidation before the existing one-second deadline, retaining range and
+authority checks. This is recorded as `written_fallback`, never authoritative
+orientation confirmation. Quest-facing
+preparation retains its conservative server-observation and bounded timeout
+rules, including the stricter en-route giver check. Quest credit, inventory,
+and rewards still require matching server evidence. See the
+[facing and movement diagnostics](docs/FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance)
+for the current evidence fields and verification limits.
 
 ### Bot memory status
 

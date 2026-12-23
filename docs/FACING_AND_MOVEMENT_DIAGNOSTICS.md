@@ -1,10 +1,117 @@
 # Facing, deadline, and navigation evidence
 
-This pass is diagnostic only. It does not change movement pacing, policy,
-collision thresholds, facing validation, fallback timing, the proxy, or
-server configuration. No live verification was performed.
+This page separates the current facing and movement-provenance behavior from
+older diagnostic baselines. Use [Movement quality](MOVEMENT_QUALITY.md) for
+geometry and route checks and [wowctl](WOWCTL.md#facing-scheduler-and-route-evidence)
+for retained evidence commands.
 
-## Offline geometry fixture
+## Current facing and movement provenance
+
+The code keeps the existing shared spatial validator, reducer, and navigation
+controller. It does not require a new server echo or change server movement
+rules. In the inspected movement path of the matching AzerothCore source
+revision `8d145b2159b6`, ordinary movement (including a facing request)
+updates the mover's server-side position
+and orientation, then relays the movement to nearby clients excluding the
+originating session. A routine self-echo is therefore not expected. Login,
+teleports, and other server-driven updates can still provide genuine pose
+evidence. Custom alternate server paths are not exhaustively verified. A
+missing confirmation is not proof that the server rejected a turn.
+
+### Operational pose and inbound evidence
+
+A successful local movement write is forwarded through the existing fenced
+observation pipeline as [`LocalMovementPrediction`](../crates/wow-state/src/observation.rs).
+Sources are `bot_prediction`,
+`player_prediction`, and `proxy_prediction`. The [configured-session actor](../crates/wow-proxy/src/configured_session/actor.rs)
+checks the ownership, movement and world fences before forwarding; the
+[worker](../crates/wow-engine/src/lane/engine.rs) rechecks the active
+mover, current ownership/epoch, compatible map/pose, and ordering. The shared
+[reducer](../crates/wow-state/src/reducer.rs) retains the operational pose and
+its provenance for route progression
+and action validation. Inbound server corrections take precedence; local
+predictions cannot manufacture mover, quest, inventory, or other gameplay
+authority. Missing/legacy pose provenance is `unknown`; `server` identifies
+an inbound server-derived pose, not necessarily an echo of a particular write.
+
+A successfully written bot turn produces a distinct `FacingWritten` receipt
+inside the fenced local envelope. This is not reduced into authoritative pose.
+For eligible ordinary stationary-player combat, the worker correlates the
+receipt to the current facing action, mover, target, and scope, then revalidates
+the attack or cast using the written heading. That assumption is limited to the
+associated combat target; a subsequent contradictory matching-mover observation
+supersedes it. Controlled mover and retained quest interactions do not use this
+combat fast path.
+
+Facing terminal outcomes are deliberately separate:
+
+| Outcome | Meaning |
+| --- | --- |
+| `observed` | A genuine inbound server-derived orientation sample matched the mover and tolerance. It is not proof that a particular command caused the heading. |
+| `written_fallback` | A correlated successful local turn write allowed ordinary combat revalidation before the existing timeout; `local_write_received` is true and `authoritatively_confirmed` is false. |
+| `timeout_fallback` | The existing bounded one-second wait expired without qualifying confirmation or eligible written-combat receipt. Revalidation still applies. |
+| `cancelled` | The prerequisite was invalidated or superseded; no confirmation is implied. |
+
+For retained quest-facing preparation, a fresh matching stationary inbound
+player heading can wake the normal scheduler immediately. Local predictions
+never satisfy that confirmation or grant objective/turn-in credit. The existing
+bounded quest fallback remains; en-route giver opportunities are cancelled when
+a qualifying heading is missing at the deadline. The shared watchdog uses
+non-confirming `Answered` evidence for successful local operational movement or
+written combat facing, without updating confirmed progress.
+
+### Reading the current evidence
+
+- Facing records include `orientation_samples.total` for server samples,
+  `orientation_samples.local_predictions` for local samples, `local_write_received`,
+  `authoritatively_confirmed`, `orientation_evidence`, and `outcome`. The current
+  `observation_scope` is `server_samples_only`. The timestamp/age of every
+  upstream orientation sample is not independently proven; `stale_samples`
+  remains null when unavailable.
+- Movement lifecycle records retain separate planned, selected, dispatched,
+  transport, `projected`, `observed`, and arrival evidence. `projected_after_dispatch`
+  records local operational pose evidence since dispatch; `observed_after_dispatch`
+  requires genuine inbound active-mover evidence. `projected_position` and
+  `observed_position` are reported separately. Movement progress and arrival
+  include `provenance`; the source also identifies player or controlled mover.
+  A local route arrival can advance scheduling and revalidation, but cannot
+  certify server arrival or award a quest objective.
+- The CLI `facing_written_fallbacks` count is separate from `facing_confirmations`,
+  `facing_timeouts`, and `facing_cancellations`. History without provenance cannot
+  be retroactively relabelled. Use the recorded build identity and quality fields
+  before comparing runs.
+
+## Verification status
+
+- **Facing receipt change (`11d3675`):** a bounded approved private-realm trial
+  recorded three `written_fallback` outcomes (150, 188, and 247 ms), with no
+  one-second facing timeouts and no authoritative orientation confirmations.
+  Two subsequent spells were server-confirmed finished. One case reproduced an
+  unchanged, outside-tolerance orientation sample. This supports the behavior
+  change for those attempts, not an independent proof of exact server heading
+  or a general latency benchmark.
+- **Movement provenance change (`a4af935`):** verified offline only, including
+  source-preserving wire roundtrip, proxy world/ownership/movement fencing,
+  stale and wrong-mover rejection, local-player continuity, server correction
+  precedence, genuine quest-facing confirmation, state reduction, and CLI
+  evidence. The affected unit/adapter suites (749 passed) and CLI unit/diagnostic
+  fixtures (84 passed) totaled 833 unique passing tests, zero failures, and four
+  ignored tests. Strict workspace/all-target Clippy with warnings denied,
+  Rustfmt, and whitespace checks also passed. The engine suite was rerun after
+  the final watchdog adjustment. This was not a complete workspace test run.
+  The trial and offline checks used the working checkout with unrelated
+  pre-existing local changes retained, rather than a pristine checkout.
+- **Pending:** live verification of `a4af935` with matching rebuilt supervisor,
+  worker, and CLI on the approved test realm. See [Testing](TESTING.md#movement-provenance-regression-checks)
+  for the reproducible offline checks and the separate live acceptance checklist.
+
+## Historical diagnostic baselines
+
+The remaining sections describe earlier diagnostic-only passes and their
+recorded limits. Statements about unchanged timing, proxy behavior, and absence
+of live validation apply to those baselines, not to the later revisions above.
+
+### Offline geometry fixture
 
 The c6c8f65 session contained two combat ground approaches with three
 rejections apiece. The recorded local probes changed surfaces by about
@@ -21,15 +128,17 @@ detour cannot serve as a drop-in combat detour: melee and ranged approaches
 must retain live target and range/visibility requirements at arrival. That
 behavior was not changed in this pass.
 
-## What orientation evidence means
+### What orientation evidence means
 
-The worker can classify only projected orientation observations that it
-receives. A missing usable observation is not proof that the server sent no
-packet. A stale sample count is unknown when no upstream sample timestamp or
-revision proves its age. Summaries are per request, bounded, and separate
-from the action's eventual transport result and any later gameplay outcome.
+The earlier worker could classify only the projected orientation observations
+it received; it did not retain the distinction now provided by movement
+provenance. A missing usable observation was not proof that the server sent no
+packet. Sample age was unknown when no upstream timestamp or revision proved
+it. Summaries were per request, bounded, and separate from the eventual
+transport result and later gameplay outcome. These older records cannot supply
+the newer source classification.
 
-## Offline timing and cost
+### Offline timing and cost
 
 The mission interval is 250 ms. That is consistent with the roughly 50–250 ms
 overruns in the saved facing report, but does not prove what woke the worker
@@ -42,10 +151,10 @@ An optimized isolated benchmark timed the orientation predicate with and
 without the fixed-size sample counters. The medians were 2.52 and 5.03
 nanoseconds per observation respectively (nine paired runs, one million
 iterations each). This measures the predicate plus counters, not the full
-game loop, diagnostic writes, or live CPU. No projected observation is
-written as a standalone diagnostic event.
+game loop, diagnostic writes, or live CPU. That historical predicate measurement
+did not include a standalone diagnostic record for a projected observation.
 
-## Survival and Recovery baseline
+### Survival and Recovery baseline
 
 On the `8dd6a7c` baseline the offline scope is limited to verifying movement
 correctness: local geometry enforces the existing checks, and a synthetic
@@ -57,7 +166,7 @@ independent authoritative server trajectory. No cause is attributed to the
 unresolved live server alert, and no movement timing, geometry validation,
 proxy, or protection settings were changed.
 
-## Movement lifecycle and watchdog
+### Movement lifecycle and watchdog
 
 Baseline: `a54f49a` (keep `8dd6a7c` for quest comparisons). The worker emits
 bounded ordinary-movement records: planned destination, first selected point,
@@ -90,11 +199,12 @@ destination and purpose, so they represent a local cohort, not a unique route.
 Existing retry and safety policy alone decide whether to defer or replan.
 
 
-## Confirmed turn wake
+### Confirmed turn wake
 
 Arrival with a retained interaction already starts the facing step during the
 same movement tick. For tracked quest interactions, a fresh matching
 stationary player heading now wakes the normal lane scheduler immediately
 instead of waiting for its next 250 ms mission tick. Mover identity, command
-authority, and range are still checked. No live latency was measured, and
-the ordinary facing timeout was not shortened.
+authority, and range are still checked. No live latency was measured for that
+baseline, and its ordinary facing timeout was not shortened. The later written-combat fallback and provenance changes
+are described under [current behavior](#current-facing-and-movement-provenance).

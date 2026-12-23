@@ -29,7 +29,7 @@ The most important regression areas are:
 - operator pause/resume admission rejects absent, closed or timed-out worker channels; a timed-out request is not delivered when queue capacity returns (`wow-supervisor` `control_service::tests`);
 - configured sessions remain the sole writers of their authoritative upstream WorldSession;
 - transparent sessions do not acquire local bot authority;
-- reducer state changes only from `ProtocolObservation` input;
+- reducer state changes only from `ProtocolObservation` input; local movement envelopes are fenced, source-labelled, and cannot grant server observation or quest authority;
 - explicit leave or reauthentication closes session authority; a subsequent explicit entry clears previous-session observations and a world-change alone cannot reopen a closed session (synthetic `wow-state` reducer tests);
 - action audit entries produce one terminal result per action;
 - protected paths and remote-memory configuration fail closed.
@@ -184,9 +184,43 @@ Regression coverage must verify:
 - an out-of-range attack/cast/interaction produces shared owned movement work;
 - an in-range target outside facing tolerance emits `MSG_MOVE_SET_FACING` through the normal movement encoder;
 - the matching mirrored bot-facing packet is suppressed as bot feedback and does not trigger player takeover;
+- an eligible correlated local combat-facing write releases only its own local revalidation gate, not server confirmation or a quest-facing wait;
+- genuine inbound orientation samples alone qualify as authoritative facing evidence; a subsequent correction supersedes the local prediction;
 - AzerothCore `SMSG_CAST_FAILED` reason 47 triggers deterministic LOS reposition through the shared movement controller;
 - reasons 97 and 128 trigger shared move-closer / move-farther recovery;
 - Lazy Peons, Eye of Acherus, combat, gathering, and future PvP callers reuse these mechanics rather than creating local range/facing/LOS implementations.
+
+## Movement provenance regression checks
+
+Run the local fixtures with the bot, realm, and database services stopped. These
+commands exercise the wire roundtrip, proxy ownership/world fencing, local
+player and bot poses, controlled mover identity, stale/out-of-order predictions,
+server corrections, quest-facing conservatism, and the CLI evidence distinction.
+
+```sh
+cargo test --locked --offline -p wow-engine -p wow-proxy -p wow-state -p wow-control-proto -p wow-tentacli-adapter --lib
+cargo test --locked --offline -p wowctl --bin wowctl --test diagnostics
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+These are the affected offline suites, not a full workspace test run. The
+[verification status](FACING_AND_MOVEMENT_DIAGNOSTICS.md#verification-status)
+records the earlier bounded facing trial and the later offline-only provenance
+change. A live provenance trial is still pending.
+
+For a future approved live check, rebuild matching supervisor, worker and CLI
+from the same revision. Compare ordinary combat turns, a quest-giver approach,
+manual attached movement, a server-driven correction and any world/mover fence
+change. Capture facing and movement reconciliation for the same run and lane.
+For each facing attempt, distinguish the request, local write receipt, any
+genuine inbound orientation, terminal outcome, and a separate later gameplay
+result. Expect eligible written-combat revalidation not to wait for a routine
+own-facing echo. Do not label `written_fallback` a server confirmation. For
+movement, distinguish projected operational progression and arrival from actual
+inbound server pose evidence. Quest or loot progress requires matching server
+events. An absent echo is unknown, not proof of rejection. End the bounded
+trial and stop the bot normally before reviewing the saved evidence.
 
 ## Survival engagement and headless default regression checks
 
@@ -229,4 +263,9 @@ For an approved private test, record the initial equipment and proficiency views
 
 On an approved private realm, use a second observer near a populated area. Start a short route with the player attached. Take control during a turn and stop moving. Check that nearby NPCs remain visible and that the next bot spline starts from the updated position. Repeat across a server correction and a map transfer. Check that NPC motion does not cancel the player spline.
 
-Compare server player position observations with the observer and the local view. A bot prediction or successful write does not confirm arrival. AzerothCore normally excludes the mover from ordinary movement broadcasts. Record missing confirmations as unknown.
+Compare inbound server player positions with the observer and the local view.
+For both bot and accepted manual-player movement, a written local prediction
+supports operational pose continuity, not server-confirmed arrival. AzerothCore
+normally excludes the originating player from ordinary movement broadcasts;
+record missing confirmations as unknown. Use the provenance and projected/observed
+evidence fields rather than inferring server acknowledgment from the visual result.

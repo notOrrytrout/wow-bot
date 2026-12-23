@@ -17,21 +17,31 @@ done
 
 A request does not establish dispatch or arrival. Do not infer stationary time from two selection times.
 
+Use `movement reconciliation`, `movement continuity`, and `movement explain <id>`
+to distinguish the planned point, transport receipt, local `projected` pose
+and genuine inbound `observed` pose. Movement progress has `provenance`:
+`server`, `bot_prediction`, `player_prediction`, `proxy_prediction`, or `unknown`.
+Local projection advances operational movement; it does not prove a server
+position fix or a gameplay outcome. Check `projected_after_dispatch`,
+`observed_after_dispatch`, `projected_position`, and `observed_position`.
+The current movement/facing semantics and verification status are in
+[Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md).
+
 ## Code review
 
 At 3804754 and 3fe5424, queue_world_movement in crates/wow-engine/src/lane/engine.rs can cancel an existing planner job. An identical routine search now retains its job, turn state and deadline. A different work item, movement epoch, map or target must pass through the normal scheduling path.
 
 Both revisions have rounded_funnel_points in crates/wow-navigation/src/detour/route.rs. Remove straight intermediate points before rounding. Preserve changes of grade, reversals and vertical transitions. Keep corridor validation and the fallback route. Keep the controller's surface and contact checks. A geometric shortcut across a switchback can cross another floor.
 
-The stationary turn in route_turn.rs uses the shortest arc. It divides the angle evenly across the required intervals. It does not simulate held keys. It never writes a requested angle to observed state. Moving routes retain the existing steering interface.
+The stationary turn in route_turn.rs uses the shortest arc. It divides the angle evenly across the required intervals. It does not simulate held keys. It does not treat a requested angle as observed server state. Moving routes retain the existing steering interface. A correlated local written-facing receipt may support ordinary combat revalidation, but is not a server confirmation.
 
-## Exhausted routes and authoritative arrival
+## Exhausted routes and operational arrival
 
-An accepted route can run out of steps at a projected or cached endpoint
-before the observed mover reaches the owned destination. The lane does not
-count that as arrival or run the queued interaction. It discards the route
-and replans once from the observed position, keeping the movement ID and
-operation deadline. For an exhausted intermediate detour, the replan targets
+An accepted route can run out of steps at a projected or cached route endpoint
+before the current active-mover operational pose reaches the owned destination.
+The lane does not count that as operational arrival or run the queued
+interaction. It discards the route and replans once from the current pose,
+keeping the movement ID and operation deadline. For an exhausted intermediate detour, the replan targets
 the original goal. A second no-step result stops and releases the move as
 unconfirmed, with the existing search backoff or attack deferral as applicable.
 
@@ -39,7 +49,10 @@ Look for `movement_recovery` with reason `route_without_step_before_arrival`
 and outcome `replan` or `route_released`. The attack approach keeps its own
 reason and target deferral. Turn-in routes around observed danger keep their
 existing fail-closed handling; their summary distinguishes a planning
-deadline, cancellation, and an exhausted candidate batch.
+deadline, cancellation, and an exhausted candidate batch. Reaching the
+interaction envelope establishes an operational arrival; only genuine inbound
+pose evidence is eligible for server-confirmed movement progress. Quest
+acceptance, credit, and rewards remain separate server-derived outcomes.
 
 The offline tests use a synthetic accepted route and lane state, without
 starting a realm or a worker. Run `cargo test --offline --locked -p wow-navigation
@@ -48,9 +61,11 @@ accepted_route_can_run_out_of_steps_before_the_owned_destination` and
 diagnostic fixture with `cargo test --offline --locked -p wow-engine
 turn_in_route_summary_distinguishes_interruption_from_exhaustion`.
 
-## Offline verification
+## Historical offline verification
 
 Compared with 3fe5424, source through 681dc92 passed the following checks.
+For the later movement provenance changes, see the separate
+[current verification status](FACING_AND_MOVEMENT_DIAGNOSTICS.md#verification-status).
 
 - cargo test --workspace --locked --no-fail-fast passed 941 tests. Local socket fixtures require Unix socket access.
 - python3 -m unittest discover -s tools/tests passed 48 tests.
@@ -63,7 +78,11 @@ A historical sample of 755 selected steps had a 400 ms gap across two movement I
 
 ## Later observer test
 
-Use the approved private realm after separate startup approval. Record the same route from another character on each build. Compare first movement after login, straight motion, corners, reversals, slopes, NPC arrival, combat interruption and a blocked route. Match visible pauses to stop requests and observed positions. Record server alerts separately. Keep collision and floor checks active.
+Use the approved private realm after separate startup approval. Record the same route from another character on each build. Compare first movement after login, straight motion, corners, reversals, slopes, NPC arrival, combat interruption and a blocked route. Match visible pauses to stop requests, local projected poses, and genuine
+inbound positions separately. Record missing own-facing echoes as unknown,
+not failure or confirmation. Record server alerts separately. Keep collision
+and floor checks active. The provenance follow-up still requires this approved
+live check; see [Testing](TESTING.md#movement-provenance-regression-checks).
 
 ## Capture cost
 

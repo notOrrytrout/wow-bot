@@ -2,7 +2,7 @@
 
 A Rust-based World of Warcraft bot project for AzerothCore, with quest automation, navigation, and a supervisor that manages multiple account workers.
 
-The project targets the Wrath of the Lich King protocol through Tentacli. It uses server observations to track game state and validate bot actions.
+The project targets the Wrath of the Lich King protocol through Tentacli. It uses server observations for authoritative gameplay state and action validation. Successfully written local movement is tracked separately as an operational prediction, not as server confirmation.
 
 **Windows testers** can start with the [Windows x64 guide](docs/WINDOWS.md). It covers the downloadable build, PowerShell setup and offline checks.
 
@@ -12,6 +12,7 @@ The project targets the Wrath of the Lich King protocol through Tentacli. It use
 | --- | --- |
 | Set up a private test | [Running](RUNNING.md) and [configuration](docs/CONFIGURATION.md) |
 | Check login, turning, stops and ground height | [Movement quality](docs/MOVEMENT_QUALITY.md) |
+| Understand facing, local movement and server evidence | [Facing and movement diagnostics](docs/FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance) |
 | Diagnose an empty main hand or skipped gear | [Equipment reports](docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) and [selection rules](docs/PROJECT_DETAILS.md#equipment-decisions) |
 | Understand travel with an empty quest journal | [Quest hub search](docs/QUEST_AUTONOMY.md#empty-journal-hub-search) |
 | Review quest credit, turn-ins and exploration | [Quest capabilities](docs/QUEST_CAPABILITY_MATRIX.md) |
@@ -22,6 +23,15 @@ The project targets the Wrath of the Lich King protocol through Tentacli. It use
 
 This project is under development. See [Project details](docs/PROJECT_DETAILS.md) for the runtime design, implemented paths, and known gaps.
 See [Capability traceability](docs/TRACEABILITY.md) for implementation and verification status by baseline specification.
+
+The current facing path distinguishes a successful local write from an inbound
+server heading. Ordinary combat can reuse a fenced local turn for revalidation
+without waiting for a routine self-echo that AzerothCore does not normally send.
+The shared state and navigation layer retains local movement provenance; only
+genuine inbound evidence can confirm facing or gameplay outcomes. The earlier
+combat-facing fix has bounded live evidence; the follow-up movement provenance
+implementation has passed offline checks and still needs live verification.
+See [verification status](docs/FACING_AND_MOVEMENT_DIAGNOSTICS.md#verification-status).
 
 ## Requirements
 
@@ -52,6 +62,8 @@ To supply the runtime-data directory directly:
 ```sh
 cargo run -p wow-bot-supervisor -- --data-root /path/to/azerothcore/data
 ```
+
+Build and deploy the supervisor, worker, and CLI from the same revision. The worker and supervisor share the private observation protocol; the CLI interprets its diagnostic evidence.
 
 The supervisor checks the upstream services, starts one worker per enabled account, and starts the proxy listeners. See [RUNNING.md](RUNNING.md) for setup options, connection behavior, and diagnostics. See [wowctl](docs/WOWCTL.md) for local structured diagnostics, read-only inspection, and operator controls.
 
@@ -110,7 +122,7 @@ cargo run -p wow-infra --example generate-config-example
 | `crates/wow-proxy/` | Auth/world relay and session control. |
 | `crates/wow-supervisor/` | Worker management and supervision. |
 | `crates/wow-control-proto/` | Control messages between processes. |
-| `crates/wow-domain/`, `crates/wow-state/` | Shared types and server-derived game state. |
+| `crates/wow-domain/`, `crates/wow-state/` | Shared types, server-observed game state, and source-tagged operational movement. |
 | `crates/wow-engine/`, `crates/wow-policy/` | Mission execution, action validation, and gameplay policy. |
 | `crates/wow-navigation/` | Routes, terrain, and movement control. |
 | `crates/wow-tentacli-adapter/` | Tentacli packet and object integration. |

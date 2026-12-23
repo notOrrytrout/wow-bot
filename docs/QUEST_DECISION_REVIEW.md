@@ -1,5 +1,11 @@
 # Quest decisions and facing: offline review
 
+This is a historical review of the named saved runs and source revisions. Its
+one-second fallback and proxy statements describe that baseline. The later
+ordinary-combat written-facing path and movement provenance changes, including
+their distinct live/offline evidence, are documented in
+[Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
+
 ## Saved runs
 
 - **Quest 3096, 27b9751:** The scheduler selected the static turn-in hint at

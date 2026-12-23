@@ -187,9 +187,13 @@ that root has stopped before removing that exact socket. Startup does not
 remove an existing socket.
 
 A snapshot is the latest published worker observation. Its age does not
-prove freshness of each observation. A reduced player position is not a
-server-confirmed position fix. The movement counters describe locally
-selected steps, not transmitted or observed progress. Geometry can be
+prove freshness of each observation. A reduced player position is the operational pose, not necessarily a
+server-confirmed position fix. Read `position_evidence.provenance` and the
+movement lifecycle: `server` identifies an inbound server-derived pose;
+`bot_prediction`, `player_prediction`, and `proxy_prediction` identify local
+writes; `unknown` (or a missing field in older captures) does not prove source.
+The movement counters describe locally selected steps, not transmitted or
+observed progress. Geometry can be
 unavailable, and the route contains a bounded set of remaining waypoints.
 Use the evidence and freshness fields rather than assuming every field is
 known. A recorded `floor_discontinuity` in navigation geometry identifies
@@ -621,7 +625,13 @@ The CLI does not rerun quest selection or infer unrecorded alternatives.
 `wowctl facing summary` counts recorded terminal outcomes; `facing history`
 shows the retained events. `facing explain <id>` matches a facing action ID
 or the recorded blocked action ID and includes any explicitly linked retry.
-Orientation counts describe worker-projected samples, not all movement packets.
+`facing_confirmations` counts genuine matching server-derived heading evidence;
+`facing_written_fallbacks` counts eligible locally written turns used for combat
+revalidation. These are distinct from `facing_timeouts` and `facing_cancellations`.
+`local_write_received` does not imply `authoritatively_confirmed`. Current
+`orientation_samples` separates server samples (`total`) from
+`local_predictions`; neither count is a count of all raw movement packets.
+The fields are unavailable in older captures that did not retain provenance.
 
 `wowctl scheduler deadlines` shows recorded deadline observations and their
 wake sources. `scheduler latency` summarizes recorded overshoot by gate; it
@@ -631,6 +641,14 @@ does not claim a lane had no delays when the retained window has no samples.
 `navigation explain <movement-id>` selects only evidence for that movement.
 These commands accept the usual lane and historical run selection. For example:
 `wowctl facing explain 17 --offline --lane 7 --run RUN_ID --json`.
+
+`movement reconciliation`, `movement continuity`, and `movement explain <id>`
+show local `projected` and inbound `observed` lifecycle evidence separately.
+Check `projected_after_dispatch`, `observed_after_dispatch`,
+`projected_position`, `observed_position`, and `provenance` before interpreting
+arrival. A local operational arrival or successful write does not establish
+server-confirmed arrival. See [Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md)
+for outcome meanings and evidence limits.
 
 ### Diagnose a lane and compare runs
 
@@ -646,10 +664,12 @@ specified lane and run. Only a matching snapshot supplies quests ready for
 turn-in. The report includes the snapshot time and the event time range.
 
 These one-shot reads inspect up to 16 MiB of transitions and 2 MiB per other
-stream. They discard state-change rows after sequence checks. Check
+stream. They discard authoritative-state-change and local-reduction rows after sequence checks. Check
 `quality` for truncation, missing streams and gaps. Counts describe observed
 events. An unmatched request can result from an incomplete window.
-A missing orientation classification or deadline summary is null.
+A missing orientation classification or deadline summary is null. Facing
+terminal-sample statistics count written fallbacks separately from genuine
+confirmations, timeout fallbacks, and cancellations.
 `identity` uses retained worker startup records. The Git revision is the
 worker's build-time checkout HEAD, not proof of an unmodified tree. Old or
 clipped runs may not identify the build. The worker diagnostic schema and the

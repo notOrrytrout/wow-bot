@@ -1,7 +1,9 @@
 # Action reliability and performance: offline verification
 
 Comparison checkout: `733a10d`. No proxy source, game protocol, server settings,
-accounts, or movement cadence were changed. No live validation was attempted.
+accounts, or movement cadence were changed in that historical offline pass.
+No live validation was attempted for that pass. For later facing and movement
+provenance behavior and evidence, see [Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md).
 
 ## Runtime behavior
 

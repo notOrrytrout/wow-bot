@@ -6,23 +6,31 @@ This page describes the current runtime and its main limits. The [README](../REA
 
 1. `wow-bot-supervisor` loads configuration, checks the AzerothCore services, starts a worker for each enabled account, and starts the proxy listeners.
 2. `wow-proxy` owns the account's network session. It handles client and server frames, local chat commands, player handoff, and the headless connection.
-3. `wow-tentacli-adapter` turns supported WotLK packets and objects into observations. `wow-state` applies those observations to the worker's game state.
+3. `wow-tentacli-adapter` turns supported inbound WotLK packets and objects into observations. The proxy separately forwards successfully written local movement under its existing fences. `wow-state` uses shared reduction for the operational pose and retains movement provenance.
 4. `wow-engine` selects mission work and validates each action against current state, permissions, ownership, and movement generations. The proxy checks those fences again before it sends gameplay packets.
 5. `wow-navigation` uses AzerothCore map terrain and MMAP routes for ground movement. A controlled mover can use flight only when server state permits it.
 6. The engine writes lane snapshots and transition records. `wowctl` reads these files for [offline reports](WOWCTL.md). Unix builds also provide a local operator socket. On Windows, use the [interactive supervisor terminal](WINDOWS.md) for control.
 
-Static world data can guide a search. A live server observation must identify a creature, game object, or item before the bot acts on it or counts progress.
+Static world data can guide a search. A live server observation must identify a creature, game object, or item before gameplay actions can rely on it or count quest progress. Fenced local movement advances operational navigation, not server-confirmed pose or gameplay credit.
 
 ## Shared state rules
 
 Keep rules that apply across policies in the state types that own the data. `EntityState::is_dead` treats an entity as dead only when observed health is zero; missing health remains unknown. `EntityState::mark_dead` applies the shared synthesized corpse state and preserves a valid maximum-health value. Combat and quest policies use these shared rules so they do not interpret or update the same entity state differently.
+
+Normal AzerothCore movement does not send an ordinary self-echo to the
+originating session. Local written facing and movement therefore remain distinct
+from genuine inbound evidence. Ordinary combat can use a current correlated
+written-facing receipt for local revalidation; quest-facing confirmation and
+actual gameplay outcomes retain their existing authoritative requirements.
+See [facing and movement provenance](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance)
+for the source fields, fences, fallback outcomes, and verification limits.
 
 ## Current gameplay paths
 
 - Quest work includes quest-giver discovery, quest accept, objective tracking, live target selection, movement, loot, and reward steps. Some quest types have specific handling, including Lazy Peons and the Eye of Acherus control sequence.
 - The worker can pause bot control when the player takes control and can resume after the configured handoff conditions.
 - Headless world entry installs a Quest mission after the server confirms entry into the world. On the supported AzerothCore WotLK Warden module, the proxy checks the downloaded module and answers known check types. Set `proxy.warden_client_image` to a local WoW 3.3.5a `Wow.exe` to answer memory checks. Unknown modules and checks end the session.
-- The bot keeps authoritative game state in memory during a worker run. Logs and configuration persist, but learned gameplay memory is not connected to mission behavior after a restart.
+- The bot keeps server-observed gameplay state and the source-tagged operational movement pose in memory during a worker run. Logs and configuration persist, but learned gameplay memory is not connected to mission behavior after a restart.
 
 ## Equipment decisions
 
