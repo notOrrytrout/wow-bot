@@ -49,6 +49,7 @@ mod local_search;
 mod loot_lifecycle;
 mod mana_gem;
 mod profession_materials;
+mod quest_batch_maintenance;
 mod talent_progression;
 mod taming;
 mod turn_in_route;
@@ -760,6 +761,7 @@ pub struct LaneEngine {
     pending_accept: Option<(u32, EntityId, Instant)>,
     rejected_quest_offers: BTreeSet<(u32, EntityId)>,
     follow_up: Option<(EntityId, Instant)>,
+    quest_batch_maintenance: Option<quest_batch_maintenance::QuestBatchMaintenance>,
     post_reward_offer: Option<PostRewardOffer>,
     acceptance_trace: Option<(ActionId, u32, EntityId, Instant)>,
     quest_definition_retry: BTreeMap<u32, (u8, Instant)>,
@@ -932,6 +934,7 @@ impl LaneEngine {
             pending_accept: None,
             rejected_quest_offers: BTreeSet::new(),
             follow_up: None,
+            quest_batch_maintenance: None,
             post_reward_offer: None,
             acceptance_trace: None,
             quest_definition_retry: BTreeMap::new(),
@@ -2299,7 +2302,14 @@ impl LaneEngine {
                     | ProtocolObservation::AuraSlot { entity, .. }
                     if Some(*entity) == self.authoritative_player_id());
                 self.death_knight_openers.observe(&o);
+                let completed_last_quest = matches!(&o, ProtocolObservation::QuestCompleted { quest }
+                    if self.state.authoritative.quests.journal_authoritative
+                        && self.state.authoritative.quests.active.len() == 1
+                        && self.state.authoritative.quests.active.contains_key(quest));
                 let delta = reduce(&mut self.state.authoritative, o);
+                if completed_last_quest {
+                    self.arm_quest_batch_maintenance(Instant::now());
+                }
                 if self.rogue_cheap_shot_sent
                     && own_aura_update
                     && !wow_policy::combat::spells::player_has_stealth(&self.combat_snapshot())
@@ -3192,6 +3202,9 @@ impl LaneEngine {
         if self.has_battleground_queue_state() {
             return self.tick_battleground(false, None).await;
         }
+        if self.expire_quest_batch_maintenance(Instant::now()).await {
+            return true;
+        }
         if self
             .pending_movement
             .as_ref()
@@ -3374,29 +3387,13 @@ impl LaneEngine {
         if let Some(running) = self.tick_global_corpse_loot().await {
             return running;
         }
-        if self.maintenance_eligible() {
-            self.refresh_training_report(&snapshot, Instant::now());
-            if let Some(result) = self.tick_character_development().await {
-                return result;
-            }
-            if let Some(result) = self.tick_equipment_repair(&snapshot).await {
-                return result;
-            }
-            if let Some(result) = self.tick_maintenance().await {
-                return result;
-            }
-            if let Some(result) = self.tick_mailbox(&snapshot).await {
-                return result;
-            }
-            if let Some(result) = self.tick_class_training_funding(&snapshot).await {
-                return result;
-            }
-            if let Some(result) = self.tick_class_trainer_travel(&snapshot) {
-                return result;
-            }
-            if let Some(result) = self.tick_profession_trainer_travel(&snapshot) {
-                return result;
-            }
+        if let Some(result) = self.service_quest_batch_maintenance(&snapshot, Instant::now()).await {
+            return result;
+        }
+        if self.maintenance_eligible()
+            && let Some(result) = self.tick_scheduled_maintenance(&snapshot).await
+        {
+            return result;
         }
         match self.state.mission.intent.clone() {
             MissionIntent::Idle => true,
@@ -5189,6 +5186,32 @@ impl LaneEngine {
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
         self.submit(action).await
+    }
+
+    async fn tick_scheduled_maintenance(&mut self, snapshot: &Snapshot) -> Option<bool> {
+        self.refresh_training_report(snapshot, Instant::now());
+        if let Some(result) = self.tick_character_development().await {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_equipment_repair(snapshot).await {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_maintenance().await {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_mailbox(snapshot).await {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_class_training_funding(snapshot).await {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_class_trainer_travel(snapshot) {
+            return Some(result);
+        }
+        if let Some(result) = self.tick_profession_trainer_travel(snapshot) {
+            return Some(result);
+        }
+        None
     }
 
     fn maintenance_eligible(&self) -> bool {
@@ -13934,6 +13957,7 @@ impl LaneEngine {
         self.pending_giver_interaction = None;
         self.pending_quest_transport = None;
         self.follow_up = None;
+        self.quest_batch_maintenance = None;
         self.post_reward_offer = None;
         self.acceptance_trace = None;
         self.last_quest_giver_fallback = None;
@@ -18533,7 +18557,7 @@ mod tests {
         assert!(proxy.try_recv().is_err());
     }
 
-    fn vendor_sale_fixture(
+    pub(super) fn vendor_sale_fixture(
         free_slots: u16,
     ) -> (
         LaneEngine,
