@@ -61,13 +61,14 @@ pub(super) struct ObservedVisionPose {
 
 impl LaneEngine {
     /// Use the same canonical player movement observations and wrap-aware
-    /// timestamp comparison as progression tracking. A stale position must not
-    /// acquire a fresh vision timestamp just because a new movement was queued.
+    /// timestamp comparison as progression tracking. A stale local position
+    /// must not acquire a fresh vision timestamp. Genuine changed server
+    /// corrections take precedence over the prior locally projected pose.
     pub(super) fn observe_vision_player_pose(
         &mut self,
         position: WorldPosition,
         client_time: u32,
-        new_world: bool,
+        server_pose: bool,
     ) {
         let Some(player) = self.authoritative_player_id() else {
             return;
@@ -78,12 +79,11 @@ impl LaneEngine {
         {
             return;
         }
-        if new_world
-            || self.observed_vision_pose.is_none_or(|previous| {
-                previous.player != player
-                    || player_client_time_is_newer(client_time, previous.client_time)
-            })
-        {
+        if self.observed_vision_pose.is_none_or(|previous| {
+            previous.player != player
+                || (server_pose && previous.position != position)
+                || player_client_time_is_newer(client_time, previous.client_time)
+        }) {
             self.observed_vision_pose = Some(ObservedVisionPose {
                 player,
                 position,

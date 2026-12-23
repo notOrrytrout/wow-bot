@@ -1,5 +1,5 @@
 use crate::capabilities::{OVERPOWER_SPELL, TASTE_FOR_BLOOD_PROC};
-use crate::{AuthoritativeState, ProtocolObservation, StateDelta};
+use crate::{AuthoritativeState, ProtocolObservation, StateDelta, position::MovementProvenance};
 use wow_domain::EntityId;
 
 fn reset_consumed_taste_for_blood_if_absent(
@@ -185,7 +185,45 @@ fn reset_session_observations(
 }
 
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
+    reduce_with_movement_provenance(state, observation, MovementProvenance::Server)
+}
+
+/// Share ordinary position/control projection; provenance describes the pose
+/// evidence without turning local movement into server confirmation.
+pub fn reduce_with_movement_provenance(
+    state: &mut AuthoritativeState,
+    observation: ProtocolObservation,
+    provenance: MovementProvenance,
+) -> StateDelta {
     let mut delta = StateDelta::default();
+    if matches!(
+        &observation,
+        ProtocolObservation::MovementPrediction(_) | ProtocolObservation::FacingWritten { .. }
+    ) {
+        delta.revision = state.revision;
+        return delta;
+    }
+    if provenance.is_prediction()
+        && !matches!(
+            &observation,
+            ProtocolObservation::PlayerPosition { .. }
+                | ProtocolObservation::ControlledMover {
+                    mover: Some(_),
+                    position: Some(_),
+                    ..
+                }
+        )
+    {
+        delta.revision = state.revision;
+        return delta;
+    }
+    if provenance.is_prediction()
+        && (matches!(&observation, ProtocolObservation::ControlledMover { mover, .. } if *mover != state.control.mover)
+            || matches!(&observation, ProtocolObservation::PlayerPosition { .. } if state.control.mover.is_some()))
+    {
+        delta.revision = state.revision;
+        return delta;
+    }
     match observation {
         ProtocolObservation::TaxiClientAvailable {
             attended,
@@ -211,7 +249,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         | ProtocolObservation::TaxiActivationReply { .. } => {}
         ProtocolObservation::ProjectionPerformance(_)
         | ProtocolObservation::SocialChat { .. }
-        | ProtocolObservation::FacingWritten { .. } => {}
+        | ProtocolObservation::FacingWritten { .. }
+        | ProtocolObservation::MovementPrediction(_) => {}
         ProtocolObservation::Authenticated { realm } => {
             let reset = state.session.in_world
                 || state.session.character_guid.is_some()
@@ -252,6 +291,11 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
             state.position.player = position;
+            state.position.provenance = if position.is_some() {
+                MovementProvenance::Server
+            } else {
+                MovementProvenance::Unknown
+            };
             state.position.moving = false;
             state.position.flags = 0;
             state.position.client_time = 0;
@@ -291,6 +335,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             state.session.in_world = true;
             state.session.character_guid = Some(character_guid);
             state.position.player = Some(position);
+            state.position.provenance = MovementProvenance::Server;
             state.position.moving = false;
             state.position.flags = 0;
             state.position.client_time = 0;
@@ -327,6 +372,7 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             client_time,
         } => {
             state.position.player = Some(position);
+            state.position.provenance = provenance;
             state.position.moving = moving;
             state.position.flags = flags;
             state.position.client_time = client_time;
@@ -351,6 +397,11 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             }
             state.control.mover = mover;
             state.control.mover_position = mover.and(position);
+            state.control.position_provenance = if state.control.mover_position.is_some() {
+                provenance
+            } else {
+                MovementProvenance::Unknown
+            };
             state.control.movement_flags = if mover.is_some() { flags } else { 0 };
             delta.changed.push("control".into());
         }
@@ -1237,6 +1288,67 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use wow_domain::{EntityId, Vec3, WorldPosition};
+
+    #[test]
+    fn local_movement_provenance_preserves_pose_without_granting_world_or_quest_authority() {
+        let mut state = AuthoritativeState::default();
+        let pose = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 1.,
+        };
+        let corrected = WorldPosition {
+            orientation: 2.,
+            ..pose
+        };
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 1,
+                position: Some(pose),
+            },
+        );
+        assert_eq!(state.position.provenance, MovementProvenance::Server);
+        let observation = ProtocolObservation::PlayerPosition {
+            position: corrected,
+            moving: false,
+            flags: 0,
+            client_time: 3,
+        };
+        reduce_with_movement_provenance(&mut state, observation, MovementProvenance::BotPrediction);
+        assert_eq!(state.position.player, Some(corrected));
+        assert_eq!(state.position.provenance, MovementProvenance::BotPrediction);
+        let revision = state.revision;
+        reduce_with_movement_provenance(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(EntityId(7)),
+                position: Some(pose),
+                flags: 0,
+            },
+            MovementProvenance::BotPrediction,
+        );
+        reduce_with_movement_provenance(
+            &mut state,
+            ProtocolObservation::QuestCompleted { quest: 123 },
+            MovementProvenance::BotPrediction,
+        );
+        assert_eq!(state.revision, revision);
+        assert!(state.control.mover.is_none());
+        reduce(
+            &mut state,
+            ProtocolObservation::PlayerPosition {
+                position: pose,
+                moving: false,
+                flags: 0,
+                client_time: 4,
+            },
+        );
+        assert_eq!(state.position.player, Some(pose));
+        assert_eq!(state.position.provenance, MovementProvenance::Server);
+        reduce(&mut state, ProtocolObservation::LeftWorld);
+        assert_eq!(state.position.provenance, MovementProvenance::Unknown);
+    }
 
     #[test]
     fn warrior_dodge_window_replaces_old_target_and_clears_on_world_change() {

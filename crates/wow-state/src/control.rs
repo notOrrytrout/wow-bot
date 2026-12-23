@@ -1,3 +1,4 @@
+use crate::position::MovementProvenance;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use wow_domain::{EntityId, WorldPosition};
@@ -9,6 +10,8 @@ pub struct ControlState {
     /// related authoritative object state.
     pub mover: Option<EntityId>,
     pub mover_position: Option<WorldPosition>,
+    #[serde(default)]
+    pub position_provenance: MovementProvenance,
     pub movement_flags: u32,
     /// Abilities exposed by the controlled-unit/vehicle action bar.
     pub abilities: BTreeSet<u32>,

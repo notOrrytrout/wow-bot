@@ -67,6 +67,7 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
                 facing.extend(row["elapsed_ms"].as_u64());
                 match row["outcome"].as_str() {
                     Some("observed") => "facing_confirmations",
+                    Some("written_fallback") => "facing_written_fallbacks",
                     Some("timeout_fallback") => "facing_timeouts",
                     Some("cancelled") => "facing_cancellations",
                     _ => continue,
@@ -157,13 +158,15 @@ mod tests {
             json!({"run_id":"new","lane":2,"record_type":"quest_facing_resumed","confirmed":true,"elapsed_ms":40}),
             json!({"run_id":"old","lane":2,"record_type":"quest_facing_resumed","confirmed":false,"elapsed_ms":1000}),
             json!({"run_id":"new","lane":2,"record_type":"facing_terminal","outcome":"cancelled","elapsed_ms":6}),
+            json!({"run_id":"new","lane":2,"record_type":"facing_terminal","outcome":"written_fallback","elapsed_ms":150,"authoritatively_confirmed":false,"local_write_received":true}),
         ];
         let result = read(&rows, "actions");
         assert_eq!(result["counts"]["facing_confirmations"], 1);
         assert_eq!(result["counts"]["facing_timeouts"], 1);
         assert_eq!(result["counts"]["facing_cancellations"], 1);
+        assert_eq!(result["counts"]["facing_written_fallbacks"], 1);
         assert_eq!(result["counts"]["facing_preparations_resumed"], 2);
-        assert_eq!(result["facing_wait_ms"]["count"], 3);
+        assert_eq!(result["facing_wait_ms"]["count"], 4);
     }
 
     #[test]

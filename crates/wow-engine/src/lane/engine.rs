@@ -40,7 +40,12 @@ use wow_policy::questing::{
     },
     tasks::{QuestWorkId, QuestWorkKey, QuestWorkRuntime},
 };
-use wow_state::{ProtocolObservation, Snapshot, reduce};
+#[cfg(test)]
+use wow_state::reduce;
+use wow_state::{
+    LocalMovementPrediction, ProtocolObservation, Snapshot, position::MovementProvenance,
+    reduce_with_movement_provenance,
+};
 
 mod battleground_escort;
 mod combat_evidence;
@@ -82,6 +87,7 @@ struct MovementLifecycleEvidence {
     dispatched: Option<(ActionId, StateRevision)>,
     transport: Option<bool>,
     observed: Option<StateRevision>,
+    projected: Option<StateRevision>,
 }
 #[derive(Clone, Debug)]
 struct PendingMovement {
@@ -114,6 +120,7 @@ struct PendingMovement {
     last_progress_position: Option<Vec3>,
     last_progress_log: Option<Instant>,
     progress_source: Option<&'static str>,
+    progress_provenance: MovementProvenance,
     progress_revision: Option<StateRevision>,
     lifecycle: MovementLifecycleEvidence,
     progress_flags: u32,
@@ -299,6 +306,7 @@ impl QuestTurnInStep {
 #[derive(Clone, Debug, Default)]
 struct FacingSamples {
     total: u32,
+    local_predictions: u32,
     matching_mover: u32,
     other_mover: u32,
     unchanged: u32,
@@ -837,6 +845,7 @@ pub struct LaneEngine {
     route_job: Option<RoutePlanJob>,
     local_vision: local_vision::LocalVisionHistory,
     observed_vision_pose: Option<vision_travel::ObservedVisionPose>,
+    last_local_movement: Option<(EntityId, OwnershipGeneration, MovementEpoch, u32)>,
     pending_facing: Option<PendingFacing>,
     facing_trace: Option<FacingTrace>,
     facing_transport_trace: Option<(ActionId, ActionId, Instant)>,
@@ -1019,6 +1028,7 @@ impl LaneEngine {
             route_job: None,
             local_vision: Default::default(),
             observed_vision_pose: None,
+            last_local_movement: None,
             pending_facing: None,
             facing_trace: None,
             facing_transport_trace: None,
@@ -1470,13 +1480,13 @@ impl LaneEngine {
             "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
             "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
             "position":state.position.player,
-            "position_evidence":{"source":state.position.player.map(|_| "reduced_player_state"),"age_ms":null,"age_unavailable_reason":"no_position_observation_timestamp"},
+            "position_evidence":{"source":state.position.player.map(|_| "reduced_player_state"),"provenance":state.position.provenance,"age_ms":null,"age_unavailable_reason":"no_position_observation_timestamp"},
             "moving":state.position.moving,"speed_yards_per_second":state.position.run_speed_yards_per_second,
             "mission":{"id":self.state.mission.id,"kind":self.mission_kind(),"revision":self.state.mission_revision},
             "decision":{"last_dispatch":format!("{:?}",self.last_dispatch),"last_wait_recorded":self.last_wait_reason.is_some(),"wait_category":self.last_wait_reason.as_deref().map(wait_category),"debug_hold_remaining_ms":self.debug_hold_remaining_ms(now)},
             "navigation":{"route":controller.and_then(|c|c.route_snapshot()),"geometry":controller.and_then(|c|c.geometry_snapshot()),"local_vision":self.local_vision_snapshot(),
                 "movement":self.pending_movement.as_ref().map(|m|json!({"id":m.runtime.id.0,"purpose":format!("{:?}",m.purpose),"destination":m.destination,"failures":m.route_failures,"acceptable_range":m.acceptable_range,
-                    "position_evidence":{"source":m.progress_source,"revision":m.progress_revision.map(StateRevision::get),
+                    "position_evidence":{"source":m.progress_source,"provenance":m.progress_provenance,"revision":m.progress_revision.map(StateRevision::get),
                         "tracked_age_ms":m.progress_revision.map(|_| m.last_position_update_at.elapsed().as_millis())},
                     "last_progress_age_ms":m.last_progress_at.elapsed().as_millis()}))},
             "world":{"nearby":entities,"total":nearby_total,"truncated":nearby_total>NEARBY_LIMIT},
@@ -1574,15 +1584,35 @@ impl LaneEngine {
                     .await;
             }
             LaneMessage::Observation(o) => {
-                if let ProtocolObservation::FacingWritten {
-                    action,
-                    mover,
-                    position,
-                } = &o
-                {
-                    self.observe_written_facing(*action, *mover, *position);
-                    return true;
-                }
+                let (o, movement_provenance) = match o {
+                    ProtocolObservation::MovementPrediction(prediction) => {
+                        if !self.local_movement_is_current(&prediction) {
+                            return true;
+                        }
+                        let stamp = (
+                            prediction.mover,
+                            prediction.owner,
+                            prediction.epoch,
+                            prediction.client_time,
+                        );
+                        if let ProtocolObservation::FacingWritten {
+                            action,
+                            mover,
+                            position,
+                        } = prediction.observation
+                        {
+                            if self.observe_written_facing(action, mover, position) {
+                                self.last_local_movement = Some(stamp);
+                            }
+                            return true;
+                        }
+                        self.last_local_movement = Some(stamp);
+                        (prediction.observation, prediction.source)
+                    }
+                    // A write receipt must arrive in the fenced local envelope.
+                    ProtocolObservation::FacingWritten { .. } => return true,
+                    observation => (observation, MovementProvenance::Server),
+                };
                 if let ProtocolObservation::ProjectionPerformance(report) = &o {
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -2389,12 +2419,17 @@ impl LaneEngine {
                     ProtocolObservation::WorldChanged { position, .. } => Some(Some(*position)),
                     _ => None,
                 };
-                let delta = reduce(&mut self.state.authoritative, o);
+                let delta = reduce_with_movement_provenance(
+                    &mut self.state.authoritative,
+                    o,
+                    movement_provenance,
+                );
                 if let Some(position) = world_pose {
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
+                    self.last_local_movement = None;
                     if let Some(position) = position
                         && self.state.authoritative.position.player == Some(position)
                     {
@@ -2613,6 +2648,7 @@ impl LaneEngine {
                     if source_is_active {
                         self.observe_movement_position(
                             source,
+                            movement_provenance,
                             position,
                             client_time,
                             flags,
@@ -2623,21 +2659,35 @@ impl LaneEngine {
                 if let (Some(pending), Some((mover, orientation))) =
                     (self.pending_facing.as_mut(), facing_observation)
                 {
-                    pending.samples.record(
-                        pending.mover == mover,
-                        orientation,
-                        pending.orientation,
-                        pending.tolerance,
-                    );
-                    // A subsequent matching-mover observation supersedes a local
-                    // write receipt, even if it contradicts the written heading.
+                    if movement_provenance.is_server() {
+                        pending.samples.record(
+                            pending.mover == mover,
+                            orientation,
+                            pending.orientation,
+                            pending.tolerance,
+                        );
+                    } else {
+                        pending.samples.local_predictions =
+                            pending.samples.local_predictions.saturating_add(1);
+                    }
+                    // A subsequent matching-mover operational pose supersedes a
+                    // local write receipt; only genuine server samples confirm it.
                     if pending.mover == mover {
                         pending.written_pose = None;
+                        if !orientation.is_finite()
+                            || crate::action::spatial::angular_distance(
+                                orientation,
+                                pending.orientation,
+                            ) > pending.tolerance
+                        {
+                            pending.confirmed = false;
+                        }
                     }
                 }
                 let mut wake_quest_facing = false;
                 if let (Some(pending), Some((mover, orientation))) =
                     (self.pending_facing.as_mut(), facing_observation)
+                    && movement_provenance.is_server()
                     && pending.mover == mover
                     && crate::action::spatial::angular_distance(orientation, pending.orientation)
                         <= pending.tolerance
@@ -2671,13 +2721,18 @@ impl LaneEngine {
                     self.assumed_facing = None;
                 }
                 if !delta.changed.is_empty() {
-                    tracing::debug!(lane=?self.state.lane, revision=?delta.revision, changed=?delta.changed, "authoritative state updated");
+                    tracing::debug!(lane=?self.state.lane, revision=?delta.revision, changed=?delta.changed, ?movement_provenance, "state updated");
                     self.diagnostic(
                         DiagnosticStream::Transition,
-                        "authoritative_state_changed",
+                        if movement_provenance.is_prediction() {
+                            "movement_prediction_reduced"
+                        } else {
+                            "authoritative_state_changed"
+                        },
                         serde_json::json!({
                             "revision": format!("{:?}", delta.revision),
                             "domains": format!("{:?}", delta.changed),
+                            "movement_provenance": movement_position.map(|_| movement_provenance),
                         }),
                     );
                 }
@@ -2856,6 +2911,7 @@ impl LaneEngine {
                     self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
+                    self.last_local_movement = None;
                     self.finish_pending_facing("cancelled", "control_changed");
                     self.assumed_facing = None;
                 }
@@ -2918,6 +2974,7 @@ impl LaneEngine {
                     self.clear_debug_hold();
                     self.local_vision.clear();
                     self.observed_vision_pose = None;
+                    self.last_local_movement = None;
                     self.suspended_transport = None;
                     self.finish_pending_facing("cancelled", "movement_fence");
                     self.assumed_facing = None;
@@ -7192,6 +7249,11 @@ impl LaneEngine {
             last_progress_position: initial_position.map(|position| position.point),
             last_progress_log: None,
             progress_source: initial_source,
+            progress_provenance: if self.state.authoritative.control.mover.is_some() {
+                self.state.authoritative.control.position_provenance
+            } else {
+                self.state.authoritative.position.provenance
+            },
             progress_revision: initial_position.map(|_| self.state.authoritative.revision),
             lifecycle: MovementLifecycleEvidence::default(),
             progress_flags: self.active_movement_flags(),
@@ -7431,6 +7493,7 @@ impl LaneEngine {
     fn observe_movement_position(
         &mut self,
         source: &'static str,
+        provenance: MovementProvenance,
         position: WorldPosition,
         client_time: Option<u32>,
         flags: u32,
@@ -7439,7 +7502,7 @@ impl LaneEngine {
         if source == "player"
             && let Some(client_time) = client_time
         {
-            self.observe_vision_player_pose(position, client_time, false);
+            self.observe_vision_player_pose(position, client_time, provenance.is_server());
         }
         let Some(movement) = self.pending_movement.as_mut() else {
             return;
@@ -7450,10 +7513,19 @@ impl LaneEngine {
             let is_newer = movement
                 .last_player_client_time
                 .is_none_or(|previous| player_client_time_is_newer(client_time, previous));
-            if !is_newer {
+            let server_correction = provenance.is_server()
+                && (movement.progress_provenance.is_prediction()
+                    || movement
+                        .last_progress_position
+                        .is_none_or(|previous| previous.distance(position.point) >= 0.001));
+            if !is_newer && !server_correction {
                 return;
             }
-            movement.last_player_client_time = Some(client_time);
+            // The genuine server correction still takes precedence when the
+            // transport timestamp is equal or older; retain the local time floor.
+            if is_newer {
+                movement.last_player_client_time = Some(client_time);
+            }
         } else if movement
             .progress_revision
             .is_some_and(|previous| revision <= previous)
@@ -7469,18 +7541,32 @@ impl LaneEngine {
             movement.last_progress_at = Instant::now();
         }
         movement.progress_source = Some(source);
+        movement.progress_provenance = provenance;
         movement.progress_revision = Some(revision);
         movement.progress_flags = flags;
-        let observation = if movement.lifecycle.observed.is_none()
+        let first_evidence = if provenance.is_server() {
+            &mut movement.lifecycle.observed
+        } else {
+            &mut movement.lifecycle.projected
+        };
+        let observation = if first_evidence.is_none()
             && movement
                 .lifecycle
                 .dispatched
                 .is_some_and(|(_, sent_revision)| revision > sent_revision)
         {
-            movement.lifecycle.observed = Some(revision);
+            *first_evidence = Some(revision);
             self.diagnostics.is_some().then(|| {
-                let mut fields = movement.lifecycle_fields("observed");
-                fields["observed_position"] = serde_json::json!(position);
+                let mut fields = movement.lifecycle_fields(if provenance.is_server() {
+                    "observed"
+                } else {
+                    "projected"
+                });
+                fields[if provenance.is_server() {
+                    "observed_position"
+                } else {
+                    "projected_position"
+                }] = serde_json::json!(position);
                 fields
             })
         } else {
@@ -7950,11 +8036,11 @@ impl LaneEngine {
         }
         if movement_failure == Some(MovementFailure::Stalled) {
             let reason = if movement.last_position_update_at.elapsed() >= Duration::from_secs(5) {
-                "no_new_authoritative_position"
+                "no_new_operational_position"
             } else {
                 "newer_positions_show_no_displacement"
             };
-            tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, key=?movement.work.key, ?locomotion, remaining=distance, source=movement.progress_source, revision=?movement.progress_revision, reason, "movement made no authoritative progress; stopping owned movement for bounded recovery");
+            tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, key=?movement.work.key, ?locomotion, remaining=distance, source=movement.progress_source, provenance=?movement.progress_provenance, revision=?movement.progress_revision, reason, "movement made no operational progress; stopping owned movement for bounded recovery");
             self.diagnostic(
                 DiagnosticStream::Navigation,
                 "movement_progress_stalled",
@@ -7962,6 +8048,7 @@ impl LaneEngine {
                     "work_id": movement.work.id.0,
                     "movement_id": movement.runtime.id.0,
                     "source": movement.progress_source,
+                    "provenance": movement.progress_provenance,
                     "revision": movement.progress_revision.map(StateRevision::get),
                     "reason": reason,
                 }),
@@ -7978,7 +8065,7 @@ impl LaneEngine {
             .last_progress_log
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
         {
-            tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, key=?movement.work.key, ?locomotion, remaining=distance, mover=?self.state.authoritative.control.mover, source=movement.progress_source, revision=?movement.progress_revision, reason="newer_authoritative_position_tracking", "movement operation progress");
+            tracing::info!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, key=?movement.work.key, ?locomotion, remaining=distance, mover=?self.state.authoritative.control.mover, source=movement.progress_source, provenance=?movement.progress_provenance, revision=?movement.progress_revision, reason="newer_operational_position_tracking", "movement operation progress");
             self.diagnostic(
                 DiagnosticStream::MovementHeartbeat,
                 "movement_progress",
@@ -7989,8 +8076,9 @@ impl LaneEngine {
                     "remaining": distance,
                     "mover_controlled": controlled_mover,
                     "source": movement.progress_source,
+                    "provenance": movement.progress_provenance,
                     "revision": movement.progress_revision.map(StateRevision::get),
-                    "reason": "newer_authoritative_position_tracking",
+                    "reason": "newer_operational_position_tracking",
                 }),
             );
             movement.last_progress_log = Some(Instant::now());
@@ -8028,15 +8116,29 @@ impl LaneEngine {
             {
                 self.begin_travel_cleanup();
             }
+            let arrival_provenance = if controlled_mover {
+                self.state.authoritative.control.position_provenance
+            } else {
+                self.state.authoritative.position.provenance
+            };
             if self.diagnostics.is_some() {
                 let mut fields = movement.lifecycle_fields("arrival");
-                fields["observed_position"] = serde_json::json!(player);
+                fields["provenance"] = serde_json::json!(arrival_provenance);
+                fields[if arrival_provenance.is_server() {
+                    "observed_position"
+                } else {
+                    "projected_position"
+                }] = serde_json::json!(player);
                 self.movement_lifecycle(fields);
             }
-            if movement.lifecycle.observed.is_some() {
+            if movement.lifecycle.observed.is_some() && arrival_provenance.is_server() {
                 self.watch_route_progress(&movement, ProgressOutcome::Confirmed);
+            } else if movement.lifecycle.projected.is_some() && arrival_provenance.is_prediction() {
+                // A locally completed route clears repeated operational failure
+                // counters without asserting server-confirmed progress.
+                self.watch_route_progress(&movement, ProgressOutcome::Answered);
             }
-            self.diagnostic(DiagnosticStream::Navigation,"movement_arrived",serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"remaining":distance,"position":player,"destination":movement.destination}));
+            self.diagnostic(DiagnosticStream::Navigation,"movement_arrived",serde_json::json!({"movement_id":movement.runtime.id.0,"work_id":movement.work.id.0,"remaining":distance,"position":player,"destination":movement.destination,"provenance":arrival_provenance}));
             self.record_search_arrival(&movement);
             self.stop_owned_movement(&movement, "arrival").await;
             // Keep the quest focus after reaching a search point. Reaching a
@@ -13650,6 +13752,63 @@ impl LaneEngine {
         }
     }
 
+    fn local_movement_is_current(&self, prediction: &LocalMovementPrediction) -> bool {
+        let Some(position) = prediction.position() else {
+            return false;
+        };
+        let active_mover = self
+            .state
+            .authoritative
+            .control
+            .mover
+            .or_else(|| self.authoritative_player_id());
+        if !self.state.authoritative.session.in_world
+            || self.world_transfer_held
+            || prediction.owner != self.state.ownership
+            || prediction.epoch != self.state.movement_epoch
+            || Some(prediction.mover) != active_mover
+            || (prediction.source == MovementProvenance::BotPrediction
+                && (!self.state.runnable() || self.state.activation != ActivationStage::Act))
+            || !self
+                .active_mover_position()
+                .is_some_and(|current| current.map == position.map)
+        {
+            return false;
+        }
+        let player_active = self.state.authoritative.control.mover.is_none();
+        if !matches!(&prediction.observation,
+            ProtocolObservation::PlayerPosition { .. } | ProtocolObservation::FacingWritten { .. } if player_active)
+            && !matches!(&prediction.observation, ProtocolObservation::ControlledMover { .. } if !player_active)
+        {
+            return false;
+        }
+        let previous_local_time =
+            self.last_local_movement
+                .and_then(|(mover, owner, epoch, time)| {
+                    (mover == prediction.mover
+                        && owner == prediction.owner
+                        && epoch == prediction.epoch)
+                        .then_some(time)
+                });
+        if previous_local_time
+            .is_some_and(|time| !player_client_time_is_newer(prediction.client_time, time))
+        {
+            return false;
+        }
+        // Both attached and headless proxy normalize inbound player positions
+        // to their movement clock. A delayed local write must not overwrite a
+        // newer/equal server correction. Zero is the initial world-entry pose.
+        let player = &self.state.authoritative.position;
+        if player_active && player.client_time != 0 && player.provenance.is_server()
+            // The first real-client write after a fence establishes its clock.
+            && (prediction.source != MovementProvenance::PlayerPrediction || previous_local_time.is_some())
+            && !player_client_time_is_newer(prediction.client_time, player.client_time)
+        {
+            return false;
+        }
+        true
+    }
+
     fn facing_pose_matches(&self, position: WorldPosition) -> bool {
         self.active_mover_position().is_some_and(|current| {
             current.map == position.map && current.point.distance(position.point) <= 0.75
@@ -13683,7 +13842,7 @@ impl LaneEngine {
         action: ActionId,
         mover: EntityId,
         position: WorldPosition,
-    ) {
+    ) -> bool {
         if self.pending_facing.as_ref().is_some_and(|pending| {
             !pending.written_seen
                 && pending.facing_action_id == action
@@ -13693,7 +13852,9 @@ impl LaneEngine {
         {
             pending.written_pose = Some(position);
             pending.written_seen = true;
+            return true;
         }
+        false
     }
 
     fn finish_pending_facing(&mut self, outcome: &'static str, reason: &'static str) {
@@ -13723,7 +13884,8 @@ impl LaneEngine {
         if let Some(target) = pending.target {
             let result = match outcome {
                 "observed" => Some(ProgressOutcome::Confirmed),
-                "timeout_fallback" | "written_fallback" => Some(ProgressOutcome::Unconfirmed),
+                "written_fallback" => Some(ProgressOutcome::Answered),
+                "timeout_fallback" => Some(ProgressOutcome::Unconfirmed),
                 _ => None,
             };
             if let Some(result) = result {
@@ -13785,7 +13947,7 @@ impl LaneEngine {
             "blocked_action_id": pending.blocked_action_id,
             "target": pending.target, "mover": pending.mover,
             "orientation_samples": {
-                "total": pending.samples.total, "matching_mover": pending.samples.matching_mover,
+                "total": pending.samples.total, "local_predictions": pending.samples.local_predictions, "matching_mover": pending.samples.matching_mover,
                 "other_mover": pending.samples.other_mover, "unchanged": pending.samples.unchanged,
                 "within_tolerance": pending.samples.within_tolerance, "outside_tolerance": pending.samples.outside_tolerance,
                 "invalid_angle": pending.samples.invalid_angle, "last_orientation": pending.samples.last_orientation,
@@ -13798,7 +13960,7 @@ impl LaneEngine {
             },
             "blocked_action": {"kind": kind, "spell": spell},
             "fallback_ms": threshold.as_millis(),
-            "observation_scope": "worker_projected_only",
+            "observation_scope": "server_samples_only",
             "stale_samples": serde_json::Value::Null,
             "outcome": outcome, "reason": reason,
             "elapsed_ms": observed.duration_since(pending.started_at).as_millis() as u64,
@@ -14330,6 +14492,7 @@ impl LaneEngine {
         self.clear_debug_hold();
         self.local_vision.clear();
         self.observed_vision_pose = None;
+        self.last_local_movement = None;
         self.suspended_transport = None;
         self.transport_observation_revision = None;
         self.taxi_travel = Default::default();
@@ -14841,8 +15004,10 @@ impl PendingMovement {
             "action_id": self.lifecycle.dispatched.map(|(id, _)| id.get()),
             "transport_accepted": self.lifecycle.transport,
             "source": self.progress_source,
+            "provenance": self.progress_provenance,
             "revision": self.progress_revision.map(StateRevision::get),
             "observed_after_dispatch": self.lifecycle.observed.is_some(),
+            "projected_after_dispatch": self.lifecycle.projected.is_some(),
         })
     }
 
@@ -19813,6 +19978,7 @@ mod tests {
 
         engine.observe_movement_position(
             "player",
+            MovementProvenance::Server,
             WorldPosition {
                 map: 0,
                 point: start,
@@ -19829,6 +19995,7 @@ mod tests {
 
         engine.observe_movement_position(
             "player",
+            MovementProvenance::Server,
             WorldPosition {
                 map: 0,
                 point: start,
@@ -19853,6 +20020,7 @@ mod tests {
 
         engine.observe_movement_position(
             "player",
+            MovementProvenance::Server,
             WorldPosition {
                 map: 0,
                 point: Vec3::new(2.0, 2.0, 3.0),
@@ -20671,7 +20839,14 @@ mod tests {
         };
         engine.state.authoritative.revision = StateRevision(1);
         engine.state.authoritative.position.player = Some(moved);
-        engine.observe_movement_position("player", moved, Some(1), 0, StateRevision(1));
+        engine.observe_movement_position(
+            "player",
+            MovementProvenance::Server,
+            moved,
+            Some(1),
+            0,
+            StateRevision(1),
+        );
         engine
             .state
             .authoritative
@@ -23629,6 +23804,391 @@ mod tests {
         assert_eq!(samples.last_orientation, Some(1.));
     }
 
+    fn local_prediction_message(
+        engine: &LaneEngine,
+        source: MovementProvenance,
+        mover: EntityId,
+        client_time: u32,
+        observation: ProtocolObservation,
+    ) -> LaneMessage {
+        LaneMessage::Observation(ProtocolObservation::MovementPrediction(Box::new(
+            LocalMovementPrediction {
+                source,
+                owner: engine.state.ownership,
+                epoch: engine.state.movement_epoch,
+                mover,
+                client_time,
+                observation,
+            },
+        )))
+    }
+
+    #[tokio::test]
+    async fn predicted_heading_cannot_confirm_quest_facing_but_inbound_heading_can() {
+        let (mut engine, mut proxy) = en_route_quest_giver_fixture();
+        let giver = EntityId(44);
+        engine.pending_movement = None;
+        engine.set_work(QuestWorkKey::AcquireQuest { quest: None });
+        let player = engine.state.authoritative.position.player.as_mut().unwrap();
+        player.orientation = 0.;
+        let player = *player;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Interact(giver), true)
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if matches!(action.command(), GameplayCommand::FaceDirection { .. }))
+        );
+        let mover = engine.authoritative_player_id().unwrap();
+        let turned = WorldPosition {
+            orientation: std::f32::consts::PI,
+            ..player
+        };
+        let predicted = ProtocolObservation::PlayerPosition {
+            position: turned,
+            moving: false,
+            flags: 0,
+            client_time: 1,
+        };
+        assert!(
+            engine
+                .handle(local_prediction_message(
+                    &engine,
+                    MovementProvenance::BotPrediction,
+                    mover,
+                    1,
+                    predicted
+                ))
+                .await
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(turned));
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::BotPrediction
+        );
+        let pending = engine.pending_facing.as_ref().unwrap();
+        assert!(!pending.confirmed);
+        assert_eq!(
+            (pending.samples.total, pending.samples.local_predictions),
+            (0, 1)
+        );
+        assert_eq!(engine.service_quest_facing().await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "prediction must not wake quest interaction"
+        );
+        let real = ProtocolObservation::PlayerPosition {
+            position: turned,
+            moving: false,
+            flags: 0,
+            client_time: 2,
+        };
+        assert!(engine.handle(LaneMessage::Observation(real)).await);
+        if engine.pending_facing.is_some() {
+            assert_eq!(engine.service_quest_facing().await, Some(true));
+        }
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::Server
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Interact(giver))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_movement_progress_is_projected_and_server_corrections_win_over_stale_predictions()
+     {
+        let (mut engine, _proxy) = combat_engine();
+        let start = engine.state.authoritative.position.player.unwrap();
+        let mover = EntityId(1);
+        let position = |x| WorldPosition {
+            point: Vec3::new(x, 0., 0.),
+            ..start
+        };
+        let observation = |x, client_time| ProtocolObservation::PlayerPosition {
+            position: position(x),
+            moving: true,
+            flags: 0,
+            client_time,
+        };
+        engine
+            .handle(LaneMessage::Observation(observation(0., 1)))
+            .await;
+        engine.queue_movement(
+            position(8.).point,
+            1.,
+            None,
+            PlanOrigin::SystemPolicy,
+            QuestWorkRuntime {
+                id: QuestWorkId(7),
+                key: QuestWorkKey::AcquireQuest { quest: None },
+            },
+            MovementPurpose::SearchArea,
+        );
+        let revision = engine.state.authoritative.revision;
+        engine
+            .pending_movement
+            .as_mut()
+            .unwrap()
+            .lifecycle
+            .dispatched = Some((ActionId(7), revision));
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                mover,
+                10,
+                observation(2., 10),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(2.))
+        );
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(movement.last_progress_position, Some(position(2.).point));
+        assert_eq!(
+            movement.progress_provenance,
+            MovementProvenance::BotPrediction
+        );
+        assert!(movement.lifecycle.projected.is_some());
+        assert!(movement.lifecycle.observed.is_none());
+        // Server correction runs through the same reducer and overrides the local pose.
+        engine
+            .handle(LaneMessage::Observation(observation(1., 20)))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(1.))
+        );
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert_eq!(movement.progress_provenance, MovementProvenance::Server);
+        assert!(movement.lifecycle.observed.is_some());
+        for (source, wrong_mover, time) in [
+            (MovementProvenance::BotPrediction, mover, 10),
+            (MovementProvenance::BotPrediction, mover, 19),
+            (MovementProvenance::BotPrediction, mover, 20),
+            (MovementProvenance::BotPrediction, EntityId(999), 21),
+            (MovementProvenance::Server, mover, 21),
+        ] {
+            engine
+                .handle(local_prediction_message(
+                    &engine,
+                    source,
+                    wrong_mover,
+                    time,
+                    observation(7., time),
+                ))
+                .await;
+            assert_eq!(
+                engine.state.authoritative.position.player,
+                Some(position(1.))
+            );
+        }
+        let stale = LocalMovementPrediction {
+            source: MovementProvenance::BotPrediction,
+            owner: engine.state.ownership,
+            epoch: engine.state.movement_epoch.next(),
+            mover,
+            client_time: 22,
+            observation: observation(7., 22),
+        };
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::MovementPrediction(Box::new(stale)),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(1.))
+        );
+        let stale_owner = LocalMovementPrediction {
+            source: MovementProvenance::BotPrediction,
+            owner: engine.state.ownership.next(),
+            epoch: engine.state.movement_epoch,
+            mover,
+            client_time: 22,
+            observation: observation(7., 22),
+        };
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::MovementPrediction(Box::new(stale_owner)),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(1.))
+        );
+        let quest_revision = engine.state.authoritative.revision;
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                mover,
+                22,
+                ProtocolObservation::QuestCompleted { quest: 123 },
+            ))
+            .await;
+        assert_eq!(engine.state.authoritative.revision, quest_revision);
+        assert!(!engine.state.authoritative.quests.active.contains_key(&123));
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(1.))
+        );
+        // A fresh fenced local position can keep progression working after correction.
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                mover,
+                21,
+                observation(2., 21),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.position.player,
+            Some(position(2.))
+        );
+        assert_eq!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .progress_provenance,
+            MovementProvenance::BotPrediction
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_player_local_pose_remains_operational_while_bot_control_is_paused() {
+        let (mut engine, _proxy) = combat_engine();
+        let start = engine.state.authoritative.position.player.unwrap();
+        let next = WorldPosition {
+            point: Vec3::new(1., 0., 0.),
+            ..start
+        };
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        let observation = ProtocolObservation::PlayerPosition {
+            position: next,
+            moving: true,
+            flags: 0,
+            client_time: 10,
+        };
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                10,
+                observation.clone(),
+            ))
+            .await;
+        assert_eq!(engine.state.authoritative.position.player, Some(start));
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::PlayerPrediction,
+                EntityId(1),
+                10,
+                observation,
+            ))
+            .await;
+        assert_eq!(engine.state.authoritative.position.player, Some(next));
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::PlayerPrediction
+        );
+        assert!(!engine.state.runnable());
+    }
+
+    #[tokio::test]
+    async fn local_controlled_movement_never_creates_mover_authority() {
+        let (mut engine, _proxy) = combat_engine();
+        let start = engine.state.authoritative.position.player.unwrap();
+        let controlled = EntityId(7);
+        let next = WorldPosition {
+            point: Vec3::new(1., 0., 0.),
+            ..start
+        };
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::ControlledMover {
+                    mover: Some(controlled),
+                    position: Some(start),
+                    flags: 0,
+                },
+            ))
+            .await;
+        let local = |mover| ProtocolObservation::ControlledMover {
+            mover: Some(mover),
+            position: Some(next),
+            flags: 0,
+        };
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(8),
+                10,
+                local(EntityId(8)),
+            ))
+            .await;
+        assert_eq!(engine.state.authoritative.control.mover, Some(controlled));
+        assert_eq!(
+            engine.state.authoritative.control.mover_position,
+            Some(start)
+        );
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                controlled,
+                10,
+                local(controlled),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.control.mover_position,
+            Some(next)
+        );
+        assert_eq!(
+            engine.state.authoritative.control.position_provenance,
+            MovementProvenance::BotPrediction
+        );
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::ControlledMover {
+                    mover: Some(controlled),
+                    position: Some(start),
+                    flags: 0,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.control.mover_position,
+            Some(start)
+        );
+        assert_eq!(
+            engine.state.authoritative.control.position_provenance,
+            MovementProvenance::Server
+        );
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                controlled,
+                10,
+                local(controlled),
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.control.mover_position,
+            Some(start)
+        );
+    }
+
     #[tokio::test]
     async fn written_combat_facing_reuses_validation_without_claiming_authoritative_confirmation() {
         let (mut engine, mut proxy, target) = interrupt_fixture();
@@ -23699,7 +24259,11 @@ mod tests {
             (id, EntityId(1), WorldPosition { map: 1, ..pose }),
         ] {
             engine
-                .handle(LaneMessage::Observation(
+                .handle(local_prediction_message(
+                    &engine,
+                    MovementProvenance::BotPrediction,
+                    bad_mover,
+                    2,
                     ProtocolObservation::FacingWritten {
                         action: bad_action,
                         mover: bad_mover,
@@ -23716,13 +24280,30 @@ mod tests {
                     .is_none()
             );
         }
+        let receipt = ProtocolObservation::FacingWritten {
+            action: id,
+            mover: EntityId(1),
+            position: pose,
+        };
         engine
-            .handle(LaneMessage::Observation(
-                ProtocolObservation::FacingWritten {
-                    action: id,
-                    mover: EntityId(1),
-                    position: pose,
-                },
+            .handle(LaneMessage::Observation(receipt.clone()))
+            .await;
+        assert!(
+            engine
+                .pending_facing
+                .as_ref()
+                .unwrap()
+                .written_pose
+                .is_none(),
+            "unfenced receipt cannot be used"
+        );
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                2,
+                receipt,
             ))
             .await;
         assert!(
@@ -23800,7 +24381,13 @@ mod tests {
             position: pose,
         };
         engine
-            .handle(LaneMessage::Observation(receipt.clone()))
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                1,
+                receipt.clone(),
+            ))
             .await;
         assert!(
             engine
@@ -23828,7 +24415,15 @@ mod tests {
                 .written_pose
                 .is_none()
         );
-        engine.handle(LaneMessage::Observation(receipt)).await;
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                1,
+                receipt,
+            ))
+            .await;
         assert!(
             engine
                 .pending_facing
@@ -23857,7 +24452,11 @@ mod tests {
         let id = engine.pending_facing.as_ref().unwrap().facing_action_id;
         assert!(proxy.try_recv().is_ok());
         engine
-            .handle(LaneMessage::Observation(
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                engine.authoritative_player_id().unwrap(),
+                1,
                 ProtocolObservation::FacingWritten {
                     action: id,
                     mover: engine.authoritative_player_id().unwrap(),

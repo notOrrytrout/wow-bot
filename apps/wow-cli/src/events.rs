@@ -256,7 +256,10 @@ impl History {
                     _ => cursor.sequence = Some((record_run.to_owned(), seq)),
                 }
                 if summary {
-                    if v["record_type"] == "authoritative_state_changed" {
+                    if matches!(
+                        v["record_type"].as_str(),
+                        Some("authoritative_state_changed" | "movement_prediction_reduced")
+                    ) {
                         continue;
                     }
                     // Annotate in file order, before wall-clock sorting. Clipped
@@ -471,14 +474,20 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
                                 ) || (event == "movement_lifecycle"
                                     && matches!(
                                         row["phase"].as_str(),
-                                        Some("observed" | "arrival")
+                                        Some("observed" | "projected" | "arrival")
                                     ))
                             }
                             "reconciliation" => {
                                 event == "movement_lifecycle"
                                     && matches!(
                                         row["phase"].as_str(),
-                                        Some("dispatched" | "transport" | "observed" | "arrival")
+                                        Some(
+                                            "dispatched"
+                                                | "transport"
+                                                | "observed"
+                                                | "projected"
+                                                | "arrival"
+                                        )
                                     )
                             }
                             _ => matches!(
@@ -574,11 +583,11 @@ pub fn operational_evidence(
             let fields: &[&str] = match group {
                 "facing" => &["facing_action_id","blocked_action_id","outcome","reason","fallback_ms",
                     "elapsed_ms","authoritatively_confirmed","confirmed","target_movement_yards","target_map_changed",
-                    "observation_scope","stale_samples","result","duration_us","action_id","orientation_evidence","transport_accepted"],
+                    "observation_scope","orientation_samples","local_write_received","stale_samples","result","duration_us","action_id","orientation_evidence","transport_accepted"],
                 "scheduler" => &["gate","configured_wait_ms","elapsed_ms","overshoot_ms","wake_source"],
                 "movement" => &["movement_id","work_id","movement_epoch","phase","action_id",
-                    "transport_accepted","observed_after_dispatch",
-                    "locomotion","mover_controlled","purpose","reason","source","revision","remaining","outcome","attempts"],
+                    "transport_accepted","observed_after_dispatch","projected_after_dispatch",
+                    "locomotion","mover_controlled","purpose","reason","source","provenance","revision","remaining","outcome","attempts"],
                 "watchdog" => &["activity","attempts","elapsed_ms","last_confirmed_progress_ms_ago",
                     "meaningful_progress","repeated_failure","recommended_action"],
                 "navigation" if op == "surfaces" => &["movement_id","work_id","purpose","locomotion",
@@ -595,11 +604,15 @@ pub fn operational_evidence(
                 }
             }
             if group == "movement" {
-                for name in ["planned_position","requested_position","dispatched_position","observed_position"] {
+                for name in ["planned_position","requested_position","dispatched_position","observed_position","projected_position"] {
                     evidence[name] = local_movement_point(&row[name]);
                 }
                 if row["record_type"] == "movement_arrived" {
-                    evidence["observed_position"] = local_movement_point(&row["position"]);
+                    if row["provenance"].as_str().is_some_and(|source| matches!(source, "bot_prediction" | "player_prediction" | "proxy_prediction")) {
+                        evidence["projected_position"] = local_movement_point(&row["position"]);
+                    } else {
+                        evidence["observed_position"] = local_movement_point(&row["position"]);
+                    }
                     evidence["planned_position"] = local_movement_point(&row["destination"]);
                 }
             }
@@ -914,6 +927,7 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "action_transport_result",
     "activation_stage_changed",
     "authoritative_state_changed",
+    "movement_prediction_reduced",
     "world_projection_performance",
     "quest_interaction_dispatched",
     "quest_list_timeout",

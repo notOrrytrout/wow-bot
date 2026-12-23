@@ -1,5 +1,50 @@
+use crate::position::MovementProvenance;
 use serde::{Deserialize, Serialize};
-use wow_domain::{ActionId, EntityId, WorldPosition};
+use wow_domain::{ActionId, EntityId, MovementEpoch, OwnershipGeneration, WorldPosition};
+
+/// A successfully written local movement sample. The proxy checks its world
+/// fence before forwarding; the worker checks ownership, epoch and active mover
+/// again before using the same operational pose reducer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalMovementPrediction {
+    pub source: MovementProvenance,
+    pub owner: OwnershipGeneration,
+    pub epoch: MovementEpoch,
+    pub mover: EntityId,
+    pub client_time: u32,
+    pub observation: ProtocolObservation,
+}
+
+impl LocalMovementPrediction {
+    /// Restrict the envelope to movement pose data or a correlated bot facing
+    /// receipt. No quest, loot, session or control authority can be manufactured.
+    pub fn position(&self) -> Option<WorldPosition> {
+        if !self.source.is_prediction() || self.mover.0 == 0 {
+            return None;
+        }
+        let position = match &self.observation {
+            ProtocolObservation::PlayerPosition {
+                position,
+                client_time,
+                ..
+            } if *client_time == self.client_time => *position,
+            ProtocolObservation::ControlledMover {
+                mover: Some(mover),
+                position: Some(position),
+                ..
+            } if *mover == self.mover && self.source != MovementProvenance::PlayerPrediction => {
+                *position
+            }
+            ProtocolObservation::FacingWritten {
+                mover, position, ..
+            } if *mover == self.mover && self.source == MovementProvenance::BotPrediction => {
+                *position
+            }
+            _ => return None,
+        };
+        (position.point.is_finite() && position.orientation.is_finite()).then_some(position)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LootOwnership {
@@ -43,6 +88,8 @@ pub enum ProtocolObservation {
         flags: u32,
         client_time: u32,
     },
+    /// Local movement is kept distinct from inbound observations throughout the worker pipeline.
+    MovementPrediction(Box<LocalMovementPrediction>),
     /// Local facing packet was written under the bot movement fence; not a server observation.
     FacingWritten {
         action: ActionId,

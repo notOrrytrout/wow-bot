@@ -50,6 +50,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_movement_prediction_roundtrips_without_becoming_a_server_observation() {
+        use wow_domain::{EntityId, Vec3, WorldPosition};
+        use wow_state::{LocalMovementPrediction, position::MovementProvenance};
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 1.,
+        };
+        let prediction = LocalMovementPrediction {
+            source: MovementProvenance::BotPrediction,
+            owner: OwnershipGeneration(4),
+            epoch: MovementEpoch(6),
+            mover: EntityId(1),
+            client_time: 8,
+            observation: ProtocolObservation::PlayerPosition {
+                position,
+                moving: true,
+                flags: 1,
+                client_time: 8,
+            },
+        };
+        let wire = ProxyToWorker::observation(ProtocolObservation::MovementPrediction(Box::new(
+            prediction,
+        )));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(
+            matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
+            if matches!(&*value, ProtocolObservation::MovementPrediction(pred) if pred.source == MovementProvenance::BotPrediction && pred.owner == OwnershipGeneration(4) && pred.epoch == MovementEpoch(6) && pred.mover == EntityId(1) && pred.position() == Some(position)))
+        );
+    }
+
+    #[test]
     fn observation_keeps_the_original_wire_format() {
         let json = r#"{"Observation":{"EnteredWorld":{"character_guid":1,"position":null}}}"#;
         let message = ProxyToWorker::observation(ProtocolObservation::EnteredWorld {

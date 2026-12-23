@@ -11,7 +11,7 @@ use wow_control_proto::{
 };
 use wow_domain::{ActionId, GameplayCommand, MovementEpoch, OwnershipGeneration, PauseReasons};
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
-use wow_state::ProtocolObservation;
+use wow_state::{LocalMovementPrediction, ProtocolObservation, position::MovementProvenance};
 
 pub enum SessionMessage {
     Attended {
@@ -70,10 +70,8 @@ pub enum SessionMessage {
     },
     Observation(ProtocolObservation),
     MovementPrediction {
-        owner: OwnershipGeneration,
-        epoch: MovementEpoch,
         world: u64,
-        observation: ProtocolObservation,
+        prediction: LocalMovementPrediction,
     },
     ForgetReconnectMemory {
         committed: tokio::sync::oneshot::Sender<bool>,
@@ -529,20 +527,25 @@ impl ConfiguredSessionActor {
                 let _ = committed.send((epoch, self.world_generation));
                 false
             }
-            SessionMessage::MovementPrediction {
-                owner,
-                epoch,
-                world,
-                observation,
-            } => {
+            SessionMessage::MovementPrediction { world, prediction } => {
                 let current = self.state.ownership.snapshot();
-                if owner == current.generation
-                    && epoch == current.movement_epoch
+                let permitted = match prediction.source {
+                    MovementProvenance::BotPrediction => current.permits(ClientKind::Bot),
+                    MovementProvenance::PlayerPrediction => current.permits(ClientKind::Player),
+                    MovementProvenance::ProxyPrediction => !current.transitioning(),
+                    _ => false,
+                };
+                if permitted
+                    && prediction.owner == current.generation
+                    && prediction.epoch == current.movement_epoch
                     && world == self.world_generation
                     && !self.state.world_transfer_held
+                    && prediction.position().is_some()
                 {
-                    self.send_worker(ProxyToWorker::observation(observation))
-                        .await;
+                    self.send_worker(ProxyToWorker::observation(
+                        ProtocolObservation::MovementPrediction(Box::new(prediction)),
+                    ))
+                    .await;
                 }
                 false
             }
@@ -905,6 +908,95 @@ mod tests {
 
     fn test_diagnostics() -> DiagnosticLogger {
         DiagnosticLogger::new("test", Vec::new())
+    }
+
+    #[tokio::test]
+    async fn local_movement_provenance_survives_actor_fences_and_server_delivery_order() {
+        use wow_domain::{EntityId, WorldPosition};
+        use wow_state::position::MovementProvenance;
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(8);
+        let (upstream_tx, _upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+        let mut state =
+            ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration(1)));
+        state.ownership.player_attached_manual_off();
+        let (assistance_armed, _) = tokio::sync::watch::channel(false);
+        let (ownership_state, _) = tokio::sync::watch::channel(state.ownership.snapshot());
+        let owner = state.ownership.snapshot();
+        let mut actor = ConfiguredSessionActor {
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed,
+            ownership_state,
+            movement_gate: Default::default(),
+            world_generation: 7,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let mover = EntityId(1);
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 1.,
+        };
+        let observation = ProtocolObservation::PlayerPosition {
+            position,
+            moving: false,
+            flags: 0,
+            client_time: 10,
+        };
+        let prediction = LocalMovementPrediction {
+            source: MovementProvenance::PlayerPrediction,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+            mover,
+            client_time: 10,
+            observation: observation.clone(),
+        };
+        actor
+            .handle(SessionMessage::MovementPrediction {
+                world: 6,
+                prediction: prediction.clone(),
+            })
+            .await;
+        actor
+            .handle(SessionMessage::MovementPrediction {
+                world: 7,
+                prediction: LocalMovementPrediction {
+                    epoch: owner.movement_epoch.next(),
+                    ..prediction.clone()
+                },
+            })
+            .await;
+        actor
+            .handle(SessionMessage::MovementPrediction {
+                world: 7,
+                prediction: LocalMovementPrediction {
+                    source: MovementProvenance::BotPrediction,
+                    ..prediction.clone()
+                },
+            })
+            .await;
+        assert!(worker_rx.try_recv().is_err());
+        actor
+            .handle(SessionMessage::MovementPrediction {
+                world: 7,
+                prediction,
+            })
+            .await;
+        actor.handle(SessionMessage::Observation(observation)).await;
+        assert!(
+            matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value)) if matches!(&*value, ProtocolObservation::MovementPrediction(pred) if pred.source == MovementProvenance::PlayerPrediction && pred.mover == mover && pred.client_time == 10))
+        );
+        assert!(
+            matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value)) if matches!(*value, ProtocolObservation::PlayerPosition { client_time: 10, .. }))
+        );
+        assert!(worker_rx.try_recv().is_err());
     }
 
     #[tokio::test]

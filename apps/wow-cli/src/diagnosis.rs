@@ -304,8 +304,10 @@ pub fn report(paths: &AppPaths, lane: u64, run: Option<&str>) -> Result<Value> {
         })
         .collect();
     let count = |field: &str| actions["counts"][field].as_u64().unwrap_or(0);
-    let facing_terminal_samples =
-        count("facing_confirmations") + count("facing_timeouts") + count("facing_cancellations");
+    let facing_terminal_samples = count("facing_confirmations")
+        + count("facing_written_fallbacks")
+        + count("facing_timeouts")
+        + count("facing_cancellations");
     let mut general_accepted = 0u64;
     let mut general_rejected = 0u64;
     let mut general_conflicting = 0u64;

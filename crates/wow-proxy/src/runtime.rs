@@ -58,7 +58,7 @@ use wow_login_messages::{
     version_8::{CMD_REALM_LIST_Client, CMD_REALM_LIST_Server, Realm, RealmCategory, RealmType},
 };
 use wow_srp::{normalized_string::NormalizedString, wrath_header::ProofSeed};
-use wow_state::ProtocolObservation;
+use wow_state::{LocalMovementPrediction, ProtocolObservation, position::MovementProvenance};
 use wow_tentacli_adapter::runtime::{ObjectObservationRuntime, login_verify_world, new_world};
 use wow_world_messages::Message as _;
 use wow_world_messages::wrath::{
@@ -2092,6 +2092,7 @@ async fn configured_world(
                     }
                 let mut suppress_client_movement_upstream = false;
                 let mut player_movement_stamp = None;
+                let mut player_movement_prediction = None;
                 let mut proxy_handoff_stamp = None;
                 let mut near_transfer_arrival = None;
                 if frame.opcode == 0x00C7 {
@@ -2292,12 +2293,7 @@ async fn configured_world(
                             PositionMetadata { mover: Some(guid), opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                         ).await;
                         if !suppress_client_movement_upstream {
-                            canonical_position = Some(current);
-                            canonical_flags = flags;
-                            server_motion.reset_to(guid, current, client_time);
-                            projected_mover = Some(guid);
-                            movement_clock.observe(client_time);
-                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition { position: current, moving: has_movement_flags(flags), flags, client_time })).await;
+                            player_movement_prediction = Some((guid, current, flags, client_time));
                         }
                     }
                 }
@@ -2439,6 +2435,18 @@ async fn configured_world(
                     let write_result = write_client_frame(&mut uw, &mut up_enc, &frame).await;
                     drop(movement_guard);
                     if let Err(error) = write_result { break Err(error); }
+                    if stamp.source == MovementVisualSource::Player
+                        && let Some((guid, current, flags, client_time)) = player_movement_prediction.take()
+                    {
+                        canonical_position = Some(current);
+                        canonical_flags = flags;
+                        server_motion.reset_to(guid, current, client_time);
+                        projected_mover = Some(guid);
+                        movement_clock.observe(client_time);
+                        publish_local_movement(&account, owner, movement_world_generation,
+                            MovementProvenance::PlayerPrediction, Some(guid), client_time,
+                            ProtocolObservation::PlayerPosition { position: current, moving: has_movement_flags(flags), flags, client_time }).await;
+                    }
                 } else if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
                 if frame.opcode == 0x00C7 {
                     pending_near_teleport_ack = None;
@@ -2561,7 +2569,7 @@ async fn configured_world(
                                         // Keep the local encoding pose aligned with what was written;
                                         // the worker receives a distinct non-authoritative receipt.
                                         canonical_position = Some(position);
-                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation }).await;
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     } else if publish_movement_prediction
                                         && (bot_visual_stamp.is_none() || dispatch.is_current(current_owner, movement_world_generation))
                                     {
@@ -2571,10 +2579,10 @@ async fn configured_world(
                                         ).await;
                                         if controlled_mover.is_some() {
                                             controlled_position = Some(position);
-                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
+                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags }).await;
                                         } else {
                                             canonical_position = Some(position);
-                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
+                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::PlayerPosition { position, moving, flags, client_time }).await;
                                         }
                                     }
                                     let visual_source = if let Some((_, _, _, world_generation)) = bot_visual_stamp
@@ -2879,10 +2887,12 @@ async fn configured_world(
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => {
                         replaces_projection |= observations.iter().any(is_movement_observation);
-                        for observation in observations {
+                        for mut observation in observations {
                             if let ProtocolObservation::EntityUpsert{entity}=&observation && Some(entity.id)==player_guid && let Some(flags)=entity.unit_flags {taxi_guard.observe_unit_flags(flags);}
-                            match &observation {
-                            ProtocolObservation::PlayerPosition { position, flags, moving, .. } => {
+                            match &mut observation {
+                            ProtocolObservation::PlayerPosition { position, flags, moving, client_time } => {
+                                // Compare inbound and local movement on the same proxy clock.
+                                *client_time = movement_clock.current_timestamp();
                                 canonical_position = Some(*position);
                                 canonical_flags = *flags;
                                 if let Some(guid) = player_guid {
@@ -3396,7 +3406,7 @@ async fn run_headless_world_session(
                                     let current_owner = *account.ownership_state.borrow();
                                     if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
                                         canonical_position = Some(position);
-                                        let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation }).await;
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     } else if should_publish_movement_prediction(&command)
                                         && (dispatch.bot_stamp().is_none() || dispatch.is_current(current_owner, movement_world_generation))
                                     {
@@ -3406,11 +3416,11 @@ async fn run_headless_world_session(
                                         ).await;
                                         if controlled_mover.is_some() {
                                             controlled_position = Some(position);
-                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags } }).await;
+                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags }).await;
                                         } else {
                                             canonical_position = Some(position);
                                             canonical_flags = flags;
-                                            let _ = account.session_tx.send(SessionMessage::MovementPrediction { owner: written_owner.generation, epoch: written_owner.movement_epoch, world: movement_world_generation, observation: ProtocolObservation::PlayerPosition { position, moving, flags, client_time } }).await;
+                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::PlayerPosition { position, moving, flags, client_time }).await;
                                         }
                                     }
                                 }
@@ -3894,6 +3904,41 @@ fn is_locomotion(command: &GameplayCommand) -> bool {
             | GameplayCommand::FaceDirection { .. }
             | GameplayCommand::StopMovement
     )
+}
+
+async fn publish_local_movement(
+    account: &AccountRuntime,
+    owner: crate::ownership::OwnershipSnapshot,
+    world: u64,
+    source: MovementProvenance,
+    mover: Option<EntityId>,
+    client_time: u32,
+    observation: ProtocolObservation,
+) {
+    if let Some(mover) = mover {
+        let prediction = LocalMovementPrediction {
+            source,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+            mover,
+            client_time,
+            observation,
+        };
+        let _ = account
+            .session_tx
+            .send(SessionMessage::MovementPrediction { world, prediction })
+            .await;
+    }
+}
+
+fn local_dispatch_provenance(
+    dispatch: &crate::configured_session::GameplayDispatch,
+) -> MovementProvenance {
+    if dispatch.bot_stamp().is_some() {
+        MovementProvenance::BotPrediction
+    } else {
+        MovementProvenance::ProxyPrediction
+    }
 }
 
 fn should_publish_movement_prediction(command: &GameplayCommand) -> bool {

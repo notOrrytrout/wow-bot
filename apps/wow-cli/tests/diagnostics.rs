@@ -2029,7 +2029,13 @@ fn movement_watchdog_views_keep_retained_evidence_and_unavailable_distinct() {
             ),
             (
                 "movement_lifecycle",
-                json!({"movement_id":17,"phase":"observed","revision":44,"source":"active_mover",
+                json!({"movement_id":17,"phase":"projected","revision":43,"source":"active_mover",
+            "provenance":"bot_prediction","projected_after_dispatch":true,"observed_after_dispatch":false,
+            "projected_position":{"map":1,"point":{"x":1,"y":3,"z":4}}}),
+            ),
+            (
+                "movement_lifecycle",
+                json!({"movement_id":17,"phase":"observed","revision":44,"source":"active_mover","provenance":"server",
             "observed_after_dispatch":true,
             "observed_position":{"map":1,"point":{"x":2,"y":3,"z":4}}}),
             ),
@@ -2090,14 +2096,14 @@ fn movement_watchdog_views_keep_retained_evidence_and_unavailable_distinct() {
     };
     let explain = read(&["movement", "explain", "17"]);
     let rows = explain["data"].as_array().unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     assert!(rows.iter().all(|row| row["movement_id"] == 17));
     assert_eq!(
         read(&["movement", "continuity"])["data"]
             .as_array()
             .unwrap()
             .len(),
-        3
+        4
     );
     let reconciliation = read(&["movement", "reconciliation"]);
     let receipt = reconciliation["data"]
@@ -2113,6 +2119,17 @@ fn movement_watchdog_views_keep_retained_evidence_and_unavailable_distinct() {
         json!({"map":null,"x":4.0,"y":5.0,"z":6.0})
     );
     assert!(receipt["observed_position"].is_null());
+    let projected = reconciliation["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["phase"] == "projected")
+        .unwrap();
+    assert_eq!(projected["provenance"], "bot_prediction");
+    assert_eq!(projected["projected_after_dispatch"], true);
+    assert_eq!(projected["observed_after_dispatch"], false);
+    assert!(projected["observed_position"].is_null());
+    assert_eq!(projected["projected_position"]["map"], 1);
     assert!(
         reconciliation["data"]
             .as_array()
