@@ -46,58 +46,99 @@ impl LaneEngine {
         snapshot
     }
 
-    /// Only react on the melee target the quest already selected. Unlike an
-    /// ordinary cast proposal this path may not turn, move, or dismount to cast.
-    pub(super) async fn try_pending_overpower(&mut self, target: EntityId) -> Option<bool> {
+    /// A pending melee opportunity may not turn, move, or dismount to cast.
+    fn pending_warrior_melee_opportunity_safe(&self, target: EntityId) -> bool {
         let state = &self.state.authoritative;
-        if state.capabilities.class_id != Some(1)
-            || !self.state.runnable()
-            || self.state.activation != ActivationStage::Act
-            || self.player_life_status() != PlayerLifeStatus::Alive
-            || self.pending_debug.is_some()
-            || self.pending_dismount.is_some()
-            || self.pending_movement.is_some()
-            || self.pending_facing.is_some()
-            || state.position.moving
-            || state.control.mover.is_some()
-            || state.transport.attached == Some(true)
-            || !self.player_is_on_foot()
-            || self.los_blocked.contains(&target)
-            || self.server_range_recovery.contains_key(&target)
-        {
+        state.capabilities.class_id == Some(1)
+            && self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+            && self.player_life_status() == PlayerLifeStatus::Alive
+            && self.pending_debug.is_none()
+            && self.pending_dismount.is_none()
+            && self.pending_movement.is_none()
+            && self.pending_facing.is_none()
+            && !state.position.moving
+            && state.control.mover.is_none()
+            && state.transport.attached != Some(true)
+            && self.player_is_on_foot()
+            && !self.los_blocked.contains(&target)
+            && !self.server_range_recovery.contains_key(&target)
+    }
+
+    pub(super) async fn try_pending_overpower(&mut self, target: EntityId) -> Option<bool> {
+        if !self.pending_warrior_melee_opportunity_safe(target) {
             return None;
         }
         let now_ms = Millis::wall_clock_now().0;
         let snapshot = self.combat_snapshot();
         let spell = wow_policy::combat::selector::select_overpower(&snapshot, target, now_ms)?;
-        let action_id = ActionId(self.next_action);
-        let command = GameplayCommand::Cast {
-            spell,
-            target: Some(target),
-        };
+        self.send_pending_warrior_melee_opportunity(
+            &snapshot,
+            target,
+            GameplayCommand::Cast {
+                spell,
+                target: Some(target),
+            },
+        )
+        .await
+    }
+
+    /// Do not defer a newly ready next-swing opportunity to a generic combat
+    /// cycle. Select it through the same rotation/readiness guard, and leave
+    /// the existing combat cycle and authoritative queue lifecycle intact.
+    pub(super) async fn try_pending_next_swing(&mut self, target: EntityId) -> Option<bool> {
+        if !self.pending_warrior_melee_opportunity_safe(target) || self.world_transfer_held {
+            return None;
+        }
+        let snapshot = self.combat_snapshot();
+        if !self.solo_quest_next_swing_scope(&snapshot)
+            || self.next_swing_blocked_for(&snapshot, target)
+        {
+            return None;
+        }
+        let selected = wow_policy::combat::selector::select_action_with_next_swing_guard(
+            &snapshot, target, false,
+        )
+        .ok()?;
+        if !matches!(&selected.command, GameplayCommand::Cast { spell, target: Some(victim) }
+            if *victim == target && wow_policy::combat::selector::is_warrior_next_swing(*spell))
+        {
+            return None;
+        }
+        self.send_pending_warrior_melee_opportunity(&snapshot, target, selected.command)
+            .await
+    }
+
+    async fn send_pending_warrior_melee_opportunity(
+        &mut self,
+        snapshot: &Snapshot,
+        target: EntityId,
+        command: GameplayCommand,
+    ) -> Option<bool> {
         let action = ProposedAction {
-            id: action_id,
+            id: ActionId(self.next_action),
             task: TaskId(self.next_task),
             origin: PlanOrigin::SystemPolicy,
             stamp: self.state.stamp(),
             command: command.clone(),
         };
         let ValidationOutcome::Sendable(action) =
-            finalize(&snapshot, self.validation_context(), action)
+            finalize(snapshot, self.validation_context(), action)
         else {
             return None;
         };
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
         if self.diagnostics.is_some() {
+            let blocked = self.next_swing_blocked_for(snapshot, target);
             self.combat_evidence.record_selection(
-                &snapshot,
+                snapshot,
                 target,
                 &Ok(wow_policy::combat::selector::CombatAction {
                     command,
                     cycle: Duration::ZERO, // existing pending combat cycle is unchanged
                 }),
-                self.warrior_next_swing.blocks_another_queue(),
+                blocked,
             );
         }
         Some(self.send_validated_action(action).await)

@@ -1,5 +1,10 @@
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    sync::OnceLock,
+};
 use wow_domain::{Vec3, distance::Yards};
 use wow_state::quests::QuestTargetKind;
 
@@ -361,6 +366,33 @@ impl AzerothCoreCatalog {
     pub fn gameobject_name(&self, entry: u32) -> Option<&str> {
         self.gameobject_names.get(&entry)?.as_deref()
     }
+    /// Catalog sources whose recorded item drops are exclusively quest requirements.
+    /// Mixed ordinary loot and known gathering nodes are not classified as quest-only.
+    pub fn quest_only_gameobject_entries(&self) -> BTreeSet<u32> {
+        let required: BTreeSet<_> = self
+            .quests
+            .values()
+            .flat_map(|quest| quest.items.iter().map(|item| item.item))
+            .collect();
+        let mut quest_sources = BTreeSet::new();
+        let mut ordinary_sources = BTreeSet::new();
+        for (&item, entries) in &self.item_sources {
+            for &(kind, entry) in entries {
+                if kind != KnowledgeEntityKind::GameObject {
+                    continue;
+                }
+                if required.contains(&item) {
+                    quest_sources.insert(entry);
+                } else {
+                    ordinary_sources.insert(entry);
+                }
+            }
+        }
+        ordinary_sources.extend(self.world.gather_nodes.iter().map(|node| node.entry_id));
+        quest_sources.retain(|entry| !ordinary_sources.contains(entry));
+        quest_sources
+    }
+
     pub fn item_source_entries(&self, item: u32) -> Vec<(QuestTargetKind, u32)> {
         self.item_sources
             .get(&item)
@@ -454,11 +486,20 @@ impl AzerothCoreCatalog {
         )
     }
     pub fn nearest_vendor(&self, service: VendorKind, map: u32, from: Vec3) -> Option<(u32, Vec3)> {
+        self.nearest_vendor_with_services(&[service], map, from)
+    }
+
+    pub fn nearest_vendor_with_services(
+        &self,
+        services: &[VendorKind],
+        map: u32,
+        from: Vec3,
+    ) -> Option<(u32, Vec3)> {
         nearest_spawn_candidate(
             self.world
                 .vendor_services
                 .iter()
-                .filter(|vendor| vendor.supports(service))
+                .filter(|vendor| services.iter().all(|&service| vendor.supports(service)))
                 .flat_map(|vendor| {
                     vendor
                         .spawns
@@ -470,10 +511,13 @@ impl AzerothCoreCatalog {
         )
     }
     pub fn vendor_offers_service(&self, entry_id: u32, service: VendorKind) -> bool {
-        self.world
-            .vendor_services
-            .iter()
-            .any(|vendor| vendor.entry_id == entry_id && vendor.supports(service))
+        self.vendor_offers_services(entry_id, &[service])
+    }
+
+    pub fn vendor_offers_services(&self, entry_id: u32, services: &[VendorKind]) -> bool {
+        self.world.vendor_services.iter().any(|vendor| {
+            vendor.entry_id == entry_id && services.iter().all(|&service| vendor.supports(service))
+        })
     }
     pub fn nearest_profession_trainer(
         &self,

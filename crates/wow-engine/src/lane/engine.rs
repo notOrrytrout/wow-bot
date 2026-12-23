@@ -432,12 +432,18 @@ enum MovementPurpose {
     CorpseRun,
     RepairVendor,
     RepairFundingVendor,
-    GearVendor(EntityId),
+    GearVendor(GearVendorTarget),
     ClassTrainer,
     ClassTrainingVendor,
     ProfessionTrainer,
     Banker,
     Mailbox,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GearVendorTarget {
+    Observed(EntityId),
+    CatalogEntry(u32),
 }
 
 const TURN_IN_SEARCH_RANGE: f32 = 5.0;
@@ -526,6 +532,13 @@ const CLASS_TRAINER_MEMORY_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 const CLASS_TRAINER_TRAVEL_RETRY: Duration = Duration::from_secs(5 * 60);
 const FUNDING_VENDOR_WINDOW: Duration = Duration::from_secs(60);
 const FUNDING_VENDOR_RADIUS: f32 = 120.0;
+// A discretionary catalog quote visit is local, single-map and bounded by
+// the ordinary 90-second movement budget; no cross-map or taxi search.
+const SOLO_GEAR_VENDOR_HINT_RADIUS_YARDS: f32 = 400.0;
+const SOLO_GEAR_VENDOR_SERVICES: [wow_infra::world_knowledge::VendorKind; 2] = [
+    wow_infra::world_knowledge::VendorKind::Sell,
+    wow_infra::world_knowledge::VendorKind::Repair,
+];
 // The old bot used one silver as the low-wallet warning. This is a
 // provisional funding floor, not an estimate of the server's repair price.
 const REPAIR_FUNDING_FLOOR_COPPER: u64 = 100;
@@ -825,6 +838,7 @@ pub struct LaneEngine {
     empty_quest_hub_goal: Option<WorldPosition>,
     empty_quest_hub_pull_until: Option<Instant>,
     pending_en_route_grind: Option<(EntityId, QuestWorkId, Instant)>,
+    en_route_turn_in_resume: Option<u32>,
     pending_en_route_vendor: Option<(EntityId, QuestWorkId, Instant)>,
     last_en_route_vendor_stop: Option<(EntityId, Instant)>,
     last_empty_quest_hub_end: Option<Instant>,
@@ -1010,6 +1024,7 @@ impl LaneEngine {
             empty_quest_hub_goal: None,
             empty_quest_hub_pull_until: None,
             pending_en_route_grind: None,
+            en_route_turn_in_resume: None,
             pending_en_route_vendor: None,
             last_en_route_vendor_stop: None,
             last_empty_quest_hub_end: None,
@@ -3728,7 +3743,7 @@ impl LaneEngine {
             return running;
         }
         if self.pending_movement.is_some() {
-            if let Some(giver) = self.en_route_quest_giver(&snapshot, Instant::now()) {
+            if let Some((giver, work)) = self.en_route_quest_giver(&snapshot, Instant::now()) {
                 self.defer_quest_giver(giver);
                 let stopped = self
                     .stop_active_movement_for_handoff("observed quest giver on the objective route")
@@ -3736,6 +3751,9 @@ impl LaneEngine {
                 if stopped && self.last_dispatch == DispatchOutcome::Sent {
                     // Hand off in this tick so ordinary objective selection cannot
                     // requeue the old route between the stop and the NPC probe.
+                    if let QuestWorkKey::TurnIn { quest } = work.key {
+                        self.en_route_turn_in_resume = Some(quest);
+                    }
                     self.set_work(QuestWorkKey::AcquireQuest { quest: None });
                     self.diagnostic(
                         DiagnosticStream::Transition,
@@ -3752,6 +3770,7 @@ impl LaneEngine {
                     }
                     return running;
                 }
+                self.current_work = Some(work);
             } else if let Some((vendor, work)) = self.en_route_vendor(&snapshot, Instant::now()) {
                 let stopped = self
                     .stop_active_movement_for_handoff("nearby vendor with safe inventory sales")
@@ -4046,14 +4065,7 @@ impl LaneEngine {
             // Inventory observations normally issue the first item queries;
             // after a player handoff they may have been suppressed or lost.
             // Retry only missing metadata, including equipped comparisons.
-            let inventory = &snapshot.state.inventory;
-            let missing: BTreeSet<_> = inventory
-                .instances
-                .values()
-                .map(|instance| instance.item)
-                .chain(inventory.equipped_items.values().copied())
-                .filter(|item| *item != 0 && !inventory.item_metadata.contains_key(item))
-                .collect();
+            let missing = Self::missing_owned_item_templates(snapshot);
             if let Some(item) = missing
                 .iter()
                 .copied()
@@ -5709,6 +5721,12 @@ impl LaneEngine {
         if let Some(result) = self.tick_profession_trainer_travel(snapshot) {
             return Some(result);
         }
+        if let Some(result) = self
+            .tick_solo_gear_template_hydration(snapshot, Instant::now())
+            .await
+        {
+            return Some(result);
+        }
         self.tick_solo_gear_vendor_visit(snapshot, Instant::now())
     }
 
@@ -6939,7 +6957,7 @@ impl LaneEngine {
                 if self.last_dispatch == DispatchOutcome::Sent
                     && snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
                 {
-                    self.record_solo_gear_price_check(vendor, now);
+                    self.record_solo_gear_price_check(Some(vendor), now);
                 }
                 Some(running)
             }
@@ -7100,7 +7118,17 @@ impl LaneEngine {
 
     fn solo_gear_vendor_travel_allowed(&self, snapshot: &Snapshot) -> bool {
         let inventory = &snapshot.state.inventory;
+        let Some(level) = self
+            .authoritative_player_id()
+            .and_then(|player| wow_policy::gear::player_level(snapshot, player))
+        else {
+            return false;
+        };
         matches!(self.state.mission.intent, MissionIntent::Quest | MissionIntent::Goal { .. })
+            && self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+            && !self.world_transfer_held
+            && snapshot.state.capabilities.class_id.is_some()
             && self.urgent_maintenance_safe(snapshot)
             && self.state.mission.permissions.contains(PermissionSet::MOVE)
             && !self.bag_relief_needed()
@@ -7109,14 +7137,68 @@ impl LaneEngine {
             && self.class_training_funding.is_none()
             && inventory.money_authoritative
             && inventory.free_slots_authoritative
+            && inventory.instances_authoritative
+            && inventory.equipment_slots_authoritative
             && inventory.free_slots > 0
-            // Discretionary travel reserves the normal wallet buffer even for
-            // low-level characters who may buy cheaper gear while already nearby.
-            && wow_policy::maintenance::vendor_gear_purchase_budget(inventory.money) > 0
+            // An absent worn template cannot justify spending travel time or
+            // buying a replacement. The bounded hydration pass restores it.
+            && inventory.equipped_items.values().all(|item| *item == 0 || inventory.item_metadata.contains_key(item))
+            // Use the same level-aware purchase budget as real quote comparison,
+            // with at least the existing one-silver low-level reserve in buying
+            // power before spending time on a discretionary detour.
+            && wow_policy::maintenance::vendor_gear_purchase_budget_for_level(
+                inventory.money,
+                Some(level)
+            ) >= wow_policy::maintenance::SUB_10_GEAR_RESERVE_COPPER
     }
 
-    fn record_solo_gear_price_check(&mut self, vendor: EntityId, now: Instant) {
-        for target in [vendor, EntityId(0)] {
+    fn missing_owned_item_templates(snapshot: &Snapshot) -> BTreeSet<u32> {
+        let inventory = &snapshot.state.inventory;
+        inventory
+            .instances
+            .values()
+            .map(|instance| instance.item)
+            .chain(inventory.equipped_items.values().copied())
+            .filter(|item| *item != 0 && !inventory.item_metadata.contains_key(item))
+            .collect()
+    }
+
+    async fn tick_solo_gear_template_hydration(
+        &mut self,
+        snapshot: &Snapshot,
+        now: Instant,
+    ) -> Option<bool> {
+        if !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || self.world_transfer_held
+            || !self.urgent_maintenance_safe(snapshot)
+            || self.bag_relief_needed()
+            || !snapshot.state.inventory.instances_authoritative
+            || !snapshot.state.inventory.equipment_slots_authoritative
+        {
+            return None;
+        }
+        // Ordinary equipment comparisons need the same refreshed evidence as
+        // bag-sale protection. Backoff/exhaustion yields to ordinary work.
+        let missing = Self::missing_owned_item_templates(snapshot);
+        // Restore the equipped baseline first, then other bag candidates.
+        let item = snapshot
+            .state
+            .inventory
+            .equipped_items
+            .values()
+            .copied()
+            .find(|item| missing.contains(item) && self.item_template_retry_ready(*item, now))
+            .or_else(|| {
+                missing
+                    .into_iter()
+                    .find(|&item| self.item_template_retry_ready(item, now))
+            })?;
+        Some(self.request_item_template(item).await)
+    }
+
+    fn record_solo_gear_price_check(&mut self, vendor: Option<EntityId>, now: Instant) {
+        for target in std::iter::once(EntityId(0)).chain(vendor) {
             self.maintenance_retry_after.insert(
                 (
                     wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
@@ -7147,30 +7229,74 @@ impl LaneEngine {
         }
         let position = self.active_mover_position()?;
         let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
-        let (vendor, destination) = nearest_interactable_unit(
+        let observed = nearest_interactable_unit(
             &snapshot.state.entities.0,
             position,
             Some(FUNDING_VENDOR_RADIUS),
             |entity| {
-                catalog.vendor_offers_service(
-                    entity.entry,
-                    wow_infra::world_knowledge::VendorKind::Sell,
-                ) && catalog.vendor_offers_service(
-                    entity.entry,
-                    wow_infra::world_knowledge::VendorKind::Repair,
-                ) && !self
-                    .maintenance_retry_after
-                    .get(&(
-                        wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
-                        entity.id,
-                    ))
-                    .is_some_and(|deadline| *deadline > now)
+                !entity.hostile
+                    && !entity.is_dead()
+                    && catalog.vendor_offers_services(entity.entry, &SOLO_GEAR_VENDOR_SERVICES)
+                    && !self
+                        .maintenance_retry_after
+                        .get(&(
+                            wow_policy::maintenance::SOLO_GEAR_PRICE_CHECK_RETRY_KEY,
+                            entity.id,
+                        ))
+                        .is_some_and(|deadline| *deadline > now)
             },
-        )?;
-        self.record_solo_gear_price_check(vendor, now);
-        self.queue_vendor_detour(destination, MovementPurpose::GearVendor(vendor));
-        tracing::info!(lane=?self.state.lane, ?vendor, "solo discretionary gear price check selected an observed repair/sell vendor");
+        );
+        let (target, destination) = if let Some((vendor, destination)) = observed {
+            self.record_solo_gear_price_check(Some(vendor), now);
+            (GearVendorTarget::Observed(vendor), destination)
+        } else {
+            let (entry, point) = catalog.nearest_vendor_with_services(
+                &SOLO_GEAR_VENDOR_SERVICES,
+                position.map,
+                position.point,
+            )?;
+            if position.point.distance(point) > SOLO_GEAR_VENDOR_HINT_RADIUS_YARDS {
+                return None;
+            }
+            // Catalog hints identify a local prospective service, not actual
+            // armor stock or a price. Resolve the live unit and request its list.
+            self.record_solo_gear_price_check(None, now);
+            (
+                GearVendorTarget::CatalogEntry(entry),
+                WorldPosition {
+                    map: position.map,
+                    point,
+                    orientation: 0.,
+                },
+            )
+        };
+        self.queue_vendor_detour(destination, MovementPurpose::GearVendor(target));
+        tracing::info!(lane=?self.state.lane, ?target, "solo discretionary gear price check selected a bounded local repair/sell vendor visit");
         Some(true)
+    }
+
+    fn observed_gear_quote_vendor(
+        &self,
+        snapshot: &Snapshot,
+        target: GearVendorTarget,
+    ) -> Option<EntityId> {
+        let position = self.active_mover_position()?;
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        nearest_interactable_unit(
+            &snapshot.state.entities.0,
+            position,
+            Some(QUEST_DISCOVERY_STATUS_RADIUS),
+            |entity| {
+                !entity.hostile
+                    && !entity.is_dead()
+                    && catalog.vendor_offers_services(entity.entry, &SOLO_GEAR_VENDOR_SERVICES)
+                    && match target {
+                        GearVendorTarget::Observed(id) => entity.id == id,
+                        GearVendorTarget::CatalogEntry(entry) => entity.entry == entry,
+                    }
+            },
+        )
+        .map(|(vendor, _)| vendor)
     }
 
     fn repair_funding_safe(&self, snapshot: &Snapshot) -> bool {
@@ -8500,15 +8626,16 @@ impl LaneEngine {
             {
                 self.current_work = None;
             }
-            if let MovementPurpose::GearVendor(vendor) = movement.purpose {
+            if let MovementPurpose::GearVendor(target) = movement.purpose {
                 let snapshot = Snapshot::from_state(&self.state.authoritative);
                 let mut stopped = snapshot.clone();
                 stopped.state.position.moving = false;
+                let vendor = self.observed_gear_quote_vendor(&snapshot, target);
                 if self.solo_gear_vendor_travel_allowed(&snapshot)
                     && self.authoritative_player_id().is_some_and(|player| {
                         wow_policy::maintenance::vendor_gear_purchase_allowed(&stopped, player)
                     })
-                    && nearby_sell_vendor_if(&snapshot, |id| id == vendor).is_some()
+                    && let Some(vendor) = vendor
                 {
                     return self
                         .dispatch_maintenance_decision(
@@ -8744,7 +8871,11 @@ impl LaneEngine {
                                 self.local_vision.clear();
                                 let installation_us = install_start.elapsed().as_micros();
                                 if !field_move
-                                    && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+                                    && !matches!(
+                                        movement.purpose,
+                                        MovementPurpose::GroupFollow(_)
+                                            | MovementPurpose::GearVendor(_)
+                                    )
                                     && !movement.replanned_without_step
                                     && !movement.vision_repair_attempted
                                 {
@@ -10006,6 +10137,9 @@ impl LaneEngine {
             if let Some(running) = self.try_pending_overpower(target).await {
                 return running;
             }
+            if let Some(running) = self.try_pending_next_swing(target).await {
+                return running;
+            }
         }
         if self.pending_quest_action_blocks() {
             return true;
@@ -10167,6 +10301,15 @@ impl LaneEngine {
             return self
                 .propose_command(GameplayCommand::AcceptQuest { quest, giver }, true)
                 .await;
+        }
+
+        // Replan an interrupted turn-in after the offer exchange, not its old route.
+        if let Some(quest) = self.en_route_turn_in_resume.take()
+            && self.state.authoritative.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && self.state.authoritative.quests.journal_authoritative
+            && self.turn_in_can_replan(quest, self.active_mover_position(), now)
+        {
+            return self.tick_complete_quest(quest).await;
         }
 
         // Status icons and static starters are discovery hints. Do not chase
@@ -10722,10 +10865,27 @@ impl LaneEngine {
         snapshot: &Snapshot,
         now: Instant,
         work: &QuestWorkRuntime,
+        allow_turn_in: bool,
     ) -> bool {
         let state = &snapshot.state;
-        let Some((quest, _, _)) = quest_search_key(&work.key) else {
-            return false;
+        let eligible_work = match &work.key {
+            QuestWorkKey::TurnIn { quest }
+                if allow_turn_in
+                    && state.group.lifecycle == wow_state::group::GroupLifecycle::Solo =>
+            {
+                state
+                    .quests
+                    .active
+                    .get(quest)
+                    .is_some_and(|active| active.complete)
+            }
+            _ => quest_search_key(&work.key).is_some_and(|(quest, _, _)| {
+                state
+                    .quests
+                    .active
+                    .get(&quest)
+                    .is_some_and(|active| !active.complete)
+            }),
         };
         let Some(player) = self.authoritative_player_id() else {
             return false;
@@ -10740,11 +10900,7 @@ impl LaneEngine {
                 .contains(PermissionSet::QUEST)
             && self.current_work.as_ref().map(|current| current.id) == Some(work.id)
             && state.quests.journal_authoritative
-            && state
-                .quests
-                .active
-                .get(&quest)
-                .is_some_and(|active| !active.complete)
+            && eligible_work
             && self.pending_quest_action.is_none()
             && self.pending_giver_interaction.is_none()
             && self.pending_accept.is_none()
@@ -10770,17 +10926,25 @@ impl LaneEngine {
             && self.nearby_quest_turn_in(now, None).is_none()
     }
 
-    fn en_route_quest_work(&self, snapshot: &Snapshot, now: Instant) -> Option<&QuestWorkRuntime> {
+    fn en_route_quest_work(
+        &self,
+        snapshot: &Snapshot,
+        now: Instant,
+        allow_turn_in: bool,
+    ) -> Option<&QuestWorkRuntime> {
         let route = self.pending_movement.as_ref()?;
         let position = snapshot.state.position.player?;
         (route.purpose == MovementPurpose::SearchArea
-            && route.resume.is_none()
+            && (route.resume.is_none()
+                || (allow_turn_in
+                    && matches!(route.work.key, QuestWorkKey::TurnIn { .. })
+                    && route.resume == Some(GameplayCommand::QueryQuestGivers)))
             && route.resume_origin == PlanOrigin::SystemPolicy
             && route.runtime.epoch == self.state.movement_epoch
             && route.destination_map_known
             && route.destination.map == position.map
             && route.transport.is_none()
-            && self.quest_travel_opportunity_allowed(snapshot, now, &route.work))
+            && self.quest_travel_opportunity_allowed(snapshot, now, &route.work, allow_turn_in))
         .then_some(&route.work)
     }
 
@@ -10789,7 +10953,7 @@ impl LaneEngine {
         snapshot: &Snapshot,
         now: Instant,
     ) -> Option<(EntityId, QuestWorkRuntime)> {
-        let work = self.en_route_quest_work(snapshot, now)?;
+        let work = self.en_route_quest_work(snapshot, now, false)?;
         let vendor = nearby_sell_vendor(snapshot)?;
         if self.last_en_route_vendor_stop.is_some_and(|(id, at)| {
             id == vendor && now.saturating_duration_since(at) < Duration::from_secs(30)
@@ -10823,7 +10987,8 @@ impl LaneEngine {
         if now >= until
             || self.pending_movement.is_some()
             || self.current_work.as_ref().is_none_or(|work| {
-                work.id != work_id || !self.quest_travel_opportunity_allowed(snapshot, now, work)
+                work.id != work_id
+                    || !self.quest_travel_opportunity_allowed(snapshot, now, work, false)
             })
             || nearby_sell_vendor_if(snapshot, |id| id == vendor).is_none()
             || (!snapshot.state.quests.is_log_full() && !snapshot.state.quests.offers.is_empty())
@@ -10917,13 +11082,14 @@ impl LaneEngine {
         snapshot: &Snapshot,
         now: Instant,
     ) -> Option<(EntityId, QuestWorkRuntime)> {
-        let work = self.en_route_quest_work(snapshot, now)?;
+        let work = self.en_route_quest_work(snapshot, now, false)?;
         let target = self.en_route_quest_grind_contact(snapshot, now, None)?;
         Some((target, work.clone()))
     }
 
     fn cancel_en_route_quest_opportunities(&mut self, now: Instant) {
         self.cancel_travel_recovery(now);
+        self.en_route_turn_in_resume = None;
         self.pending_en_route_vendor = None;
         if self.pending_en_route_grind.take().is_some() {
             self.last_quest_grind_pull = Some(now);
@@ -10939,7 +11105,8 @@ impl LaneEngine {
         let still_eligible = now < until
             && self.pending_movement.is_none()
             && self.current_work.as_ref().is_some_and(|work| {
-                work.id == work_id && self.quest_travel_opportunity_allowed(snapshot, now, work)
+                work.id == work_id
+                    && self.quest_travel_opportunity_allowed(snapshot, now, work, false)
             })
             && self.en_route_quest_grind_contact(snapshot, now, Some(target)) == Some(target);
         if still_eligible {
@@ -10963,8 +11130,12 @@ impl LaneEngine {
         None
     }
 
-    fn en_route_quest_giver(&self, snapshot: &Snapshot, now: Instant) -> Option<EntityId> {
-        self.en_route_quest_work(snapshot, now)?;
+    fn en_route_quest_giver(
+        &self,
+        snapshot: &Snapshot,
+        now: Instant,
+    ) -> Option<(EntityId, QuestWorkRuntime)> {
+        let work = self.en_route_quest_work(snapshot, now, true)?;
         if !self.has_authoritative_quest_log_space() {
             return None;
         }
@@ -10982,7 +11153,7 @@ impl LaneEngine {
                     .map(|distance| (giver, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-            .map(|(giver, _)| giver)
+            .map(|(giver, _)| (giver, work.clone()))
     }
 
     fn en_route_giver_interaction_distance(
@@ -11963,32 +12134,34 @@ impl LaneEngine {
             .quests
             .active
             .iter()
-            .find(|(quest, progress)| {
-                progress.complete
-                    && !self
-                        .state
-                        .authoritative
-                        .quests
-                        .turn_in
-                        .get(quest)
-                        .is_some_and(|dialog| {
-                            matches!(
-                                dialog.stage,
-                                wow_state::quests::QuestTurnInStage::RequestItems {
-                                    can_complete: false
-                                }
-                            )
-                        })
+            .find(|(quest, _)| {
+                self.turn_in_can_replan(**quest, player, now)
                     && self
                         .opportunistic_turn_in_after
                         .get(quest)
                         .is_none_or(|&until| until <= now)
-                    && !player.is_some_and(|position| {
-                        self.turn_in_search_hint_in_failed_area(**quest, position)
-                            && !self.can_retry_turn_in_around_danger(**quest, now)
-                    })
             })
             .map(|(&quest, _)| quest)
+    }
+
+    fn turn_in_can_replan(&self, quest: u32, player: Option<WorldPosition>, now: Instant) -> bool {
+        let journal = &self.state.authoritative.quests;
+        journal
+            .active
+            .get(&quest)
+            .is_some_and(|progress| progress.complete)
+            && !journal.turn_in.get(&quest).is_some_and(|dialog| {
+                matches!(
+                    dialog.stage,
+                    wow_state::quests::QuestTurnInStage::RequestItems {
+                        can_complete: false
+                    }
+                )
+            })
+            && !player.is_some_and(|position| {
+                self.turn_in_search_hint_in_failed_area(quest, position)
+                    && !self.can_retry_turn_in_around_danger(quest, now)
+            })
     }
 
     fn turn_in_search_hint_in_failed_area(&self, quest: u32, player: WorldPosition) -> bool {
@@ -12847,6 +13020,51 @@ impl LaneEngine {
         running
     }
 
+    fn solo_quest_next_swing_scope(&self, snapshot: &Snapshot) -> bool {
+        snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && matches!(
+                self.state.mission.intent,
+                MissionIntent::Quest | MissionIntent::Goal { .. }
+            )
+    }
+
+    fn next_swing_blocked_for(&self, snapshot: &Snapshot, target: EntityId) -> bool {
+        if self.warrior_next_swing.blocks_another_queue() {
+            return true;
+        }
+        // A next-swing spell is not an attack starter. For solo quest work,
+        // wait for observed engagement before queuing it; a silent opener can
+        // otherwise occupy the queue for the entire fight.
+        if !self.solo_quest_next_swing_scope(snapshot) {
+            return false;
+        }
+        let state = &snapshot.state;
+        let engaged = state
+            .session
+            .character_guid
+            .map(EntityId)
+            .is_some_and(|player| {
+                state.entities.0.get(&player).is_some_and(|actor| {
+                    actor.in_combat() == Some(true)
+                        && (wow_policy::combat::engagement::is_attacking_player_or_group(
+                            snapshot, target,
+                        ) || (actor.target == Some(target)
+                            && state.entities.0.get(&target).is_some_and(|enemy| {
+                                enemy.hostile && !enemy.is_dead() && enemy.in_combat() == Some(true)
+                            })))
+                })
+            });
+        !engaged
+            || self
+                .maintenance_retry_after
+                .iter()
+                .any(|(&(spell, victim), &until)| {
+                    victim == target
+                        && until > Instant::now()
+                        && wow_policy::combat::selector::is_warrior_next_swing(spell)
+                })
+    }
+
     async fn dispatch_combat_target(&mut self, target: EntityId, recovery: bool) -> bool {
         let snapshot = self.combat_snapshot();
         if let Some(running) = self
@@ -12887,7 +13105,7 @@ impl LaneEngine {
                 Self::can_interact_here(&snapshot, &command)
                     && crate::action::spatial::facing_requirement(&snapshot, &command).is_none()
             };
-        let next_swing_blocked = self.warrior_next_swing.blocks_another_queue();
+        let next_swing_blocked = self.next_swing_blocked_for(&snapshot, target);
         let decision = wow_policy::combat::selector::select_action_with_combat_history(
             &snapshot,
             target,
@@ -13209,46 +13427,12 @@ impl LaneEngine {
         }
         let now = Instant::now();
         self.chest_loot_retry_after.retain(|_, until| *until > now);
-        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
-        let inv_items = &self.state.authoritative.inventory.items;
-        let satisfied_quest_objects: std::collections::BTreeSet<u32> = self
-            .state
-            .authoritative
-            .quests
-            .active
-            .iter()
-            .filter_map(|(quest_id, progress)| catalog.quest(*quest_id).map(|q| (progress, q)))
-            .flat_map(|(progress, quest)| {
-                quest.items.iter().filter_map(move |req| {
-                    let have = inv_items.get(&req.item).copied().unwrap_or(0);
-                    (progress.complete || have >= req.required).then_some(req.item)
-                })
-            })
-            .flat_map(|item| {
-                catalog
-                    .item_source_entries(item)
-                    .into_iter()
-                    .filter_map(|(kind, entry)| {
-                        matches!(kind, wow_state::quests::QuestTargetKind::GameObject)
-                            .then_some(entry)
-                    })
-            })
-            .collect();
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         let Some(chest) = wow_policy::economy::loot::nearest_opportunistic_chest(
             &snapshot,
             player,
             wow_policy::economy::loot::OPPORTUNISTIC_CHEST_RANGE_YARDS,
-            &|id| {
-                self.chest_loot_retry_after.contains_key(&id)
-                    || self
-                        .state
-                        .authoritative
-                        .entities
-                        .0
-                        .get(&id)
-                        .is_some_and(|e| satisfied_quest_objects.contains(&e.entry))
-            },
+            &|id| self.chest_loot_retry_after.contains_key(&id),
         ) else {
             return false;
         };
@@ -13276,6 +13460,30 @@ impl LaneEngine {
         command: GameplayCommand,
         pending: PendingQuestAction,
     ) -> bool {
+        // The generic chest path uses the corpse-loot transaction lifecycle,
+        // but a deferred object approach must recheck actual quest need before
+        // resuming. Explicit quest objects and ordinary creature corpses use
+        // their own pending action/command combinations.
+        if let (
+            GameplayCommand::CastGameObject { target, .. },
+            PendingQuestAction::CorpseLoot {
+                target: pending_target,
+                ..
+            },
+        ) = (&command, &pending)
+            && target == pending_target
+        {
+            let snapshot = Snapshot::from_state(&self.state.authoritative);
+            if !snapshot.state.entities.0.get(target).is_some_and(|entity| {
+                wow_policy::economy::loot::opportunistic_chest_target_eligible(&snapshot, entity)
+            }) {
+                self.last_dispatch = DispatchOutcome::Rejected;
+                self.waiting(format!(
+                    "opportunistic object {target} no longer has eligible loot need"
+                ));
+                return true;
+            }
+        }
         if let PendingQuestAction::Combat { target, .. } = &pending
             && matches!(
                 self.state.mission.intent,
@@ -14700,9 +14908,9 @@ impl LaneEngine {
         let operator_cast = action.origin() == PlanOrigin::Operator;
         // A deferred/replayed action can reach the sender without being
         // selected against the latest history. Guard the actual send too.
-        if next_swing_cast.is_some()
+        if let Some((_, _, target, _)) = next_swing_cast
             && !operator_cast
-            && self.warrior_next_swing.blocks_another_queue()
+            && self.next_swing_blocked_for(&Snapshot::from_state(state), target)
         {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
@@ -15009,6 +15217,7 @@ impl LaneEngine {
         self.empty_quest_hub_goal = None;
         self.empty_quest_hub_pull_until = None;
         self.pending_en_route_grind = None;
+        self.en_route_turn_in_resume = None;
         self.pending_en_route_vendor = None;
         self.last_en_route_vendor_stop = None;
         self.pending_turn_in = None;
@@ -19872,6 +20081,284 @@ mod tests {
             if action.command() == &GameplayCommand::VendorSell { vendor, item: 39, item_guid, count: 1 }));
     }
 
+    #[tokio::test]
+    async fn ordinary_solo_gear_rehydrates_worn_and_bag_templates_after_handoff() {
+        let (mut engine, mut proxy, _, _) = vendor_sale_fixture(5);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .equipment_slots_authoritative = true;
+        engine
+            .state
+            .authoritative
+            .inventory
+            .equipped_items
+            .insert(0, 40);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .remove(&39);
+        let now = Instant::now();
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            None
+        );
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            None
+        );
+        assert!(proxy.try_recv().is_err());
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            Some(true)
+        );
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::QueryItem { item: 40 }));
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            Some(true)
+        );
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::QueryItem { item: 39 }));
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            None,
+            "backoff releases ordinary quest work"
+        );
+        assert!(proxy.try_recv().is_err());
+        for item in [39, 40] {
+            engine.queried_item_templates.insert(
+                item,
+                (DEFINITION_QUERY_ATTEMPTS, now - Duration::from_secs(1)),
+            );
+        }
+        assert_eq!(
+            engine
+                .tick_solo_gear_template_hydration(&snapshot, now)
+                .await,
+            None,
+            "exhausted definitions never spam queries"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::ItemTemplate {
+                        item: 40,
+                        metadata: wow_state::inventory::ItemTemplateMetadata::default()
+                    }
+                ))
+                .await
+        );
+        assert!(
+            !engine.queried_item_templates.contains_key(&40),
+            "authoritative reply closes the bounded query lifecycle"
+        );
+    }
+
+    #[test]
+    fn solo_low_level_gear_visit_uses_a_bounded_same_map_catalog_hint_not_fabricated_stock() {
+        let (mut engine, mut proxy, vendor, _) = vendor_sale_fixture(5);
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let spawn = catalog
+            .world()
+            .vendor_services
+            .iter()
+            .find(|service| service.can_repair && service.can_sell && !service.spawns.is_empty())
+            .unwrap()
+            .spawns
+            .first()
+            .unwrap();
+        let position = WorldPosition {
+            map: spawn.map_id,
+            point: Vec3::new(spawn.x + 330., spawn.y, spawn.z),
+            orientation: 0.,
+        };
+        let state = &mut engine.state.authoritative;
+        let prospective_vendor = state.entities.0.remove(&vendor).unwrap();
+        state.position.player = Some(position);
+        state.capabilities.class_id = Some(1);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.money_authoritative = true;
+        state.inventory.vendor = None;
+        state.inventory.vendor_inventory = None;
+        state.entities.0.get_mut(&EntityId(1)).unwrap().level = Some(6);
+        state.inventory.money = 199;
+        let now = Instant::now();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "below meaningful low-level buying power"
+        );
+        engine.state.authoritative.inventory.money = 1_094;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .level = Some(10);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "ordinary reserve leaves too little"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .level = Some(6);
+        engine
+            .state
+            .authoritative
+            .position
+            .player
+            .as_mut()
+            .unwrap()
+            .map = u32::MAX;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "no cross-map vendor search"
+        );
+        engine.state.authoritative.position.player = Some(WorldPosition {
+            point: Vec3::new(100_000., 100_000., 0.),
+            ..position
+        });
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "no distant catalog detour"
+        );
+        engine.state.authoritative.position.player = Some(position);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .equipped_items
+            .insert(0, 40);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "missing worn baseline must hydrate before travel"
+        );
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .insert(40, wow_state::inventory::ItemTemplateMetadata::default());
+        let focus = engine.set_work(QuestWorkKey::TurnIn { quest: 77 });
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let (entry, point) = catalog
+            .nearest_vendor_with_services(&SOLO_GEAR_VENDOR_SERVICES, position.map, position.point)
+            .unwrap();
+        assert!(position.point.distance(point) <= SOLO_GEAR_VENDOR_HINT_RADIUS_YARDS);
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            Some(true)
+        );
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .is_some_and(|route| route.purpose
+                    == MovementPurpose::GearVendor(GearVendorTarget::CatalogEntry(entry))
+                    && route.destination.map == position.map
+                    && route.destination.point == point)
+        );
+        assert_eq!(
+            engine.current_work.as_ref().map(|work| work.id),
+            Some(focus.id)
+        );
+        assert!(proxy.try_recv().is_err());
+        assert_eq!(
+            engine.observed_gear_quote_vendor(&snapshot, GearVendorTarget::CatalogEntry(entry)),
+            None,
+            "catalog hint is not a live quote or vendor GUID"
+        );
+        engine.pending_movement = None;
+        assert_eq!(
+            engine.tick_solo_gear_vendor_visit(&snapshot, now),
+            None,
+            "catalog attempt is cooldown-bounded"
+        );
+        // Only actual observed, interactable unit evidence for the catalog entry
+        // can resolve a quote target once the route reaches the hint.
+        let mut npc = prospective_vendor;
+        npc.entry = entry;
+        npc.position = Some(WorldPosition {
+            map: position.map,
+            point,
+            orientation: 0.,
+        });
+        engine.state.authoritative.position.player = npc.position;
+        npc.interactable = false;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(vendor, npc.clone());
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.observed_gear_quote_vendor(&snapshot, GearVendorTarget::CatalogEntry(entry)),
+            None
+        );
+        npc.interactable = true;
+        npc.hostile = true;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .insert(vendor, npc.clone());
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.observed_gear_quote_vendor(&snapshot, GearVendorTarget::CatalogEntry(entry)),
+            None
+        );
+        npc.hostile = false;
+        engine.state.authoritative.entities.0.insert(vendor, npc);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.observed_gear_quote_vendor(&snapshot, GearVendorTarget::CatalogEntry(entry)),
+            Some(vendor)
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "target resolution alone does not buy or request anything"
+        );
+    }
+
     #[test]
     fn solo_gear_quote_visit_uses_observed_local_vendor_and_preserves_quest_focus() {
         let (mut engine, mut proxy, vendor, _) = vendor_sale_fixture(5);
@@ -19916,7 +20403,8 @@ mod tests {
             engine
                 .pending_movement
                 .as_ref()
-                .is_some_and(|route| route.purpose == MovementPurpose::GearVendor(vendor)
+                .is_some_and(|route| route.purpose
+                    == MovementPurpose::GearVendor(GearVendorTarget::Observed(vendor))
                     && route.destination == destination)
         );
         assert_eq!(
@@ -23346,6 +23834,185 @@ mod tests {
         assert!(!engine.state.authoritative.quests.is_log_full());
     }
 
+    fn en_route_turn_in_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, output) = en_route_quest_giver_fixture();
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .get_mut(&100)
+            .unwrap()
+            .complete = true;
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(101, Default::default());
+        let destination = engine.pending_movement.as_ref().unwrap().destination;
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest: 100 });
+        engine.queue_world_movement(
+            destination,
+            3.,
+            Some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        (engine, output)
+    }
+
+    #[tokio::test]
+    async fn resumed_generic_quest_object_loot_rechecks_need_before_dispatch() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let (mut engine, mut output) = en_route_quest_giver_fixture();
+        engine.pending_movement = None;
+        let object = EntityId(55);
+        let mut position = engine.state.authoritative.position.player.unwrap();
+        position.point.x = -2.;
+        engine.state.authoritative.entities.0.insert(
+            object,
+            EntityState {
+                id: object,
+                kind: EntityKind::GameObject,
+                entry: 161557,
+                resource_node_ready: true,
+                interactable: true,
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        engine.state.authoritative.inventory.totals_authoritative = true;
+        engine.state.authoritative.inventory.free_slots = 4;
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(3904, Default::default());
+        engine.state.authoritative.inventory.items.insert(11119, 7);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            wow_policy::economy::loot::opportunistic_chest_target_eligible(
+                &snapshot,
+                &snapshot.state.entities.0[&object]
+            )
+        );
+        // Need changes while the generic chest's pending approach is outstanding.
+        engine.state.authoritative.inventory.items.insert(11119, 8);
+        assert!(
+            engine
+                .dispatch_quest_semantic(
+                    GameplayCommand::CastGameObject {
+                        spell: wow_domain::QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID,
+                        target: object,
+                        report_use: true,
+                    },
+                    PendingQuestAction::CorpseLoot {
+                        target: object,
+                        baseline_generation: 0,
+                        started: Instant::now(),
+                    }
+                )
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(output.try_recv().is_err());
+        assert!(engine.pending_quest_action.is_none());
+    }
+
+    #[tokio::test]
+    async fn en_route_turn_in_opens_observed_available_giver_once_then_replans() {
+        let (mut engine, mut output) = en_route_turn_in_fixture();
+        let old_id = engine.pending_movement.as_ref().unwrap().runtime.id;
+        let giver = EntityId(44);
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::StopMovement)
+        );
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Interact(giver))
+        );
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.en_route_turn_in_resume, Some(100));
+        assert!(engine.tick_mission().await);
+        assert!(output.try_recv().is_err());
+        // Model the end of the authoritative offer exchange with no remaining offers.
+        engine.pending_giver_interaction = None;
+        engine.last_quest_step = None;
+        assert!(engine.tick_quest().await);
+        assert_eq!(engine.en_route_turn_in_resume, None);
+        assert!(matches!(
+            engine.current_work.as_ref().map(|work| &work.key),
+            Some(QuestWorkKey::TurnIn { quest: 100 })
+        ));
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .is_none_or(|route| route.runtime.id != old_id)
+        );
+    }
+
+    #[test]
+    fn en_route_turn_in_keeps_observed_interaction_and_authority_guards() {
+        for scenario in [
+            "unavailable",
+            "hostile",
+            "out_of_range",
+            "los",
+            "group",
+            "retry",
+            "wrong_epoch",
+        ] {
+            let (mut engine, _) = en_route_turn_in_fixture();
+            let giver = EntityId(44);
+            let state = &mut engine.state.authoritative;
+            match scenario {
+                "unavailable" => {
+                    state.quests.giver_status.insert(giver, 0);
+                }
+                "hostile" => state.entities.0.get_mut(&giver).unwrap().hostile = true,
+                "out_of_range" => {
+                    state
+                        .entities
+                        .0
+                        .get_mut(&giver)
+                        .unwrap()
+                        .position
+                        .as_mut()
+                        .unwrap()
+                        .point
+                        .x = -6.
+                }
+                "los" => {
+                    engine.los_blocked.insert(giver);
+                }
+                "group" => state.group.lifecycle = wow_state::group::GroupLifecycle::Active,
+                "retry" => engine.defer_quest_giver(giver),
+                "wrong_epoch" => engine.state.movement_epoch = MovementEpoch(1),
+                _ => unreachable!(),
+            }
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            assert!(
+                engine
+                    .en_route_quest_giver(&snapshot, Instant::now())
+                    .is_none(),
+                "{scenario}"
+            );
+        }
+        let (engine, _) = en_route_turn_in_fixture();
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine
+                .en_route_quest_work(&snapshot, Instant::now(), false)
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn en_route_quest_giver_stops_objective_movement_and_opens_once_with_free_space() {
         let (mut engine, mut output) = en_route_quest_giver_fixture();
@@ -26260,6 +26927,185 @@ mod tests {
         };
         assert_eq!(defense.command(), &GameplayCommand::Attack(target));
         assert_eq!(defense.origin(), PlanOrigin::Recovery);
+    }
+
+    #[tokio::test]
+    async fn solo_quest_next_swing_waits_for_engagement_then_queues_immediately_and_repeats() {
+        let player = EntityId(1);
+        let target = EntityId(9);
+        let (mut engine, mut output) = voluntary_pull_fixture();
+        let state = &mut engine.state.authoritative;
+        state.entities.0.remove(&EntityId(10));
+        state.capabilities.spells.insert(78);
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(15, 12282);
+        let actor = state.entities.0.get_mut(&player).unwrap();
+        actor.power_type = Some(1);
+        actor.power = Some((400, 1000));
+        actor.power_cost_modifiers = Some([0; 7]);
+        actor.power_cost_multipliers = Some([0.; 7]);
+        actor.unit_flags = Some(0);
+        actor.mount_display_id = Some(0);
+        actor.shapeshift_form = Some(17);
+        let victim = state.entities.0.get_mut(&target).unwrap();
+        victim.target = None;
+        victim.unit_flags = Some(0);
+        let command = GameplayCommand::Cast {
+            spell: 78,
+            target: Some(target),
+        };
+        assert!(engine.propose_command(command.clone(), false).await);
+        assert!(
+            output.try_recv().is_err(),
+            "even a direct policy request cannot queue before engagement"
+        );
+        assert!(engine.dispatch_combat_target(target, false).await);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::Attack(target))
+        );
+        assert!(
+            !engine.warrior_next_swing.blocks_another_queue(),
+            "basic pull must not park a next-swing ability"
+        );
+        assert!(
+            matches!(engine.pending_quest_action, Some(PendingQuestAction::Combat { target: current, .. }) if current == target)
+        );
+        assert_eq!(engine.try_pending_next_swing(target).await, None);
+        assert!(output.try_recv().is_err());
+
+        let state = &mut engine.state.authoritative;
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
+        let victim = state.entities.0.get_mut(&target).unwrap();
+        victim.target = Some(player);
+        victim.unit_flags = Some(0x0008_0000);
+        state.entities.0.get_mut(&player).unwrap().power = Some((149, 1000));
+        assert_eq!(
+            engine.try_pending_next_swing(target).await,
+            None,
+            "insufficient rage"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .power = None;
+        assert_eq!(
+            engine.try_pending_next_swing(target).await,
+            None,
+            "unknown rage"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .power = Some((400, 1000));
+        engine.los_blocked.insert(target);
+        assert_eq!(
+            engine.try_pending_next_swing(target).await,
+            None,
+            "LOS failure remains authoritative"
+        );
+        engine.los_blocked.remove(&target);
+        let position = engine.state.authoritative.entities.0[&target]
+            .position
+            .unwrap();
+        let mut distant = position;
+        distant.point.x += 30.;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(distant);
+        assert_eq!(
+            engine.try_pending_next_swing(target).await,
+            None,
+            "no ranged queue or new approach"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(position);
+
+        assert!(engine.tick_quest().await);
+        let WorkerToProxy::Action(first) = output
+            .try_recv()
+            .expect("immediate eligible swing inside existing combat cycle")
+        else {
+            panic!()
+        };
+        assert_eq!(first.command(), &command);
+        assert!(engine.warrior_next_swing.blocks_another_queue());
+        assert_eq!(engine.try_pending_next_swing(target).await, None);
+        assert!(output.try_recv().is_err());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CastFinished {
+                        caster: player,
+                        spell: 78
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.try_pending_next_swing(target).await, Some(true));
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &command)
+        );
+        assert!(engine.warrior_next_swing.blocks_another_queue());
+
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(ProtocolObservation::CastFailed {
+                    spell: 78,
+                    reason: 4,
+                    target: Some(target),
+                }))
+                .await
+        );
+        assert!(
+            !engine.warrior_next_swing.blocks_another_queue(),
+            "real failure releases pending; existing retry guard owns backoff"
+        );
+        assert_eq!(engine.try_pending_next_swing(target).await, None);
+        assert!(output.try_recv().is_err());
+        engine
+            .maintenance_retry_after
+            .insert((78, target), Instant::now() - Duration::from_secs(1));
+        assert_eq!(engine.try_pending_next_swing(target).await, Some(true));
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &command)
+        );
+    }
+
+    #[test]
+    fn solo_next_swing_engagement_guard_does_not_change_group_policy() {
+        let (mut engine, _) = voluntary_pull_fixture();
+        let target = EntityId(9);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            engine.next_swing_blocked_for(&snapshot, target),
+            "unknown combat cannot start a solo quest queue"
+        );
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            !engine.next_swing_blocked_for(&snapshot, target),
+            "group keeps its existing queue guard"
+        );
     }
 
     #[tokio::test]

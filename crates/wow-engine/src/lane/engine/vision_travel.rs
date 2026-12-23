@@ -298,7 +298,7 @@ mod tests {
     use super::*;
     use wow_navigation::{
         MovementController, TerrainSampler,
-        detour::{VISION_COLUMNS, VISION_ROWS, VisionCell},
+        detour::{VISION_COLUMNS, VISION_RANGE_YARDS, VISION_ROWS, VisionCell},
     };
 
     fn fixture() -> (
@@ -385,8 +385,8 @@ mod tests {
             cells,
             ground_heights,
             center_clearance_yards: 0.,
-            left_clearance_yards: 10.,
-            right_clearance_yards: 10.,
+            left_clearance_yards: VISION_RANGE_YARDS,
+            right_clearance_yards: VISION_RANGE_YARDS,
             drop_ahead: center == VisionCell::UnsafeDrop,
         }
     }

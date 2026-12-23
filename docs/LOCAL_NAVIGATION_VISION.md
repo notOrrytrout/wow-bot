@@ -2,9 +2,12 @@
 
 The worker uses deterministic local MMAP geometry, not screenshots or an AI
 image model. While an ordinary grounded movement is owned by the worker, it
-samples a 100-degree fan in the direction of the current route waypoint: five
-rows, ten columns, up to ten yards. Each lane requests at most one off-lane
-scan at a time and at most one every 200 ms. The ten-frame history shares the
+samples a 180-degree forward fan in the direction of the current route waypoint:
+twenty rows, eighteen columns, up to forty yards. The original two-yard radial
+and ten-degree angular spacing is retained; 361 bounded observations include
+the origin. The outermost cell centers are 39 yards and ±85 degrees, with
+clearance measured to the nominal 40-yard cell boundary. Each lane requests at
+most one off-lane scan at a time and at most one every 200 ms. The ten-frame history shares the
 navigation layer's freshness rules (one second, three yards, 30 degrees).
 A movement, route, ownership, permission, or map change invalidates old
 observations. A replayed player pose does not refresh the sensor.
@@ -14,7 +17,10 @@ difference, unknown geometry, or occlusion. Missing tiles, uncertain stacked
 floors and unavailable evidence do not count as verified obstacles. The
 existing short movement-segment and ground-contact checks remain authoritative.
 The vision fan does not establish collision for dynamic objects or the position
-of a moving transport deck.
+of a moving transport deck. The first ten yards retain their local action
+semantics; farther cells provide a preview and can only break ties among
+already supported near openings. Wider coverage does not make clear samples
+permission to move, and distant geometry may still be occluded or unavailable.
 
 ## Route recovery
 

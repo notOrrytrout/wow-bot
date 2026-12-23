@@ -66,10 +66,15 @@ impl LocalGeometrySample {
 
 /// Advisory polar fan. Like the compact segment sensor, this only observes
 /// static navmesh support; it is not a route search or a movement authority.
-pub const VISION_COLUMNS: usize = 10;
-pub const VISION_ROWS: usize = 5;
-pub const VISION_RANGE_YARDS: f32 = 10.0;
-pub const VISION_FOV_DEGREES: f32 = 100.0;
+// Keep the original 2-yard radial and 10-degree angular sampling.
+pub const VISION_COLUMNS: usize = 18;
+pub const VISION_ROWS: usize = 20;
+pub const VISION_RANGE_YARDS: f32 = 40.0;
+pub const VISION_FOV_DEGREES: f32 = 180.0;
+pub const VISION_PROBE_COUNT: usize = 1 + VISION_ROWS * VISION_COLUMNS;
+// Only the original ten-yard near field may affect local obstruction/drop
+// decisions. The farther cells are advisory preview and an opening tie-break.
+const NEAR_VISION_ROWS: usize = 5;
 pub const VISION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 pub const VISION_MAX_AGE: Duration = Duration::from_secs(1);
 pub const VISION_MAX_ORIGIN_DELTA: f32 = 3.0;
@@ -137,7 +142,8 @@ impl LocalVisionFrame {
         // Rank the guaranteed clear width/depth before the angle, with a
         // deterministic tie. A side waypoint is at least 25 degrees off the
         // center and at the third (five-yard) cell center.
-        let candidate = [2usize, 7, 1, 8]
+        let center = VISION_COLUMNS / 2;
+        let candidate = [center - 3, center + 2, center - 4, center + 3]
             .into_iter()
             .filter_map(|column| {
                 let left = column - 1;
@@ -154,13 +160,15 @@ impl LocalVisionFrame {
                     .iter()
                     .take_while(|row| row[column] == VisionCell::Clear)
                     .count();
-                Some((column, clear_width, depth))
+                Some((column, clear_width, depth.min(NEAR_VISION_ROWS), depth))
             })
-            .max_by_key(|&(column, width, depth)| {
-                // Prefer the less extreme opening when depth and width agree.
+            .max_by_key(|&(column, width, near_depth, preview_depth)| {
+                // Preserve near-field width/depth first. Far preview can only
+                // break ties between equally supported near openings.
                 (
                     width,
-                    depth,
+                    near_depth,
+                    preview_depth,
                     usize::MAX - (column * 2 + 1).abs_diff(VISION_COLUMNS),
                 )
             })?;
@@ -188,8 +196,8 @@ impl LocalVisionFrame {
             && facing_delta.abs() <= VISION_MAX_FACING_DELTA
     }
 
-    /// Input includes an origin grounding observation, then exactly 5x10
-    /// fan points. An unverified origin (e.g. airborne, missing tile or
+    /// Input includes an origin grounding observation, then exactly
+    /// VISION_ROWS x VISION_COLUMNS fan points. An unverified origin (e.g. airborne, missing tile or
     /// moving transport) invalidates the entire local floor interpretation.
     pub(crate) fn from_observations(
         origin: WorldPosition,
@@ -202,7 +210,7 @@ impl LocalVisionFrame {
             || !facing.is_finite()
             || !max_floor_delta.is_finite()
             || max_floor_delta < 0.0
-            || surfaces.len() != 1 + VISION_ROWS * VISION_COLUMNS
+            || surfaces.len() != VISION_PROBE_COUNT
         {
             return None;
         }
@@ -225,7 +233,10 @@ impl LocalVisionFrame {
                     } else if let Some(height) = observed_ground_height(surface) {
                         let delta = height - previous_height;
                         if delta.abs() > max_floor_delta {
-                            if CENTER_COLUMNS.contains(&column) && delta < -max_floor_delta {
+                            if row < NEAR_VISION_ROWS
+                                && CENTER_COLUMNS.contains(&column)
+                                && delta < -max_floor_delta
+                            {
                                 drop_ahead = true;
                             }
                             (VisionCell::UnsafeDrop, None)
@@ -303,11 +314,11 @@ fn observed_ground_height(surface: &SurfaceObservation) -> Option<f32> {
 }
 
 /// Origin followed by the center of each radial cell, row-major. All probes
-/// are within ten yards; no random directions or unbounded terrain scans.
+/// stay within the bounded forward fan; no random or unbounded terrain scans.
 pub(crate) fn local_vision_points(
     origin: WorldPosition,
     facing: f32,
-) -> Option<[[f32; 3]; 1 + VISION_ROWS * VISION_COLUMNS]> {
+) -> Option<[[f32; 3]; VISION_PROBE_COUNT]> {
     if !origin.point.is_finite() || !facing.is_finite() {
         return None;
     }
@@ -407,7 +418,8 @@ mod tests {
     fn polar_fan_is_bounded_forward_and_deterministic() {
         let position = origin();
         let fan = local_vision_points(position, 0.).unwrap();
-        assert_eq!(fan.len(), 51);
+        assert_eq!(fan.len(), 361);
+        assert_eq!(fan.len(), VISION_PROBE_COUNT);
         assert_eq!(fan[0], [20., -10., 5.]);
         assert_eq!(local_vision_points(position, 0.).unwrap(), fan);
         for row in 0..VISION_ROWS {
@@ -415,19 +427,110 @@ mod tests {
                 let p = fan[fan_index(row, column)];
                 let (x, y) = (p[0] - position.point.x, p[1] - position.point.y);
                 assert!((x.hypot(y) - (row as f32 + 0.5) * CELL_DEPTH).abs() < 0.001);
-                assert!(x > 0. && y.atan2(x).to_degrees().abs() < 50.);
+                assert!(x > 0. && y.atan2(x).to_degrees().abs() < 90.);
                 assert_eq!(p[2], position.point.z);
             }
         }
+        assert_eq!(VISION_RANGE_YARDS, 40.);
+        assert_eq!(VISION_FOV_DEGREES, 180.);
+        assert_eq!(CELL_DEPTH, 2.);
+        assert_eq!(NEAR_VISION_ROWS as f32 * CELL_DEPTH, 10.);
+        // Cell centers retain the original near spacing; the outermost
+        // functional sample is 39 yards and ±85 degrees within the 40/180 fan.
+        let outer = fan[fan_index(VISION_ROWS - 1, 0)];
+        let x = outer[0] - position.point.x;
+        let y = outer[1] - position.point.y;
+        assert!((x.hypot(y) - 39.).abs() < 0.001);
+        assert!((y.atan2(x).to_degrees() + 85.).abs() < 0.001);
+        let rotated = local_vision_points(position, std::f32::consts::FRAC_PI_2).unwrap();
+        assert!(
+            rotated[1..].iter().all(|p| p[1] > position.point.y),
+            "rotation still samples exclusively the forward half-plane"
+        );
         assert!(local_vision_points(position, f32::NAN).is_none());
     }
 
     #[test]
+    fn far_obstacle_and_drop_preview_do_not_replace_local_actionable_evidence() {
+        let center = *CENTER_COLUMNS.start();
+        let row = VISION_ROWS - 2;
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        surfaces[fan_index(row, center)] = observe(None, true);
+        let far_block = frame(&surfaces);
+        assert_eq!(far_block.cells[row][center], VisionCell::Blocked);
+        assert_eq!(far_block.cells[row + 1][center], VisionCell::Occluded);
+        assert_eq!(far_block.center_clearance_yards, row as f32 * CELL_DEPTH);
+        assert!(!far_block.verified_center_blocked());
+        assert!(far_block.preferred_opening().is_none());
+        surfaces[fan_index(row, center)] = observe(Some(0.), true);
+        let far_drop = frame(&surfaces);
+        assert_eq!(far_drop.cells[row][center], VisionCell::UnsafeDrop);
+        assert!(
+            !far_drop.drop_ahead,
+            "distant advisory drop cannot change the existing local action gate"
+        );
+        assert!(!far_drop.verified_center_blocked());
+        surfaces[fan_index(0, center)] = observe(Some(0.), true);
+        assert!(
+            frame(&surfaces).drop_ahead,
+            "existing near drop gate remains"
+        );
+    }
+
+    #[test]
+    fn far_preview_only_breaks_ties_between_equally_supported_near_openings() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        let center = VISION_COLUMNS / 2;
+        for column in CENTER_COLUMNS.clone() {
+            surfaces[fan_index(0, column)] = observe(None, true);
+        }
+        for column in [center - 3, center - 4] {
+            surfaces[fan_index(NEAR_VISION_ROWS + 1, column)] = observe(None, true);
+        }
+        let preferred = frame(&surfaces).preferred_opening().unwrap();
+        assert!(
+            preferred.y > origin().point.y,
+            "equally supported near openings prefer the longer observed preview"
+        );
+        assert!((preferred.distance(origin().point) - 5.).abs() < 0.001);
+
+        for column in [center + 2, center + 3] {
+            surfaces[fan_index(NEAR_VISION_ROWS - 1, column)] = observe(None, true);
+        }
+        let preferred = frame(&surfaces).preferred_opening().unwrap();
+        assert!(
+            preferred.y < origin().point.y,
+            "stronger near support wins before distant preview"
+        );
+        assert!((preferred.distance(origin().point) - 5.).abs() < 0.001);
+    }
+
+    #[test]
+    fn expanded_fan_fixed_probe_budget_synthetic_cost() {
+        // Report bounded geometry generation and synthetic classification cost;
+        // this deliberately excludes actual disk/tile candidate lookup.
+        let surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        let start = Instant::now();
+        const ITERATIONS: u32 = 200;
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(local_vision_points(origin(), 0.).unwrap());
+            std::hint::black_box(frame(&surfaces));
+        }
+        println!(
+            "synthetic {} probes/frame, {} frames, {:.3} ms/frame",
+            VISION_PROBE_COUNT,
+            ITERATIONS,
+            start.elapsed().as_secs_f64() * 1000. / f64::from(ITERATIONS)
+        );
+        assert_eq!(VISION_PROBE_COUNT, 361);
+    }
+
+    #[test]
     fn advisory_fan_distinguishes_missing_tiles_obstacles_and_floor_discontinuity() {
-        let mut surfaces = vec![observe(Some(5.), true); 51];
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let open = frame(&surfaces);
         assert!(!open.verified_center_blocked());
-        assert_eq!(open.center_clearance_yards, 10.);
+        assert_eq!(open.center_clearance_yards, VISION_RANGE_YARDS);
         assert!(open.preferred_opening().is_none());
 
         let center = *CENTER_COLUMNS.start();
@@ -471,13 +574,13 @@ mod tests {
             surfaces[fan_index(row, center)] = observe(Some(5. - row as f32), true);
         }
         let slope = frame(&surfaces);
-        assert_eq!(slope.center_clearance_yards, 10.);
+        assert_eq!(slope.center_clearance_yards, VISION_RANGE_YARDS);
         assert!(!slope.drop_ahead);
     }
 
     #[test]
     fn unsupported_origin_and_ambiguous_stacked_surface_are_unknown() {
-        let mut surfaces = vec![observe(Some(5.), true); 51];
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         surfaces[0] = observe(Some(2.), true);
         let airborne = frame(&surfaces);
         assert!(
@@ -508,32 +611,32 @@ mod tests {
 
     #[test]
     fn side_opening_requires_adjacent_contiguous_clear_same_floor_rays() {
-        let mut surfaces = vec![observe(None, false); 51];
+        let mut surfaces = vec![observe(None, false); VISION_PROBE_COUNT];
         surfaces[0] = observe(Some(5.), true);
         surfaces[fan_index(0, *CENTER_COLUMNS.start())] = observe(None, true);
         for row in 0..OPENING_ROWS {
-            surfaces[fan_index(row, 7)] = observe(Some(5.), true);
+            surfaces[fan_index(row, VISION_COLUMNS / 2 + 2)] = observe(Some(5.), true);
         }
         assert!(frame(&surfaces).preferred_opening().is_none());
 
         for row in 0..OPENING_ROWS {
-            surfaces[fan_index(row, 8)] = observe(Some(5.), true);
+            surfaces[fan_index(row, VISION_COLUMNS / 2 + 3)] = observe(Some(5.), true);
         }
         let point = frame(&surfaces).preferred_opening().unwrap();
         assert!(point.y > origin().point.y);
         assert!((point.distance(origin().point) - 5.).abs() < 0.001);
         assert_eq!(point.z, origin().point.z);
 
-        surfaces[fan_index(1, 8)] = observe(None, false);
+        surfaces[fan_index(1, VISION_COLUMNS / 2 + 3)] = observe(None, false);
         assert!(frame(&surfaces).preferred_opening().is_none());
 
-        surfaces[fan_index(1, 8)] = observe(Some(7.), true);
+        surfaces[fan_index(1, VISION_COLUMNS / 2 + 3)] = observe(Some(7.), true);
         assert!(frame(&surfaces).preferred_opening().is_none());
     }
 
     #[test]
     fn fan_freshness_checks_age_map_position_and_wrapped_facing() {
-        let surfaces = vec![observe(Some(5.), true); 51];
+        let surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let at = Instant::now();
         let f = LocalVisionFrame::from_observations(
             origin(),

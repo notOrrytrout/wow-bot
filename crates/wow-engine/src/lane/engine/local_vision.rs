@@ -330,7 +330,7 @@ fn same_context(left: VisionContext, right: VisionContext) -> bool {
 mod tests {
     use super::*;
     use wow_domain::Vec3;
-    use wow_navigation::detour::{VISION_COLUMNS, VISION_ROWS, VisionCell};
+    use wow_navigation::detour::{VISION_COLUMNS, VISION_RANGE_YARDS, VISION_ROWS, VisionCell};
 
     fn context(now: Instant) -> VisionContext {
         VisionContext {
@@ -359,9 +359,13 @@ mod tests {
             sampled_at: request.requested_at,
             cells,
             ground_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
-            center_clearance_yards: if middle == VisionCell::Clear { 10. } else { 0. },
-            left_clearance_yards: 10.,
-            right_clearance_yards: 10.,
+            center_clearance_yards: if middle == VisionCell::Clear {
+                VISION_RANGE_YARDS
+            } else {
+                0.
+            },
+            left_clearance_yards: VISION_RANGE_YARDS,
+            right_clearance_yards: VISION_RANGE_YARDS,
             drop_ahead: middle == VisionCell::UnsafeDrop,
         }
     }

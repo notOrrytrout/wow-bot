@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use wow_policy::combat::survival::{Encounter, assess, assess_toward, escape_route_is_safe, ring};
+use wow_policy::combat::survival::{Encounter, assess, escape_route_is_safe, ring};
 use wow_policy::risk::ground_effects::{
     GroundEffectRisk, GroundEffectSource, GroundEffects, observed_hostile_ground_effects,
 };
@@ -238,7 +238,6 @@ pub(super) struct Safety {
     protection: Option<Instant>,
     escape_retry: Option<Instant>,
     escape_failures: EscapeFailures,
-    escape_travel_goal: Option<(MissionRevision, WorldPosition)>,
     escape_pet_recall: EscapePetRecall,
     environmental_escape: EnvironmentalEscape,
     death_risks: DeathRisks,
@@ -351,7 +350,6 @@ impl Safety {
                     self.encounter = Encounter::default();
                     self.last_assessed = None;
                     self.escape_failures = EscapeFailures::default();
-                    self.escape_travel_goal = None;
                     self.escape_pet_recall = EscapePetRecall::default();
                     self.environmental_escape = EnvironmentalEscape::default();
                     self.caster_engagement = CasterEngagement::default();
@@ -991,36 +989,9 @@ impl LaneEngine {
         let now = Instant::now();
         let protected = self.safety.protection.is_some_and(|t| now < t);
         let player = confirmed_death_risk_owner(&snapshot.state);
-        let travel_goal = self
-            .pending_movement
-            .as_ref()
-            .filter(|movement| {
-                movement.resume_origin == PlanOrigin::SystemPolicy
-                    && matches!(
-                        movement.purpose,
-                        MovementPurpose::SearchArea
-                            | MovementPurpose::FrostmaneExploration
-                            | MovementPurpose::EmptyQuestHub
-                    )
-            })
-            .map(|movement| {
-                if let QuestWorkKey::TurnIn { quest } = movement.work.key
-                    && let Some(retry) = self
-                        .turn_in_search_failures
-                        .get(&quest)
-                        .and_then(|failure| failure.retry.as_ref())
-                {
-                    return retry.goal;
-                }
-                movement.destination
-            })
-            .or_else(|| {
-                self.safety
-                    .escape_travel_goal
-                    .filter(|(revision, _)| *revision == self.state.mission_revision)
-                    .map(|(_, goal)| goal)
-            });
-        let mut encounter = assess_toward(
+        // Combat escape is governed by current danger, never mission direction.
+        // The interrupted quest is replanned after recovery by the normal scheduler.
+        let mut encounter = assess(
             snapshot,
             |entry, position| {
                 self.safety
@@ -1028,7 +999,6 @@ impl LaneEngine {
                     .matches(player, entry, position, now)
             },
             protected,
-            travel_goal,
         );
         if let Some(position) = snapshot
             .state
@@ -1088,10 +1058,6 @@ impl LaneEngine {
         } else {
             encounter.decision
         };
-        self.safety.escape_travel_goal = (encounter.decision == "flee" || mode == "flee")
-            .then_some(travel_goal)
-            .flatten()
-            .map(|goal| (self.state.mission_revision, goal));
         let event = (mode, target, encounter.player, encounter.companions);
         self.safety.caster_engagement.observe(target.is_some(), now);
         if self
@@ -1537,6 +1503,78 @@ mod tests {
             assert!(engine.pending_movement.is_none());
             assert!(engine.safety.environmental_escape.confirmed());
             assert!(output.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn active_quest_destination_does_not_bias_combat_escape() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.session.in_world = true;
+        authoritative.session.character_guid = Some(1);
+        authoritative.position.player = Some(Default::default());
+        authoritative.capabilities.class_id = Some(9);
+        authoritative.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                level: Some(7),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        for i in 2..7 {
+            let id = EntityId(i);
+            authoritative.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind: EntityKind::Unit,
+                    target: Some(EntityId(1)),
+                    level: Some(7),
+                    position: Some(WorldPosition {
+                        point: Vec3::new(3., 0., 0.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let snapshot = Snapshot::from_state(&authoritative);
+        let baseline = assess(&snapshot, |_, _| false, false);
+        assert_eq!(baseline.decision, "flee");
+        for y in [-85., 85.] {
+            let (mut engine, _output) = super::super::tests::test_engine(
+                Mission::quest(MissionId(1)),
+                authoritative.clone(),
+            );
+            let destination = WorldPosition {
+                point: Vec3::new(-80., y, 0.),
+                ..Default::default()
+            };
+            let work = engine.set_work(QuestWorkKey::TravelToObjective {
+                quest: 100,
+                objective: 0,
+                destination,
+            });
+            engine.queue_world_movement(
+                destination,
+                3.,
+                None,
+                PlanOrigin::SystemPolicy,
+                work,
+                MovementPurpose::SearchArea,
+            );
+            engine.tick_safety(&snapshot).await;
+            assert_eq!(
+                engine.safety.encounter.escape_routes,
+                baseline.escape_routes
+            );
+            assert!(engine.safety.encounter.escape_routes[0].x < 0.);
+            assert!(escape_route_is_safe(
+                Vec3::default(),
+                &engine.safety.encounter.escape_routes[..1],
+                &engine.safety.encounter.escape_danger
+            ));
         }
     }
 
