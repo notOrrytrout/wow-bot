@@ -250,7 +250,8 @@ pub fn reduce_with_movement_provenance(
         ProtocolObservation::ProjectionPerformance(_)
         | ProtocolObservation::SocialChat { .. }
         | ProtocolObservation::FacingWritten { .. }
-        | ProtocolObservation::MovementPrediction(_) => {}
+        | ProtocolObservation::MovementPrediction(_)
+        | ProtocolObservation::QuestDirectOffer { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
             let reset = state.session.in_world
                 || state.session.character_guid.is_some()
@@ -1992,6 +1993,21 @@ mod tests {
         );
 
         assert_eq!(state.quests.completed, vec![42]);
+    }
+
+    #[test]
+    fn direct_details_do_not_grant_offer_authority_without_worker_correlation() {
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestDirectOffer {
+                giver: EntityId(7),
+                quest: 106,
+            },
+        );
+        assert!(state.quests.offers.is_empty());
+        assert!(!state.entities.0.contains_key(&EntityId(7)));
     }
 
     #[test]

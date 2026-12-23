@@ -388,4 +388,10 @@ pub enum ProtocolObservation {
     /// The attached player requested a talent change. This is not a claim
     /// of rank, specialization, or successful spending.
     PlayerTalentInput,
+    /// An accept-enabled direct details dialog, not yet an actionable offer.
+    /// The worker must correlate it with its own current giver interaction.
+    QuestDirectOffer {
+        giver: EntityId,
+        quest: u32,
+    },
 }

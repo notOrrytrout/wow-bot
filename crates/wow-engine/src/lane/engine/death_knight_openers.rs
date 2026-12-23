@@ -115,9 +115,7 @@ impl LaneEngine {
         let running = self.send_validated_action(action).await;
         if self.last_dispatch == DispatchOutcome::Sent {
             let cycle = Duration::from_secs(3);
-            if recovery {
-                self.last_survival_action = Some((source, Instant::now()));
-            } else {
+            if !recovery {
                 self.pending_quest_action = Some(self.combat_pending(source, cycle));
             }
             if let Some(window) = plan.primary_refresh {
@@ -273,7 +271,10 @@ mod tests {
         for spell in [45477, 45462, 45463] {
             // Advance the pacing gate; deliberately send no aura, success,
             // or rejection for either opener. Silence must not hold combat.
-            engine.last_survival_action = None;
+            engine
+                .combat_evidence
+                .expire_recovery_cast_response_for_test();
+            engine.last_survival_attack = None;
             assert!(engine.tick_mission().await);
             let WorkerToProxy::Action(action) = proxy.try_recv().expect("normal combat action")
             else {
@@ -336,7 +337,10 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(observed, auras, "sending never fabricates refreshed timers");
-        engine.last_survival_action = None;
+        engine
+            .combat_evidence
+            .expire_recovery_cast_response_for_test();
+        engine.last_survival_attack = None;
         assert!(engine.tick_mission().await);
         let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {
             panic!("expected combat to continue");
@@ -404,7 +408,10 @@ mod tests {
                 .by_entity
                 .contains_key(&add)
         );
-        engine.last_survival_action = None;
+        engine
+            .combat_evidence
+            .expire_recovery_cast_response_for_test();
+        engine.last_survival_attack = None;
         assert!(engine.tick_mission().await);
         let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {
             panic!("expected combat to continue");

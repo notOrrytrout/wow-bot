@@ -624,6 +624,25 @@ impl LaneEngine {
         running
     }
 
+    /// Completing a real combat escape leg is not a failed route retry.
+    /// Release the planning cooldown only for operational progress under
+    /// current direct pressure; the normal safety tick still chooses whether
+    /// continuing escape is necessary and validates the new route.
+    pub(super) fn completed_combat_escape_leg(&mut self, movement: &PendingMovement) -> bool {
+        if movement.purpose != MovementPurpose::Escape
+            || self.owns_environmental_escape(movement)
+            || (movement.lifecycle.projected.is_none() && movement.lifecycle.observed.is_none())
+        {
+            return false;
+        }
+        let snapshot = Snapshot::from_state(&self.state.authoritative);
+        if wow_policy::combat::engagement::attackers(&snapshot).is_empty() {
+            return false;
+        }
+        self.safety.escape_retry = None;
+        true
+    }
+
     pub(super) fn record_failed_escape_exit(&mut self, destination: WorldPosition) {
         self.safety
             .escape_failures

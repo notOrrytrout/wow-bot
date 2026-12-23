@@ -6,7 +6,12 @@ const CLUSTER_RADIUS_YARDS: f32 = 9.;
 /// Apply survival limits to an optional pull, not to a defensive response.
 /// Intent, target authorization, range, and spell validation stay with callers.
 pub fn voluntary_pull_is_safe(snapshot: &Snapshot, target: EntityId) -> bool {
-    voluntary_pull_is_safe_with_level_rule(snapshot, target, |player, target| {
+    voluntary_pull_rejection(snapshot, target).is_none()
+}
+
+/// The same optional-pull gate, with the first known rejection reason.
+pub fn voluntary_pull_rejection(snapshot: &Snapshot, target: EntityId) -> Option<&'static str> {
+    voluntary_pull_rejection_with_level_rule(snapshot, target, |player, target| {
         target <= player.saturating_add(2)
     })
 }
@@ -16,27 +21,35 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
     target: EntityId,
     level_eligible: impl FnOnce(u32, u32) -> bool,
 ) -> bool {
+    voluntary_pull_rejection_with_level_rule(snapshot, target, level_eligible).is_none()
+}
+
+fn voluntary_pull_rejection_with_level_rule(
+    snapshot: &Snapshot,
+    target: EntityId,
+    level_eligible: impl FnOnce(u32, u32) -> bool,
+) -> Option<&'static str> {
     let state = &snapshot.state;
     let Some(target) = state.entities.0.get(&target) else {
-        return false;
+        return Some("target_missing");
     };
     if target.kind != EntityKind::Unit
         || target.is_dead()
         || super::engagement::is_attacking_player_or_group(snapshot, target.id)
     {
-        return false;
+        return Some("target_not_optional_living_unit");
     }
     let Some(player_position) = state.control.active_position(state.position.player) else {
-        return false;
+        return Some("player_position_missing");
     };
     let Some(target_position) = target.position else {
-        return false;
+        return Some("target_position_missing");
     };
     if target_position.map != player_position.map
         || !target_position.point.is_finite()
         || !player_position.point.is_finite()
     {
-        return false;
+        return Some("invalid_position_or_map");
     }
     use crate::risk::ground_effects::{GroundEffectRisk, observed_hostile_ground_effects};
     // Do not voluntarily begin a pull while standing in confirmed hostile
@@ -46,7 +59,7 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
         .position_risk(player_position)
         == GroundEffectRisk::Intersects
     {
-        return false;
+        return Some("hostile_ground_effect");
     }
     let player = state
         .session
@@ -62,11 +75,14 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
         (player.and_then(|player| player.level), target.level),
         (Some(player), Some(target)) if !level_eligible(player, target)
     );
-    if level_ineligible
-        || health.is_some_and(|health| health < 45)
-        || mana.is_some_and(|mana| mana < 20)
-    {
-        return false;
+    if level_ineligible {
+        return Some("target_level_too_high");
+    }
+    if health.is_some_and(|health| health < 45) {
+        return Some("health_below_pull_reserve");
+    }
+    if mana.is_some_and(|mana| mana < 20) {
+        return Some("mana_below_pull_reserve");
     }
     use crate::risk::encounter_power::{
         creature_rank_pressure_multiplier, equipment_pressure_multiplier,
@@ -76,7 +92,7 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
     // A known broken item is a reason to defer optional work. Unknown
     // durability is not evidence of breakage and must leave legacy behavior intact.
     if condition.observed && condition.broken_items > 0 {
-        return false;
+        return Some("broken_equipment");
     }
     let equipment_pressure = equipment_pressure_multiplier(condition);
     let nearby_support = observed_nearby_group_support(snapshot, player_position, target_position);
@@ -93,12 +109,12 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
             .zip(target.level)
             .filter(|(player, target)| *player > 0 && *target > 0)
         else {
-            return false;
+            return Some("rank_level_evidence_missing");
         };
         let pressure =
             target_level as f32 * target_rank_pressure * equipment_pressure * class_pressure;
         if pressure > player_level as f32 + nearby_support {
-            return false;
+            return Some("rank_pressure_exceeds_support");
         }
     }
     let mut ranked_neighbor = false;
@@ -124,17 +140,18 @@ pub(crate) fn voluntary_pull_is_safe_with_level_rule(
         || (clustered > 0
             && (target_rank_pressure > 1. || equipment_pressure > 1. || class_pressure > 1.))
     {
-        return false;
+        return Some("ranked_or_pressure_cluster");
     }
     // A single elevated-rank or deteriorated-equipment encounter needs the
     // same reserves as one nearby hostile, not a new or weaker threshold.
     let clustered = clustered.max(usize::from(
         target_rank_pressure > 1. || equipment_pressure > 1.,
     ));
-    clustered == 0
+    (!(clustered == 0
         || (clustered < 3
             && health.is_none_or(|health| health >= 75)
-            && mana.is_none_or(|mana| mana >= 45))
+            && mana.is_none_or(|mana| mana >= 45))))
+    .then_some("cluster_or_resource_reserve")
 }
 
 /// Count only finite, observed nearby living player support. An online roster

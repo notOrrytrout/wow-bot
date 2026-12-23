@@ -31,6 +31,9 @@ pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option
 }
 
 const CAST_EVIDENCE_WINDOW: Duration = Duration::from_secs(15);
+/// Preserve the old bounded retry window only for an unanswered ordinary
+/// cast, not all actions against the same target.
+const RECOVERY_CAST_RESPONSE_WAIT: Duration = Duration::from_millis(2750);
 
 pub(super) fn within_cast_evidence_window(sent: Instant, now: Instant) -> bool {
     now.saturating_duration_since(sent) <= CAST_EVIDENCE_WINDOW
@@ -134,6 +137,19 @@ impl CombatEvidence {
         });
     }
 
+    pub(super) fn awaiting_recovery_cast_response(&self, now: Instant) -> bool {
+        self.pending.as_ref().is_some_and(|cast| {
+            now.saturating_duration_since(cast.sent_at) < RECOVERY_CAST_RESPONSE_WAIT
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_recovery_cast_response_for_test(&mut self) {
+        if let Some(cast) = self.pending.as_mut() {
+            cast.sent_at = Instant::now() - RECOVERY_CAST_RESPONSE_WAIT;
+        }
+    }
+
     pub fn clear_pending(&mut self) {
         self.pending = None;
     }
@@ -185,6 +201,35 @@ impl CombatEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_cast_wait_is_bounded_and_released_by_matching_server_result() {
+        let now = Instant::now();
+        let player = EntityId(1);
+        let target = EntityId(2);
+        let mut evidence = CombatEvidence::default();
+        evidence.record_cast(ActionId(1), 133, Some(target), now);
+        assert!(evidence.awaiting_recovery_cast_response(now + Duration::from_millis(250)));
+        assert!(!evidence.awaiting_recovery_cast_response(now + RECOVERY_CAST_RESPONSE_WAIT));
+        evidence.observe(
+            &ProtocolObservation::CastFinished {
+                caster: target,
+                spell: 133,
+            },
+            Some(player),
+            now + Duration::from_millis(500),
+        );
+        assert!(evidence.awaiting_recovery_cast_response(now + Duration::from_millis(500)));
+        evidence.observe(
+            &ProtocolObservation::CastFinished {
+                caster: player,
+                spell: 133,
+            },
+            Some(player),
+            now + Duration::from_millis(600),
+        );
+        assert!(!evidence.awaiting_recovery_cast_response(now + Duration::from_millis(600)));
+    }
 
     #[test]
     fn retained_totems_show_only_current_creation_evidence() {

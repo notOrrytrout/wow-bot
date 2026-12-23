@@ -200,7 +200,10 @@ mod tests {
         // Even after the pacing interval, the old vacancy does not authorize
         // another cast; normal damage keeps running instead.
         engine.shaman_totems.next_placement_at = Some(Instant::now());
-        engine.last_survival_action = None;
+        engine
+            .combat_evidence
+            .expire_recovery_cast_response_for_test();
+        engine.last_survival_attack = None;
         engine
             .state
             .authoritative

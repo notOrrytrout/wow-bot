@@ -437,6 +437,51 @@ mod tests {
     }
 
     #[test]
+    fn direct_quest_details_require_complete_accept_enabled_npc_dialog() {
+        // Matching AzerothCore SendQuestGiverQuestDetails payload: single
+        // ordinary quest, zero sharing divider, two variable reward arrays.
+        let mut body = 3_u64.to_le_bytes().to_vec();
+        body.extend_from_slice(&0_u64.to_le_bytes());
+        body.extend_from_slice(&106_u32.to_le_bytes());
+        body.extend_from_slice(b"Quest\0Details\0Objectives\0");
+        let accept_offset = body.len();
+        body.push(1);
+        body.extend_from_slice(&[0; 9]);
+        let choices_offset = body.len();
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.extend_from_slice(&[0; 12]);
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.extend_from_slice(&[0; 12]);
+        body.extend_from_slice(&[0; 100]);
+        body.extend_from_slice(&4_u32.to_le_bytes());
+        body.extend_from_slice(&[0; 32]);
+        assert!(matches!(
+            quest_observations(0x0188, &body).as_slice(),
+            [ProtocolObservation::QuestDirectOffer {
+                giver: EntityId(3),
+                quest: 106
+            }]
+        ));
+        for cut in 0..body.len() {
+            assert!(quest_observations(0x0188, &body[..cut]).is_empty());
+        }
+        let mut altered = body.clone();
+        altered.push(0);
+        assert!(quest_observations(0x0188, &altered).is_empty());
+        for (index, value) in [
+            (0, 0),
+            (8, 1),
+            (16, 0),
+            (accept_offset, 0),
+            (choices_offset, 7),
+        ] {
+            let mut altered = body.clone();
+            altered[index] = value;
+            assert!(quest_observations(0x0188, &altered).is_empty());
+        }
+    }
+
+    #[test]
     fn quest_list_and_gossip_decode_the_same_offer_record() {
         let mut record = 77_u32.to_le_bytes().to_vec();
         record.extend_from_slice(&9_u32.to_le_bytes());
@@ -1515,6 +1560,7 @@ pub(super) fn quest_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObserv
     const SMSG_QUESTGIVER_STATUS: u32 = 0x0183;
     const SMSG_QUESTGIVER_QUEST_LIST: u32 = 0x0185;
     const SMSG_GOSSIP_MESSAGE: u32 = 0x017D;
+    const SMSG_QUESTGIVER_QUEST_DETAILS: u32 = 0x0188;
     const SMSG_QUESTGIVER_REQUEST_ITEMS: u32 = 0x018B;
     const SMSG_QUESTGIVER_OFFER_REWARD: u32 = 0x018D;
     const SMSG_QUESTGIVER_QUEST_INVALID: u32 = 0x018F;
@@ -1527,6 +1573,7 @@ pub(super) fn quest_observations(opcode: u32, body: &[u8]) -> Vec<ProtocolObserv
         SMSG_QUESTGIVER_STATUS_MULTIPLE => parse_multiple_quest_status(body),
         SMSG_QUESTGIVER_QUEST_LIST => parse_quest_list(body),
         SMSG_GOSSIP_MESSAGE => parse_gossip_message(body),
+        SMSG_QUESTGIVER_QUEST_DETAILS => parse_quest_details(body).into_iter().collect(),
         SMSG_QUESTGIVER_REQUEST_ITEMS => parse_quest_request_items(body).into_iter().collect(),
         SMSG_QUESTGIVER_OFFER_REWARD => parse_quest_offer_reward(body).into_iter().collect(),
         SMSG_QUESTGIVER_QUEST_INVALID => u32_le_at(body, 0)
@@ -1661,6 +1708,46 @@ fn parse_quest_offer_record(body: &[u8], offset: &mut usize) -> Option<(u32, u32
     *offset += 17;
     read_cstring(body, offset)?;
     Some((quest, icon))
+}
+
+/// Stock 3.3.5a opens a single normal quest directly rather than sending a
+/// list. A player-shared or non-accept-enabled dialog is not an NPC offer.
+/// Require the complete stock details shape before handing off to the worker.
+fn parse_quest_details(body: &[u8]) -> Option<ProtocolObservation> {
+    let giver = read_guid(body, 0).filter(|giver| giver.0 != 0)?;
+    let divider = read_guid(body, 8)?;
+    let quest = u32_le_at(body, 16).filter(|quest| *quest != 0)?;
+    if divider.0 != 0 {
+        return None;
+    }
+    let mut offset = 20usize;
+    for _ in 0..3 {
+        read_cstring(body, &mut offset)?;
+    }
+    if body.get(offset).copied()? != 1 {
+        return None;
+    }
+    offset = offset.checked_add(1 + 4 + 4)?;
+    if body.get(offset).copied()? != 0 {
+        return None;
+    }
+    offset += 1;
+    // Choice rewards (at most six) and fixed rewards (at most four), each
+    // consisting of an item ID, count, and display ID.
+    for max in [6, 4] {
+        let count = u32_le_at(body, offset)? as usize;
+        if count > max {
+            return None;
+        }
+        offset = offset.checked_add(4 + count * 12)?;
+    }
+    // Money/XP; eight reward fields; three arrays of five faction fields.
+    offset = offset.checked_add(8 + 8 * 4 + 3 * 5 * 4)?;
+    let emotes = u32_le_at(body, offset)? as usize;
+    if emotes != 4 || offset.checked_add(4 + emotes * 8)? != body.len() {
+        return None;
+    }
+    Some(ProtocolObservation::QuestDirectOffer { giver, quest })
 }
 
 pub(super) fn parse_quest_request_items(body: &[u8]) -> Option<ProtocolObservation> {
