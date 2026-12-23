@@ -1,5 +1,5 @@
 //! Restrict automatic flight to observed, known direct same-map paths and an
-//! attached stock client that handles server movement/normal flight completion.
+//! client with an observed supported server-movement completion lifecycle.
 use wow_domain::{EntityId, MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER, WorldPosition};
 use wow_infra::world_knowledge::taxi::direct_taxi_catalog;
 use wow_state::{Snapshot, entities::EntityKind};
@@ -12,7 +12,7 @@ pub fn can_prepare(s: &Snapshot, flightmaster: EntityId) -> bool {
         return false;
     };
     crate::travel::service_travel_safe(s, wow_domain::time::Millis::wall_clock_now().0)
-        && st.taxi.attended
+        && st.taxi.direct_flight_available()
         && !st.taxi.blocks_commands()
         && !st.position.moving
         && npc.kind == EntityKind::Unit
@@ -129,7 +129,7 @@ mod tests {
         (st, goal, flightmaster)
     }
     #[test]
-    fn direct_flight_requires_attached_client_known_nodes_and_reserve() {
+    fn direct_flight_requires_supported_client_known_nodes_and_reserve() {
         let (mut st, goal, npc) = fixture();
         assert_eq!(
             select_direct(&Snapshot::from_state(&st), npc, goal),
@@ -137,7 +137,13 @@ mod tests {
         );
         st.taxi.attended = false;
         assert!(select_direct(&Snapshot::from_state(&st), npc, goal).is_none());
+        st.taxi.headless_completion = true;
+        assert_eq!(
+            select_direct(&Snapshot::from_state(&st), npc, goal),
+            Some((2, 4))
+        );
         st.taxi.attended = true;
+        st.taxi.headless_completion = false;
         st.inventory.money = MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER + 109;
         assert!(select_direct(&Snapshot::from_state(&st), npc, goal).is_none());
         st.inventory.money += 1;

@@ -65,6 +65,10 @@ pub struct EntityState {
     /// Stock observed ready game-object chest, not inferred from a static spawn.
     #[serde(default)]
     pub resource_node_ready: bool,
+    /// Server-declared transport metadata. `position` is only the last
+    /// reported reference position, not a verified current deck location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_source: Option<crate::transport::TransportSource>,
 }
 
 impl EntityState {

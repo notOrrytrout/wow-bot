@@ -1,0 +1,621 @@
+//! Connect advisory local geometry to the existing grounded route planner.
+use super::local_vision::{VisionContext, VisionOwner, VisionRouteState};
+use super::*;
+use wow_navigation::{
+    LocomotionMode,
+    detour::{LocalVisionFrame, VISION_MAX_AGE, VISION_MAX_ORIGIN_DELTA},
+};
+
+const VISION_CONFIRMATION_BUDGET: Duration = Duration::from_millis(650);
+
+/// Keep a suggested side opening only until the next normal route admission.
+/// It is not a movement step, and can never survive a change of movement owner.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VisionVia {
+    origin: WorldPosition,
+    sampled_at: Instant,
+    point: Vec3,
+    goal: Vec3,
+    authority: VisionOwner,
+}
+
+impl VisionVia {
+    fn from_frame(frame: &LocalVisionFrame, goal: Vec3, authority: VisionOwner) -> Option<Self> {
+        Some(Self {
+            origin: frame.origin,
+            sampled_at: frame.sampled_at,
+            point: frame.preferred_opening()?,
+            goal,
+            authority,
+        })
+    }
+
+    fn fresh_point(
+        self,
+        current: WorldPosition,
+        goal: Vec3,
+        authority: VisionOwner,
+        now: Instant,
+    ) -> Option<Vec3> {
+        (self.goal == goal
+            && self.authority == authority
+            && now
+                .checked_duration_since(self.sampled_at)
+                .is_some_and(|age| age <= VISION_MAX_AGE)
+            && current.map == self.origin.map
+            && current.point.is_finite()
+            && self.origin.point.is_finite()
+            && self.point.is_finite()
+            && current.point.distance(self.origin.point) <= VISION_MAX_ORIGIN_DELTA)
+            .then_some(self.point)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ObservedVisionPose {
+    player: EntityId,
+    position: WorldPosition,
+    client_time: u32,
+    observed_at: Instant,
+}
+
+impl LaneEngine {
+    /// Use the same canonical player movement observations and wrap-aware
+    /// timestamp comparison as progression tracking. A stale position must not
+    /// acquire a fresh vision timestamp just because a new movement was queued.
+    pub(super) fn observe_vision_player_pose(
+        &mut self,
+        position: WorldPosition,
+        client_time: u32,
+        new_world: bool,
+    ) {
+        let Some(player) = self.authoritative_player_id() else {
+            return;
+        };
+        if !self.state.authoritative.session.in_world
+            || !position.point.is_finite()
+            || !position.orientation.is_finite()
+        {
+            return;
+        }
+        if new_world
+            || self.observed_vision_pose.is_none_or(|previous| {
+                previous.player != player
+                    || player_client_time_is_newer(client_time, previous.client_time)
+            })
+        {
+            self.observed_vision_pose = Some(ObservedVisionPose {
+                player,
+                position,
+                client_time,
+                observed_at: Instant::now(),
+            });
+        }
+    }
+
+    pub(super) fn navigation_vision_context(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+    ) -> Option<VisionContext> {
+        if locomotion != LocomotionMode::Ground
+            || self.state.authoritative.control.mover.is_some()
+            || self.state.authoritative.transport.attached == Some(true)
+            || movement.transport.is_some()
+            || self.world_transfer_held
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || movement.runtime.epoch != self.state.movement_epoch
+            || movement.turn_in_danger.is_some()
+            || movement.purpose.recovery()
+            || matches!(movement.purpose, MovementPurpose::BattlegroundEscort(_))
+        {
+            return None;
+        }
+        let pose = self.observed_vision_pose?;
+        if Some(pose.player) != self.authoritative_player_id()
+            || pose.position != player
+            || pose.client_time != self.state.authoritative.position.client_time
+            || pose.observed_at.elapsed() > VISION_MAX_AGE
+        {
+            return None;
+        }
+        let (facing, route_revision) = self
+            .movement_controller
+            .as_ref()?
+            .local_vision_context(player, movement.route_target())?;
+        Some(VisionContext {
+            owner: VisionOwner::new(
+                movement.runtime.id,
+                pose.player,
+                self.state.stamp(),
+                route_revision,
+            ),
+            origin: player,
+            facing,
+            position_observed_at: pose.observed_at,
+        })
+    }
+
+    fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
+        // Preserve specialized risk/route rules and already requested quest
+        // detours. One advisory repair per owned movement plus shared cooldown.
+        !movement.vision_repair_attempted
+            && matches!(movement.search_detour, SearchDetour::Direct)
+            && movement.purpose != MovementPurpose::LocalExploration
+            && movement.purpose != MovementPurpose::FrostmaneExploration
+            && movement.turn_in_danger.is_none()
+            && !self
+                .route_job
+                .as_ref()
+                .is_some_and(|job| !job.task.is_finished())
+    }
+
+    pub(super) async fn try_vision_route_repair(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+        route_state: VisionRouteState,
+    ) -> bool {
+        if !self.vision_repair_eligible(movement) {
+            return false;
+        }
+        let Some(context) = self.navigation_vision_context(movement, player, locomotion) else {
+            return false;
+        };
+        if !self.local_vision.should_replan(
+            context,
+            Instant::now(),
+            route_state,
+            movement.last_progress_at,
+        ) {
+            return false;
+        }
+        let Some(authority) = self.vision_via_authority(movement) else {
+            return false;
+        };
+        let opening = self
+            .local_vision
+            .latest()
+            .and_then(|frame| VisionVia::from_frame(frame, movement.route_target(), authority));
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "local_vision_route_repair",
+            serde_json::json!({
+                "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
+                "destination":movement.destination, "opening":opening.map(|hint| hint.point),
+                "route_state":format!("{route_state:?}"),
+            }),
+        );
+        // We only reached here after an actual failed step or authoritative stall.
+        // Stop the old owned movement before requesting a checked alternative;
+        // never dispatch the sampled opening itself as a movement command.
+        if movement.awaiting_progress || self.state.authoritative.position.moving {
+            self.stop_owned_movement(movement, "local_vision_confirmed_obstruction")
+                .await;
+        }
+        self.cancel_route_job();
+        if let Some(controller) = &self.movement_controller {
+            controller.clear_route();
+        }
+        self.local_vision.clear();
+        movement.reset_route_progress();
+        movement.vision_blocked_since = None;
+        movement.vision_repair_attempted = true;
+        movement.vision_via = opening;
+        self.waiting(
+            "vision confirmed a blocked local route; checking an alternate grounded route".into(),
+        );
+        true
+    }
+
+    // The corridor revision is intentionally cleared during repair; the
+    // original movement, mission, permission, worker, and owner must still match.
+    fn vision_via_authority(&self, movement: &PendingMovement) -> Option<VisionOwner> {
+        Some(VisionOwner::new(
+            movement.runtime.id,
+            self.authoritative_player_id()?,
+            self.state.stamp(),
+            None,
+        ))
+    }
+
+    pub(super) fn take_vision_via(
+        &self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+    ) -> Option<Vec3> {
+        let hint = movement.vision_via.take()?;
+        self.navigation_vision_context(movement, player, LocomotionMode::Ground)?;
+        hint.fresh_point(
+            player,
+            movement.route_target(),
+            self.vision_via_authority(movement)?,
+            Instant::now(),
+        )
+    }
+
+    pub(super) async fn wait_for_vision_confirmation(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+    ) -> bool {
+        if !self.vision_repair_eligible(movement)
+            || self
+                .navigation_vision_context(movement, player, locomotion)
+                .is_none()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let first_block = movement.vision_blocked_since.is_none();
+        let first = *movement.vision_blocked_since.get_or_insert(now);
+        if now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET {
+            return false;
+        }
+        // The rejected step may follow an ongoing forward movement. Stop that
+        // owned motion once before waiting for a second view; never send a new
+        // step during the bounded confirmation pause.
+        if first_block && (movement.awaiting_progress || self.state.authoritative.position.moving) {
+            self.stop_owned_movement(movement, "local_vision_blocked_step")
+                .await;
+            movement.awaiting_progress = false;
+        }
+        movement.last_step = Some(now);
+        self.waiting("local step blocked; waiting briefly for fresh vision confirmation".into());
+        true
+    }
+
+    pub(super) fn local_vision_snapshot(&self) -> Option<serde_json::Value> {
+        let movement = self.pending_movement.as_ref()?;
+        let player = self.state.authoritative.position.player?;
+        let context = self.navigation_vision_context(
+            movement,
+            player,
+            LocomotionMode::from_server_flags(false, self.active_movement_flags()),
+        )?;
+        let frame = self.local_vision.latest()?;
+        if !frame.is_fresh(Instant::now(), player, context.facing) {
+            return None;
+        }
+        Some(serde_json::json!({
+            "map":frame.origin.map,"origin":frame.origin,"facing":frame.facing,
+            "age_ms":frame.sampled_at.elapsed().as_millis(),"cells":frame.cells,
+            "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
+            "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
+            "drop_ahead":frame.drop_ahead,"opening":frame.preferred_opening(),
+            "vision_repair_attempted":movement.vision_repair_attempted,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::test_engine;
+    use super::*;
+    use wow_navigation::{
+        MovementController, TerrainSampler,
+        detour::{VISION_COLUMNS, VISION_ROWS, VisionCell},
+    };
+
+    fn fixture() -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        WorldPosition,
+        VisionContext,
+        Instant,
+    ) {
+        let player = WorldPosition {
+            map: 9999,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let goal = WorldPosition {
+            point: Vec3::new(30., 0., 0.),
+            ..player
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(player);
+        state.position.client_time = 100;
+        let (mut engine, proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        let directory = std::env::temp_dir();
+        engine.movement_controller = Some(
+            MovementController::new_with_mmaps(
+                TerrainSampler::new(&directory).unwrap(),
+                &directory,
+            )
+            .unwrap(),
+        );
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination: goal,
+        });
+        engine.queue_world_movement(
+            goal,
+            1.,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let now = Instant::now();
+        engine.observed_vision_pose = Some(ObservedVisionPose {
+            player: EntityId(1),
+            position: player,
+            client_time: 100,
+            observed_at: now - Duration::from_millis(700),
+        });
+        let movement = engine.pending_movement.as_mut().unwrap();
+        movement.last_progress_at = now - Duration::from_millis(650);
+        movement.runtime.route = Some(wow_navigation::Route {
+            points: vec![player.point, goal.point],
+            cost: 30.,
+        });
+        let context = engine
+            .navigation_vision_context(
+                engine.pending_movement.as_ref().unwrap(),
+                player,
+                LocomotionMode::Ground,
+            )
+            .unwrap();
+        (engine, proxy, player, context, now)
+    }
+
+    fn frame(context: VisionContext, sampled_at: Instant, center: VisionCell) -> LocalVisionFrame {
+        let mut cells = [[VisionCell::Clear; VISION_COLUMNS]; VISION_ROWS];
+        let mut ground_heights = [[Some(context.origin.point.z); VISION_COLUMNS]; VISION_ROWS];
+        for col in [VISION_COLUMNS / 2 - 1, VISION_COLUMNS / 2] {
+            cells[0][col] = center;
+            ground_heights[0][col] = None;
+            for row in 1..VISION_ROWS {
+                cells[row][col] = VisionCell::Occluded;
+                ground_heights[row][col] = None;
+            }
+        }
+        LocalVisionFrame {
+            origin: context.origin,
+            facing: context.facing,
+            sampled_at,
+            cells,
+            ground_heights,
+            center_clearance_yards: 0.,
+            left_clearance_yards: 10.,
+            right_clearance_yards: 10.,
+            drop_ahead: center == VisionCell::UnsafeDrop,
+        }
+    }
+
+    fn record(
+        engine: &mut LaneEngine,
+        context: VisionContext,
+        timestamp: Instant,
+        center: VisionCell,
+    ) {
+        assert!(engine.local_vision.record_test_frame(
+            context,
+            timestamp,
+            timestamp + Duration::from_millis(10),
+            Some(frame(context, timestamp, center))
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_vision_obstruction_requests_checked_alternate_route_without_moving_directly()
+    {
+        let (mut engine, mut proxy, player, context, now) = fixture();
+        let mut movement = engine.pending_movement.take().unwrap();
+        let original_goal = movement.destination;
+        let original_budget = movement.operation_budget;
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(500),
+            VisionCell::Blocked,
+        );
+        assert!(
+            !engine
+                .try_vision_route_repair(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Failed
+                )
+                .await
+        );
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(250),
+            VisionCell::Blocked,
+        );
+        assert!(
+            !engine
+                .try_vision_route_repair(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Progressing
+                )
+                .await
+        );
+        assert!(
+            movement.runtime.route.is_some(),
+            "an advancing route is not discarded by vision"
+        );
+        assert!(
+            engine
+                .try_vision_route_repair(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Failed
+                )
+                .await
+        );
+        assert!(movement.runtime.route.is_none());
+        assert_eq!(movement.destination, original_goal);
+        assert_eq!(movement.operation_budget, original_budget);
+        let via = movement
+            .vision_via
+            .expect("known side opening is a planner hint");
+        assert!(via.point.y.abs() >= 1.0);
+        let authority = engine.vision_via_authority(&movement).unwrap();
+        assert!(
+            via.fresh_point(player, original_goal.point, authority, Instant::now())
+                .is_some()
+        );
+        assert!(
+            via.fresh_point(
+                WorldPosition { map: 1, ..player },
+                original_goal.point,
+                authority,
+                Instant::now()
+            )
+            .is_none()
+        );
+        assert!(
+            via.fresh_point(player, Vec3::new(40., 0., 0.), authority, Instant::now())
+                .is_none()
+        );
+        assert!(
+            !engine
+                .try_vision_route_repair(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Failed
+                )
+                .await,
+            "one repair per owned movement"
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "vision must not issue a direct movement command"
+        );
+        engine.pending_movement = Some(movement);
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.route_job.is_some(),
+            "normal grounded planning receives the hint"
+        );
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .vision_via
+                .is_none(),
+            "one-shot route hint is consumed at admission"
+        );
+        assert!(proxy.try_recv().is_err());
+        engine.cancel_route_job();
+    }
+
+    #[tokio::test]
+    async fn unknown_geometry_and_expired_pose_cannot_force_a_repair() {
+        let (mut engine, mut proxy, player, context, now) = fixture();
+        let mut movement = engine.pending_movement.take().unwrap();
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(500),
+            VisionCell::Blocked,
+        );
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(250),
+            VisionCell::Unknown,
+        );
+        assert!(
+            !engine
+                .try_vision_route_repair(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Failed
+                )
+                .await
+        );
+        assert!(
+            engine
+                .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                .await
+        );
+        movement.vision_blocked_since = Some(Instant::now() - VISION_CONFIRMATION_BUDGET);
+        assert!(
+            !engine
+                .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                .await
+        );
+        engine.observed_vision_pose.as_mut().unwrap().observed_at =
+            Instant::now() - Duration::from_secs(2);
+        assert!(
+            engine
+                .navigation_vision_context(&movement, player, LocomotionMode::Ground)
+                .is_none()
+        );
+        assert!(movement.runtime.route.is_some());
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_step_stops_owned_forward_motion_once_during_confirmation() {
+        let (mut engine, mut proxy, player, _, _) = fixture();
+        let mut movement = engine.pending_movement.take().unwrap();
+        movement.awaiting_progress = true;
+        engine.state.authoritative.position.moving = true;
+        assert!(
+            engine
+                .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv().unwrap(), WorkerToProxy::Action(action) if action.command() == &GameplayCommand::StopMovement)
+        );
+        assert!(!movement.awaiting_progress);
+        assert!(
+            engine
+                .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "waiting for the second scan must not spam stop or issue movement"
+        );
+    }
+
+    #[test]
+    fn replayed_pose_does_not_refresh_navigation_vision() {
+        let (mut engine, _, player, _, _) = fixture();
+        let original = engine.observed_vision_pose.unwrap();
+        let replay = WorldPosition {
+            point: Vec3::new(8., 0., 0.),
+            ..player
+        };
+        engine.observe_vision_player_pose(replay, 99, false);
+        assert_eq!(
+            engine.observed_vision_pose.unwrap().observed_at,
+            original.observed_at
+        );
+        // The reducer may store a replay; the separately tracked accepted pose
+        // must refuse that mismatch rather than making stale geometry actionable.
+        engine.state.authoritative.position.player = Some(replay);
+        engine.state.authoritative.position.client_time = 99;
+        assert!(
+            engine
+                .navigation_vision_context(
+                    engine.pending_movement.as_ref().unwrap(),
+                    replay,
+                    LocomotionMode::Ground
+                )
+                .is_none()
+        );
+    }
+}

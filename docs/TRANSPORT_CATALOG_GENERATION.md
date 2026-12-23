@@ -40,3 +40,27 @@ The manifest marks legs with `requires_ground_points: true` and is not accepted
 by the runtime. See [Authored transport routes](TRANSPORT_ROUTES.md) to add
 validated boarding and exit positions. Do not use moving transport node
 coordinates as passenger ground positions.
+
+## Check authored coverage offline
+
+Run the same ground validator used by the worker against extracted maps and
+MMAPs, and compare the accepted legs to the topology manifest:
+
+```sh
+cargo run --locked -p wow-navigation --example validate_transports -- \
+    wow-bot-data/transports.json /path/to/maps /path/to/mmaps \
+    transports.topology.generated.json
+```
+
+The report counts validated/authored legs and validated/topology legs, lists
+each missing leg by entry and stop pair, and flags map discrepancies. The
+command exits unsuccessfully if authored legs fail ground validation or map
+correspondence; missing topology coverage is informational. An authored
+static elevator can be absent from the moving-transport topology manifest.
+No files are generated or modified.
+
+The current local catalog validates 2 of 50 topology legs (both directions
+of the Undercity–Orgrimmar zeppelin). The remaining topology-only stops
+require separately established grounded boarding and exit positions. Being
+near a path node, even on a ground polygon, is not proof that the moving
+platform can be boarded there safely.

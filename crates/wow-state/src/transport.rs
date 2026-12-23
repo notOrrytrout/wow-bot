@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 use wow_domain::{EntityId, Vec3};
 
+/// Server-declared game-object transport category. Static transports include
+/// elevators; motion transports include boats and zeppelins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TransportKind {
+    Static,
+    Mobile,
+}
+
+/// Raw server transport metadata, not evidence that the deck is at a stop.
+/// A static transport's reported position may be its stationary base. A mobile
+/// transport's position may be a cached snapshot. Neither a path timer nor a
+/// game-object state by itself establishes a stable platform or a safe crossing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TransportSource {
+    pub kind: TransportKind,
+    pub game_object_state: Option<u8>,
+    pub path_progress_ms: Option<u32>,
+}
+
 /// Authoritative passenger state from a parsed movement observation.
 /// Missing transport identity or relative coordinates stay missing; consumers
 /// must not infer them from world positions.

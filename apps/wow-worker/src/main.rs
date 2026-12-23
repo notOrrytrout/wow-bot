@@ -308,6 +308,7 @@ async fn read_control(
     generation: WorkerGeneration,
     diagnostics: &DiagnosticLogger,
 ) -> Result<()> {
+    let mut world_transfer_held = false;
     loop {
         let message = match read_frame::<_, SupervisorWire>(&mut reader).await {
             Ok(message) => message,
@@ -329,11 +330,13 @@ async fn read_control(
                 }
             }
             SupervisorWire::Proxy(ProxyToWorker::OwnershipChanged(owner)) => {
+                world_transfer_held = owner.world_transfer_held;
                 if lane_tx
                     .send(LaneMessage::Ownership {
                         generation: owner.generation,
                         movement: owner.movement_epoch,
                         bot_allowed: owner.bot_allowed,
+                        world_transfer_held: owner.world_transfer_held,
                     })
                     .await
                     .is_err()
@@ -420,7 +423,12 @@ async fn read_control(
                 );
                 // A live socket is not proof of an entered character world. Wait for
                 // SMSG_LOGIN_VERIFY_WORLD from AzerothCore before creating EnteredWorld.
-                if (!connected || !in_world)
+                // A server-held far transfer is not logout: the preceding ownership
+                // fence blocks dispatch until the server confirms the destination.
+                if !connected {
+                    world_transfer_held = false;
+                }
+                if (!connected || (!in_world && !world_transfer_held))
                     && lane_tx
                         .send(LaneMessage::Observation(
                             wow_state::ProtocolObservation::LeftWorld,
@@ -688,6 +696,90 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_world_transfer_does_not_report_logout_but_disconnect_does() {
+        use wow_domain::{MovementEpoch, OwnershipGeneration, WorldPosition};
+        use wow_state::ProtocolObservation;
+        let (mut supervisor, reader) = tokio::io::duplex(4096);
+        let lane = LaneId(1);
+        let owner = |held: bool| {
+            SupervisorWire::Proxy(ProxyToWorker::OwnershipChanged(
+                wow_control_proto::OwnershipSnapshot {
+                    generation: OwnershipGeneration(3),
+                    movement_epoch: MovementEpoch(9),
+                    player_present: false,
+                    bot_allowed: !held,
+                    world_transfer_held: held,
+                },
+            ))
+        };
+        let session = |connected, in_world| {
+            SupervisorWire::Proxy(ProxyToWorker::SessionState {
+                connected,
+                in_world,
+            })
+        };
+        for frame in [
+            owner(true),
+            session(true, false),
+            SupervisorWire::Proxy(ProxyToWorker::observation(
+                ProtocolObservation::WorldChanged {
+                    character_guid: 1,
+                    position: WorldPosition {
+                        map: 2,
+                        ..Default::default()
+                    },
+                },
+            )),
+            owner(false),
+            session(true, true),
+            owner(true),
+            session(false, false),
+        ] {
+            write_frame(&mut supervisor, &frame).await.unwrap();
+        }
+        drop(supervisor);
+        let (tx, mut rx) = mpsc::channel(10);
+        read_control(
+            reader,
+            &tx,
+            lane,
+            WorkerGeneration(1),
+            &DiagnosticLogger::new("test", []),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LaneMessage::Ownership {
+                world_transfer_held: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), LaneMessage::Observation(ProtocolObservation::WorldChanged { position, .. }) if position.map == 2)
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LaneMessage::Ownership {
+                world_transfer_held: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LaneMessage::Ownership {
+                world_transfer_held: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LaneMessage::Observation(ProtocolObservation::LeftWorld)
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

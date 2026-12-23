@@ -1,6 +1,9 @@
 use crate::{
     NavigationError, TerrainSampler,
-    detour::{LocalGeometrySample, LocalRouteAssessment, NavigationData, RouteSurface},
+    detour::{
+        LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, NavigationData, RouteSurface,
+        SurfaceProbe, local_vision_points, nearby_route_height,
+    },
 };
 use std::{
     path::Path,
@@ -325,6 +328,118 @@ impl MovementController {
 
     pub fn has_navigation_data(&self) -> bool {
         self.navigation.is_some()
+    }
+
+    /// Cheap travel heading and route revision from the same matching
+    /// installed cursor. Inspect the next waypoint instead of staring through
+    /// walls toward the final goal. Does not advance or create a route.
+    pub fn local_vision_context(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> Option<(f32, Option<u64>)> {
+        if !current.point.is_finite() || !destination.is_finite() {
+            return None;
+        }
+        let guard = lock_recover(&self.route);
+        let (target, revision) = match guard
+            .as_ref()
+            .filter(|route| route.matches(current, destination))
+        {
+            Some(route) => {
+                let target = route
+                    .points
+                    .iter()
+                    .skip(route.index)
+                    .find(|point| current.point.distance(**point) > INTERMEDIATE_WAYPOINT_RANGE)
+                    .copied()
+                    .unwrap_or(route.destination);
+                (target, Some(route.revision))
+            }
+            None => (destination, None),
+        };
+        let dx = target.x - current.point.x;
+        let dy = target.y - current.point.y;
+        (dx.hypot(dy).is_finite() && dx.hypot(dy) > 0.05).then_some((dy.atan2(dx), revision))
+    }
+
+    /// Capture only an explicitly matched route's bounded floor reference.
+    /// A request without a matching route has no route anchor at all; a
+    /// superseded revision must not accidentally inherit the new route's Z.
+    fn local_vision_route_positions(
+        &self,
+        current: WorldPosition,
+        route_revision: Option<u64>,
+    ) -> Option<Vec<[f32; 3]>> {
+        let origin = [current.point.x, current.point.y, current.point.z];
+        let Some(revision) = route_revision else {
+            return Some(vec![origin]);
+        };
+        let guard = lock_recover(&self.route);
+        let route = guard.as_ref().filter(|route| {
+            route.revision == revision
+                && route.map == current.map
+                && route.last_position.distance(current.point) <= ROUTE_LOOKAHEAD_DISTANCE
+        })?;
+        Some(
+            std::iter::once(origin)
+                .chain(
+                    route
+                        .points
+                        .iter()
+                        .skip(route.index)
+                        .take(128)
+                        .map(|point| [point.x, point.y, point.z]),
+                )
+                .collect(),
+        )
+    }
+
+    /// Unanchored local fan for callers without a matching route context.
+    pub fn sample_local_vision(
+        &self,
+        current: WorldPosition,
+        facing: f32,
+    ) -> Option<LocalVisionFrame> {
+        self.sample_local_vision_for_route(current, facing, None)
+    }
+
+    /// Sample a bounded advisory fan ahead of travel. The route revision must
+    /// come from `local_vision_context`; if a specified revision was replaced,
+    /// no frame is returned. Local tile loading belongs off the movement clock.
+    /// No route is installed or mutated; the existing step validator remains
+    /// the authority even when the advisory frame is clear.
+    pub fn sample_local_vision_for_route(
+        &self,
+        current: WorldPosition,
+        facing: f32,
+        route_revision: Option<u64>,
+    ) -> Option<LocalVisionFrame> {
+        let sampled_at = Instant::now();
+        let navigation = self.navigation.as_ref()?;
+        let points = local_vision_points(current, facing)?;
+        // Release the cursor lock before loading any geometry.
+        let route_positions = self.local_vision_route_positions(current, route_revision)?;
+        let probes: Vec<_> = points
+            .iter()
+            .map(|point| SurfaceProbe {
+                point: *point,
+                // Raw terrain cannot establish the floor of a bridge,
+                // basement, or multilevel interior. The navmesh sensor is
+                // advisory, and an unsupported origin yields unknown.
+                raw_terrain_height: None,
+                route_height: nearby_route_height(*point, &route_positions),
+                previous: None,
+            })
+            .collect();
+        let surfaces = navigation.cached_surface_candidates(current.map, &probes);
+        LocalVisionFrame::from_observations(
+            current,
+            facing,
+            sampled_at,
+            &surfaces,
+            LOCAL_VISION_MAX_DROP_YARDS,
+        )
     }
 
     /// Accept an authored waypoint only when MMAP projects it onto a nearby
@@ -1293,6 +1408,144 @@ mod tests {
         controller.install_route(plan, origin);
         assert_eq!(controller.route_snapshot().unwrap()["revision"], 2);
         std::fs::remove_dir(maps_dir).unwrap();
+    }
+
+    #[test]
+    fn local_vision_context_uses_the_matching_cursor_without_mutation() {
+        let directory = std::env::temp_dir();
+        let controller = MovementController::new(TerrainSampler::new(directory).unwrap());
+        let current = WorldPosition {
+            map: 1,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let destination = Vec3::new(10., 0., 0.);
+        assert_eq!(
+            controller.local_vision_context(current, destination),
+            Some((0., None))
+        );
+        assert!(controller.sample_local_vision(current, 0.).is_none());
+        let path = vec![
+            current.point,
+            Vec3::new(0., 3., 0.),
+            Vec3::new(10., 3., 0.),
+            destination,
+        ];
+        let planned = planned_route(current.map, destination, path, vec![None; 4]).unwrap();
+        controller.install_route(planned, current.point);
+        let snapshot = controller.route_snapshot();
+        let heading = controller
+            .local_vision_context(current, destination)
+            .unwrap();
+        assert!((heading.0 - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        assert_eq!(heading.1, Some(1));
+        assert_eq!(controller.route_snapshot(), snapshot);
+        assert_eq!(
+            controller.local_vision_context(current, Vec3::new(20., 0., 0.)),
+            Some((0., None)),
+        );
+        controller.clear_route();
+        assert_eq!(
+            controller.local_vision_context(current, destination),
+            Some((0., None))
+        );
+        assert_eq!(
+            controller.local_vision_context(current, current.point),
+            None
+        );
+    }
+
+    #[test]
+    fn local_vision_floor_reference_requires_the_requested_route_revision() {
+        let directory = std::env::temp_dir();
+        let controller = MovementController::new(TerrainSampler::new(directory).unwrap());
+        let current = WorldPosition {
+            map: 1,
+            point: Vec3::new(0., 0., 5.),
+            orientation: 0.,
+        };
+        let old_destination = Vec3::new(10., 0., 10.);
+        let old_route = planned_route(
+            1,
+            old_destination,
+            vec![current.point, old_destination],
+            vec![None; 2],
+        )
+        .unwrap();
+        controller.install_route(old_route, current.point);
+        let old_revision = controller
+            .local_vision_context(current, old_destination)
+            .unwrap()
+            .1;
+        assert!(old_revision.is_some());
+        assert_eq!(
+            controller.local_vision_route_positions(current, old_revision),
+            Some(vec![[0., 0., 5.], [10., 0., 10.]])
+        );
+
+        // Old cursor is close enough spatially, but its floor reference
+        // belongs to a different destination and must not bias this fan.
+        let other_destination = Vec3::new(0., 15., 5.);
+        let (_, no_route_revision) = controller
+            .local_vision_context(current, other_destination)
+            .unwrap();
+        assert_eq!(no_route_revision, None);
+        assert_eq!(
+            controller.local_vision_route_positions(current, no_route_revision),
+            Some(vec![[0., 0., 5.]])
+        );
+
+        let other_route = planned_route(
+            1,
+            other_destination,
+            vec![current.point, other_destination],
+            vec![None; 2],
+        )
+        .unwrap();
+        controller.install_route(other_route, current.point);
+        assert_eq!(
+            controller.local_vision_route_positions(current, old_revision),
+            None
+        );
+        let new_revision = controller
+            .local_vision_context(current, other_destination)
+            .unwrap()
+            .1;
+        assert_ne!(new_revision, old_revision);
+        assert_eq!(
+            controller.local_vision_route_positions(current, new_revision),
+            Some(vec![[0., 0., 5.], [0., 15., 5.]])
+        );
+        controller.clear_route();
+        assert_eq!(
+            controller.local_vision_route_positions(current, new_revision),
+            None
+        );
+    }
+
+    #[test]
+    fn local_vision_with_missing_tiles_stays_unknown() {
+        let directory = std::env::temp_dir();
+        let controller = MovementController::new_with_mmaps(
+            TerrainSampler::new(&directory).unwrap(),
+            &directory,
+        )
+        .unwrap();
+        let current = WorldPosition {
+            map: 9999,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let frame = controller.sample_local_vision(current, 0.).unwrap();
+        assert!(
+            frame
+                .cells
+                .iter()
+                .flatten()
+                .all(|cell| *cell == crate::detour::VisionCell::Unknown)
+        );
+        assert!(!frame.verified_center_blocked());
+        assert!(frame.preferred_opening().is_none());
     }
 
     #[test]

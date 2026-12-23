@@ -1,0 +1,648 @@
+//! Bounded, advisory local-geometry history for ordinary grounded travel.
+//! The sensor never owns movement, searches for routes, or authorizes a step.
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use tokio::task::JoinHandle;
+use wow_domain::{
+    EntityId, MissionRevision, MovementEpoch, MovementId, OwnershipGeneration, PermissionRevision,
+    ValidityStamp, WorkerGeneration, WorldPosition,
+};
+use wow_navigation::{
+    MovementController,
+    detour::{
+        LocalVisionFrame, VISION_MAX_AGE as MAX_AGE, VISION_MAX_FACING_DELTA as MAX_FACING_DELTA,
+        VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
+    },
+};
+
+const HISTORY_CAPACITY: usize = 10;
+const REPLAN_COOLDOWN: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VisionOwner {
+    movement: MovementId,
+    epoch: MovementEpoch,
+    ownership: OwnershipGeneration,
+    mission: MissionRevision,
+    permission: PermissionRevision,
+    worker: WorkerGeneration,
+    mover: EntityId,
+    route_revision: Option<u64>,
+}
+
+impl VisionOwner {
+    /// State revision is deliberately excluded: unrelated world observations
+    /// must not invalidate local frames, but all movement/authority fences do.
+    pub(super) fn new(
+        movement: MovementId,
+        mover: EntityId,
+        stamp: ValidityStamp,
+        route_revision: Option<u64>,
+    ) -> Self {
+        Self {
+            movement,
+            epoch: stamp.movement,
+            ownership: stamp.ownership,
+            mission: stamp.mission,
+            permission: stamp.permission,
+            worker: stamp.worker,
+            mover,
+            route_revision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VisionContext {
+    pub(super) owner: VisionOwner,
+    pub(super) origin: WorldPosition,
+    /// Travel heading, using the installed route's current waypoint if known.
+    pub(super) facing: f32,
+    /// Time of the latest authoritative observation of the active mover.
+    pub(super) position_observed_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisionRouteState {
+    Planning,
+    Progressing,
+    Stalled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VisionRequest {
+    sequence: u64,
+    context: VisionContext,
+    requested_at: Instant,
+}
+
+struct VisionRecord {
+    request: VisionRequest,
+    /// An unsuccessful scan is still a frame in the history: unknown cannot
+    /// bridge two verified blocked samples.
+    frame: Option<LocalVisionFrame>,
+}
+
+struct VisionJob {
+    request: VisionRequest,
+    task: JoinHandle<Option<LocalVisionFrame>>,
+}
+
+pub(super) struct LocalVisionHistory {
+    context: Option<VisionContext>,
+    frames: VecDeque<VisionRecord>,
+    next_sequence: u64,
+    last_requested_at: Option<Instant>,
+    pending: Option<VisionRequest>,
+    job: Option<VisionJob>,
+    last_replan_at: Option<Instant>,
+}
+
+impl Default for LocalVisionHistory {
+    fn default() -> Self {
+        Self {
+            context: None,
+            frames: VecDeque::with_capacity(HISTORY_CAPACITY),
+            next_sequence: 1,
+            last_requested_at: None,
+            pending: None,
+            job: None,
+            last_replan_at: None,
+        }
+    }
+}
+
+impl LocalVisionHistory {
+    /// Invalidate evidence and request tokens, but retain the outstanding job
+    /// until drained and retain the rate limits across route/ownership changes.
+    /// A running blocking task cannot be reliably interrupted by abort().
+    pub(super) fn clear(&mut self) {
+        self.context = None;
+        self.frames.clear();
+        self.pending = None;
+    }
+
+    /// Poll at the existing movement cadence. At most one cache-local sensor
+    /// job per lane can be in flight; never wait for an unfinished blocking
+    /// scan in the movement scheduler.
+    pub(super) async fn update(&mut self, controller: &MovementController, context: VisionContext) {
+        self.refresh_context(context, Instant::now());
+        if self.job.as_ref().is_some_and(|job| job.task.is_finished()) {
+            let job = self.job.take().expect("completed vision job");
+            let frame = job.task.await.ok().flatten();
+            self.record(job.request, context, Instant::now(), frame);
+        }
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(request) = self.begin_sample(context, Instant::now()) {
+            let controller = controller.clone();
+            let origin = request.context.origin;
+            let facing = request.context.facing;
+            let route_revision = request.context.owner.route_revision;
+            self.job = Some(VisionJob {
+                request,
+                task: tokio::task::spawn_blocking(move || {
+                    controller.sample_local_vision_for_route(origin, facing, route_revision)
+                }),
+            });
+        }
+    }
+
+    fn refresh_context(&mut self, context: VisionContext, now: Instant) -> bool {
+        if !context_valid(context, now) {
+            self.clear();
+            return false;
+        }
+        if self
+            .context
+            .is_none_or(|previous| !same_context(previous, context))
+        {
+            self.clear();
+            self.context = Some(context);
+        }
+        true
+    }
+
+    fn begin_sample(&mut self, context: VisionContext, now: Instant) -> Option<VisionRequest> {
+        if !self.refresh_context(context, now)
+            || self.pending.is_some()
+            || self.last_requested_at.is_some_and(|previous| {
+                now.checked_duration_since(previous)
+                    .is_none_or(|age| age < SAMPLE_INTERVAL)
+            })
+        {
+            return None;
+        }
+        let request = VisionRequest {
+            sequence: self.next_sequence,
+            context,
+            requested_at: now,
+        };
+        self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
+        self.last_requested_at = Some(now);
+        self.pending = Some(request);
+        Some(request)
+    }
+
+    fn record(
+        &mut self,
+        request: VisionRequest,
+        current: VisionContext,
+        now: Instant,
+        frame: Option<LocalVisionFrame>,
+    ) -> bool {
+        if self
+            .pending
+            .is_none_or(|expected| expected.sequence != request.sequence)
+        {
+            return false;
+        }
+        self.pending = None;
+        if !self.refresh_context(current, now)
+            || !same_context(request.context, current)
+            || current.position_observed_at < request.context.position_observed_at
+            || !within_age(request.requested_at, now)
+        {
+            self.frames.clear();
+            return false;
+        }
+        // Include time queued for a blocking thread, not just scan time. A
+        // failed, stale or mismatched result is a gap rather than a blockage.
+        let frame = frame.filter(|frame| {
+            frame.sampled_at >= request.requested_at
+                && within_age(frame.sampled_at, now)
+                && within_age(request.context.position_observed_at, frame.sampled_at)
+                && frame.origin == request.context.origin
+                && facing_matches(frame.facing, request.context.facing)
+                && frame.is_fresh(now, current.origin, current.facing)
+        });
+        if self.frames.len() == HISTORY_CAPACITY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(VisionRecord { request, frame });
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_test_frame(
+        &mut self,
+        context: VisionContext,
+        requested_at: Instant,
+        now: Instant,
+        frame: Option<LocalVisionFrame>,
+    ) -> bool {
+        self.begin_sample(context, requested_at)
+            .is_some_and(|request| self.record(request, context, now, frame))
+    }
+
+    pub(super) fn latest(&self) -> Option<&LocalVisionFrame> {
+        self.frames.back()?.frame.as_ref()
+    }
+
+    /// Consume a bounded suggestion to ask the existing route planner for a
+    /// new safe path. Only a caller-confirmed failed or stalled route may act
+    /// on this advisory evidence. A progressing or pending route always wins.
+    pub(super) fn should_replan(
+        &mut self,
+        current: VisionContext,
+        now: Instant,
+        route_state: VisionRouteState,
+        last_progress_at: Instant,
+    ) -> bool {
+        if !self.refresh_context(current, now)
+            || !matches!(
+                route_state,
+                VisionRouteState::Stalled | VisionRouteState::Failed
+            )
+            || last_progress_at > now
+            || self.last_replan_at.is_some_and(|previous| {
+                now.checked_duration_since(previous)
+                    .is_none_or(|age| age < REPLAN_COOLDOWN)
+            })
+        {
+            return false;
+        }
+        let mut records = self.frames.iter().rev();
+        let (Some(newer), Some(older)) = (records.next(), records.next()) else {
+            return false;
+        };
+        let Some((older_frame, newer_frame)) = older.frame.as_ref().zip(newer.frame.as_ref())
+        else {
+            return false;
+        };
+        let verified = |record: &VisionRecord, frame: &LocalVisionFrame| {
+            record.request.requested_at >= last_progress_at
+                && within_age(record.request.requested_at, now)
+                && same_context(record.request.context, current)
+                && current.position_observed_at >= record.request.context.position_observed_at
+                && frame.is_fresh(now, current.origin, current.facing)
+                && !frame.drop_ahead
+                && frame.verified_center_blocked()
+        };
+        if newer.request.sequence == older.request.sequence
+            || newer
+                .request
+                .requested_at
+                .checked_duration_since(older.request.requested_at)
+                .is_none_or(|age| age < SAMPLE_INTERVAL)
+            || !same_context(newer.request.context, older.request.context)
+            || !verified(older, older_frame)
+            || !verified(newer, newer_frame)
+            || older_frame.sampled_at >= newer_frame.sampled_at
+        {
+            return false;
+        }
+        self.last_replan_at = Some(now);
+        true
+    }
+}
+
+fn within_age(then: Instant, now: Instant) -> bool {
+    now.checked_duration_since(then)
+        .is_some_and(|age| age <= MAX_AGE)
+}
+
+fn context_valid(context: VisionContext, now: Instant) -> bool {
+    context.owner.mover != EntityId(0)
+        && context.origin.point.is_finite()
+        && context.facing.is_finite()
+        && within_age(context.position_observed_at, now)
+}
+
+fn facing_matches(left: f32, right: f32) -> bool {
+    let delta = (left - right + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    delta.is_finite() && delta.abs() <= MAX_FACING_DELTA
+}
+
+fn same_context(left: VisionContext, right: VisionContext) -> bool {
+    left.owner == right.owner
+        && left.origin.map == right.origin.map
+        && left.origin.point.distance(right.origin.point) <= MAX_CONTEXT_DISTANCE
+        && facing_matches(left.facing, right.facing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wow_domain::Vec3;
+    use wow_navigation::detour::{VISION_COLUMNS, VISION_ROWS, VisionCell};
+
+    fn context(now: Instant) -> VisionContext {
+        VisionContext {
+            owner: VisionOwner::new(
+                MovementId(4),
+                EntityId(12),
+                ValidityStamp::default(),
+                Some(1),
+            ),
+            origin: WorldPosition {
+                map: 1,
+                point: Vec3::default(),
+                orientation: 0.,
+            },
+            facing: 0.,
+            position_observed_at: now,
+        }
+    }
+
+    fn frame(request: VisionRequest, middle: VisionCell) -> LocalVisionFrame {
+        let mut cells = [[VisionCell::Clear; VISION_COLUMNS]; VISION_ROWS];
+        cells[0][VISION_COLUMNS / 2] = middle;
+        LocalVisionFrame {
+            origin: request.context.origin,
+            facing: request.context.facing,
+            sampled_at: request.requested_at,
+            cells,
+            ground_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
+            center_clearance_yards: if middle == VisionCell::Clear { 10. } else { 0. },
+            left_clearance_yards: 10.,
+            right_clearance_yards: 10.,
+            drop_ahead: middle == VisionCell::UnsafeDrop,
+        }
+    }
+
+    fn sample(
+        history: &mut LocalVisionHistory,
+        context: VisionContext,
+        now: Instant,
+        middle: Option<VisionCell>,
+    ) {
+        let request = history.begin_sample(context, now).expect("sample is due");
+        assert!(history.record(
+            request,
+            context,
+            now,
+            middle.map(|cell| frame(request, cell))
+        ));
+    }
+
+    #[test]
+    fn history_throttles_and_bounds_distinct_scans() {
+        let start = Instant::now();
+        let mut history = LocalVisionHistory::default();
+        let mut pose = context(start);
+        let request = history.begin_sample(pose, start).unwrap();
+        assert!(
+            history
+                .begin_sample(pose, start + SAMPLE_INTERVAL)
+                .is_none(),
+            "only one outstanding request"
+        );
+        assert!(history.record(
+            request,
+            pose,
+            start,
+            Some(frame(request, VisionCell::Blocked))
+        ));
+        assert!(
+            !history.record(
+                request,
+                pose,
+                start,
+                Some(frame(request, VisionCell::Blocked))
+            ),
+            "duplicate result rejected"
+        );
+        assert!(
+            history
+                .begin_sample(pose, start + SAMPLE_INTERVAL - Duration::from_millis(1))
+                .is_none()
+        );
+        for index in 1..=20 {
+            let now = start + SAMPLE_INTERVAL * index;
+            pose.position_observed_at = now;
+            sample(&mut history, pose, now, Some(VisionCell::Clear));
+        }
+        assert_eq!(history.frames.len(), HISTORY_CAPACITY);
+        assert_eq!(history.frames.front().unwrap().request.sequence, 12);
+        assert!(!history.latest().unwrap().verified_center_blocked());
+    }
+
+    #[test]
+    fn two_distinct_scans_at_same_fresh_pose_repair_only_stalled_or_failed_route() {
+        let start = Instant::now();
+        let mut history = LocalVisionHistory::default();
+        let pose = context(start);
+        sample(&mut history, pose, start, Some(VisionCell::Blocked));
+        assert!(!history.should_replan(pose, start, VisionRouteState::Failed, start));
+        let now = start + SAMPLE_INTERVAL;
+        sample(&mut history, pose, now, Some(VisionCell::Blocked));
+        for state in [VisionRouteState::Planning, VisionRouteState::Progressing] {
+            assert!(!history.should_replan(pose, now, state, start));
+        }
+        assert!(
+            !history.should_replan(
+                pose,
+                now,
+                VisionRouteState::Stalled,
+                start + Duration::from_millis(1)
+            ),
+            "actual progress after first scan invalidates the streak"
+        );
+        assert!(history.should_replan(pose, now, VisionRouteState::Failed, start));
+        assert!(
+            !history.should_replan(pose, now, VisionRouteState::Failed, start),
+            "one repair per cooldown"
+        );
+        assert!(history.latest().unwrap().verified_center_blocked());
+    }
+
+    #[test]
+    fn unverified_or_unsafe_rays_break_the_consecutive_blocked_streak() {
+        for middle in [
+            None,
+            Some(VisionCell::Unknown),
+            Some(VisionCell::Occluded),
+            Some(VisionCell::UnsafeDrop),
+            Some(VisionCell::Clear),
+        ] {
+            let start = Instant::now();
+            let mut history = LocalVisionHistory::default();
+            let pose = context(start);
+            sample(&mut history, pose, start, Some(VisionCell::Blocked));
+            sample(&mut history, pose, start + SAMPLE_INTERVAL, middle);
+            let now = start + SAMPLE_INTERVAL * 2;
+            sample(&mut history, pose, now, Some(VisionCell::Blocked));
+            assert!(!history.should_replan(pose, now, VisionRouteState::Failed, start));
+        }
+    }
+
+    #[test]
+    fn ownership_route_map_and_spatial_changes_discard_old_requests() {
+        let start = Instant::now();
+        let original = context(start);
+        let variants = [
+            VisionContext {
+                owner: VisionOwner {
+                    movement: MovementId(5),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    ownership: OwnershipGeneration(1),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    permission: PermissionRevision(1),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    mission: MissionRevision(1),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    route_revision: Some(2),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    epoch: MovementEpoch(1),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                owner: VisionOwner {
+                    mover: EntityId(13),
+                    ..original.owner
+                },
+                ..original
+            },
+            VisionContext {
+                origin: WorldPosition {
+                    map: 2,
+                    ..original.origin
+                },
+                ..original
+            },
+            VisionContext {
+                origin: WorldPosition {
+                    point: Vec3::new(4., 0., 0.),
+                    ..original.origin
+                },
+                ..original
+            },
+            VisionContext {
+                facing: 1.0,
+                ..original
+            },
+        ];
+        for changed in variants {
+            let mut history = LocalVisionHistory::default();
+            sample(&mut history, original, start, Some(VisionCell::Blocked));
+            let request = history
+                .begin_sample(original, start + SAMPLE_INTERVAL)
+                .unwrap();
+            assert!(!history.record(
+                request,
+                changed,
+                start + SAMPLE_INTERVAL,
+                Some(frame(request, VisionCell::Blocked))
+            ));
+            assert!(history.latest().is_none());
+            assert!(!history.should_replan(
+                changed,
+                start + SAMPLE_INTERVAL,
+                VisionRouteState::Failed,
+                start
+            ));
+        }
+    }
+
+    #[test]
+    fn request_age_includes_queue_time_and_requires_fresh_position_evidence() {
+        let start = Instant::now();
+        let mut history = LocalVisionHistory::default();
+        let pose = context(start);
+        let request = history.begin_sample(pose, start).unwrap();
+        let delayed_now = start + MAX_AGE + Duration::from_millis(1);
+        let delayed_pose = VisionContext {
+            position_observed_at: delayed_now,
+            ..pose
+        };
+        let mut delayed = frame(request, VisionCell::Blocked);
+        delayed.sampled_at = delayed_now;
+        assert!(!history.record(request, delayed_pose, delayed_now, Some(delayed)));
+        assert!(history.latest().is_none());
+        assert!(
+            history.begin_sample(pose, delayed_now).is_none(),
+            "no fresh pose"
+        );
+        let next = history.begin_sample(delayed_pose, delayed_now).unwrap();
+        assert!(history.record(next, delayed_pose, delayed_now, None));
+        assert!(!history.should_replan(delayed_pose, delayed_now, VisionRouteState::Failed, start));
+    }
+
+    #[test]
+    fn cooldown_survives_route_replacement_but_allows_new_fresh_evidence_later() {
+        let start = Instant::now();
+        let mut history = LocalVisionHistory::default();
+        let pose = context(start);
+        sample(&mut history, pose, start, Some(VisionCell::Blocked));
+        let repaired_at = start + SAMPLE_INTERVAL;
+        sample(&mut history, pose, repaired_at, Some(VisionCell::Blocked));
+        assert!(history.should_replan(pose, repaired_at, VisionRouteState::Stalled, start));
+        history.clear();
+        let route_changed = VisionContext {
+            owner: VisionOwner {
+                route_revision: Some(2),
+                ..pose.owner
+            },
+            ..pose
+        };
+        sample(
+            &mut history,
+            route_changed,
+            repaired_at + SAMPLE_INTERVAL,
+            Some(VisionCell::Blocked),
+        );
+        sample(
+            &mut history,
+            route_changed,
+            repaired_at + SAMPLE_INTERVAL * 2,
+            Some(VisionCell::Blocked),
+        );
+        assert!(!history.should_replan(
+            route_changed,
+            repaired_at + SAMPLE_INTERVAL * 2,
+            VisionRouteState::Stalled,
+            start
+        ));
+        let next = repaired_at + REPLAN_COOLDOWN;
+        let new_pose = VisionContext {
+            position_observed_at: next,
+            ..route_changed
+        };
+        sample(&mut history, new_pose, next, Some(VisionCell::Blocked));
+        sample(
+            &mut history,
+            new_pose,
+            next + SAMPLE_INTERVAL,
+            Some(VisionCell::Blocked),
+        );
+        assert!(history.should_replan(
+            new_pose,
+            next + SAMPLE_INTERVAL,
+            VisionRouteState::Stalled,
+            next
+        ));
+    }
+}

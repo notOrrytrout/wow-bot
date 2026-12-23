@@ -413,7 +413,7 @@ fn validate_command_with_battleground(
         {
             return Err(reject(
                 "unsafe_taxi_menu",
-                "requires an observed nearby flightmaster and attached client",
+                "requires an observed nearby flightmaster and supported taxi client",
                 true,
             ));
         }
@@ -521,6 +521,11 @@ fn validate_spatial_command(
     command: &GameplayCommand,
     battleground_pvp_authorized: bool,
 ) -> Result<(), ValidationOutcome> {
+    if snapshot.state.transport.attached == Some(true)
+        && matches!(command, GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } | GameplayCommand::StopMovement)
+    {
+        return Err(reject("transport_passenger", "ordinary ground movement is unavailable to an attached passenger", true));
+    }
     match command {
         GameplayCommand::MoveTo(point) if !point.is_finite() => {
             return Err(reject(
@@ -2126,6 +2131,16 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot::from_state(&in_world_state())
+    }
+
+    #[test]
+    fn transport_passenger_rejects_ordinary_motion_even_without_a_route() {
+        let mut state = in_world_state();
+        state.transport.attached = Some(true);
+        for command in [GameplayCommand::MoveTo(Vec3::new(1., 2., 3.)), GameplayCommand::FaceDirection { orientation: 1. }, GameplayCommand::StopMovement] {
+            assert!(matches!(validate_spatial_command(&Snapshot::from_state(&state), &command, false),
+                Err(ValidationOutcome::Rejected(ActionFailure { code, .. })) if code == "transport_passenger"));
+        }
     }
 
     #[test]

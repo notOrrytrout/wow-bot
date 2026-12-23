@@ -1,12 +1,13 @@
 use tentacli::plugins::wow::wotlk::realm::object::{
     Object, ObjectNameRegistry, ObjectTypeId,
-    types::movement::{MovementFlags, Point3D},
+    types::movement::{MovementFlags, ObjectUpdateFlags, Point3D},
     types::update_fields::{FieldValue, GameObjectField, UnitField},
 };
 use wow_domain::{EntityId, Vec3, WorldPosition};
 use wow_state::{
     ProtocolObservation,
     entities::{EntityKind, EntityState, FactionReaction},
+    transport::{TransportKind, TransportSource},
 };
 
 pub fn object_to_entity(
@@ -186,7 +187,34 @@ pub(crate) fn object_to_entity_for_player(
         faction_reaction,
         interactable,
         resource_node_ready,
+        transport_source: transport_source(object),
     }
+}
+
+/// Preserve stock game-object type, state and path-progress fields as raw
+/// observations. The timer is not a timestamp or evidence of a stopped deck.
+fn transport_source(object: &Object) -> Option<TransportSource> {
+    let game_object = object.as_game_object()?;
+    let kind = match game_object.game_object_type()? {
+        11 => TransportKind::Static,
+        15 => TransportKind::Mobile,
+        _ => return None,
+    };
+    let path_progress_ms = object.movement.as_ref().and_then(|movement| {
+        if movement
+            .object_update_flags
+            .contains(ObjectUpdateFlags::TRANSPORT)
+        {
+            movement.transport_timer
+        } else {
+            None
+        }
+    });
+    Some(TransportSource {
+        kind,
+        game_object_state: game_object.state(),
+        path_progress_ms,
+    })
 }
 
 fn current_world_position(object: &Object, map_id: u32) -> Option<WorldPosition> {
@@ -480,6 +508,49 @@ mod tests {
             !observed_group_enemy(&snapshot, neutral),
             "neutral fallback never authorizes a group pull"
         );
+    }
+
+    #[test]
+    fn transport_source_requires_declared_type_and_does_not_infer_progress() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::{
+            movement::{Movement, ObjectUpdateFlags},
+            update_fields::GameObjectField,
+        };
+        use wow_state::transport::{TransportKind, TransportSource};
+
+        let mut transport = object(ObjectTypeId::GameObject, None);
+        transport.movement = Some(Movement {
+            object_update_flags: ObjectUpdateFlags::TRANSPORT,
+            transport_timer: Some(5),
+            ..Default::default()
+        });
+        // A timer alone does not classify a generic object as a transport.
+        assert_eq!(object_to_entity(&transport, None, 0).transport_source, None);
+        for (go_type, kind) in [(11, TransportKind::Static), (15, TransportKind::Mobile)] {
+            transport
+                .game_object_fields
+                .insert(GameObjectField::Bytes1, FieldValue::Bytes(go_type << 8 | 1));
+            assert_eq!(
+                object_to_entity(&transport, None, 0).transport_source,
+                Some(TransportSource {
+                    kind,
+                    game_object_state: Some(1),
+                    path_progress_ms: Some(5),
+                }),
+            );
+        }
+        transport.movement.as_mut().unwrap().object_update_flags = ObjectUpdateFlags::HAS_POSITION;
+        assert_eq!(
+            object_to_entity(&transport, None, 0)
+                .transport_source
+                .unwrap()
+                .path_progress_ms,
+            None,
+        );
+        transport
+            .game_object_fields
+            .insert(GameObjectField::Bytes1, FieldValue::Bytes(3 << 8 | 1));
+        assert_eq!(object_to_entity(&transport, None, 0).transport_source, None);
     }
 
     #[test]

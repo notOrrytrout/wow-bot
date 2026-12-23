@@ -15,7 +15,11 @@ pub enum TransportPhase {
 pub enum TransportAction {
     MoveToBoardingPoint,
     WaitForBoarding,
+    /// Take a caller-verified local step onto a stopped platform.
+    BoardTransport,
     WaitForRide,
+    /// Take a caller-verified local step off a stopped platform.
+    DisembarkTransport,
     MoveToExitPoint,
     Complete,
     Blocked,
@@ -54,13 +58,54 @@ pub struct TransportStep {
     pub action: TransportAction,
 }
 
-/// Advance one bounded step using only authoritative passenger attachment and
-/// caller-supplied, grounded waypoints. This helper never creates a waypoint.
+/// A local transfer already verified against the selected platform and the
+/// normal movement controller. The platform point is the observed contact
+/// point at the stop, not a guessed world position or unverified route node.
+/// Callers may supply this only for a stable, stopped platform with a safe,
+/// authorized movement step between it and the authored ground stop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerifiedTransportTransfer {
+    pub transport: EntityId,
+    pub platform_position: WorldPosition,
+    pub next_step: WorldPosition,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransportEvidence {
+    /// A new relevant server observation, not a repeated scheduler tick.
+    pub fresh_observation: bool,
+    /// Freshly verified boarding step; absent while position, safety or
+    /// movement capability is unknown.
+    pub boarding: Option<VerifiedTransportTransfer>,
+    /// Freshly verified disembark step; requires a supported passenger step.
+    pub exit: Option<VerifiedTransportTransfer>,
+}
+
+/// Conservative compatibility entry point: no transfer capability or new
+/// observation is assumed. The caller separately enforces a wall-time bound.
 pub fn advance_transport(
+    traversal: TransportTraversal,
+    progress: TransportProgress,
+    current: Option<WorldPosition>,
+    observed: &TransportState,
+) -> TransportStep {
+    advance_transport_with_evidence(
+        traversal,
+        progress,
+        current,
+        observed,
+        TransportEvidence::default(),
+    )
+}
+
+/// Advance one bounded step using authoritative attachment and caller-verified
+/// stop evidence. This never fabricates attachment, a waypoint or arrival.
+pub fn advance_transport_with_evidence(
     traversal: TransportTraversal,
     mut progress: TransportProgress,
     current: Option<WorldPosition>,
     observed: &TransportState,
+    evidence: TransportEvidence,
 ) -> TransportStep {
     if progress.phase == TransportPhase::Complete {
         return step(progress, TransportAction::Complete);
@@ -72,7 +117,9 @@ pub fn advance_transport(
         progress.phase = TransportPhase::Blocked;
         return step(progress, TransportAction::Blocked);
     }
-    progress.observations = progress.observations.saturating_add(1);
+    if evidence.fresh_observation {
+        progress.observations = progress.observations.saturating_add(1);
+    }
 
     // Never plan ground steps from a passenger attached to another platform.
     // A matching authoritative attachment can resume an interrupted traversal
@@ -88,7 +135,18 @@ pub fn advance_transport(
         }
         if observed.has_authoritative_attachment(traversal.transport) {
             progress.phase = TransportPhase::Riding;
-            return step(progress, TransportAction::WaitForRide);
+            // Do not claim detachment or advance the phase just because a step
+            // was issued. Only a subsequent server observation can establish
+            // that the passenger is no longer attached.
+            let action = if evidence.fresh_observation
+                && evidence.exit.is_some_and(|transfer| {
+                    valid_local_transfer(traversal, current, traversal.exit_point, transfer)
+                }) {
+                TransportAction::DisembarkTransport
+            } else {
+                TransportAction::WaitForRide
+            };
+            return step(progress, action);
         }
         return step(
             progress,
@@ -126,35 +184,33 @@ pub fn advance_transport(
             }
             if near(current, traversal.boarding_point, traversal.proximity) {
                 progress.phase = TransportPhase::AwaitBoarding;
-                step(progress, TransportAction::WaitForBoarding)
+                // Unknown attachment is not the same as confirmed grounded.
+                // A verified step may be retried only on fresh evidence.
+                let action = if observed.attached == Some(false)
+                    && evidence.fresh_observation
+                    && evidence.boarding.is_some_and(|transfer| {
+                        valid_local_transfer(traversal, current, traversal.boarding_point, transfer)
+                    }) {
+                    TransportAction::BoardTransport
+                } else {
+                    TransportAction::WaitForBoarding
+                };
+                step(progress, action)
             } else {
                 progress.phase = TransportPhase::ApproachBoardingPoint;
                 step(progress, TransportAction::MoveToBoardingPoint)
             }
         }
-        TransportPhase::Riding => {
-            if observed.attached == Some(false) {
-                if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta)
-                {
-                    progress.phase = TransportPhase::Blocked;
-                    return step(progress, TransportAction::Blocked);
-                }
-                if near(current, traversal.exit_point, traversal.proximity) {
-                    progress.phase = TransportPhase::Complete;
-                    step(progress, TransportAction::Complete)
-                } else {
-                    progress.phase = TransportPhase::Exit;
-                    step(progress, TransportAction::MoveToExitPoint)
-                }
-            } else {
-                step(progress, TransportAction::WaitForRide)
-            }
-        }
-        TransportPhase::Exit => {
+        TransportPhase::Riding | TransportPhase::Exit => {
             if observed.attached != Some(false) {
                 return step(progress, TransportAction::WaitForRide);
             }
-            if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta) {
+            // A detach on another part of the map (teleport, wrong stop, or
+            // swimming) is not arrival at this leg's authored terminal.
+            const EXIT_LOCAL_HORIZON: f32 = 25.0;
+            if !safe_local_waypoint(current, traversal.exit_point, traversal.max_vertical_delta)
+                || !near(current, traversal.exit_point, EXIT_LOCAL_HORIZON)
+            {
                 progress.phase = TransportPhase::Blocked;
                 return step(progress, TransportAction::Blocked);
             }
@@ -162,12 +218,35 @@ pub fn advance_transport(
                 progress.phase = TransportPhase::Complete;
                 step(progress, TransportAction::Complete)
             } else {
+                progress.phase = TransportPhase::Exit;
                 step(progress, TransportAction::MoveToExitPoint)
             }
         }
         TransportPhase::Complete => step(progress, TransportAction::Complete),
         TransportPhase::Blocked => step(progress, TransportAction::Blocked),
     }
+}
+
+/// Verify the evidence is for this exact leg and a short local maneuver. The
+/// geometry check is additional to, not a replacement for, the caller's
+/// grounded path and stopped-platform checks.
+fn valid_local_transfer(
+    traversal: TransportTraversal,
+    current: Option<WorldPosition>,
+    stop: WorldPosition,
+    transfer: VerifiedTransportTransfer,
+) -> bool {
+    let radius = traversal.proximity;
+    let vertical = traversal.max_vertical_delta;
+    traversal.transport != EntityId(0)
+        && transfer.transport == traversal.transport
+        && safe_local_waypoint(current, stop, vertical)
+        && safe_local_waypoint(Some(transfer.platform_position), stop, vertical)
+        && safe_local_waypoint(current, transfer.next_step, vertical)
+        && near(current, stop, radius)
+        && near(Some(transfer.platform_position), stop, radius)
+        && near(current, transfer.next_step, radius)
+        && near(Some(transfer.next_step), stop, radius)
 }
 
 fn same_map_position(
@@ -192,7 +271,7 @@ fn safe_local_waypoint(
 }
 
 fn near(current: Option<WorldPosition>, waypoint: WorldPosition, radius: f32) -> bool {
-    current.is_some_and(|position| {
+    same_map_position(current, waypoint).is_some_and(|position| {
         radius.is_finite() && radius >= 0.0 && position.point.distance(waypoint.point) <= radius
     })
 }
@@ -223,6 +302,20 @@ mod tests {
             max_vertical_delta: 2.0,
             max_observations,
         }
+    }
+
+    #[test]
+    fn detach_far_from_authored_stop_does_not_route_back_to_the_dock() {
+        let progress = TransportProgress {
+            phase: TransportPhase::Riding,
+            observations: 1,
+        };
+        let observed = TransportState {
+            attached: Some(false),
+            ..Default::default()
+        };
+        let step = advance_transport(traversal(8), progress, Some(pos(100.0, 0.0)), &observed);
+        assert_eq!(step.action, TransportAction::Blocked);
     }
 
     #[test]
@@ -328,7 +421,7 @@ mod tests {
             transport: Some(EntityId(7)),
             ..Default::default()
         };
-        let waiting = advance_transport(
+        let waiting = advance_transport_with_evidence(
             spec,
             TransportProgress {
                 phase: TransportPhase::AwaitBoarding,
@@ -336,6 +429,10 @@ mod tests {
             },
             Some(pos(0.0, 0.0)),
             &no_relative_pose,
+            TransportEvidence {
+                fresh_observation: true,
+                ..Default::default()
+            },
         );
         assert_eq!(waiting.action, TransportAction::WaitForBoarding);
         spec.max_observations = 1;
@@ -410,14 +507,252 @@ mod tests {
         assert_eq!(resume.progress.phase, TransportPhase::Riding);
     }
 
+    fn grounded() -> TransportState {
+        TransportState {
+            attached: Some(false),
+            ..Default::default()
+        }
+    }
+
+    fn passenger(id: EntityId) -> TransportState {
+        TransportState {
+            attached: Some(true),
+            transport: Some(id),
+            relative_position: Some(Vec3::default()),
+            relative_orientation: Some(0.),
+            transport_time: Some(1),
+        }
+    }
+
+    fn verified_transfer(id: EntityId, stop: WorldPosition) -> VerifiedTransportTransfer {
+        VerifiedTransportTransfer {
+            transport: id,
+            platform_position: stop,
+            next_step: stop,
+        }
+    }
+
+    #[test]
+    fn repeated_scheduler_ticks_do_not_exhaust_observation_budget() {
+        let spec = traversal(1);
+        let state = grounded();
+        let mut progress = TransportProgress::default();
+        for _ in 0..3000 {
+            let result = advance_transport(spec, progress, Some(spec.boarding_point), &state);
+            assert_eq!(result.action, TransportAction::WaitForBoarding);
+            progress = result.progress;
+        }
+        assert_eq!(progress.observations, 0);
+        let first_observation = advance_transport_with_evidence(
+            spec,
+            progress,
+            Some(spec.boarding_point),
+            &state,
+            TransportEvidence {
+                fresh_observation: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(first_observation.action, TransportAction::WaitForBoarding);
+        assert_eq!(first_observation.progress.observations, 1);
+    }
+
+    #[test]
+    fn verifies_both_transfer_steps_without_predicting_attachment_or_arrival() {
+        let spec = traversal(8);
+        let mut board = verified_transfer(spec.transport, spec.boarding_point);
+        board.platform_position = pos(0.75, 0.0);
+        board.next_step = board.platform_position;
+        let mut exit = verified_transfer(spec.transport, spec.exit_point);
+        exit.platform_position = pos(9.5, 0.0);
+        let evidence = TransportEvidence {
+            fresh_observation: true,
+            boarding: Some(board),
+            exit: Some(exit),
+        };
+        let first = advance_transport_with_evidence(
+            spec,
+            TransportProgress::default(),
+            Some(spec.boarding_point),
+            &grounded(),
+            evidence,
+        );
+        assert_eq!(first.action, TransportAction::BoardTransport);
+        assert_eq!(first.progress.phase, TransportPhase::AwaitBoarding);
+        let no_new_observation = TransportEvidence {
+            fresh_observation: false,
+            ..evidence
+        };
+        let waiting = advance_transport_with_evidence(
+            spec,
+            first.progress,
+            Some(board.next_step),
+            &grounded(),
+            no_new_observation,
+        );
+        assert_eq!(waiting.action, TransportAction::WaitForBoarding);
+        let on_board = passenger(spec.transport);
+        let riding = advance_transport_with_evidence(
+            spec,
+            waiting.progress,
+            Some(board.next_step),
+            &on_board,
+            evidence,
+        );
+        assert_eq!(riding.action, TransportAction::WaitForRide);
+        assert_eq!(riding.progress.phase, TransportPhase::Riding);
+        let disembark = advance_transport_with_evidence(
+            spec,
+            riding.progress,
+            Some(exit.platform_position),
+            &on_board,
+            evidence,
+        );
+        assert_eq!(disembark.action, TransportAction::DisembarkTransport);
+        assert_eq!(disembark.progress.phase, TransportPhase::Riding);
+        let still_attached = advance_transport_with_evidence(
+            spec,
+            disembark.progress,
+            Some(exit.next_step),
+            &on_board,
+            no_new_observation,
+        );
+        assert_eq!(still_attached.action, TransportAction::WaitForRide);
+        let detached = advance_transport_with_evidence(
+            spec,
+            still_attached.progress,
+            Some(exit.next_step),
+            &grounded(),
+            evidence,
+        );
+        assert_eq!(detached.action, TransportAction::Complete);
+    }
+
+    #[test]
+    fn transfer_rejects_wrong_platform_floor_map_and_unsafe_steps() {
+        let spec = traversal(8);
+        let valid = verified_transfer(spec.transport, spec.boarding_point);
+        let wrong_map = WorldPosition {
+            map: 2,
+            ..spec.boarding_point
+        };
+        let invalid = [
+            VerifiedTransportTransfer {
+                transport: EntityId(8),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                transport: EntityId(0),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                platform_position: pos(0., 20.),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                platform_position: pos(5., 0.),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                platform_position: wrong_map,
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                next_step: pos(4., 0.),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                next_step: pos(f32::NAN, 0.),
+                ..valid
+            },
+            VerifiedTransportTransfer {
+                next_step: wrong_map,
+                ..valid
+            },
+        ];
+        for boarding in invalid {
+            let result = advance_transport_with_evidence(
+                spec,
+                TransportProgress::default(),
+                Some(spec.boarding_point),
+                &grounded(),
+                TransportEvidence {
+                    fresh_observation: true,
+                    boarding: Some(boarding),
+                    exit: None,
+                },
+            );
+            assert_eq!(result.action, TransportAction::WaitForBoarding);
+        }
+        let unknown_attachment = advance_transport_with_evidence(
+            spec,
+            TransportProgress::default(),
+            Some(spec.boarding_point),
+            &TransportState::default(),
+            TransportEvidence {
+                fresh_observation: true,
+                boarding: Some(valid),
+                exit: None,
+            },
+        );
+        assert_eq!(unknown_attachment.action, TransportAction::WaitForBoarding);
+    }
+
+    #[test]
+    fn disembark_needs_correct_passenger_pose_and_stop() {
+        let mut spec = traversal(8);
+        spec.exit_point = pos(10., 20.);
+        let evidence = TransportEvidence {
+            fresh_observation: true,
+            exit: Some(verified_transfer(spec.transport, spec.exit_point)),
+            ..Default::default()
+        };
+        let progress = TransportProgress {
+            phase: TransportPhase::Riding,
+            observations: 0,
+        };
+        let wrong_floor = advance_transport_with_evidence(
+            spec,
+            progress,
+            Some(pos(10., 0.)),
+            &passenger(spec.transport),
+            evidence,
+        );
+        assert_eq!(wrong_floor.action, TransportAction::WaitForRide);
+        let missing_pose = TransportState {
+            relative_position: None,
+            ..passenger(spec.transport)
+        };
+        let unknown_pose = advance_transport_with_evidence(
+            spec,
+            progress,
+            Some(spec.exit_point),
+            &missing_pose,
+            evidence,
+        );
+        assert_eq!(unknown_pose.action, TransportAction::WaitForRide);
+        let foreign_passenger = advance_transport_with_evidence(
+            spec,
+            progress,
+            Some(spec.exit_point),
+            &passenger(EntityId(8)),
+            evidence,
+        );
+        assert_eq!(foreign_passenger.action, TransportAction::Blocked);
+    }
+
     #[test]
     fn bounds_observation_retries() {
         let spec = traversal(1);
-        let first = advance_transport(
+        let first = advance_transport_with_evidence(
             spec,
             TransportProgress::default(),
             Some(pos(3.0, 0.0)),
             &TransportState::default(),
+            TransportEvidence {
+                fresh_observation: true,
+                ..Default::default()
+            },
         );
         let second = advance_transport(
             spec,

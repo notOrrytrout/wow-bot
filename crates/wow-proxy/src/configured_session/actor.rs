@@ -875,6 +875,7 @@ impl ConfiguredSessionActor {
             movement_epoch: owner.movement_epoch,
             player_present: owner.player_present(),
             bot_allowed,
+            world_transfer_held: self.state.world_transfer_held,
         }
     }
 
@@ -1448,7 +1449,7 @@ mod tests {
         assert!(!queued.is_current(after, generation));
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
+            Ok(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed && owner.world_transfer_held
         ));
         actor.handle(action(2, after)).await;
         assert!(matches!(
@@ -1469,7 +1470,7 @@ mod tests {
         actor.handle(SessionMessage::WorldTransferReady).await;
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(ProxyToWorker::OwnershipChanged(owner)) if owner.bot_allowed
+            Ok(ProxyToWorker::OwnershipChanged(owner)) if owner.bot_allowed && !owner.world_transfer_held
         ));
         actor.handle(action(3, before)).await;
         assert!(

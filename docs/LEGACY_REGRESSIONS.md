@@ -45,7 +45,7 @@ Rows 1–9 correspond to the [existing survival list](SURVIVAL_GAPS.md). Its sou
 | 19 | Partial | Backward and lateral movement, `plugin/movement/local.rs:2376` | The proxy recognizes player strafe input. Bot MoveTo faces the destination and moves forward. Test retreat while facing the attacker. |
 | 20 | Verify | Falling and landing transitions, `plugin/movement/local.rs:2454` | Check a walk off a short ledge against server landing and floor observations. Terrain projection alone does not prove landing support. |
 | 21 | Partial | Elevator boarding, stability and recovery, `plugin/movement/local.rs:50–275` | General transport legs remain. Test waiting for an elevator, boarding, changing floors and resuming the original route. |
-| 22 | Verify | Local obstacle history and stuck detection, `vision.rs:115,218` and `plugin/movement/vision.rs:34` | Navigation geometry and progress diagnostics remain. Test repeated blocked approaches and whether the next decision uses earlier obstacle evidence. |
+| 22 | Verify | Local obstacle history and stuck detection, `vision.rs:115,218` and `plugin/movement/vision.rs:34` | Original audit: navigation geometry and progress diagnostics remained. Follow-up: [bounded local navigation vision](LOCAL_NAVIGATION_VISION.md) now feeds checked route recovery; geometry, ownership and movement regression tests cover this behavior. |
 
 ## Quests, professions and services
 

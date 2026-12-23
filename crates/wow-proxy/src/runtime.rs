@@ -1,5 +1,6 @@
 mod gameplay;
 mod headless_social;
+mod headless_taxi;
 mod headless_trade;
 mod packet;
 mod protocol_observations;
@@ -2844,7 +2845,7 @@ async fn configured_world(
                                 }
                                 tracing::info!(account=%account_name, ?guid, "authoritative world-entry observation received");
                                 let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
-                                let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: true })).await;
+                                let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: true, headless_completion: false })).await;
                                 let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
                                 let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
                                 transfer = AttendedTransfer::None;
@@ -3155,6 +3156,7 @@ async fn run_headless_world_session(
     let mut controlled_flags = 0_u32;
     let mut movement_clock = MovementClock::default();
     let mut headless_trade = headless_trade::HeadlessTrade::default();
+    let mut taxi = headless_taxi::HeadlessTaxi::default();
     let mut bot_loot: Option<BotLootLease> = None;
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let mut char_enum_requested = false;
@@ -3181,6 +3183,7 @@ async fn run_headless_world_session(
 
     loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
+        let taxi_deadline = taxi.deadline();
         let pong_deadline = pending_ping.map(|(_, sent)| sent + pong_timeout);
         let trade_deadline = headless_trade.deadline().filter(|_| {
             account.ownership_state.borrow().attended_control
@@ -3218,6 +3221,19 @@ async fn run_headless_world_session(
             _ = wait_optional_deadline(pong_deadline) => {
                 bail!("headless world keepalive timed out");
             }
+            _ = wait_optional_deadline(taxi_deadline) => {
+                let _guard = account.movement_gate.clone().lock_owned().await;
+                let owner = *account.ownership_state.borrow();
+                if !world_transfer_pending && controlled_mover.is_none()
+                    && let Some(completion) = taxi.service_deadline(tokio::time::Instant::now(), player_guid, owner, movement_world_generation, &mut movement_clock)
+                {
+                    shared.action_logs.packet(&account.config.account_name, "proxy", "C2S", completion.opcode, &completion.body).await;
+                    write_client_frame(&mut writer, &mut enc, &completion).await?;
+                    tracing::info!(account=%account.config.account_name, "headless taxi acknowledged the completed server-defined spline; waiting for authoritative landing");
+                } else if world_transfer_pending || controlled_mover.is_some() {
+                    taxi.suspend_completion();
+                }
+            }
             _ = wait_optional_deadline(loot_deadline) => {
                 write_due_bot_loot!(bot_loot, account, shared, movement_world_generation, &mut writer, &mut enc)?;
             }
@@ -3237,7 +3253,10 @@ async fn run_headless_world_session(
                             continue;
                         }
                         let mut command = dispatch.command().clone();
-                        if matches!(command, GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. }) { continue; }
+                        if taxi.blocks_commands() { continue; }
+                        if matches!(command, GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. })
+                            && (!taxi.can_dispatch(&dispatch, player_guid, canonical_position, owner, movement_world_generation) || controlled_mover.is_some() || bot_loot.is_some() || headless_trade.deadline().is_some())
+                        { continue; }
                         if world_transfer_pending {
                             tracing::debug!(account=%account.config.account_name, "discarded bot action during world transfer");
                             continue;
@@ -3327,6 +3346,7 @@ async fn run_headless_world_session(
                                     continue;
                                 }
                                 write_client_frame(&mut writer, &mut enc, &frame).await?;
+                                taxi.dispatched(&dispatch, player_guid, canonical_position, tokio::time::Instant::now());
                                 if let Some(lease) = loot_candidate {
                                     bot_loot = Some(lease);
                                 }
@@ -3402,6 +3422,7 @@ async fn run_headless_world_session(
                 let frame = server.context("headless upstream reader ended")??;
                 let opcode = u32::from(frame.opcode);
                 if matches!(opcode, 0x003E | 0x003F | 0x0236) {
+                    taxi = headless_taxi::HeadlessTaxi::default();
                     let hold_for_server = matches!(opcode, 0x003E | 0x003F);
                     if hold_for_server {
                         world_transfer_pending = true;
@@ -3522,6 +3543,7 @@ async fn run_headless_world_session(
                     && let Some((mover, flags, point, orientation)) = parse_server_near_teleport(&frame.body)
                     && (player_guid == Some(mover) || controlled_mover == Some(mover))
                 {
+                    taxi.suspend_completion();
                     let holding_near_transfer = player_guid == Some(mover)
                         && canonical_position.is_some()
                         && !world_transfer_pending;
@@ -3674,6 +3696,7 @@ async fn run_headless_world_session(
                                 *entered_world = true;
                             }
                             let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
+                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: false, headless_completion: true })).await;
                             let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
                             let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
                             world_transfer_pending = false;
@@ -3688,9 +3711,21 @@ async fn run_headless_world_session(
                                 tracing::info!(account=%account.config.account_name, ?guid, automation, "headless configured character entered world authoritatively");
                             }
                         }
+                if let Some(observation) = protocol_observations::taxi_observations(opcode, &frame.body) {
+                    taxi.observe(&observation, tokio::time::Instant::now());
+                }
+                if !world_transfer_pending && controlled_mover.is_none() {
+                    taxi.observe_spline(opcode, &frame.body, player_guid, tokio::time::Instant::now());
+                }
                 forward_protocol_observations(&account, player_guid, &account.config.account_name, opcode, &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => for mut observation in observations {
+                        if let ProtocolObservation::EntityUpsert { entity } = &observation
+                            && Some(entity.id) == player_guid
+                            && let Some(flags) = entity.unit_flags
+                        {
+                            taxi.observe_flags(flags, tokio::time::Instant::now());
+                        }
                         // Server object updates use server uptime. Progress checks
                         // compare samples on the headless client's monotonic clock.
                         if let ProtocolObservation::PlayerPosition { position, flags, client_time, .. } = &mut observation {
@@ -3716,6 +3751,17 @@ async fn run_headless_world_session(
                     },
                     Err(error) => tracing::warn!(account=%account.config.account_name, opcode, %error, "headless Tentacli observation failed"),
                 }
+                // A server stop spline is actual positional evidence, not the
+                // estimated flight endpoint or a queued completion request.
+                if !world_transfer_pending && controlled_mover.is_none()
+                    && let Some(position) = taxi.confirmed_terminal(canonical_position, canonical_flags)
+                {
+                    canonical_position = Some(position);
+                    let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition {
+                        position, moving: false, flags: canonical_flags, client_time: movement_clock.current_timestamp(),
+                    })).await;
+                }
+                taxi.release_if_grounded(canonical_position, canonical_flags, controlled_mover.is_none());
             }
         }
     }

@@ -2,7 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
-use wow_domain::WorldPosition;
+use wow_domain::{WorldPosition, distance::Yards};
+
+const FLOOR_TOLERANCE: f32 = 3.;
+const LOCAL_BOARDING_HORIZON: f32 = 25.;
+const LOCAL_EXIT_HORIZON: f32 = 100.;
+const MIN_RIDE_SAVINGS: f32 = 25.;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,29 +207,71 @@ impl ValidatedTransportRoutes {
         })
     }
 
-    /// Identify a unique authored destination floor for a passenger already
-    /// attached to this transport. Never infer a platform or boarding action.
+    /// Select a local, authored same-map leg before boarding. A vertical
+    /// transfer must link the player's floor to the goal floor; a horizontal
+    /// trip must have a substantial walking-distance benefit. Both must start
+    /// near a grounded boarding point. Do not guess between ambiguous legs.
+    pub fn same_map_leg(
+        &self,
+        start: WorldPosition,
+        destination: WorldPosition,
+    ) -> Option<(u32, &AuthoredTransportLeg)> {
+        if start.map != destination.map {
+            return None;
+        }
+        let direct = ground_distance(start, destination)?;
+        let mut candidates =
+            self.legs_for_maps(start.map, destination.map)
+                .filter_map(|(entry, leg)| {
+                    let approach = ground_distance(start, leg.boarding)?;
+                    let finish = ground_distance(leg.exit, destination)?;
+                    let walking = approach + finish;
+                    let local = same_floor(start, leg.boarding)
+                        && same_floor(destination, leg.exit)
+                        && approach <= LOCAL_BOARDING_HORIZON
+                        && finish <= LOCAL_EXIT_HORIZON;
+                    let useful = if is_vertical_transfer(leg) {
+                        !same_floor(start, destination)
+                    } else {
+                        direct - walking >= MIN_RIDE_SAVINGS && walking <= direct * 0.75
+                    };
+                    (local && useful).then_some((entry, leg))
+                });
+        let selected = candidates.next()?;
+        candidates.next().is_none().then_some(selected)
+    }
+
+    /// Identify the unique destination on the observed passenger's transport.
+    /// A cross-map arrival can have a final goal far beyond the dock, while
+    /// a same-map arrival must match a local destination floor or dock.
+    /// Multiple legs converging on the exact same exit are equivalent.
+    pub fn passenger_exit(
+        &self,
+        transport_entry: u32,
+        destination: WorldPosition,
+    ) -> Option<&AuthoredTransportLeg> {
+        if !destination.point.is_finite() {
+            return None;
+        }
+        let mut candidates = self.legs.iter().filter_map(|((entry, _, _), leg)| {
+            (*entry == transport_entry && exit_matches_goal(leg, destination)).then_some(leg)
+        });
+        unique_exit(&mut candidates)
+    }
+
+    /// Same-map-only passenger lookup, retained for callers that already
+    /// know the journey is local.
     pub fn same_map_exit(
         &self,
         transport_entry: u32,
         destination: WorldPosition,
     ) -> Option<&AuthoredTransportLeg> {
-        const FLOOR_TOLERANCE: f32 = 3.;
-        const EXIT_HORIZON: f32 = 25.;
         let mut candidates = self
             .legs_for_maps(destination.map, destination.map)
             .filter_map(|(entry, leg)| {
-                (entry == transport_entry
-                    && (leg.boarding.point.z - leg.exit.point.z).abs() > FLOOR_TOLERANCE
-                    && (destination.point.z - leg.exit.point.z).abs() <= FLOOR_TOLERANCE
-                    && wow_domain::distance::Yards::between(destination.point, leg.exit.point)
-                        .is_some_and(|distance| distance.0 <= EXIT_HORIZON))
-                .then_some(leg)
+                (entry == transport_entry && exit_matches_goal(leg, destination)).then_some(leg)
             });
-        let selected = candidates.next()?;
-        candidates
-            .all(|other| other.exit == selected.exit)
-            .then_some(selected)
+        unique_exit(&mut candidates)
     }
 
     pub fn leg_for_maps(
@@ -255,6 +302,46 @@ impl ValidatedTransportRoutes {
     pub fn len(&self) -> usize {
         self.legs.len()
     }
+}
+
+fn ground_distance(a: WorldPosition, b: WorldPosition) -> Option<f32> {
+    (a.map == b.map)
+        .then(|| Yards::between(a.point, b.point))
+        .flatten()
+        .map(|distance| distance.0)
+}
+
+fn same_floor(a: WorldPosition, b: WorldPosition) -> bool {
+    a.map == b.map
+        && a.point.is_finite()
+        && b.point.is_finite()
+        && (a.point.z - b.point.z).abs() <= FLOOR_TOLERANCE
+}
+
+fn is_vertical_transfer(leg: &AuthoredTransportLeg) -> bool {
+    let horizontal =
+        (leg.boarding.point.x - leg.exit.point.x).hypot(leg.boarding.point.y - leg.exit.point.y);
+    leg.boarding.map == leg.exit.map
+        && horizontal <= LOCAL_BOARDING_HORIZON
+        && !same_floor(leg.boarding, leg.exit)
+}
+
+fn exit_matches_goal(leg: &AuthoredTransportLeg, destination: WorldPosition) -> bool {
+    leg.exit.map == destination.map
+        && destination.point.is_finite()
+        && (leg.boarding.map != leg.exit.map
+            || (same_floor(leg.exit, destination)
+                && ground_distance(leg.exit, destination)
+                    .is_some_and(|distance| distance <= LOCAL_EXIT_HORIZON)))
+}
+
+fn unique_exit<'a>(
+    candidates: &mut impl Iterator<Item = &'a AuthoredTransportLeg>,
+) -> Option<&'a AuthoredTransportLeg> {
+    let selected = candidates.next()?;
+    candidates
+        .all(|other| other.exit == selected.exit)
+        .then_some(selected)
 }
 
 #[cfg(test)]
@@ -297,7 +384,6 @@ mod tests {
         for (entry, from, to, boarding, exit) in [
             (7, 1, 2, p(0., 0.), p(0., 25.)),
             (7, 2, 1, p(0., 25.), p(0., 0.)),
-            (8, 1, 2, p(5., 0.), p(5., 25.)),
         ] {
             routes.legs.insert(
                 (entry, from, to),
@@ -312,7 +398,10 @@ mod tests {
         let leg = routes.same_map_exit(7, p(12., 25.)).unwrap();
         assert_eq!(leg.to_stop, 2);
         assert!(routes.same_map_exit(7, p(12., 18.)).is_none());
-        assert!(routes.same_map_exit(7, p(28., 25.)).is_none());
+        assert_eq!(routes.same_map_exit(7, p(60., 25.)).unwrap().to_stop, 2);
+        assert!(routes.same_map_exit(7, p(101., 25.)).is_none());
+        let (entry, leg) = routes.same_map_leg(p(0., 0.), p(60., 25.)).unwrap();
+        assert_eq!((entry, leg.to_stop), (7, 2));
         assert!(routes.same_map_exit(99, p(12., 25.)).is_none());
         routes.legs.insert(
             (7, 3, 4),
@@ -324,6 +413,51 @@ mod tests {
             },
         );
         assert!(routes.same_map_exit(7, p(12., 25.)).is_none());
+        assert!(routes.same_map_leg(p(0., 0.), p(60., 25.)).is_none());
+    }
+
+    #[test]
+    fn same_map_boat_requires_a_local_approach_and_material_savings() {
+        let mut routes = ValidatedTransportRoutes::default();
+        add_leg(&mut routes, 7, position(1, 0.), position(1, 600.));
+        let (entry, leg) = routes
+            .same_map_leg(position(1, -5.), position(1, 650.))
+            .unwrap();
+        assert_eq!(entry, 7);
+        assert_eq!(leg.exit, position(1, 600.));
+        assert_eq!(routes.passenger_exit(7, position(1, 650.)), Some(leg));
+        assert!(
+            routes
+                .same_map_leg(position(1, -26.), position(1, 650.))
+                .is_none()
+        );
+        assert!(
+            routes
+                .same_map_leg(position(1, -5.), position(1, 701.))
+                .is_none()
+        );
+        assert!(
+            routes
+                .same_map_leg(position(1, 0.), position(1, 3.))
+                .is_none()
+        );
+        assert!(
+            routes
+                .same_map_leg(position(1, 0.), position(2, 600.))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cross_map_passenger_can_find_unique_dock_with_distant_final_goal() {
+        let mut routes = ValidatedTransportRoutes::default();
+        add_leg(&mut routes, 7, position(1, 0.), position(2, 600.));
+        let leg = routes.passenger_exit(7, position(2, 5_000.)).unwrap();
+        assert_eq!(leg.exit, position(2, 600.));
+        assert!(routes.passenger_exit(8, position(2, 5_000.)).is_none());
+        assert!(routes.same_map_exit(7, position(2, 5_000.)).is_none());
+        add_leg(&mut routes, 7, position(3, 0.), position(2, 700.));
+        assert!(routes.passenger_exit(7, position(2, 5_000.)).is_none());
     }
 
     #[test]

@@ -1914,6 +1914,7 @@ mod tests {
                 generation: OwnershipGeneration(generation),
                 movement: MovementEpoch(1),
                 bot_allowed,
+                world_transfer_held: false,
             };
             engine.handle(ownership(false)).await;
             if generation == 0 {

@@ -26,6 +26,7 @@ pub enum LaneMessage {
         generation: OwnershipGeneration,
         movement: MovementEpoch,
         bot_allowed: bool,
+        world_transfer_held: bool,
     },
     MovementFence(MovementEpoch),
     ForgetReconnectMemory(RequestId),

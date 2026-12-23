@@ -181,8 +181,12 @@ fn reset_session_observations(
 pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) -> StateDelta {
     let mut delta = StateDelta::default();
     match observation {
-        ProtocolObservation::TaxiClientAvailable { attended } if state.session.in_world => {
+        ProtocolObservation::TaxiClientAvailable {
+            attended,
+            headless_completion,
+        } if state.session.in_world => {
             state.taxi.attended = attended;
+            state.taxi.headless_completion = headless_completion;
             delta.changed.push("taxi".into());
         }
         ProtocolObservation::TaxiMenu(menu)

@@ -9,6 +9,8 @@ pub struct TaxiMenu {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaxiState {
     pub attended: bool,
+    #[serde(default)]
+    pub headless_completion: bool,
     pub menu: Option<TaxiMenu>,
     pub menu_generation: u64,
     pub flight_generation: u64,
@@ -19,6 +21,10 @@ pub struct TaxiState {
     pub awaiting_flight: bool,
 }
 impl TaxiState {
+    pub fn direct_flight_available(&self) -> bool {
+        self.attended || self.headless_completion
+    }
+
     pub fn blocks_commands(&self) -> bool {
         self.in_flight || self.awaiting_flight
     }

@@ -6,6 +6,10 @@ mod shaman_totems;
 mod social_chat;
 mod survival;
 mod taxi_travel;
+mod transport_travel;
+mod local_vision;
+mod vision_travel;
+use transport_travel::{ActiveTransportLeg, SuspendedTransportIntent};
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
 use progress_watchdog::{
@@ -93,6 +97,9 @@ struct PendingMovement {
     last_step: Option<Instant>,
     awaiting_progress: bool,
     replanned_without_step: bool,
+    vision_repair_attempted: bool,
+    vision_blocked_since: Option<Instant>,
+    vision_via: Option<vision_travel::VisionVia>,
     quest_starter_hint: Option<wow_policy::questing::static_hints::QuestStartLocation>,
     operation_budget: Duration,
     purpose: MovementPurpose,
@@ -108,10 +115,7 @@ struct PendingMovement {
     last_player_client_time: Option<u32>,
     last_position_update_at: Instant,
     route_failures: u8,
-    transport: Option<(
-        crate::movement::transport::TransportTraversal,
-        crate::movement::transport::TransportProgress,
-    )>,
+    transport: Option<ActiveTransportLeg>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -783,8 +787,13 @@ pub struct LaneEngine {
     turn_in_search_failures: BTreeMap<u32, turn_in_route::TurnInSearchFailure>,
     opportunistic_turn_in_after: BTreeMap<u32, Instant>,
     pending_movement: Option<PendingMovement>,
+    suspended_transport: Option<SuspendedTransportIntent>,
+    world_transfer_held: bool,
+    transport_observation_revision: Option<StateRevision>,
     next_movement: u64,
     route_job: Option<RoutePlanJob>,
+    local_vision: local_vision::LocalVisionHistory,
+    observed_vision_pose: Option<vision_travel::ObservedVisionPose>,
     pending_facing: Option<PendingFacing>,
     facing_trace: Option<FacingTrace>,
     facing_transport_trace: Option<(ActionId, ActionId, Instant)>,
@@ -958,8 +967,13 @@ impl LaneEngine {
             turn_in_search_failures: BTreeMap::new(),
             opportunistic_turn_in_after: BTreeMap::new(),
             pending_movement: None,
+            suspended_transport: None,
+            world_transfer_held: false,
+            transport_observation_revision: None,
             next_movement: 1,
             route_job: None,
+            local_vision: Default::default(),
+            observed_vision_pose: None,
             pending_facing: None,
             facing_trace: None,
             facing_transport_trace: None,
@@ -1413,7 +1427,7 @@ impl LaneEngine {
             "moving":state.position.moving,"speed_yards_per_second":state.position.run_speed_yards_per_second,
             "mission":{"id":self.state.mission.id,"kind":self.mission_kind(),"revision":self.state.mission_revision},
             "decision":{"last_dispatch":format!("{:?}",self.last_dispatch),"last_wait_recorded":self.last_wait_reason.is_some()},
-            "navigation":{"route":controller.and_then(|c|c.route_snapshot()),"geometry":controller.and_then(|c|c.geometry_snapshot()),
+            "navigation":{"route":controller.and_then(|c|c.route_snapshot()),"geometry":controller.and_then(|c|c.geometry_snapshot()),"local_vision":self.local_vision_snapshot(),
                 "movement":self.pending_movement.as_ref().map(|m|json!({"id":m.runtime.id.0,"purpose":format!("{:?}",m.purpose),"destination":m.destination,"failures":m.route_failures,"acceptable_range":m.acceptable_range,
                     "position_evidence":{"source":m.progress_source,"revision":m.progress_revision.map(StateRevision::get),
                         "tracked_age_ms":m.progress_revision.map(|_| m.last_position_update_at.elapsed().as_millis())},
@@ -2312,7 +2326,34 @@ impl LaneEngine {
                     if self.state.authoritative.quests.journal_authoritative
                         && self.state.authoritative.quests.active.len() == 1
                         && self.state.authoritative.quests.active.contains_key(quest));
+                let transport_observation = matches!(&o, ProtocolObservation::Transport { .. });
+                let world_change = match &o {
+                    ProtocolObservation::WorldChanged { character_guid, position } => Some((*character_guid, *position)),
+                    _ => None,
+                };
+                let world_pose = match &o {
+                    ProtocolObservation::EnteredWorld { position, .. } => Some(*position),
+                    ProtocolObservation::WorldChanged { position, .. } => Some(Some(*position)),
+                    _ => None,
+                };
                 let delta = reduce(&mut self.state.authoritative, o);
+                if let Some(position) = world_pose {
+                    self.local_vision.clear();
+                    self.observed_vision_pose = None;
+                    if let Some(position) = position
+                        && self.state.authoritative.position.player == Some(position)
+                    {
+                        self.observe_vision_player_pose(position, self.state.authoritative.position.client_time, true);
+                    }
+                }
+                if transport_observation {
+                    self.transport_observation_revision = Some(delta.revision);
+                }
+                if let Some((character, position)) = world_change {
+                    self.local_vision.clear();
+                    self.transport_observation_revision = None;
+                    self.resume_transport_after_world_change(character, position);
+                }
                 if completed_last_quest {
                     self.arm_quest_batch_maintenance(Instant::now());
                 }
@@ -2721,7 +2762,20 @@ impl LaneEngine {
                 generation,
                 movement,
                 bot_allowed,
+                world_transfer_held,
             } => {
+                let same_owner = self.state.ownership == generation;
+                if !same_owner || !world_transfer_held {
+                    self.suspended_transport = None;
+                }
+                if same_owner && world_transfer_held && self.state.movement_epoch != movement {
+                    self.suspend_transport_for_world_change();
+                }
+                self.world_transfer_held = world_transfer_held;
+                if self.state.ownership != generation || self.state.movement_epoch != movement || !bot_allowed {
+                    self.local_vision.clear();
+                    self.observed_vision_pose = None;
+                }
                 if self.state.ownership != generation || self.state.movement_epoch != movement {
                     self.fishing = Default::default();
                     self.cancel_route_job();
@@ -2730,6 +2784,11 @@ impl LaneEngine {
                     self.cancel_travel_recovery(Instant::now());
                     self.pending_movement = None;
                     self.pending_quest_action = None;
+                }
+                if !same_owner || (!world_transfer_held && !bot_allowed) {
+                    if self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some()) {
+                        self.pending_movement = None;
+                    }
                 }
                 if self.state.ownership != generation || !bot_allowed {
                     self.cancel_travel_recovery(Instant::now());
@@ -2769,6 +2828,9 @@ impl LaneEngine {
             }
             LaneMessage::MovementFence(epoch) => {
                 if self.state.movement_epoch != epoch {
+                    self.local_vision.clear();
+                    self.observed_vision_pose = None;
+                    self.suspended_transport = None;
                     self.state.movement_epoch = epoch;
                     self.cancel_route_job();
                     self.pending_movement = None;
@@ -2882,6 +2944,8 @@ impl LaneEngine {
             self.post_combat_loot.clear();
         }
         self.state.mission_revision = self.state.mission_revision.next();
+        self.local_vision.clear();
+        self.suspended_transport = None;
         self.group_pull_delay = None;
         self.next_standalone_group_heal = None;
         self.reset_battleground_timers();
@@ -2992,6 +3056,11 @@ impl LaneEngine {
             return true;
         }
         if self.hold_taxi_travel() {
+            return true;
+        }
+        if self.transport_passenger_hold(self.pending_movement.as_ref())
+            && !self.player_life_status().requires_recovery()
+        {
             return true;
         }
         let life_status = self.player_life_status();
@@ -5205,10 +5274,13 @@ impl LaneEngine {
         }
         tracing::info!(lane=?self.state.lane, reason, "stopped active movement for control handoff");
         self.cancel_route_job();
+        let passenger = self.transport_passenger_hold(self.pending_movement.as_ref());
         self.pending_movement = None;
         self.finish_pending_facing("cancelled", "movement_handoff");
         self.current_work = None;
-        self.propose_recovery(GameplayCommand::StopMovement).await;
+        if !passenger {
+            self.propose_recovery(GameplayCommand::StopMovement).await;
+        }
         true
     }
 
@@ -6989,6 +7061,7 @@ impl LaneEngine {
         purpose: MovementPurpose,
     ) {
         let now = Instant::now();
+        self.local_vision.clear();
         if let Some(job) = &self.route_job {
             job.cancellation.cancel();
         }
@@ -7033,6 +7106,9 @@ impl LaneEngine {
             last_step: None,
             awaiting_progress: false,
             replanned_without_step: false,
+            vision_repair_attempted: false,
+            vision_blocked_since: None,
+            vision_via: None,
             quest_starter_hint: None,
             operation_budget: MOVEMENT_OPERATION_TIMEOUT,
             purpose,
@@ -7285,6 +7361,9 @@ impl LaneEngine {
         flags: u32,
         revision: StateRevision,
     ) {
+        if source == "player" && let Some(client_time) = client_time {
+            self.observe_vision_player_pose(position, client_time, false);
+        }
         let Some(movement) = self.pending_movement.as_mut() else {
             return;
         };
@@ -7336,11 +7415,29 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
-        if self.hold_taxi_travel() {
+        if self.world_transfer_held || self.hold_taxi_travel() {
+            self.local_vision.clear();
             return true;
         }
         if self.login_pending() || self.pending_debug.is_some() {
+            self.local_vision.clear();
             return true;
+        }
+        // A riding leg is not a ground quest approach. Do not apply ground-only
+        // mission prerequisites to an attached/uncertain passenger, especially
+        // during the fresh-world journal and object re-synchronization.
+        if !self.player_life_status().requires_recovery()
+            && self.pending_movement.as_ref().is_some_and(|movement| movement.transport.is_some_and(|leg|
+                leg.progress.phase == crate::movement::transport::TransportPhase::Riding))
+            && self.transport_passenger_hold(self.pending_movement.as_ref())
+        {
+            let Some(player) = self.state.authoritative.control.active_position(self.state.authoritative.position.player) else {
+                self.waiting("waiting for authoritative passenger position".into());
+                return true;
+            };
+            let movement = self.pending_movement.take().expect("riding leg exists");
+            self.local_vision.clear();
+            return self.tick_transport_leg(movement, player, self.state.authoritative.control.mover, None).await;
         }
         if self.pending_movement.as_ref().is_some_and(|movement| {
             movement.resume_origin != PlanOrigin::Recovery
@@ -7608,195 +7705,21 @@ impl LaneEngine {
                 tracing::info!(lane=?self.state.lane, ?target, destination=?refreshed_destination, "refreshed corpse approach from current target position");
             }
         }
-        let local_passenger = player.map == movement.destination.map
-            && self.state.authoritative.transport.attached == Some(true);
-        if player.map != movement.destination.map || movement.transport.is_some() || local_passenger
+        let local_candidate = self.local_transport_leg(&movement, player, mover);
+        // Prefer ordinary grounded navigation whenever it can reach the goal.
+        // A local platform is a fallback after a failed grounded route, not
+        // a reason to abandon an available walk or misread another floor.
+        let crosses_floor = local_candidate.as_ref().is_some_and(|(_, leg)|
+            (leg.boarding.point.z - leg.exit.point.z).abs() > 3.0);
+        let local_leg = if movement.route_failures > 0 { local_candidate } else { None };
+        if player.map != movement.destination.map
+            || movement.transport.is_some()
+            || self.state.authoritative.transport.attached == Some(true)
+            || local_leg.is_some()
         {
-            if movement.started_at.elapsed() >= TRANSPORT_LEG_TIMEOUT {
-                return self
-                    .abandon_transport(&movement, "transport leg exceeded its time budget".into())
-                    .await;
-            }
-            let Some(routes) = self.transport_routes.as_ref() else {
-                return self.abandon_transport(&movement, format!(
-                    "transport travel from map {} to map {} has no validated transport catalog",
-                    player.map, movement.destination.map
-                )).await;
-            };
-            if movement.transport.is_none() {
-                let state = &self.state.authoritative;
-                let attached = state
-                    .transport
-                    .transport
-                    .filter(|&id| {
-                        state.control.mover.is_none()
-                            && state.transport.has_authoritative_attachment(id)
-                    })
-                    .and_then(|id| {
-                        let entity = state.entities.0.get(&id)?;
-                        (entity.kind == wow_state::entities::EntityKind::GameObject)
-                            .then_some((id, entity.entry))
-                    });
-                let selected_leg = if local_passenger {
-                    attached.and_then(|(_, entry)| {
-                        routes
-                            .same_map_exit(entry, movement.destination)
-                            .cloned()
-                            .map(|leg| (entry, leg))
-                    })
-                } else {
-                    routes
-                        .route_for_maps(player.map, movement.destination.map)
-                        .and_then(|route| route.into_iter().next())
-                };
-                let Some((entry, leg)) = selected_leg else {
-                    let reason = if local_passenger {
-                        "no unique authored exit for the observed same-map passenger; not issuing ground movement".to_owned()
-                    } else {
-                        format!(
-                            "no visible transport and no validated leg route connects map {} to map {}",
-                            player.map, movement.destination.map
-                        )
-                    };
-                    return self.abandon_transport(&movement, reason).await;
-                };
-                let transport = attached
-                    .filter(|(_, attached_entry)| *attached_entry == entry)
-                    .map(|(id, _)| id)
-                    .or_else(|| {
-                        nearest_visible_gameobject(
-                            &state.entities.0,
-                            entry,
-                            player.map,
-                            player.point,
-                        )
-                    })
-                    // A runtime transport object may enter visibility only near
-                    // the authored terminal. Approach the grounded stop first.
-                    .unwrap_or(EntityId(0));
-                movement.transport = Some((
-                    crate::movement::transport::TransportTraversal {
-                        transport,
-                        boarding_point: leg.boarding,
-                        exit_point: leg.exit,
-                        proximity: 3.5,
-                        max_vertical_delta: 3.0,
-                        max_observations: 1200,
-                    },
-                    crate::movement::transport::TransportProgress::default(),
-                ));
-            }
-            let (mut traversal, progress) = movement
-                .transport
-                .expect("transport traversal was selected");
-            if traversal.transport == EntityId(0) {
-                let transport_entry = routes
-                    .route_for_maps(player.map, movement.destination.map)
-                    .and_then(|route| route.into_iter().next())
-                    .map(|(entry, _)| entry);
-                let observed_transport = self.state.authoritative.transport.transport;
-                let matched_transport = observed_transport.and_then(|id| {
-                    self.state
-                        .authoritative
-                        .entities
-                        .0
-                        .get(&id)
-                        .filter(|entity| {
-                            Some(entity.entry) == transport_entry
-                                && entity.kind == wow_state::entities::EntityKind::GameObject
-                        })
-                        .map(|entity| entity.id)
-                });
-                let visible_transport = transport_entry.and_then(|entry| {
-                    nearest_visible_gameobject(
-                        &self.state.authoritative.entities.0,
-                        entry,
-                        player.map,
-                        player.point,
-                    )
-                });
-                if let Some(id) = matched_transport.or(visible_transport) {
-                    traversal.transport = id;
-                }
-            }
-            let step = crate::movement::transport::advance_transport(
-                traversal,
-                progress,
-                Some(player),
-                &self.state.authoritative.transport,
-            );
-            if progress.phase != step.progress.phase {
-                self.diagnostic(
-                    DiagnosticStream::Navigation,
-                    "transport_phase_changed",
-                    serde_json::json!({
-                        "movement_id":movement.runtime.id.0,
-                        "from":format!("{:?}", progress.phase),
-                        "to":format!("{:?}", step.progress.phase),
-                        "map":player.map,
-                        "destination_map":movement.destination.map,
-                    }),
-                );
-            }
-            movement.transport = Some((traversal, step.progress));
-            use crate::movement::transport::TransportAction;
-            match step.action {
-                TransportAction::MoveToBoardingPoint | TransportAction::MoveToExitPoint => {
-                    let waypoint = if step.action == TransportAction::MoveToBoardingPoint {
-                        traversal.boarding_point
-                    } else {
-                        traversal.exit_point
-                    };
-                    let next = self
-                        .movement_controller
-                        .as_ref()
-                        .and_then(|controller| {
-                            controller
-                                .next_step_with_3d_arrival(
-                                    player,
-                                    waypoint.point,
-                                    1.0,
-                                    wow_navigation::LocomotionMode::Ground,
-                                    true,
-                                )
-                                .ok()
-                                .flatten()
-                        })
-                        .map(|step| step.next);
-                    if let Some(next) = next {
-                        movement.last_step = Some(Instant::now());
-                        self.pending_movement = Some(movement);
-                        return self
-                            .propose_command(GameplayCommand::MoveTo(next), false)
-                            .await;
-                    }
-                    self.waiting("transport waypoint has no safe local navigation step".into());
-                }
-                TransportAction::WaitForBoarding => self.waiting(
-                    "waiting for authoritative attachment to the selected transport".into(),
-                ),
-                TransportAction::WaitForRide => self.waiting(
-                    "riding transport; waiting for authoritative detachment at the authored exit"
-                        .into(),
-                ),
-                TransportAction::Complete => {
-                    movement.transport = None;
-                    movement.started_at = Instant::now();
-                    movement.last_progress_at = Instant::now();
-                    if player.map != movement.destination.map {
-                        self.waiting("transport leg completed; selecting the next validated leg toward the travel goal".into());
-                    }
-                }
-                TransportAction::Blocked => {
-                    return self.abandon_transport(&movement,
-                        "transport traversal stopped because authoritative boarding, ride, exit, or waypoint checks failed".into()
-                    ).await;
-                }
-            }
-            self.pending_movement = Some(movement);
-            return true;
+            self.local_vision.clear();
+            return self.tick_transport_leg(movement, player, mover, local_leg).await;
         }
-        movement.transport = None;
         let controlled_mover = mover.is_some();
         if movement.purpose == MovementPurpose::LocalExploration
             && locomotion != wow_navigation::LocomotionMode::Ground
@@ -7806,7 +7729,7 @@ impl LaneEngine {
                 .await;
             return true;
         }
-        let use_3d_arrival = matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
+        let use_3d_arrival = crosses_floor || matches!(&movement.work.key, QuestWorkKey::TurnIn { .. })
             || (movement.purpose == MovementPurpose::SearchArea
                 && matches!(
                     movement.work.key,
@@ -7848,6 +7771,16 @@ impl LaneEngine {
                     && !job.cancellation.is_cancelled()
                     && !job.task.is_finished()
             });
+        // Advisory sensing is bounded and asynchronous. Skip starting scans
+        // during pending route planning and keep the authoritative step checks.
+        if distance > movement.acceptable_range && !route_planning_for_movement
+            && let Some(context) = self.navigation_vision_context(&movement, player, locomotion)
+            && let Some(controller) = self.movement_controller.clone()
+        {
+            self.local_vision.update(&controller, context).await;
+        } else if self.navigation_vision_context(&movement, player, locomotion).is_none() {
+            self.local_vision.clear();
+        }
         let movement_failure = movement_failure(
             movement.started_at.elapsed(),
             movement.operation_budget,
@@ -7867,6 +7800,13 @@ impl LaneEngine {
             return true;
         }
 
+        let vision_route_state = if route_planning_for_movement { local_vision::VisionRouteState::Planning }
+            else if movement_failure == Some(MovementFailure::Stalled) { local_vision::VisionRouteState::Stalled }
+            else { local_vision::VisionRouteState::Progressing };
+        if self.try_vision_route_repair(&mut movement, player, locomotion, vision_route_state).await {
+            self.pending_movement = Some(movement);
+            return true;
+        }
         if movement_failure == Some(MovementFailure::Stalled) {
             let reason = if movement.last_position_update_at.elapsed() >= Duration::from_secs(5) {
                 "no_new_authoritative_position"
@@ -8135,8 +8075,9 @@ impl LaneEngine {
                                 let point_count = plan.points().len();
                                 let install_start = Instant::now();
                                 controller.install_route(plan, player.point);
+                                self.local_vision.clear();
                                 let installation_us = install_start.elapsed().as_micros();
-                                if !field_move && !movement.replanned_without_step {
+                                if !field_move && !movement.replanned_without_step && !movement.vision_repair_attempted {
                                     movement.operation_budget =
                                         movement.operation_budget.max(route_budget(cost));
                                 }
@@ -8364,6 +8305,8 @@ impl LaneEngine {
             route_destinations.push(movement.route_target());
             route_destinations.extend(movement.alternate_destinations.iter().copied());
             let path_straightness = self.runtime_tuning.movement.path_straightness;
+            let vision_via = self.take_vision_via(&mut movement, route_start);
+            let vision_goal = movement.route_target();
             self.diagnostic(
                 DiagnosticStream::Navigation,
                 "movement_route_requested",
@@ -8375,6 +8318,7 @@ impl LaneEngine {
                     "destination": movement.destination,
                     "destination_count": route_destinations.len(),
                     "path_straightness": path_straightness,
+                    "vision_via": vision_via,
                 }),
             );
             let diagnostics = self.diagnostics.clone();
@@ -8432,6 +8376,17 @@ impl LaneEngine {
                         destination
                     };
                     let (result, timings) = wow_navigation::measure_route(|| {
+                        // Vision can recommend a short opening but never a direct movement.
+                        // Validate a joined, grounded route via it; if that fails, use
+                        // the same normal planner and existing bounded retry policy.
+                        if destination == vision_goal
+                            && let Some(via) = vision_via
+                            && worker_controller.validate_grounded_waypoint(WorldPosition { point: via, ..route_start }).is_ok()
+                            && let Ok(plan) = worker_controller.plan_ground_route_via(
+                                route_start, via, destination, &|| worker_token.is_cancelled())
+                        {
+                            return Ok(plan);
+                        }
                         worker_controller.plan_route_cancellable_with_straightness(
                             route_start,
                             destination,
@@ -8524,6 +8479,7 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
+                movement.vision_blocked_since = None;
                 if let Some(remembered) = movement.turn_in_danger.as_ref()
                     && !turn_in_route::route_is_clear(
                         player.point,
@@ -8617,6 +8573,18 @@ impl LaneEngine {
             }
             Ok(None) => return self.handle_step_free_movement(movement).await,
             Err(error) => {
+                if matches!(error, wow_navigation::NavigationError::LocalGeometryBlocked) {
+                    if self.try_vision_route_repair(&mut movement, player, locomotion, local_vision::VisionRouteState::Failed).await {
+                        self.pending_movement = Some(movement);
+                        return true;
+                    }
+                    if self.wait_for_vision_confirmation(&mut movement, player, locomotion).await {
+                        self.pending_movement = Some(movement);
+                        return true;
+                    }
+                } else {
+                    movement.vision_blocked_since = None;
+                }
                 let genuine_path_failure = is_terminal_navigation_failure(&error);
                 if genuine_path_failure {
                     movement.route_failures = movement.route_failures.saturating_add(1);
@@ -8774,11 +8742,7 @@ impl LaneEngine {
         }
         if !movement.replanned_without_step {
             movement.replanned_without_step = true;
-            movement.runtime.route = None;
-            movement.runtime.waypoint = 0;
-            movement.last_step = None;
-            movement.awaiting_progress = false;
-            movement.route_turn = Default::default();
+            movement.reset_route_progress();
             // If an intermediate detour ran out of steps, replan to the
             // owned destination, not to the same exhausted detour endpoint.
             if matches!(movement.search_detour, SearchDetour::Planned(_)) {
@@ -8869,7 +8833,7 @@ impl LaneEngine {
     async fn abandon_transport(&mut self, movement: &PendingMovement, reason: String) -> bool {
         self.release_failed_route(movement);
         // Do not send a stop command to a passenger still attached to a transport.
-        if movement.transport.is_some() && self.state.authoritative.transport.attached != Some(true)
+        if movement.transport.is_some() && self.state.authoritative.transport.attached == Some(false)
         {
             self.stop_owned_movement(movement, "transport_abandoned")
                 .await;
@@ -8879,6 +8843,9 @@ impl LaneEngine {
     }
 
     async fn stop_owned_movement(&mut self, movement: &PendingMovement, reason: &str) {
+        if self.transport_passenger_hold(Some(movement)) {
+            return;
+        }
         let purpose = movement.purpose;
         self.diagnostic(DiagnosticStream::Navigation, "movement_stop_requested", serde_json::json!({
             "movement_id": movement.runtime.id.0, "reason": reason, "purpose": format!("{purpose:?}")
@@ -12914,6 +12881,12 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if self.transport_passenger_hold(self.pending_movement.as_ref())
+            && matches!(action.command, GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } | GameplayCommand::StopMovement)
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         if self.taxi_travel.holds_activation()
             || (matches!(
                 &action.command,
@@ -14075,6 +14048,10 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.local_vision.clear();
+        self.observed_vision_pose = None;
+        self.suspended_transport = None;
+        self.transport_observation_revision = None;
         self.taxi_travel = Default::default();
         self.login_started = None;
         self.last_overpower_attempt = None;
@@ -14299,27 +14276,6 @@ fn movement_step_distance(run_speed: f32, last_step: Option<Instant>, now: Insta
         .unwrap_or(MOVEMENT_STEP_INTERVAL)
         .min(Duration::from_millis(250));
     run_speed * elapsed.as_secs_f32()
-}
-
-fn nearest_visible_gameobject(
-    entities: &BTreeMap<EntityId, wow_state::entities::EntityState>,
-    entry: u32,
-    map: u32,
-    from: Vec3,
-) -> Option<EntityId> {
-    entities
-        .values()
-        .filter(|entity| {
-            entity.entry == entry && entity.kind == wow_state::entities::EntityKind::GameObject
-        })
-        .filter_map(|entity| {
-            entity
-                .position
-                .filter(|position| position.map == map)
-                .map(|position| (entity.id, position.point))
-        })
-        .min_by(|(_, left), (_, right)| left.distance(from).total_cmp(&right.distance(from)))
-        .map(|(id, _)| id)
 }
 
 fn corpse_reclaim_is_safe(
@@ -14549,6 +14505,14 @@ enum SearchDetour {
 const DETOUR_RANGE: f32 = 2.0;
 
 impl PendingMovement {
+    fn reset_route_progress(&mut self) {
+        self.runtime.route = None;
+        self.runtime.waypoint = 0;
+        self.last_step = None;
+        self.awaiting_progress = false;
+        self.route_turn = Default::default();
+    }
+
     fn lifecycle_fields(&self, phase: &'static str) -> serde_json::Value {
         serde_json::json!({
             "movement_id": self.runtime.id.0,

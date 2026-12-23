@@ -30,6 +30,8 @@ pub enum ProtocolObservation {
     LeftWorld,
     TaxiClientAvailable {
         attended: bool,
+        #[serde(default)]
+        headless_completion: bool,
     },
     TaxiMenu(crate::taxi::TaxiMenu),
     TaxiActivationReply {

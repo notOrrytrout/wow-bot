@@ -29,7 +29,7 @@ impl LaneEngine {
         }
     }
 
-    fn optional_service_safe(&self, snapshot: &Snapshot) -> bool {
+    pub(super) fn optional_service_safe(&self, snapshot: &Snapshot) -> bool {
         !matches!(
             self.state.mission.intent,
             MissionIntent::Party { .. }

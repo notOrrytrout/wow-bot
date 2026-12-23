@@ -1,5 +1,5 @@
-//! Single direct attended flight. The real attached client owns normal spline
-//! playback/completion; the worker never manufactures its position or an ack.
+//! Single direct flight. The supported client/transport owns normal server
+//! spline completion; the worker only observes flight and grounded arrival.
 use super::*;
 #[derive(Clone, Copy)]
 struct MenuRequest {
@@ -94,19 +94,16 @@ impl LaneEngine {
     ) -> bool {
         if !self.runtime_tuning.maintenance.auto_taxi_enabled
             || self.pending_movement.is_some()
-            || self.pending_quest_action.is_some()
             || self.pending_travel_preparation.is_some()
-            || !self
-                .state
-                .mission
-                .permissions
-                .contains(PermissionSet::MOVE | PermissionSet::MAINTENANCE)
+            || self.pending_facing.is_some()
+            || self.pending_dismount.is_some()
+            || self.fishing.waiting_for_bobber()
         {
             return false;
         }
         let now = Instant::now();
         let snapshot = Snapshot::from_state(&self.state.authoritative);
-        if self.repair_funds_need_protection(&snapshot) {
+        if !self.optional_service_safe(&snapshot) || self.repair_funds_need_protection(&snapshot) {
             return false;
         }
         let Some(pos) = snapshot.state.position.player else {
@@ -251,40 +248,44 @@ mod tests {
     }
     #[tokio::test]
     async fn taxi_default_off_then_menu_and_confirmed_landing() {
-        let (mut engine, mut rx, goal, flightmaster) = fixture();
-        let work = QuestWorkId(1);
-        assert!(!engine.maybe_prepare_taxi(goal, work).await);
-        assert!(rx.try_recv().is_err());
-        engine.runtime_tuning.maintenance.auto_taxi_enabled = true;
-        assert!(engine.maybe_prepare_taxi(goal, work).await);
-        assert!(
-            matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::TaxiMenu {flightmaster:id} if *id==flightmaster))
-        );
-        engine.state.authoritative.taxi.menu = Some(TaxiMenu {
-            flightmaster,
-            source: 2,
-            known_nodes: vec![2, 4],
-        });
-        engine.state.authoritative.taxi.menu_generation = 1;
-        assert!(engine.maybe_prepare_taxi(goal, work).await);
-        assert!(
-            matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::TaxiActivate{source:2,destination:4,..}))
-        );
-        assert!(engine.hold_taxi_travel());
-        engine.state.authoritative.taxi.observe_reply(true);
-        assert!(engine.hold_taxi_travel());
-        engine
-            .state
-            .authoritative
-            .taxi
-            .observe_unit_flags(0x0010_0000);
-        assert!(engine.hold_taxi_travel());
-        engine.state.authoritative.taxi.observe_unit_flags(0);
-        assert!(
-            engine.hold_taxi_travel(),
-            "flag alone cannot prove position"
-        );
-        engine.state.authoritative.position.player = Some(goal);
-        assert!(!engine.hold_taxi_travel());
+        for attended in [true, false] {
+            let (mut engine, mut rx, goal, flightmaster) = fixture();
+            engine.state.authoritative.taxi.attended = attended;
+            engine.state.authoritative.taxi.headless_completion = !attended;
+            let work = QuestWorkId(1);
+            assert!(!engine.maybe_prepare_taxi(goal, work).await);
+            assert!(rx.try_recv().is_err());
+            engine.runtime_tuning.maintenance.auto_taxi_enabled = true;
+            assert!(engine.maybe_prepare_taxi(goal, work).await);
+            assert!(
+                matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::TaxiMenu {flightmaster:id} if *id==flightmaster))
+            );
+            engine.state.authoritative.taxi.menu = Some(TaxiMenu {
+                flightmaster,
+                source: 2,
+                known_nodes: vec![2, 4],
+            });
+            engine.state.authoritative.taxi.menu_generation = 1;
+            assert!(engine.maybe_prepare_taxi(goal, work).await);
+            assert!(
+                matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::TaxiActivate{source:2,destination:4,..}))
+            );
+            assert!(engine.hold_taxi_travel());
+            engine.state.authoritative.taxi.observe_reply(true);
+            assert!(engine.hold_taxi_travel());
+            engine
+                .state
+                .authoritative
+                .taxi
+                .observe_unit_flags(0x0010_0000);
+            assert!(engine.hold_taxi_travel());
+            engine.state.authoritative.taxi.observe_unit_flags(0);
+            assert!(
+                engine.hold_taxi_travel(),
+                "flag alone cannot prove position"
+            );
+            engine.state.authoritative.position.player = Some(goal);
+            assert!(!engine.hold_taxi_travel());
+        }
     }
 }

@@ -14,6 +14,8 @@ pub struct OwnershipSnapshot {
     pub movement_epoch: MovementEpoch,
     pub player_present: bool,
     pub bot_allowed: bool,
+    #[serde(default)]
+    pub world_transfer_held: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProxyToWorker {

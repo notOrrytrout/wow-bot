@@ -46,11 +46,30 @@ data, and malformed catalog entries are rejected. Rejected legs remain
 unavailable and are logged with the transport entry and stop pair.
 
 For a map-aware travel goal, the engine finds a shortest chain of validated
-legs from the current map to the goal map. It approaches each authored boarding
-point with normal navigation, waits for an authoritative attachment to the
-selected transport GUID, waits for authoritative detachment, and then moves to
-the authored exit. A missing leg, transport object, attachment, or safe local
-step stops traversal and leaves the travel goal waiting.
+legs from the current map to the goal map. A local same-map leg can also be
+selected after ordinary ground navigation fails, when the authored stops
+match the pickup and destination floors or provide a useful local ferry link.
+All platform types share one lifecycle. It approaches each authored boarding
+point, waits for authoritative attachment to the matching declared transport,
+then waits for authoritative detachment near the authored exit. The leg's
+180-second budget is wall time rather than scheduler ticks. A timed-out
+passenger remains held until detached; no ordinary ground stop is issued
+while attached.
+
+A server-held cross-map transfer preserves only the semantic destination and
+selected validated leg. Old movement IDs, route geometry and pending entity
+interactions are discarded. A matching world arrival gets a fresh movement
+ID and waits for new authoritative passenger evidence; other arrivals or
+ownership changes discard the retained intent.
+
+The transport lifecycle can represent an actively verified boarding or exit
+step, but the controller **does not yet initiate platform crossings**. A
+server-declared static transport base, a cached mobile transport position and
+a path progress timer do not prove the current deck contact or a stable stop.
+Active crossing requires verified platform geometry and ordinary passenger
+movement support, plus fresh attachment/detachment confirmations. Until then,
+the controller stops at the grounded authored stop rather than guessing a
+platform pose or manufacturing passenger state.
 
 The catalog does not derive stop positions from client packets or from the
 moving transport's position. AzerothCore route data identifies moving
