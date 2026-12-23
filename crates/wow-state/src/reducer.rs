@@ -752,6 +752,21 @@ pub fn reduce_with_movement_provenance(
                 delta.changed.push("inventory".into());
             }
         }
+        ProtocolObservation::LootInterrupted {
+            target,
+            server_confirmed,
+        } => {
+            if state.inventory.current_loot == Some(target)
+                && state.inventory.current_loot_owner == Some(crate::LootOwnership::Bot)
+            {
+                state.inventory.current_loot = None;
+                state.inventory.current_loot_owner = None;
+                if server_confirmed {
+                    advance_loot_generation(state, crate::LootOwnership::Bot);
+                }
+                delta.changed.push("inventory".into());
+            }
+        }
         ProtocolObservation::VendorOpened { vendor } => {
             if state.inventory.vendor != Some(vendor) {
                 state.inventory.vendor_inventory = None;

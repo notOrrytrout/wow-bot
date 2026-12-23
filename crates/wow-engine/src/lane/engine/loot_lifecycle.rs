@@ -74,6 +74,18 @@ impl LootLifecycle {
                 }
                 self.uncertain = None;
             }
+            ProtocolObservation::LootInterrupted { target, .. } => {
+                if self.open.is_some_and(|(id, _, _)| id == *target)
+                    && inventory.current_loot == Some(*target)
+                    && inventory.current_loot_owner == Some(LootOwnership::Bot)
+                {
+                    self.open = None;
+                    self.completed = None;
+                }
+                if self.uncertain == Some(*target) {
+                    self.uncertain = None;
+                }
+            }
             ProtocolObservation::EntityRemoved { entity } => {
                 if self.open.is_some_and(|(target, _, _)| target == *entity) {
                     self.open = None;
@@ -448,6 +460,53 @@ impl LaneEngine {
 #[cfg(test)]
 mod fixtures {
     use super::*;
+
+    #[test]
+    fn interrupted_collection_and_local_abandonment_cannot_complete_bot_loot() {
+        let now = Instant::now();
+        let target = EntityId(2);
+        for server_confirmed in [false, true] {
+            let mut lifecycle = LootLifecycle::default();
+            let mut state = wow_state::AuthoritativeState::default();
+            let open = ProtocolObservation::LootOpened {
+                target,
+                ownership: LootOwnership::Bot,
+            };
+            lifecycle.observe(&state.inventory, &open, now);
+            reduce(&mut state, open);
+            let baseline = state.inventory.bot_loot_generation;
+            let interrupted = ProtocolObservation::LootInterrupted {
+                target,
+                server_confirmed,
+            };
+            lifecycle.observe(&state.inventory, &interrupted, now);
+            reduce(&mut state, interrupted);
+            assert!(!lifecycle.completed(target, 0));
+            assert!(!lifecycle.blocks_open(&state.inventory));
+            assert_eq!(
+                state.inventory.bot_loot_generation,
+                baseline + u64::from(server_confirmed)
+            );
+            // A late bot release cannot clear or confirm human-owned loot.
+            let manual = ProtocolObservation::LootOpened {
+                target,
+                ownership: LootOwnership::Player,
+            };
+            lifecycle.observe(&state.inventory, &manual, now);
+            reduce(&mut state, manual);
+            let late = ProtocolObservation::LootInterrupted {
+                target,
+                server_confirmed: true,
+            };
+            lifecycle.observe(&state.inventory, &late, now);
+            reduce(&mut state, late);
+            assert_eq!(
+                state.inventory.current_loot_owner,
+                Some(LootOwnership::Player)
+            );
+            assert!(!lifecycle.completed(target, 0));
+        }
+    }
 
     #[test]
     fn repeated_bot_open_confirms_only_if_a_matching_close_arrives_before_original_deadline() {

@@ -390,8 +390,8 @@ struct AssumedFacing {
     mover: EntityId,
     orientation: f32,
     expires_at: Instant,
-    // A written combat receipt is only usable for the associated combat target.
-    // None preserves the pre-existing bounded timeout fallback semantics.
+    // A combat receipt or recovery-combat timeout fallback is only usable
+    // for the associated target. None preserves the other bounded fallback semantics.
     combat_target: Option<EntityId>,
 }
 
@@ -1793,6 +1793,12 @@ impl LaneEngine {
                             "authoritative loot window closed"
                         );
                     }
+                    ProtocolObservation::LootInterrupted {
+                        target,
+                        server_confirmed,
+                    } => {
+                        tracing::info!(lane=?self.state.lane, ?target, server_confirmed, "bot loot interrupted without completed collection");
+                    }
                     ProtocolObservation::QuestProgress {
                         quest,
                         objectives,
@@ -1947,6 +1953,18 @@ impl LaneEngine {
                     _ => {}
                 }
                 match &o {
+                    ProtocolObservation::LootInterrupted { target, .. } => {
+                        if matches!(self.pending_quest_action,
+                            Some(PendingQuestAction::Loot { target: pending, .. }
+                                | PendingQuestAction::CorpseLoot { target: pending, .. }
+                                | PendingQuestAction::CorpseLootDelay { target: pending, .. })
+                            if pending == *target)
+                        {
+                            self.pending_quest_action = None;
+                        }
+                        // Keep the existing corpse queue eligible for a later safe retry.
+                        // The interrupted receipt confirms closure, not completed loot.
+                    }
                     ProtocolObservation::LootRejected {
                         target,
                         loot_type,
@@ -13003,13 +13021,17 @@ impl LaneEngine {
             GameplayCommand::Attack(enemy) if Some(*enemy) == target => Some(*enemy),
             _ => None,
         };
-        if attack.is_some_and(|enemy| {
-            self.last_survival_attack.is_some_and(|(previous, sent)| {
+        if self.recovery_combat_waiting_for_cast(now) {
+            return true;
+        }
+        if let Some(enemy) = attack
+            && self.last_survival_attack.is_some_and(|(previous, sent)| {
                 previous == enemy && now.saturating_duration_since(sent) < RECOVERY_ATTACK_RETRY
             })
-        }) || self.recovery_combat_waiting_for_cast(now)
         {
-            return true;
+            // Autoattack is already active. Its duplicate packet throttle must
+            // not also suppress a fresh turn toward the current attacker.
+            return self.maintain_survival_attack_facing(enemy).await;
         }
         let running = self.propose_recovery(command).await;
         if let Some(enemy) = attack
@@ -13018,6 +13040,101 @@ impl LaneEngine {
             self.last_survival_attack = Some((enemy, Instant::now()));
         }
         running
+    }
+
+    async fn maintain_survival_attack_facing(&mut self, target: EntityId) -> bool {
+        let command = GameplayCommand::Attack(target);
+        let mut snapshot = Snapshot::from_state(&self.state.authoritative);
+        let state = &snapshot.state;
+        let Some(player) = self.authoritative_player_id() else {
+            return true;
+        };
+        // A turn-only correction cannot initiate a pull, approach, dismount,
+        // interrupt a cast, or take ownership from escape or manual control.
+        if !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || !state.session.in_world
+            || self.world_transfer_held
+            || self.pending_debug.is_some()
+            || self.taxi_travel.holds_activation()
+            || self.pending_movement.is_some()
+            || self.pending_dismount.is_some()
+            || state.position.moving
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || state.desync.suspect
+            || state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
+            || self.safety.encounter.decision == "flee"
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || !self.player_is_on_foot()
+            || self.recovery_combat_waiting_for_cast(Instant::now())
+            || state
+                .entities
+                .0
+                .get(&player)
+                .and_then(|unit| unit.in_combat())
+                != Some(true)
+            || !state.entities.0.get(&target).is_some_and(|unit| {
+                unit.health.is_some_and(|(current, _)| current > 0)
+                    && unit
+                        .position
+                        .is_some_and(|position| position.point.is_finite())
+            })
+            || !wow_policy::combat::engagement::is_attacking_player_or_group(&snapshot, target)
+            || !Self::can_interact_here(&snapshot, &command)
+            || self.los_blocked.contains(&target)
+            || self.server_range_recovery.contains_key(&target)
+        {
+            return true;
+        }
+        if self
+            .pending_facing
+            .as_ref()
+            .is_some_and(|pending| !pending.authority_matches(self.state.stamp()))
+        {
+            self.finish_pending_facing("cancelled", "facing_maintenance_authority_changed");
+            self.assumed_facing = None;
+            return true;
+        }
+        self.preempt_facing_for_survival(target);
+        if !self.prepare_targeted_facing_snapshot(&mut snapshot, &command, PlanOrigin::Recovery) {
+            return true;
+        }
+        // Reuse the exact usual spatial requirement, including its angular
+        // tolerance against current target position and scoped local receipt.
+        if crate::action::spatial::facing_requirement(&snapshot, &command).is_none() {
+            return true;
+        }
+        let candidate = ProposedAction {
+            id: ActionId(self.next_action),
+            task: TaskId(self.next_task),
+            origin: PlanOrigin::Recovery,
+            stamp: self.state.stamp(),
+            command: command.clone(),
+        };
+        self.next_action = self.next_action.wrapping_add(1).max(1);
+        self.next_task = self.next_task.wrapping_add(1).max(1);
+        let blocked_action_id = candidate.id;
+        // Only NeedsFacing can dispatch here. A sendable attack remains
+        // deduplicated; movement, rejected and LOS results have no side effects.
+        if let ValidationOutcome::NeedsFacing(requirement) =
+            finalize(&snapshot, self.validation_context(), candidate)
+        {
+            self.diagnostic(DiagnosticStream::Transition, "combat_attack_facing_maintenance",
+                serde_json::json!({"target": target, "requested_orientation": requirement.orientation,
+                     "tolerance": requirement.tolerance, "position_provenance": snapshot.state.position.provenance,
+                    "heading_assumed_locally": self.assumed_facing.is_some_and(|assumed| assumed.expires_at > Instant::now() && assumed.applies_to(&command))}));
+            return self
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    requirement,
+                    PlanOrigin::Recovery,
+                    &command,
+                    blocked_action_id,
+                )
+                .await;
+        }
+        true
     }
 
     fn solo_quest_next_swing_scope(&self, snapshot: &Snapshot) -> bool {
@@ -13029,14 +13146,22 @@ impl LaneEngine {
     }
 
     fn next_swing_blocked_for(&self, snapshot: &Snapshot, target: EntityId) -> bool {
+        self.next_swing_block_reason(snapshot, target).is_some()
+    }
+
+    fn next_swing_block_reason(
+        &self,
+        snapshot: &Snapshot,
+        target: EntityId,
+    ) -> Option<&'static str> {
         if self.warrior_next_swing.blocks_another_queue() {
-            return true;
+            return Some("pending_swing_evidence");
         }
         // A next-swing spell is not an attack starter. For solo quest work,
         // wait for observed engagement before queuing it; a silent opener can
         // otherwise occupy the queue for the entire fight.
         if !self.solo_quest_next_swing_scope(snapshot) {
-            return false;
+            return None;
         }
         let state = &snapshot.state;
         let engaged = state
@@ -13054,15 +13179,17 @@ impl LaneEngine {
                             })))
                 })
             });
-        !engaged
-            || self
-                .maintenance_retry_after
-                .iter()
-                .any(|(&(spell, victim), &until)| {
-                    victim == target
-                        && until > Instant::now()
-                        && wow_policy::combat::selector::is_warrior_next_swing(spell)
-                })
+        if !engaged {
+            return Some("engagement_not_observed");
+        }
+        self.maintenance_retry_after
+            .iter()
+            .any(|(&(spell, victim), &until)| {
+                victim == target
+                    && until > Instant::now()
+                    && wow_policy::combat::selector::is_warrior_next_swing(spell)
+            })
+            .then_some("observed_failure_retry_backoff")
     }
 
     async fn dispatch_combat_target(&mut self, target: EntityId, recovery: bool) -> bool {
@@ -13105,7 +13232,8 @@ impl LaneEngine {
                 Self::can_interact_here(&snapshot, &command)
                     && crate::action::spatial::facing_requirement(&snapshot, &command).is_none()
             };
-        let next_swing_blocked = self.next_swing_blocked_for(&snapshot, target);
+        let next_swing_reason = self.next_swing_block_reason(&snapshot, target);
+        let next_swing_blocked = next_swing_reason.is_some();
         let decision = wow_policy::combat::selector::select_action_with_combat_history(
             &snapshot,
             target,
@@ -13118,6 +13246,11 @@ impl LaneEngine {
         if self.diagnostics.is_some() {
             self.combat_evidence
                 .record_selection(&snapshot, target, &decision, next_swing_blocked);
+            if snapshot.state.capabilities.class_id == Some(1)
+                && let Some(rotation) = self.combat_evidence.rotation.as_mut()
+            {
+                rotation["next_swing_guard_reason"] = serde_json::json!(next_swing_reason);
+            }
         }
         let selected = match decision {
             Ok(selected) => selected,
@@ -13937,6 +14070,90 @@ impl LaneEngine {
         keep_running
     }
 
+    /// Apply the one canonical pending/assumed facing lifecycle to an action
+    /// validation snapshot. Local writes are operational evidence only.
+    fn prepare_targeted_facing_snapshot(
+        &mut self,
+        snapshot: &mut Snapshot,
+        original_command: &GameplayCommand,
+        action_origin: PlanOrigin,
+    ) -> bool {
+        if action_origin == PlanOrigin::Recovery
+            && self
+                .pending_facing
+                .as_ref()
+                .is_some_and(|pending| pending.quest.is_some())
+        {
+            self.finish_pending_facing("cancelled", "recovery_action");
+        }
+        if crate::action::spatial::profile(original_command).is_some() {
+            if let Some(pending) = self.pending_facing.as_ref() {
+                let written = pending.written_pose.is_some_and(|pose| {
+                    self.written_facing_is_current(pending, pose)
+                        && pending.origin == action_origin
+                        && crate::action::spatial::profile(original_command)
+                            .is_some_and(|profile| pending.target == Some(profile.target))
+                        && matches!(
+                            original_command,
+                            GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
+                        )
+                });
+                if !written
+                    && (pending.quest.is_some()
+                        || pending.started_at.elapsed() < Duration::from_secs(1))
+                {
+                    self.waiting(
+                        "targeted action is waiting for authoritative facing confirmation".into(),
+                    );
+                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
+                    return false;
+                }
+                let (outcome, reason) = if written {
+                    ("written_fallback", "local_facing_written")
+                } else {
+                    tracing::warn!(lane=?self.state.lane, mover=?pending.mover, orientation=pending.orientation, "facing request had no authoritative update after one second; using the sent direction for action validation");
+                    ("timeout_fallback", "timeout")
+                };
+                if let Some(mover) = pending.mover {
+                    self.assumed_facing = Some(AssumedFacing {
+                        mover,
+                        orientation: pending
+                            .written_pose
+                            .filter(|_| written)
+                            .map_or(pending.orientation, |pose| pose.orientation),
+                        expires_at: Instant::now() + Duration::from_secs(30),
+                        combat_target: if written
+                            || (pending.origin == PlanOrigin::Recovery
+                                && matches!(
+                                    pending.blocked_command,
+                                    GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
+                                )) {
+                            pending.target
+                        } else {
+                            None
+                        },
+                    });
+                }
+                self.finish_pending_facing(outcome, reason);
+            }
+            if let (Some(assumed), Some(player)) =
+                (self.assumed_facing, snapshot.state.position.player.as_mut())
+                && assumed.expires_at > Instant::now()
+                && assumed.applies_to(original_command)
+                && self.state.authoritative.control.mover.is_none()
+                && self.authoritative_player_id() == Some(assumed.mover)
+            {
+                player.orientation = assumed.orientation;
+            } else if self
+                .assumed_facing
+                .is_some_and(|assumed| assumed.expires_at <= Instant::now())
+            {
+                self.assumed_facing = None;
+            }
+        }
+        true
+    }
+
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
         if action.origin == PlanOrigin::SystemPolicy
             && matches!(action.command, GameplayCommand::ChooseQuestReward { .. })
@@ -14042,69 +14259,8 @@ impl LaneEngine {
             return true;
         }
         let mut snapshot = Snapshot::from_state(&self.state.authoritative);
-        if action_origin == PlanOrigin::Recovery
-            && self
-                .pending_facing
-                .as_ref()
-                .is_some_and(|pending| pending.quest.is_some())
-        {
-            self.finish_pending_facing("cancelled", "recovery_action");
-        }
-        if crate::action::spatial::profile(&original_command).is_some() {
-            if let Some(pending) = self.pending_facing.as_ref() {
-                let written = pending.written_pose.is_some_and(|pose| {
-                    self.written_facing_is_current(pending, pose)
-                        && pending.origin == action_origin
-                        && crate::action::spatial::profile(&original_command)
-                            .is_some_and(|profile| pending.target == Some(profile.target))
-                        && matches!(
-                            original_command,
-                            GameplayCommand::Attack(_) | GameplayCommand::Cast { .. }
-                        )
-                });
-                if !written
-                    && (pending.quest.is_some()
-                        || pending.started_at.elapsed() < Duration::from_secs(1))
-                {
-                    self.waiting(
-                        "targeted action is waiting for authoritative facing confirmation".into(),
-                    );
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                }
-                let (outcome, reason) = if written {
-                    ("written_fallback", "local_facing_written")
-                } else {
-                    tracing::warn!(lane=?self.state.lane, mover=?pending.mover, orientation=pending.orientation, "facing request had no authoritative update after one second; using the sent direction for action validation");
-                    ("timeout_fallback", "timeout")
-                };
-                if let Some(mover) = pending.mover {
-                    self.assumed_facing = Some(AssumedFacing {
-                        mover,
-                        orientation: pending
-                            .written_pose
-                            .filter(|_| written)
-                            .map_or(pending.orientation, |pose| pose.orientation),
-                        expires_at: Instant::now() + Duration::from_secs(30),
-                        combat_target: if written { pending.target } else { None },
-                    });
-                }
-                self.finish_pending_facing(outcome, reason);
-            }
-            if let (Some(assumed), Some(player)) =
-                (self.assumed_facing, snapshot.state.position.player.as_mut())
-                && assumed.expires_at > Instant::now()
-                && assumed.applies_to(&original_command)
-                && self.state.authoritative.control.mover.is_none()
-                && self.authoritative_player_id() == Some(assumed.mover)
-            {
-                player.orientation = assumed.orientation;
-            } else if self
-                .assumed_facing
-                .is_some_and(|assumed| assumed.expires_at <= Instant::now())
-            {
-                self.assumed_facing = None;
-            }
+        if !self.prepare_targeted_facing_snapshot(&mut snapshot, &original_command, action_origin) {
+            return true;
         }
         if let GameplayCommand::Loot(target) = &original_command {
             snapshot = self.snapshot_with_post_combat_corpse(snapshot, *target);
@@ -22740,6 +22896,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_bot_loot_close_preserves_corpse_for_safe_retry_without_success_credit() {
+        let (mut engine, _out) = global_loot_fixture(Mission::grind(MissionId(9), ""));
+        let target = EntityId(77);
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::CreatureKilled {
+                    killer: EntityId(1),
+                    victim: target,
+                },
+            ))
+            .await;
+        let baseline_generation = engine.state.authoritative.inventory.bot_loot_generation;
+        engine.pending_quest_action = Some(PendingQuestAction::CorpseLoot {
+            target,
+            baseline_generation,
+            started: Instant::now(),
+        });
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LootOpened {
+                target,
+                ownership: wow_state::LootOwnership::Bot,
+            }))
+            .await;
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::LootInterrupted {
+                    target,
+                    server_confirmed: true,
+                },
+            ))
+            .await;
+        assert!(engine.pending_quest_action.is_none());
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert!(!engine.looted_corpses.contains(&target));
+        assert!(!engine.loot_lifecycle.completed(target, baseline_generation));
+        assert!(
+            engine
+                .post_combat_loot
+                .iter()
+                .any(|corpse| corpse.0 == target)
+        );
+    }
+
+    #[tokio::test]
     async fn global_loot_matching_close_survives_pending_action_preemption() {
         let (mut engine, _out) = global_loot_fixture(Mission::grind(MissionId(9), ""));
         for victim in [EntityId(77), EntityId(78)] {
@@ -25445,6 +25645,257 @@ mod tests {
         }
     }
 
+    fn recovery_facing_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, EntityId) {
+        let (mut engine, proxy, target) = interrupt_fixture();
+        let state = &mut engine.state.authoritative;
+        state.active_casts.clear();
+        let player = EntityId(1);
+        state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
+        let enemy = state.entities.0.get_mut(&target).unwrap();
+        enemy.target = Some(player);
+        enemy.unit_flags = Some(0x0008_0000);
+        (engine, proxy, target)
+    }
+
+    #[tokio::test]
+    async fn recovery_attack_throttle_maintains_moving_attacker_facing_without_duplicate_attack() {
+        let (mut engine, mut proxy, target) = recovery_facing_fixture();
+        let command = GameplayCommand::Attack(target);
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &command)
+        );
+        let original_attack = engine.last_survival_attack;
+        assert!(original_attack.is_some());
+        // A still-aligned duplicate does nothing.
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(proxy.try_recv().is_err());
+        // The current attacker moves behind the player during the retry window.
+        let player_pose = engine.state.authoritative.position.player.unwrap();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(WorldPosition {
+            point: Vec3::new(-2., 0., 0.),
+            ..player_pose
+        });
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        let pending = engine.pending_facing.as_ref().expect("turn request");
+        let face = pending.facing_action_id;
+        let desired = pending.orientation;
+        assert!(
+            matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action)) if action.id() == face
+            && matches!(action.command(), GameplayCommand::FaceDirection { .. }))
+        );
+        assert_eq!(engine.last_survival_attack, original_attack);
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "no repeated turn while awaiting a receipt"
+        );
+        // Existing fenced local-write evidence can settle the turn without
+        // either a server orientation echo or a duplicate attack.
+        let pose = WorldPosition {
+            orientation: desired,
+            ..player_pose
+        };
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                2,
+                ProtocolObservation::FacingWritten {
+                    action: face,
+                    mover: EntityId(1),
+                    position: pose,
+                },
+            ))
+            .await;
+        assert!(!engine.pending_facing.as_ref().unwrap().confirmed);
+        assert_eq!(
+            engine
+                .state
+                .authoritative
+                .position
+                .player
+                .unwrap()
+                .orientation,
+            player_pose.orientation
+        );
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(proxy.try_recv().is_err());
+        assert!(engine.pending_facing.is_none());
+        assert_eq!(engine.last_survival_attack, original_attack);
+        // A second actual bearing change can legitimately require another turn.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(WorldPosition {
+            point: Vec3::new(0., 2., 0.),
+            ..player_pose
+        });
+        assert!(engine.dispatch_survival_action(command, Some(target)).await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if matches!(action.command(), GameplayCommand::FaceDirection { .. })));
+        assert_eq!(engine.last_survival_attack, original_attack);
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recovery_facing_timeout_remains_target_scoped_and_stale_fences_cancel() {
+        let (mut engine, mut proxy, target) = recovery_facing_fixture();
+        let command = GameplayCommand::Attack(target);
+        let pose = engine.state.authoritative.position.player.unwrap();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(WorldPosition {
+            point: Vec3::new(-2., 0., 0.),
+            ..pose
+        });
+        engine.last_survival_attack = Some((target, Instant::now()));
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(proxy.try_recv().is_ok());
+        engine.pending_facing.as_mut().unwrap().started_at =
+            Instant::now() - Duration::from_millis(1100);
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(proxy.try_recv().is_err());
+        let fallback = engine.assumed_facing.expect("existing bounded fallback");
+        assert_eq!(fallback.combat_target, Some(target));
+        assert!(!fallback.applies_to(&GameplayCommand::Attack(EntityId(99))));
+        assert_eq!(
+            engine
+                .state
+                .authoritative
+                .position
+                .player
+                .unwrap()
+                .orientation,
+            pose.orientation
+        );
+        // Another bearing change requests a turn, then an invalidated movement
+        // epoch must discard that pending evidence without issuing another action.
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap()
+            .position = Some(WorldPosition {
+            point: Vec3::new(0., 2., 0.),
+            ..pose
+        });
+        assert!(
+            engine
+                .dispatch_survival_action(command.clone(), Some(target))
+                .await
+        );
+        assert!(proxy.try_recv().is_ok());
+        engine.state.movement_epoch = engine.state.movement_epoch.next();
+        assert!(engine.dispatch_survival_action(command, Some(target)).await);
+        assert!(proxy.try_recv().is_err());
+        assert!(engine.pending_facing.is_none());
+        assert!(engine.assumed_facing.is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_attack_facing_maintenance_preserves_spatial_and_safety_fences() {
+        for scenario in [
+            "unknown",
+            "far",
+            "wrong_map",
+            "no_threat",
+            "dead",
+            "los",
+            "manual",
+            "flee",
+            "moving",
+            "group",
+        ] {
+            let (mut engine, mut proxy, target) = recovery_facing_fixture();
+            let player_pose = engine.state.authoritative.position.player.unwrap();
+            let enemy = engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&target)
+                .unwrap();
+            enemy.position = Some(WorldPosition {
+                point: Vec3::new(-2., 0., 0.),
+                ..player_pose
+            });
+            engine.last_survival_attack = Some((target, Instant::now()));
+            match scenario {
+                "unknown" => enemy.position = None,
+                "far" => enemy.position.as_mut().unwrap().point.x = -20.,
+                "wrong_map" => enemy.position.as_mut().unwrap().map = 1,
+                "no_threat" => enemy.target = Some(EntityId(99)),
+                "dead" => enemy.health = Some((0, 100)),
+                "los" => {
+                    engine.los_blocked.insert(target);
+                }
+                "manual" => engine.state.pause.insert(PauseReasons::PLAYER_CONTROL),
+                "flee" => engine.safety.encounter.decision = "flee",
+                "moving" => engine.state.authoritative.position.moving = true,
+                "group" => {
+                    engine.state.authoritative.group.lifecycle =
+                        wow_state::group::GroupLifecycle::Active
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                engine
+                    .dispatch_survival_action(GameplayCommand::Attack(target), Some(target))
+                    .await
+            );
+            assert!(proxy.try_recv().is_err(), "{scenario}");
+            assert!(engine.pending_facing.is_none(), "{scenario}");
+        }
+    }
+
     #[tokio::test]
     async fn recovery_attack_dedup_does_not_delay_ready_next_swing_spell() {
         let player = EntityId(1);
@@ -27099,6 +27550,10 @@ mod tests {
         assert!(
             engine.next_swing_blocked_for(&snapshot, target),
             "unknown combat cannot start a solo quest queue"
+        );
+        assert_eq!(
+            engine.next_swing_block_reason(&snapshot, target),
+            Some("engagement_not_observed")
         );
         engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Active;
         let snapshot = Snapshot::from_state(&engine.state.authoritative);

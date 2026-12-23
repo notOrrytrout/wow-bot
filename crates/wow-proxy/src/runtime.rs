@@ -141,6 +141,9 @@ struct BotLootLease {
     world: u64,
     response_seen: bool,
     opened: bool,
+    interrupted: bool,
+    collection_interrupted: bool,
+    release_sent: bool,
     deadline: Option<tokio::time::Instant>,
     collect: VecDeque<ClientFrame>,
 }
@@ -160,6 +163,9 @@ impl BotLootLease {
             world,
             response_seen: false,
             opened: false,
+            interrupted: false,
+            collection_interrupted: false,
+            release_sent: false,
             deadline: None,
             collect: VecDeque::new(),
         })
@@ -175,7 +181,7 @@ impl BotLootLease {
     fn open(&mut self, response: &LootResponse, now: tokio::time::Instant) {
         self.response_seen = true;
         self.opened = response.loot_type != 0;
-        if !self.opened {
+        if !self.opened || self.interrupted {
             self.deadline = Some(now);
             return;
         }
@@ -194,6 +200,35 @@ impl BotLootLease {
             Some(now + Duration::from_millis(if self.collect.is_empty() { 750 } else { 250 }));
     }
 
+    fn interrupt(&mut self, now: tokio::time::Instant) {
+        if self.interrupted {
+            return;
+        }
+        self.interrupted = true;
+        self.collection_interrupted = !self.response_seen || !self.collect.is_empty();
+        self.collect.clear();
+        if self.response_seen && !self.release_sent {
+            self.deadline = Some(now);
+        }
+    }
+
+    fn visibly_looting(&self) -> bool {
+        self.opened && !self.interrupted
+    }
+
+    fn close_observation(&self) -> ProtocolObservation {
+        if self.collection_interrupted {
+            ProtocolObservation::LootInterrupted {
+                target: self.target,
+                server_confirmed: true,
+            }
+        } else {
+            ProtocolObservation::LootClosed {
+                ownership: wow_state::observation::LootOwnership::Bot,
+            }
+        }
+    }
+
     fn take_due(&mut self, now: tokio::time::Instant) -> Option<ClientFrame> {
         if self.deadline.is_none_or(|deadline| now < deadline) {
             return None;
@@ -205,6 +240,7 @@ impl BotLootLease {
             return Some(frame);
         }
         self.deadline = None;
+        self.release_sent = true;
         Some(ClientFrame {
             opcode: 0x015F,
             body: self.target.0.to_le_bytes().to_vec(),
@@ -212,13 +248,41 @@ impl BotLootLease {
     }
 }
 
+fn command_interrupts_bot_loot(command: &GameplayCommand) -> bool {
+    matches!(
+        command,
+        GameplayCommand::Attack(_)
+            | GameplayCommand::MoveTo(_)
+            | GameplayCommand::ReleaseSpirit
+            | GameplayCommand::SelfResurrect { .. }
+            | GameplayCommand::ReclaimCorpse { .. }
+    ) || matches!(command, GameplayCommand::Cast { spell, .. }
+            if wow_policy::combat::spells::metadata(*spell).is_some_and(|spell| spell.attack_spell))
+}
+
+// Called only after the incoming bot dispatch passes its existing ownership,
+// world and sequence fences and while the same write gate is held.
+fn interrupt_bot_loot(
+    current: &mut Option<BotLootLease>,
+    owner: crate::ownership::OwnershipSnapshot,
+    world: u64,
+    now: tokio::time::Instant,
+) -> Option<ClientFrame> {
+    let lease = current
+        .as_mut()
+        .filter(|lease| lease.is_current(owner, world))?;
+    lease.interrupt(now);
+    lease.take_due(now)
+}
+
 async fn abandon_bot_loot(account: &AccountRuntime, current: &mut Option<BotLootLease>) {
-    if current.take().is_some_and(|lease| lease.opened) {
+    if let Some(lease) = current.take().filter(|lease| lease.opened) {
         let _ = account
             .session_tx
             .send(SessionMessage::Observation(
-                ProtocolObservation::LootClosed {
-                    ownership: wow_state::observation::LootOwnership::Bot,
+                ProtocolObservation::LootInterrupted {
+                    target: lease.target,
+                    server_confirmed: false,
                 },
             ))
             .await;
@@ -319,16 +383,28 @@ async fn observe_bot_loot(
                 })
                 .await;
             }
-            let _ = observe(ProtocolObservation::LootClosed {
-                ownership: wow_state::observation::LootOwnership::Bot,
-            })
-            .await;
+            let _ = observe(lease.close_observation()).await;
             *current = None;
             true
         }
         0x0162 | 0x0163 => lease.opened,
         _ => false,
     }
+}
+
+async fn write_bot_loot_frame<W: tokio::io::AsyncWrite + Unpin>(
+    shared: &SharedRuntime,
+    name: &str,
+    writer: &mut W,
+    encoder: &mut wow_srp::wrath_header::ClientEncrypterHalf,
+    frame: &ClientFrame,
+) -> Result<()> {
+    log_loot_wire_packet(name, "bot_to_server", frame.opcode, &frame.body);
+    shared
+        .action_logs
+        .packet(name, "proxy", "C2S", frame.opcode, &frame.body)
+        .await;
+    write_client_frame(writer, encoder, frame).await
 }
 
 macro_rules! write_due_bot_loot {
@@ -341,12 +417,7 @@ macro_rules! write_due_bot_loot {
                 Ok(())
             } else if let Some(frame) = lease.take_due(tokio::time::Instant::now()) {
                 let name = &$account.config.account_name;
-                log_loot_wire_packet(name, "bot_to_server", frame.opcode, &frame.body);
-                $shared
-                    .action_logs
-                    .packet(name, "proxy", "C2S", frame.opcode, &frame.body)
-                    .await;
-                write_client_frame($writer, $encoder, &frame).await
+                write_bot_loot_frame(&$shared, name, $writer, $encoder, &frame).await
             } else {
                 Ok(())
             }
@@ -2501,6 +2572,7 @@ async fn configured_world(
                             tracing::warn!(account=%account_name, source="bot", destination=?destination, reason, "dropped bot movement outside the accepted position bounds");
                             continue;
                         }
+                        let interrupts_loot = command_interrupts_bot_loot(&command);
                         let command_is_stop = matches!(&command, GameplayCommand::StopMovement);
                         let command_is_move = matches!(&command, GameplayCommand::MoveTo(_));
                         match encode_gameplay_command(
@@ -2529,7 +2601,19 @@ async fn configured_world(
                                     tracing::warn!(account=%account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during encoding");
                                     continue;
                                 }
+                                if interrupts_loot && dispatch.bot_stamp().is_some() {
+                                    let loot_owner = *ownership_state.borrow();
+                                    if let Some(release) = interrupt_bot_loot(&mut bot_loot, loot_owner, movement_world_generation, tokio::time::Instant::now())
+                                        && let Err(error) = write_bot_loot_frame(&shared, &account_name, &mut uw, &mut up_enc, &release).await
+                                    { break Err(error); }
+                                }
                                 if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
+                                if interrupts_loot && dispatch.bot_stamp().is_some()
+                                    && bot_loot.as_ref().is_some_and(|lease| lease.interrupted)
+                                    && let Err(error) = sync_bot_loot_visual_kneel(false, &mut bot_loot_visual_kneel, &mut dw, &mut down_enc).await
+                                {
+                                    break Err(error);
+                                }
                                 if taxi_activation { taxi_request_until=Some(std::time::Instant::now()+Duration::from_secs(5)); }
                                 if let Some(lease) = loot_candidate {
                                     bot_loot = Some(lease);
@@ -2822,8 +2906,8 @@ async fn configured_world(
                         && current.movement_epoch == loot_owner.movement_epoch
                 };
                 let should_kneel = suppress_bot_loot_frame
-                    && bot_loot.as_ref().is_some_and(|lease| lease.opened)
-                    || (bot_loot_visual_kneel && bot_loot.is_some());
+                    && bot_loot.as_ref().is_some_and(BotLootLease::visibly_looting)
+                    || (bot_loot_visual_kneel && bot_loot.as_ref().is_some_and(BotLootLease::visibly_looting));
                 if let Err(error) = sync_bot_loot_visual_kneel(
                     should_kneel,
                     &mut bot_loot_visual_kneel,
@@ -3359,6 +3443,13 @@ async fn run_headless_world_session(
                                 if !dispatch.is_current(*account.ownership_state.borrow(), movement_world_generation) {
                                     tracing::warn!(account=%account.config.account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during headless encoding");
                                     continue;
+                                }
+                                let loot_owner = *account.ownership_state.borrow();
+                                if command_interrupts_bot_loot(&command) && dispatch.bot_stamp().is_some()
+                                    && let Some(release) = interrupt_bot_loot(&mut bot_loot, loot_owner, movement_world_generation, tokio::time::Instant::now())
+                                {
+                                    let name = &account.config.account_name;
+                                    write_bot_loot_frame(&shared, name, &mut writer, &mut enc, &release).await?;
                                 }
                                 write_client_frame(&mut writer, &mut enc, &frame).await?;
                                 taxi.dispatched(&dispatch, player_guid, canonical_position, tokio::time::Instant::now());
@@ -4118,6 +4209,107 @@ mod bot_loot_target_tests {
                 .opcode,
             0x015F
         );
+    }
+
+    #[test]
+    fn combat_interrupt_releases_current_bot_loot_once_without_waiting_or_claiming_items() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let mut ownership = AccountOwnership::new(ControlMode::Bot);
+        let original = ownership.snapshot();
+        let target = EntityId(22);
+        let command = GameplayCommand::Loot(target);
+        let dispatch = GameplayDispatch::BotAction {
+            command: command.clone(),
+            action_id: None,
+            generation: original.generation,
+            movement_epoch: original.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        let now = tokio::time::Instant::now();
+        let response = LootResponse {
+            guid: 22,
+            loot_type: 1,
+            error: None,
+            gold: 1,
+            slots: vec![3],
+        };
+        let new_lease = || BotLootLease::for_command(&command, &dispatch).unwrap();
+        let mut current = Some(new_lease());
+        current.as_mut().unwrap().open(&response, now);
+        assert!(current.as_ref().unwrap().visibly_looting());
+        assert!(command_interrupts_bot_loot(&GameplayCommand::Attack(
+            EntityId(29)
+        )));
+        assert!(command_interrupts_bot_loot(&GameplayCommand::MoveTo(
+            wow_domain::Vec3::default()
+        )));
+        assert!(command_interrupts_bot_loot(&GameplayCommand::ReleaseSpirit));
+        assert!(!command_interrupts_bot_loot(&command));
+        assert!(!command_interrupts_bot_loot(
+            &GameplayCommand::QueryQuestGivers
+        ));
+        let release =
+            interrupt_bot_loot(&mut current, original, 8, now).expect("immediate release");
+        assert_eq!(release.opcode, 0x015F);
+        assert_eq!(release.body, target.0.to_le_bytes());
+        let lease = current.as_ref().unwrap();
+        assert!(!lease.visibly_looting());
+        assert!(
+            matches!(lease.close_observation(), ProtocolObservation::LootInterrupted { target: closed, server_confirmed: true } if closed == target)
+        );
+        assert!(interrupt_bot_loot(&mut current, original, 8, now).is_none());
+        assert!(
+            current
+                .as_mut()
+                .unwrap()
+                .take_due(now + Duration::from_secs(6))
+                .is_none()
+        );
+        // Interrupted before a response: do not send a speculative release. A
+        // later matching open is closed immediately without collection or a pose.
+        current = Some(new_lease());
+        assert!(interrupt_bot_loot(&mut current, original, 8, now).is_none());
+        current.as_mut().unwrap().open(&response, now);
+        assert!(!current.as_ref().unwrap().visibly_looting());
+        assert_eq!(
+            current.as_mut().unwrap().take_due(now).unwrap().opcode,
+            0x015F
+        );
+        // If all collection writes already happened, expedite close without
+        // turning the ordinary transaction into interrupted collection.
+        current = Some(new_lease());
+        current.as_mut().unwrap().open(&response, now);
+        let due = now + Duration::from_millis(250);
+        assert_eq!(
+            current.as_mut().unwrap().take_due(due).unwrap().opcode,
+            0x015E
+        );
+        assert_eq!(
+            current.as_mut().unwrap().take_due(due).unwrap().opcode,
+            0x0108
+        );
+        assert_eq!(
+            interrupt_bot_loot(&mut current, original, 8, due)
+                .unwrap()
+                .opcode,
+            0x015F
+        );
+        assert!(matches!(
+            current.as_ref().unwrap().close_observation(),
+            ProtocolObservation::LootClosed { .. }
+        ));
+        // No lease or stale owner/world cannot issue a release against the user's window.
+        assert!(interrupt_bot_loot(&mut None, original, 8, now).is_none());
+        current = Some(new_lease());
+        current.as_mut().unwrap().open(&response, now);
+        assert!(interrupt_bot_loot(&mut current, original, 9, now).is_none());
+        ownership.player_attached_manual_off();
+        assert!(interrupt_bot_loot(&mut current, ownership.snapshot(), 8, now).is_none());
+        assert!(current.as_ref().unwrap().visibly_looting());
     }
 
     #[test]

@@ -210,6 +210,12 @@ pub enum ProtocolObservation {
     LootClosed {
         ownership: LootOwnership,
     },
+    /// Bot-owned loot ended without confirmed complete collection.
+    /// A matching server release is distinct from a local ownership/world abandonment.
+    LootInterrupted {
+        target: EntityId,
+        server_confirmed: bool,
+    },
     VendorOpened {
         vendor: EntityId,
     },
