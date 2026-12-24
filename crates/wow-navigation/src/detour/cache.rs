@@ -76,7 +76,6 @@ struct GeometryTile {
     path: PathBuf,
     geometry: Arc<super::surface::IndexedTile>,
     identity: AssetIdentity,
-    walkable_slope_angle: f32,
 }
 
 impl<'a> GeometryBatch<'a> {
@@ -107,7 +106,6 @@ impl<'a> GeometryBatch<'a> {
                     path,
                     geometry,
                     identity: tile.identity,
-                    walkable_slope_angle: tile.raw.walkable_slope_angle,
                 })
             })
             .as_ref()
@@ -225,22 +223,8 @@ impl NavigationData {
         let mut agent = None::<crate::vmap::GroundAgent>;
         for point in points {
             let tile = batch.tile_at(*point)?;
-            let header = &tile.geometry.header;
-            let next = crate::vmap::GroundAgent {
-                radius: header.walkable_radius,
-                height: header.walkable_height,
-                slope_degrees: tile.walkable_slope_angle,
-                climb: header.walkable_climb,
-            };
-            if !next.valid() {
-                return None;
-            }
-            agent = Some(agent.map_or(next, |old| crate::vmap::GroundAgent {
-                radius: old.radius.max(next.radius),
-                height: old.height.max(next.height),
-                slope_degrees: old.slope_degrees.min(next.slope_degrees),
-                climb: old.climb.min(next.climb),
-            }));
+            let next = crate::vmap::GroundAgent::from_header(&tile.geometry.header)?;
+            agent = Some(agent.map_or(next, |old| old.merge(next)));
         }
         agent.filter(|value| batch.is_current() && value.valid())
     }

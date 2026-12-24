@@ -366,12 +366,21 @@ pub(super) fn find_loaded_path_with_retry(
     end: PolygonRef,
     initial_limit: usize,
     maximum_limit: usize,
+    excluded_edges: &HashSet<(PolygonRef, PolygonRef)>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<PolygonRef>> {
     if !graph.same_component(start, end) {
         return Err(NavigationError::Disconnected { explored: None }.into());
     }
-    let result = find_loaded_path(tiles, graph.edges(), start, end, initial_limit, cancelled);
+    let result = find_loaded_path_excluding(
+        tiles,
+        graph.edges(),
+        start,
+        end,
+        initial_limit,
+        excluded_edges,
+        cancelled,
+    );
     let expanded_limit = maximum_limit.min(graph.len());
     if result
         .as_ref()
@@ -381,8 +390,16 @@ pub(super) fn find_loaded_path_with_retry(
         // A short geometric distance can still require a large detour. Retry
         // only budget exhaustion, within the configured hard cap.
         ensure_route_not_cancelled(cancelled)?;
-        return find_loaded_path(tiles, graph.edges(), start, end, expanded_limit, cancelled)
-            .map_err(navigation_search_limit);
+        return find_loaded_path_excluding(
+            tiles,
+            graph.edges(),
+            start,
+            end,
+            expanded_limit,
+            excluded_edges,
+            cancelled,
+        )
+        .map_err(navigation_search_limit);
     }
     result.map_err(navigation_search_limit)
 }
@@ -393,6 +410,26 @@ pub(super) fn find_loaded_path(
     start: PolygonRef,
     end: PolygonRef,
     max_visited: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<PolygonRef>> {
+    find_loaded_path_excluding(
+        tiles,
+        graph,
+        start,
+        end,
+        max_visited,
+        &HashSet::new(),
+        cancelled,
+    )
+}
+
+fn find_loaded_path_excluding(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    start: PolygonRef,
+    end: PolygonRef,
+    max_visited: usize,
+    excluded_edges: &HashSet<(PolygonRef, PolygonRef)>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<PolygonRef>> {
     let limit = max_visited.max(1);
@@ -432,7 +469,7 @@ pub(super) fn find_loaded_path(
         }
         let current_center = loaded_polygon_center(tiles, node.polygon)?;
         for edge in graph.get(&node.polygon).into_iter().flatten() {
-            if closed.contains(&edge.to) {
+            if closed.contains(&edge.to) || excluded_edges.contains(&(node.polygon, edge.to)) {
                 continue;
             }
             let neighbor_center = loaded_polygon_center(tiles, edge.to)?;

@@ -189,6 +189,17 @@ impl LocalVisionFrame {
     /// Rank at most four existing side openings. These are planner hints,
     /// never authorized steps. Near support dominates distant preview.
     pub fn ranked_openings(&self) -> Vec<Vec3> {
+        self.rank_openings(false)
+    }
+
+    /// Stronger recovery hints require independent static clearance for
+    /// each supporting ray through the opening. Unknown remains unknown.
+    /// These are still planner inputs, not direct movement authority.
+    pub fn ranked_verified_openings(&self) -> Vec<Vec3> {
+        self.rank_openings(true)
+    }
+
+    fn rank_openings(&self, require_static: bool) -> Vec<Vec3> {
         if self.drop_ahead {
             return Vec::new();
         }
@@ -198,7 +209,11 @@ impl LocalVisionFrame {
         let same_floor_through_opening = |column: usize| {
             (0..OPENING_ROWS).all(|row| {
                 self.cells[row][column] == VisionCell::Clear
-                    && self.static_clearance[row][column] != StaticClearance::Blocked
+                    && (if require_static {
+                        self.static_clearance[row][column] == StaticClearance::Clear
+                    } else {
+                        self.static_clearance[row][column] != StaticClearance::Blocked
+                    })
                     && self.ground_heights[row][column].is_some_and(|height| {
                         height.is_finite()
                             && (height - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE
@@ -357,6 +372,26 @@ impl LocalVisionFrame {
         (row < NEAR_VISION_ROWS && column < VISION_COLUMNS).then_some((row, column))
     }
 
+    /// Ground support metrics remain separate from static body clearance.
+    pub(crate) fn refresh_support_clearance(&mut self) {
+        let clearance = |column: usize| {
+            self.cells
+                .iter()
+                .position(|row| row[column] != VisionCell::Clear)
+                .map_or(VISION_RANGE_YARDS, |row| row as f32 * CELL_DEPTH)
+        };
+        self.center_clearance_yards = CENTER_COLUMNS
+            .clone()
+            .map(clearance)
+            .fold(VISION_RANGE_YARDS, f32::min);
+        self.left_clearance_yards = (0..*CENTER_COLUMNS.start())
+            .map(clearance)
+            .fold(0., f32::max);
+        self.right_clearance_yards = (*CENTER_COLUMNS.end() + 1..VISION_COLUMNS)
+            .map(clearance)
+            .fold(0., f32::max);
+    }
+
     pub fn is_fresh(&self, now: Instant, current: WorldPosition, facing: f32) -> bool {
         let facing_delta = (facing - self.facing + std::f32::consts::PI)
             .rem_euclid(std::f32::consts::TAU)
@@ -435,31 +470,20 @@ impl LocalVisionFrame {
                 }
             }
         }
-        let clearance = |column: usize| {
-            cells
-                .iter()
-                .position(|row| row[column] != VisionCell::Clear)
-                .map_or(VISION_RANGE_YARDS, |row| row as f32 * CELL_DEPTH)
-        };
-        Some(Self {
+        let mut frame = Self {
             origin,
             facing,
             sampled_at,
-            center_clearance_yards: CENTER_COLUMNS
-                .clone()
-                .map(clearance)
-                .fold(VISION_RANGE_YARDS, f32::min),
-            left_clearance_yards: (0..*CENTER_COLUMNS.start())
-                .map(clearance)
-                .fold(0., f32::max),
-            right_clearance_yards: (*CENTER_COLUMNS.end() + 1..VISION_COLUMNS)
-                .map(clearance)
-                .fold(0., f32::max),
+            center_clearance_yards: 0.,
+            left_clearance_yards: 0.,
+            right_clearance_yards: 0.,
             cells,
             ground_heights,
             static_clearance: [[StaticClearance::Unknown; VISION_COLUMNS]; VISION_ROWS],
             drop_ahead,
-        })
+        };
+        frame.refresh_support_clearance();
+        Some(frame)
     }
 }
 

@@ -104,6 +104,8 @@ pub struct DetourTileHeader {
     pub walkable_height: f32,
     pub walkable_radius: f32,
     pub walkable_climb: f32,
+    /// Slope from the enclosing validated MMAP asset, not Detour's payload.
+    pub walkable_slope_angle: f32,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }
@@ -279,12 +281,12 @@ impl MmapTile {
     }
 
     pub fn detour_tile(&self) -> Result<DetourTile> {
-        DetourTile::parse(&self.payload)
+        DetourTile::parse(&self.payload, self.walkable_slope_angle)
     }
 }
 
 impl DetourTile {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(super) fn parse(bytes: &[u8], walkable_slope_angle: f32) -> Result<Self> {
         let mut reader = PacketReader::new(bytes);
         if reader.u32()? != DETOUR_NAVMESH_MAGIC || reader.u32()? != DETOUR_VERSION {
             bail!("Detour tile header is incompatible");
@@ -444,6 +446,7 @@ impl DetourTile {
                 walkable_height,
                 walkable_radius,
                 walkable_climb,
+                walkable_slope_angle,
                 bounds_min,
                 bounds_max,
             },
@@ -798,6 +801,7 @@ pub(super) fn test_tile(vertices: Vec<[f32; 3]>, polygon_vertices: &[&[u16]]) ->
             walkable_height: 2.0,
             walkable_radius: 0.5,
             walkable_climb: 1.0,
+            walkable_slope_angle: 60.0,
             bounds_min: [0.0; 3],
             bounds_max: [30.0; 3],
         },

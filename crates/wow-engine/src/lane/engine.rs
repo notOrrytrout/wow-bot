@@ -273,7 +273,7 @@ struct RoutePlanJob {
     cancellation: crate::runtime::CancellationToken,
     started_at: Instant,
     deadline_exceeded: bool,
-    task: JoinHandle<Result<(Vec3, wow_navigation::PlannedRoute), RoutePlanError>>,
+    task: JoinHandle<Result<(Vec3, wow_navigation::PlannedRoute, bool), RoutePlanError>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -9203,7 +9203,12 @@ impl LaneEngine {
                 };
                 if stale.is_none() {
                     match result {
-                        Ok(Ok((destination, plan))) => {
+                        Ok(Ok((destination, plan, used_recovery_hint))) => {
+                            if matches!(movement.route_turn, route_turn::RouteTurn::Obstruction)
+                                && !used_recovery_hint
+                            {
+                                movement.route_turn = Default::default();
+                            }
                             if !ground_risk.allows_route(player, plan.points()) {
                                 return self
                                     .defer_ground_effect_route(
@@ -9633,7 +9638,7 @@ impl LaneEngine {
                     )
                     .map_err(|rejection| rejection.error)?;
                     interruption()?;
-                    return Ok((center, plan));
+                    return Ok((center, plan, false));
                 }
                 let mut last_error = None;
                 let mut invalid_route = None;
@@ -9807,7 +9812,7 @@ impl LaneEngine {
                                 }),
                             );
                         }
-                        return Ok((destination, plan));
+                        return Ok((destination, plan, via.is_some() && candidate_via.is_some()));
                     }
                 }
                 interruption()?;

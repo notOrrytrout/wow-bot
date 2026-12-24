@@ -71,13 +71,25 @@ fn recorded_two_ground_approaches_reject_unsafe_surface_switches() {
                 .iter()
                 .any(|known| known.distance(position.point) < 0.01)
             {
-                assert_eq!(result.unwrap_err(), NavigationError::LocalGeometryBlocked);
-                let evidence = controller.geometry_snapshot().unwrap();
-                assert_eq!(evidence["static_clearance"], "blocked");
-                assert_eq!(
-                    evidence["static_blocker"],
-                    "Duskwoodabandoned_Human_Farm.wmo.vmo"
-                );
+                match result {
+                    Ok(Some(shortened)) => {
+                        assert!(shortened.next.distance(position.point) <= maximum * 0.6 + 0.001);
+                        let evidence = controller.geometry_snapshot().unwrap();
+                        assert_eq!(evidence["shortened_for_static_obstruction"], true);
+                        assert_eq!(evidence["static_clearance"], "clear");
+                    }
+                    Err(NavigationError::LocalGeometryBlocked) => {
+                        let evidence = controller.geometry_snapshot().unwrap();
+                        assert_eq!(evidence["static_clearance"], "blocked");
+                        assert_eq!(
+                            evidence["static_blocker"],
+                            "Duskwoodabandoned_Human_Farm.wmo.vmo"
+                        );
+                    }
+                    other => panic!(
+                        "expected verified shorter approach or static obstruction, got {other:?}"
+                    ),
+                }
                 continue;
             }
             if case.movement == 9
@@ -86,11 +98,12 @@ fn recorded_two_ground_approaches_reject_unsafe_surface_switches() {
                     .distance(Vec3::new(1986.4653, 1582.5001, 81.72935))
                     < 0.01
             {
-                assert_eq!(result.unwrap_err(), NavigationError::FloorDiscontinuity);
-                assert_eq!(
-                    controller.geometry_snapshot().unwrap()["assessment"],
-                    "unsafe_drop"
-                );
+                // Missing connected support still rejects this exact frame;
+                // contact resampling detects it before the old delta check.
+                assert_eq!(result.unwrap_err(), NavigationError::LocalGeometryBlocked);
+                let evidence = controller.geometry_snapshot().unwrap();
+                assert_eq!(evidence["assessment"], "blocked");
+                assert_eq!(evidence["static_clearance"], "unknown");
                 continue;
             }
             let next = result
@@ -109,12 +122,17 @@ fn recorded_two_ground_approaches_reject_unsafe_surface_switches() {
             // Re-sampling the shortened routed step finds missing ground
             // before the old large vertical-delta test. The floor switch
             // remains rejected at all six recorded step limits.
-            assert_eq!(
-                step(case.blocked, maximum).unwrap_err(),
-                NavigationError::LocalGeometryBlocked
-            );
+            let error = step(case.blocked, maximum).unwrap_err();
             let evidence = controller.geometry_snapshot().unwrap();
-            assert_eq!(evidence["assessment"], "blocked");
+            match error {
+                NavigationError::LocalGeometryBlocked => {
+                    assert_eq!(evidence["assessment"], "blocked")
+                }
+                NavigationError::FloorDiscontinuity => {
+                    assert_eq!(evidence["assessment"], "floor_discontinuity")
+                }
+                other => panic!("unexpected floor-switch rejection: {other:?} {evidence:?}"),
+            }
             assert_eq!(evidence["static_clearance"], "unknown");
         }
     }

@@ -282,6 +282,44 @@ impl LocalVisionHistory {
     /// Consume a bounded suggestion to ask the existing route planner for a
     /// new safe path. Only a caller-confirmed failed or stalled route may act
     /// on this advisory evidence. A progressing or pending route always wins.
+    fn replan_allowed(
+        &mut self,
+        current: VisionContext,
+        now: Instant,
+        route_state: VisionRouteState,
+        last_progress_at: Instant,
+    ) -> bool {
+        self.refresh_context(current, now)
+            && matches!(
+                route_state,
+                VisionRouteState::Stalled | VisionRouteState::Failed
+            )
+            && last_progress_at <= now
+            && !self.last_replan_at.is_some_and(|previous| {
+                now.checked_duration_since(previous)
+                    .is_none_or(|age| age < REPLAN_COOLDOWN)
+            })
+    }
+
+    /// A fresh exact collision is stronger than two advisory blocked scans.
+    /// Still require a fresh connected opening and the same recovery cooldown.
+    pub(super) fn should_replan_exact_obstruction(
+        &mut self,
+        current: VisionContext,
+        now: Instant,
+        last_progress_at: Instant,
+    ) -> bool {
+        if !self.replan_allowed(current, now, VisionRouteState::Failed, last_progress_at)
+            || !self
+                .latest_fresh(current, now)
+                .is_some_and(|(frame, _)| !frame.ranked_verified_openings().is_empty())
+        {
+            return false;
+        }
+        self.last_replan_at = Some(now);
+        true
+    }
+
     pub(super) fn should_replan(
         &mut self,
         current: VisionContext,
@@ -289,17 +327,7 @@ impl LocalVisionHistory {
         route_state: VisionRouteState,
         last_progress_at: Instant,
     ) -> bool {
-        if !self.refresh_context(current, now)
-            || !matches!(
-                route_state,
-                VisionRouteState::Stalled | VisionRouteState::Failed
-            )
-            || last_progress_at > now
-            || self.last_replan_at.is_some_and(|previous| {
-                now.checked_duration_since(previous)
-                    .is_none_or(|age| age < REPLAN_COOLDOWN)
-            })
-        {
+        if !self.replan_allowed(current, now, route_state, last_progress_at) {
             return false;
         }
         let mut records = self.frames.iter().rev();
@@ -422,6 +450,31 @@ mod tests {
             now,
             middle.map(|cell| frame(request, cell))
         ));
+    }
+
+    #[test]
+    fn exact_collision_requires_verified_opening_and_respects_cooldown() {
+        let now = Instant::now();
+        let pose = context(now);
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(pose, now).unwrap();
+        let mut observed = frame(request, VisionCell::Blocked);
+        assert!(history.record(request, pose, now, Some(observed.clone())));
+        assert!(!history.should_replan_exact_obstruction(pose, now, now));
+        history.clear();
+        let next = now + SAMPLE_INTERVAL;
+        let pose = VisionContext {
+            position_observed_at: next,
+            ..pose
+        };
+        let request = history.begin_sample(pose, next).unwrap();
+        observed.sampled_at = next;
+        observed.static_clearance =
+            [[wow_navigation::vmap::StaticClearance::Clear; VISION_COLUMNS]; VISION_ROWS];
+        assert!(history.record(request, pose, next, Some(observed)));
+        assert!(!history.should_replan(pose, next, VisionRouteState::Failed, now));
+        assert!(history.should_replan_exact_obstruction(pose, next, now));
+        assert!(!history.should_replan_exact_obstruction(pose, next, now));
     }
 
     #[test]

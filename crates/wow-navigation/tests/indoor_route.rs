@@ -66,8 +66,9 @@ fn sampled_portal_route_preserves_shape_but_rejects_verified_fence() {
                 assert!(
                     current
                         .point
-                        .distance(Vec3::new(-5585.736, -476.403, 397.689))
-                        < 0.05
+                        .distance(Vec3::new(-5586.0273, -476.6946, 397.61664))
+                        < 0.05,
+                    "terminal position={current:?} evidence={evidence:?}"
                 );
                 return;
             }

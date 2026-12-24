@@ -275,38 +275,103 @@ fn route_between_loaded_polygons(
         );
         return Ok(route);
     }
-    let corridor = crate::timing::measure(
-        |t| &mut t.polygon_search_us,
-        || {
-            find_loaded_path_with_retry(
-                tiles,
-                graph,
-                start.0,
-                end.0,
-                max_visited,
-                tuning.long_route_max_visited_nodes,
-                cancelled,
-            )
-        },
-    )?;
-    crate::timing::corridor(corridor.len());
-    ensure_route_not_cancelled(cancelled)?;
-    let route = corridor_surface_route(
-        tiles,
-        graph.edges(),
-        &corridor,
-        start.1,
-        end.1,
-        tuning.terrain_sample_spacing_yards,
-        cancelled,
-    )?;
-    tracing::debug!(
-        corridor_polygons = corridor.len(),
-        execution_points = route.len(),
-        sample_spacing_yards = tuning.terrain_sample_spacing_yards,
-        "built collision-constrained navigation corridor"
-    );
-    Ok(route)
+    let mut excluded = HashSet::new();
+    let mut grade_failure = None::<String>;
+    // Try the normal corridor plus at most three specific edge exclusions.
+    // All smoothing and fallback routes receive the same exact grade gate.
+    for attempt in 0..=3 {
+        let corridor = match crate::timing::measure(
+            |t| &mut t.polygon_search_us,
+            || {
+                find_loaded_path_with_retry(
+                    tiles,
+                    graph,
+                    start.0,
+                    end.0,
+                    max_visited,
+                    tuning.long_route_max_visited_nodes,
+                    &excluded,
+                    cancelled,
+                )
+            },
+        ) {
+            Ok(corridor) => corridor,
+            Err(_error) if grade_failure.is_some() => {
+                ensure_route_not_cancelled(cancelled)?;
+                return Err(NavigationError::NoRoute {
+                    detail: grade_failure.unwrap(),
+                }
+                .into());
+            }
+            Err(error) => return Err(error),
+        };
+        crate::timing::corridor(corridor.len());
+        ensure_route_not_cancelled(cancelled)?;
+        match corridor_surface_route(
+            tiles,
+            graph.edges(),
+            &corridor,
+            start.1,
+            end.1,
+            tuning.terrain_sample_spacing_yards,
+            cancelled,
+        ) {
+            Ok(route) => {
+                tracing::debug!(
+                    corridor_polygons = corridor.len(),
+                    execution_points = route.len(),
+                    grade_alternate_attempt = attempt,
+                    "built collision-constrained navigation corridor"
+                );
+                return Ok(route);
+            }
+            Err(error) => {
+                let Some(violation) = error.downcast_ref::<RouteGradeViolation>() else {
+                    return Err(error);
+                };
+                grade_failure = Some(violation.to_string());
+                if attempt == 3 {
+                    break;
+                }
+                // If the steep detail is within a polygon, retry a different
+                // portal to that polygon; if it is a transition, exclude
+                // only that directed edge. A valid path may still use other
+                // parts of the same polygon on this or later requests.
+                let edge = corridor
+                    .windows(2)
+                    .find(|pair| {
+                        pair[0] == violation.from_polygon && pair[1] == violation.to_polygon
+                    })
+                    .map(|pair| (pair[0], pair[1]))
+                    .or_else(|| {
+                        corridor
+                            .iter()
+                            .position(|p| *p == violation.to_polygon)
+                            .and_then(|index| {
+                                if index > 0 {
+                                    Some((corridor[index - 1], corridor[index]))
+                                } else if corridor.len() > 1 {
+                                    Some((corridor[0], corridor[1]))
+                                } else {
+                                    None
+                                }
+                            })
+                    });
+                if !edge.is_some_and(|edge| excluded.insert(edge)) {
+                    break;
+                }
+                tracing::debug!(
+                    ?edge,
+                    attempt,
+                    "retrying a local alternate corridor after grade rejection"
+                );
+            }
+        }
+    }
+    Err(NavigationError::NoRoute {
+        detail: grade_failure.unwrap_or_else(|| "no grade-valid connected route".into()),
+    }
+    .into())
 }
 
 /// When ordinary ground polygons are disconnected, an extracted Detour
@@ -478,6 +543,49 @@ fn route_to_off_mesh_transition_entry(
 /// on the current polygon or one of its graph-connected neighbors, and large
 /// vertical layer changes are rejected.  If any sample cannot be proven to be
 /// on that connected walkable surface, normal A* corridor routing takes over.
+/// A particular checked candidate chord crosses an unsupported grade.
+/// Retain the local polygon identity only for a bounded, request-local
+/// alternate-corridor search; never mutate the shared graph/tile cache.
+#[derive(Debug)]
+struct RouteGradeViolation {
+    from_polygon: PolygonRef,
+    to_polygon: PolygonRef,
+    from: DetourPoint,
+    to: DetourPoint,
+}
+
+impl std::fmt::Display for RouteGradeViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "dense connected route grade exceeds the baked agent limit at {:?} -> {:?} ({:?} -> {:?})",
+            self.from.to_wow(),
+            self.to.to_wow(),
+            self.from_polygon,
+            self.to_polygon
+        )
+    }
+}
+impl std::error::Error for RouteGradeViolation {}
+
+fn route_grade_supported(
+    from: DetourPoint,
+    to: DetourPoint,
+    previous: crate::vmap::GroundAgent,
+    next: crate::vmap::GroundAgent,
+) -> bool {
+    let run = (to.x - from.x).hypot(to.z - from.z);
+    if run <= 0.001 {
+        return (to.y - from.y).abs() <= PORTAL_EPSILON;
+    }
+    let to_world = |point: DetourPoint| {
+        let (x, y, z) = point.to_wow();
+        wow_domain::Vec3::new(x, y, z)
+    };
+    let agent = previous.merge(next);
+    agent.supports_grade(to_world(from), to_world(to))
+}
+
 pub(super) fn connected_direct_surface_route(
     tiles: &[DetourTile],
     graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
@@ -549,6 +657,18 @@ pub(super) fn connected_direct_surface_route(
             if vertical_step > MAX_SAMPLE_VERTICAL_DELTA_YARDS {
                 continue;
             }
+            let Some(previous_agent) = tiles
+                .get(polygon.tile)
+                .and_then(|tile| crate::vmap::GroundAgent::from_header(&tile.header))
+            else {
+                continue;
+            };
+            let Some(next_agent) = crate::vmap::GroundAgent::from_header(&tile.header) else {
+                continue;
+            };
+            if !route_grade_supported(previous, surface, previous_agent, next_agent) {
+                continue;
+            }
             let expected_vertical = (surface.y - raw.y).abs();
             let score = horizontal * 10.0 + expected_vertical + vertical_step * 0.1;
             if best
@@ -582,10 +702,23 @@ pub(super) fn connected_direct_surface_route(
     {
         return Ok(None);
     }
+    let Some(end_agent) = tiles
+        .get(end.0.tile)
+        .and_then(|tile| crate::vmap::GroundAgent::from_header(&tile.header))
+    else {
+        return Ok(None);
+    };
+    if !route_grade_supported(last, end.1, end_agent, end_agent) {
+        return Ok(None);
+    }
     if route.len() < 2 {
         route.push(end.1);
-    } else if let Some(last) = route.last_mut() {
-        *last = end.1;
+    } else {
+        // Endpoint normalization must not introduce a vertical snap.
+        if !route_grade_supported(route[route.len() - 2], end.1, end_agent, end_agent) {
+            return Ok(None);
+        }
+        *route.last_mut().unwrap() = end.1;
     }
     Ok(Some(route))
 }
@@ -910,13 +1043,35 @@ pub(super) fn corridor_midpoint_surface_route(
 
     for (index, polygon) in corridor.iter().copied().enumerate() {
         current = surface_point_in_polygon(tiles, polygon, current)?;
-        if let Some(last) = route.last_mut()
+        if let Some(last) = route.last().copied()
             && (last.x - current.x).abs() <= PORTAL_EPSILON
             && (last.z - current.z).abs() <= PORTAL_EPSILON
             && (last.y - current.y).abs()
                 <= tiles[polygon.tile].header.walkable_climb + PORTAL_EPSILON
         {
-            last.y = current.y;
+            if let Some(before) = route
+                .len()
+                .checked_sub(2)
+                .and_then(|i| route.get(i).copied())
+                && (last.y - current.y).abs() > PORTAL_EPSILON
+            {
+                let previous_polygon = corridor[sample_polygons[route.len() - 2]];
+                let previous_agent =
+                    crate::vmap::GroundAgent::from_header(&tiles[previous_polygon.tile].header)
+                        .context("portal previous grade is unavailable")?;
+                let agent = crate::vmap::GroundAgent::from_header(&tiles[polygon.tile].header)
+                    .context("portal grade is unavailable")?;
+                if !route_grade_supported(before, current, previous_agent, agent) {
+                    return Err(RouteGradeViolation {
+                        from_polygon: previous_polygon,
+                        to_polygon: polygon,
+                        from: before,
+                        to: current,
+                    }
+                    .into());
+                }
+            }
+            route.last_mut().unwrap().y = current.y;
             if let Some(last_polygon) = sample_polygons.last_mut() {
                 *last_polygon = index;
             }
@@ -1471,7 +1626,9 @@ pub(super) fn append_polygon_surface_segment(
         let y = tile
             .surface_height(polygon.polygon, point.x, point.z)
             .context("navigation corridor sample has no walkable surface")?;
-        Ok(DetourPoint { y, ..point })
+        let agent = crate::vmap::GroundAgent::from_header(&tile.header)
+            .context("navigation corridor agent grade is unavailable")?;
+        Ok((DetourPoint { y, ..point }, agent, polygon))
     })
 }
 
@@ -1498,6 +1655,14 @@ pub(super) fn corridor_surface_at_point(
     corridor: &[PolygonRef],
     point: DetourPoint,
 ) -> Option<DetourPoint> {
+    corridor_surface_with_grade(tiles, corridor, point).map(|(surface, _, _)| surface)
+}
+
+fn corridor_surface_with_grade(
+    tiles: &[DetourTile],
+    corridor: &[PolygonRef],
+    point: DetourPoint,
+) -> Option<(DetourPoint, crate::vmap::GroundAgent, PolygonRef)> {
     const HORIZONTAL_EPSILON: f32 = 0.08;
     corridor
         .iter()
@@ -1512,14 +1677,15 @@ pub(super) fn corridor_surface_at_point(
             // Overlapping floors can share X/Z. Keep the surface closest to the
             // expected funnel height so a ground route cannot jump layers.
             let vertical = (candidate.y - point.y).abs();
-            Some((horizontal, vertical, candidate))
+            let agent = crate::vmap::GroundAgent::from_header(&tile.header)?;
+            Some((horizontal, vertical, candidate, agent, polygon))
         })
         .min_by(|left, right| {
             left.0
                 .total_cmp(&right.0)
                 .then_with(|| left.1.total_cmp(&right.1))
         })
-        .map(|(_, _, candidate)| candidate)
+        .map(|(_, _, candidate, agent, polygon)| (candidate, agent, polygon))
 }
 
 pub(super) fn append_corridor_surface_segment(
@@ -1534,7 +1700,7 @@ pub(super) fn append_corridor_surface_segment(
         |t| &mut t.collision_validation_us,
         || {
             append_sampled_surface_segment(start, end, sample_spacing, route, |point| {
-                corridor_surface_at_point(tiles, corridor, point)
+                corridor_surface_with_grade(tiles, corridor, point)
                     .context("funnel shortcut leaves the walkable navigation corridor")
             })
         },
@@ -1546,23 +1712,43 @@ fn append_sampled_surface_segment(
     end: DetourPoint,
     sample_spacing: f32,
     route: &mut Vec<DetourPoint>,
-    surface_at: impl Fn(DetourPoint) -> Result<DetourPoint>,
+    surface_at: impl Fn(DetourPoint) -> Result<(DetourPoint, crate::vmap::GroundAgent, PolygonRef)>,
 ) -> Result<()> {
     let distance = (end.x - start.x).hypot(end.z - start.z);
     let steps = (distance / sample_spacing.max(0.25)).ceil().max(1.0) as usize;
+    let (mut previous, mut previous_agent, mut previous_polygon) = surface_at(start)?;
+    let dense_per_step = (distance / steps as f32 / super::vision::CONNECTED_SURFACE_SAMPLE_YARDS)
+        .ceil()
+        .max(1.) as usize;
     for step in 1..=steps {
-        let ratio = step as f32 / steps as f32;
-        let point = DetourPoint {
-            x: start.x + (end.x - start.x) * ratio,
-            y: start.y + (end.y - start.y) * ratio,
-            z: start.z + (end.z - start.z) * ratio,
-        };
-        let surface = surface_at(point)?;
-        if route.last().is_none_or(|last| {
-            (last.x - surface.x).hypot(last.z - surface.z) > 0.01
-                || (last.y - surface.y).abs() > 0.01
-        }) {
-            route.push(surface);
+        for substep in 1..=dense_per_step {
+            let ratio = ((step - 1) as f32 + substep as f32 / dense_per_step as f32) / steps as f32;
+            let point = DetourPoint {
+                x: start.x + (end.x - start.x) * ratio,
+                y: start.y + (end.y - start.y) * ratio,
+                z: start.z + (end.z - start.z) * ratio,
+            };
+            let (surface, agent, polygon) = surface_at(point)?;
+            if !route_grade_supported(previous, surface, previous_agent, agent) {
+                return Err(RouteGradeViolation {
+                    from_polygon: previous_polygon,
+                    to_polygon: polygon,
+                    from: previous,
+                    to: surface,
+                }
+                .into());
+            }
+            previous = surface;
+            previous_agent = agent;
+            previous_polygon = polygon;
+            if substep == dense_per_step
+                && route.last().is_none_or(|last| {
+                    (last.x - surface.x).hypot(last.z - surface.z) > 0.01
+                        || (last.y - surface.y).abs() > 0.01
+                })
+            {
+                route.push(surface);
+            }
         }
     }
     Ok(())

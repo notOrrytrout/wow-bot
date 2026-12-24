@@ -74,7 +74,12 @@ tile load is necessary for the route-prefix comparison.
 Vision may suggest one bounded route repair per owned movement after two
 distinct fresh, verified near-center blockages and a real blocked movement
 step or operational progress stall. A progressing route or running planning job
-is never interrupted by the advisory sensor. A confirmed side opening is a
+is never interrupted by the advisory sensor. An exact static collision can
+request repair immediately if the latest fresh frame identifies a connected
+opening with verified static clearance. Unknown clearance does not qualify.
+The existing cooldown and ownership checks still apply. A checked recovery
+route can turn the stopped character toward its first exact validated segment
+before movement resumes. A confirmed side opening is a
 candidate waypoint only: the existing grounded route planner must validate
 both legs to the original destination. When fresh near blockage qualifies for
 repair, the worker invalidates only the matching installed reusable corridor
@@ -84,6 +89,14 @@ freshness, route and ownership fences. All normal route installation, risk,
 step, ownership and time-budget checks remain in force. Missing or invalid
 openings fall back to ordinary checked planning rather than direct movement.
 There is a three-second repair cooldown across route replacements.
+
+Route admission checks dense connected-surface grade against the baked MMAP
+agent limit. It can check a bounded number of alternative corridors without
+a persistent geometry blacklist. An exact static collision can permit a
+smaller step in the same route direction only after a complete new support,
+grade and body-clearance check. A low WMO floor departure uses verified
+supporting faces at the sampled foot positions. Non-supporting faces remain
+obstacles. These checks do not establish dynamic collision clearance.
 
 The navigation diagnostic snapshot includes the local vision fan, forward and
 side clearances, drop and verified blockage flags, the sampled origin

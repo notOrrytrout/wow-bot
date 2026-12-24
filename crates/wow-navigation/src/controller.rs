@@ -78,6 +78,13 @@ pub struct MovementStep {
     pub remaining: f32,
 }
 
+#[derive(Clone, Copy)]
+struct RouteStepTarget {
+    waypoint: Vec3,
+    index: usize,
+    final_waypoint: bool,
+}
+
 #[derive(Clone, Debug)]
 struct RouteCursor {
     revision: u64,
@@ -214,7 +221,20 @@ struct GeometryEvidence {
     assessment: Option<LocalRouteAssessment>,
     static_clearance: Option<StaticClearance>,
     static_blocker: Option<String>,
+    shortened_for_static_obstruction: bool,
     ground_contact_failure: Option<GroundContactFailure>,
+}
+
+/// Classification of the most recent exact owned ground-step rejection.
+/// Advisory vision cells do not supply this execution evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalGeometryFailureKind {
+    StaticObstruction,
+    GroundSupport,
+    UnsafeGrade,
+    Unknown,
+    Stale,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -304,6 +324,38 @@ impl MovementController {
         )
     }
 
+    /// Read current exact evidence, not an older vision frame or a prior
+    /// corridor's failure. A caller may use this to choose recovery policy.
+    pub fn local_geometry_failure(
+        &self,
+        current: WorldPosition,
+    ) -> Option<LocalGeometryFailureKind> {
+        let guard = lock_recover(&self.geometry);
+        let evidence = guard.as_ref()?;
+        let first = evidence.probes.as_ref()?.first()?;
+        if evidence.map != current.map
+            || evidence.recorded_at.elapsed() > LOCAL_VISION_MAX_AGE
+            || *first != [current.point.x, current.point.y, current.point.z]
+        {
+            return None;
+        }
+        use LocalGeometryFailureKind as Failure;
+        Some(match (evidence.assessment, evidence.static_clearance) {
+            (Some(LocalRouteAssessment::Clear), Some(StaticClearance::Blocked)) => {
+                Failure::StaticObstruction
+            }
+            (
+                Some(LocalRouteAssessment::Clear),
+                Some(StaticClearance::Clear | StaticClearance::Separating),
+            ) => return None,
+            (Some(LocalRouteAssessment::Blocked), _) => Failure::GroundSupport,
+            (Some(LocalRouteAssessment::UnsafeDrop), _) => Failure::UnsafeGrade,
+            (Some(LocalRouteAssessment::Stale), _) => Failure::Stale,
+            (None, _) => Failure::Unavailable,
+            _ => Failure::Unknown,
+        })
+    }
+
     pub fn geometry_snapshot(&self) -> Option<serde_json::Value> {
         let evidence = lock_recover(&self.geometry).clone()?;
         let samples = evidence.sample.as_ref().map(|sample| {
@@ -335,6 +387,7 @@ impl MovementController {
             "coverage":"sampled_navmesh_support_only",
             "static_clearance":evidence.static_clearance.unwrap_or(StaticClearance::Unknown),
             "static_blocker":evidence.static_blocker,
+            "shortened_for_static_obstruction":evidence.shortened_for_static_obstruction,
             "dynamic_observations":"not_assessed",
             "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
             "ground_contact_failure":evidence.ground_contact_failure,
@@ -527,11 +580,21 @@ impl MovementController {
                     else {
                         continue;
                     };
+                    if !agent.supports_grade(from, to) {
+                        frame.cells[row][column] = VisionCell::UnsafeDrop;
+                        if to.z < from.z
+                            && (VISION_COLUMNS / 2 - 1..=VISION_COLUMNS / 2).contains(&column)
+                        {
+                            frame.drop_ahead = true;
+                        }
+                        continue;
+                    }
                     frame.static_clearance[row][column] =
                         cache.clearance(&self.vmaps_dir, current.map, from, to, agent);
                 }
             }
         }
+        frame.refresh_support_clearance();
         Some(frame)
     }
 
@@ -680,6 +743,7 @@ impl MovementController {
                 for waypoint in [waypoints[side], waypoints[1 - side]] {
                     if let Ok(plan) =
                         self.plan_route_via_until(current, waypoint, destination, route_cancelled)
+                        && plan.integrity_issue().is_none()
                     {
                         return Ok(plan);
                     }
@@ -860,17 +924,88 @@ impl MovementController {
         // The route cursor already advances past reached intermediate points.
         let (waypoint, route_index, final_waypoint) =
             self.ground_route_waypoint(navigation, current, destination)?;
+        let target = RouteStepTarget {
+            waypoint,
+            index: route_index,
+            final_waypoint,
+        };
+        let result = self.checked_routed_ground_step(
+            navigation,
+            current,
+            target,
+            acceptable_range,
+            use_3d_arrival,
+        );
+        if !matches!(result, Err(NavigationError::LocalGeometryBlocked))
+            || self.local_geometry_failure(current)
+                != Some(LocalGeometryFailureKind::StaticObstruction)
+        {
+            return result;
+        }
+
+        // A full step can touch a shallow stair riser before its feet reach
+        // the next tread. Retry only shorter collinear steps toward the same
+        // already accepted waypoint. Each candidate repeats the normal
+        // grounding, grade, exact support and static body checks. Never
+        // approach a known obstacle through it or introduce lateral steering.
+        let original = lock_recover(&self.geometry).clone();
+        let started = Instant::now();
+        let old_distance = (waypoint.x - current.point.x).hypot(waypoint.y - current.point.y);
+        for fraction in [0.6, 0.4, 0.25] {
+            let maximum = self.maximum_step * fraction;
+            if maximum < 0.10 || started.elapsed() >= Duration::from_millis(35) {
+                break;
+            }
+            let controller = self.clone().with_maximum_step(maximum);
+            let Ok(Some(step)) = controller.checked_routed_ground_step(
+                navigation,
+                current,
+                target,
+                acceptable_range,
+                use_3d_arrival,
+            ) else {
+                continue;
+            };
+            let progress =
+                old_distance - (waypoint.x - step.next.x).hypot(waypoint.y - step.next.y);
+            // No microsteps that perpetuate a collision loop.
+            if progress < 0.10 {
+                continue;
+            }
+            if let Some(evidence) = lock_recover(&self.geometry).as_mut() {
+                evidence.shortened_for_static_obstruction = true;
+            }
+            return Ok(Some(step));
+        }
+        *lock_recover(&self.geometry) = original;
+        result
+    }
+
+    fn checked_routed_ground_step(
+        &self,
+        navigation: &NavigationData,
+        current: WorldPosition,
+        target: RouteStepTarget,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+    ) -> Result<Option<MovementStep>, NavigationError> {
         let Some(mut step) = self.routed_ground_step(
             current,
-            waypoint,
-            final_waypoint,
+            target.waypoint,
+            target.final_waypoint,
             acceptable_range,
             use_3d_arrival,
         )?
         else {
             return Ok(None);
         };
-        self.apply_routed_ground_height(navigation, current, waypoint, route_index, &mut step)?;
+        self.apply_routed_ground_height(
+            navigation,
+            current,
+            target.waypoint,
+            target.index,
+            &mut step,
+        )?;
         self.validate_local_geometry(navigation, current, step)?;
         Ok(Some(step))
     }
@@ -946,6 +1081,7 @@ impl MovementController {
             assessment,
             static_clearance,
             static_blocker,
+            shortened_for_static_obstruction: false,
             ground_contact_failure: None,
         });
         Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)?;
@@ -1063,6 +1199,7 @@ impl MovementController {
             assessment: None,
             static_clearance: None,
             static_blocker: None,
+            shortened_for_static_obstruction: false,
             ground_contact_failure: Some(GroundContactFailure {
                 observed_z: current.point.z,
                 destination: requested,
@@ -1079,8 +1216,26 @@ impl MovementController {
         probe: Vec3,
         navigation: Option<&NavigationData>,
     ) -> f32 {
-        if let Some(floor) = lock_recover(&self.floors).height(&self.vmaps_dir, current.map, probe)
-        {
+        let agent = navigation.and_then(|nav| {
+            nav.ground_agent(
+                current.map,
+                &[
+                    [current.point.x, current.point.y, current.point.z],
+                    [probe.x, probe.y, probe.z],
+                ],
+            )
+        });
+        let floor = {
+            let mut cache = lock_recover(&self.floors);
+            match (navigation, agent) {
+                (_, Some(agent)) => {
+                    cache.support_height(&self.vmaps_dir, current.map, probe, agent)
+                }
+                (None, None) => cache.height(&self.vmaps_dir, current.map, probe),
+                (Some(_), None) => None,
+            }
+        };
+        if let Some(floor) = floor {
             return floor;
         }
         let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y) else {
@@ -1105,15 +1260,7 @@ impl MovementController {
         // still fail the ordinary execution checks. VMAP floor heights never
         // take this terrain-only fallback.
         if (refined - probe.z).abs() <= 0.5
-            && let Some(agent) = navigation.and_then(|nav| {
-                nav.ground_agent(
-                    current.map,
-                    &[
-                        [current.point.x, current.point.y, current.point.z],
-                        [probe.x, probe.y, probe.z],
-                    ],
-                )
-            })
+            && let Some(agent) = agent
             && agent.supports_grade(current.point, probe)
             && !agent.supports_grade(
                 current.point,
@@ -1630,6 +1777,7 @@ mod tests {
             assessment: None,
             static_clearance: None,
             static_blocker: None,
+            shortened_for_static_obstruction: false,
             ground_contact_failure: None,
         });
         let geometry = controller.geometry_snapshot().unwrap();

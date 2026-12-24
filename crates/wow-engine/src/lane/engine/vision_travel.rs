@@ -2,7 +2,7 @@
 use super::local_vision::{VisionContext, VisionOwner, VisionRouteState};
 use super::*;
 use wow_navigation::{
-    LocomotionMode,
+    LocalGeometryFailureKind, LocomotionMode,
     detour::{LocalVisionFrame, VISION_MAX_AGE, VISION_MAX_ORIGIN_DELTA},
 };
 
@@ -222,12 +222,23 @@ impl LaneEngine {
         let Some(context) = self.navigation_vision_context(movement, player, locomotion) else {
             return false;
         };
-        if !self.local_vision.should_replan(
-            context,
-            Instant::now(),
-            route_state,
-            movement.last_progress_at,
-        ) {
+        let exact_obstruction = route_state == VisionRouteState::Failed
+            && self.movement_controller.as_ref().is_some_and(|controller| {
+                controller.local_geometry_failure(player)
+                    == Some(LocalGeometryFailureKind::StaticObstruction)
+            });
+        let now = Instant::now();
+        let admitted = if exact_obstruction {
+            self.local_vision.should_replan_exact_obstruction(
+                context,
+                now,
+                movement.last_progress_at,
+            )
+        } else {
+            self.local_vision
+                .should_replan(context, now, route_state, movement.last_progress_at)
+        };
+        if !admitted {
             return false;
         }
         let Some(authority) = self.vision_via_authority(movement) else {
@@ -235,7 +246,17 @@ impl LaneEngine {
         };
         let evidence = self.local_vision.latest_fresh(context, Instant::now());
         let opening = evidence.and_then(|(frame, _)| {
-            VisionVia::from_frame(frame, movement.route_target(), authority)
+            if exact_obstruction {
+                Some(VisionVia {
+                    origin: frame.origin,
+                    sampled_at: frame.sampled_at,
+                    point: frame.ranked_verified_openings().into_iter().next()?,
+                    goal: movement.route_target(),
+                    authority,
+                })
+            } else {
+                VisionVia::from_frame(frame, movement.route_target(), authority)
+            }
         });
         let origin_provenance = evidence.map(|(_, provenance)| provenance);
         self.diagnostic(
@@ -245,6 +266,7 @@ impl LaneEngine {
                 "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
                 "destination":movement.destination, "opening":opening.map(|hint| hint.point),
                 "route_state":format!("{route_state:?}"),
+                "exact_static_obstruction":exact_obstruction,
                 "vision_origin_provenance":origin_provenance,
             }),
         );
@@ -267,8 +289,15 @@ impl LaneEngine {
         movement.vision_blocked_since = None;
         movement.vision_repair_attempted = true;
         movement.vision_via = opening;
+        if exact_obstruction {
+            movement.route_turn = super::route_turn::RouteTurn::Obstruction;
+        }
         self.waiting(
-            "vision observed repeated near-field ground blockage; checking an alternate grounded route".into(),
+            if exact_obstruction {
+                "exact static obstruction; checking a verified connected opening"
+            } else {
+                "vision observed repeated near-field ground blockage; checking an alternate grounded route"
+            }.into(),
         );
         true
     }

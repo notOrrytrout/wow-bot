@@ -53,6 +53,26 @@ pub(crate) struct GroundAgent {
 }
 
 impl GroundAgent {
+    pub(crate) fn from_header(header: &crate::detour::DetourTileHeader) -> Option<Self> {
+        let agent = Self {
+            radius: header.walkable_radius,
+            height: header.walkable_height,
+            slope_degrees: header.walkable_slope_angle,
+            climb: header.walkable_climb,
+        };
+        agent.valid().then_some(agent)
+    }
+
+    /// Conservative profile across a route/tile seam.
+    pub(crate) fn merge(self, next: Self) -> Self {
+        Self {
+            radius: self.radius.max(next.radius),
+            height: self.height.max(next.height),
+            slope_degrees: self.slope_degrees.min(next.slope_degrees),
+            climb: self.climb.min(next.climb),
+        }
+    }
+
     pub(crate) fn valid(self) -> bool {
         self.radius.is_finite()
             && self.height.is_finite()
@@ -210,6 +230,114 @@ impl CollisionModel {
     }
 }
 
+#[derive(Clone)]
+struct FloorContact {
+    position: Vec3,
+    triangle: [Point; 3],
+    tile: PathBuf,
+    tile_identity: AssetIdentity,
+    model: PathBuf,
+    model_identity: AssetIdentity,
+    placement_origin: Point,
+    rotation: [Point; 3],
+    scale: f64,
+}
+
+impl FloorContact {
+    fn current(&self) -> bool {
+        asset_identity(&self.tile) == Some(self.tile_identity)
+            && asset_identity(&self.model) == Some(self.model_identity)
+    }
+
+    fn same_placement(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.model_identity == other.model_identity
+            && self.placement_origin == other.placement_origin
+            && self.rotation == other.rotation
+            && self.scale == other.scale
+    }
+
+    fn matches_placement(
+        &self,
+        placement: &Placement,
+        tile: &Path,
+        model_identity: Option<AssetIdentity>,
+    ) -> bool {
+        placement.wmo
+            && placement.path.as_deref() == Some(self.model.as_path())
+            && model_identity == Some(self.model_identity)
+            && tile == self.tile
+            && placement.origin == self.placement_origin
+            && placement.rotation == self.rotation
+            && placement.scale == self.scale
+    }
+}
+
+/// A low downward transition with real supporting faces at every probe.
+/// This is supporting-contact evidence, not a permission to move through
+/// another model or a face that remains above the destination.
+struct FloorDeparture {
+    contacts: Vec<FloorContact>,
+    to: Vec3,
+}
+
+impl FloorDeparture {
+    fn current(&self) -> bool {
+        self.contacts.iter().all(FloorContact::current)
+    }
+
+    fn supports(
+        &self,
+        triangle: [Point; 3],
+        placement: &Placement,
+        tile: &Path,
+        model_identity: Option<AssetIdentity>,
+        agent: GroundAgent,
+    ) -> bool {
+        if !walkable_face(triangle, agent) {
+            return false;
+        }
+        // A face covering the lower endpoint above its confirmed support
+        // is a possible upper floor/ceiling, never departure contact.
+        if floor_height_at(triangle, self.to)
+            .is_some_and(|height| height > self.to.z + CONTACT_EPSILON as f32)
+        {
+            return false;
+        }
+        let Some(first) = self.contacts.first() else {
+            return false;
+        };
+        let from = first.position;
+        let Some(start_plane) = plane_height(triangle, as_point(from)) else {
+            return false;
+        };
+        let Some(end_plane) = plane_height(triangle, as_point(self.to)) else {
+            return false;
+        };
+        if (start_plane - f64::from(from.z)).abs() > SUPPORT_MATCH_YARDS
+            || end_plane > f64::from(from.z) + CONTACT_EPSILON
+            || end_plane < f64::from(self.to.z) - SUPPORT_MATCH_YARDS
+        {
+            return false;
+        }
+        self.contacts.iter().any(|support| {
+            // Only the upper support the foot actually occupied, or a
+            // directly edge-connected walkable face on that same instance.
+            support.position.z > self.to.z + CONTACT_EPSILON as f32
+                && support.matches_placement(placement, tile, model_identity)
+                && (triangle == support.triangle
+                    || (triangle
+                        .iter()
+                        .filter(|v| support.triangle.contains(v))
+                        .count()
+                        >= 2
+                        && plane_height(triangle, as_point(support.position)).is_some_and(|h| {
+                            (h - f64::from(support.position.z)).abs() <= SUPPORT_MATCH_YARDS
+                        })))
+        })
+    }
+}
+
 type TileEntry = (AssetIdentity, Arc<Vec<Placement>>);
 type ModelEntry = (Option<AssetIdentity>, Option<Arc<CollisionModel>>);
 
@@ -320,11 +448,34 @@ impl FloorCache {
     }
 
     pub fn height(&mut self, root: &Path, map: u32, point: Vec3) -> Option<f32> {
+        self.floor_contact(root, map, point, None, Instant::now())
+            .map(|contact| contact.position.z)
+    }
+
+    pub(crate) fn support_height(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: GroundAgent,
+    ) -> Option<f32> {
+        self.floor_contact(root, map, point, Some(agent), Instant::now())
+            .map(|contact| contact.position.z)
+    }
+
+    fn floor_contact(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: Option<GroundAgent>,
+        started: Instant,
+    ) -> Option<FloorContact> {
         let x = grid_coordinate(point.x).ok()? as u32;
         let y = grid_coordinate(point.y).ok()? as u32;
-        let path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
-        let placements = self.tile(&path)?;
-        let identity = self.tiles.get(&path)?.0;
+        let tile_path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
+        let placements = self.tile(&tile_path)?;
+        let tile_identity = self.tiles.get(&tile_path)?.0;
         let center = as_point(point);
         let bounds = Bounds::new(
             [
@@ -338,10 +489,9 @@ impl FloorCache {
                 center[2] + f64::from(FLOOR_MATCH_YARDS),
             ],
         )?;
-        let mut best = None::<f32>;
+        let mut best = None::<FloorContact>;
         let mut used = BTreeMap::new();
         let mut examined = 0usize;
-        let started = Instant::now();
         for placement in placements.iter().filter(|p| p.wmo) {
             if placement.world_bounds.is_some_and(|p| !p.overlaps(bounds)) {
                 continue;
@@ -353,7 +503,7 @@ impl FloorCache {
                 continue;
             };
             let entry = used.entry(path.clone()).or_insert_with(|| self.model(path));
-            let Some(model) = entry.1.as_ref() else {
+            let (Some(model_identity), Some(model)) = (entry.0, entry.1.as_ref()) else {
                 continue;
             };
             for face in model.faces_in(local_bounds) {
@@ -364,24 +514,86 @@ impl FloorCache {
                 if !face.bounds.overlaps(local_bounds) {
                     continue;
                 }
-                let [a, b, c] = face.points.map(|v| {
-                    let [x, y, z] = placement.world(v).map(|v| v as f32);
-                    [x, z, y]
-                });
-                if let Some(height) = triangle_height_xz(point.x, point.y, a, b, c)
+                let triangle = face.points.map(|v| placement.world(v));
+                if agent.is_some_and(|agent| !walkable_face(triangle, agent)) {
+                    continue;
+                }
+                if let Some(height) = floor_height_at(triangle, point)
                     && (height - point.z).abs() <= FLOOR_MATCH_YARDS
-                    && best.is_none_or(|old| (height - point.z).abs() < (old - point.z).abs())
+                    && best.as_ref().is_none_or(|old| {
+                        (height - point.z).abs() < (old.position.z - point.z).abs()
+                    })
                 {
-                    best = Some(height);
+                    best = Some(FloorContact {
+                        position: Vec3 { z: height, ..point },
+                        triangle,
+                        tile: tile_path.clone(),
+                        tile_identity,
+                        model: path.clone(),
+                        model_identity,
+                        placement_origin: placement.origin,
+                        rotation: placement.rotation,
+                        scale: placement.scale,
+                    });
                 }
             }
         }
-        // M2 props never choose the supporting floor. A known WMO floor can
-        // refine the routed height; this is not a claim of complete clearance.
-        if asset_identity(&path) != Some(identity) || !models_current(&used) {
+        // This proves a local supporting floor only, not complete collision coverage.
+        if asset_identity(&tile_path) != Some(tile_identity) || !models_current(&used) {
             return None;
         }
         best
+    }
+
+    fn floor_departure(
+        &mut self,
+        root: &Path,
+        map: u32,
+        from: Vec3,
+        to: Vec3,
+        agent: GroundAgent,
+        started: Instant,
+    ) -> Option<FloorDeparture> {
+        let drop = from.z - to.z;
+        if drop <= CONTACT_EPSILON as f32
+            || drop > agent.low_riser()
+            || !agent.supports_grade(from, to)
+        {
+            return None;
+        }
+        let probes = crate::detour::local_segment_points(from, to)?;
+        let mut contacts = Vec::<FloorContact>::with_capacity(probes.len());
+        for p in probes {
+            if started.elapsed() >= MAX_QUERY_TIME {
+                return None;
+            }
+            let point = Vec3::new(p[0], p[1], p[2]);
+            let contact = self.floor_contact(root, map, point, Some(agent), started)?;
+            let z = contact.position.z;
+            if z < to.z - CONTACT_EPSILON as f32
+                || z > from.z + CONTACT_EPSILON as f32
+                || (z - point.z).abs() > agent.low_riser() + CONTACT_EPSILON as f32
+            {
+                return None;
+            }
+            if let Some(previous) = contacts.last()
+                && (!previous.same_placement(&contact)
+                    || contact.position.z > previous.position.z + CONTACT_EPSILON as f32
+                    || !agent.supports_grade(previous.position, contact.position))
+            {
+                return None;
+            }
+            contacts.push(contact);
+        }
+        let first = contacts.first()?;
+        let last = contacts.last()?;
+        if (first.position.z - from.z).abs() > CONTACT_EPSILON as f32
+            || (last.position.z - to.z).abs() > CONTACT_EPSILON as f32
+            || first.triangle == last.triangle
+        {
+            return None;
+        }
+        Some(FloorDeparture { contacts, to })
     }
 
     /// Check the continuously swept upright body, not merely an endpoint or
@@ -454,6 +666,8 @@ impl FloorCache {
         let mut covered = true;
         let mut hit = None;
         let mut separating = false;
+        let mut departure = None::<Option<FloorDeparture>>;
+        let mut used_departure = false;
         let mut used = BTreeMap::new();
         let mut used_tiles = BTreeMap::new();
         let mut examined = 0usize;
@@ -461,15 +675,15 @@ impl FloorCache {
         let started = Instant::now();
         'tiles: for x in min_x..=max_x {
             for y in min_y..=max_y {
-                let path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
-                let Some(placements) = self.tile(&path) else {
+                let tile_path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
+                let Some(placements) = self.tile(&tile_path) else {
                     covered = false;
                     continue;
                 };
-                let Some((identity, _)) = self.tiles.get(&path) else {
+                let Some((identity, _)) = self.tiles.get(&tile_path) else {
                     return (Unknown, None);
                 };
-                used_tiles.insert(path, *identity);
+                used_tiles.insert(tile_path.clone(), *identity);
                 for placement in placements.iter() {
                     if placement.world_bounds.is_some_and(|p| !p.overlaps(bounds)) {
                         continue;
@@ -489,7 +703,8 @@ impl FloorCache {
                         covered = false;
                         continue;
                     };
-                    let (_, model) = used.entry(path.clone()).or_insert_with(|| self.model(path));
+                    let (model_identity, model) =
+                        used.entry(path.clone()).or_insert_with(|| self.model(path));
                     let Some(model) = model else {
                         covered = false;
                         continue;
@@ -512,6 +727,34 @@ impl FloorCache {
                             .map(|body| triangle_distance_squared(*body, triangle))
                             .fold(f64::INFINITY, f64::min);
                         if distance <= radius * radius {
+                            // A verified low step down may touch the exact
+                            // upper support during the straight body sweep.
+                            // Reuse real floor contacts at dense probes;
+                            // never exempt arbitrary WMO or M2 geometry.
+                            if placement.wmo {
+                                let evidence = departure.get_or_insert_with(|| {
+                                    self.floor_departure(
+                                        root,
+                                        map,
+                                        Vec3::new(from[0] as f32, from[1] as f32, from[2] as f32),
+                                        Vec3::new(to[0] as f32, to[1] as f32, to[2] as f32),
+                                        agent,
+                                        started,
+                                    )
+                                });
+                                if evidence.as_ref().is_some_and(|trace| {
+                                    trace.supports(
+                                        triangle,
+                                        placement,
+                                        &tile_path,
+                                        *model_identity,
+                                        agent,
+                                    )
+                                }) {
+                                    used_departure = true;
+                                    continue;
+                                }
+                            }
                             // A current server pose or prior support contact can
                             // already overlap the conservative body margin.
                             // Allow separation, never movement deeper into a
@@ -541,6 +784,11 @@ impl FloorCache {
                 .iter()
                 .any(|(path, identity)| asset_identity(path) != Some(*identity))
             || !models_current(&used)
+            || (used_departure
+                && !departure
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(FloorDeparture::current))
         {
             return (Unknown, None);
         }
@@ -737,6 +985,25 @@ fn edges(t: [Point; 3]) -> [(Point, Point); 3] {
     [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
 }
 
+fn floor_height_at(triangle: [Point; 3], point: Vec3) -> Option<f32> {
+    let [a, b, c] = triangle.map(|v| [v[0] as f32, v[2] as f32, v[1] as f32]);
+    triangle_height_xz(point.x, point.y, a, b, c)
+}
+
+fn plane_height(triangle: [Point; 3], point: Point) -> Option<f64> {
+    let n = cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0]));
+    (n[2].abs() > 1e-9).then(|| {
+        triangle[0][2]
+            - (n[0] * (point[0] - triangle[0][0]) + n[1] * (point[1] - triangle[0][1])) / n[2]
+    })
+}
+
+fn walkable_face(triangle: [Point; 3], agent: GroundAgent) -> bool {
+    let n = cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0]));
+    let len = norm2(n).sqrt();
+    len > 1e-9 && n[2].abs() / len >= f64::from(agent.slope_degrees).to_radians().cos()
+}
+
 fn support_contact(
     triangle: [Point; 3],
     from: Point,
@@ -770,16 +1037,10 @@ fn support_contact(
     {
         return true;
     }
-    let n = cross(sub(triangle[1], triangle[0]), sub(triangle[2], triangle[0]));
-    let len = norm2(n).sqrt();
-    if len <= 1e-9 || n[2].abs() / len < f64::from(agent.slope_degrees).to_radians().cos() {
-        return false;
-    }
-    [from, to].into_iter().all(|p| {
-        let plane_height = triangle[0][2]
-            - (n[0] * (p[0] - triangle[0][0]) + n[1] * (p[1] - triangle[0][1])) / n[2];
-        (p[2] - plane_height).abs() <= SUPPORT_MATCH_YARDS
-    })
+    walkable_face(triangle, agent)
+        && [from, to].into_iter().all(|p| {
+            plane_height(triangle, p).is_some_and(|h| (p[2] - h).abs() <= SUPPORT_MATCH_YARDS)
+        })
 }
 
 fn point_segment_squared(p: Point, a: Point, b: Point) -> f64 {
@@ -1157,7 +1418,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs local extracted VMAP assets"]
-    fn captured_fence_and_tree_steps_intersect_collision_models() {
+    fn captured_obstacle_steps_intersect_collision_models() {
         let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap()).join("vmaps");
         let mut cache = FloorCache::default();
         for (model, from, to) in [
@@ -1170,6 +1431,31 @@ mod tests {
                 "Elwynntreecanopy02.m2.vmo",
                 Vec3::new(-8_994.61, -107.461, 85.808),
                 Vec3::new(-8995.315, -107.326, 85.865),
+            ),
+            (
+                "Duskwoodabandoned_Human_Farm.wmo.vmo",
+                Vec3::new(1987.7947, 1582.1227, 81.70804),
+                Vec3::new(1987.1401, 1582.3085, 81.805115),
+            ),
+            (
+                "Duskwoodabandoned_Human_Farm.wmo.vmo",
+                Vec3::new(1987.1433, 1582.3076, 81.80471),
+                Vec3::new(1986.4668, 1582.4998, 81.73149),
+            ),
+            (
+                "Crate02.m2.vmo",
+                Vec3::new(-6219.5044, 321.47955, 383.23325),
+                Vec3::new(-6219.4116, 321.0356, 383.25516),
+            ),
+            (
+                "Dunmoroghstonefence01.m2.vmo",
+                Vec3::new(-5585.736, -476.40277, 397.6889),
+                Vec3::new(-5586.2207, -476.88733, 397.55652),
+            ),
+            (
+                "Md_Icecave02.wmo.vmo",
+                Vec3::new(-5671.266, 722.6027, 388.87793),
+                Vec3::new(-5671.085, 724.0886, 388.89444),
             ),
         ] {
             assert_eq!(

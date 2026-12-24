@@ -7,6 +7,8 @@ use std::f32::consts::{FRAC_PI_4, PI, TAU};
 pub(super) enum RouteTurn {
     #[default]
     Ready,
+    /// Exact static obstruction stopped travel; a checked route and exact step are required.
+    Obstruction,
     // The proxy does not echo FaceDirection. Keep the requested angle local
     // to this route and never write it into observed player state.
     Turning {
@@ -52,6 +54,13 @@ impl PendingMovement {
 impl RouteTurn {
     fn advance(&mut self, observed: f32, heading: f32, first: bool) -> Option<f32> {
         let (from, target) = match std::mem::replace(self, Self::Done) {
+            Self::Obstruction
+                if observed.is_finite()
+                    && heading.is_finite()
+                    && angular_distance(observed, heading) >= 0.25 =>
+            {
+                (observed, heading)
+            }
             Self::Ready
                 if first
                     && observed.is_finite()
@@ -85,6 +94,15 @@ impl RouteTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obstruction_turn_uses_checked_heading_even_after_prior_step() {
+        let mut turn = RouteTurn::Obstruction;
+        assert!(turn.advance(0., 0.5, false).is_some());
+        assert!(turn.advance(0., 0.5, false).is_some());
+        assert_eq!(turn.advance(0., 0.5, false), None);
+        assert_eq!(RouteTurn::Obstruction.advance(0., 0.1, false), None);
+    }
 
     #[tokio::test]
     async fn route_turn_dispatches_only_facing_and_skips_emergency_movement() {
