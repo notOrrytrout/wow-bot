@@ -22,7 +22,13 @@ to distinguish the planned point, transport receipt, local `projected` pose
 and genuine inbound `observed` pose. Movement progress has `provenance`:
 `server`, `bot_prediction`, `player_prediction`, `proxy_prediction`, or `unknown`.
 Local projection advances operational movement; it does not prove a server
-position fix or a gameplay outcome. Check `projected_after_dispatch`,
+position fix or a gameplay outcome. Ordinary static-obstruction recovery uses
+the same fenced operational pose after one checked short step: the matching
+accepted transport receipt and newer exact BotPrediction can release the
+old route for a new checked plan. A receipt or client visual alone cannot
+release it. A newer contradictory server observation, ownership change or
+rejected transport cancels the attempt. The exceptional departure from a
+missing MMAP origin still requires a real server-observed landing. Check `projected_after_dispatch`,
 `observed_after_dispatch`, `projected_position`, and `observed_position`.
 The current movement/facing semantics and verification status are in
 [Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md).

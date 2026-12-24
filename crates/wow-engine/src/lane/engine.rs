@@ -98,28 +98,90 @@ struct ShortRecovery {
     origin: WorldPosition,
     started: Instant,
     target: Option<Vec3>,
-    sent: Option<(StateRevision, Vec3)>,
+    sent: Option<ShortRecoveryDispatch>,
     structural_requested: bool,
     departure: Option<wow_navigation::StructuralSupportDeparture>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShortRecoveryDispatch {
+    action: ActionId,
+    stamp: ValidityStamp,
+    mover: EntityId,
+    requested: Vec3,
+    transport: Option<bool>,
+    server_conflict: bool,
+}
+
+impl ShortRecoveryDispatch {
+    fn authority_matches(self, current: ValidityStamp, mover: Option<EntityId>) -> bool {
+        self.mover.0 != 0
+            && Some(self.mover) == mover
+            && ValidityStamp {
+                state: current.state,
+                ..self.stamp
+            } == current
+    }
+
+    fn transport_result(&mut self, action: ActionId, accepted: bool) {
+        if self.action == action {
+            self.transport = Some(self.transport.unwrap_or(true) && accepted);
+        }
+    }
+}
+
 impl ShortRecovery {
-    fn confirms_progress(
-        self,
-        player: WorldPosition,
-        provenance: MovementProvenance,
-        revision: Option<StateRevision>,
-    ) -> bool {
-        self.sent.is_some_and(|(sent, requested)| {
-            provenance.is_server()
-                && revision.is_some_and(|r| r > sent)
+    fn has_new_displacement(self, player: WorldPosition, revision: Option<StateRevision>) -> bool {
+        self.sent.is_some_and(|sent| {
+            revision.is_some_and(|r| r > sent.stamp.state)
                 && player.map == self.origin.map
                 && player.point.is_finite()
                 && (player.point.x - self.origin.point.x)
                     .hypot(player.point.y - self.origin.point.y)
                     >= 0.15
-                && player.point.distance(requested) < self.origin.point.distance(requested)
+                && player.point.distance(sent.requested)
+                    < self.origin.point.distance(sent.requested)
         })
+    }
+
+    // Ordinary recovery uses the same fenced operational pose as routine
+    // ground travel. It is one exact checked step, not a server acknowledgement.
+    // The exceptional structural departure still needs real server evidence.
+    fn progress_evidence(
+        self,
+        player: WorldPosition,
+        provenance: MovementProvenance,
+        revision: Option<StateRevision>,
+        current: ValidityStamp,
+        mover: Option<EntityId>,
+    ) -> Option<MovementProvenance> {
+        let sent = self.sent?;
+        if !sent.authority_matches(current, mover)
+            || sent.transport == Some(false)
+            || sent.server_conflict
+            || !self.has_new_displacement(player, revision)
+        {
+            return None;
+        }
+        if provenance.is_server() {
+            return Some(provenance);
+        }
+        (!self.structural_requested
+            && self.departure.is_none()
+            && provenance == MovementProvenance::BotPrediction
+            && sent.transport == Some(true)
+            && player.point == sent.requested)
+            .then_some(provenance)
+    }
+
+    // An inbound correction after dispatch supersedes any local projection.
+    // Keep the contradiction until this bounded attempt is retired.
+    fn note_server_position(&mut self, player: WorldPosition, revision: StateRevision) {
+        let conflict = self.sent.is_some_and(|sent| revision > sent.stamp.state)
+            && !self.has_new_displacement(player, Some(revision));
+        if conflict && let Some(sent) = self.sent.as_mut() {
+            sent.server_conflict = true;
+        }
     }
 }
 
@@ -3355,6 +3417,14 @@ impl LaneEngine {
             }
             LaneMessage::DebugAction(request) => self.start_debug_action(request),
             LaneMessage::DebugTransportResult { action, accepted } => {
+                if let Some(sent) = self
+                    .pending_movement
+                    .as_mut()
+                    .and_then(|movement| movement.short_recovery.as_mut())
+                    .and_then(|recovery| recovery.sent.as_mut())
+                {
+                    sent.transport_result(action, accepted);
+                }
                 let receipt = self.pending_movement.as_mut().and_then(|movement| {
                     if movement.lifecycle.dispatched.map(|(id, _)| id) != Some(action)
                         || movement.lifecycle.transport.is_some()
@@ -8338,6 +8408,12 @@ impl LaneEngine {
         {
             return;
         }
+        if source == "player"
+            && provenance.is_server()
+            && let Some(recovery) = movement.short_recovery.as_mut()
+        {
+            recovery.note_server_position(position, revision);
+        }
         movement.last_position_update_at = Instant::now();
         if movement
             .last_progress_position
@@ -8793,8 +8869,9 @@ impl LaneEngine {
                 && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
         if let Some(recovery) = movement.short_recovery {
-            // A turn is not progress, nor is a locally predicted step. Wait
-            // only a bounded interval for new server evidence after dispatch.
+            // One checked recovery step may use the normal fenced operational
+            // pose. A turn, a receipt alone, or a synthetic client mirror is
+            // not progress; structural departure keeps its server-only gate.
             if locomotion != wow_navigation::LocomotionMode::Ground
                 || mover.is_some()
                 || self.short_recovery_combat_active()
@@ -8806,12 +8883,29 @@ impl LaneEngine {
                     .fail_short_recovery(&movement, "short_recovery_authority_changed")
                     .await;
             }
-            if recovery.sent.is_some() {
-                if self.state.authoritative.position.provenance.is_server()
-                    && recovery.confirms_progress(
+            if let Some(sent) = recovery.sent {
+                if !sent.authority_matches(self.state.stamp(), self.authoritative_player_id()) {
+                    return self
+                        .fail_short_recovery(&movement, "short_recovery_authority_changed")
+                        .await;
+                }
+                if sent.transport == Some(false) {
+                    return self
+                        .fail_short_recovery(&movement, "short_recovery_transport_rejected")
+                        .await;
+                }
+                if sent.server_conflict {
+                    return self
+                        .fail_short_recovery(&movement, "short_recovery_server_correction")
+                        .await;
+                }
+                if self.state.authoritative.position.provenance == movement.progress_provenance
+                    && let Some(provenance) = recovery.progress_evidence(
                         player,
                         movement.progress_provenance,
                         movement.progress_revision,
+                        self.state.stamp(),
+                        self.authoritative_player_id(),
                     )
                     && recovery.departure.is_none_or(|d| {
                         self.movement_controller
@@ -8819,8 +8913,12 @@ impl LaneEngine {
                             .is_some_and(|c| c.confirms_structural_landing(player, d))
                     })
                 {
-                    self.stop_owned_movement(&movement, "short_recovery_observed")
-                        .await;
+                    let reason = if provenance.is_server() {
+                        "short_recovery_observed"
+                    } else {
+                        "short_recovery_operational_progress"
+                    };
+                    self.stop_owned_movement(&movement, reason).await;
                     self.cancel_route_job();
                     if let Some(c) = &self.movement_controller {
                         c.clear_route();
@@ -8830,8 +8928,9 @@ impl LaneEngine {
                     movement.reset_route_progress();
                     self.diagnostic(
                         DiagnosticStream::Navigation,
-                        "short_recovery_observed",
-                        serde_json::json!({"movement_id":movement.runtime.id.0,"position":player}),
+                        reason,
+                        serde_json::json!({"movement_id":movement.runtime.id.0,"position":player,
+                            "provenance":provenance,"server_confirmed":provenance.is_server()}),
                     );
                     self.pending_movement = Some(movement);
                     return true;
@@ -8840,9 +8939,12 @@ impl LaneEngine {
                     self.pending_movement = Some(movement);
                     return true;
                 }
-                return self
-                    .fail_short_recovery(&movement, "short_recovery_no_server_progress")
-                    .await;
+                let reason = if recovery.structural_requested || recovery.departure.is_some() {
+                    "short_recovery_no_server_progress"
+                } else {
+                    "short_recovery_no_operational_progress"
+                };
+                return self.fail_short_recovery(&movement, reason).await;
             }
             if recovery.started.elapsed() >= Duration::from_secs(2)
                 || player.map != recovery.origin.map
@@ -10269,7 +10371,9 @@ impl LaneEngine {
         movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
         let survival = movement.purpose.recovery();
-        let dispatch_revision = self.state.authoritative.revision;
+        let dispatch_stamp = self.state.stamp();
+        let dispatch_action = ActionId(self.next_action);
+        let dispatch_mover = self.authoritative_player_id();
         self.pending_movement = Some(movement);
         let running = if survival {
             self.propose_recovery(GameplayCommand::MoveTo(next)).await
@@ -10289,9 +10393,27 @@ impl LaneEngine {
             if let Some(active) = self.pending_movement.as_mut()
                 && let Some(recovery) = active.short_recovery.as_mut()
             {
-                recovery.sent = Some((dispatch_revision, next));
+                recovery.sent = Some(ShortRecoveryDispatch {
+                    action: dispatch_action,
+                    stamp: dispatch_stamp,
+                    mover: dispatch_mover.unwrap_or(EntityId(0)),
+                    requested: next,
+                    transport: None,
+                    server_conflict: false,
+                });
             }
             return self.maybe_recall_pet_after_escape_step(player).await;
+        }
+        if running
+            && self
+                .pending_movement
+                .as_ref()
+                .is_some_and(|m| m.short_recovery.is_some())
+            && let Some(movement) = self.pending_movement.take()
+        {
+            return self
+                .fail_short_recovery(&movement, "short_recovery_dispatch_rejected")
+                .await;
         }
         running
     }
@@ -17359,49 +17481,440 @@ fn is_quest_search_work(movement: &PendingMovement) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn short_recovery_requires_new_server_displacement_toward_requested_step() {
-        let origin = WorldPosition::default();
-        let requested = Vec3::new(0.7, 0., 0.);
-        let recovery = ShortRecovery {
+    fn short_recovery_uses_exact_checked_operational_step_without_self_echo() {
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8927.668, -150.65547, 81.47845),
+            orientation: 0.,
+        };
+        // Captured ordinary short-recovery step from the rerolled test.
+        let requested = Vec3::new(-8927.402, -150.0134, 81.512184);
+        let stamp = ValidityStamp {
+            state: StateRevision(8),
+            ..Default::default()
+        };
+        let mover = EntityId(7);
+        let mut recovery = ShortRecovery {
             origin,
             started: Instant::now(),
             target: Some(requested),
-            sent: Some((StateRevision(8), requested)),
+            sent: Some(ShortRecoveryDispatch {
+                action: ActionId(61),
+                stamp,
+                mover,
+                requested,
+                transport: None,
+                server_conflict: false,
+            }),
             structural_requested: false,
             departure: None,
         };
         let moved = WorldPosition {
-            point: Vec3::new(0.4, 0., 0.),
+            point: requested,
             ..origin
         };
-        assert!(!recovery.confirms_progress(
-            moved,
-            MovementProvenance::BotPrediction,
-            Some(StateRevision(9))
-        ));
-        assert!(!recovery.confirms_progress(
-            moved,
-            MovementProvenance::Server,
-            Some(StateRevision(8))
-        ));
-        assert!(!recovery.confirms_progress(
+        let evidence = |r: ShortRecovery, p, source, rev, current, entity| {
+            r.progress_evidence(p, source, Some(StateRevision(rev)), current, Some(entity))
+        };
+        // Wrong action and accepted send alone cannot establish a fresh pose.
+        recovery
+            .sent
+            .as_mut()
+            .unwrap()
+            .transport_result(ActionId(60), true);
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        recovery
+            .sent
+            .as_mut()
+            .unwrap()
+            .transport_result(ActionId(61), true);
+        assert_eq!(
+            evidence(
+                recovery,
+                origin,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                8,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::PlayerPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::ProxyPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::Unknown,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                ValidityStamp {
+                    ownership: stamp.ownership.next(),
+                    ..stamp
+                },
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                ValidityStamp {
+                    movement: stamp.movement.next(),
+                    ..stamp
+                },
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                EntityId(8)
+            ),
+            None
+        );
+        let partial = WorldPosition {
+            point: Vec3::new(requested.x, requested.y, requested.z + 0.1),
+            ..origin
+        };
+        assert_eq!(
+            evidence(
+                recovery,
+                partial,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            Some(MovementProvenance::BotPrediction)
+        );
+        // Structural exception remains server-only, ordinary server evidence remains valid.
+        let structural = ShortRecovery {
+            structural_requested: true,
+            ..recovery
+        };
+        assert_eq!(
+            evidence(
+                structural,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                structural,
+                moved,
+                MovementProvenance::Server,
+                9,
+                stamp,
+                mover
+            ),
+            Some(MovementProvenance::Server)
+        );
+        let mut rejected = recovery;
+        rejected
+            .sent
+            .as_mut()
+            .unwrap()
+            .transport_result(ActionId(61), false);
+        assert_eq!(
+            evidence(
+                rejected,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            None
+        );
+        recovery.note_server_position(origin, StateRevision(8));
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                9,
+                stamp,
+                mover
+            ),
+            Some(MovementProvenance::BotPrediction)
+        );
+        recovery.note_server_position(origin, StateRevision(10));
+        assert_eq!(
+            evidence(
+                recovery,
+                moved,
+                MovementProvenance::BotPrediction,
+                11,
+                stamp,
+                mover
+            ),
+            None
+        );
+    }
+
+    fn short_recovery_fixture() -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        WorldPosition,
+        WorldPosition,
+    ) {
+        let (mut engine, output) = en_route_quest_giver_fixture();
+        engine.state.authoritative.quests.giver_status.clear();
+        engine.state.authoritative.entities.0.remove(&EntityId(44));
+        let origin = engine.state.authoritative.position.player.unwrap();
+        let landing = WorldPosition {
+            point: Vec3::new(origin.point.x - 0.7, origin.point.y, origin.point.z),
+            ..origin
+        };
+        let stamp = engine.state.stamp();
+        let movement = engine.pending_movement.as_mut().unwrap();
+        movement.vision_repair_attempted = true;
+        movement.short_recovery = Some(ShortRecovery {
             origin,
-            MovementProvenance::Server,
-            Some(StateRevision(9))
-        ));
-        assert!(!recovery.confirms_progress(
-            WorldPosition {
-                point: Vec3::new(0., 0., 0.3),
-                ..origin
-            },
-            MovementProvenance::Server,
-            Some(StateRevision(9))
-        ));
-        assert!(recovery.confirms_progress(
-            moved,
-            MovementProvenance::Server,
-            Some(StateRevision(9))
-        ));
+            started: Instant::now(),
+            target: Some(landing.point),
+            sent: Some(ShortRecoveryDispatch {
+                action: ActionId(61),
+                stamp,
+                mover: EntityId(1),
+                requested: landing.point,
+                transport: None,
+                server_conflict: false,
+            }),
+            structural_requested: false,
+            departure: None,
+        });
+        (engine, output, origin, landing)
+    }
+
+    #[tokio::test]
+    async fn short_recovery_reanchors_owned_route_after_correlated_prediction_and_receipt() {
+        let (mut engine, mut proxy, _origin, landing) = short_recovery_fixture();
+        let original_destination = engine.pending_movement.as_ref().unwrap().destination;
+        let predict = ProtocolObservation::PlayerPosition {
+            position: landing,
+            moving: true,
+            flags: 0,
+            client_time: 1,
+        };
+        assert!(
+            engine
+                .handle(local_prediction_message(
+                    &engine,
+                    MovementProvenance::BotPrediction,
+                    EntityId(1),
+                    1,
+                    predict
+                ))
+                .await
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: ActionId(60),
+                    accepted: true
+                })
+                .await
+        );
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .short_recovery
+                .is_some()
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "unmatched receipt cannot release recovery"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: ActionId(61),
+                    accepted: true
+                })
+                .await
+        );
+        assert!(engine.tick_movement().await);
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert!(movement.short_recovery.is_none());
+        assert!(movement.vision_repair_attempted);
+        assert_eq!(movement.destination, original_destination);
+        assert!(movement.runtime.route.is_none());
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::BotPrediction
+        );
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::StopMovement));
+        assert!(
+            proxy.try_recv().is_err(),
+            "replan is separate from step acknowledgement"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_recovery_fences_stale_prediction_correction_and_manual_takeover() {
+        for case in [
+            "wrong_owner",
+            "server_correction",
+            "rejected_transport",
+            "manual_takeover",
+        ] {
+            let (mut engine, mut proxy, origin, landing) = short_recovery_fixture();
+            let prediction = ProtocolObservation::PlayerPosition {
+                position: landing,
+                moving: true,
+                flags: 0,
+                client_time: 1,
+            };
+            let mut message = local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                1,
+                prediction,
+            );
+            if case == "wrong_owner"
+                && let LaneMessage::Observation(ProtocolObservation::MovementPrediction(p)) =
+                    &mut message
+            {
+                p.owner = p.owner.next();
+            }
+            assert!(engine.handle(message).await);
+            if case == "server_correction" {
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::PlayerPosition {
+                                position: origin,
+                                moving: false,
+                                flags: 0,
+                                client_time: 2
+                            }
+                        ))
+                        .await
+                );
+            }
+            if case == "manual_takeover" {
+                assert!(
+                    engine
+                        .handle(LaneMessage::Ownership {
+                            generation: engine.state.ownership.next(),
+                            movement: engine.state.movement_epoch.next(),
+                            bot_allowed: false,
+                            world_transfer_held: false,
+                        })
+                        .await
+                );
+            }
+            assert!(
+                engine
+                    .handle(LaneMessage::DebugTransportResult {
+                        action: ActionId(61),
+                        accepted: case != "rejected_transport"
+                    })
+                    .await
+            );
+            assert!(engine.tick_movement().await);
+            if case == "wrong_owner" {
+                assert_eq!(engine.state.authoritative.position.player, Some(origin));
+                assert!(
+                    engine
+                        .pending_movement
+                        .as_ref()
+                        .unwrap()
+                        .short_recovery
+                        .is_some()
+                );
+                assert!(proxy.try_recv().is_err());
+            } else {
+                assert!(engine.pending_movement.is_none(), "{case}");
+                while let Ok(message) = proxy.try_recv() {
+                    if let WorkerToProxy::Action(action) = message {
+                        assert_eq!(action.command(), &GameplayCommand::StopMovement, "{case}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
