@@ -92,6 +92,7 @@ const VISION_ORIGIN_GROUND_TOLERANCE: f32 = 1.0;
 const SAME_FLOOR_TOLERANCE: f32 = 1.0;
 const AMBIGUOUS_SCORE_MARGIN: f32 = 0.75;
 const OPENING_ROWS: usize = 3;
+const ROUTE_ASSESSMENT_WAYPOINTS: usize = 128;
 const CELL_DEPTH: f32 = VISION_RANGE_YARDS / VISION_ROWS as f32;
 const CENTER_COLUMNS: std::ops::RangeInclusive<usize> = VISION_COLUMNS / 2 - 1..=VISION_COLUMNS / 2;
 
@@ -104,6 +105,39 @@ pub enum VisionCell {
     Unknown,
     /// Beyond the first non-clear observation along this radial column.
     Occluded,
+}
+
+/// Advisory support observed near the planned route prefix. Counts refer to
+/// existing polar cells, not exact segment probes or physical collision tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RouteVisionEvidence {
+    pub supported: usize,
+    pub blocked: usize,
+    pub unsafe_elevation: usize,
+    pub unknown: usize,
+}
+
+impl RouteVisionEvidence {
+    fn sample_count(self) -> usize {
+        self.supported + self.blocked + self.unsafe_elevation + self.unknown
+    }
+
+    /// Indicates nearby negative ground-support evidence, not a confirmed
+    /// collision on the route itself. Unknown cells do not count.
+    pub fn has_adverse_support(self) -> bool {
+        self.blocked > 0 || self.unsafe_elevation > 0
+    }
+
+    /// Compare equally long observed prefixes only. Unknown evidence is not
+    /// blockage. Prefer strictly more support without increasing either kind
+    /// of adverse evidence. Ties retain the original validated candidate.
+    pub fn preference_over(self, baseline: Self) -> bool {
+        self.sample_count() >= OPENING_ROWS
+            && self.sample_count() == baseline.sample_count()
+            && self.supported > baseline.supported
+            && self.blocked <= baseline.blocked
+            && self.unsafe_elevation <= baseline.unsafe_elevation
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,10 +169,20 @@ impl LocalVisionFrame {
     /// same-floor samples; a single narrow gap or a missing height is not an
     /// opening. The caller still needs a fresh frame and full route checks.
     pub fn preferred_opening(&self) -> Option<Vec3> {
-        if !self.verified_center_blocked() {
-            return None;
+        self.verified_center_blocked()
+            .then(|| self.ranked_openings().into_iter().next())
+            .flatten()
+    }
+
+    /// Rank at most four existing side openings. These are planner hints,
+    /// never authorized steps. Near support dominates distant preview.
+    pub fn ranked_openings(&self) -> Vec<Vec3> {
+        if self.drop_ahead {
+            return Vec::new();
         }
-        let points = local_vision_points(self.origin, self.facing)?;
+        let Some(points) = local_vision_points(self.origin, self.facing) else {
+            return Vec::new();
+        };
         let same_floor_through_opening = |column: usize| {
             (0..OPENING_ROWS).all(|row| {
                 self.cells[row][column] == VisionCell::Clear
@@ -152,7 +196,7 @@ impl LocalVisionFrame {
         // deterministic tie. A side waypoint is at least 25 degrees off the
         // center and at the third (five-yard) cell center.
         let center = VISION_COLUMNS / 2;
-        let candidate = [center - 3, center + 2, center - 4, center + 3]
+        let mut candidates: Vec<_> = [center - 3, center + 2, center - 4, center + 3]
             .into_iter()
             .filter_map(|column| {
                 let left = column - 1;
@@ -171,24 +215,123 @@ impl LocalVisionFrame {
                     .count();
                 Some((column, clear_width, depth.min(NEAR_VISION_ROWS), depth))
             })
-            .max_by_key(|&(column, width, near_depth, preview_depth)| {
-                // Preserve near-field width/depth first. Far preview can only
-                // break ties between equally supported near openings.
-                (
-                    width,
-                    near_depth,
-                    preview_depth,
-                    usize::MAX - (column * 2 + 1).abs_diff(VISION_COLUMNS),
-                )
-            })?;
-        let column = candidate.0;
-        let row = OPENING_ROWS - 1;
-        let point = points[1 + row * VISION_COLUMNS + column];
-        Some(Vec3::new(
-            point[0],
-            point[1],
-            self.ground_heights[row][column]?,
-        ))
+            .collect();
+        candidates.sort_by_key(|&(column, width, near_depth, preview_depth)| {
+            // Preserve near-field width/depth first. Far preview can only
+            // break ties between equally supported near openings.
+            std::cmp::Reverse((
+                width,
+                near_depth,
+                preview_depth,
+                usize::MAX - (column * 2 + 1).abs_diff(VISION_COLUMNS),
+                column,
+            ))
+        });
+        candidates
+            .into_iter()
+            .filter_map(|(column, _, _, _)| {
+                let row = OPENING_ROWS - 1;
+                let point = points[1 + row * VISION_COLUMNS + column];
+                Some(Vec3::new(
+                    point[0],
+                    point[1],
+                    self.ground_heights[row][column]?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Compare existing near-field observations with a bounded route prefix.
+    /// Inspect the original fan cells at five fixed distances along the path;
+    /// there is no additional tile load or scan. Samples outside the fan,
+    /// repeated cells and incompatible heights are unknown, not obstacles.
+    /// Callers must still validate all candidate routes and executed steps.
+    pub fn assess_route(
+        &self,
+        now: Instant,
+        current: WorldPosition,
+        facing: f32,
+        points: &[Vec3],
+    ) -> Option<RouteVisionEvidence> {
+        if !self.is_fresh(now, current, facing) {
+            return None;
+        }
+        let mut evidence = RouteVisionEvidence::default();
+        let mut visited = [[false; VISION_COLUMNS]; NEAR_VISION_ROWS];
+        let mut start = current.point;
+        let mut offset = CELL_DEPTH / 2.0;
+        // Do not walk arbitrarily long candidate point lists. If the prefix
+        // ends before three comparable samples, it cannot change ranking.
+        for &end in points.iter().take(ROUTE_ASSESSMENT_WAYPOINTS) {
+            if !end.is_finite() {
+                return None;
+            }
+            let mut remaining = start.distance(end);
+            if !remaining.is_finite() {
+                return None;
+            }
+            while remaining >= offset && evidence.sample_count() < NEAR_VISION_ROWS {
+                let sample = start.step_towards(end, offset);
+                let cell = self.near_cell(sample).and_then(|(row, column)| {
+                    let already_seen = std::mem::replace(&mut visited[row][column], true);
+                    (!already_seen).then_some((row, column))
+                });
+                match cell.map(|(row, column)| {
+                    (self.cells[row][column], self.ground_heights[row][column])
+                }) {
+                    Some((VisionCell::Clear, Some(height)))
+                        if height.is_finite()
+                            && (sample.z - height).abs() <= SAME_FLOOR_TOLERANCE =>
+                    {
+                        evidence.supported += 1;
+                    }
+                    // A missing polygon or discontinuity sampled on another
+                    // floor is not evidence about this candidate's floor.
+                    Some((VisionCell::Blocked, _))
+                        if (sample.z - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE =>
+                    {
+                        evidence.blocked += 1;
+                    }
+                    Some((VisionCell::UnsafeDrop, _))
+                        if (sample.z - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE =>
+                    {
+                        evidence.unsafe_elevation += 1;
+                    }
+                    _ => evidence.unknown += 1,
+                }
+                start = sample;
+                remaining = start.distance(end);
+                offset = CELL_DEPTH;
+            }
+            if evidence.sample_count() == NEAR_VISION_ROWS {
+                break;
+            }
+            offset -= remaining;
+            start = end;
+        }
+        (evidence.sample_count() > 0).then_some(evidence)
+    }
+
+    fn near_cell(&self, point: Vec3) -> Option<(usize, usize)> {
+        let dx = point.x - self.origin.point.x;
+        let dy = point.y - self.origin.point.y;
+        let distance = dx.hypot(dy);
+        let half_fov = VISION_FOV_DEGREES.to_radians() / 2.0;
+        let bearing = (dy.atan2(dx) - self.facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        if !distance.is_finite()
+            || distance <= 0.05
+            || distance >= NEAR_VISION_ROWS as f32 * CELL_DEPTH
+            || !bearing.is_finite()
+            || bearing < -half_fov
+            || bearing >= half_fov
+        {
+            return None;
+        }
+        let row = (distance / CELL_DEPTH) as usize;
+        let column = ((bearing + half_fov) / (2.0 * half_fov) * VISION_COLUMNS as f32) as usize;
+        (row < NEAR_VISION_ROWS && column < VISION_COLUMNS).then_some((row, column))
     }
 
     pub fn is_fresh(&self, now: Instant, current: WorldPosition, facing: f32) -> bool {
@@ -352,6 +495,11 @@ pub(crate) fn local_vision_points(
 // This is sampled navmesh support, not an independent obstacle collision test.
 pub(crate) const CONNECTED_SURFACE_SAMPLE_YARDS: f32 = 0.25;
 pub(super) const MAX_LOCAL_VISION_POINTS: usize = 32;
+const MAX_EVEN_LOCAL_INTERVALS: usize = (MAX_LOCAL_VISION_POINTS - 1) & !1;
+/// Maximum full three-dimensional step that fits the exact midpoint-preserving
+/// probe budget without reducing its density.
+pub const MAX_VALIDATED_GROUND_STEP_YARDS: f32 =
+    MAX_EVEN_LOCAL_INTERVALS as f32 * CONNECTED_SURFACE_SAMPLE_YARDS;
 
 /// Sample the exact final executed segment, including its midpoint. Refuse
 /// steps whose evidence cannot fit the existing bounded local probe budget.
@@ -364,7 +512,7 @@ pub(crate) fn local_segment_points(from: Vec3, to: Vec3) -> Option<Vec<[f32; 3]>
         return None;
     }
     let intervals = (distance / CONNECTED_SURFACE_SAMPLE_YARDS).ceil().max(2.);
-    if intervals > (MAX_LOCAL_VISION_POINTS - 1) as f32 {
+    if distance > MAX_VALIDATED_GROUND_STEP_YARDS || intervals > MAX_EVEN_LOCAL_INTERVALS as f32 {
         return None;
     }
     // Round up to retain the previous explicit midpoint probe.
@@ -482,6 +630,15 @@ mod tests {
                 .all(|p| p[1][0] - p[0][0] <= CONNECTED_SURFACE_SAMPLE_YARDS)
         );
         assert!(local_segment_points(from, Vec3::new(40., 0., 0.)).is_none());
+        let limit = MAX_VALIDATED_GROUND_STEP_YARDS;
+        assert_eq!(limit, 7.5);
+        assert_eq!(
+            local_segment_points(from, Vec3::new(limit, 0., 0.))
+                .unwrap()
+                .len(),
+            31
+        );
+        assert!(local_segment_points(from, Vec3::new(limit + 0.01, 0., 0.)).is_none());
         assert!(local_segment_points(from, Vec3::new(f32::NAN, 0., 0.)).is_none());
         // A missing supported surface in any of the exact probes blocks the
         // step even if its start, midpoint and endpoint have support.
@@ -608,6 +765,70 @@ mod tests {
             "stronger near support wins before distant preview"
         );
         assert!((preferred.distance(origin().point) - 5.).abs() < 0.001);
+    }
+
+    #[test]
+    fn route_assessment_prefers_supported_near_prefix_without_claiming_clearance() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        for column in CENTER_COLUMNS.clone() {
+            surfaces[fan_index(1, column)] = observe(None, true);
+        }
+        let f = frame(&surfaces);
+        let current = origin();
+        let straight = [Vec3::new(35., -10., 5.)];
+        let side = [Vec3::new(30., -4., 5.)];
+        let baseline = f
+            .assess_route(f.sampled_at, current, 0., &straight)
+            .unwrap();
+        let alternative = f.assess_route(f.sampled_at, current, 0., &side).unwrap();
+        assert_eq!(baseline.blocked, 1);
+        assert_eq!(baseline.unknown, 3);
+        assert!(baseline.has_adverse_support());
+        assert_eq!(alternative.supported, NEAR_VISION_ROWS);
+        assert!(!alternative.has_adverse_support());
+        assert!(alternative.preference_over(baseline));
+        assert!(!baseline.preference_over(alternative));
+        assert!(!alternative.preference_over(alternative));
+        assert!(
+            f.assess_route(
+                f.sampled_at + VISION_MAX_AGE + Duration::from_millis(1),
+                current,
+                0.,
+                &side
+            )
+            .is_none()
+        );
+
+        let stacked = [Vec3::new(35., -10., 12.)];
+        let other_floor = f.assess_route(f.sampled_at, current, 0., &stacked).unwrap();
+        assert_eq!(other_floor.blocked, 0);
+        assert!(other_floor.unknown > 0);
+        assert!(!other_floor.has_adverse_support());
+        let short = [Vec3::new(21., -10., 5.)];
+        let short = f.assess_route(f.sampled_at, current, 0., &short).unwrap();
+        assert!(!alternative.preference_over(short));
+    }
+
+    #[test]
+    fn ranked_openings_are_bounded_and_prefer_verified_near_support() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        for column in CENTER_COLUMNS.clone() {
+            surfaces[fan_index(0, column)] = observe(None, true);
+        }
+        let f = frame(&surfaces);
+        let candidates = f.ranked_openings();
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.first().copied(), f.preferred_opening());
+        assert_eq!(candidates, f.ranked_openings());
+        // Ordinary route admission can inspect an alternate opening when a
+        // candidate curves away from the otherwise clear center. Recovery
+        // still requires the original verified center blockage.
+        for column in CENTER_COLUMNS.clone() {
+            surfaces[fan_index(0, column)] = observe(Some(5.), true);
+        }
+        let open = frame(&surfaces);
+        assert_eq!(open.ranked_openings().len(), 4);
+        assert!(open.preferred_opening().is_none());
     }
 
     #[test]
