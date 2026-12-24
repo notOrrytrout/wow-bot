@@ -99,6 +99,8 @@ struct ShortRecovery {
     started: Instant,
     target: Option<Vec3>,
     sent: Option<(StateRevision, Vec3)>,
+    structural_requested: bool,
+    departure: Option<wow_navigation::StructuralSupportDeparture>,
 }
 
 impl ShortRecovery {
@@ -308,8 +310,18 @@ struct RoutePlanJob {
     cancellation: crate::runtime::CancellationToken,
     started_at: Instant,
     deadline_exceeded: bool,
-    task: JoinHandle<Result<(Vec3, wow_navigation::PlannedRoute, bool), RoutePlanError>>,
+    task: JoinHandle<RouteJobResult>,
 }
+
+type RouteJobResult = Result<
+    (
+        Vec3,
+        wow_navigation::PlannedRoute,
+        bool,
+        Option<wow_navigation::StructuralSupportDeparture>,
+    ),
+    RoutePlanError,
+>;
 
 #[derive(Debug, PartialEq)]
 enum RoutePlanError {
@@ -8801,6 +8813,11 @@ impl LaneEngine {
                         movement.progress_provenance,
                         movement.progress_revision,
                     )
+                    && recovery.departure.is_none_or(|d| {
+                        self.movement_controller
+                            .as_ref()
+                            .is_some_and(|c| c.confirms_structural_landing(player, d))
+                    })
                 {
                     self.stop_owned_movement(&movement, "short_recovery_observed")
                         .await;
@@ -9173,6 +9190,9 @@ impl LaneEngine {
             && let Some(controller) = self.movement_controller.clone()
             && controller.has_navigation_data()
             && !controller.route_is_ready(player, movement.route_target())
+            && movement
+                .short_recovery
+                .is_none_or(|r| r.departure.is_none())
         {
             if let Some(job) = self.route_job.as_mut() {
                 let is_current = job.token
@@ -9228,7 +9248,40 @@ impl LaneEngine {
                 };
                 if stale.is_none() {
                     match result {
-                        Ok(Ok((destination, plan, used_recovery_hint))) => {
+                        Ok(Ok((destination, plan, used_recovery_hint, departure))) => {
+                            if let Some(departure) = departure {
+                                if movement
+                                    .short_recovery
+                                    .is_none_or(|r| !r.structural_requested)
+                                    || !ground_risk.allows_route(
+                                        WorldPosition {
+                                            point: departure.landing(),
+                                            ..player
+                                        },
+                                        plan.points(),
+                                    )
+                                    || !ground_risk.allows_step(player, departure.landing())
+                                    || plan.integrity_issue().is_some()
+                                {
+                                    return self
+                                        .fail_short_recovery(
+                                            &movement,
+                                            "structural_departure_install_rejected",
+                                        )
+                                        .await;
+                                }
+                                let Some(recovery) = movement.short_recovery.as_mut() else {
+                                    unreachable!()
+                                };
+                                recovery.target = Some(departure.landing());
+                                recovery.departure = Some(departure);
+                                controller.clear_route();
+                                self.local_vision.clear();
+                                movement.route_turn = route_turn::RouteTurn::Obstruction;
+                                self.diagnostic(DiagnosticStream::Navigation,"structural_departure_selected",serde_json::json!({"movement_id":movement.runtime.id.0,"landing":departure.landing(),"goal":movement.destination}));
+                                self.pending_movement = Some(movement);
+                                return true;
+                            }
                             if let Some(recovery) = movement.short_recovery.as_mut() {
                                 recovery.target = Some(destination);
                                 movement.route_turn = route_turn::RouteTurn::Obstruction;
@@ -9653,6 +9706,9 @@ impl LaneEngine {
                 (attempt, danger)
             });
             let short_recovery = movement.short_recovery.is_some();
+            let structural_requested = movement
+                .short_recovery
+                .is_some_and(|r| r.structural_requested);
             let planning_started_at = Instant::now();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
@@ -9667,6 +9723,31 @@ impl LaneEngine {
                 };
                 let cancelled = || interruption().is_err();
                 interruption()?;
+                if structural_requested {
+                    let result = worker_controller.plan_structural_departure(
+                        route_start,
+                        center,
+                        &cancelled,
+                        |plan, landing| {
+                            validate_route_candidate(
+                                plan,
+                                WorldPosition {
+                                    point: landing,
+                                    ..route_start
+                                },
+                                &planning_ground_risk,
+                                purpose,
+                                combat_danger.as_deref(),
+                            )
+                            .is_ok()
+                                && planning_ground_risk.allows_step(route_start, landing)
+                        },
+                    )?;
+                    interruption()?;
+                    return result
+                        .map(|(departure, plan)| (departure.landing(), plan, true, Some(departure)))
+                        .ok_or_else(|| wow_navigation::NavigationError::RetryExhausted.into());
+                }
                 if short_recovery {
                     let heading =
                         (center.y - route_start.point.y).atan2(center.x - route_start.point.x);
@@ -9688,7 +9769,7 @@ impl LaneEngine {
                     )?;
                     interruption()?;
                     return result
-                        .map(|(goal, plan)| (goal, plan, true))
+                        .map(|(goal, plan)| (goal, plan, true, None))
                         .ok_or_else(|| wow_navigation::NavigationError::RetryExhausted.into());
                 }
                 if let Some((attempt, danger)) = turn_in_alternate {
@@ -9711,7 +9792,7 @@ impl LaneEngine {
                     )
                     .map_err(|rejection| rejection.error)?;
                     interruption()?;
-                    return Ok((center, plan, false));
+                    return Ok((center, plan, false, None));
                 }
                 let mut last_error = None;
                 let mut invalid_route = None;
@@ -9885,7 +9966,12 @@ impl LaneEngine {
                                 }),
                             );
                         }
-                        return Ok((destination, plan, via.is_some() && candidate_via.is_some()));
+                        return Ok((
+                            destination,
+                            plan,
+                            via.is_some() && candidate_via.is_some(),
+                            None,
+                        ));
                     }
                 }
                 interruption()?;
@@ -9933,6 +10019,17 @@ impl LaneEngine {
             return true;
         }
         let step_result = match &self.movement_controller {
+            Some(controller) if movement.short_recovery.and_then(|r| r.departure).is_some() => {
+                let departure = movement
+                    .short_recovery
+                    .and_then(|r| r.departure)
+                    .expect("typed departure");
+                controller
+                    .clone()
+                    .with_maximum_step(maximum_step.min(0.7))
+                    .validate_structural_departure(player, departure)
+                    .map(Some)
+            }
             // Terrain height alone does not establish obstacle clearance for
             // an owned ground route. Keep standalone terrain sampling separate.
             Some(controller)
@@ -17262,6 +17359,8 @@ mod tests {
             started: Instant::now(),
             target: Some(requested),
             sent: Some((StateRevision(8), requested)),
+            structural_requested: false,
+            departure: None,
         };
         let moved = WorldPosition {
             point: Vec3::new(0.4, 0., 0.),

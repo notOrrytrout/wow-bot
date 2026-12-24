@@ -228,7 +228,22 @@ impl LaneEngine {
                     == Some(LocalGeometryFailureKind::StaticObstruction)
             });
         let now = Instant::now();
-        let admitted = if exact_obstruction {
+        let structural_departure = route_state == VisionRouteState::Failed
+            && !self.short_recovery_combat_active()
+            && !movement.purpose.checks_combat_route_risk()
+            && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+            && self
+                .movement_controller
+                .as_ref()
+                .is_some_and(|c| c.missing_origin_support(player))
+            && self.local_vision.should_replan_structural_departure(
+                context,
+                now,
+                movement.last_progress_at,
+            );
+        let admitted = if structural_departure {
+            false
+        } else if exact_obstruction {
             self.local_vision.should_replan_exact_obstruction(
                 context,
                 now,
@@ -238,16 +253,17 @@ impl LaneEngine {
             self.local_vision
                 .should_replan(context, now, route_state, movement.last_progress_at)
         };
-        let short_recovery = !admitted
-            && exact_obstruction
-            && !self.short_recovery_combat_active()
-            && !movement.purpose.checks_combat_route_risk()
-            && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
-            && self.local_vision.should_replan_short_obstruction(
-                context,
-                now,
-                movement.last_progress_at,
-            );
+        let short_recovery = structural_departure
+            || (!admitted
+                && exact_obstruction
+                && !self.short_recovery_combat_active()
+                && !movement.purpose.checks_combat_route_risk()
+                && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+                && self.local_vision.should_replan_short_obstruction(
+                    context,
+                    now,
+                    movement.last_progress_at,
+                ));
         if !admitted && !short_recovery {
             return false;
         }
@@ -256,7 +272,9 @@ impl LaneEngine {
         };
         let evidence = self.local_vision.latest_fresh(context, Instant::now());
         let opening = evidence.and_then(|(frame, _)| {
-            if exact_obstruction {
+            if structural_departure {
+                None
+            } else if exact_obstruction {
                 Some(VisionVia {
                     origin: frame.origin,
                     sampled_at: frame.sampled_at,
@@ -276,7 +294,7 @@ impl LaneEngine {
                 "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
                 "destination":movement.destination, "opening":opening.map(|hint| hint.point),
                 "route_state":format!("{route_state:?}"),
-                "exact_static_obstruction":exact_obstruction,"short_recovery":short_recovery,
+                "exact_static_obstruction":exact_obstruction,"short_recovery":short_recovery,"structural_departure":structural_departure,
                 "vision_origin_provenance":origin_provenance,
             }),
         );
@@ -305,9 +323,11 @@ impl LaneEngine {
                 started: now,
                 target: None,
                 sent: None,
+                structural_requested: structural_departure,
+                departure: None,
             });
         }
-        if exact_obstruction {
+        if exact_obstruction || structural_departure {
             movement.route_turn = super::route_turn::RouteTurn::Obstruction;
         }
         self.waiting(

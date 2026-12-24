@@ -688,6 +688,35 @@ impl FloorCache {
         agent: GroundAgent,
         started: Instant,
     ) -> Option<FloorDeparture> {
+        let proof = self.support_transition(root, map, from, to, agent, started, false)?;
+        (proof.contacts.first()?.triangle != proof.contacts.last()?.triangle).then_some(proof)
+    }
+
+    /// Strict structural WMO departure evidence, independent of MMAP support.
+    pub(crate) fn verifies_structural_departure(
+        &mut self,
+        root: &Path,
+        map: u32,
+        from: Vec3,
+        to: Vec3,
+        agent: GroundAgent,
+        started: Instant,
+    ) -> bool {
+        self.support_transition(root, map, from, to, agent, started, true)
+            .is_some_and(|proof| proof.current())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn support_transition(
+        &mut self,
+        root: &Path,
+        map: u32,
+        from: Vec3,
+        to: Vec3,
+        agent: GroundAgent,
+        started: Instant,
+        strict: bool,
+    ) -> Option<FloorDeparture> {
         let drop = from.z - to.z;
         if drop <= CONTACT_EPSILON as f32
             || drop > agent.low_riser()
@@ -702,7 +731,15 @@ impl FloorCache {
                 return None;
             }
             let point = Vec3::new(p[0], p[1], p[2]);
-            let contact = self.floor_contact(root, map, point, Some(agent), started)?;
+            let contact = if strict {
+                let probe = self.floor_probe(root, map, point, Some(agent), started, true)?;
+                if !probe.complete || probe.ambiguous {
+                    return None;
+                }
+                probe.best?
+            } else {
+                self.floor_contact(root, map, point, Some(agent), started)?
+            };
             let z = contact.position.z;
             if z < to.z - CONTACT_EPSILON as f32
                 || z > from.z + CONTACT_EPSILON as f32
@@ -723,7 +760,6 @@ impl FloorCache {
         let last = contacts.last()?;
         if (first.position.z - from.z).abs() > CONTACT_EPSILON as f32
             || (last.position.z - to.z).abs() > CONTACT_EPSILON as f32
-            || first.triangle == last.triangle
         {
             return None;
         }
@@ -1484,6 +1520,36 @@ mod tests {
         assert_eq!(cache.height(&root.0, 0, point), None);
         fs::remove_file(tile).unwrap();
         assert_eq!(cache.height(&root.0, 0, point), None);
+    }
+
+    #[test]
+    fn ordinary_m2_prop_cannot_supply_structural_departure_support() {
+        let root = FixtureDirectory::new();
+        fs::write(
+            root.0.join("000_32_31.vmtile"),
+            tile_bytes(
+                "fixture.m2",
+                5,
+                [10., -10., 2.],
+                [9., -11., 1.],
+                [11., -9., 3.],
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("fixture.m2.vmo"),
+            model_bytes([[-1., -1., 0.3], [1., -1., -0.3], [0., 1., 0.]]),
+        )
+        .unwrap();
+        let mut cache = FloorCache::default();
+        assert!(!cache.verifies_structural_departure(
+            &root.0,
+            0,
+            Vec3::new(10., -10., 2.),
+            Vec3::new(10.6, -10., 1.8),
+            agent(),
+            Instant::now()
+        ));
     }
 
     #[test]

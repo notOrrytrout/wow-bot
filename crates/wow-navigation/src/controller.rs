@@ -78,6 +78,20 @@ pub struct MovementStep {
     pub remaining: f32,
 }
 
+/// One verified physical WMO departure to an ordinary connected MMAP floor.
+/// It is not a navmesh route and never replaces missing route surface data.
+#[derive(Clone, Copy, Debug)]
+pub struct StructuralSupportDeparture {
+    origin: WorldPosition,
+    landing: Vec3,
+    surface: RouteSurface,
+}
+impl StructuralSupportDeparture {
+    pub fn landing(self) -> Vec3 {
+        self.landing
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RouteStepTarget {
     waypoint: Vec3,
@@ -484,6 +498,272 @@ impl MovementController {
             return Err(NavigationError::RoutePlanningCancelled);
         }
         Ok(separating)
+    }
+
+    /// Exact failure must be at a known loaded tile with no origin polygon.
+    /// Absent assets and ordinary blocked/unsafe/stale paths cannot qualify.
+    pub fn missing_origin_support(&self, current: WorldPosition) -> bool {
+        let guard = lock_recover(&self.geometry);
+        guard.as_ref().is_some_and(|e| {
+            e.map == current.map
+                && e.recorded_at.elapsed() <= LOCAL_VISION_MAX_AGE
+                && e.assessment == Some(LocalRouteAssessment::Blocked)
+                && e.probes.as_ref().and_then(|p| p.first()).copied()
+                    == Some([current.point.x, current.point.y, current.point.z])
+                && e.sample.as_ref().is_some_and(|s| {
+                    s.points
+                        .first()
+                        .is_some_and(|p| p.available && p.height.is_none())
+                        && s.points.iter().all(|p| p.available)
+                })
+        })
+    }
+
+    fn structural_departure_surface(
+        &self,
+        current: WorldPosition,
+        landing: Vec3,
+    ) -> Option<RouteSurface> {
+        let nav = self.navigation.as_ref()?;
+        if !current.point.is_finite()
+            || !landing.is_finite()
+            || current.point.distance(landing) > 0.7
+        {
+            return None;
+        }
+        let probes = local_segment_points(current.point, landing)?;
+        let sample = nav.local_geometry_sample(current.map, &probes)?;
+        if sample.assess(
+            Instant::now(),
+            LOCAL_VISION_MAX_AGE,
+            LOCAL_VISION_MAX_DROP_YARDS,
+        ) != LocalRouteAssessment::Blocked
+            || sample.points.first()?.height.is_some()
+            || !sample.points.iter().all(|p| p.available)
+        {
+            return None;
+        }
+        let first = sample.points.iter().position(|p| p.height.is_some())?;
+        if sample.points[first..].iter().any(|p| p.height.is_none()) {
+            return None;
+        }
+        let endpoint = sample.points.last()?;
+        // Keep the short suffix on the same proven polygon. A new portal
+        // transition requires the ordinary route planner, never a bridge over
+        // an adjacent disconnected polygon or stacked floor.
+        if sample.points[first..]
+            .iter()
+            .any(|p| p.tile != endpoint.tile || p.polygon != endpoint.polygon)
+        {
+            return None;
+        }
+        let observed = nav.cached_surface_candidates(
+            current.map,
+            &[SurfaceProbe {
+                point: [landing.x, landing.y, landing.z],
+                raw_terrain_height: None,
+                route_height: None,
+                previous: None,
+            }],
+        );
+        let observation = observed.first()?;
+        let height = crate::detour::observed_ground_height(observation)?;
+        let identity = observation.selected?;
+        if endpoint.tile != Some(identity.tile)
+            || endpoint.polygon != Some(identity.polygon)
+            || (height - landing.z).abs() > crate::vmap::FLOOR_MATCH_YARDS
+        {
+            return None;
+        }
+        let surface = nav
+            .route_surfaces(current.map, &[[landing.x, landing.y, height]])
+            .into_iter()
+            .next()
+            .flatten()?;
+        if surface.identity != identity || surface.kind != crate::detour::SurfaceKind::Ground {
+            return None;
+        }
+        let agent = nav.ground_agent(current.map, &probes)?;
+        let started = Instant::now();
+        let mut cache = lock_recover(&self.floors);
+        if !cache.verifies_structural_departure(
+            &self.vmaps_dir,
+            current.map,
+            current.point,
+            landing,
+            agent,
+            started,
+        ) || cache.clearance(&self.vmaps_dir, current.map, current.point, landing, agent)
+            != StaticClearance::Clear
+        {
+            return None;
+        }
+        (sample.assess(
+            Instant::now(),
+            LOCAL_VISION_MAX_AGE,
+            LOCAL_VISION_MAX_DROP_YARDS,
+        ) == LocalRouteAssessment::Blocked)
+            .then_some(surface)
+    }
+
+    /// Re-evaluate a typed proof at the actual pose; no ordinary MMAP step
+    /// gate changes. A mismatch or insufficient current packet budget fails.
+    pub fn validate_structural_departure(
+        &self,
+        current: WorldPosition,
+        departure: StructuralSupportDeparture,
+    ) -> Result<MovementStep, NavigationError> {
+        if current.map != departure.origin.map
+            || current.point.distance(departure.origin.point) > 0.001
+            || current.point.distance(departure.landing) > self.maximum_step
+        {
+            return Err(NavigationError::LocalGeometryStale);
+        }
+        let surface = self
+            .structural_departure_surface(current, departure.landing)
+            .ok_or(NavigationError::LocalGeometryBlocked)?;
+        if surface != departure.surface {
+            return Err(NavigationError::LocalGeometryStale);
+        }
+        Ok(MovementStep {
+            next: departure.landing,
+            ground_heights: Some((surface.height, departure.landing.z)),
+            remaining: current.point.distance(departure.landing),
+        })
+    }
+
+    /// Confirm the actual observed landing against the same MMAP asset and
+    /// physical WMO floor; this is not a claim about position provenance.
+    pub fn confirms_structural_landing(
+        &self,
+        current: WorldPosition,
+        departure: StructuralSupportDeparture,
+    ) -> bool {
+        if current.map != departure.origin.map
+            || !current.point.is_finite()
+            || current.point.distance(departure.landing) > 0.15
+        {
+            return false;
+        }
+        let Some(nav) = self.navigation.as_ref() else {
+            return false;
+        };
+        let points = [[current.point.x, current.point.y, current.point.z]];
+        let sample = nav.cached_surface_samples(current.map, &points);
+        if !sample.first().is_some_and(|p| {
+            p.available
+                && p.tile == Some(departure.surface.identity.tile)
+                && p.polygon == Some(departure.surface.identity.polygon)
+                && p.height.is_some()
+        }) {
+            return false;
+        }
+        let surface = nav
+            .route_surfaces(current.map, &points)
+            .into_iter()
+            .next()
+            .flatten();
+        if surface.is_none_or(|s| {
+            s.identity != departure.surface.identity
+                || s.asset_identity != departure.surface.asset_identity
+        }) {
+            return false;
+        }
+        let Some(agent) = nav.ground_agent(current.map, &points) else {
+            return false;
+        };
+        lock_recover(&self.floors)
+            .verified_support_height(&self.vmaps_dir, current.map, current.point, agent)
+            .is_some_and(|h| crate::vmap::FloorCache::contact_matches_pose(h, current.point))
+    }
+
+    pub fn plan_structural_departure(
+        &self,
+        current: WorldPosition,
+        goal: Vec3,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(&PlannedRoute, Vec3) -> bool,
+    ) -> Result<Option<(StructuralSupportDeparture, PlannedRoute)>, NavigationError> {
+        let nav = self
+            .navigation
+            .as_ref()
+            .ok_or(NavigationError::MissingNavigationData)?;
+        let started = Instant::now();
+        let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(350);
+        let heading = (goal.y - current.point.y).atan2(goal.x - current.point.x);
+        let origin = [[current.point.x, current.point.y, current.point.z]];
+        let Some(agent) = nav.ground_agent(current.map, &origin) else {
+            return Ok(None);
+        };
+        let origin_samples = nav.cached_surface_samples(current.map, &origin);
+        if !origin_samples
+            .first()
+            .is_some_and(|p| p.available && p.height.is_none())
+        {
+            return Ok(None);
+        }
+        for distance in [0.6, 0.45] {
+            for offset in [0., -1., 1., -2., 2., -4., 4., 8.] {
+                if cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if stopped() {
+                    return Ok(None);
+                }
+                let angle = heading + offset * std::f32::consts::FRAC_PI_8;
+                let point = Vec3::new(
+                    current.point.x + distance * angle.cos(),
+                    current.point.y + distance * angle.sin(),
+                    current.point.z,
+                );
+                let support = lock_recover(&self.floors).verified_support_height(
+                    &self.vmaps_dir,
+                    current.map,
+                    point,
+                    agent,
+                );
+                let Some(z) = support else {
+                    continue;
+                };
+                let landing = Vec3 { z, ..point };
+                let Some(surface) = self.structural_departure_surface(current, landing) else {
+                    continue;
+                };
+                let Ok(plan) = self.plan_route_cancellable(
+                    WorldPosition {
+                        point: landing,
+                        ..current
+                    },
+                    goal,
+                    &stopped,
+                ) else {
+                    continue;
+                };
+                if plan.integrity_issue().is_some()
+                    || plan.surfaces.first().copied().flatten().is_none_or(|s| {
+                        s.identity != surface.identity || s.asset_identity != surface.asset_identity
+                    })
+                    || !allowed(&plan, landing)
+                {
+                    continue;
+                }
+                if cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if stopped() {
+                    return Ok(None);
+                }
+                return Ok(Some((
+                    StructuralSupportDeparture {
+                        origin: current,
+                        landing,
+                        surface,
+                    },
+                    plan,
+                )));
+            }
+        }
+        Ok(None)
     }
 
     pub fn clear_route(&self) {
@@ -2049,6 +2329,110 @@ mod tests {
             )),
             Err(NavigationError::RoutePlanningCancelled)
         ));
+    }
+
+    #[test]
+    #[ignore = "requires retained regenerated Goldshire MMAP assets"]
+    fn recorded_stair_edge_structural_departure() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let pose = WorldPosition {
+            map: 0,
+            point: Vec3::new(-9_478.273, 22.210_49, 56.66531),
+            orientation: 0.,
+        };
+        let landing = Vec3::new(-9477.685, 22.304, 56.339386);
+        let goal = Vec3::new(-9460.3, 31.9389, 57.0494);
+        let _ = c.structural_departure_surface(pose, landing);
+        let verified = c.structural_departure_surface(pose, landing);
+        eprintln!("exact departure: {verified:?}");
+        let surface = verified.expect("exact verified WMO-to-MMAP support departure");
+        let d = StructuralSupportDeparture {
+            origin: pose,
+            landing,
+            surface,
+        };
+        assert!(
+            c.clone()
+                .with_maximum_step(0.7)
+                .validate_structural_departure(pose, d)
+                .is_ok()
+        );
+        assert!(
+            c.clone()
+                .with_maximum_step(0.3)
+                .validate_structural_departure(pose, d)
+                .is_err()
+        );
+        assert!(c.confirms_structural_landing(
+            WorldPosition {
+                point: landing,
+                ..pose
+            },
+            d
+        ));
+        assert!(!c.confirms_structural_landing(pose, d));
+        assert!(
+            c.validate_structural_departure(
+                WorldPosition {
+                    point: Vec3 {
+                        z: pose.point.z + 0.1,
+                        ..pose.point
+                    },
+                    ..pose
+                },
+                d
+            )
+            .is_err()
+        );
+        let route = c
+            .plan_route_cancellable(
+                WorldPosition {
+                    point: landing,
+                    ..pose
+                },
+                goal,
+                &|| false,
+            )
+            .unwrap();
+        assert!(route.integrity_issue().is_none());
+        let result = c
+            .plan_structural_departure(pose, goal, &|| false, |_, _| true)
+            .unwrap();
+        eprintln!(
+            "selected structural departure: {:?}",
+            result.as_ref().map(|(d, _)| d.landing())
+        );
+        assert!(result.is_some());
+        assert!(
+            c.plan_structural_departure(pose, goal, &|| false, |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            c.plan_structural_departure(pose, goal, &|| true, |_, _| panic!(
+                "cancelled proof cannot reach risk"
+            )),
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
+        assert!(
+            c.plan_structural_departure(
+                WorldPosition {
+                    point: landing,
+                    ..pose
+                },
+                goal,
+                &|| false,
+                |_, _| true
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

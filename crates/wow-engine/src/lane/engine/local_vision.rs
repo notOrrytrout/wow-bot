@@ -384,6 +384,24 @@ impl LocalVisionHistory {
         true
     }
 
+    /// The exact step's known missing start polygon admits a bounded search,
+    /// not movement. Physical WMO and connected landing proof are checked by
+    /// the route worker. This shares the normal repair cooldown.
+    pub(super) fn should_replan_structural_departure(
+        &mut self,
+        current: VisionContext,
+        now: Instant,
+        last_progress_at: Instant,
+    ) -> bool {
+        if !current.position_provenance.is_server()
+            || !self.replan_allowed(current, now, VisionRouteState::Failed, last_progress_at)
+        {
+            return false;
+        }
+        self.last_replan_at = Some(now);
+        true
+    }
+
     pub(super) fn should_replan_short_obstruction(
         &mut self,
         current: VisionContext,
@@ -589,6 +607,28 @@ mod tests {
         assert!(!history.should_replan_short_obstruction(
             pose,
             next + MAX_AGE + Duration::from_millis(1),
+            now
+        ));
+    }
+
+    #[test]
+    fn structural_departure_admission_is_bounded_by_fresh_context_and_cooldown() {
+        let now = Instant::now();
+        let pose = context(now);
+        let mut history = LocalVisionHistory::default();
+        assert!(!history.should_replan_structural_departure(
+            VisionContext {
+                position_provenance: MovementProvenance::BotPrediction,
+                ..pose
+            },
+            now,
+            now
+        ));
+        assert!(history.should_replan_structural_departure(pose, now, now));
+        assert!(!history.should_replan_structural_departure(pose, now, now));
+        assert!(!history.should_replan_structural_departure(
+            pose,
+            now + MAX_AGE + Duration::from_millis(1),
             now
         ));
     }

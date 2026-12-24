@@ -523,7 +523,7 @@ impl LocalVisionFrame {
     }
 }
 
-fn observed_ground_height(surface: &SurfaceObservation) -> Option<f32> {
+pub(crate) fn observed_ground_height(surface: &SurfaceObservation) -> Option<f32> {
     if !surface.available || surface.truncated {
         return None;
     }

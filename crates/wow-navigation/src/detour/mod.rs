@@ -83,7 +83,7 @@ pub use vision::{
 };
 pub(crate) use vision::{
     VISION_COLLISION_ROWS, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
-    local_vision_points,
+    local_vision_points, observed_ground_height,
 };
 
 /// Semantic endpoint involved in a navigation projection failure.
