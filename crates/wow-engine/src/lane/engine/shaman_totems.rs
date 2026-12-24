@@ -153,6 +153,14 @@ mod tests {
                 ..Default::default()
             },
         );
+        // The fixture's on-foot state includes complete negative aura evidence.
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSnapshot {
+                entity: player,
+                auras: vec![],
+            },
+        );
         reduce(
             &mut state,
             ProtocolObservation::OwnedTotemCreated {

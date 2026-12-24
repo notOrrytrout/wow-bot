@@ -118,8 +118,14 @@ fn check_spell_readiness_inner(
         .capabilities
         .class_id
         .ok_or(SpellUnavailableReason::UnknownState)?;
-    if !metadata.classes.contains(&class_id)
-        && !(allow_classless_spell && metadata.classes.is_empty())
+    // Only the bespoke known Travel Form grant may cross its stock class
+    // classification. Other spells keep the canonical class restriction.
+    let granted_travel_form = allow_classless_spell
+        && spell == 783
+        && snapshot.state.capabilities.spells.contains(&spell);
+    if !(metadata.classes.contains(&class_id)
+        || (allow_classless_spell && metadata.classes.is_empty())
+        || granted_travel_form)
     {
         return Err(SpellUnavailableReason::WrongClass);
     }
@@ -259,7 +265,19 @@ fn check_power_with_reserve(
             },
         ),
         0 => (
-            power_of_type(player, 0)?,
+            // The realm's known 783 grant can be cast by a nonmana hero.
+            // The server computes percentage mana cost from create mana.
+            // Zero observed base mana and nonmana resource prove no mana
+            // pool contribution; still evaluate every cost modifier below.
+            if spell.id == 783
+                && player.power_type.is_some_and(|power| power != 0)
+                && player.base_mana == Some(0)
+                && reserve == 0
+            {
+                0
+            } else {
+                power_of_type(player, 0)?
+            },
             if cost.percent != 0 {
                 player
                     .base_mana

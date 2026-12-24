@@ -87,11 +87,15 @@ struct VisionRecord {
     /// An unsuccessful scan is still a frame in the history: unknown cannot
     /// bridge two verified blocked samples.
     frame: Option<LocalVisionFrame>,
+    environment: Option<wow_navigation::environment::LocalEnvironmentEvidence>,
 }
 
 struct VisionJob {
     request: VisionRequest,
-    task: JoinHandle<Option<LocalVisionFrame>>,
+    task: JoinHandle<(
+        Option<LocalVisionFrame>,
+        Option<wow_navigation::environment::LocalEnvironmentEvidence>,
+    )>,
 }
 
 pub(super) struct LocalVisionHistory {
@@ -131,12 +135,17 @@ impl LocalVisionHistory {
     /// Poll at the existing movement cadence. At most one cache-local sensor
     /// job per lane can be in flight; never wait for an unfinished blocking
     /// scan in the movement scheduler.
-    pub(super) async fn update(&mut self, controller: &MovementController, context: VisionContext) {
+    pub(super) async fn update(
+        &mut self,
+        controller: &MovementController,
+        context: VisionContext,
+        tables: Option<&'static wow_navigation::environment::EnvironmentTables>,
+    ) {
         self.refresh_context(context, Instant::now());
         if self.job.as_ref().is_some_and(|job| job.task.is_finished()) {
             let job = self.job.take().expect("completed vision job");
-            let frame = job.task.await.ok().flatten();
-            self.record(job.request, context, Instant::now(), frame);
+            let (frame, environment) = job.task.await.unwrap_or((None, None));
+            self.record_with_environment(job.request, context, Instant::now(), frame, environment);
         }
         if self.job.is_some() {
             return;
@@ -149,7 +158,12 @@ impl LocalVisionHistory {
             self.job = Some(VisionJob {
                 request,
                 task: tokio::task::spawn_blocking(move || {
-                    controller.sample_local_vision_for_route(origin, facing, route_revision)
+                    let environment =
+                        tables.map(|tables| controller.local_environment(origin, tables));
+                    (
+                        controller.sample_local_vision_for_route(origin, facing, route_revision),
+                        environment,
+                    )
                 }),
             });
         }
@@ -191,12 +205,24 @@ impl LocalVisionHistory {
         Some(request)
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         request: VisionRequest,
         current: VisionContext,
         now: Instant,
         frame: Option<LocalVisionFrame>,
+    ) -> bool {
+        self.record_with_environment(request, current, now, frame, None)
+    }
+
+    fn record_with_environment(
+        &mut self,
+        request: VisionRequest,
+        current: VisionContext,
+        now: Instant,
+        frame: Option<LocalVisionFrame>,
+        environment: Option<wow_navigation::environment::LocalEnvironmentEvidence>,
     ) -> bool {
         if self
             .pending
@@ -226,7 +252,11 @@ impl LocalVisionHistory {
         if self.frames.len() == HISTORY_CAPACITY {
             self.frames.pop_front();
         }
-        self.frames.push_back(VisionRecord { request, frame });
+        self.frames.push_back(VisionRecord {
+            request,
+            frame,
+            environment,
+        });
         true
     }
 
@@ -264,6 +294,19 @@ impl LocalVisionHistory {
     /// An unknown observation or a change of owner never exposes an older
     /// frame to a new route admission. Return the provenance of the sampled
     /// origin, not that of the current operational pose.
+    pub(super) fn latest_environment(
+        &self,
+        current: VisionContext,
+        now: Instant,
+    ) -> Option<&wow_navigation::environment::LocalEnvironmentEvidence> {
+        self.latest_fresh(current, now)?;
+        self.frames
+            .back()?
+            .environment
+            .as_ref()
+            .filter(|evidence| evidence.is_fresh(now, current.origin))
+    }
+
     pub(super) fn latest_fresh(
         &self,
         current: VisionContext,

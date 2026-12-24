@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod controller;
 pub mod detour;
+pub mod environment;
 pub mod floor;
 pub mod mmap;
 pub mod recovery;

@@ -503,3 +503,56 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Verify the selected runtime files against generated source hashes once, then
+/// invalidate the proof if any regular file's length or modification time changes.
+#[derive(Clone, Debug)]
+pub struct HashedFileEvidence(Vec<(PathBuf, u64, std::time::SystemTime)>);
+impl HashedFileEvidence {
+    pub fn current(&self) -> bool {
+        self.0.iter().all(|(path, len, modified)| {
+            fs::metadata(path).is_ok_and(|m| {
+                m.is_file() && m.len() == *len && m.modified().ok() == Some(*modified)
+            })
+        })
+    }
+}
+pub fn verify_hashed_files(
+    root: &Path,
+    hashes: &std::collections::BTreeMap<String, String>,
+) -> Option<HashedFileEvidence> {
+    if hashes.is_empty() {
+        return None;
+    }
+    let mut evidence = Vec::new();
+    for (name, expected) in hashes {
+        if std::path::Path::new(name).components().count() != 1 || name.contains(['/', '\\']) {
+            return None;
+        }
+        let path = root.join(name);
+        let before = fs::metadata(&path).ok()?;
+        if !before.is_file() || before.len() > 256 * 1024 * 1024 {
+            return None;
+        }
+        let mut file = fs::File::open(&path).ok()?;
+        let mut digest = Sha256::new();
+        let mut block = [0u8; 64 * 1024];
+        loop {
+            let count = std::io::Read::read(&mut file, &mut block).ok()?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&block[..count]);
+        }
+        if format!("{:x}", digest.finalize()) != *expected {
+            return None;
+        }
+        let modified = before.modified().ok()?;
+        let after = fs::metadata(&path).ok()?;
+        if after.len() != before.len() || after.modified().ok() != Some(modified) {
+            return None;
+        }
+        evidence.push((path, before.len(), modified));
+    }
+    Some(HashedFileEvidence(evidence))
+}

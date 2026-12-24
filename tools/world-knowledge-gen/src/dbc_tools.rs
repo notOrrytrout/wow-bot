@@ -93,7 +93,10 @@ impl Args {
 
 pub fn run(command: &str, args: &[OsString]) -> Result<()> {
     let usage = match command {
-        "spell-catalog" | "spell-ranges" => "--dbc-dir PATH [--output PATH]",
+        "spell-catalog" => {
+            "--dbc-dir PATH [--base-catalog PATH --mount-requirements PATH] [--output PATH]"
+        }
+        "spell-ranges" => "--dbc-dir PATH [--output PATH]",
         "combat-priorities" => {
             "--dbc-dir PATH [--spell-catalog PATH] [--seed PATH] [--output PATH]"
         }
@@ -111,11 +114,34 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
     }
     match command {
         "spell-catalog" | "spell-ranges" => {
-            let args = Args::parse(args, &["--dbc-dir", "--output"], 0)?;
+            let allowed = if command == "spell-catalog" {
+                &[
+                    "--dbc-dir",
+                    "--output",
+                    "--base-catalog",
+                    "--mount-requirements",
+                ][..]
+            } else {
+                &["--dbc-dir", "--output"][..]
+            };
+            let args = Args::parse(args, allowed, 0)?;
             let dbc = args.required("--dbc-dir")?;
             let (result, relative, entries, label) = if command == "spell-catalog" {
+                let mut catalog = if let Some(path) = args.flags.get("--base-catalog") {
+                    ensure!(
+                        args.flags.contains_key("--mount-requirements"),
+                        "--base-catalog requires --mount-requirements"
+                    );
+                    serde_json::from_slice(&fs::read(path)?)?
+                } else {
+                    spell_catalog::generate(dbc)?
+                };
+                if let Some(path) = args.flags.get("--mount-requirements") {
+                    catalog["travel_metadata"] =
+                        spell_catalog::travel_metadata(dbc, &catalog, path)?;
+                }
                 (
-                    spell_catalog::generate(dbc)?,
+                    catalog,
                     "crates/wow-policy/data/spell-catalog.json",
                     "spells",
                     "player class spells",

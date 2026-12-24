@@ -76,6 +76,39 @@ pub fn ready_travel_ability(
     spell: u32,
     now_ms: u64,
 ) -> Option<ReadyTravelAbility> {
+    let metadata = crate::combat::spells::travel_metadata()?;
+    let state = &snapshot.state;
+    let player = state
+        .session
+        .character_guid
+        .map(wow_domain::EntityId)
+        .and_then(|id| state.entities.0.get(&id))?;
+    match kind {
+        TravelAbilityKind::SpeedForm => {
+            let form = metadata.forms.get(&spell)?;
+            // The bespoke realm grants the known Travel Form spell 783 to
+            // heroes of other classes; level is an acquisition rule, not a
+            // minimum mount/riding rule for this explicit grant.
+            if spell != 783 && player.level.is_none_or(|level| level < form.level) {
+                return None;
+            }
+        }
+        TravelAbilityKind::Mount => {
+            let mount = metadata.mounts.get(&spell)?;
+            let level = player.level?;
+            let rank = state.professions.skills.get(&762)?.0;
+            if !mount.requirements.iter().any(|requirement| {
+                level >= requirement.level
+                    && rank >= requirement.riding_rank
+                    && requirement
+                        .required_spells
+                        .iter()
+                        .all(|spell| state.capabilities.spells.contains(spell))
+            }) {
+                return None;
+            }
+        }
+    }
     crate::combat::readiness::check_travel_spell_readiness(snapshot, spell, now_ms).ok()?;
     Some(ReadyTravelAbility { kind, spell })
 }
@@ -508,6 +541,163 @@ mod tests {
             None
         );
         assert!(select_travel_action(safe_context(80.0, Some(mount)), &enabled).is_some());
+    }
+
+    #[test]
+    fn deployed_mount_requirements_and_custom_form_are_independent() {
+        let mut state = service_fixture();
+        let player = EntityId(1);
+        state.capabilities.class_id = Some(1);
+        state.capabilities.spells.extend([458, 23229, 783]);
+        let entity = state.entities.0.get_mut(&player).unwrap();
+        entity.level = Some(5);
+        entity.power_type = Some(1);
+        entity.power = Some((0, 100));
+        entity.base_mana = Some(0);
+        entity.power_cost_modifiers = Some([0; 7]);
+        entity.power_cost_multipliers = Some([0.; 7]);
+        entity.shapeshift_form = Some(0);
+        entity.aura_state = Some(0);
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::SpeedForm,
+                783,
+                u64::MAX
+            )
+            .is_some(),
+            "known bespoke 783 does not require druid level or mana pool when final cost is zero"
+        );
+        assert!(
+            crate::combat::readiness::check_spell_readiness(
+                &Snapshot::from_state(&state),
+                783,
+                None,
+                u64::MAX
+            )
+            .is_err(),
+            "ordinary spell readiness does not authorize cross-class casts"
+        );
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::Mount,
+                458,
+                u64::MAX
+            )
+            .is_none()
+        );
+        state.entities.0.get_mut(&player).unwrap().level = Some(20);
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::Mount,
+                458,
+                u64::MAX
+            )
+            .is_none(),
+            "unknown riding skill is not eligibility"
+        );
+        state.professions.skills.insert(762, (75, 75));
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::Mount,
+                458,
+                u64::MAX
+            )
+            .is_some()
+        );
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::Mount,
+                23229,
+                u64::MAX
+            )
+            .is_none()
+        );
+        state.entities.0.get_mut(&player).unwrap().level = Some(40);
+        state.professions.skills.insert(762, (150, 150));
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::Mount,
+                23229,
+                u64::MAX
+            )
+            .is_some()
+        );
+        state.entities.0.get_mut(&player).unwrap().base_mana = None;
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::SpeedForm,
+                783,
+                u64::MAX
+            )
+            .is_none()
+        );
+        state.entities.0.get_mut(&player).unwrap().base_mana = Some(0);
+        state
+            .entities
+            .0
+            .get_mut(&player)
+            .unwrap()
+            .power_cost_modifiers = Some([5; 7]);
+        assert!(
+            ready_travel_ability(
+                &Snapshot::from_state(&state),
+                TravelAbilityKind::SpeedForm,
+                783,
+                u64::MAX
+            )
+            .is_none(),
+            "nonzero final mana cost is never waived"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MAPS/VMAP/MMAP and deployed DBC assets"]
+    fn local_environment_matches_real_indoor_and_outdoor_on_same_map() {
+        use wow_navigation::environment::LocalEnvironment;
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let metadata = crate::combat::spells::travel_metadata().unwrap();
+        assert!(
+            wow_infra::world_knowledge::generate::verify_hashed_files(
+                &root.join("dbc"),
+                &metadata.source.sha256
+            )
+            .unwrap()
+            .current()
+        );
+        let terrain = wow_navigation::TerrainSampler::new(root.join("maps")).unwrap();
+        let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+            terrain,
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let samples = [
+            (-6178.96, 131.833, 425.442),
+            (-6131.969, 75.54, 417.728),
+            (-5671.266, 722.6027, 388.87793),
+            (-9159.686, -99.639, 74.899),
+            (-8994.61, -107.461, 85.808),
+            (-5585.736, -476.40277, 397.6889),
+        ];
+        let observations = samples.map(|(x, y, z)| {
+            let p = wow_domain::WorldPosition {
+                map: 0,
+                point: wow_domain::Vec3::new(x, y, z),
+                orientation: 0.,
+            };
+            let result = controller.local_environment(p, &metadata.environment);
+            println!("{p:?}: {:?} {:?}", result.environment, result.source);
+            result.environment
+        });
+        assert!(observations[..3].contains(&LocalEnvironment::Indoor));
+        assert!(observations[3..].contains(&LocalEnvironment::Outdoor));
     }
 
     #[test]

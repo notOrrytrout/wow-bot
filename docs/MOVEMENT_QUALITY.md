@@ -27,6 +27,82 @@ position fix or a gameplay outcome. Check `projected_after_dispatch`,
 The current movement/facing semantics and verification status are in
 [Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md).
 
+## Travel preparation and interruptions
+
+The same owned movement admission prepares optional travel abilities for
+eligible long, same-map, grounded solo travel. It covers ordinary quest search,
+quest-giver and turn-in approaches, and eligible service routes. The worker
+checks the current owner, life and combat state, known ability and readiness,
+complete aura evidence, stationary ground support, and existing permissions.
+Manual control, combat/recovery, group and passenger work do not start this
+preparation. Existing configuration thresholds and the automatic-mount switch
+still apply; automatic mounting remains disabled by default.
+
+Travel Form or Ghost Wolf precedes a known ready mount. The deployed realm
+mount catalog contains only reviewed, fixed-speed ground mounts with verified
+acquisition prerequisites. Level and observed Riding rank are required:
+for example, ordinary horses require level 20 / rank 75 and the reviewed
+swift horses require level 40 / rank 150. The higher verified eligible
+ground speed wins within the mount category. Dynamic/scripted or unmatched
+spell metadata is unknown; do not infer speed from a spell ID. The known
+bespoke Travel Form (783) grant is not a mount acquisition or riding rule.
+It can use the travel readiness path on a non-druid who authoritatively knows
+783. All ordinary spell checks and final cost calculation still apply;
+unknown or nonzero cost is not waived. The separate ordinary spell class
+gate is unchanged.
+
+Outdoor evidence comes from the existing MAPS area and VMAP WMO floor caches,
+not map ID or ground support alone. The source-hashed, deployed DBC tables
+supply terrain flags and WMO group overrides. The same bounded vision request
+records local static evidence, origin and asset identities. Indoor or unknown
+(including missing/stale/ambiguous coverage) falls back to checked walking.
+A nearby unresolved dynamic object can prevent an outdoor decision. This is
+local static WMO/terrain evidence, not the server's full dynamic/phase-aware
+outdoors result; server spell validation and correlated indoor rejection
+remain in force. The worker validates the generated DBC source hashes at
+startup against the resolved DBC directory and retires evidence if those
+files change. Missing or unmatched metadata does not authorize travel casts.
+
+One accepted outbound cast at a time can wait for up to five seconds for an
+actual aura or nonzero mount display. A transport receipt or cast-finish
+message alone is not activation. A correlated rejection can select a different
+eligible ability; at most two distinct attempts belong to one movement. A
+timeout, unavailable geometry or rejected local dispatch falls back to ordinary
+checked travel. An `ONLY_OUTDOORS` rejection suppresses that spell in the
+observed local three-dimensional region (eight yards) for up to 120 seconds.
+Session and owner changes invalidate the preparation; a cast already routed
+cannot be recalled. Arrival retains the existing on-foot gate. For known form-capable characters
+or observed travel-form cleanup, an incomplete empty aura map is not evidence
+that the form is absent.
+
+The existing additive travel section in the spell catalog records the narrow
+deployed realm acquisition export hash, date, and actual DBC hashes. The
+`wowctl generate spell-catalog --dbc-dir PATH --base-catalog PATH
+--mount-requirements PATH --output PATH` mode updates this section without
+regenerating unrelated catalog records. The Python generator accepts the same
+inputs. The export contains numeric item/trainer acquisition rows and riding
+trainer rows only, not credentials or character records. The saved auto-mount
+configuration is not changed by this generator.
+
+The lane remains the single action owner. New authoritative life, harmful
+area-effect, direct-threat and urgent-inventory observations can wake the same
+mission scheduler before its next 250 ms tick; movement retains its 100 ms
+cadence. The current mission guards decide whether to interrupt movement.
+Optional foreground movement, heading and travel casts do not wait on a full
+outbound queue. They are not credited as dispatched when admission fails.
+Recovery stops and other non-replaceable actions retain their existing
+transport delivery semantics. This is not a guarantee against all transport
+or observation-queue latency. Route and vision calculation remain bounded
+background work; neither sends gameplay commands.
+
+Use the retained `background_priority_wake`, `foreground_action_backpressure`,
+`travel_cast_rejected`, `travel_activation_observed`, `travel_activation_timeout`
+and `scheduler_handler_slow` records to distinguish decision evidence from
+server results. A slow-handler record measures elapsed handler time, not the
+server's reaction time. The historical scheduler deadline reports continue to
+show observed deadline overshoot. Live movement and activation require separate
+verification on the approved test environment.
+
 ## Code review
 
 At 3804754 and 3fe5424, queue_world_movement in crates/wow-engine/src/lane/engine.rs can cancel an existing planner job. An identical routine search now retains its job, turn state and deadline. A different work item, movement epoch, map or target must pass through the normal scheduling path.

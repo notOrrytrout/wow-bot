@@ -420,6 +420,7 @@ async fn main() -> Result<()> {
     let launch = WorkerLaunch {
         path: &worker_bin,
         control: &worker_control_endpoint,
+        dbc_dir: &runtime_paths.dbc,
         maps_dir: &runtime_paths.maps,
         mmaps_dir: &runtime_paths.mmaps,
         vmaps_dir: &runtime_paths.vmaps,
@@ -1420,6 +1421,7 @@ fn log_worker_event(event: WorkerEvent) {
 struct WorkerLaunch<'a> {
     path: &'a Path,
     control: &'a str,
+    dbc_dir: &'a Path,
     maps_dir: &'a Path,
     mmaps_dir: &'a Path,
     vmaps_dir: &'a Path,
@@ -1437,6 +1439,7 @@ fn worker_command(
     let WorkerLaunch {
         path,
         control,
+        dbc_dir,
         maps_dir,
         mmaps_dir,
         vmaps_dir,
@@ -1454,6 +1457,8 @@ fn worker_command(
         .arg(generation.get().to_string())
         .arg("--control")
         .arg(control)
+        .arg("--dbc-dir")
+        .arg(dbc_dir)
         .arg("--maps-dir")
         .arg(maps_dir)
         .arg("--mmaps-dir")
@@ -1830,6 +1835,7 @@ mod tests {
         let launch = WorkerLaunch {
             path: Path::new("fake-worker"),
             control: "127.0.0.1:1",
+            dbc_dir: &paths.dbc,
             maps_dir: &paths.maps,
             mmaps_dir: &paths.mmaps,
             vmaps_dir: &paths.vmaps,

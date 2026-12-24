@@ -155,6 +155,8 @@ struct Placement {
     rotation: [Point; 3],
     scale: f64,
     wmo: bool,
+    area_candidate: bool,
+    adt_id: i32,
 }
 
 impl Placement {
@@ -209,11 +211,14 @@ struct ModelFace {
 }
 
 struct ModelGroup {
+    flags: u32,
+    group_id: i32,
     bounds: Bounds,
     faces: Vec<ModelFace>,
 }
 
 struct CollisionModel {
+    root_id: i32,
     groups: Vec<ModelGroup>,
     face_count: usize,
 }
@@ -223,15 +228,39 @@ impl CollisionModel {
     // from the actual validated triangle vertices, not trusted header bounds.
     // The exact query budget counts only faces in intersecting groups.
     fn faces_in(&self, bounds: Bounds) -> impl Iterator<Item = &ModelFace> {
+        self.group_faces_in(bounds).map(|(_, face)| face)
+    }
+    fn group_faces_in(&self, bounds: Bounds) -> impl Iterator<Item = (&ModelGroup, &ModelFace)> {
         self.groups
             .iter()
             .filter(move |group| group.bounds.overlaps(bounds))
-            .flat_map(|group| group.faces.iter())
+            .flat_map(|group| group.faces.iter().map(move |face| (group, face)))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WmoArea {
+    pub root_id: i32,
+    pub adt_id: i32,
+    pub group_id: i32,
+    pub flags: u32,
+}
+
+pub(crate) struct AreaFloorProbe {
+    pub contact: Option<(f32, WmoArea)>,
+    pub assets: Vec<(PathBuf, AssetIdentity)>,
+}
+
+struct FloorProbe {
+    best: Option<FloorContact>,
+    complete: bool,
+    ambiguous: bool,
+    assets: Vec<(PathBuf, AssetIdentity)>,
 }
 
 #[derive(Clone)]
 struct FloorContact {
+    area: WmoArea,
     position: Vec3,
     triangle: [Point; 3],
     tile: PathBuf,
@@ -471,6 +500,38 @@ impl FloorCache {
         agent: Option<GroundAgent>,
         started: Instant,
     ) -> Option<FloorContact> {
+        self.floor_probe(root, map, point, agent, started, false)?
+            .best
+    }
+
+    pub(crate) fn area_floor(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+    ) -> Option<AreaFloorProbe> {
+        let (tree, identity) = self.tiled_map(root, map)?;
+        let result = self.floor_probe(root, map, point, None, Instant::now(), true)?;
+        if !result.complete || result.ambiguous || asset_identity(&tree) != Some(identity) {
+            return None;
+        }
+        let mut assets = result.assets;
+        assets.push((tree, identity));
+        Some(AreaFloorProbe {
+            contact: result.best.map(|floor| (floor.position.z, floor.area)),
+            assets,
+        })
+    }
+
+    fn floor_probe(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: Option<GroundAgent>,
+        started: Instant,
+        strict_area: bool,
+    ) -> Option<FloorProbe> {
         let x = grid_coordinate(point.x).ok()? as u32;
         let y = grid_coordinate(point.y).ok()? as u32;
         let tile_path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
@@ -492,21 +553,41 @@ impl FloorCache {
         let mut best = None::<FloorContact>;
         let mut used = BTreeMap::new();
         let mut examined = 0usize;
-        for placement in placements.iter().filter(|p| p.wmo) {
+        let mut complete = true;
+        let mut ambiguous = false;
+        let mut examined_placements = 0;
+        for placement in placements
+            .iter()
+            .filter(|p| if strict_area { p.area_candidate } else { p.wmo })
+        {
             if placement.world_bounds.is_some_and(|p| !p.overlaps(bounds)) {
                 continue;
             }
+            examined_placements += 1;
+            if strict_area
+                && (examined_placements > MAX_QUERY_PLACEMENTS
+                    || started.elapsed() >= MAX_QUERY_TIME)
+            {
+                return None;
+            }
+            if !placement.wmo {
+                complete = false;
+                continue;
+            }
             let Some(path) = placement.path.as_ref() else {
+                complete = false;
                 continue;
             };
             let Some(local_bounds) = placement.local_bounds(bounds) else {
+                complete = false;
                 continue;
             };
             let entry = used.entry(path.clone()).or_insert_with(|| self.model(path));
             let (Some(model_identity), Some(model)) = (entry.0, entry.1.as_ref()) else {
+                complete = false;
                 continue;
             };
-            for face in model.faces_in(local_bounds) {
+            for (group, face) in model.group_faces_in(local_bounds) {
                 examined += 1;
                 if examined > MAX_QUERY_FACES || started.elapsed() >= MAX_QUERY_TIME {
                     return None;
@@ -520,11 +601,28 @@ impl FloorCache {
                 }
                 if let Some(height) = floor_height_at(triangle, point)
                     && (height - point.z).abs() <= FLOOR_MATCH_YARDS
-                    && best.as_ref().is_none_or(|old| {
-                        (height - point.z).abs() < (old.position.z - point.z).abs()
-                    })
                 {
+                    let area = WmoArea {
+                        root_id: model.root_id,
+                        adt_id: placement.adt_id,
+                        group_id: group.group_id,
+                        flags: group.flags,
+                    };
+                    let delta = (height - point.z).abs();
+                    if let Some(old) = best.as_ref() {
+                        let previous = (old.position.z - point.z).abs();
+                        if strict_area && (delta - previous).abs() <= 0.20 && old.area != area {
+                            ambiguous = true;
+                        }
+                        if delta >= previous {
+                            continue;
+                        }
+                        if previous - delta > 0.20 {
+                            ambiguous = false;
+                        }
+                    }
                     best = Some(FloorContact {
+                        area,
                         position: Vec3 { z: height, ..point },
                         triangle,
                         tile: tile_path.clone(),
@@ -542,7 +640,22 @@ impl FloorCache {
         if asset_identity(&tile_path) != Some(tile_identity) || !models_current(&used) {
             return None;
         }
-        best
+        let assets = if strict_area {
+            std::iter::once((tile_path, tile_identity))
+                .chain(
+                    used.into_iter()
+                        .filter_map(|(path, (identity, _))| Some((path, identity?))),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(FloorProbe {
+            best,
+            complete,
+            ambiguous,
+            assets,
+        })
     }
 
     fn floor_departure(
@@ -835,7 +948,8 @@ fn placements(root: &Path, bytes: &[u8]) -> Result<Vec<Placement>> {
     let mut result = Vec::with_capacity(count);
     for _ in 0..count {
         let flags = r.u32()?;
-        r.skip(6)?;
+        let adt_id = i32::from(u16::from_le_bytes(r.take(2)?.try_into()?));
+        r.skip(4)?;
         let pos = read_xyz(&mut r)?;
         let rot = read_xyz(&mut r)?;
         let scale = r.f32()?;
@@ -883,6 +997,8 @@ fn placements(root: &Path, bytes: &[u8]) -> Result<Vec<Placement>> {
             rotation: rotation_zyx(rot),
             scale: f64::from(scale),
             wmo: flags & 1 == 0 && name.is_some_and(|n| n.to_ascii_lowercase().ends_with(".wmo")),
+            area_candidate: flags & 1 == 0,
+            adt_id,
         });
     }
     ensure!(r.remaining() == 0, "unexpected VMAP tile payload");
@@ -892,14 +1008,17 @@ fn placements(root: &Path, bytes: &[u8]) -> Result<Vec<Placement>> {
 fn model_faces(bytes: &[u8]) -> Result<CollisionModel> {
     let mut r = reader(bytes)?;
     ensure!(r.take(4)? == b"WMOD", "missing model");
-    r.skip(8)?;
+    r.skip(4)?;
+    let root_id = r.u32()? as i32;
     ensure!(r.take(4)? == b"GMOD", "missing groups");
     let count = r.u32()? as usize;
     ensure!(count <= r.remaining() / 44, "invalid model group count");
     let mut groups = Vec::new();
     let mut face_count = 0usize;
     for _ in 0..count {
-        r.skip(32)?;
+        r.skip(24)?;
+        let flags = r.u32()?;
+        let group_id = r.u32()? as i32;
         ensure!(r.take(4)? == b"VERT", "missing vertices");
         r.skip(4)?;
         let count = r.u32()? as usize;
@@ -940,7 +1059,12 @@ fn model_faces(bytes: &[u8]) -> Result<CollisionModel> {
             let bounds = Bounds::from_points(faces.iter().flat_map(|face| face.points))
                 .ok_or_else(|| anyhow::anyhow!("invalid collision group bounds"))?;
             face_count += faces.len();
-            groups.push(ModelGroup { bounds, faces });
+            groups.push(ModelGroup {
+                flags,
+                group_id,
+                bounds,
+                faces,
+            });
         }
         ensure!(r.take(4)? == b"MBIH", "missing mesh tree");
         r.skip(24)?;
@@ -953,7 +1077,11 @@ fn model_faces(bytes: &[u8]) -> Result<CollisionModel> {
         let n = r.u32()? as usize;
         r.skip(n)?;
     }
-    Ok(CollisionModel { groups, face_count })
+    Ok(CollisionModel {
+        root_id,
+        groups,
+        face_count,
+    })
 }
 
 fn as_point(p: Vec3) -> Point {

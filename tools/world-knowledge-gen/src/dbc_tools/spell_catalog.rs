@@ -301,3 +301,197 @@ fn decimal_digit(ch: char) -> char {
     }
     char::from_digit((ch as u32 - n) % 10, 10).expect("modulo ten")
 }
+
+struct AcquisitionExport {
+    format_version: u32,
+    source_kind: String,
+    source_utc: String,
+    spell_dbc_sha256: String,
+    items: Vec<[u32; 7]>,
+    trainers: Vec<[u32; 8]>,
+    riding: Vec<[u32; 7]>,
+}
+
+fn granted_rank(row: &[u32]) -> u32 {
+    // AzerothCore EffectLearnSkill uses the fixed skill step * 75.
+    (0..3)
+        .filter(|&j| {
+            matches!(row[71 + j], 44 | 118)
+                && row[110 + j] == 762
+                && row[74 + j] == 1
+                && row[77 + j] == 0
+                && row[80 + j] <= 3
+        })
+        .map(|j| 75 * (row[80 + j] + 1))
+        .max()
+        .unwrap_or(0)
+}
+
+pub(super) fn travel_metadata(dir: &Path, base: &Value, acquisition_path: &Path) -> Result<Value> {
+    let acquisition_bytes = fs::read(acquisition_path)?;
+    let json: Value = serde_json::from_slice(&acquisition_bytes)?;
+    let input = AcquisitionExport {
+        format_version: serde_json::from_value(json["format_version"].clone())?,
+        source_kind: serde_json::from_value(json["source_kind"].clone())?,
+        source_utc: serde_json::from_value(json["source_utc"].clone())?,
+        spell_dbc_sha256: serde_json::from_value(json["spell_dbc_sha256"].clone())?,
+        items: serde_json::from_value(json["items"].clone())?,
+        trainers: serde_json::from_value(json["trainers"].clone())?,
+        riding: serde_json::from_value(json["riding"].clone())?,
+    };
+    ensure!(
+        input.format_version == 1 && input.source_kind == "deployed_world_read_only",
+        "unverified mount acquisition evidence"
+    );
+    let spell = open_named(dir, "Spell.dbc", "travel metadata")?;
+    ensure!(
+        hash(spell.source()) == input.spell_dbc_sha256,
+        "acquisition export and runtime Spell.dbc differ"
+    );
+    let rows = index("Spell.dbc", &spell, SPELL_FIELDS)?;
+    let deployed = generate(dir)?;
+    let actual = deployed["spells"]
+        .as_array()
+        .context("missing deployed spells")?
+        .iter()
+        .filter_map(|row| Some((u32::try_from(row["id"].as_u64()?).ok()?, row)))
+        .collect::<BTreeMap<_, _>>();
+    let old = base["spells"]
+        .as_array()
+        .context("missing base spells")?
+        .iter()
+        .filter_map(|row| Some((u32::try_from(row["id"].as_u64()?).ok()?, row)))
+        .collect::<BTreeMap<_, _>>();
+    let compatible = |spell| {
+        old.get(&spell)
+            .zip(actual.get(&spell))
+            .is_some_and(|(a, b)| a == b)
+    };
+    let riding = input
+        .riding
+        .iter()
+        .filter_map(|row| Some((row[0], granted_rank(rows.get(&row[0])?))))
+        .collect::<BTreeMap<_, _>>();
+    type Paths = BTreeMap<u32, BTreeSet<(u32, u32, Vec<u32>)>>;
+    let mut paths = Paths::new();
+    for [spell, level, skill, rank, a, b, c] in input.items {
+        if skill == 762 && rank > 0 && level > 0 {
+            let req = [a, b, c]
+                .into_iter()
+                .filter(|&x| x != 0)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            paths.entry(spell).or_default().insert((level, rank, req));
+        }
+    }
+    for [spell, teacher, level, skill, rank, a, b, c] in input.trainers {
+        let Some(row) = rows.get(&teacher) else {
+            continue;
+        };
+        if level == 0
+            || !matches!(skill, 0 | 762)
+            || (teacher != spell && !(0..3).any(|j| row[71 + j] == 36 && row[116 + j] == spell))
+        {
+            continue;
+        }
+        let required = [a, b, c];
+        let grant = required
+            .iter()
+            .filter_map(|x| riding.get(x))
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(granted_rank(row))
+            .max(if skill == 762 { rank } else { 0 });
+        if grant > 0 {
+            let req = required
+                .into_iter()
+                .filter(|&x| x != 0)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            paths.entry(spell).or_default().insert((level, grant, req));
+        }
+    }
+    let base_ids = base["mount_spell_ids"]
+        .as_array()
+        .context("missing base mounts")?
+        .iter()
+        .filter_map(|x| u32::try_from(x.as_u64()?).ok())
+        .collect::<BTreeSet<_>>();
+    let mut mounts = BTreeMap::new();
+    for spell in deployed["mount_spell_ids"]
+        .as_array()
+        .context("missing deployed mounts")?
+        .iter()
+        .filter_map(|x| u32::try_from(x.as_u64()?).ok())
+    {
+        let row = &rows[&spell];
+        let Some(requirements) = paths.get(&spell) else {
+            continue;
+        };
+        let speed = (0..3)
+            .filter(|&j| {
+                row[71 + j] == 6 && row[95 + j] == 32 && row[74 + j] == 1 && row[77 + j] == 0
+            })
+            .map(|j| i64::from(row[80 + j] as i32) + 1)
+            .collect::<Vec<_>>();
+        let conflicting = (0..3).any(|j| {
+            !matches!(row[71 + j], 0 | 6 | 77)
+                || (row[71 + j] == 6 && !matches!(row[95 + j], 78 | 32))
+        });
+        if !base_ids.contains(&spell)
+            || !compatible(spell)
+            || speed.len() != 1
+            || speed[0] <= 0
+            || conflicting
+            || row[224] != 0
+        {
+            continue;
+        }
+        mounts.insert(spell,json!({"ground_speed_percent":speed[0],"requirements":requirements.iter().map(|(level,rank,required)|json!({"level":(*level).max(row[39]),"riding_rank":rank,"required_spells":required})).collect::<Vec<_>>()}));
+    }
+    let forms = [783, 2645]
+        .into_iter()
+        .filter_map(|spell| {
+            let row = rows.get(&spell)?;
+            (compatible(spell) && row[39] > 0 && row[224] == 0)
+                .then(|| (spell, json!({"level":row[39]})))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let area = open_named(dir, "AreaTable.dbc", "travel environment")?;
+    let wmo = open_named(dir, "WMOAreaTable.dbc", "travel environment")?;
+    ensure!(
+        area.field_count == 36 && wmo.field_count == 28,
+        "unsupported area DBC layout"
+    );
+    let mut areas = BTreeMap::new();
+    for row in area.integer_rows(None)? {
+        if row[0] != 0 {
+            ensure!(
+                areas.insert(row[0], row[4]).is_none(),
+                "ambiguous area identifiers"
+            );
+        }
+    }
+    let mut overrides = BTreeMap::new();
+    for row in wmo.integer_rows(None)? {
+        if row[9] & 6 != 0 {
+            ensure!(
+                overrides
+                    .insert((row[1] as i32, row[2] as i32, row[3] as i32), row[9] & 6)
+                    .is_none(),
+                "ambiguous WMO identifiers"
+            );
+        }
+    }
+    let mut hashes: BTreeMap<String, String> =
+        serde_json::from_value(deployed["source"]["sha256"].clone())?;
+    for name in ["AreaTable.dbc", "WMOAreaTable.dbc"] {
+        hashes.insert(name.to_owned(), hash(&fs::read(dir.join(name))?));
+    }
+    Ok(
+        json!({"format_version":1,"source":{"kind":input.source_kind,"utc":input.source_utc,"acquisition_sha256":hash(&acquisition_bytes),"sha256":hashes},"mounts":mounts,"forms":forms,"environment":{"areas":areas.into_iter().collect::<Vec<_>>(),"wmo_overrides":overrides.into_iter().map(|((a,b,c),flags)|json!([a,b,c,flags])).collect::<Vec<_>>()}}),
+    )
+}

@@ -27,6 +27,7 @@ struct Args {
     maps_dir: std::path::PathBuf,
     mmaps_dir: std::path::PathBuf,
     vmaps_dir: Option<std::path::PathBuf>,
+    dbc_dir: Option<std::path::PathBuf>,
     transport_routes: Option<std::path::PathBuf>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
 }
@@ -42,6 +43,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut maps_dir = None;
     let mut mmaps_dir = None;
     let mut vmaps_dir = None;
+    let mut dbc_dir = None;
     let mut transport_routes = None;
     let mut runtime_tuning = None;
     while let Some(arg) = it.next() {
@@ -74,6 +76,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
                     it.next().context("--vmaps-dir requires a value")?,
                 ))
             }
+            "--dbc-dir" => {
+                dbc_dir = Some(std::path::PathBuf::from(
+                    it.next().context("--dbc-dir requires a value")?,
+                ));
+            }
             "--transport-routes" => {
                 transport_routes = Some(std::path::PathBuf::from(
                     it.next().context("--transport-routes requires a value")?,
@@ -102,6 +109,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         maps_dir: maps_dir.context("missing --maps-dir")?,
         mmaps_dir: mmaps_dir.context("missing --mmaps-dir")?,
         vmaps_dir,
+        dbc_dir,
         transport_routes,
         runtime_tuning: runtime_tuning.unwrap_or_default(),
     })
@@ -246,6 +254,9 @@ async fn main() -> Result<()> {
         .with_diagnostics(diagnostics.clone());
     if let Some(routes) = transport_routes {
         engine = engine.with_transport_routes(routes);
+    }
+    if let Some(dbc) = args.dbc_dir.as_ref() {
+        engine = engine.with_travel_data_source(dbc);
     }
     let mut engine_task = tokio::spawn(engine.run());
     let lane = args.lane;
@@ -637,6 +648,7 @@ mod tests {
             maps_dir: Default::default(),
             mmaps_dir: Default::default(),
             vmaps_dir: None,
+            dbc_dir: None,
             transport_routes: None,
             runtime_tuning: Default::default(),
         };

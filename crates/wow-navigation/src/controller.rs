@@ -697,6 +697,21 @@ impl MovementController {
 
     /// Classify the server-observed position against a nearby Detour floor.
     /// Missing or distant mesh data stays unknown.
+    /// Same geometry caches as movement and vision, evaluated off the lane.
+    pub fn local_environment(
+        &self,
+        position: WorldPosition,
+        tables: &crate::environment::EnvironmentTables,
+    ) -> crate::environment::LocalEnvironmentEvidence {
+        let at = Instant::now();
+        let terrain = self.terrain.area_ground(position);
+        let wmo =
+            self.floors.try_lock().ok().and_then(|mut cache| {
+                cache.area_floor(&self.vmaps_dir, position.map, position.point)
+            });
+        crate::environment::LocalEnvironmentEvidence::assess(tables, position, at, terrain, wmo)
+    }
+
     pub fn surface_kind_at(&self, position: WorldPosition) -> Option<crate::detour::SurfaceKind> {
         let navigation = self.navigation.as_ref()?;
         let point = [[position.point.x, position.point.y, position.point.z]];

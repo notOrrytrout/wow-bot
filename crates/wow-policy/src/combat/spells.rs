@@ -125,6 +125,37 @@ pub struct SpellRequirements {
     pub attributes_ex7: u32,
 }
 
+/// Travel-only metadata captured from the deployed realm; unknown candidates
+/// remain unavailable. Acquisition metadata does not authorize learning spells.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MountRequirements {
+    pub level: u32,
+    pub riding_rank: u16,
+    pub required_spells: Vec<u32>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct MountTravelMetadata {
+    pub ground_speed_percent: u32,
+    pub requirements: Vec<MountRequirements>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct FormTravelMetadata {
+    pub level: u32,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct TravelCatalogSource {
+    pub kind: String,
+    pub sha256: BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct TravelMetadata {
+    pub format_version: u32,
+    pub source: TravelCatalogSource,
+    pub mounts: BTreeMap<u32, MountTravelMetadata>,
+    pub forms: BTreeMap<u32, FormTravelMetadata>,
+    pub environment: wow_navigation::environment::EnvironmentTables,
+}
+
 #[derive(Deserialize)]
 struct SpellCatalog {
     format_version: u32,
@@ -135,6 +166,8 @@ struct SpellCatalog {
     stealth_aura_spells: Vec<u32>,
     items: BTreeMap<u32, ItemMetadata>,
     shapeshift_forms: BTreeMap<u8, ShapeshiftFormMetadata>,
+    #[serde(default)]
+    travel_metadata: Option<TravelMetadata>,
 }
 
 struct SpellCatalogIndex {
@@ -145,6 +178,7 @@ struct SpellCatalogIndex {
     stealth_aura_spells: Vec<u32>,
     items: BTreeMap<u32, ItemMetadata>,
     shapeshift_forms: BTreeMap<u8, ShapeshiftFormMetadata>,
+    travel_metadata: Option<TravelMetadata>,
 }
 
 static SPELLS: OnceLock<SpellCatalogIndex> = OnceLock::new();
@@ -167,6 +201,7 @@ fn catalog() -> &'static SpellCatalogIndex {
             stealth_aura_spells: catalog.stealth_aura_spells,
             items: catalog.items,
             shapeshift_forms: catalog.shapeshift_forms,
+            travel_metadata: catalog.travel_metadata,
         }
     })
 }
@@ -210,6 +245,17 @@ pub fn family_spells(family_id: u32) -> Option<&'static [u32]> {
 }
 
 /// Return mount spell IDs detected from WotLK Spell.dbc mount auras.
+pub fn travel_metadata() -> Option<&'static TravelMetadata> {
+    catalog()
+        .travel_metadata
+        .as_ref()
+        .filter(|data| data.format_version == 1 && data.source.kind == "deployed_world_read_only")
+}
+
+pub fn verified_mount_metadata(spell: u32) -> Option<&'static MountTravelMetadata> {
+    travel_metadata()?.mounts.get(&spell)
+}
+
 pub fn mount_spell_ids() -> &'static [u32] {
     &catalog().mount_spell_ids
 }

@@ -60,6 +60,25 @@ impl TerrainSampler {
         tile.height(x, y)
     }
 
+    pub(crate) fn area_ground(
+        &self,
+        position: wow_domain::WorldPosition,
+    ) -> Option<(u16, f32, PathBuf, AssetIdentity)> {
+        let path = map_tile_path(
+            &self.maps_dir,
+            position.map,
+            position.point.x,
+            position.point.y,
+        )
+        .ok()?;
+        let identity = asset_identity(&path)?;
+        let tile = self.tile(path.clone()).ok()?;
+        let area = tile.area_at(position.point.x, position.point.y)?;
+        let height = tile.height(position.point.x, position.point.y).ok()?;
+        (asset_identity(&path) == Some(identity) && area != 0)
+            .then_some((area, height, path, identity))
+    }
+
     fn tile(&self, path: PathBuf) -> Result<Arc<TerrainTile>, NavigationError> {
         let Some(identity) = asset_identity(&path) else {
             self.tiles
@@ -135,7 +154,13 @@ enum HeightGrid {
     },
 }
 
+enum AreaGrid {
+    Uniform(u16),
+    Cells(Vec<u16>),
+}
+
 struct TerrainTile {
+    area: Option<AreaGrid>,
     base: f32,
     heights: HeightGrid,
     holes: Option<Vec<u16>>,
@@ -146,6 +171,32 @@ impl TerrainTile {
         if bytes.get(0..4) != Some(b"MAPS") || read_u32(bytes, 4)? != 9 {
             return Err(NavigationError::MissingNavigationData);
         }
+        // AREA is independent of height support. Missing/malformed area
+        // evidence cannot authorize outdoors but does not change motion checks.
+        let area = (|| {
+            let offset = read_u32(bytes, 12).ok()? as usize;
+            let size = read_u32(bytes, 16).ok()? as usize;
+            if offset < MAP_HEADER_SIZE
+                || offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > read_u32(bytes, 20).unwrap_or(0) as usize)
+            {
+                return None;
+            }
+            let data = read_slice(bytes, offset, size).ok()?;
+            if data.get(..4) != Some(b"AREA") {
+                return None;
+            }
+            let flags = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?);
+            let uniform = u16::from_le_bytes(data.get(6..8)?.try_into().ok()?);
+            match flags {
+                1 if data.len() == 8 => Some(AreaGrid::Uniform(uniform)),
+                0 if data.len() == 8 + 16 * 16 * 2 => {
+                    Some(AreaGrid::Cells(read_u16_vec(data, 8, 16 * 16).ok()?))
+                }
+                _ => None,
+            }
+        })();
         let height_offset = read_u32(bytes, 20)? as usize;
         let height_size = read_u32(bytes, 24)? as usize;
         let holes_offset = read_u32(bytes, 36)? as usize;
@@ -202,10 +253,20 @@ impl TerrainTile {
             }
         };
         Ok(Self {
+            area,
             base,
             heights,
             holes,
         })
+    }
+
+    fn area_at(&self, world_x: f32, world_y: f32) -> Option<u16> {
+        let row = (16.0 * grid_coordinate(world_x).ok()?) as usize & 15;
+        let col = (16.0 * grid_coordinate(world_y).ok()?) as usize & 15;
+        match self.area.as_ref()? {
+            AreaGrid::Uniform(area) => Some(*area),
+            AreaGrid::Cells(cells) => cells.get(row * 16 + col).copied(),
+        }
     }
 
     fn height(&self, world_x: f32, world_y: f32) -> Result<f32, NavigationError> {
@@ -378,6 +439,21 @@ mod tests {
         bytes[52..56].copy_from_slice(&42.0_f32.to_le_bytes());
         bytes[56..60].copy_from_slice(&42.0_f32.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn terrain_area_section_is_optional_and_cannot_overlap_height_data() {
+        let mut data = flat_tile();
+        data.splice(44..44, [b'A', b'R', b'E', b'A', 1, 0, 17, 0]);
+        data[12..16].copy_from_slice(&44u32.to_le_bytes());
+        data[16..20].copy_from_slice(&8u32.to_le_bytes());
+        data[20..24].copy_from_slice(&52u32.to_le_bytes());
+        let tile = TerrainTile::parse(&data).unwrap();
+        assert_eq!(tile.area_at(0., 0.), Some(17));
+        data[16..20].copy_from_slice(&12u32.to_le_bytes());
+        let tile = TerrainTile::parse(&data).unwrap();
+        assert_eq!(tile.area_at(0., 0.), None);
+        assert_eq!(tile.height(0., 0.).unwrap(), 42.);
     }
 
     #[test]

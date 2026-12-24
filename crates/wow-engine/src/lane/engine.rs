@@ -1,3 +1,4 @@
+mod background_checks;
 mod gift_trade;
 mod ground_effect_route;
 mod group_follow;
@@ -12,9 +13,11 @@ mod social_chat;
 mod survival;
 mod taxi_travel;
 mod transport_travel;
+mod travel_preparation;
 mod vision_travel;
 use super::{LaneMessage, LaneState};
 use crate::action::{ValidationContext, finalize};
+use background_checks::{BackgroundWake, ProxyQueueResult};
 use group_follow::{GroupFollowKey, GroupFollowRetry};
 use progress_watchdog::{
     Activity as ProgressActivity, Outcome as ProgressOutcome, ProgressWatchdog,
@@ -27,6 +30,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use transport_travel::{ActiveTransportLeg, SuspendedTransportIntent};
+use travel_preparation::{LocalTravelRejection, PendingTravelPreparation, PreparationDecision};
 use wow_control_proto::WorkerToProxy;
 use wow_domain::*;
 use wow_domain::{distance::Yards, percentage::whole_percent, time::Millis};
@@ -109,6 +113,8 @@ struct PendingMovement {
     awaiting_progress: bool,
     replanned_without_step: bool,
     vision_repair_attempted: bool,
+    travel_preparation_attempts: [Option<u32>; 2],
+    travel_preparation_done: bool,
     vision_blocked_since: Option<Instant>,
     vision_via: Option<vision_travel::VisionVia>,
     ground_effect_retry_at: Option<Instant>,
@@ -434,15 +440,6 @@ impl AssumedFacing {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingTravelPreparation {
-    kind: wow_policy::travel::TravelAbilityKind,
-    spell: u32,
-    destination: WorldPosition,
-    work_id: QuestWorkId,
-    deadline: Instant,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MovementPurpose {
     SearchArea,
@@ -752,6 +749,7 @@ struct PendingDismount {
     started_at: Instant,
     last_sent_at: Option<Instant>,
     attempts: u8,
+    require_form_snapshot: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1017,7 +1015,8 @@ pub struct LaneEngine {
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
     pending_travel_preparation: Option<PendingTravelPreparation>,
     taxi_travel: taxi_travel::TaxiTravel,
-    travel_preparation_skipped: Option<(QuestWorkId, WorldPosition)>,
+    travel_environment_rejections: VecDeque<LocalTravelRejection>,
+    travel_source_proof: Option<wow_infra::world_knowledge::generate::HashedFileEvidence>,
     diagnostics: Option<DiagnosticLogger>,
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
     loot_lifecycle: loot_lifecycle::LootLifecycle,
@@ -1203,7 +1202,8 @@ impl LaneEngine {
             runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning::default(),
             pending_travel_preparation: None,
             taxi_travel: Default::default(),
-            travel_preparation_skipped: None,
+            travel_environment_rejections: VecDeque::new(),
+            travel_source_proof: None,
             diagnostics: None,
             credited_quest_targets: BTreeSet::new(),
             loot_lifecycle: Default::default(),
@@ -1312,6 +1312,13 @@ impl LaneEngine {
         self
     }
 
+    pub fn with_travel_data_source(mut self, dbc_dir: &std::path::Path) -> Self {
+        self.travel_source_proof = wow_policy::combat::spells::travel_metadata().and_then(|data| {
+            wow_infra::world_knowledge::generate::verify_hashed_files(dbc_dir, &data.source.sha256)
+        });
+        self
+    }
+
     pub fn with_runtime_tuning(
         mut self,
         tuning: wow_infra::config::runtime_data::RuntimeTuning,
@@ -1390,7 +1397,23 @@ impl LaneEngine {
     }
 
     fn player_is_on_foot(&self) -> bool {
-        self.observed_mounted() == Some(false) && self.observed_travel_forms().is_empty()
+        // For a form-capable character or a cleanup which observed a travel
+        // form, an incomplete aura map cannot establish form removal.
+        let state = &self.state.authoritative;
+        let form_evidence_required = matches!(state.capabilities.class_id, Some(7 | 11))
+            || TRAVEL_FORM_SPELL_IDS
+                .iter()
+                .any(|spell| state.capabilities.spells.contains(spell))
+            || self
+                .pending_dismount
+                .as_ref()
+                .is_some_and(|pending| pending.require_form_snapshot);
+        self.observed_mounted() == Some(false)
+            && self.observed_travel_forms().is_empty()
+            && (!form_evidence_required
+                || self
+                    .authoritative_player_id()
+                    .is_some_and(|player| state.auras.full_snapshot_revision.contains_key(&player)))
     }
 
     fn travel_cleanup_required(&self) -> bool {
@@ -1407,6 +1430,7 @@ impl LaneEngine {
                 started_at: Instant::now(),
                 last_sent_at: None,
                 attempts: 0,
+                require_form_snapshot: !self.observed_travel_forms().is_empty(),
             });
         }
     }
@@ -1429,6 +1453,11 @@ impl LaneEngine {
             tracing::info!(lane=?self.state.lane, command=?pending.action.as_ref().map(|action| &action.command), "travel-form cleanup canceled because its mission or player changed");
             self.pending_dismount = None;
             return true;
+        }
+        if !self.observed_travel_forms().is_empty()
+            && let Some(pending) = self.pending_dismount.as_mut()
+        {
+            pending.require_form_snapshot = true;
         }
         if self.player_is_on_foot() {
             let Some(mut pending) = self.pending_dismount.take() else {
@@ -1684,14 +1713,25 @@ impl LaneEngine {
         movement_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = observe.tick() => self.publish_observation(Instant::now()),
+                _ = observe.tick() => {
+                    self.wake_source = WakeSource::Snapshot;
+                    let started = Instant::now();
+                    self.publish_observation(started);
+                    self.record_slow_scheduler_handler(started);
+                }
                 _ = mission_tick.tick() => {
                     self.wake_source = WakeSource::MissionTick;
-                    if !self.tick_mission().await { break; }
+                    let started = Instant::now();
+                    let running = self.tick_mission().await;
+                    self.record_slow_scheduler_handler(started);
+                    if !running { break; }
                 }
                 _ = movement_tick.tick() => {
                     self.wake_source = WakeSource::MovementTick;
-                    if self.pending_movement.is_some() && !self.tick_movement().await { break; }
+                    let started = Instant::now();
+                    let running = self.pending_movement.is_none() || self.tick_movement().await;
+                    self.record_slow_scheduler_handler(started);
+                    if !running { break; }
                 }
                 msg = self.rx.recv() => {
                     let Some(msg) = msg else { break; };
@@ -1700,7 +1740,10 @@ impl LaneEngine {
                     } else {
                         WakeSource::LaneMessage
                     };
-                    if !self.handle(msg).await { break; }
+                    let started = Instant::now();
+                    let running = self.handle(msg).await;
+                    self.record_slow_scheduler_handler(started);
+                    if !running { break; }
                 }
             }
         }
@@ -2205,6 +2248,7 @@ impl LaneEngine {
                     self.maintenance_retry_after.remove(&(*spell, trainer));
                     self.maintenance_retry_after.remove(&(u32::MAX, trainer));
                 }
+                self.observe_travel_preparation(&o);
                 if let ProtocolObservation::CastFailed {
                     spell,
                     reason,
@@ -2664,6 +2708,14 @@ impl LaneEngine {
                     ProtocolObservation::ItemTemplate { item, .. } => Some(*item),
                     _ => None,
                 };
+                let travel_session_ended = matches!(
+                    &o,
+                    ProtocolObservation::LeftWorld | ProtocolObservation::Authenticated { .. }
+                );
+                let prior_life = self.player_life_status();
+                let environmental_update = movement_provenance.is_server()
+                    && matches!(&o,
+                    ProtocolObservation::EntityUpsert { entity } if entity.ground_effect.is_some() && self.state.authoritative.entities.0.get(&entity.id).is_none_or(|previous| previous.ground_effect != entity.ground_effect));
                 let delta = reduce_with_movement_provenance(
                     &mut self.state.authoritative,
                     o,
@@ -2674,7 +2726,11 @@ impl LaneEngine {
                     // session handoff that invalidates the template can hydrate again.
                     self.queried_item_templates.remove(&item);
                 }
+                if travel_session_ended {
+                    self.clear_travel_session();
+                }
                 if let Some(position) = world_pose {
+                    self.clear_travel_session();
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
                     self.local_vision.clear();
@@ -2992,26 +3048,20 @@ impl LaneEngine {
                 {
                     return true;
                 }
-                if let Some(attacker) = newly_targeting_unit
-                    && self.state.runnable()
-                    && self.state.activation == ActivationStage::Act
-                    && self.state.authoritative.session.in_world
-                    && self.player_life_status() == PlayerLifeStatus::Alive
+                if let Some(wake) = self.background_wake(
+                    prior_life,
+                    newly_targeting_unit,
+                    environmental_update,
+                    delta.changed.iter().any(|section| section == "inventory"),
+                ) && !self.login_pending()
                 {
-                    let snapshot = Snapshot::from_state(&self.state.authoritative);
-                    if wow_policy::combat::engagement::is_attacking_player_or_group(
-                        &snapshot, attacker,
-                    ) {
-                        // Debug requests are optional. Drop a staged request
-                        // (or stop waiting for a sent one) before urgent defense.
+                    if let BackgroundWake::DirectThreat(attacker) = wake {
+                        // Debug work remains optional; preserve the existing immediate threat path.
                         self.finish_debug_action("cancelled", "urgent_combat_takeover");
-                        self.diagnostic(
-                            DiagnosticStream::Transition,
-                            "combat_threat_wakeup",
-                            serde_json::json!({"attacker":attacker,"revision":delta.revision.get()}),
-                        );
-                        return self.tick_mission().await;
+                        self.diagnostic(DiagnosticStream::Transition, "combat_threat_wakeup", serde_json::json!({"attacker":attacker,"revision":delta.revision.get()}));
                     }
+                    self.diagnostic(DiagnosticStream::Transition, "background_priority_wake", serde_json::json!({"priority":format!("{wake:?}"),"revision":delta.revision.get()}));
+                    return self.tick_mission().await;
                 }
                 if let Some(target) = enemy_cast_started
                     && self.state.runnable()
@@ -3088,6 +3138,7 @@ impl LaneEngine {
                 if self.state.pause != p {
                     self.state.pause = p;
                     if !self.state.runnable() {
+                        self.clear_travel_preparation();
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
@@ -3111,6 +3162,7 @@ impl LaneEngine {
                 }
                 if self.state.pause != previous {
                     if !self.state.runnable() {
+                        self.clear_travel_preparation();
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "paused");
@@ -3133,6 +3185,7 @@ impl LaneEngine {
                     self.state.activation = stage;
                     self.state.permission_revision = self.state.permission_revision.next();
                     if stage != ActivationStage::Act {
+                        self.clear_travel_preparation();
                         self.clear_environmental_escape();
                         self.clear_debug_hold();
                         self.finish_pending_facing("cancelled", "activation_changed");
@@ -3168,6 +3221,7 @@ impl LaneEngine {
                     || self.state.movement_epoch != movement
                     || !bot_allowed
                 {
+                    self.clear_travel_preparation();
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
                     self.local_vision.clear();
@@ -3231,6 +3285,7 @@ impl LaneEngine {
             }
             LaneMessage::MovementFence(epoch) => {
                 if self.state.movement_epoch != epoch {
+                    self.clear_travel_preparation();
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
                     self.local_vision.clear();
@@ -3281,6 +3336,7 @@ impl LaneEngine {
                             serde_json::json!({"facing_action_id": facing, "action_id": action, "transport_accepted": accepted}));
                     }
                 }
+                self.travel_preparation_transport_result(action, accepted);
                 self.quest_transport_result(action, accepted);
                 self.warlock_stone_budget.transport_result(action, accepted);
                 self.warrior_next_swing
@@ -3313,6 +3369,7 @@ impl LaneEngine {
     }
 
     fn install_mission(&mut self, mut m: Mission) {
+        self.clear_travel_preparation();
         // Resolve the observed selection only once, not as combat changes targets.
         if let MissionIntent::Grind { creature } = &mut m.intent
             && creature.trim().is_empty()
@@ -3431,6 +3488,7 @@ impl LaneEngine {
     }
 
     async fn tick_mission(&mut self) -> bool {
+        self.prune_travel_preparation();
         self.expire_bot_loot(Instant::now());
         if !self.state.runnable() {
             self.cancel_en_route_quest_opportunities(Instant::now());
@@ -3868,29 +3926,7 @@ impl LaneEngine {
             }
             return true;
         }
-        if self.pending_movement.as_ref().is_some_and(|movement| {
-            movement.resume_origin == PlanOrigin::SystemPolicy
-                && matches!(
-                    movement.purpose,
-                    MovementPurpose::SearchArea
-                        | MovementPurpose::ApproachGroundedTarget
-                        | MovementPurpose::FrostmaneExploration
-                )
-                && matches!(movement.work.key,
-                    QuestWorkKey::TravelToObjective { quest, .. }
-                    | QuestWorkKey::CombatObjective { quest, .. }
-                    | QuestWorkKey::InteractObjective { quest, .. }
-                    | QuestWorkKey::CollectItem { quest, .. }
-                    | QuestWorkKey::TurnIn { quest } if quest != 0)
-        }) && self.urgent_maintenance_safe(&snapshot)
-            && (self.bag_relief_needed()
-                || (wow_policy::maintenance::equipment_needs_repair(
-                    snapshot.state.inventory.equipment_condition,
-                ) && self
-                    .repair_retry_after
-                    .is_none_or(|deadline| Instant::now() >= deadline)
-                    && self.repair_funding.is_none()))
-        {
+        if self.urgent_quest_movement_maintenance_due(&snapshot) {
             let focus = self.current_work.clone();
             self.stop_active_movement_for_handoff(
                 "urgent inventory or repair maintenance preempted ordinary quest movement",
@@ -5947,6 +5983,7 @@ impl LaneEngine {
             return false;
         }
         tracing::info!(lane=?self.state.lane, reason, "stopped active movement for control handoff");
+        self.clear_travel_preparation();
         self.cancel_route_job();
         let passenger = self.transport_passenger_hold(self.pending_movement.as_ref());
         self.pending_movement = None;
@@ -6250,6 +6287,7 @@ impl LaneEngine {
     }
 
     fn cancel_travel_recovery(&mut self, now: Instant) {
+        self.clear_travel_preparation();
         if let Some(pending) = self.pending_travel_recovery.take() {
             self.maintenance_retry_after.insert(
                 (pending.selection.spell, pending.selection.player),
@@ -8025,6 +8063,7 @@ impl LaneEngine {
         purpose: MovementPurpose,
     ) {
         let now = Instant::now();
+        self.clear_travel_preparation();
         self.local_vision.clear();
         if let Some(job) = &self.route_job {
             job.cancellation.cancel();
@@ -8071,6 +8110,8 @@ impl LaneEngine {
             awaiting_progress: false,
             replanned_without_step: false,
             vision_repair_attempted: false,
+            travel_preparation_attempts: [None; 2],
+            travel_preparation_done: false,
             vision_blocked_since: None,
             vision_via: None,
             ground_effect_retry_at: None,
@@ -8112,6 +8153,7 @@ impl LaneEngine {
     /// permission to resume it. The proxy owns the actual handoff and fences
     /// writes, so never send a bot stop after player control was revoked.
     fn retire_manual_owned_movement(&mut self) {
+        self.clear_travel_session();
         self.cancel_route_job();
         if self.pending_movement.take().is_some() {
             if let Some(controller) = &self.movement_controller {
@@ -8155,56 +8197,6 @@ impl LaneEngine {
         {
             return;
         }
-        if let Some(pending) = self.pending_travel_preparation {
-            if pending.destination != self.local_world_position(destination)
-                || pending.work_id != work.id
-            {
-                self.pending_travel_preparation = None;
-            } else if self.travel_ability_active(pending.kind, pending.spell) {
-                tracing::info!(lane=?self.state.lane, spell=pending.spell, ?pending.kind, "authoritative travel ability activation observed");
-                self.pending_travel_preparation = None;
-            } else if Instant::now() < pending.deadline {
-                self.waiting(format!(
-                    "travel spell {} is waiting for authoritative activation",
-                    pending.spell
-                ));
-                return;
-            } else {
-                tracing::warn!(lane=?self.state.lane, spell=pending.spell, ?pending.kind, "travel ability activation was not observed before timeout");
-                self.pending_travel_preparation = None;
-                self.travel_preparation_skipped =
-                    Some((work.id, self.local_world_position(destination)));
-            }
-        }
-
-        if self.pending_travel_preparation.is_none()
-            && self.travel_preparation_skipped
-                != Some((work.id, self.local_world_position(destination)))
-            && let Some(action) = self.travel_action_for(destination)
-            && self
-                .propose_command(
-                    GameplayCommand::Cast {
-                        spell: action.spell(),
-                        target: None,
-                    },
-                    true,
-                )
-                .await
-        {
-            self.pending_travel_preparation = Some(PendingTravelPreparation {
-                kind: action.kind(),
-                spell: action.spell(),
-                destination: self.local_world_position(destination),
-                work_id: work.id,
-                deadline: Instant::now() + Duration::from_secs(5),
-            });
-            self.waiting(format!(
-                "travel spell {} is waiting for authoritative activation",
-                action.spell()
-            ));
-            return;
-        }
-
         self.queue_world_movement(
             self.local_world_position(destination),
             QUEST_SEARCH_ARRIVAL_RANGE,
@@ -8230,103 +8222,6 @@ impl LaneEngine {
             .authoritative
             .control
             .active_position(self.state.authoritative.position.player)
-    }
-
-    fn travel_action_for(&self, destination: Vec3) -> Option<wow_policy::travel::TravelAction> {
-        use wow_policy::travel::{
-            TravelAbilityKind, TravelContext, ready_travel_ability, select_travel_action,
-            surface_safety,
-        };
-        const TRAVEL_FORMS: [u32; 2] = [783, 2645]; // Travel Form, Ghost Wolf
-        let player_id = self
-            .state
-            .authoritative
-            .session
-            .character_guid
-            .map(EntityId)?;
-        let player = self.state.authoritative.entities.0.get(&player_id)?;
-        let position = player.position?;
-        let snapshot = Snapshot::from_state(&self.state.authoritative);
-        let alive = player.health.map(|(health, _)| health > 0);
-        let in_combat = player.in_combat();
-        let mounted = player.mounted();
-        let nav_surface = self
-            .movement_controller
-            .as_ref()
-            .and_then(|controller| controller.surface_kind_at(position));
-        let surface = surface_safety(player.movement_flags, nav_surface);
-        let base = TravelContext {
-            alive,
-            in_combat,
-            controlled: self.state.authoritative.control.mover.is_some(),
-            mounted,
-            surface,
-            distance_yards: position.point.distance(destination),
-            ready_ability: None,
-        };
-        let now_ms = Millis::wall_clock_now().0;
-
-        for spell in TRAVEL_FORMS {
-            if self
-                .state
-                .authoritative
-                .auras
-                .spells(player_id)
-                .contains(&spell)
-            {
-                return None;
-            }
-            if let Some(ready) =
-                ready_travel_ability(&snapshot, TravelAbilityKind::SpeedForm, spell, now_ms)
-            {
-                let mut context = base;
-                context.ready_ability = Some(ready);
-                if let Some(action) = select_travel_action(context, &self.runtime_tuning) {
-                    return Some(action);
-                }
-            }
-        }
-
-        let mount = wow_policy::combat::spells::mount_spell_ids()
-            .iter()
-            .copied()
-            .filter(|spell| self.state.authoritative.capabilities.spells.contains(spell))
-            .find_map(|spell| {
-                ready_travel_ability(&snapshot, TravelAbilityKind::Mount, spell, now_ms)
-            });
-        let mut context = base;
-        context.ready_ability = mount;
-        select_travel_action(context, &self.runtime_tuning)
-    }
-
-    fn travel_ability_active(
-        &self,
-        kind: wow_policy::travel::TravelAbilityKind,
-        spell: u32,
-    ) -> bool {
-        let Some(player_id) = self
-            .state
-            .authoritative
-            .session
-            .character_guid
-            .map(EntityId)
-        else {
-            return false;
-        };
-        let Some(player) = self.state.authoritative.entities.0.get(&player_id) else {
-            return false;
-        };
-        match kind {
-            wow_policy::travel::TravelAbilityKind::SpeedForm => self
-                .state
-                .authoritative
-                .auras
-                .spells(player_id)
-                .contains(&spell),
-            wow_policy::travel::TravelAbilityKind::Mount => {
-                player.mount_display_id.is_some_and(|display| display != 0)
-            }
-        }
     }
 
     fn active_movement_flags(&self) -> u32 {
@@ -8447,6 +8342,7 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
+        self.prune_travel_preparation();
         if self.world_transfer_held || self.hold_taxi_travel() {
             self.local_vision.clear();
             return true;
@@ -8881,7 +8777,30 @@ impl LaneEngine {
             && let Some(context) = self.navigation_vision_context(&movement, player, locomotion)
             && let Some(controller) = self.movement_controller.clone()
         {
-            self.local_vision.update(&controller, context).await;
+            let tables = (!movement.travel_preparation_done
+                && (TRAVEL_FORM_SPELL_IDS
+                    .iter()
+                    .any(|spell| self.state.authoritative.capabilities.spells.contains(spell))
+                    || (self.runtime_tuning.maintenance.auto_mount_enabled
+                        && self
+                            .state
+                            .authoritative
+                            .capabilities
+                            .spells
+                            .iter()
+                            .any(|spell| {
+                                wow_policy::combat::spells::verified_mount_metadata(*spell)
+                                    .is_some()
+                            }))))
+            .then(|| {
+                self.travel_source_proof
+                    .as_ref()
+                    .filter(|proof| proof.current())
+                    .and_then(|_| wow_policy::combat::spells::travel_metadata())
+                    .map(|data| &data.environment)
+            })
+            .flatten();
+            self.local_vision.update(&controller, context, tables).await;
         } else if self
             .navigation_vision_context(&movement, player, locomotion)
             .is_none()
@@ -8910,6 +8829,21 @@ impl LaneEngine {
             return true;
         }
         movement.ground_effect_retry_at = None;
+        if distance > movement.acceptable_range {
+            match self
+                .service_travel_preparation(&mut movement, player, locomotion)
+                .await
+            {
+                PreparationDecision::Wait => {
+                    self.pending_movement = Some(movement);
+                    return true;
+                }
+                PreparationDecision::TransportClosed => return false,
+                PreparationDecision::Continue => {}
+            }
+        } else {
+            self.clear_travel_preparation();
+        }
         let vision_route_state = if route_planning_for_movement {
             local_vision::VisionRouteState::Planning
         } else if movement_failure == Some(MovementFailure::Stalled) {
@@ -10257,6 +10191,7 @@ impl LaneEngine {
     }
 
     fn release_failed_route(&mut self, movement: &PendingMovement) {
+        self.clear_travel_preparation();
         self.watch_route_progress(movement, ProgressOutcome::Unconfirmed);
         // A terminated movement must not pass the same failed cached
         // corridor into a new movement ID on the next bounded retry.
@@ -15281,6 +15216,7 @@ impl LaneEngine {
                     started_at: Instant::now(),
                     last_sent_at: None,
                     attempts: 0,
+                    require_form_snapshot: !self.observed_travel_forms().is_empty(),
                 });
             }
             self.last_dispatch = DispatchOutcome::DeferredDismount;
@@ -16179,7 +16115,12 @@ impl LaneEngine {
         let rogue_cheap_shot = action.origin() == PlanOrigin::SystemPolicy
             && matches!(action.command(), GameplayCommand::Cast { spell, .. }
                 if *spell == wow_policy::combat::selector::ROGUE_CHEAP_SHOT);
-        let sent = self.proxy.send(WorkerToProxy::Action(action)).await.is_ok();
+        let queued = self.queue_validated_proxy_action(action).await;
+        if queued == ProxyQueueResult::Backpressure {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
+        let sent = queued == ProxyQueueResult::Sent;
         if sent && let Some((before, cost)) = stone_spend {
             self.warlock_stone_budget
                 .record_spend(action_id, before, cost);
@@ -16294,7 +16235,12 @@ impl LaneEngine {
             ValidationOutcome::Sendable(face) => {
                 tracing::info!(lane=?self.state.lane, orientation=requirement.orientation, tolerance=requirement.tolerance, resume=?original_command, "shared facing precondition queued before targeted action");
                 let facing_action_id = face.id();
-                let sent = self.proxy.send(WorkerToProxy::Action(face)).await.is_ok();
+                let queued = self.queue_validated_proxy_action(face).await;
+                if queued == ProxyQueueResult::Backpressure {
+                    self.last_dispatch = DispatchOutcome::Rejected;
+                    return true;
+                }
+                let sent = queued == ProxyQueueResult::Sent;
                 if sent {
                     self.finish_pending_facing("cancelled", "superseded");
                     let target =
@@ -20832,6 +20778,19 @@ mod tests {
             .auras
             .by_entity
             .remove(&EntityId(1));
+        assert!(engine.service_pending_dismount().await);
+        assert!(
+            proxy.try_recv().is_err(),
+            "incomplete empty aura map is not evidence of form removal"
+        );
+        assert!(engine.pending_dismount.is_some());
+        reduce(
+            &mut engine.state.authoritative,
+            ProtocolObservation::AuraSnapshot {
+                entity: EntityId(1),
+                auras: vec![],
+            },
+        );
         assert!(engine.service_pending_dismount().await);
         let Some(WorkerToProxy::Action(action)) = proxy.try_recv().ok() else {
             panic!("expected the held attack after authoritative cleanup")

@@ -343,14 +343,68 @@ def generate(dbc_dir: Path) -> dict:
     }
 
 
+def travel_metadata(dbc_dir: Path, base_catalog: dict, acquisitions_path: Path) -> dict:
+    """Add only travel evidence from the selected runtime assets and a narrow realm acquisition export."""
+    source = json.loads(acquisitions_path.read_text())
+    if source.get("format_version") != 1 or source.get("source_kind") != "deployed_world_read_only":
+        raise ValueError("unverified mount acquisition evidence")
+    spell_file = read_wdbc(dbc_dir / "Spell.dbc")
+    if source["spell_dbc_sha256"] != hashlib.sha256(spell_file.source).hexdigest():
+        raise ValueError("acquisition export and runtime Spell.dbc differ")
+    rows = {row[0]: row for row in spell_file.integer_rows() if row[0]}
+    deployed = generate(dbc_dir)
+    base = {row["id"]: row for row in base_catalog["spells"]}
+    actual = {row["id"]: row for row in deployed["spells"]}
+    def compatible(spell: int) -> bool:
+        return spell in base and spell in actual and base[spell] == actual[spell]
+    def rank_granted(spell: int) -> int:
+        row = rows.get(spell)
+        if row is None: return 0
+        # AzerothCore EffectLearnSkill: fixed skill steps times 75.
+        return max((75 * (signed_value(row[80+j]) + 1) for j in range(3)
+                    if row[71+j] in (44,118) and row[110+j] == 762
+                    and row[74+j] == 1 and row[77+j] == 0 and 0 <= signed_value(row[80+j]) <= 3), default=0)
+    riding = {row[0]:rank_granted(row[0]) for row in source["riding"]}
+    paths: dict[int, set[tuple]] = {}
+    for spell, level, skill, rank, *required in source["items"]:
+        if skill == 762 and rank > 0 and level > 0:
+            paths.setdefault(spell,set()).add((level,rank,tuple(sorted(set(x for x in required if x)))))
+    for spell, teacher, level, skill, rank, *required in source["trainers"]:
+        if teacher not in rows or level <= 0 or skill not in (0,762): continue
+        if teacher != spell and not any(rows[teacher][71+j] == 36 and rows[teacher][116+j] == spell for j in range(3)): continue
+        grant = max(rank if skill == 762 else 0, rank_granted(teacher), *(riding.get(x,0) for x in required))
+        if grant > 0: paths.setdefault(spell,set()).add((level,grant,tuple(sorted(set(x for x in required if x)))))
+    mounts = {}
+    for spell in sorted(set(deployed["mount_spell_ids"]) & set(base_catalog["mount_spell_ids"])):
+        row = rows[spell]
+        speed = [signed_value(row[80+j])+1 for j in range(3) if row[71+j] == 6 and row[95+j] == 32 and row[74+j] == 1 and row[77+j] == 0]
+        # Scripted or flight-capable effects and area restrictions cannot prove ground-only speed.
+        conflicting = any(row[71+j] not in (0,6,77) or (row[71+j] == 6 and row[95+j] not in (78,32)) for j in range(3))
+        if not compatible(spell) or not paths.get(spell) or len(speed)!=1 or speed[0]<=0 or conflicting or signed_value(row[224]) != 0:
+            continue
+        mounts[spell] = {"ground_speed_percent":speed[0],"requirements":[{"level":max(level,row[39]),"riding_rank":rank,"required_spells":list(req)} for level,rank,req in sorted(paths[spell])]}
+    forms = {spell: {"level": rows[spell][39]} for spell in (783,2645) if compatible(spell) and rows[spell][39]>0 and signed_value(rows[spell][224]) == 0}
+    area = read_wdbc(dbc_dir / "AreaTable.dbc"); wmo = read_wdbc(dbc_dir / "WMOAreaTable.dbc")
+    if area.field_count != 36 or wmo.field_count != 28: raise ValueError("unsupported area DBC layout")
+    areas = sorted((r[0],r[4]) for r in area.integer_rows() if r[0])
+    overrides = sorted((signed_value(r[1]),signed_value(r[2]),signed_value(r[3]),r[9]&6) for r in wmo.integer_rows() if r[9]&6)
+    if len({r[0] for r in areas})!=len(areas) or len({r[:3] for r in overrides})!=len(overrides): raise ValueError("ambiguous area identifiers")
+    return {"format_version":1,"source":{"kind":source["source_kind"],"utc":source["source_utc"],"acquisition_sha256":hashlib.sha256(acquisitions_path.read_bytes()).hexdigest(),"sha256":{**deployed["source"]["sha256"], **{name:hashlib.sha256((dbc_dir/name).read_bytes()).hexdigest() for name in ("AreaTable.dbc","WMOAreaTable.dbc")}}},"mounts":mounts,"forms":forms,"environment":{"areas":areas,"wmo_overrides":overrides}}
+
 def main() -> None:
     root = Path(__file__).parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dbc-dir", type=Path, required=True)
+    parser.add_argument("--base-catalog", type=Path, help="preserve all existing catalog fields; update travel evidence only")
+    parser.add_argument("--mount-requirements", type=Path, help="narrow deployed world acquisition export")
     parser.add_argument("--output", type=Path,
                         default=root / "crates/wow-policy/data/spell-catalog.json")
     args = parser.parse_args()
-    catalog = generate(args.dbc_dir)
+    if args.base_catalog and not args.mount_requirements:
+        parser.error("--base-catalog requires --mount-requirements")
+    catalog = json.loads(args.base_catalog.read_text()) if args.base_catalog else generate(args.dbc_dir)
+    if args.mount_requirements:
+        catalog["travel_metadata"] = travel_metadata(args.dbc_dir, catalog, args.mount_requirements)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(catalog, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"wrote metadata for {len(catalog['spells'])} player class spells to {args.output}")

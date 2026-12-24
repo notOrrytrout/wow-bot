@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub(super) enum WakeSource {
     #[default]
     Unknown,
+    Snapshot,
     MissionTick,
     MovementTick,
     Observation,
@@ -21,13 +22,7 @@ struct DeadlineSample {
 
 impl DeadlineSample {
     fn as_json(&self) -> serde_json::Value {
-        let wake_source = match self.wake_source {
-            WakeSource::Unknown => "unknown",
-            WakeSource::MissionTick => "mission_tick",
-            WakeSource::MovementTick => "movement_tick",
-            WakeSource::Observation => "observation",
-            WakeSource::LaneMessage => "lane_message",
-        };
+        let wake_source = wake_source_label(self.wake_source);
         serde_json::json!({
             "gate": self.gate,
             "configured_wait_ms": self.configured_wait_ms,
@@ -53,7 +48,36 @@ fn expiry_sample(
     })
 }
 
+fn wake_source_label(wake: WakeSource) -> &'static str {
+    match wake {
+        WakeSource::Unknown => "unknown",
+        WakeSource::Snapshot => "snapshot",
+        WakeSource::MissionTick => "mission_tick",
+        WakeSource::MovementTick => "movement_tick",
+        WakeSource::Observation => "observation",
+        WakeSource::LaneMessage => "lane_message",
+    }
+}
+
 impl LaneEngine {
+    /// Measure handler duration rather than infer that a nominal tick interval
+    /// is an interruption guarantee. Do not log routine fast handlers.
+    pub(super) fn record_slow_scheduler_handler(&self, started: Instant) {
+        let elapsed = started.elapsed();
+        if elapsed >= super::MOVEMENT_STEP_INTERVAL {
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "scheduler_handler_slow",
+                serde_json::json!({
+                    "wake_source": wake_source_label(self.wake_source),
+                    "elapsed_ms": elapsed.as_millis(),
+                    "pending_lane_messages": self.rx.len(),
+                    "outbound_available_capacity": self.proxy.capacity(),
+                }),
+            );
+        }
+    }
+
     pub(super) fn record_scheduler_deadline(
         &self,
         gate: &'static str,
