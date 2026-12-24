@@ -31,6 +31,10 @@ pub enum QuestTurnInStage {
     },
     OfferReward {
         reward_items: Vec<u32>,
+        /// Server-offered choice quantities, in the exact choice order.
+        /// Historical observations without quantities cannot compare proceeds.
+        #[serde(default)]
+        reward_counts: Vec<u32>,
         // True only for the complete validated server offer with no item
         // choices, guaranteed items, or reward spell. Historical/incomplete
         // observations default to unknown, not proof of an itemless reward.
@@ -40,8 +44,30 @@ pub enum QuestTurnInStage {
 }
 
 impl QuestTurnInStage {
+    /// A zero-choice offer uses the protocol's sole reward index zero.
+    /// Nonempty offers require the original ordered positive item quantities.
+    pub fn valid_reward_index(&self, index: u32) -> bool {
+        let Self::OfferReward {
+            reward_items,
+            reward_counts,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        reward_items.len() == reward_counts.len()
+            && reward_items.len() <= 6
+            && reward_items.iter().all(|&item| item != 0)
+            && reward_counts.iter().all(|&count| count != 0)
+            && if reward_items.is_empty() {
+                index == 0
+            } else {
+                (index as usize) < reward_items.len()
+            }
+    }
+
     pub fn proven_itemless(&self) -> bool {
-        matches!(self, Self::OfferReward { reward_items, itemless: true } if reward_items.is_empty())
+        matches!(self, Self::OfferReward { reward_items, reward_counts, itemless: true } if reward_items.is_empty() && reward_counts.is_empty())
     }
 }
 
@@ -124,6 +150,7 @@ mod tests {
         ] {
             assert_eq!(
                 QuestTurnInStage::OfferReward {
+                    reward_counts: vec![1; reward_items.len()],
                     reward_items,
                     itemless
                 }
@@ -136,6 +163,31 @@ mod tests {
             serde_json::from_value(serde_json::json!({"OfferReward": {"reward_items": []}}))
                 .unwrap();
         assert!(!historical.proven_itemless());
+    }
+
+    #[test]
+    fn reward_index_requires_exact_server_choice_quantities() {
+        let offer = QuestTurnInStage::OfferReward {
+            reward_items: vec![11475, 2690],
+            reward_counts: vec![1, 1],
+            itemless: false,
+        };
+        assert!(offer.valid_reward_index(0));
+        assert!(offer.valid_reward_index(1));
+        assert!(!offer.valid_reward_index(2));
+        let historical: QuestTurnInStage = serde_json::from_value(
+            serde_json::json!({"OfferReward":{"reward_items":[11475,2690]}}),
+        )
+        .unwrap();
+        assert!(!historical.valid_reward_index(0));
+        assert!(!QuestTurnInStage::RequestItems { can_complete: true }.valid_reward_index(0));
+        let itemless = QuestTurnInStage::OfferReward {
+            reward_items: vec![],
+            reward_counts: vec![],
+            itemless: true,
+        };
+        assert!(itemless.valid_reward_index(0));
+        assert!(!itemless.valid_reward_index(1));
     }
 
     #[test]

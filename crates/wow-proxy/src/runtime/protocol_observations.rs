@@ -1817,6 +1817,7 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
     }
     offset = offset.checked_add(4)?;
     let mut reward_items = Vec::with_capacity(choice_count);
+    let mut reward_counts = Vec::with_capacity(choice_count);
     for _ in 0..choice_count {
         let item = u32_le_at(body, offset)?;
         let count = u32_le_at(body, offset.checked_add(4)?)?;
@@ -1827,6 +1828,7 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
             return None;
         }
         reward_items.push(item);
+        reward_counts.push(count);
         offset = offset.checked_add(12)?;
     }
     // Matching AzerothCore PlayerMenu::SendQuestGiverOfferReward writes
@@ -1847,6 +1849,7 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
             giver,
             stage: QuestTurnInStage::OfferReward {
                 reward_items,
+                reward_counts,
                 itemless,
             },
         },

@@ -33,38 +33,47 @@ pub fn missing_score_metadata(snapshot: &Snapshot, reward_items: &[u32]) -> Vec<
     missing
 }
 
-/// Select the strongest authoritative equipment upgrade. When no reward can
-/// be proven to improve an equipped slot, select the best known fallback by
-/// vendor value and item level. The result is the server's zero-based choice
-/// index, not an item id.
-pub fn best_reward_index(snapshot: &Snapshot, reward_items: &[u32]) -> u32 {
+/// Select by strongest established usable equipment gain, then by the
+/// server's offered quantity times verified per-item vendor sale value.
+/// Equal proceeds/gain retain the original offer order. Unknown metadata or
+/// quantity cannot prove which of multiple choices is best.
+pub fn best_reward_index(
+    snapshot: &Snapshot,
+    reward_items: &[u32],
+    reward_counts: &[u32],
+) -> Option<u32> {
+    if reward_items.len() != reward_counts.len()
+        || reward_items.len() > 6
+        || reward_items.contains(&0)
+        || reward_counts.contains(&0)
+    {
+        return None;
+    }
+    // There is no economic decision for a forced choice or zero-choice offer.
     if reward_items.len() <= 1 {
-        return 0;
+        return Some(0);
     }
     let inventory = &snapshot.state.inventory;
-    let mut best_upgrade: Option<(usize, f32)> = None;
+    let mut best_upgrade: Option<(usize, f32, u64)> = None;
     let mut best_fallback: Option<(usize, u64)> = None;
-
-    for (index, item_id) in reward_items.iter().copied().enumerate() {
-        let Some(metadata) = inventory.item_metadata.get(&item_id) else {
-            continue;
-        };
-        let fallback = u64::from(metadata.sell_price) + u64::from(metadata.item_level) * 10;
-        if best_fallback.is_none_or(|(_, score)| fallback > score) {
-            best_fallback = Some((index, fallback));
+    for (index, (&item_id, &count)) in reward_items.iter().zip(reward_counts).enumerate() {
+        let metadata = inventory.item_metadata.get(&item_id)?;
+        let proceeds = u64::from(metadata.sell_price) * u64::from(count);
+        if best_fallback.is_none_or(|(_, value)| proceeds > value) {
+            best_fallback = Some((index, proceeds));
         }
-        let Some(delta) = crate::gear::equipment_reward_gain(snapshot, item_id) else {
+        let Some(delta) = crate::gear::equipment_reward_gain(snapshot, item_id)? else {
             continue;
         };
-        if best_upgrade.is_none_or(|(_, score)| delta > score) {
-            best_upgrade = Some((index, delta));
+        if best_upgrade
+            .is_none_or(|(_, gain, value)| delta > gain || (delta == gain && proceeds > value))
+        {
+            best_upgrade = Some((index, delta, proceeds));
         }
     }
-
     best_upgrade
-        .map(|(index, _)| index)
-        .or_else(|| best_fallback.map(|(index, _)| index))
-        .map_or(0, |index| index as u32)
+        .map(|(i, _, _)| i as u32)
+        .or_else(|| best_fallback.map(|(i, _)| i as u32))
 }
 
 #[cfg(test)]
@@ -76,6 +85,10 @@ mod tests {
         entities::{EntityKind, EntityState},
         inventory::ItemTemplateMetadata,
     };
+
+    fn choose(snapshot: &Snapshot, items: &[u32]) -> Option<u32> {
+        best_reward_index(snapshot, items, &vec![1; items.len()])
+    }
 
     fn metadata(item_level: u32, stat_value: i32) -> ItemTemplateMetadata {
         ItemTemplateMetadata {
@@ -128,7 +141,7 @@ mod tests {
             .inventory
             .item_metadata
             .insert(201, metadata(18, 10));
-        assert_eq!(best_reward_index(&snapshot, &[201, 200]), 1);
+        assert_eq!(choose(&snapshot, &[201, 200]), Some(1));
     }
 
     #[test]
@@ -144,7 +157,7 @@ mod tests {
             .inventory
             .item_metadata
             .insert(201, metadata(9, 1));
-        assert_eq!(best_reward_index(&snapshot, &[200, 201]), 1);
+        assert_eq!(choose(&snapshot, &[200, 201]), Some(1));
     }
 
     #[test]
@@ -227,12 +240,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(best_reward_index(&snap, &[vendor, ring]), 1);
+        assert_eq!(choose(&snap, &[vendor, ring]), Some(1));
         snap.state
             .inventory
             .equipped_items
             .extend([(10, ring), (11, ring)]);
-        assert_eq!(best_reward_index(&snap, &[vendor, ring]), 0);
+        assert_eq!(choose(&snap, &[vendor, ring]), Some(0));
     }
 
     #[test]
@@ -247,7 +260,116 @@ mod tests {
                 },
             );
         }
-        assert_eq!(best_reward_index(&snapshot, &[1, 2]), 1);
+        assert_eq!(choose(&snapshot, &[1, 2]), Some(1));
+    }
+
+    #[test]
+    fn verified_upgrade_beats_expensive_non_upgrade_and_equal_gain_uses_proceeds() {
+        let mut s = snapshot();
+        let mut upgrade = metadata(20, 15);
+        upgrade.sell_price = 1;
+        let mut equal = upgrade.clone();
+        equal.sell_price = 2;
+        let mut worse = metadata(8, 1);
+        worse.sell_price = 10000;
+        s.state
+            .inventory
+            .item_metadata
+            .extend([(200, upgrade), (201, equal), (202, worse)]);
+        assert_eq!(choose(&s, &[202, 200]), Some(1));
+        assert_eq!(choose(&s, &[200, 201]), Some(1));
+        assert_eq!(best_reward_index(&s, &[200, 201], &[3, 1]), Some(0));
+    }
+
+    #[test]
+    fn no_upgrade_uses_total_vendor_value_without_item_level_bonus() {
+        let mut s = snapshot();
+        let mut low = metadata(1, 0);
+        low.sell_price = 9;
+        let mut high = metadata(9, 0);
+        high.sell_price = 8;
+        s.state
+            .inventory
+            .item_metadata
+            .extend([(200, low), (201, high)]);
+        assert_eq!(choose(&s, &[201, 200]), Some(1));
+        assert_eq!(best_reward_index(&s, &[200, 201], &[1, 2]), Some(1));
+    }
+
+    #[test]
+    fn item_level_and_quality_alone_do_not_count_as_actual_reward_upgrade() {
+        let mut s = snapshot();
+        let current = s.state.inventory.item_metadata[&100].clone();
+        let mut higher = current.clone();
+        higher.item_level = 100;
+        higher.quality = 5;
+        higher.sell_price = 1;
+        let mut same = current;
+        same.sell_price = 100;
+        s.state
+            .inventory
+            .item_metadata
+            .extend([(200, higher), (201, same)]);
+        assert_eq!(choose(&s, &[200, 201]), Some(1));
+    }
+
+    #[test]
+    fn grape_manifest_real_equal_vendor_prices_and_equivalent_slots_keep_offer_order() {
+        let mut s = snapshot();
+        s.state.entities.0.get_mut(&EntityId(1)).unwrap().level = Some(6);
+        let mut cloak = metadata(5, 0);
+        cloak.inventory_type = 16;
+        cloak.sell_price = 7;
+        let mut belt = metadata(5, 0);
+        belt.inventory_type = 6;
+        belt.sell_price = 7;
+        s.state.inventory.item_metadata.extend([
+            (11475, cloak.clone()),
+            (2690, belt.clone()),
+            (302, cloak),
+            (303, belt),
+        ]);
+        s.state
+            .inventory
+            .equipped_items
+            .extend([(14, 302), (5, 303)]);
+        assert_eq!(choose(&s, &[11475, 2690]), Some(0));
+        assert_eq!(choose(&s, &[2690, 11475]), Some(0));
+    }
+
+    #[test]
+    fn unknown_choices_and_equipment_defer_but_verified_zero_is_not_unknown() {
+        let mut s = snapshot();
+        s.state.inventory.item_metadata.insert(
+            200,
+            ItemTemplateMetadata {
+                sell_price: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(choose(&s, &[200, 201]), None);
+        s.state.inventory.item_metadata.insert(
+            201,
+            ItemTemplateMetadata {
+                sell_price: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(choose(&s, &[200, 201]), Some(0));
+        assert_eq!(best_reward_index(&s, &[200, 201], &[]), None);
+        assert_eq!(best_reward_index(&s, &[200, 201], &[1, 0]), None);
+        assert_eq!(best_reward_index(&s, &[0], &[1]), None);
+        assert_eq!(best_reward_index(&s, &[], &[]), Some(0));
+        assert_eq!(best_reward_index(&s, &[999], &[1]), Some(0));
+        s.state
+            .inventory
+            .item_metadata
+            .insert(201, metadata(20, 15));
+        s.state.inventory.equipment_slots_authoritative = false;
+        assert_eq!(choose(&s, &[200, 201]), None);
+        s.state.inventory.equipment_slots_authoritative = true;
+        s.state.inventory.item_metadata.remove(&100);
+        assert_eq!(choose(&s, &[200, 201]), None);
     }
 
     #[test]

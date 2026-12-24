@@ -422,6 +422,17 @@ pub fn item_score_with_spec(
     class: u8,
     spec_tree: Option<u8>,
 ) -> f32 {
+    item_score_components(metadata, class, spec_tree, true)
+}
+
+// Reward comparisons use the same measured combat components without
+// assigning an equipment benefit to item level or rarity alone.
+fn item_score_components(
+    metadata: &ItemTemplateMetadata,
+    class: u8,
+    spec_tree: Option<u8>,
+    include_heuristics: bool,
+) -> f32 {
     let armor_score =
         metadata.armor as f32 * armor_weight(class, spec_tree, metadata.inventory_type);
     // For a warrior's plain gray/white armor, use the protection it
@@ -439,7 +450,11 @@ pub fn item_score_with_spec(
     {
         return armor_score;
     }
-    let mut score = metadata.item_level as f32 * 0.35 + metadata.quality as f32 * 2.0 + armor_score;
+    let mut score = if include_heuristics {
+        metadata.item_level as f32 * 0.35 + metadata.quality as f32 * 2.0 + armor_score
+    } else {
+        armor_score
+    };
 
     for (stat_type, value) in &metadata.stats {
         score += *value as f32 * stat_weight(class, spec_tree, *stat_type);
@@ -477,10 +492,42 @@ fn equipment_comparison(
     best_slot(snapshot, player, metadata, policy)
 }
 
-pub(crate) fn equipment_reward_gain(snapshot: &Snapshot, item_id: u32) -> Option<f32> {
+/// An outer None means the equipment comparison is not established. A known
+/// unusable or non-improving reward is Some(None); a qualified upgrade is
+/// Some(Some(gain)), including an independently observed empty slot.
+pub(crate) fn equipment_reward_gain(snapshot: &Snapshot, item_id: u32) -> Option<Option<f32>> {
+    let state = &snapshot.state;
+    let metadata = state.inventory.item_metadata.get(&item_id)?;
+    if destination_slots(metadata).is_empty() {
+        return Some(None);
+    }
+    let class = state.capabilities.class_id?;
+    let player = EntityId(state.session.character_guid?);
+    let level = state.entities.0.get(&player)?.level?;
+    if let Some(reason) = equipment_blocker(state, metadata, class, level.min(255) as u8) {
+        return if reason == "proficiency_unobserved" {
+            None
+        } else {
+            Some(None)
+        };
+    }
+    if !state.inventory.equipment_slots_authoritative
+        || equipment_comparison_slots(state, metadata).any(|slot| {
+            observed_equipped_item(&state.inventory, slot)
+                .is_some_and(|id| !state.inventory.item_metadata.contains_key(&id))
+        })
+    {
+        return None;
+    }
+    if !observed_destination_slots(state, metadata)
+        .iter()
+        .any(|&slot| equipment_slot_allowed(state, metadata, slot))
+    {
+        return Some(None);
+    }
     let policy = UpgradePolicy::Owned;
-    let comparison = equipment_comparison(snapshot, item_id, Some(policy))?;
-    comparison.qualifies(policy).then(|| comparison.gain())
+    let comparison = best_slot_with_score(snapshot, player, metadata, Some(policy), false)?;
+    Some(comparison.qualifies(policy).then(|| comparison.gain()))
 }
 
 /// Share slot conflicts, proficiency and displaced gear costs across
@@ -490,6 +537,16 @@ pub(crate) fn best_slot(
     player: EntityId,
     metadata: &ItemTemplateMetadata,
     policy: Option<UpgradePolicy>,
+) -> Option<SlotComparison> {
+    best_slot_with_score(snapshot, player, metadata, policy, true)
+}
+
+fn best_slot_with_score(
+    snapshot: &Snapshot,
+    player: EntityId,
+    metadata: &ItemTemplateMetadata,
+    policy: Option<UpgradePolicy>,
+    include_heuristics: bool,
 ) -> Option<SlotComparison> {
     let inventory = &snapshot.state.inventory;
     if !inventory.equipment_slots_authoritative {
@@ -503,7 +560,7 @@ pub(crate) fn best_slot(
     }
     let spec = snapshot.state.capabilities.specialization_tree;
     let slot_score = |item: &ItemTemplateMetadata, slot: u8| {
-        let score = item_score_with_spec(item, class, spec);
+        let score = item_score_components(item, class, spec, include_heuristics);
         if slot == OFF_HAND && item.item_class == 2 {
             // Only the damage component is reduced; stats and armor still
             // contribute normally when an item is held in the off-hand.
@@ -1049,7 +1106,14 @@ mod tests {
             Some((0.0, 0.0))
         );
         assert_eq!(usable_equipment_upgrade(&snapshot, ring), Some(true));
-        assert_eq!(equipment_reward_gain(&snapshot, ring), Some(0.0));
+        // The empty slot proves usefulness, but a reward comparison must
+        // still know the other equipped ring to establish the strongest gain.
+        assert_eq!(equipment_reward_gain(&snapshot, ring), None);
+        state.inventory.item_metadata.insert(unknown, item.clone());
+        assert_eq!(
+            equipment_reward_gain(&Snapshot::from_state(&state), ring),
+            Some(Some(0.0))
+        );
         let pick = |state: &AuthoritativeState, policy| {
             best_slot(
                 &Snapshot::from_state(state),

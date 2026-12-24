@@ -6429,7 +6429,7 @@ mod quest_protocol_tests {
         offer.extend_from_slice(&1_u32.to_le_bytes());
         offer.extend_from_slice(&501_u32.to_le_bytes());
         offer.extend_from_slice(&1002_u32.to_le_bytes());
-        offer.extend_from_slice(&1_u32.to_le_bytes());
+        offer.extend_from_slice(&3_u32.to_le_bytes());
         offer.extend_from_slice(&502_u32.to_le_bytes());
         let parsed = parse_quest_offer_reward(&offer).expect("offer-reward should parse");
         let ProtocolObservation::QuestTurnInDialog { quest, dialog } = parsed else {
@@ -6441,6 +6441,7 @@ mod quest_protocol_tests {
             dialog.stage,
             wow_state::quests::QuestTurnInStage::OfferReward {
                 reward_items: vec![1001, 1002],
+                reward_counts: vec![1, 3],
                 itemless: false,
             }
         );

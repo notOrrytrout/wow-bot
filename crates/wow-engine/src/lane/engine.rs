@@ -12928,7 +12928,11 @@ impl LaneEngine {
                     self.defer_quest_interaction(quest, dialog.giver);
                     return self.propose_command(command, true).await;
                 }
-                wow_state::quests::QuestTurnInStage::OfferReward { reward_items, .. } => {
+                wow_state::quests::QuestTurnInStage::OfferReward {
+                    reward_items,
+                    reward_counts,
+                    ..
+                } => {
                     if !self.reward_space_permits(quest, dialog.giver, 0) {
                         self.waiting(format!(
                             "quest {quest} reward is waiting for authoritative bag space"
@@ -12942,34 +12946,38 @@ impl LaneEngine {
                     {
                         self.reward_metadata_waiting = Some((quest, Instant::now()));
                     }
-                    let missing = wow_policy::questing::rewards::missing_score_metadata(
+                    let choice = wow_policy::questing::rewards::best_reward_index(
                         &snapshot,
                         &reward_items,
+                        &reward_counts,
                     );
-                    let started = self.reward_metadata_waiting.expect("initialized above").1;
-                    let within_wait =
-                        started.elapsed() < wow_policy::questing::rewards::metadata_wait();
-                    if within_wait {
-                        if let Some(item) = missing
-                            .iter()
-                            .copied()
-                            .find(|item| !self.queried_item_templates.contains_key(item))
-                        {
-                            tracing::debug!(lane=?self.state.lane, quest, item, "requesting item metadata to compare quest rewards");
-                            return self.query_item_template_once(item).await;
-                        }
-                        if !missing.is_empty() {
+                    let Some(reward) = choice else {
+                        let missing = wow_policy::questing::rewards::missing_score_metadata(
+                            &snapshot,
+                            &reward_items,
+                        );
+                        let started = self.reward_metadata_waiting.expect("initialized above").1;
+                        if started.elapsed() < wow_policy::questing::rewards::metadata_wait() {
+                            if let Some(item) = missing
+                                .iter()
+                                .copied()
+                                .find(|item| self.item_template_retry_ready(*item, Instant::now()))
+                            {
+                                return self.request_item_template(item).await;
+                            }
                             self.waiting(format!(
-                                "quest {quest} is waiting for item metadata to compare reward choices"
+                                "quest {quest} is waiting for verified reward comparison evidence"
                             ));
                             return true;
                         }
-                    }
-                    if !missing.is_empty() {
-                        tracing::warn!(lane=?self.state.lane, quest, missing_items=?missing, "quest reward metadata wait expired; selecting from available scores");
-                    }
-                    let reward =
-                        wow_policy::questing::rewards::best_reward_index(&snapshot, &reward_items);
+                        tracing::warn!(lane=?self.state.lane,quest,missing_items=?missing,"quest reward comparison incomplete; deferring without selecting a choice");
+                        self.reward_metadata_waiting = None;
+                        self.defer_quest_interaction(quest, dialog.giver);
+                        self.waiting(format!(
+                            "quest {quest} reward deferred until verified comparison evidence"
+                        ));
+                        return true;
+                    };
                     tracing::info!(lane=?self.state.lane, quest, giver=?dialog.giver, reward, reward_items=?reward_items, "quest turn-in selected a reward from authoritative offer data");
                     self.reward_metadata_waiting = None;
                     return self
@@ -21275,6 +21283,8 @@ mod tests {
                 objectives: Vec::new(),
             },
         );
+        authoritative.inventory.equipment_authoritative = true;
+        authoritative.inventory.equipment_slots_authoritative = true;
         authoritative.inventory.equipped_items.insert(0, 100);
         let item = |item_level, strength| ItemTemplateMetadata {
             item_class: 4,
@@ -21307,6 +21317,7 @@ mod tests {
                 giver: EntityId(77),
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![200, 201],
+                    reward_counts: vec![1, 1],
                     itemless: false,
                 },
             },
@@ -21364,7 +21375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quest_reward_waits_for_metadata_then_uses_a_bounded_fallback() {
+    async fn quest_reward_waits_for_metadata_then_defers_without_blind_choice() {
         use wow_state::{
             entities::{EntityKind, EntityState},
             quests::{QuestTurnInDialog, QuestTurnInStage},
@@ -21404,6 +21415,7 @@ mod tests {
                 giver: EntityId(77),
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![200, 201],
+                    reward_counts: vec![1, 1],
                     itemless: false,
                 },
             },
@@ -21421,16 +21433,34 @@ mod tests {
             Instant::now() - wow_policy::questing::rewards::metadata_wait(),
         ));
         assert!(engine.tick_complete_quest(55).await);
-        let WorkerToProxy::Action(choice) = proxy.try_recv().expect("reward fallback") else {
-            panic!("expected quest reward selection")
-        };
-        assert_eq!(
-            choice.command(),
-            &GameplayCommand::ChooseQuestReward {
-                quest: 55,
-                giver: EntityId(77),
-                reward: 0,
-            }
+        assert!(proxy.try_recv().is_err());
+        assert!(
+            engine
+                .active_interaction_retry_deadline(55, EntityId(77), Instant::now())
+                .is_some()
+        );
+        assert!(engine.state.authoritative.quests.active[&55].complete);
+        // Fresh template responses can resolve the original offer after backoff.
+        engine.interaction_retry_after.remove(&(55, EntityId(77)));
+        engine.state.authoritative.inventory.item_metadata.extend([
+            (
+                200,
+                wow_state::inventory::ItemTemplateMetadata {
+                    sell_price: 7,
+                    ..Default::default()
+                },
+            ),
+            (
+                201,
+                wow_state::inventory::ItemTemplateMetadata {
+                    sell_price: 8,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert!(engine.tick_complete_quest(55).await);
+        assert!(
+            matches!(proxy.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::ChooseQuestReward{quest:55,giver:EntityId(77),reward:1})
         );
     }
 
@@ -21453,6 +21483,7 @@ mod tests {
                 giver,
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![],
+                    reward_counts: vec![],
                     itemless: false,
                 },
             },
@@ -21472,6 +21503,7 @@ mod tests {
             .unwrap()
             .stage = QuestTurnInStage::OfferReward {
             reward_items: vec![],
+            reward_counts: vec![],
             itemless: true,
         };
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
@@ -27878,6 +27910,7 @@ mod tests {
                 EntityId(42),
                 QuestTurnInStage::OfferReward {
                     reward_items: vec![],
+                    reward_counts: vec![],
                     itemless: false,
                 },
                 true,
@@ -27891,6 +27924,7 @@ mod tests {
                 giver,
                 QuestTurnInStage::OfferReward {
                     reward_items: vec![],
+                    reward_counts: vec![],
                     itemless: false,
                 },
                 false,
@@ -31416,6 +31450,7 @@ mod tests {
                 giver: EntityId(8),
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![],
+                    reward_counts: vec![],
                     itemless: false,
                 },
             },
@@ -33105,6 +33140,7 @@ mod tests {
                     giver: EntityId(500),
                     stage: QuestTurnInStage::OfferReward {
                         reward_items: vec![],
+                        reward_counts: vec![],
                         itemless: false,
                     },
                 },
@@ -34650,6 +34686,7 @@ mod tests {
                 giver,
                 stage: wow_state::quests::QuestTurnInStage::OfferReward {
                     reward_items: Vec::new(),
+                    reward_counts: Vec::new(),
                     itemless: false,
                 },
             },

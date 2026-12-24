@@ -1194,6 +1194,22 @@ fn validate_quest_command(
                     true,
                 ));
             }
+            if let GameplayCommand::ChooseQuestReward { reward, .. } = command
+                && !snapshot
+                    .state
+                    .quests
+                    .turn_in
+                    .get(quest)
+                    .is_some_and(|dialog| {
+                        dialog.giver == *giver && dialog.stage.valid_reward_index(*reward)
+                    })
+            {
+                return Err(reject(
+                    "quest_reward_offer_invalid",
+                    "reward choice requires a matching authoritative offer and valid index",
+                    true,
+                ));
+            }
         }
         _ => {}
     }
@@ -2343,6 +2359,50 @@ mod tests {
         AuthoritativeState,
         entities::{EntityKind, EntityState},
     };
+
+    #[test]
+    fn quest_reward_requires_matching_authoritative_offer_and_choice_index() {
+        use wow_state::quests::{QuestProgress, QuestTurnInDialog, QuestTurnInStage};
+        let mut state = in_world_state();
+        let giver = EntityId(77);
+        state.entities.0.insert(
+            giver,
+            EntityState {
+                id: giver,
+                kind: EntityKind::Unit,
+                interactable: true,
+                ..Default::default()
+            },
+        );
+        state.quests.active.insert(
+            3905,
+            QuestProgress {
+                complete: true,
+                objectives: vec![],
+            },
+        );
+        let command = |reward| GameplayCommand::ChooseQuestReward {
+            quest: 3905,
+            giver,
+            reward,
+        };
+        assert!(validate_quest_command(&Snapshot::from_state(&state), &command(0)).is_err());
+        state.quests.turn_in.insert(
+            3905,
+            QuestTurnInDialog {
+                giver,
+                stage: QuestTurnInStage::OfferReward {
+                    reward_items: vec![11475, 2690],
+                    reward_counts: vec![1, 1],
+                    itemless: false,
+                },
+            },
+        );
+        assert!(validate_quest_command(&Snapshot::from_state(&state), &command(1)).is_ok());
+        assert!(validate_quest_command(&Snapshot::from_state(&state), &command(2)).is_err());
+        state.quests.turn_in.get_mut(&3905).unwrap().giver = EntityId(88);
+        assert!(validate_quest_command(&Snapshot::from_state(&state), &command(0)).is_err());
+    }
 
     fn base_stamp() -> ValidityStamp {
         ValidityStamp {
