@@ -90,7 +90,7 @@ pub const VISION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 pub const VISION_MAX_AGE: Duration = Duration::from_secs(1);
 pub const VISION_MAX_ORIGIN_DELTA: f32 = 3.0;
 pub const VISION_MAX_FACING_DELTA: f32 = std::f32::consts::PI / 6.0;
-const VISION_ORIGIN_GROUND_TOLERANCE: f32 = 1.0;
+pub(crate) const VISION_ORIGIN_GROUND_TOLERANCE: f32 = 1.0;
 const SAME_FLOOR_TOLERANCE: f32 = 1.0;
 const AMBIGUOUS_SCORE_MARGIN: f32 = 0.75;
 const OPENING_ROWS: usize = 3;
@@ -150,6 +150,10 @@ impl RouteVisionEvidence {
 
 #[derive(Clone, Debug)]
 pub struct LocalVisionFrame {
+    /// Selected MMAP reference plane, kept separate from actual body pose.
+    pub surface_anchor_z: Option<f32>,
+    /// Distinguishes missing/ambiguous surface, offset, and independent support.
+    pub origin_support: VisionOriginSupport,
     pub origin: WorldPosition,
     pub facing: f32,
     pub sampled_at: Instant,
@@ -161,6 +165,15 @@ pub struct LocalVisionFrame {
     pub left_clearance_yards: f32,
     pub right_clearance_yards: f32,
     pub drop_ahead: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionOriginSupport {
+    MissingOrAmbiguous,
+    OffsetUnverified,
+    Navmesh,
+    VerifiedContact,
 }
 
 impl LocalVisionFrame {
@@ -216,7 +229,13 @@ impl LocalVisionFrame {
                     })
                     && self.ground_heights[row][column].is_some_and(|height| {
                         height.is_finite()
-                            && (height - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE
+                            && if self.origin_support == VisionOriginSupport::VerifiedContact {
+                                self.surface_anchor_z.is_some_and(|anchor| {
+                                    (height - anchor).abs() <= SAME_FLOOR_TOLERANCE
+                                })
+                            } else {
+                                (height - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE
+                            }
                     })
             })
         };
@@ -415,6 +434,7 @@ impl LocalVisionFrame {
         sampled_at: Instant,
         surfaces: &[SurfaceObservation],
         max_floor_delta: f32,
+        verified_contact_z: Option<f32>,
     ) -> Option<Self> {
         if !origin.point.is_finite()
             || !facing.is_finite()
@@ -427,8 +447,22 @@ impl LocalVisionFrame {
         let mut cells = [[VisionCell::Unknown; VISION_COLUMNS]; VISION_ROWS];
         let mut drop_ahead = false;
         let mut ground_heights = [[None; VISION_COLUMNS]; VISION_ROWS];
-        let origin_height = observed_ground_height(&surfaces[0])
-            .filter(|height| (height - origin.point.z).abs() <= VISION_ORIGIN_GROUND_TOLERANCE);
+        let selected_height = observed_ground_height(&surfaces[0]);
+        let (origin_height, origin_support) = match selected_height {
+            None => (None, VisionOriginSupport::MissingOrAmbiguous),
+            Some(height) if (height - origin.point.z).abs() <= VISION_ORIGIN_GROUND_TOLERANCE => {
+                (Some(height), VisionOriginSupport::Navmesh)
+            }
+            Some(height)
+                if verified_contact_z.is_some_and(|contact| {
+                    crate::vmap::FloorCache::contact_matches_pose(contact, origin.point)
+                        && (height - contact).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+                }) =>
+            {
+                (Some(height), VisionOriginSupport::VerifiedContact)
+            }
+            Some(_) => (None, VisionOriginSupport::OffsetUnverified),
+        };
         if let Some(origin_height) = origin_height {
             for column in 0..VISION_COLUMNS {
                 let mut previous = Some(origin_height);
@@ -471,6 +505,8 @@ impl LocalVisionFrame {
             }
         }
         let mut frame = Self {
+            surface_anchor_z: origin_height,
+            origin_support,
             origin,
             facing,
             sampled_at,
@@ -657,11 +693,57 @@ mod tests {
     }
 
     fn frame(surfaces: &[SurfaceObservation]) -> LocalVisionFrame {
-        LocalVisionFrame::from_observations(origin(), 0., Instant::now(), surfaces, 2.5).unwrap()
+        LocalVisionFrame::from_observations(origin(), 0., Instant::now(), surfaces, 2.5, None)
+            .unwrap()
     }
 
     fn fan_index(row: usize, column: usize) -> usize {
         1 + row * VISION_COLUMNS + column
+    }
+
+    #[test]
+    fn independently_supported_mesh_offset_keeps_actual_pose_and_rejects_unknown() {
+        let pose = origin();
+        let surfaces = vec![observe(Some(pose.point.z + 1.04), true); VISION_PROBE_COUNT];
+        let unknown = frame(&surfaces);
+        assert_eq!(
+            unknown.origin_support,
+            VisionOriginSupport::OffsetUnverified
+        );
+        assert!(unknown.ranked_verified_openings().is_empty());
+        let mut supported = LocalVisionFrame::from_observations(
+            pose,
+            0.,
+            Instant::now(),
+            &surfaces,
+            2.5,
+            Some(pose.point.z),
+        )
+        .unwrap();
+        assert_eq!(supported.origin, pose);
+        assert_eq!(
+            supported.origin_support,
+            VisionOriginSupport::VerifiedContact
+        );
+        assert_eq!(supported.surface_anchor_z, Some(pose.point.z + 1.04));
+        assert!(supported.ranked_verified_openings().is_empty());
+        supported.static_clearance = [[StaticClearance::Clear; VISION_COLUMNS]; VISION_ROWS];
+        assert!(!supported.ranked_verified_openings().is_empty());
+        let stacked = vec![observe(Some(pose.point.z + 3.), true); VISION_PROBE_COUNT];
+        let rejected = LocalVisionFrame::from_observations(
+            pose,
+            0.,
+            Instant::now(),
+            &stacked,
+            2.5,
+            Some(pose.point.z),
+        )
+        .unwrap();
+        assert_eq!(
+            rejected.origin_support,
+            VisionOriginSupport::OffsetUnverified
+        );
+        assert!(rejected.ranked_verified_openings().is_empty());
     }
 
     #[test]
@@ -1018,6 +1100,7 @@ mod tests {
             at,
             &surfaces,
             2.5,
+            None,
         )
         .unwrap();
         assert!(f.is_fresh(at + Duration::from_millis(800), origin(), 0.1));

@@ -344,6 +344,27 @@ impl LocalVisionHistory {
             })
     }
 
+    pub(super) fn exact_obstruction_status(
+        &self,
+        current: VisionContext,
+        now: Instant,
+    ) -> &'static str {
+        use wow_navigation::detour::VisionOriginSupport;
+        let Some((frame, _)) = self.latest_fresh(current, now) else {
+            return if self.frames.is_empty() {
+                "missing_frame"
+            } else {
+                "stale_or_mismatched_frame"
+            };
+        };
+        match frame.origin_support {
+            VisionOriginSupport::MissingOrAmbiguous => "missing_or_ambiguous_surface",
+            VisionOriginSupport::OffsetUnverified => "origin_offset_unverified",
+            _ if frame.ranked_verified_openings().is_empty() => "no_verified_opening",
+            _ => "verified_opening_not_admitted",
+        }
+    }
+
     /// A fresh exact collision is stronger than two advisory blocked scans.
     /// Still require a fresh connected opening and the same recovery cooldown.
     pub(super) fn should_replan_exact_obstruction(
@@ -462,6 +483,8 @@ mod tests {
         let mut cells = [[VisionCell::Clear; VISION_COLUMNS]; VISION_ROWS];
         cells[0][VISION_COLUMNS / 2] = middle;
         LocalVisionFrame {
+            surface_anchor_z: Some(request.context.origin.point.z),
+            origin_support: wow_navigation::detour::VisionOriginSupport::Navmesh,
             origin: request.context.origin,
             facing: request.context.facing,
             sampled_at: request.requested_at,

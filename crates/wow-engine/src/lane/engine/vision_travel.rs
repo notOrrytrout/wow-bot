@@ -390,12 +390,32 @@ impl LaneEngine {
         let now = Instant::now();
         // Advisory evidence still needs the existing scope and freshness
         // checks; stopping the rejected step does not authorize a repair.
-        if !self.vision_repair_eligible(movement)
-            || self
-                .navigation_vision_context(movement, player, locomotion)
-                .is_none()
+        let context = self.navigation_vision_context(movement, player, locomotion);
+        let eligible = self.vision_repair_eligible(movement);
+        if !eligible
+            || context.is_none()
             || now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET
         {
+            if self.movement_controller.as_ref().is_some_and(|controller| {
+                controller.local_geometry_failure(player)
+                    == Some(LocalGeometryFailureKind::StaticObstruction)
+            }) {
+                let reason = if !eligible {
+                    "repair_ineligible"
+                } else if let Some(context) = context {
+                    self.local_vision.exact_obstruction_status(context, now)
+                } else if self.observed_vision_pose.is_none() {
+                    "missing_pose"
+                } else if self
+                    .observed_vision_pose
+                    .is_some_and(|pose| pose.observed_at.elapsed() > VISION_MAX_AGE)
+                {
+                    "stale_pose"
+                } else {
+                    "pose_or_ownership_mismatch"
+                };
+                self.diagnostic(DiagnosticStream::Navigation, "local_vision_repair_not_admitted", serde_json::json!({"movement_id":movement.runtime.id.0,"reason":reason,"origin":player}));
+            }
             return false;
         }
         movement.last_step = Some(now);
@@ -415,7 +435,8 @@ impl LaneEngine {
         Some(serde_json::json!({
             "map":frame.origin.map,"origin":frame.origin,"facing":frame.facing,
             "age_ms":frame.sampled_at.elapsed().as_millis(),"cells":frame.cells,
-            "static_clearance":frame.static_clearance,
+            "static_clearance":frame.static_clearance,"origin_support":frame.origin_support,
+            "surface_anchor_z":frame.surface_anchor_z,"verified_opening_count":frame.ranked_verified_openings().len(),
             "origin_provenance":provenance,
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
@@ -513,6 +534,8 @@ mod tests {
             }
         }
         LocalVisionFrame {
+            surface_anchor_z: Some(context.origin.point.z),
+            origin_support: wow_navigation::detour::VisionOriginSupport::Navmesh,
             origin: context.origin,
             facing: context.facing,
             sampled_at,

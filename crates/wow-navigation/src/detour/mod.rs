@@ -79,9 +79,12 @@ pub use vision::{
     LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, MAX_VALIDATED_GROUND_STEP_YARDS,
     RouteVisionEvidence, VISION_COLUMNS, VISION_FOV_DEGREES, VISION_MAX_AGE,
     VISION_MAX_FACING_DELTA, VISION_MAX_ORIGIN_DELTA, VISION_RANGE_YARDS, VISION_ROWS,
-    VISION_UPDATE_INTERVAL, VisionCell,
+    VISION_UPDATE_INTERVAL, VisionCell, VisionOriginSupport,
 };
-pub(crate) use vision::{VISION_COLLISION_ROWS, local_segment_points, local_vision_points};
+pub(crate) use vision::{
+    VISION_COLLISION_ROWS, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
+    local_vision_points,
+};
 
 /// Semantic endpoint involved in a navigation projection failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

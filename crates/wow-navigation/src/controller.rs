@@ -531,19 +531,41 @@ impl MovementController {
             })
             .collect();
         let surfaces = navigation.cached_surface_candidates(current.map, &probes);
+        // A physical contact may differ from the mesh reference. Require existing
+        // independent WMO support at the actual pose before bridging that offset.
+        let mut cache = self.floors.try_lock().ok();
+        let verified_contact = surfaces.first().and_then(|surface| {
+            let height = surface.selected_candidate()?.height;
+            if (height - current.point.z).abs() <= crate::detour::VISION_ORIGIN_GROUND_TOLERANCE {
+                return None;
+            }
+            let agent = navigation.ground_agent(
+                current.map,
+                &[[current.point.x, current.point.y, current.point.z]],
+            )?;
+            cache.as_mut()?.verified_support_height(
+                &self.vmaps_dir,
+                current.map,
+                current.point,
+                agent,
+            )
+        });
         let mut frame = LocalVisionFrame::from_observations(
             current,
             facing,
             sampled_at,
             &surfaces,
             LOCAL_VISION_MAX_DROP_YARDS,
+            verified_contact,
         )?;
         // Use the same swept-body query as execution for nearby advisory
         // cells. Keep ground support and static clearance distinct. Never
         // wait for the movement clock's cache; stop admitting cells when
         // the advisory time budget expires.
-        if let Ok(mut cache) = self.floors.try_lock() {
-            use crate::detour::{VISION_COLUMNS, VisionCell};
+        if let Some(mut cache) = cache {
+            use crate::detour::{VISION_COLUMNS, VisionCell, VisionOriginSupport};
+            let contact_reference = frame.origin_support == VisionOriginSupport::VerifiedContact;
+            let mut last_contact = [current.point; VISION_COLUMNS];
             let budget = Instant::now();
             let mut columns: Vec<_> = (0..VISION_COLUMNS).collect();
             columns.sort_by_key(|col| (col * 2 + 1).abs_diff(VISION_COLUMNS));
@@ -565,8 +587,8 @@ impl MovementController {
                         continue;
                     };
                     let p = points[1 + row * VISION_COLUMNS + column];
-                    let to = Vec3::new(p[0], p[1], height);
-                    let from = if row == 0 {
+                    let mut to = Vec3::new(p[0], p[1], height);
+                    let mut from = if row == 0 {
                         current.point
                     } else {
                         let p = points[1 + (row - 1) * VISION_COLUMNS + column];
@@ -580,6 +602,15 @@ impl MovementController {
                     else {
                         continue;
                     };
+                    if contact_reference {
+                        from = last_contact[column];
+                        let Some(contact) =
+                            cache.verified_support_height(&self.vmaps_dir, current.map, to, agent)
+                        else {
+                            continue;
+                        };
+                        to.z = contact;
+                    }
                     if !agent.supports_grade(from, to) {
                         frame.cells[row][column] = VisionCell::UnsafeDrop;
                         if to.z < from.z
@@ -591,6 +622,7 @@ impl MovementController {
                     }
                     frame.static_clearance[row][column] =
                         cache.clearance(&self.vmaps_dir, current.map, from, to, agent);
+                    last_contact[column] = to;
                 }
             }
         }
@@ -1805,6 +1837,59 @@ mod tests {
         controller.install_route(plan, origin);
         assert_eq!(controller.route_snapshot().unwrap()["revision"], 2);
         std::fs::remove_dir(maps_dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MMAP and VMAP assets"]
+    fn recorded_inn_origin_uses_verified_contact_not_elevated_mesh() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let pose = WorldPosition {
+            map: 0,
+            point: Vec3::new(-9478.034, 22.404127, 56.339386),
+            orientation: 0.6432056,
+        };
+        let goal = Vec3::new(-9464.649, 16.400562, 57.811466);
+        let route = c.plan_route_cancellable(pose, goal, &|| false).unwrap();
+        c.install_route(route, pose.point);
+        let (facing, revision) = c.local_vision_context(pose, goal).unwrap();
+        // A cold asset load may consume the bounded first query; no claim of
+        // complete collision coverage until a fresh frame provides evidence.
+        let _ = c.sample_local_vision_for_route(pose, facing, revision);
+        let frame = c
+            .sample_local_vision_for_route(pose, facing, revision)
+            .unwrap();
+        eprintln!(
+            "origin: {:?}, anchor: {:?}, openings: {:?}, verified: {:?}",
+            frame.origin_support,
+            frame.surface_anchor_z,
+            frame.ranked_openings(),
+            frame.ranked_verified_openings()
+        );
+        for row in 0..3 {
+            eprintln!(
+                "row {row}: {:?} | {:?} | {:?}",
+                frame.cells[row], frame.ground_heights[row], frame.static_clearance[row]
+            );
+        }
+        assert_eq!(frame.origin, pose);
+        assert_eq!(
+            frame.origin_support,
+            crate::detour::VisionOriginSupport::VerifiedContact
+        );
+        assert!((frame.surface_anchor_z.unwrap() - 57.381126).abs() < 0.001);
+        assert!(
+            frame
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| *c == crate::detour::VisionCell::Clear)
+        );
     }
 
     #[test]

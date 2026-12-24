@@ -492,6 +492,27 @@ impl FloorCache {
             .map(|contact| contact.position.z)
     }
 
+    /// Independently witnessed walkable WMO contact, with complete and unambiguous
+    /// floor coverage. This is support evidence, never body clearance.
+    pub(crate) fn verified_support_height(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: GroundAgent,
+    ) -> Option<f32> {
+        let result = self.floor_probe(root, map, point, Some(agent), Instant::now(), true)?;
+        if !result.complete || result.ambiguous {
+            return None;
+        }
+        let contact = result.best?;
+        contact.current().then_some(contact.position.z)
+    }
+
+    pub(crate) fn contact_matches_pose(height: f32, pose: Vec3) -> bool {
+        (height - pose.z).abs() <= CONTACT_EPSILON as f32
+    }
+
     fn floor_contact(
         &mut self,
         root: &Path,
