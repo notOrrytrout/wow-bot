@@ -238,7 +238,17 @@ impl LaneEngine {
             self.local_vision
                 .should_replan(context, now, route_state, movement.last_progress_at)
         };
-        if !admitted {
+        let short_recovery = !admitted
+            && exact_obstruction
+            && !self.short_recovery_combat_active()
+            && !movement.purpose.checks_combat_route_risk()
+            && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+            && self.local_vision.should_replan_short_obstruction(
+                context,
+                now,
+                movement.last_progress_at,
+            );
+        if !admitted && !short_recovery {
             return false;
         }
         let Some(authority) = self.vision_via_authority(movement) else {
@@ -266,7 +276,7 @@ impl LaneEngine {
                 "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
                 "destination":movement.destination, "opening":opening.map(|hint| hint.point),
                 "route_state":format!("{route_state:?}"),
-                "exact_static_obstruction":exact_obstruction,
+                "exact_static_obstruction":exact_obstruction,"short_recovery":short_recovery,
                 "vision_origin_provenance":origin_provenance,
             }),
         );
@@ -289,6 +299,14 @@ impl LaneEngine {
         movement.vision_blocked_since = None;
         movement.vision_repair_attempted = true;
         movement.vision_via = opening;
+        if short_recovery {
+            movement.short_recovery = Some(ShortRecovery {
+                origin: player,
+                started: now,
+                target: None,
+                sent: None,
+            });
+        }
         if exact_obstruction {
             movement.route_turn = super::route_turn::RouteTurn::Obstruction;
         }

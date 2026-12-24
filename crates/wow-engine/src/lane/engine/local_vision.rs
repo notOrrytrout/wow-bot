@@ -384,6 +384,27 @@ impl LocalVisionHistory {
         true
     }
 
+    pub(super) fn should_replan_short_obstruction(
+        &mut self,
+        current: VisionContext,
+        now: Instant,
+        last_progress_at: Instant,
+    ) -> bool {
+        use wow_navigation::detour::VisionOriginSupport;
+        if !self.replan_allowed(current, now, VisionRouteState::Failed, last_progress_at)
+            || !self.latest_fresh(current, now).is_some_and(|(frame, _)| {
+                matches!(
+                    frame.origin_support,
+                    VisionOriginSupport::Navmesh | VisionOriginSupport::VerifiedContact
+                ) && frame.ranked_verified_openings().is_empty()
+            })
+        {
+            return false;
+        }
+        self.last_replan_at = Some(now);
+        true
+    }
+
     pub(super) fn should_replan(
         &mut self,
         current: VisionContext,
@@ -541,6 +562,35 @@ mod tests {
         assert!(!history.should_replan(pose, next, VisionRouteState::Failed, now));
         assert!(history.should_replan_exact_obstruction(pose, next, now));
         assert!(!history.should_replan_exact_obstruction(pose, next, now));
+    }
+
+    #[test]
+    fn short_obstruction_admission_requires_fresh_supported_origin_and_shares_cooldown() {
+        let now = Instant::now();
+        let pose = context(now);
+        let mut history = LocalVisionHistory::default();
+        assert!(!history.should_replan_short_obstruction(pose, now, now));
+        let request = history.begin_sample(pose, now).unwrap();
+        let mut observed = frame(request, VisionCell::Blocked);
+        observed.origin_support = wow_navigation::detour::VisionOriginSupport::OffsetUnverified;
+        assert!(history.record(request, pose, now, Some(observed)));
+        assert!(!history.should_replan_short_obstruction(pose, now, now));
+        history.clear();
+        let next = now + SAMPLE_INTERVAL;
+        let pose = VisionContext {
+            position_observed_at: next,
+            ..pose
+        };
+        let request = history.begin_sample(pose, next).unwrap();
+        let observed = frame(request, VisionCell::Blocked);
+        assert!(history.record(request, pose, next, Some(observed)));
+        assert!(history.should_replan_short_obstruction(pose, next, now));
+        assert!(!history.should_replan_short_obstruction(pose, next, now));
+        assert!(!history.should_replan_short_obstruction(
+            pose,
+            next + MAX_AGE + Duration::from_millis(1),
+            now
+        ));
     }
 
     #[test]

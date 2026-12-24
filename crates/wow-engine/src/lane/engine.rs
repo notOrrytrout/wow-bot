@@ -93,6 +93,34 @@ struct MovementLifecycleEvidence {
     observed: Option<StateRevision>,
     projected: Option<StateRevision>,
 }
+#[derive(Clone, Copy, Debug)]
+struct ShortRecovery {
+    origin: WorldPosition,
+    started: Instant,
+    target: Option<Vec3>,
+    sent: Option<(StateRevision, Vec3)>,
+}
+
+impl ShortRecovery {
+    fn confirms_progress(
+        self,
+        player: WorldPosition,
+        provenance: MovementProvenance,
+        revision: Option<StateRevision>,
+    ) -> bool {
+        self.sent.is_some_and(|(sent, requested)| {
+            provenance.is_server()
+                && revision.is_some_and(|r| r > sent)
+                && player.map == self.origin.map
+                && player.point.is_finite()
+                && (player.point.x - self.origin.point.x)
+                    .hypot(player.point.y - self.origin.point.y)
+                    >= 0.15
+                && player.point.distance(requested) < self.origin.point.distance(requested)
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
@@ -113,6 +141,7 @@ struct PendingMovement {
     awaiting_progress: bool,
     replanned_without_step: bool,
     vision_repair_attempted: bool,
+    short_recovery: Option<ShortRecovery>,
     travel_preparation_attempts: [Option<u32>; 2],
     travel_preparation_done: bool,
     vision_blocked_since: Option<Instant>,
@@ -8110,6 +8139,7 @@ impl LaneEngine {
             awaiting_progress: false,
             replanned_without_step: false,
             vision_repair_attempted: false,
+            short_recovery: None,
             travel_preparation_attempts: [None; 2],
             travel_preparation_done: false,
             vision_blocked_since: None,
@@ -8750,6 +8780,67 @@ impl LaneEngine {
             || (movement.purpose == MovementPurpose::SearchArea
                 && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
+        if let Some(recovery) = movement.short_recovery {
+            // A turn is not progress, nor is a locally predicted step. Wait
+            // only a bounded interval for new server evidence after dispatch.
+            if locomotion != wow_navigation::LocomotionMode::Ground
+                || mover.is_some()
+                || self.short_recovery_combat_active()
+                || !self.state.runnable()
+                || self.state.activation != ActivationStage::Act
+                || movement.runtime.epoch != self.state.movement_epoch
+            {
+                return self
+                    .fail_short_recovery(&movement, "short_recovery_authority_changed")
+                    .await;
+            }
+            if recovery.sent.is_some() {
+                if self.state.authoritative.position.provenance.is_server()
+                    && recovery.confirms_progress(
+                        player,
+                        movement.progress_provenance,
+                        movement.progress_revision,
+                    )
+                {
+                    self.stop_owned_movement(&movement, "short_recovery_observed")
+                        .await;
+                    self.cancel_route_job();
+                    if let Some(c) = &self.movement_controller {
+                        c.clear_route();
+                    }
+                    self.local_vision.clear();
+                    movement.short_recovery = None;
+                    movement.reset_route_progress();
+                    self.diagnostic(
+                        DiagnosticStream::Navigation,
+                        "short_recovery_observed",
+                        serde_json::json!({"movement_id":movement.runtime.id.0,"position":player}),
+                    );
+                    self.pending_movement = Some(movement);
+                    return true;
+                }
+                if recovery.started.elapsed() < Duration::from_secs(3) {
+                    self.pending_movement = Some(movement);
+                    return true;
+                }
+                return self
+                    .fail_short_recovery(&movement, "short_recovery_no_server_progress")
+                    .await;
+            }
+            if recovery.started.elapsed() >= Duration::from_secs(2)
+                || player.map != recovery.origin.map
+                || player.point.distance(recovery.origin.point) > 0.1
+                || locomotion != wow_navigation::LocomotionMode::Ground
+                || mover.is_some()
+                || self
+                    .navigation_vision_context(&movement, player, locomotion)
+                    .is_none()
+            {
+                return self
+                    .fail_short_recovery(&movement, "short_recovery_stale")
+                    .await;
+            }
+        }
         let distance = match locomotion {
             wow_navigation::LocomotionMode::Ground if use_3d_arrival => {
                 player.point.distance(movement.destination.point)
@@ -8829,7 +8920,7 @@ impl LaneEngine {
             return true;
         }
         movement.ground_effect_retry_at = None;
-        if distance > movement.acceptable_range {
+        if distance > movement.acceptable_range && movement.short_recovery.is_none() {
             match self
                 .service_travel_preparation(&mut movement, player, locomotion)
                 .await
@@ -8907,7 +8998,7 @@ impl LaneEngine {
             );
             movement.last_progress_log = Some(Instant::now());
         }
-        if distance <= movement.acceptable_range {
+        if distance <= movement.acceptable_range && movement.short_recovery.is_none() {
             // A waypoint arrival is not proof that the intended interaction
             // is in range. Quarantine the contradictory work, not the lane.
             if movement.purpose == MovementPurpose::ApproachGroundedTarget
@@ -9138,6 +9229,10 @@ impl LaneEngine {
                 if stale.is_none() {
                     match result {
                         Ok(Ok((destination, plan, used_recovery_hint))) => {
+                            if let Some(recovery) = movement.short_recovery.as_mut() {
+                                recovery.target = Some(destination);
+                                movement.route_turn = route_turn::RouteTurn::Obstruction;
+                            }
                             if matches!(movement.route_turn, route_turn::RouteTurn::Obstruction)
                                 && !used_recovery_hint
                             {
@@ -9212,11 +9307,15 @@ impl LaneEngine {
                             }
                             if matches!(movement.search_detour, SearchDetour::Requested) {
                                 movement.search_detour = SearchDetour::Planned(destination);
-                            } else if matches!(movement.search_detour, SearchDetour::Direct) {
+                            } else if matches!(movement.search_detour, SearchDetour::Direct)
+                                && movement.short_recovery.is_none()
+                            {
                                 movement.destination.point = destination;
                                 movement.runtime.destination.point = destination;
                             }
-                            movement.alternate_destinations.clear();
+                            if movement.short_recovery.is_none() {
+                                movement.alternate_destinations.clear();
+                            }
                             let points = plan.points().to_vec();
                             let cost: f32 = points
                                 .windows(2)
@@ -9285,6 +9384,11 @@ impl LaneEngine {
                             return true;
                         }
                         Ok(Err(RoutePlanError::Navigation(error))) => {
+                            if movement.short_recovery.is_some() {
+                                return self
+                                    .fail_short_recovery(&movement, "short_recovery_no_candidate")
+                                    .await;
+                            }
                             if matches!(
                                 error,
                                 wow_navigation::NavigationError::ObservedGroundEffect
@@ -9377,6 +9481,11 @@ impl LaneEngine {
                             return true;
                         }
                         Err(error) => {
+                            if movement.short_recovery.is_some() {
+                                return self
+                                    .fail_short_recovery(&movement, "short_recovery_worker_failed")
+                                    .await;
+                            }
                             if movement.turn_in_danger.is_some() {
                                 self.abandon_unsafe_turn_in_alternate(
                                     &movement,
@@ -9411,6 +9520,11 @@ impl LaneEngine {
                         }
                     }
                 } else {
+                    if movement.short_recovery.is_some() {
+                        return self
+                            .fail_short_recovery(&movement, "short_recovery_result_stale")
+                            .await;
+                    }
                     if token_matches && job.deadline_exceeded {
                         if movement.turn_in_danger.is_some() && stale == Some("RouteCancelled") {
                             self.abandon_unsafe_turn_in_alternate(
@@ -9538,6 +9652,7 @@ impl LaneEngine {
                 let danger = self.turn_in_danger(&attempt.remembered, route_start.map);
                 (attempt, danger)
             });
+            let short_recovery = movement.short_recovery.is_some();
             let planning_started_at = Instant::now();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
@@ -9552,6 +9667,30 @@ impl LaneEngine {
                 };
                 let cancelled = || interruption().is_err();
                 interruption()?;
+                if short_recovery {
+                    let heading =
+                        (center.y - route_start.point.y).atan2(center.x - route_start.point.x);
+                    let result = worker_controller.plan_short_obstruction_recovery(
+                        route_start,
+                        heading,
+                        &cancelled,
+                        |plan, next| {
+                            validate_route_candidate(
+                                plan,
+                                route_start,
+                                &planning_ground_risk,
+                                purpose,
+                                combat_danger.as_deref(),
+                            )
+                            .is_ok()
+                                && planning_ground_risk.allows_step(route_start, next)
+                        },
+                    )?;
+                    interruption()?;
+                    return result
+                        .map(|(goal, plan)| (goal, plan, true))
+                        .ok_or_else(|| wow_navigation::NavigationError::RetryExhausted.into());
+                }
                 if let Some((attempt, danger)) = turn_in_alternate {
                     let plan = turn_in_route::plan_alternate(
                         &worker_controller,
@@ -9787,6 +9926,12 @@ impl LaneEngine {
             .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND);
         let maximum_step =
             movement_step_distance(run_speed, movement.last_step, step_started_at, locomotion);
+        if movement.short_recovery.is_some()
+            && (self.state.authoritative.position.moving || self.pending_facing.is_some())
+        {
+            self.pending_movement = Some(movement);
+            return true;
+        }
         let step_result = match &self.movement_controller {
             // Terrain height alone does not establish obstacle clearance for
             // an owned ground route. Keep standalone terrain sampling separate.
@@ -9798,11 +9943,17 @@ impl LaneEngine {
             }
             Some(controller) => controller
                 .clone()
-                .with_maximum_step(maximum_step)
+                .with_maximum_step(if movement.short_recovery.is_some() {
+                    maximum_step.min(0.7)
+                } else {
+                    maximum_step
+                })
                 .next_step_with_3d_arrival(
                     player,
                     movement.route_target(),
-                    if movement.route_target() != movement.destination.point {
+                    if movement.short_recovery.is_some() {
+                        0.05
+                    } else if movement.route_target() != movement.destination.point {
                         DETOUR_RANGE
                     } else {
                         movement.acceptable_range
@@ -9814,6 +9965,13 @@ impl LaneEngine {
         };
         let next = match step_result {
             Ok(Some(step)) => {
+                if movement.short_recovery.is_some()
+                    && (step.next.x - player.point.x).hypot(step.next.y - player.point.y) < 0.15
+                {
+                    return self
+                        .fail_short_recovery(&movement, "short_recovery_insufficient_step")
+                        .await;
+                }
                 movement.vision_blocked_since = None;
                 if !ground_risk.allows_step(player, step.next) {
                     return self
@@ -9907,6 +10065,11 @@ impl LaneEngine {
                 );
                 step.next
             }
+            Ok(None) if movement.short_recovery.is_some() => {
+                return self
+                    .fail_short_recovery(&movement, "short_recovery_no_step")
+                    .await;
+            }
             Ok(None) if movement.turn_in_danger.is_some() => {
                 self.abandon_unsafe_turn_in_alternate(&movement, "grounded_step_unavailable")
                     .await;
@@ -9914,6 +10077,11 @@ impl LaneEngine {
             }
             Ok(None) => return self.handle_step_free_movement(movement).await,
             Err(error) => {
+                if movement.short_recovery.is_some() {
+                    return self
+                        .fail_short_recovery(&movement, "short_recovery_revalidation_failed")
+                        .await;
+                }
                 if matches!(error, wow_navigation::NavigationError::LocalGeometryBlocked) {
                     if self
                         .try_vision_route_repair(
@@ -10004,6 +10172,7 @@ impl LaneEngine {
         movement.last_step = Some(step_started_at);
         tracing::debug!(lane=?self.state.lane, work_id=?movement.work.id, ?locomotion, remaining=distance, next_x=next.x, next_y=next.y, next_z=next.z, "quest movement progress");
         let survival = movement.purpose.recovery();
+        let dispatch_revision = self.state.authoritative.revision;
         self.pending_movement = Some(movement);
         let running = if survival {
             self.propose_recovery(GameplayCommand::MoveTo(next)).await
@@ -10020,9 +10189,46 @@ impl LaneEngine {
             active.last_progress_at = Instant::now();
         }
         if running && self.last_dispatch == DispatchOutcome::Sent {
+            if let Some(active) = self.pending_movement.as_mut()
+                && let Some(recovery) = active.short_recovery.as_mut()
+            {
+                recovery.sent = Some((dispatch_revision, next));
+            }
             return self.maybe_recall_pet_after_escape_step(player).await;
         }
         running
+    }
+
+    fn short_recovery_combat_active(&self) -> bool {
+        self.authoritative_player_id()
+            .and_then(|id| self.state.authoritative.entities.0.get(&id))
+            .and_then(wow_state::entities::EntityState::in_combat)
+            == Some(true)
+    }
+
+    async fn fail_short_recovery(&mut self, movement: &PendingMovement, reason: &str) -> bool {
+        self.diagnostic(
+            DiagnosticStream::Navigation,
+            "short_recovery_failed",
+            serde_json::json!({"movement_id":movement.runtime.id.0,"reason":reason}),
+        );
+        if movement.runtime.epoch == self.state.movement_epoch
+            && self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+        {
+            self.stop_owned_movement(movement, reason).await;
+        }
+        // The original route had a verified static obstruction. Preserve its
+        // semantic retry deferral, not the temporary endpoint's reachability.
+        self.record_terminal_quest_geometry(
+            movement,
+            &wow_navigation::NavigationError::LocalGeometryBlocked,
+            Instant::now(),
+        );
+        self.defer_failed_movement_target(movement, "LocalGeometryBlocked");
+        self.release_failed_route(movement);
+        self.waiting(reason.into());
+        true
     }
 
     // The caller already ruled out observed arrival at the owned destination.
@@ -16992,6 +17198,9 @@ impl PendingMovement {
     }
 
     fn route_target(&self) -> Vec3 {
+        if let Some(target) = self.short_recovery.and_then(|recovery| recovery.target) {
+            return target;
+        }
         match self.search_detour {
             SearchDetour::Planned(point) => point,
             _ => self.destination.point,
@@ -17044,6 +17253,50 @@ fn is_quest_search_work(movement: &PendingMovement) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_recovery_requires_new_server_displacement_toward_requested_step() {
+        let origin = WorldPosition::default();
+        let requested = Vec3::new(0.7, 0., 0.);
+        let recovery = ShortRecovery {
+            origin,
+            started: Instant::now(),
+            target: Some(requested),
+            sent: Some((StateRevision(8), requested)),
+        };
+        let moved = WorldPosition {
+            point: Vec3::new(0.4, 0., 0.),
+            ..origin
+        };
+        assert!(!recovery.confirms_progress(
+            moved,
+            MovementProvenance::BotPrediction,
+            Some(StateRevision(9))
+        ));
+        assert!(!recovery.confirms_progress(
+            moved,
+            MovementProvenance::Server,
+            Some(StateRevision(8))
+        ));
+        assert!(!recovery.confirms_progress(
+            origin,
+            MovementProvenance::Server,
+            Some(StateRevision(9))
+        ));
+        assert!(!recovery.confirms_progress(
+            WorldPosition {
+                point: Vec3::new(0., 0., 0.3),
+                ..origin
+            },
+            MovementProvenance::Server,
+            Some(StateRevision(9))
+        ));
+        assert!(recovery.confirms_progress(
+            moved,
+            MovementProvenance::Server,
+            Some(StateRevision(9))
+        ));
+    }
+
     #[test]
     fn navigation_diagnostic_codes_do_not_export_error_details() {
         use wow_navigation::{NavigationError, detour::NavigationError as Cause};

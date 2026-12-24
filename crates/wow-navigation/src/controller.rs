@@ -394,6 +394,98 @@ impl MovementController {
         }))
     }
 
+    /// Check a bounded batch of local recovery goals without changing the
+    /// installed route or its exact-step evidence. The caller owns admission,
+    /// cancellation, risk and subsequent execution.
+    pub fn plan_short_obstruction_recovery(
+        &self,
+        current: WorldPosition,
+        heading: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(&PlannedRoute, Vec3) -> bool,
+    ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
+        if !current.point.is_finite() || !heading.is_finite() {
+            return Err(NavigationError::InvalidCoordinate);
+        }
+        let started = Instant::now();
+        let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(350);
+        // Keep the exact same assets and validation, but isolate provisional
+        // route cursor and evidence from the lane's installed route.
+        let mut probe = self.clone().with_maximum_step(0.7);
+        probe.route = Default::default();
+        probe.route_revision = Default::default();
+        probe.geometry = Default::default();
+        let mut separating = None;
+        for distance in [0.7, 1.0] {
+            for index in [0, 1, 7, 2, 6, 3, 5, 4] {
+                if cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if stopped() {
+                    return Ok(separating);
+                }
+                let angle = heading + index as f32 * std::f32::consts::FRAC_PI_4;
+                let point = Vec3::new(
+                    current.point.x + angle.cos() * distance,
+                    current.point.y + angle.sin() * distance,
+                    current.point.z,
+                );
+                let Ok(projected) = probe
+                    .project_grounded_waypoint_until(WorldPosition { point, ..current }, &stopped)
+                else {
+                    continue;
+                };
+                let goal = projected.point;
+                if (goal.x - point.x).hypot(goal.y - point.y) > 0.25
+                    || (goal.z - current.point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS
+                {
+                    continue;
+                }
+                let Ok(plan) = probe.plan_route_cancellable(current, goal, &stopped) else {
+                    continue;
+                };
+                if plan.integrity_issue().is_some()
+                    || plan
+                        .points()
+                        .windows(2)
+                        .map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y))
+                        .sum::<f32>()
+                        > distance + 0.35
+                {
+                    continue;
+                }
+                probe.install_route(plan.clone(), current.point);
+                let Ok(Some(step)) = probe.next_step(current, goal, 0.05, LocomotionMode::Ground)
+                else {
+                    continue;
+                };
+                if (step.next.x - current.point.x).hypot(step.next.y - current.point.y) < 0.15
+                    || !allowed(&plan, step.next)
+                {
+                    continue;
+                }
+                if cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if stopped() {
+                    return Ok(separating);
+                }
+                let evidence = lock_recover(&probe.geometry);
+                match evidence.as_ref().and_then(|e| e.static_clearance) {
+                    Some(StaticClearance::Clear) => return Ok(Some((goal, plan))),
+                    Some(StaticClearance::Separating) if separating.is_none() => {
+                        separating = Some((goal, plan))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if cancelled() {
+            return Err(NavigationError::RoutePlanningCancelled);
+        }
+        Ok(separating)
+    }
+
     pub fn clear_route(&self) {
         *lock_recover(&self.route) = None;
         *lock_recover(&self.geometry) = None;
@@ -1890,6 +1982,73 @@ mod tests {
                 .flatten()
                 .any(|c| *c == crate::detour::VisionCell::Clear)
         );
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MMAP and VMAP assets"]
+    fn recorded_inn_short_recovery_uses_checked_first_step_and_rejects_obstacles() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let pose = WorldPosition {
+            map: 0,
+            point: Vec3::new(-9478.034, 22.404127, 56.339386),
+            orientation: 0.6432056,
+        };
+        let original = c.route_snapshot();
+        let result = c
+            .plan_short_obstruction_recovery(pose, 0., &|| false, |_, _| true)
+            .unwrap()
+            .expect("checked short first step");
+        assert_eq!(c.route_snapshot(), original);
+        assert!(c.geometry_snapshot().is_none());
+        let (goal, plan) = result;
+        eprintln!("selected recovery goal: {goal:?}");
+        c.install_route(plan, pose.point);
+        assert!(
+            c.clone()
+                .with_maximum_step(0.7)
+                .next_step(pose, goal, 0.05, LocomotionMode::Ground)
+                .unwrap()
+                .is_some()
+        );
+        for angle in [std::f32::consts::FRAC_PI_4, std::f32::consts::FRAC_PI_2] {
+            let requested = WorldPosition {
+                point: Vec3::new(
+                    pose.point.x + 0.7 * angle.cos(),
+                    pose.point.y + 0.7 * angle.sin(),
+                    57.381126,
+                ),
+                ..pose
+            };
+            let target = c.project_grounded_waypoint(requested).unwrap().point;
+            let route = c.plan_route_cancellable(pose, target, &|| false).unwrap();
+            c.install_route(route, pose.point);
+            assert_eq!(
+                c.clone().with_maximum_step(0.7).next_step(
+                    pose,
+                    target,
+                    0.05,
+                    LocomotionMode::Ground
+                ),
+                Err(NavigationError::LocalGeometryBlocked)
+            );
+        }
+        assert!(
+            c.plan_short_obstruction_recovery(pose, 0., &|| false, |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            c.plan_short_obstruction_recovery(pose, 0., &|| true, |_, _| panic!(
+                "cancelled candidate must not reach risk check"
+            )),
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
     }
 
     #[test]

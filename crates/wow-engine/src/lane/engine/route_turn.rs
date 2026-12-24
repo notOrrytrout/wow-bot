@@ -42,7 +42,10 @@ impl PendingMovement {
             | MovementPurpose::Mailbox => true,
             _ => false,
         };
-        if !routine || self.resume_origin == PlanOrigin::Recovery || self.awaiting_progress {
+        if (!routine && self.short_recovery.is_none())
+            || self.resume_origin == PlanOrigin::Recovery
+            || self.awaiting_progress
+        {
             return None;
         }
         let heading = desired_orientation(player.point, next)?;
