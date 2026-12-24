@@ -542,6 +542,10 @@ const QUEST_EMPTY_SERVICE_RADIUS: f32 = 45.;
 const QUEST_GIVER_FALLBACK_INTERVAL: Duration = Duration::from_secs(10);
 const QUEST_SEARCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const QUEST_WAYPOINT_RETRY_DELAY: Duration = Duration::from_secs(30);
+const QUEST_GEOMETRY_RETRY_DELAY: Duration = Duration::from_secs(180);
+const QUEST_GEOMETRY_RETRY_MAX: Duration = Duration::from_secs(900);
+const QUEST_GEOMETRY_HISTORY: Duration = Duration::from_secs(1800);
+const QUEST_GEOMETRY_SAME_REGION: f32 = 8.;
 const OPPORTUNISTIC_TURN_IN_RETRY_DELAY: Duration = Duration::from_secs(30);
 const TRANSPORT_LEG_TIMEOUT: Duration = Duration::from_secs(180);
 const QUEST_ITEM_SOURCE_SEARCH_RADIUS: f32 = 5_000.0;
@@ -790,6 +794,74 @@ struct PendingTravelRecovery {
 type SearchKey = (u32, usize, u32);
 type SearchWaypoint = (u32, u32, u32, u32);
 
+// Keep terminal geometry evidence across movement IDs and preemption. A new
+// route ID or elapsed ordinary retry delay is not evidence of new geometry.
+#[derive(Clone, Copy)]
+struct QuestWaypointRetry {
+    until: Instant,
+    geometry: Option<QuestGeometryFailure>,
+}
+
+#[derive(Clone, Copy)]
+struct QuestGeometryFailure {
+    origin: WorldPosition,
+    reason: &'static str,
+    strikes: u8,
+}
+
+impl QuestWaypointRetry {
+    fn ordinary(now: Instant) -> Self {
+        Self {
+            until: now + QUEST_WAYPOINT_RETRY_DELAY,
+            geometry: None,
+        }
+    }
+
+    fn terminal(
+        previous: Option<Self>,
+        origin: WorldPosition,
+        reason: &'static str,
+        now: Instant,
+    ) -> Self {
+        let strikes = previous
+            .filter(|retry| retry.retained(now))
+            .and_then(|retry| retry.geometry)
+            .filter(|failure| {
+                failure.reason == reason
+                    && failure.origin.map == origin.map
+                    && failure.origin.point.distance(origin.point) <= QUEST_GEOMETRY_SAME_REGION
+            })
+            .map_or(1, |failure| failure.strikes.saturating_add(1));
+        let delay = QUEST_GEOMETRY_RETRY_DELAY
+            .saturating_mul(1 << strikes.saturating_sub(1).min(3))
+            .min(QUEST_GEOMETRY_RETRY_MAX);
+        Self {
+            until: now + delay,
+            geometry: Some(QuestGeometryFailure {
+                origin,
+                reason,
+                strikes,
+            }),
+        }
+    }
+
+    fn active(self, now: Instant) -> bool {
+        self.until > now
+    }
+
+    fn retained(self, now: Instant) -> bool {
+        self.active(now)
+            || (self.geometry.is_some()
+                && now.saturating_duration_since(self.until) < QUEST_GEOMETRY_HISTORY)
+    }
+}
+
+fn turn_in_search_key(quest: u32) -> SearchKey {
+    (quest, usize::MAX, 0)
+}
+
+const QUEST_DISCOVERY_SEARCH_KEY: SearchKey = (0, usize::MAX, 0);
+
 fn inventory_totals(items: &[wow_state::inventory::InventoryItemInstance]) -> BTreeMap<u32, u32> {
     let mut totals = BTreeMap::<u32, u32>::new();
     for instance in items {
@@ -919,7 +991,7 @@ pub struct LaneEngine {
     quest_discovery_sweep: Option<QuestDiscoverySweep>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
     quest_search_visited: BTreeMap<SearchKey, BTreeSet<SearchWaypoint>>,
-    quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), Instant>,
+    quest_waypoint_retry_after: BTreeMap<(SearchKey, SearchWaypoint), QuestWaypointRetry>,
     search_retry_after: BTreeMap<SearchKey, Instant>,
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
     // An arrival contradictory to current range evidence is not retryable
@@ -1801,6 +1873,13 @@ impl LaneEngine {
                         if before != &after {
                             let gained = inventory_increases(&after, before);
                             let lost = inventory_increases(before, &after);
+                            // An authoritative count change for this objective
+                            // permits re-resolving its source. Unrelated items do not.
+                            self.quest_waypoint_retry_after.retain(|&(key, _), retry| {
+                                retry.geometry.is_none()
+                                    || key.2 == 0
+                                    || before.get(&key.2) == after.get(&key.2)
+                            });
                             tracing::info!(
                                 lane=?self.state.lane,
                                 stacks=items.len(),
@@ -10135,6 +10214,9 @@ impl LaneEngine {
         {
             return false;
         }
+        if error.is_path_failure() {
+            self.record_terminal_quest_geometry(movement, error, Instant::now());
+        }
         if self.pause_blocked_quest_turn_in(movement, error).await {
             return true;
         }
@@ -10594,6 +10676,7 @@ impl LaneEngine {
                         0.,
                     ))
                 } else if reason != "nearby_negative_dialog_reprobe"
+                    && !self.turn_in_geometry_deferred(quest, position, now)
                     && self
                         .movement_controller
                         .as_ref()
@@ -11756,6 +11839,16 @@ impl LaneEngine {
                 }
                 let distance = self.quest_discovery_giver_distance(giver)?;
                 let position = self.state.authoritative.entities.0.get(&giver)?.position?;
+                if self
+                    .quest_geometry_retry_deadline(QUEST_DISCOVERY_SEARCH_KEY, position)
+                    .is_some_and(|until| until > now)
+                    && !Self::can_interact_here(
+                        &Snapshot::from_state(&self.state.authoritative),
+                        &GameplayCommand::Interact(giver),
+                    )
+                {
+                    return None;
+                }
                 let rank = self
                     .quest_discovery_sweep
                     .map_or(1, |sweep| sweep.rank(player, position.point, now));
@@ -12651,6 +12744,19 @@ impl LaneEngine {
         }
         let reward_giver = self.observed_quest_reward_giver(quest);
         if let Some((giver, status)) = reward_giver
+            && (Self::can_interact_here(
+                &Snapshot::from_state(&self.state.authoritative),
+                &GameplayCommand::TurnInQuest { quest, giver },
+            ) || self
+                .state
+                .authoritative
+                .entities
+                .0
+                .get(&giver)
+                .and_then(|entity| entity.position)
+                .is_none_or(|position| {
+                    !self.turn_in_geometry_deferred(quest, position, Instant::now())
+                }))
             && (!self.active_mover_position().is_some_and(|player| {
                 self.turn_in_search_failures
                     .get(&quest)
@@ -12709,6 +12815,21 @@ impl LaneEngine {
             if let Some(destination) =
                 wow_policy::questing::static_hints::nearest_turn_in(quest, player.map, player.point)
             {
+                if !turn_in_search_arrived(player.point, destination)
+                    && self.turn_in_geometry_deferred(
+                        quest,
+                        WorldPosition {
+                            point: destination,
+                            ..player
+                        },
+                        Instant::now(),
+                    )
+                {
+                    self.waiting(format!(
+                        "quest {quest} turn-in approach deferred after repeated geometry failure"
+                    ));
+                    return true;
+                }
                 if turn_in_search_arrived(player.point, destination) {
                     self.waiting(format!("quest {quest} reached turn-in search area; waiting for live authoritative reward giver"));
                     if self
@@ -12889,17 +13010,70 @@ impl LaneEngine {
                 self.turn_in_search_hint_in_failed_area(quest, position)
                     && !self.can_retry_turn_in_alternate(quest, now)
             })
+            && !player.is_some_and(|position| {
+                let new_giver =
+                    self.observed_quest_reward_giver(quest)
+                        .is_some_and(|(giver, _)| {
+                            Self::can_interact_here(
+                                &Snapshot::from_state(&self.state.authoritative),
+                                &GameplayCommand::TurnInQuest { quest, giver },
+                            ) || self
+                                .state
+                                .authoritative
+                                .entities
+                                .0
+                                .get(&giver)
+                                .and_then(|entity| entity.position)
+                                .is_some_and(|destination| {
+                                    !self.turn_in_geometry_deferred(quest, destination, now)
+                                })
+                        });
+                let alternate = self.turn_in_search_hint_in_failed_area(quest, position)
+                    && self.can_retry_turn_in_alternate(quest, now);
+                !new_giver
+                    && !alternate
+                    && wow_policy::questing::static_hints::nearest_turn_in(
+                        quest,
+                        position.map,
+                        position.point,
+                    )
+                    .is_some_and(|point| {
+                        !turn_in_search_arrived(position.point, point)
+                            && self.turn_in_geometry_deferred(
+                                quest,
+                                WorldPosition { point, ..position },
+                                now,
+                            )
+                    })
+            })
     }
 
     fn turn_in_search_hint_in_failed_area(&self, quest: u32, player: WorldPosition) -> bool {
         self.turn_in_search_failures
             .get(&quest)
             .is_some_and(|failure| {
+                let danger = failure
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| !retry.geometry_only());
+                // Exhausted local flank profiles remain bounded, but the
+                // semantic retry deadline permits a later fresh direct plan.
+                let geometry_recheck_due = !danger
+                    && wow_policy::questing::static_hints::nearest_turn_in(
+                        quest,
+                        player.map,
+                        player.point,
+                    )
+                    .and_then(|point| {
+                        self.quest_geometry_retry_deadline(
+                            turn_in_search_key(quest),
+                            WorldPosition { point, ..player },
+                        )
+                    })
+                    .is_some_and(|until| until <= Instant::now());
                 failure.origin.map == player.map
-                    && (failure
-                        .retry
-                        .as_ref()
-                        .is_some_and(|retry| !retry.geometry_only())
+                    && !geometry_recheck_due
+                    && (danger
                         || failure.origin.point.distance(player.point)
                             < TURN_IN_SEARCH_RETRY_DISTANCE)
             })
@@ -13046,6 +13220,91 @@ impl LaneEngine {
         }
     }
 
+    fn record_terminal_quest_geometry(
+        &mut self,
+        movement: &PendingMovement,
+        error: &wow_navigation::NavigationError,
+        now: Instant,
+    ) {
+        let key = match movement.work.key {
+            QuestWorkKey::TurnIn { quest }
+                if movement.turn_in_danger.is_none()
+                    && matches!(
+                        movement.purpose,
+                        MovementPurpose::SearchArea | MovementPurpose::ApproachGroundedTarget
+                    ) =>
+            {
+                turn_in_search_key(quest)
+            }
+            QuestWorkKey::AcquireQuest { quest: None }
+                if matches!(
+                    movement.purpose,
+                    MovementPurpose::SearchArea | MovementPurpose::ApproachGroundedTarget
+                ) =>
+            {
+                QUEST_DISCOVERY_SEARCH_KEY
+            }
+            _ if movement.purpose == MovementPurpose::SearchArea => {
+                let Some(key) = quest_search_key(&movement.work.key) else {
+                    return;
+                };
+                key
+            }
+            _ => return,
+        };
+        let Some(origin) = self.active_mover_position() else {
+            return;
+        };
+        let waypoint =
+            quest_start_search_point_key(movement.destination.map, movement.destination.point);
+        let reason = navigation_reason(error);
+        let retry = QuestWaypointRetry::terminal(
+            self.quest_waypoint_retry_after
+                .get(&(key, waypoint))
+                .copied(),
+            origin,
+            reason,
+            now,
+        );
+        self.quest_waypoint_retry_after
+            .insert((key, waypoint), retry);
+        self.diagnostic(DiagnosticStream::Navigation, "quest_geometry_retry_deferred",
+            serde_json::json!({"quest":key.0,"objective":key.1,"item":key.2,
+                "destination":movement.destination,"failure_origin":origin,"reason":reason,
+                "strikes":retry.geometry.map(|failure| failure.strikes),"retry_ms":retry.until.duration_since(now).as_millis()}));
+    }
+
+    // A nearby live reward giver can differ slightly from an authored hint.
+    // An actually reachable interaction or a different destination is new evidence.
+    fn quest_geometry_retry_deadline(
+        &self,
+        search_key: SearchKey,
+        destination: WorldPosition,
+    ) -> Option<Instant> {
+        self.quest_waypoint_retry_after
+            .iter()
+            .filter_map(|(&(key, (map, x, y, z)), &retry)| {
+                (key == search_key
+                    && retry.geometry.is_some()
+                    && map == destination.map
+                    && Vec3::new(f32::from_bits(x), f32::from_bits(y), f32::from_bits(z))
+                        .distance(destination.point)
+                        <= QUEST_GEOMETRY_SAME_REGION)
+                    .then_some(retry.until)
+            })
+            .max()
+    }
+
+    fn turn_in_geometry_deferred(
+        &self,
+        quest: u32,
+        destination: WorldPosition,
+        now: Instant,
+    ) -> bool {
+        self.quest_geometry_retry_deadline(turn_in_search_key(quest), destination)
+            .is_some_and(|until| until > now)
+    }
+
     fn record_failed_search_destination(&mut self, movement: &PendingMovement) {
         if let QuestWorkKey::TurnIn { quest } = &movement.work.key {
             if movement.turn_in_danger.is_some() {
@@ -13091,8 +13350,11 @@ impl LaneEngine {
             let waypoint =
                 quest_start_search_point_key(movement.destination.map, movement.destination.point);
             self.diagnostic(DiagnosticStream::Navigation,"quest_waypoint_deferred",serde_json::json!({"quest":key.0,"objective":key.1,"destination":movement.destination,"retry_ms":QUEST_WAYPOINT_RETRY_DELAY.as_millis()}));
-            self.quest_waypoint_retry_after
-                .insert((key, waypoint), now + QUEST_WAYPOINT_RETRY_DELAY);
+            let retry = self
+                .quest_waypoint_retry_after
+                .entry((key, waypoint))
+                .or_insert_with(|| QuestWaypointRetry::ordinary(now));
+            retry.until = retry.until.max(now + QUEST_WAYPOINT_RETRY_DELAY);
             self.search_retry_after
                 .insert(key, now + QUEST_SEARCH_RETRY_DELAY);
         }
@@ -13290,13 +13552,14 @@ impl LaneEngine {
         }
         self.search_retry_after.remove(&key);
         self.quest_waypoint_retry_after
-            .retain(|_, deadline| *deadline > now);
+            .retain(|_, retry| retry.retained(now));
         let next = candidates.iter().take(5).copied().find(|&point| {
             let waypoint = quest_start_search_point_key(map, point);
             !visited.contains(&waypoint)
                 && !self
                     .quest_waypoint_retry_after
-                    .contains_key(&(key, waypoint))
+                    .get(&(key, waypoint))
+                    .is_some_and(|retry| retry.active(now))
         });
         if next.is_none() {
             // Keep visited points across retries. The scheduler may recheck live
@@ -13317,7 +13580,7 @@ impl LaneEngine {
                 || self
                     .quest_waypoint_retry_after
                     .get(&(key, waypoint))
-                    .is_some_and(|&deadline| deadline > now)
+                    .is_some_and(|retry| retry.active(now))
         })
     }
 
@@ -34813,6 +35076,161 @@ mod tests {
                 .abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn quest_geometry_failure_history_survives_new_work_and_allows_changed_evidence() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-9112.135, -42.519, 86.29),
+            orientation: 0.,
+        };
+        state.position.player = Some(start);
+        state.quests.active.insert(6, Default::default());
+        state.quests.active.insert(
+            2158,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let (mut engine, _proxy) = test_engine(Mission::quest(MissionId(11)), state);
+        let item = WorldPosition {
+            point: Vec3::new(-9056.48, -460.903, 72.832),
+            ..start
+        };
+        let inn = WorldPosition {
+            point: wow_policy::questing::static_hints::nearest_turn_in(
+                2158,
+                start.map,
+                start.point,
+            )
+            .unwrap(),
+            ..start
+        };
+        let now = Instant::now();
+        let err = wow_navigation::NavigationError::LocalGeometryBlocked;
+        let item_key = (6, usize::MAX, 182);
+        let item_retry_key = (item_key, quest_start_search_point_key(item.map, item.point));
+        let fail = |engine: &mut LaneEngine, work_key, destination, at| {
+            let work = engine.set_work(work_key);
+            engine.queue_world_movement(
+                destination,
+                QUEST_SEARCH_ARRIVAL_RANGE,
+                None,
+                PlanOrigin::SystemPolicy,
+                work,
+                MovementPurpose::SearchArea,
+            );
+            let movement = engine.pending_movement.take().unwrap();
+            engine.record_terminal_quest_geometry(&movement, &err, at);
+            engine.release_failed_route(&movement);
+            movement.work.id
+        };
+        let first = fail(
+            &mut engine,
+            QuestWorkKey::CollectItem {
+                quest: 6,
+                item: 182,
+            },
+            item,
+            now,
+        );
+        let turn_in = fail(&mut engine, QuestWorkKey::TurnIn { quest: 2158 }, inn, now);
+        assert_ne!(first, turn_in);
+        // Use the survival preemption hook on a different work ID; it
+        // may replace the local turn-in search failure, not the semantic record.
+        let survival_interrupted = engine.set_work(QuestWorkKey::TurnIn { quest: 2158 });
+        assert_ne!(survival_interrupted.id, turn_in);
+        engine.queue_world_movement(
+            inn,
+            TURN_IN_SEARCH_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            survival_interrupted,
+            MovementPurpose::SearchArea,
+        );
+        let interrupted = WorldPosition {
+            point: Vec3::new(-9300., 0., 70.),
+            ..start
+        };
+        engine.defer_interrupted_turn_in_search(interrupted);
+        engine.pending_movement = None;
+        engine.current_work = None;
+        engine.state.authoritative.position.player = Some(WorldPosition {
+            point: Vec3::new(-9200., 0., 75.),
+            ..start
+        });
+        engine.search_retry_after.remove(&item_key);
+        engine.opportunistic_turn_in_after.remove(&2158);
+        assert_eq!(
+            engine.next_quest_search_destination(item_key, 0, &[item.point], None),
+            None
+        );
+        assert!(engine.turn_in_geometry_deferred(2158, inn, now + Duration::from_secs(61)));
+        assert!(!engine.turn_in_can_replan(
+            2158,
+            engine.active_mover_position(),
+            now + Duration::from_secs(61)
+        ));
+        let alternate = Vec3::new(item.point.x + 60., item.point.y, item.point.z);
+        engine.search_retry_after.remove(&item_key);
+        assert_eq!(
+            engine.next_quest_search_destination(item_key, 0, &[item.point, alternate], None),
+            Some(alternate)
+        );
+        assert!(!engine.turn_in_geometry_deferred(
+            2158,
+            WorldPosition {
+                point: Vec3::new(inn.point.x + 60., inn.point.y, inn.point.z),
+                ..inn
+            },
+            now
+        ));
+        // The same observed giver approach cannot regenerate discovery
+        // work either; an independent destination has no matching failure.
+        let discovery = fail(
+            &mut engine,
+            QuestWorkKey::AcquireQuest { quest: None },
+            inn,
+            now,
+        );
+        assert_ne!(first, discovery);
+        assert!(
+            engine
+                .quest_geometry_retry_deadline(QUEST_DISCOVERY_SEARCH_KEY, inn)
+                .is_some_and(|until| until > now + QUEST_WAYPOINT_RETRY_DELAY)
+        );
+        let deadline = engine.quest_waypoint_retry_after[&item_retry_key].until;
+        assert!(!engine.quest_waypoint_retry_after[&item_retry_key].active(deadline));
+        // Same failure region on the eventual bounded recheck extends the
+        // backoff, while an authoritative quest progress change clears it.
+        engine.state.authoritative.position.player = Some(start);
+        let second = fail(
+            &mut engine,
+            QuestWorkKey::CollectItem {
+                quest: 6,
+                item: 182,
+            },
+            item,
+            deadline,
+        );
+        assert_ne!(first, second);
+        let retry = engine.quest_waypoint_retry_after[&item_retry_key];
+        assert_eq!(retry.geometry.unwrap().strikes, 2);
+        assert_eq!(
+            retry.until.duration_since(deadline),
+            Duration::from_secs(360)
+        );
+        engine.clear_quest_search_history(6);
+        assert!(
+            !engine
+                .quest_waypoint_retry_after
+                .contains_key(&item_retry_key)
+        );
+        assert!(engine.turn_in_geometry_deferred(2158, inn, now));
     }
 
     #[test]

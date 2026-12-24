@@ -199,11 +199,11 @@ impl LaneEngine {
         result["failed_route_cooldowns"] = json!(
             self.quest_waypoint_retry_after
                 .iter()
-                .filter(|((other, _), deadline)| *other == key && **deadline > now)
+                .filter(|((other, _), deadline)| *other == key && deadline.active(now))
                 .take(5)
                 .map(|(&(_, point), deadline)| json!({
                     "waypoint":diagnostic_waypoint(point),
-                    "remaining_ms":deadline.saturating_duration_since(now).as_millis()
+                    "remaining_ms":deadline.until.saturating_duration_since(now).as_millis()
                 }))
                 .collect::<Vec<_>>()
         );
