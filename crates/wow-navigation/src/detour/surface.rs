@@ -92,7 +92,7 @@ impl IndexedTile {
         (value / Self::CELL_YARDS).floor() as i32
     }
 
-    fn nearby(&self, point: [f32; 3]) -> Vec<usize> {
+    pub(super) fn nearby(&self, point: [f32; 3]) -> Vec<usize> {
         if !point.iter().all(|value| value.is_finite()) {
             return Vec::new();
         }

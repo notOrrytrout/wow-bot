@@ -27,7 +27,15 @@ pub enum TerrainKind {
 #[derive(Clone)]
 pub struct TerrainSampler {
     maps_dir: PathBuf,
-    tiles: Arc<Mutex<HashMap<PathBuf, Arc<TerrainTile>>>>,
+    tiles: Arc<Mutex<HashMap<PathBuf, CachedTerrainTile>>>,
+}
+
+type CachedTerrainTile = (AssetIdentity, Arc<TerrainTile>);
+pub(crate) type AssetIdentity = (u64, std::time::SystemTime);
+
+pub(crate) fn asset_identity(path: &Path) -> Option<AssetIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 impl TerrainSampler {
@@ -53,17 +61,28 @@ impl TerrainSampler {
     }
 
     fn tile(&self, path: PathBuf) -> Result<Arc<TerrainTile>, NavigationError> {
+        let Some(identity) = asset_identity(&path) else {
+            self.tiles
+                .lock()
+                .map_err(|_| NavigationError::MissingNavigationData)?
+                .remove(&path);
+            return Err(NavigationError::MissingNavigationData);
+        };
         if let Some(tile) = self
             .tiles
             .lock()
             .map_err(|_| NavigationError::MissingNavigationData)?
             .get(&path)
-            .cloned()
+            .filter(|(known, _)| *known == identity)
+            .map(|(_, tile)| tile.clone())
         {
             return Ok(tile);
         }
         let bytes = fs::read(&path).map_err(|_| NavigationError::MissingNavigationData)?;
         let tile = Arc::new(TerrainTile::parse(&bytes)?);
+        if asset_identity(&path) != Some(identity) {
+            return Err(NavigationError::MissingNavigationData);
+        }
         let mut cache = self
             .tiles
             .lock()
@@ -74,7 +93,7 @@ impl TerrainSampler {
         {
             cache.remove(&old);
         }
-        cache.insert(path, tile.clone());
+        cache.insert(path, (identity, tile.clone()));
         Ok(tile)
     }
 }
@@ -400,9 +419,28 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let bytes = flat_tile();
         let path = map_tile_path(&root, 1, 0.0, 0.0).unwrap();
-        std::fs::write(path, bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         let terrain = TerrainSampler::new(&root).unwrap();
         assert_eq!(terrain.ground_height(1, 0.0, 0.0).unwrap(), 42.0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            terrain.ground_height(1, 0.0, 0.0),
+            Err(NavigationError::MissingNavigationData)
+        );
+        let mut updated = flat_tile();
+        updated[52..56].copy_from_slice(&44.0_f32.to_le_bytes());
+        updated[56..60].copy_from_slice(&44.0_f32.to_le_bytes());
+        std::fs::write(&path, updated).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(120)),
+            )
+            .unwrap();
+        assert_eq!(terrain.ground_height(1, 0.0, 0.0).unwrap(), 44.0);
         let _ = std::fs::remove_dir_all(root);
     }
 

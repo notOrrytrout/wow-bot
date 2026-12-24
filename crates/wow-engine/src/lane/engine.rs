@@ -9313,6 +9313,14 @@ impl LaneEngine {
             .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND);
         let maximum_step = movement_step_distance(run_speed, movement.last_step, step_started_at);
         let step_result = match &self.movement_controller {
+            // Terrain height alone does not establish obstacle clearance for
+            // an owned ground route. Keep standalone terrain sampling separate.
+            Some(controller)
+                if locomotion == wow_navigation::LocomotionMode::Ground
+                    && !controller.has_navigation_data() =>
+            {
+                Err(wow_navigation::NavigationError::MissingNavigationData)
+            }
             Some(controller) => controller
                 .clone()
                 .with_maximum_step(maximum_step)
@@ -15973,6 +15981,35 @@ fn is_quest_search_work(movement: &PendingMovement) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn owned_ground_route_cannot_use_terrain_only_controller() {
+        let (mut engine, mut proxy, vendor, _) = vendor_sale_fixture(5);
+        let directory = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller = Some(wow_navigation::MovementController::new(terrain));
+        let player = engine.state.authoritative.position.player.unwrap();
+        let destination = WorldPosition {
+            point: Vec3::new(player.point.x + 30., player.point.y, player.point.z),
+            ..player
+        };
+        engine.queue_vendor_detour(
+            destination,
+            MovementPurpose::GearVendor(GearVendorTarget::Observed(vendor)),
+        );
+        assert!(engine.tick_movement().await);
+        assert_eq!(engine.pending_movement.as_ref().unwrap().route_failures, 1);
+        assert!(
+            engine
+                .last_wait_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("MissingNavigationData"))
+        );
+        assert!(
+            proxy.try_recv().is_err(),
+            "no grounded step may be sent on terrain height evidence alone"
+        );
+    }
+
     #[test]
     fn navigation_diagnostic_codes_do_not_export_error_details() {
         use wow_navigation::{NavigationError, detour::NavigationError as Cause};

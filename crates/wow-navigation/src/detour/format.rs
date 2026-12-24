@@ -463,6 +463,24 @@ impl DetourTile {
         vertical_extent: f32,
         allow_water: bool,
     ) -> Option<PolygonPoint> {
+        self.nearest_polygon_in(
+            point,
+            horizontal_extent,
+            vertical_extent,
+            allow_water,
+            0..self.polygons.len(),
+        )
+    }
+
+    // Share the exact polygon predicate with cached broad-phase queries.
+    pub(super) fn nearest_polygon_in(
+        &self,
+        point: DetourPoint,
+        horizontal_extent: f32,
+        vertical_extent: f32,
+        allow_water: bool,
+        candidates: impl IntoIterator<Item = usize>,
+    ) -> Option<PolygonPoint> {
         if !horizontal_extent.is_finite()
             || !vertical_extent.is_finite()
             || horizontal_extent < 0.0
@@ -470,11 +488,14 @@ impl DetourTile {
         {
             return None;
         }
-        self.polygons
-            .iter()
-            .enumerate()
-            .filter(|(_, polygon)| polygon.walkable(allow_water))
-            .filter_map(|(index, _)| {
+        candidates
+            .into_iter()
+            .filter(|&index| {
+                self.polygons
+                    .get(index)
+                    .is_some_and(|polygon| polygon.walkable(allow_water))
+            })
+            .filter_map(|index| {
                 let closest = self.closest_point_on_polygon(index, point)?;
                 let dx = closest.x - point.x;
                 let dz = closest.z - point.z;

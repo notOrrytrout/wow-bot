@@ -75,12 +75,12 @@ pub use surface::{
     RouteSurface, SurfaceCandidate, SurfaceIdentity, SurfaceKind, SurfaceObservation, SurfaceProbe,
     SurfaceReference, nearby_route_height,
 };
-pub(crate) use vision::local_vision_points;
 pub use vision::{
     LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, VISION_COLUMNS,
     VISION_FOV_DEGREES, VISION_MAX_AGE, VISION_MAX_FACING_DELTA, VISION_MAX_ORIGIN_DELTA,
     VISION_RANGE_YARDS, VISION_ROWS, VISION_UPDATE_INTERVAL, VisionCell,
 };
+pub(crate) use vision::{local_segment_points, local_vision_points};
 
 /// Semantic endpoint involved in a navigation projection failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

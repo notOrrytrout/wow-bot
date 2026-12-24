@@ -486,7 +486,6 @@ pub(super) fn connected_direct_surface_route(
     sample_spacing: f32,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<DetourPoint>>> {
-    const MAX_DIRECT_SAMPLE_YARDS: f32 = 0.25;
     const HORIZONTAL_EPSILON: f32 = 0.08;
     const MAX_SAMPLE_VERTICAL_DELTA_YARDS: f32 = 1.5;
 
@@ -496,7 +495,10 @@ pub(super) fn connected_direct_surface_route(
             (start.0 == end.0 && (start.1.y - end.1.y).abs() <= 0.01).then(|| vec![start.1, end.1])
         );
     }
-    let spacing = sample_spacing.clamp(0.25, MAX_DIRECT_SAMPLE_YARDS);
+    let spacing = sample_spacing.clamp(
+        super::vision::CONNECTED_SURFACE_SAMPLE_YARDS,
+        super::vision::CONNECTED_SURFACE_SAMPLE_YARDS,
+    );
     let steps = (distance / spacing).ceil().max(1.0) as usize;
     let mut route = Vec::with_capacity(steps + 1);
     route.push(start.1);
@@ -1808,6 +1810,63 @@ mod tests {
                     .iter()
                     .all(|point| (point.y - rise * point.x).abs() < 0.001)
             );
+        }
+    }
+
+    #[test]
+    fn indexed_local_step_support_matches_full_predicate_and_rejects_remote_floor() {
+        let tile = super::super::surface::IndexedTile::new(ordinary_surface_grid(
+            &[(0, 0, 0), (0, 0, 8), (2, 0, 0)],
+            0.,
+        ));
+        for (point, expected) in [
+            (
+                DetourPoint {
+                    x: 2.,
+                    y: 0.,
+                    z: 2.,
+                },
+                Some(0),
+            ),
+            (
+                DetourPoint {
+                    x: 2.,
+                    y: 8.,
+                    z: 2.,
+                },
+                Some(1),
+            ),
+            (
+                DetourPoint {
+                    x: 2.,
+                    y: 4.,
+                    z: 2.,
+                },
+                None,
+            ),
+            (
+                DetourPoint {
+                    x: 6.,
+                    y: 0.,
+                    z: 2.,
+                },
+                None,
+            ),
+            (
+                DetourPoint {
+                    x: 10.,
+                    y: 0.,
+                    z: 2.,
+                },
+                Some(2),
+            ),
+        ] {
+            let (x, y, z) = point.to_wow();
+            let vertical = crate::vmap::FLOOR_MATCH_YARDS;
+            let indexed =
+                tile.nearest_polygon_in(point, 0.05, vertical, false, tile.nearby([x, y, z]));
+            assert_eq!(indexed, tile.nearest_polygon(point, 0.05, vertical, false));
+            assert_eq!(indexed.map(|candidate| candidate.polygon), expected);
         }
     }
 

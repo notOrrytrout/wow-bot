@@ -52,12 +52,21 @@ impl LocalGeometrySample {
         {
             return LocalRouteAssessment::Unknown;
         }
-        if self.points.windows(2).any(|pair| {
-            pair[0]
-                .height
-                .zip(pair[1].height)
+        let discontinuity = |a: &LocalSurfaceSample, b: &LocalSurfaceSample| {
+            a.height
+                .zip(b.height)
                 .is_some_and(|(a, b)| (a - b).abs() > max_drop_yards)
-        }) {
+        };
+        // Denser probes must not weaken the previous start/midpoint/end
+        // discontinuity check while detecting smaller intervening gaps.
+        let middle = &self.points[self.points.len() / 2];
+        if self
+            .points
+            .windows(2)
+            .any(|pair| discontinuity(&pair[0], &pair[1]))
+            || discontinuity(&self.points[0], middle)
+            || discontinuity(middle, &self.points[self.points.len() - 1])
+        {
             return LocalRouteAssessment::UnsafeDrop;
         }
         LocalRouteAssessment::Clear
@@ -339,7 +348,52 @@ pub(crate) fn local_vision_points(
     }))
 }
 
+// Match the connected direct-route planner's local surface sample density.
+// This is sampled navmesh support, not an independent obstacle collision test.
+pub(crate) const CONNECTED_SURFACE_SAMPLE_YARDS: f32 = 0.25;
 pub(super) const MAX_LOCAL_VISION_POINTS: usize = 32;
+
+/// Sample the exact final executed segment, including its midpoint. Refuse
+/// steps whose evidence cannot fit the existing bounded local probe budget.
+pub(crate) fn local_segment_points(from: Vec3, to: Vec3) -> Option<Vec<[f32; 3]>> {
+    if !from.is_finite() || !to.is_finite() {
+        return None;
+    }
+    let distance = from.distance(to);
+    if !distance.is_finite() {
+        return None;
+    }
+    let intervals = (distance / CONNECTED_SURFACE_SAMPLE_YARDS).ceil().max(2.);
+    if intervals > (MAX_LOCAL_VISION_POINTS - 1) as f32 {
+        return None;
+    }
+    // Round up to retain the previous explicit midpoint probe.
+    let intervals = intervals as usize;
+    let intervals = intervals + intervals % 2;
+    if intervals >= MAX_LOCAL_VISION_POINTS {
+        return None;
+    }
+    let points: Vec<_> = (0..=intervals)
+        .map(|index| {
+            let t = index as f32 / intervals as f32;
+            let point = if index == intervals {
+                to
+            } else {
+                Vec3::new(
+                    from.x + (to.x - from.x) * t,
+                    from.y + (to.y - from.y) * t,
+                    from.z + (to.z - from.z) * t,
+                )
+            };
+            [point.x, point.y, point.z]
+        })
+        .collect();
+    points
+        .iter()
+        .flatten()
+        .all(|axis| axis.is_finite())
+        .then_some(points)
+}
 
 #[cfg(test)]
 mod tests {
@@ -412,6 +466,57 @@ mod tests {
 
     fn fan_index(row: usize, column: usize) -> usize {
         1 + row * VISION_COLUMNS + column
+    }
+
+    #[test]
+    fn exact_segment_probes_are_dense_and_bounded() {
+        let from = Vec3::new(0., 0., 0.);
+        let to = Vec3::new(1.5, 0., 0.);
+        let probes = local_segment_points(from, to).unwrap();
+        assert_eq!(probes.first(), Some(&[0., 0., 0.]));
+        assert_eq!(probes.last(), Some(&[1.5, 0., 0.]));
+        assert_eq!(probes[probes.len() / 2], [0.75, 0., 0.]);
+        assert!(
+            probes
+                .windows(2)
+                .all(|p| p[1][0] - p[0][0] <= CONNECTED_SURFACE_SAMPLE_YARDS)
+        );
+        assert!(local_segment_points(from, Vec3::new(40., 0., 0.)).is_none());
+        assert!(local_segment_points(from, Vec3::new(f32::NAN, 0., 0.)).is_none());
+        // A missing supported surface in any of the exact probes blocks the
+        // step even if its start, midpoint and endpoint have support.
+        let mut support = vec![Some(0.); probes.len()];
+        support[1] = None;
+        let mut evidence = sample(&support);
+        assert_eq!(
+            evidence.assess(Instant::now(), Duration::from_secs(1), 2.5),
+            LocalRouteAssessment::Unknown
+        );
+        // Loaded tile with no supported polygon is known blocked, distinct
+        // from an unavailable tile and never counted as clearance.
+        evidence.points[1].available = true;
+        assert_eq!(
+            evidence.assess(Instant::now(), Duration::from_secs(1), 2.5),
+            LocalRouteAssessment::Blocked
+        );
+        support[1] = Some(0.);
+        assert_eq!(
+            sample(&support).assess(Instant::now(), Duration::from_secs(1), 2.5),
+            LocalRouteAssessment::Clear
+        );
+        let discontinuity = [
+            Some(0.),
+            Some(1.),
+            Some(2.),
+            Some(3.),
+            Some(3.),
+            Some(3.),
+            Some(3.),
+        ];
+        assert_eq!(
+            sample(&discontinuity).assess(Instant::now(), Duration::from_secs(1), 2.5),
+            LocalRouteAssessment::UnsafeDrop
+        );
     }
 
     #[test]

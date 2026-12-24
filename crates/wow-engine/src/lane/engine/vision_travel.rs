@@ -198,7 +198,9 @@ impl LaneEngine {
         }
         self.cancel_route_job();
         if let Some(controller) = &self.movement_controller {
-            controller.clear_route();
+            // Reliable near blockage invalidates only this reusable route;
+            // no whole-tile blacklist or persistent geometry mutation.
+            controller.invalidate_matching_route(player, movement.route_target());
         }
         self.local_vision.clear();
         movement.reset_route_progress();
@@ -243,26 +245,36 @@ impl LaneEngine {
         player: WorldPosition,
         locomotion: LocomotionMode,
     ) -> bool {
-        if !self.vision_repair_eligible(movement)
-            || self
-                .navigation_vision_context(movement, player, locomotion)
-                .is_none()
+        // The caller already has a hard local-geometry rejection. Stop
+        // previously owned ground motion even when the advisory scan cannot
+        // confirm it (e.g. stale vision or the prior repair budget is spent).
+        // This is a stop request, not proof that motion has stopped.
+        if locomotion != LocomotionMode::Ground
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || movement.runtime.epoch != self.state.movement_epoch
+            || self.world_transfer_held
+            || self.transport_passenger_hold(Some(movement))
         {
             return false;
         }
         let now = Instant::now();
         let first_block = movement.vision_blocked_since.is_none();
         let first = *movement.vision_blocked_since.get_or_insert(now);
-        if now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET {
-            return false;
-        }
-        // The rejected step may follow an ongoing forward movement. Stop that
-        // owned motion once before waiting for a second view; never send a new
-        // step during the bounded confirmation pause.
         if first_block && (movement.awaiting_progress || self.state.authoritative.position.moving) {
             self.stop_owned_movement(movement, "local_vision_blocked_step")
                 .await;
             movement.awaiting_progress = false;
+        }
+        // Advisory evidence still needs the existing scope and freshness
+        // checks; stopping the rejected step does not authorize a repair.
+        if !self.vision_repair_eligible(movement)
+            || self
+                .navigation_vision_context(movement, player, locomotion)
+                .is_none()
+            || now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET
+        {
+            return false;
         }
         movement.last_step = Some(now);
         self.waiting("local step blocked; waiting briefly for fresh vision confirmation".into());
@@ -589,6 +601,60 @@ mod tests {
             proxy.try_recv().is_err(),
             "waiting for the second scan must not spam stop or issue movement"
         );
+    }
+
+    #[tokio::test]
+    async fn hard_block_stops_owned_motion_even_when_advisory_vision_is_unavailable() {
+        for repair_attempted in [false, true] {
+            let (mut engine, mut proxy, player, _, _) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            movement.awaiting_progress = true;
+            engine.state.authoritative.position.moving = true;
+            if repair_attempted {
+                movement.vision_repair_attempted = true;
+            } else {
+                engine.observed_vision_pose = None;
+            }
+            assert!(
+                !engine
+                    .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                    .await
+            );
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::StopMovement));
+            assert!(!movement.awaiting_progress);
+            assert!(
+                !engine
+                    .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                    .await
+            );
+            assert!(proxy.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_block_never_stops_motion_without_current_control_authority() {
+        for fence in ["manual", "epoch", "transfer"] {
+            let (mut engine, mut proxy, player, _, _) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            movement.awaiting_progress = true;
+            engine.state.authoritative.position.moving = true;
+            match fence {
+                "manual" => engine
+                    .state
+                    .pause
+                    .insert(wow_domain::PauseReasons::PLAYER_CONTROL),
+                "epoch" => engine.state.movement_epoch = engine.state.movement_epoch.next(),
+                "transfer" => engine.world_transfer_held = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                !engine
+                    .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
+                    .await
+            );
+            assert!(proxy.try_recv().is_err());
+        }
     }
 
     #[test]

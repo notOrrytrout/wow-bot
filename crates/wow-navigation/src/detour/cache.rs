@@ -178,7 +178,16 @@ impl NavigationData {
                 let probe = DetourPoint::from_wow(point[0], point[1], point[2]);
                 match (tile, probe) {
                     (Some(tile), Ok(probe)) => {
-                        let nearest = tile.nearest_polygon(probe, 0.05, 10.0, false);
+                        // Exact-step probes use the same indexed candidate set
+                        // as advisory surface sensing but a floor-match bound,
+                        // not the wider diagnostic scan window.
+                        let nearest = tile.nearest_polygon_in(
+                            probe,
+                            0.05,
+                            crate::vmap::FLOOR_MATCH_YARDS,
+                            false,
+                            tile.nearby(*point),
+                        );
                         LocalSurfaceSample {
                             available: true,
                             height: nearest.as_ref().map(|nearest| nearest.point.to_wow().2),

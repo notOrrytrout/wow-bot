@@ -16,8 +16,14 @@ A cell reports clear ground, verified missing local ground, unsafe vertical
 difference, unknown geometry, or occlusion. Missing tiles, uncertain stacked
 floors and unavailable evidence do not count as verified obstacles. The
 existing short movement-segment and ground-contact checks remain authoritative.
-The vision fan does not establish collision for dynamic objects or the position
-of a moving transport deck. The first ten yards retain their local action
+The vision fan does not establish independent obstacle collision (including
+static fences and props), collision for dynamic objects, or the position of a
+moving transport deck. Executed ground steps require MMAP evidence and use
+bounded denser indexed ground-support sampling, including preserved height
+discontinuity checks. Terrain elevation alone is not a clearance test.
+VMAP support here is floor-height evidence, not general collision geometry.
+The geometry diagnostic labels this coverage `sampled_navmesh_support_only`.
+A supported sample does not prove that every part of a segment is clear. The first ten yards retain their local action
 semantics; farther cells provide a preview and can only break ties among
 already supported near openings. Wider coverage does not make clear samples
 permission to move, and distant geometry may still be occluded or unavailable.
@@ -29,7 +35,11 @@ distinct fresh, verified near-center blockages and a real blocked movement
 step or observed progress stall. A progressing route or running planning job
 is never interrupted by the advisory sensor. A confirmed side opening is a
 candidate waypoint only: the existing grounded route planner must validate
-both legs to the original destination. All normal route installation, risk,
+both legs to the original destination. When fresh near blockage qualifies for
+repair, the worker invalidates only the matching installed reusable corridor
+before replanning. It does not alter extracted data or permanently blacklist
+the whole map tile. The blockage evidence remains subject to the same
+freshness, route and ownership fences. All normal route installation, risk,
 step, ownership and time-budget checks remain in force. Missing or invalid
 openings fall back to ordinary checked planning rather than direct movement.
 There is a three-second repair cooldown across route replacements.

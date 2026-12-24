@@ -2,7 +2,7 @@ use crate::{
     NavigationError, TerrainSampler,
     detour::{
         LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, NavigationData, RouteSurface,
-        SurfaceProbe, local_vision_points, nearby_route_height,
+        SurfaceProbe, local_segment_points, local_vision_points, nearby_route_height,
     },
 };
 use std::{
@@ -208,7 +208,7 @@ fn exact_route_reversal(a: Vec3, b: Vec3, c: Vec3) -> bool {
 struct GeometryEvidence {
     recorded_at: Instant,
     map: u32,
-    probes: Option<[[f32; 3]; 3]>,
+    probes: Option<Vec<[f32; 3]>>,
     sample: Option<LocalGeometrySample>,
     assessment: Option<LocalRouteAssessment>,
     ground_contact_failure: Option<GroundContactFailure>,
@@ -226,6 +226,7 @@ struct GroundContactFailure {
 #[derive(Clone)]
 pub struct MovementController {
     terrain: TerrainSampler,
+    vmaps_dir: std::path::PathBuf,
     floors: Arc<Mutex<crate::vmap::FloorCache>>,
     maximum_step: f32,
     navigation: Option<Arc<NavigationData>>,
@@ -249,9 +250,29 @@ impl MovementController {
         Ok(Self::with_navigation(terrain, Some(Arc::new(navigation))))
     }
 
+    /// Explicit runtime asset roots for configured worker launches.
+    pub fn new_with_mmaps_and_vmaps(
+        terrain: TerrainSampler,
+        mmaps_dir: impl AsRef<Path>,
+        vmaps_dir: impl AsRef<Path>,
+    ) -> Result<Self, NavigationError> {
+        if !vmaps_dir.as_ref().is_dir() {
+            return Err(NavigationError::MissingNavigationData);
+        }
+        let mut controller = Self::new_with_mmaps(terrain, mmaps_dir)?;
+        controller.vmaps_dir = vmaps_dir.as_ref().to_path_buf();
+        Ok(controller)
+    }
+
     fn with_navigation(terrain: TerrainSampler, navigation: Option<Arc<NavigationData>>) -> Self {
+        let vmaps_dir = terrain
+            .maps_dir()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("vmaps");
         Self {
             terrain,
+            vmaps_dir,
             floors: Default::default(),
             maximum_step: 1.5,
             navigation,
@@ -308,6 +329,7 @@ impl MovementController {
         };
         Some(serde_json::json!({
             "map":evidence.map, "probes":evidence.probes, "samples":samples,
+            "coverage":"sampled_navmesh_support_only",
             "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
             "ground_contact_failure":evidence.ground_contact_failure,
         }))
@@ -805,17 +827,10 @@ impl MovementController {
         current: WorldPosition,
         step: MovementStep,
     ) -> Result<(), NavigationError> {
-        let middle = Vec3::new(
-            (current.point.x + step.next.x) * 0.5,
-            (current.point.y + step.next.y) * 0.5,
-            (current.point.z + step.next.z) * 0.5,
-        );
-        let probes = [
-            [current.point.x, current.point.y, current.point.z],
-            [middle.x, middle.y, middle.z],
-            [step.next.x, step.next.y, step.next.z],
-        ];
-        let sample = navigation.local_geometry_sample(current.map, &probes);
+        let probes = local_segment_points(current.point, step.next);
+        let sample = probes
+            .as_ref()
+            .and_then(|probes| navigation.local_geometry_sample(current.map, probes));
         let assessment = sample.as_ref().map(|s| {
             s.assess(
                 Instant::now(),
@@ -826,7 +841,7 @@ impl MovementController {
         *lock_recover(&self.geometry) = Some(GeometryEvidence {
             recorded_at: Instant::now(),
             map: current.map,
-            probes: Some(probes),
+            probes,
             sample,
             assessment,
             ground_contact_failure: None,
@@ -951,8 +966,7 @@ impl MovementController {
     }
 
     fn contact_height(&self, current: WorldPosition, probe: Vec3) -> f32 {
-        if let Some(floor) =
-            lock_recover(&self.floors).height(self.terrain.maps_dir(), current.map, probe)
+        if let Some(floor) = lock_recover(&self.floors).height(&self.vmaps_dir, current.map, probe)
         {
             return floor;
         }
@@ -1297,6 +1311,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_vmaps_root_is_distinct_from_standalone_default() {
+        let root = std::env::temp_dir().join(format!(
+            "wow-nav-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let terrain_root = root.join("terrain");
+        let mesh_root = root.join("mesh");
+        let floor_root = root.join("collision");
+        for directory in [&terrain_root, &mesh_root, &floor_root] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let terrain = TerrainSampler::new(&terrain_root).unwrap();
+        let explicit =
+            MovementController::new_with_mmaps_and_vmaps(terrain.clone(), &mesh_root, &floor_root)
+                .unwrap();
+        assert_eq!(explicit.vmaps_dir, floor_root);
+        let legacy = MovementController::new_with_mmaps(terrain.clone(), &mesh_root).unwrap();
+        assert_eq!(legacy.vmaps_dir, root.join("vmaps"));
+        assert!(matches!(
+            MovementController::new_with_mmaps_and_vmaps(terrain, &mesh_root, root.join("missing")),
+            Err(NavigationError::MissingNavigationData)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn route_integrity_rejects_loops_and_exact_retracing_but_keeps_real_detours() {
         let a = Vec3::new(0., 0., 0.);
         let b = Vec3::new(4., 0., 0.);
@@ -1440,7 +1484,7 @@ mod tests {
         *lock_recover(&controller.geometry) = Some(GeometryEvidence {
             recorded_at: Instant::now() - Duration::from_secs(1),
             map: 1,
-            probes: Some([[0.0; 3]; 3]),
+            probes: Some(vec![[0.0; 3]; 3]),
             sample: None,
             assessment: None,
             ground_contact_failure: None,
