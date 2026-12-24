@@ -24,6 +24,18 @@ unchanged observation and command interface. Use the
   interval, without treating repeated identical evidence as fresh. If nothing
   viable remains, the ordinary fallback giver scan runs no more often than
   every ten seconds and records a waiting reason between queries.
+- After three terminal grounded path failures and the existing bounded route
+  recovery checks, quest search, direct turn-in and giver discovery defer the
+  failed destination. The shared waypoint history keeps the failure reason and
+  region across new work IDs and survival interruptions. An unchanged failure
+  can be checked again after 3, 6, 12 and at most 15 minutes. Ordinary failures
+  retain their shorter delays. Different source hints and validated alternate
+  approaches remain eligible; so does a live giver in the verified interaction
+  range. Server-confirmed quest progress or a changed relevant inventory count
+  clears the corresponding search evidence. A new mission or session resets
+  the history. A retry deadline permits a new checked route, not unvalidated
+  motion. This policy does not confirm quest progress or override survival,
+  maintenance, group or manual control.
 - Local movement predictions support operational navigation and revalidation,
   but cannot establish authoritative quest-facing confirmation, quest credit,
   inventory gains, or reward. Retained quest-facing work keeps the bounded

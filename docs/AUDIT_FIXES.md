@@ -48,9 +48,11 @@ claim.
   reuse shared terminal failures, deadlines and matching-corridor invalidation.
   [Local vision](LOCAL_NAVIGATION_VISION.md) can invalidate the affected
   reusable corridor from fresh blockage evidence, not permanently blacklist
-  extracted tiles. Denser bounded MMAP ground support is not independent
-  fence/prop collision authority; VMAP is floor-only. Ground steps cannot
-  fall back to elevation-only movement.
+  extracted tiles. At this stage, denser bounded MMAP ground support did not
+  establish fence or prop clearance, and VMAP supplied only floor evidence.
+  Ground steps cannot fall back to elevation-only movement. A subsequent
+  change adds a separate bounded static-clearance query; see
+  [local navigation vision](LOCAL_NAVIGATION_VISION.md) for its current limits.
 - [Quest and maintenance](QUEST_AUTONOMY.md#recovery-policy) distinguish
   unavailable capacity/funds/durability from genuine observations, recover
   from stale negative dialogs, defer failed solo vendor locations, release
@@ -131,9 +133,11 @@ inherited definitions/rules retain their declared source provenance; do not
 assume regeneration preserves manually edited generated rule records.
 The generator and relation fixtures use synthetic inputs, not live data.
 
-Remaining follow-up includes independent obstacle collision coverage and
-exploration objective support. These repairs do not establish that the
-reported fence crossing or any prior live stall is fully resolved.
+At this stage, independent obstacle collision coverage and exploration
+objective support remained open. Later static-clearance and geometry-recovery
+checks cover supported local assets, not all dynamic or missing geometry.
+These offline repairs do not establish that the reported fence crossing or
+any prior live stall is fully resolved.
 
 ## Boundary
 
