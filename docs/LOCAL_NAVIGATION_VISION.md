@@ -19,20 +19,30 @@ A cell reports clear ground, verified missing local ground, unsafe vertical
 difference, unknown geometry, or occlusion. Missing tiles, uncertain stacked
 floors and unavailable evidence do not count as verified obstacles. The
 existing short movement-segment and ground-contact checks remain authoritative.
-The vision fan does not establish independent obstacle collision (including
-static fences and props), collision for dynamic objects, or the position of a
-moving transport deck. Executed ground steps require MMAP evidence and use
-bounded denser indexed ground-support sampling, including preserved height
-discontinuity checks. The exact sample budget supports a maximum 7.5-yard
+Near-field cells also carry separate static VMAP body-clearance observations.
+The controller uses the same bounded swept-body query for vision and executed
+steps. It checks actual M2/WMO triangles, including tilted placements, with
+the loaded MMAP agent radius, height and grade. It does not establish collision
+for dynamic objects or the position of a moving transport deck. Executed
+routed ground steps require MMAP support, bounded denser indexed probes,
+legal grade and verified static clearance (or continuously separating
+contact). Shortened steps sample contact at the final XY. The exact sample budget supports a maximum 7.5-yard
 three-dimensional segment at quarter-yard spacing, including its midpoint.
 Terrain elevation alone is not a clearance test. A rejected ground step due
 to blocked, unavailable, unknown, stale or discontinuous geometry requests
 cessation of previously owned motion once per contiguous rejection sequence.
 Only a verified blocked step can wait for advisory vision confirmation; the
 stop request does not prove that the server stopped movement.
-VMAP support here is floor-height evidence, not general collision geometry.
-The geometry diagnostic labels this coverage `sampled_navmesh_support_only`.
-A supported sample does not prove that every part of a segment is clear. The first ten yards retain their local action
+Ground-support diagnostics retain `sampled_navmesh_support_only` coverage.
+The independent `static_clearance` result is clear, separating, blocked or
+unknown; `static_blocker` identifies a verified intersecting model. A missing,
+malformed, stale or unsupported VMAP asset that intersects the swept bounds
+is unknown. An unrelated missing model does not invalidate a local query.
+Large models retain their parsed VMAP groups and derived triangle bounds;
+the local query examines only intersecting groups, not the entire model.
+Non-tiled global VMAP geometry is not supported by this query. A sampled
+support surface alone does not prove physical clearance, and the body shape
+uses the baked MMAP agent, not a server-confirmed character collision shape. The first ten yards retain their local action
 semantics; farther cells provide a preview and can only break ties among
 already supported near openings. Wider coverage does not make clear samples
 permission to move, and distant geometry may still be occluded or unavailable.
@@ -45,8 +55,8 @@ nine yards along the path prefix, using existing nearby fan cells. This is
 an advisory comparison, not exact segment validation. Samples outside the
 near fan, repeated cells, uncertain geometry and incompatible floors report
 unknown support. A candidate can rank ahead of another only with equally
-long comparable prefixes, more supported samples and no increase in either
-blocked or unsafe-elevation samples. Ties retain the original candidate.
+long comparable prefixes, at least as much ground support, improved support
+or static evidence, and no increase in blocked or unsafe-elevation samples. Ties retain the original candidate.
 Side openings rank by near-field support first and distant preview only as a
 tie-break. At most four existing side openings can be ranked. The planner
 must still validate the complete candidate route. Normal admission evaluates

@@ -386,6 +386,7 @@ impl LaneEngine {
         Some(serde_json::json!({
             "map":frame.origin.map,"origin":frame.origin,"facing":frame.facing,
             "age_ms":frame.sampled_at.elapsed().as_millis(),"cells":frame.cells,
+            "static_clearance":frame.static_clearance,
             "origin_provenance":provenance,
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
@@ -488,6 +489,8 @@ mod tests {
             sampled_at,
             cells,
             ground_heights,
+            static_clearance: [[wow_navigation::vmap::StaticClearance::Unknown; VISION_COLUMNS];
+                VISION_ROWS],
             center_clearance_yards: 0.,
             left_clearance_yards: VISION_RANGE_YARDS,
             right_clearance_yards: VISION_RANGE_YARDS,

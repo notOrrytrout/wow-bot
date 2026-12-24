@@ -1,9 +1,9 @@
 use wow_domain::{Vec3, WorldPosition};
-use wow_navigation::{LocomotionMode, MovementController, TerrainSampler};
+use wow_navigation::{LocomotionMode, MovementController, NavigationError, TerrainSampler};
 
 #[test]
 #[ignore = "requires WOW_TEST_DATA with local maps and mmaps"]
-fn sampled_portal_route_smooths_recorded_zigzags_without_changing_arrival() {
+fn sampled_portal_route_preserves_shape_but_rejects_verified_fence() {
     let data = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
     let controller = MovementController::new_with_mmaps(
         TerrainSampler::new(data.join("maps")).unwrap(),
@@ -51,22 +51,38 @@ fn sampled_portal_route_smooths_recorded_zigzags_without_changing_arrival() {
     let controller = controller.with_maximum_step(0.7);
     let mut current = start;
     for _ in 0..500 {
-        let Some(step) = controller
-            .next_step(current, destination, 0.5, LocomotionMode::Ground)
-            .expect("normal movement collision, surface and step checks still pass")
-        else {
-            assert!(current.point.distance(destination) <= 0.5);
-            return;
-        };
-        assert!(current.point.distance(step.next) <= 0.701);
-        current.point = step.next;
+        match controller.next_step(current, destination, 0.5, LocomotionMode::Ground) {
+            Ok(Some(step)) => {
+                assert!(current.point.distance(step.next) <= 0.701);
+                current.point = step.next;
+            }
+            Err(NavigationError::LocalGeometryBlocked) => {
+                // The original support-only replay crossed a verified M2
+                // fence body margin. Keep route-shape assertions above, but
+                // never require execution to reach the target through it.
+                let evidence = controller.geometry_snapshot().unwrap();
+                assert_eq!(evidence["static_clearance"], "blocked");
+                assert_eq!(evidence["static_blocker"], "Dunmoroghstonefence01.m2.vmo");
+                assert!(
+                    current
+                        .point
+                        .distance(Vec3::new(-5585.736, -476.403, 397.689))
+                        < 0.05
+                );
+                return;
+            }
+            other => panic!(
+                "expected supported prefix then static fence rejection: {other:?}; geometry {:?}",
+                controller.geometry_snapshot()
+            ),
+        }
     }
-    panic!("smoothed route did not reach its original destination");
+    panic!("the known fence crossing must not be authorized");
 }
 
 #[test]
 #[ignore = "requires WOW_TEST_DATA with local maps and mmaps"]
-fn jarven_approach_removes_upper_floor_hairpins_without_cutting_the_stairs() {
+fn jarven_route_preserves_stairs_and_rejects_verified_railing() {
     let data = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
     let controller = MovementController::new_with_mmaps(
         TerrainSampler::new(data.join("maps")).unwrap(),
@@ -105,38 +121,56 @@ fn jarven_approach_removes_upper_floor_hairpins_without_cutting_the_stairs() {
     let mut player = start;
     let mut previous = None;
     let mut peak_upper_turn = 0.0_f32;
-    let mut saw_stairs = false;
+    let mut crossed_low_stair = false;
     let heading = |a: Vec3, b: Vec3| (b.y - a.y).atan2(b.x - a.x).to_degrees();
     for step_number in 0..160 {
-        let Some(step) = controller
-            .next_step_with_3d_arrival(player, destination, 2.0, LocomotionMode::Ground, true)
-            .expect("normal movement geometry and floor checks still pass")
-        else {
-            assert!(player.point.distance(destination) <= 2.0);
-            assert!(saw_stairs);
-            // Original replay took 80 steps and reversed twice at 155°/168°.
-            assert!(step_number < 75);
-            assert!(
-                peak_upper_turn < 100.,
-                "upper floor turned {peak_upper_turn}°"
-            );
-            return;
+        let step = match controller.next_step_with_3d_arrival(
+            player,
+            destination,
+            2.0,
+            LocomotionMode::Ground,
+            true,
+        ) {
+            Ok(Some(step)) => step,
+            Err(NavigationError::LocalGeometryBlocked) => {
+                let evidence = controller.geometry_snapshot().unwrap();
+                assert_eq!(evidence["static_clearance"], "blocked");
+                assert_eq!(evidence["static_blocker"], "Snow_Inn.wmo.vmo");
+                assert!(
+                    player
+                        .point
+                        .distance(Vec3::new(-5605.463, -546.58, 399.099))
+                        < 0.05
+                );
+                // The preceding real stair tread must still be traversable.
+                assert!(crossed_low_stair);
+                assert!(step_number < 75);
+                assert!(
+                    peak_upper_turn < 100.,
+                    "upper floor turned {peak_upper_turn}°"
+                );
+                return;
+            }
+            other => panic!(
+                "expected valid stair prefix then static railing rejection: {other:?}; geometry {:?}",
+                controller.geometry_snapshot()
+            ),
         };
         assert!(player.point.distance(step.next) <= 0.701);
         if player.point.y > -538.0
             && player.point.z > 398.5
             && let Some(prev) = previous
         {
-            let turn = (heading(player.point, step.next) - heading(prev, player.point) + 180.0)
+            let turn = (heading(player.point, step.next) - heading(prev, player.point) + 180.)
                 .rem_euclid(360.)
-                - 180.0;
+                - 180.;
             peak_upper_turn = peak_upper_turn.max(turn.abs());
         }
-        if step.next.y < -548.5 && step.next.z > 398.5 {
-            saw_stairs = true;
+        if step.next.distance(Vec3::new(-5597.389, -533.944, 399.096)) < 0.1 {
+            crossed_low_stair = true;
         }
         previous = Some(player.point);
         player.point = step.next;
     }
-    panic!("replay did not reach the lower floor");
+    panic!("the known railing crossing must not be authorized");
 }

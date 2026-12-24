@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{cache::LocalSurfaceSample, surface::SurfaceObservation};
+use crate::vmap::StaticClearance;
 use wow_domain::{Vec3, WorldPosition};
 
 /// A bounded snapshot of navmesh evidence along a short local movement segment.
@@ -84,6 +85,7 @@ pub const VISION_PROBE_COUNT: usize = 1 + VISION_ROWS * VISION_COLUMNS;
 // Only the original ten-yard near field may affect local obstruction/drop
 // decisions. The farther cells are advisory preview and an opening tie-break.
 const NEAR_VISION_ROWS: usize = 5;
+pub(crate) const VISION_COLLISION_ROWS: usize = NEAR_VISION_ROWS;
 pub const VISION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 pub const VISION_MAX_AGE: Duration = Duration::from_secs(1);
 pub const VISION_MAX_ORIGIN_DELTA: f32 = 3.0;
@@ -115,6 +117,8 @@ pub struct RouteVisionEvidence {
     pub blocked: usize,
     pub unsafe_elevation: usize,
     pub unknown: usize,
+    pub static_clear: usize,
+    pub static_blocked: usize,
 }
 
 impl RouteVisionEvidence {
@@ -122,10 +126,10 @@ impl RouteVisionEvidence {
         self.supported + self.blocked + self.unsafe_elevation + self.unknown
     }
 
-    /// Indicates nearby negative ground-support evidence, not a confirmed
-    /// collision on the route itself. Unknown cells do not count.
+    /// Nearby adverse support or static collision evidence. It remains an
+    /// advisory sample, not an execution check on the candidate itself.
     pub fn has_adverse_support(self) -> bool {
-        self.blocked > 0 || self.unsafe_elevation > 0
+        self.blocked > 0 || self.unsafe_elevation > 0 || self.static_blocked > 0
     }
 
     /// Compare equally long observed prefixes only. Unknown evidence is not
@@ -134,9 +138,13 @@ impl RouteVisionEvidence {
     pub fn preference_over(self, baseline: Self) -> bool {
         self.sample_count() >= OPENING_ROWS
             && self.sample_count() == baseline.sample_count()
-            && self.supported > baseline.supported
+            && self.supported >= baseline.supported
+            && (self.supported > baseline.supported
+                || self.static_clear > baseline.static_clear
+                || self.static_blocked < baseline.static_blocked)
             && self.blocked <= baseline.blocked
             && self.unsafe_elevation <= baseline.unsafe_elevation
+            && self.static_blocked <= baseline.static_blocked
     }
 }
 
@@ -147,6 +155,8 @@ pub struct LocalVisionFrame {
     pub sampled_at: Instant,
     pub cells: [[VisionCell; VISION_COLUMNS]; VISION_ROWS],
     pub ground_heights: [[Option<f32>; VISION_COLUMNS]; VISION_ROWS],
+    /// Independent swept static-body evidence for near-field observations.
+    pub static_clearance: [[StaticClearance; VISION_COLUMNS]; VISION_ROWS],
     pub center_clearance_yards: f32,
     pub left_clearance_yards: f32,
     pub right_clearance_yards: f32,
@@ -159,8 +169,10 @@ impl LocalVisionFrame {
     pub fn verified_center_blocked(&self) -> bool {
         CENTER_COLUMNS.clone().any(|column| {
             self.cells[0][column] == VisionCell::Blocked
+                || self.static_clearance[0][column] == StaticClearance::Blocked
                 || (self.cells[0][column] == VisionCell::Clear
-                    && self.cells[1][column] == VisionCell::Blocked)
+                    && (self.cells[1][column] == VisionCell::Blocked
+                        || self.static_clearance[1][column] == StaticClearance::Blocked))
         })
     }
 
@@ -186,6 +198,7 @@ impl LocalVisionFrame {
         let same_floor_through_opening = |column: usize| {
             (0..OPENING_ROWS).all(|row| {
                 self.cells[row][column] == VisionCell::Clear
+                    && self.static_clearance[row][column] != StaticClearance::Blocked
                     && self.ground_heights[row][column].is_some_and(|height| {
                         height.is_finite()
                             && (height - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE
@@ -276,6 +289,16 @@ impl LocalVisionFrame {
                     let already_seen = std::mem::replace(&mut visited[row][column], true);
                     (!already_seen).then_some((row, column))
                 });
+                if let Some((row, column)) = cell
+                    && self.ground_heights[row][column]
+                        .is_some_and(|height| (sample.z - height).abs() <= SAME_FLOOR_TOLERANCE)
+                {
+                    match self.static_clearance[row][column] {
+                        StaticClearance::Clear => evidence.static_clear += 1,
+                        StaticClearance::Blocked => evidence.static_blocked += 1,
+                        StaticClearance::Unknown | StaticClearance::Separating => {}
+                    }
+                }
                 match cell.map(|(row, column)| {
                     (self.cells[row][column], self.ground_heights[row][column])
                 }) {
@@ -434,6 +457,7 @@ impl LocalVisionFrame {
                 .fold(0., f32::max),
             cells,
             ground_heights,
+            static_clearance: [[StaticClearance::Unknown; VISION_COLUMNS]; VISION_ROWS],
             drop_ahead,
         })
     }

@@ -76,6 +76,7 @@ struct GeometryTile {
     path: PathBuf,
     geometry: Arc<super::surface::IndexedTile>,
     identity: AssetIdentity,
+    walkable_slope_angle: f32,
 }
 
 impl<'a> GeometryBatch<'a> {
@@ -106,6 +107,7 @@ impl<'a> GeometryBatch<'a> {
                     path,
                     geometry,
                     identity: tile.identity,
+                    walkable_slope_angle: tile.raw.walkable_slope_angle,
                 })
             })
             .as_ref()
@@ -211,6 +213,38 @@ impl LocalSurfaceSample {
 }
 
 impl NavigationData {
+    /// Agent shape and grade must come from the same checked MMAP assets
+    /// that supply the ground probes. At a seam use the conservative limits
+    /// across every sampled tile.
+    pub(crate) fn ground_agent(
+        &self,
+        map_id: u32,
+        points: &[[f32; 3]],
+    ) -> Option<crate::vmap::GroundAgent> {
+        let mut batch = GeometryBatch::new(self, map_id);
+        let mut agent = None::<crate::vmap::GroundAgent>;
+        for point in points {
+            let tile = batch.tile_at(*point)?;
+            let header = &tile.geometry.header;
+            let next = crate::vmap::GroundAgent {
+                radius: header.walkable_radius,
+                height: header.walkable_height,
+                slope_degrees: tile.walkable_slope_angle,
+                climb: header.walkable_climb,
+            };
+            if !next.valid() {
+                return None;
+            }
+            agent = Some(agent.map_or(next, |old| crate::vmap::GroundAgent {
+                radius: old.radius.max(next.radius),
+                height: old.height.max(next.height),
+                slope_degrees: old.slope_degrees.min(next.slope_degrees),
+                climb: old.climb.min(next.climb),
+            }));
+        }
+        agent.filter(|value| batch.is_current() && value.valid())
+    }
+
     /// Sample a short, bounded segment from route-local navmesh geometry.
     /// The caller must assess freshness immediately before using the result.
     pub fn local_geometry_sample(

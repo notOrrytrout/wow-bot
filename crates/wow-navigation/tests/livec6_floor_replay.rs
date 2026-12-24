@@ -62,21 +62,60 @@ fn recorded_two_ground_approaches_reject_unsafe_surface_switches() {
                 point: Vec3::new(x, y, z),
                 ..case.start
             };
-            let next = step(position, maximum)
+            let result = step(position, maximum);
+            if case.movement == 8
+                && [
+                    Vec3::new(1987.7947, 1582.1227, 81.70804),
+                    Vec3::new(1987.1433, 1582.3076, 81.80471),
+                ]
+                .iter()
+                .any(|known| known.distance(position.point) < 0.01)
+            {
+                assert_eq!(result.unwrap_err(), NavigationError::LocalGeometryBlocked);
+                let evidence = controller.geometry_snapshot().unwrap();
+                assert_eq!(evidence["static_clearance"], "blocked");
+                assert_eq!(
+                    evidence["static_blocker"],
+                    "Duskwoodabandoned_Human_Farm.wmo.vmo"
+                );
+                continue;
+            }
+            if case.movement == 9
+                && position
+                    .point
+                    .distance(Vec3::new(1986.4653, 1582.5001, 81.72935))
+                    < 0.01
+            {
+                assert_eq!(result.unwrap_err(), NavigationError::FloorDiscontinuity);
+                assert_eq!(
+                    controller.geometry_snapshot().unwrap()["assessment"],
+                    "unsafe_drop"
+                );
+                continue;
+            }
+            let next = result
                 .unwrap_or_else(|error| {
-                    panic!("movement {} prefix rejected: {error:?}", case.movement)
+                    panic!(
+                        "movement {} prefix at {position:?} rejected: {error:?}; geometry {:?}",
+                        case.movement,
+                        controller.geometry_snapshot()
+                    )
                 })
                 .expect("recorded prefix is not an arrival")
                 .next;
             assert!(next.is_finite() && next.distance(position.point) <= maximum + 0.001);
         }
         for maximum in case.rejected_limits {
+            // Re-sampling the shortened routed step finds missing ground
+            // before the old large vertical-delta test. The floor switch
+            // remains rejected at all six recorded step limits.
             assert_eq!(
                 step(case.blocked, maximum).unwrap_err(),
-                NavigationError::FloorDiscontinuity,
-                "movement {} must reject the floor switch",
-                case.movement
+                NavigationError::LocalGeometryBlocked
             );
+            let evidence = controller.geometry_snapshot().unwrap();
+            assert_eq!(evidence["assessment"], "blocked");
+            assert_eq!(evidence["static_clearance"], "unknown");
         }
     }
 }

@@ -396,6 +396,8 @@ mod tests {
             sampled_at: request.requested_at,
             cells,
             ground_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
+            static_clearance: [[wow_navigation::vmap::StaticClearance::Unknown; VISION_COLUMNS];
+                VISION_ROWS],
             center_clearance_yards: if middle == VisionCell::Clear {
                 VISION_RANGE_YARDS
             } else {

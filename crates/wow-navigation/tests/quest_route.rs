@@ -3,7 +3,7 @@ use wow_navigation::*;
 // Offline regression for the long outdoor and tunnel route to quest 287.
 #[test]
 #[ignore = "requires local WotLK maps and mmaps under WOW_TEST_DATA"]
-fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
+fn quest_route_plans_to_search_radius_but_rejects_verified_crate() {
     let dir =
         std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").expect("set WOW_TEST_DATA"));
     let t = TerrainSampler::new(dir.join("maps")).unwrap();
@@ -15,6 +15,7 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
     };
     let dest = Vec3::new(-5670.42, 687.54, 387.924);
     let plan = c.plan_route_cancellable(p, dest, &|| false).unwrap();
+    assert!(plan.points().last().unwrap().distance(dest) < 18.);
     c.install_route(plan, p.point);
     let mut cur = p;
     let mut previous = 0f32;
@@ -29,14 +30,33 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
             );
             assert!(short_steps * 100 < i, "frequent short steps on quest 287");
             assert!(reversals < 10, "repeated vertical corrections on quest 287");
-            return;
+            panic!("the recorded crate crossing must not be authorized");
         }
-        let step = c
+        let result = c
             .clone()
             .with_maximum_step(limit)
-            .next_step_with_3d_arrival(cur, dest, 18.0, LocomotionMode::Ground, true)
-            .expect("valid ground step")
-            .expect("route ended outside search radius");
+            .next_step_with_3d_arrival(cur, dest, 18.0, LocomotionMode::Ground, true);
+        let step = match result {
+            Ok(Some(step)) => step,
+            Err(NavigationError::LocalGeometryBlocked) => {
+                let evidence = c.geometry_snapshot().unwrap();
+                assert_eq!(evidence["static_clearance"], "blocked");
+                assert_eq!(evidence["static_blocker"], "Crate02.m2.vmo");
+                assert!(
+                    cur.point
+                        .distance(Vec3::new(-6219.5044, 321.47955, 383.23325))
+                        < 0.05
+                );
+                // The old long route was static-support-only. It remains
+                // plannable, but the actual crate cannot be crossed.
+                assert!(i > 20);
+                return;
+            }
+            other => panic!(
+                "invalid route prefix at {cur:?}: {other:?}; geometry {:?}",
+                c.geometry_snapshot()
+            ),
+        };
         assert!(step.next.is_finite());
         assert!(step.next.distance(cur.point) <= limit + 0.001);
         if step.next.distance(cur.point) < 0.8 * limit {
@@ -55,7 +75,7 @@ fn quest_route_crosses_tile_seams_and_reaches_search_radius() {
 /// Offline-only fixture for the actual exploration sphere, not the kill area.
 #[test]
 #[ignore = "requires local WotLK maps and mmaps under WOW_TEST_DATA"]
-fn frostmane_ground_route_reaches_verified_trigger_volume() {
+fn frostmane_ground_route_plans_to_trigger_but_rejects_verified_cave_wall() {
     let dir =
         std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").expect("set WOW_TEST_DATA"));
     let terrain = TerrainSampler::new(dir.join("maps")).unwrap();
@@ -73,23 +93,41 @@ fn frostmane_ground_route_reaches_verified_trigger_volume() {
     let route = controller
         .plan_route_cancellable(current, destination.point, &|| false)
         .expect("must have a ground route from the documented kill area to the trigger");
+    assert!(route.points().last().unwrap().distance(destination.point) <= 3.);
     controller.install_route(route, current.point);
     for _ in 0..1_000 {
         if current.point.distance(destination.point) <= 3.0 {
             assert!(wow_domain::is_inside_frostmane_hold_trigger(current));
-            return;
+            panic!("the recorded cave-wall crossing must not be authorized");
         }
-        current.point = controller
-            .next_step_with_3d_arrival(
-                current,
-                destination.point,
-                3.0,
-                LocomotionMode::Ground,
-                true,
-            )
-            .expect("navigation step must respect the ground corridor")
-            .expect("movement ended outside the verified trigger volume")
-            .next;
+        match controller.next_step_with_3d_arrival(
+            current,
+            destination.point,
+            3.0,
+            LocomotionMode::Ground,
+            true,
+        ) {
+            Ok(Some(step)) => {
+                assert!(current.point.distance(step.next) <= 1.501);
+                current.point = step.next;
+            }
+            Err(NavigationError::LocalGeometryBlocked) => {
+                let evidence = controller.geometry_snapshot().unwrap();
+                assert_eq!(evidence["static_clearance"], "blocked");
+                assert_eq!(evidence["static_blocker"], "Md_Icecave02.wmo.vmo");
+                assert!(
+                    current
+                        .point
+                        .distance(Vec3::new(-5671.266, 722.6027, 388.87793))
+                        < 0.05
+                );
+                return;
+            }
+            other => panic!(
+                "invalid trigger route prefix at {current:?}: {other:?}; geometry {:?}",
+                controller.geometry_snapshot()
+            ),
+        }
     }
     panic!("offline route did not reach verified Frostmane Hold exploration volume");
 }

@@ -4,6 +4,7 @@ use crate::{
         LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, NavigationData, RouteSurface,
         SurfaceProbe, local_segment_points, local_vision_points, nearby_route_height,
     },
+    vmap::StaticClearance,
 };
 use std::{
     path::Path,
@@ -72,7 +73,7 @@ impl LocomotionMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovementStep {
     pub next: Vec3,
-    /// Route surface and contact height before distance limiting.
+    /// Route surface and contact height at the final sampled XY.
     pub ground_heights: Option<(f32, f32)>,
     pub remaining: f32,
 }
@@ -211,6 +212,8 @@ struct GeometryEvidence {
     probes: Option<Vec<[f32; 3]>>,
     sample: Option<LocalGeometrySample>,
     assessment: Option<LocalRouteAssessment>,
+    static_clearance: Option<StaticClearance>,
+    static_blocker: Option<String>,
     ground_contact_failure: Option<GroundContactFailure>,
 }
 
@@ -330,7 +333,8 @@ impl MovementController {
         Some(serde_json::json!({
             "map":evidence.map, "probes":evidence.probes, "samples":samples,
             "coverage":"sampled_navmesh_support_only",
-            "static_clearance":"unknown",
+            "static_clearance":evidence.static_clearance.unwrap_or(StaticClearance::Unknown),
+            "static_blocker":evidence.static_blocker,
             "dynamic_observations":"not_assessed",
             "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
             "ground_contact_failure":evidence.ground_contact_failure,
@@ -474,13 +478,61 @@ impl MovementController {
             })
             .collect();
         let surfaces = navigation.cached_surface_candidates(current.map, &probes);
-        LocalVisionFrame::from_observations(
+        let mut frame = LocalVisionFrame::from_observations(
             current,
             facing,
             sampled_at,
             &surfaces,
             LOCAL_VISION_MAX_DROP_YARDS,
-        )
+        )?;
+        // Use the same swept-body query as execution for nearby advisory
+        // cells. Keep ground support and static clearance distinct. Never
+        // wait for the movement clock's cache; stop admitting cells when
+        // the advisory time budget expires.
+        if let Ok(mut cache) = self.floors.try_lock() {
+            use crate::detour::{VISION_COLUMNS, VisionCell};
+            let budget = Instant::now();
+            let mut columns: Vec<_> = (0..VISION_COLUMNS).collect();
+            columns.sort_by_key(|col| (col * 2 + 1).abs_diff(VISION_COLUMNS));
+            'rows: for row in 0..crate::detour::VISION_COLLISION_ROWS {
+                for &column in &columns {
+                    if budget.elapsed() >= Duration::from_millis(25) {
+                        break 'rows;
+                    }
+                    if frame.cells[row][column] != VisionCell::Clear
+                        || (row > 0
+                            && !matches!(
+                                frame.static_clearance[row - 1][column],
+                                StaticClearance::Clear | StaticClearance::Separating
+                            ))
+                    {
+                        continue;
+                    }
+                    let Some(height) = frame.ground_heights[row][column] else {
+                        continue;
+                    };
+                    let p = points[1 + row * VISION_COLUMNS + column];
+                    let to = Vec3::new(p[0], p[1], height);
+                    let from = if row == 0 {
+                        current.point
+                    } else {
+                        let p = points[1 + (row - 1) * VISION_COLUMNS + column];
+                        let Some(height) = frame.ground_heights[row - 1][column] else {
+                            continue;
+                        };
+                        Vec3::new(p[0], p[1], height)
+                    };
+                    let Some(agent) = navigation
+                        .ground_agent(current.map, &[[from.x, from.y, from.z], [to.x, to.y, to.z]])
+                    else {
+                        continue;
+                    };
+                    frame.static_clearance[row][column] =
+                        cache.clearance(&self.vmaps_dir, current.map, from, to, agent);
+                }
+            }
+        }
+        Some(frame)
     }
 
     /// Accept an authored waypoint only when MMAP projects it onto a nearby
@@ -833,22 +885,75 @@ impl MovementController {
         let sample = probes
             .as_ref()
             .and_then(|probes| navigation.local_geometry_sample(current.map, probes));
-        let assessment = sample.as_ref().map(|s| {
+        let mut assessment = sample.as_ref().map(|s| {
             s.assess(
                 Instant::now(),
                 LOCAL_VISION_MAX_AGE,
                 LOCAL_VISION_MAX_DROP_YARDS,
             )
         });
+        let mut static_clearance = None;
+        let mut static_blocker = None;
+        if assessment == Some(LocalRouteAssessment::Clear) {
+            static_clearance = Some(StaticClearance::Unknown);
+            if let (Some(probes), Some(sample)) = (probes.as_ref(), sample.as_ref())
+                && let Some(agent) = navigation.ground_agent(current.map, probes)
+            {
+                // Floor continuity is not enough: reject a steep climb even
+                // when adjacent sampled heights are within the old delta cap.
+                let grade_ok = agent.supports_grade(current.point, step.next)
+                    && probes
+                        .windows(2)
+                        .zip(sample.points.windows(2))
+                        .all(|(points, heights)| {
+                            let (Some(from), Some(to)) = (heights[0].height, heights[1].height)
+                            else {
+                                return false;
+                            };
+                            agent.supports_grade(
+                                Vec3::new(points[0][0], points[0][1], from),
+                                Vec3::new(points[1][0], points[1][1], to),
+                            )
+                        });
+                if grade_ok {
+                    let (clearance, blocker) = lock_recover(&self.floors).clearance_evidence(
+                        &self.vmaps_dir,
+                        current.map,
+                        current.point,
+                        step.next,
+                        agent,
+                    );
+                    static_clearance = Some(clearance);
+                    static_blocker = blocker;
+                    if sample.assess(
+                        Instant::now(),
+                        LOCAL_VISION_MAX_AGE,
+                        LOCAL_VISION_MAX_DROP_YARDS,
+                    ) == LocalRouteAssessment::Stale
+                    {
+                        assessment = Some(LocalRouteAssessment::Stale);
+                    }
+                } else {
+                    assessment = Some(LocalRouteAssessment::UnsafeDrop);
+                }
+            }
+        }
         *lock_recover(&self.geometry) = Some(GeometryEvidence {
             recorded_at: Instant::now(),
             map: current.map,
             probes,
             sample,
             assessment,
+            static_clearance,
+            static_blocker,
             ground_contact_failure: None,
         });
-        Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)
+        Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)?;
+        match static_clearance.unwrap_or(StaticClearance::Unknown) {
+            StaticClearance::Clear | StaticClearance::Separating => Ok(()),
+            StaticClearance::Blocked => Err(NavigationError::LocalGeometryBlocked),
+            StaticClearance::Unknown => Err(NavigationError::LocalGeometryUnknown),
+        }
     }
 
     fn validate_assessment(
@@ -899,49 +1004,48 @@ impl MovementController {
         route_index: usize,
         step: &mut MovementStep,
     ) -> Result<(), NavigationError> {
-        let expected_z = route_segment_height(current.point, waypoint, step.next);
         let surfaces = {
             let guard = lock_recover(&self.route);
             let route = guard.as_ref().ok_or(NavigationError::RouteCursorMissing)?;
-            let current_surface = route.surfaces.get(route_index).copied().flatten();
-            let previous_surface = route_index
+            let current = route.surfaces.get(route_index).copied().flatten();
+            let previous = route_index
                 .checked_sub(1)
-                .and_then(|index| route.surfaces.get(index))
+                .and_then(|i| route.surfaces.get(i))
                 .copied()
                 .flatten();
-            [previous_surface, current_surface]
+            [previous, current]
         };
 
-        let probe = [step.next.x, step.next.y, expected_z];
-        let best = surfaces
-            .into_iter()
-            .flatten()
-            .filter_map(|surface| {
-                navigation
-                    .height_on_route_surface(surface, probe)
-                    .map(|height| (height, surface.kind))
-            })
-            .min_by(|a, b| {
-                (a.0 - expected_z)
-                    .abs()
-                    .total_cmp(&(b.0 - expected_z).abs())
+        let mut last = None;
+        // Use the same bounded grounding loop as terrain-only movement.
+        // Every shortened horizontal position gets its own route and contact
+        // height; never interpolate a Z sampled at a different position.
+        let result =
+            budgeted_ground_contact(current.point, step.next, self.maximum_step, |point| {
+                let expected_z = route_segment_height(current.point, waypoint, point);
+                let probe = [point.x, point.y, expected_z];
+                let best = surfaces
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|surface| navigation.height_on_route_surface(surface, probe))
+                    .min_by(|a, b| (a - expected_z).abs().total_cmp(&(b - expected_z).abs()));
+                let route_z = if (point.x - waypoint.x).hypot(point.y - waypoint.y) < 0.01 {
+                    waypoint.z
+                } else {
+                    best.unwrap_or(expected_z)
+                };
+                let probe = Vec3::new(point.x, point.y, route_z);
+                let contact = self.contact_height(current, probe, Some(navigation));
+                last = Some((probe, contact));
+                Ok(contact)
             });
-        // At a portal the previous polygon may still project onto its lower edge.
-        // The route already contains the validated height on the outgoing side.
-        let mut height = if (step.next.x - waypoint.x).hypot(step.next.y - waypoint.y) < 0.01 {
-            waypoint.z
-        } else {
-            best.map_or(expected_z, |(h, _)| h)
-        };
-        let probe = Vec3::new(step.next.x, step.next.y, height);
-        height = self.contact_height(current, probe);
-        if (height - current.point.z).abs() > MAX_GROUND_VERTICAL_STEP {
-            self.record_ground_contact_discontinuity(current, probe, height);
-            return Err(NavigationError::FloorDiscontinuity);
+        if let Some((probe, height)) = last {
+            if matches!(&result, Err(NavigationError::FloorDiscontinuity)) {
+                self.record_ground_contact_discontinuity(current, probe, height);
+            }
+            step.ground_heights = Some((probe.z, height));
         }
-        step.ground_heights = Some((probe.z, height));
-        step.next.z = height;
-        step.next = current.point.step_towards(step.next, self.maximum_step);
+        step.next = result?;
         Ok(())
     }
 
@@ -957,6 +1061,8 @@ impl MovementController {
             probes: None,
             sample: None,
             assessment: None,
+            static_clearance: None,
+            static_blocker: None,
             ground_contact_failure: Some(GroundContactFailure {
                 observed_z: current.point.z,
                 destination: requested,
@@ -967,7 +1073,12 @@ impl MovementController {
         });
     }
 
-    fn contact_height(&self, current: WorldPosition, probe: Vec3) -> f32 {
+    fn contact_height(
+        &self,
+        current: WorldPosition,
+        probe: Vec3,
+        navigation: Option<&NavigationData>,
+    ) -> f32 {
         if let Some(floor) = lock_recover(&self.floors).height(&self.vmaps_dir, current.map, probe)
         {
             return floor;
@@ -977,16 +1088,44 @@ impl MovementController {
         };
         // Stay on continuous terrain across polygon boundaries. A single
         // elevated raster sample must not move the player to a different floor.
-        if (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+        let refined = if (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
             && (terrain - current.point.z).abs() <= self.maximum_step
             && self
                 .terrain
                 .ground_height(current.map, current.point.x, current.point.y)
                 .is_ok_and(|z| (z - current.point.z).abs() < 0.1)
         {
-            return terrain;
+            terrain
+        } else {
+            refine_ground_height(probe.z, terrain)
+        };
+        // A small raw terrain raster correction must not turn a validated
+        // routed grade into a vertical snap. Keep the MMAP surface only in
+        // the existing half-yard refinement band; larger contradictions
+        // still fail the ordinary execution checks. VMAP floor heights never
+        // take this terrain-only fallback.
+        if (refined - probe.z).abs() <= 0.5
+            && let Some(agent) = navigation.and_then(|nav| {
+                nav.ground_agent(
+                    current.map,
+                    &[
+                        [current.point.x, current.point.y, current.point.z],
+                        [probe.x, probe.y, probe.z],
+                    ],
+                )
+            })
+            && agent.supports_grade(current.point, probe)
+            && !agent.supports_grade(
+                current.point,
+                Vec3 {
+                    z: refined,
+                    ..probe
+                },
+            )
+        {
+            return probe.z;
         }
-        refine_ground_height(probe.z, terrain)
+        refined
     }
 
     fn ground_route_waypoint(
@@ -1059,7 +1198,7 @@ impl MovementController {
                         point: current,
                         orientation: 0.,
                     };
-                    let z = self.contact_height(player, point);
+                    let z = self.contact_height(player, point, self.navigation.as_deref());
                     current.distance(Vec3 { z, ..point }) <= INTERMEDIATE_WAYPOINT_RANGE
                 })
             {
@@ -1110,7 +1249,7 @@ fn refine_ground_height(mesh: f32, terrain: f32) -> f32 {
     }
 }
 
-/// Apply the existing movement budget to a terrain-only grounded 3D step.
+/// Apply the same movement budget to a grounded 3D step using routed or terrain support.
 /// If a terrain height consumes budget vertically, shorten XY and sample
 /// that exact location again. Never interpolate an unsampled terrain height.
 fn budgeted_ground_contact(
@@ -1489,6 +1628,8 @@ mod tests {
             probes: Some(vec![[0.0; 3]; 3]),
             sample: None,
             assessment: None,
+            static_clearance: None,
+            static_blocker: None,
             ground_contact_failure: None,
         });
         let geometry = controller.geometry_snapshot().unwrap();
