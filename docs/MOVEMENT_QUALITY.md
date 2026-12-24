@@ -54,6 +54,22 @@ interaction envelope establishes an operational arrival; only genuine inbound
 pose evidence is eligible for server-confirmed movement progress. Quest
 acceptance, credit, and rewards remain separate server-derived outcomes.
 
+For supported travel purposes, three genuine terminal navigation failures
+(after existing bounded alternate/vision checks) now share the normal
+stop, release and matching-corridor invalidation path. This includes escape,
+corpse, service, search and grounded combat approaches. The next retry must
+plan from current valid evidence; the abandoned corridor is not reused.
+Purpose-specific cooldowns and corpse recovery remain distinct, and transient
+planner waits are not counted as terminal geometry failures. A route awaiting a
+missing mover pose also respects its operation deadline; releasing expired work
+does not invent a pose or permit movement. Existing passenger and server-held
+transfer waits remain fail-closed. A fresh validated server movement-state
+correction can update landing evidence at the same position; local projection
+or a stale observation cannot clear the landing hold.
+
+See [local navigation vision](LOCAL_NAVIGATION_VISION.md#route-recovery) for
+the temporary matching-corridor invalidation and sampled support limits.
+
 The offline tests use a synthetic accepted route and lane state, without
 starting a realm or a worker. Run `cargo test --offline --locked -p wow-navigation
 accepted_route_can_run_out_of_steps_before_the_owned_destination` and

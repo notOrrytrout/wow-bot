@@ -182,6 +182,7 @@ pub enum ProtocolObservation {
     InventoryFreeSlots {
         count: u16,
     },
+    InventoryFreeSlotsUnavailable,
     EquippedRangedItemUnavailable,
     EquippedRangedItem {
         item: Option<u32>,
@@ -198,6 +199,7 @@ pub enum ProtocolObservation {
     Money {
         copper: u64,
     },
+    MoneyUnavailable,
     LootOpened {
         target: EntityId,
         ownership: LootOwnership,

@@ -159,6 +159,13 @@ This read-only check uses the latest supervisor report in `state/connection-<lan
 
 The live check returns exit code 0 for a fresh player connection with a ready worker, ready listeners, and confirmed world entry. It prints the report and returns 9 if the check fails. A report older than 12 seconds or dated in the future fails the check. Exit code 6 indicates missing or invalid evidence. An older supervisor cannot publish this file. Offline mode shows retained observations with live readiness set to null. A run filter must match the latest report.
 
+- `worker_startup_ready` records the startup handshake. `worker_transport_ready`
+  requires current-generation worker availability and fresh heartbeat;
+  `engine_snapshot_fresh` separately requires bounded-age retained evidence
+  matching the run, lane and worker generation (timestamp
+  `engine_snapshot_unix_ms`). `worker_ready` needs both current signals.
+  These reports are diagnostics, not gameplay authority or proof of a
+  successful current action.
 - Check `expected_realmlist` and `listeners` against the [client settings](../RUNNING.md#connect-a-player-for-in-game-commands).
 - `process_auth_count` and `process_last_auth_unix_ms` reflect configured realm address selections across all accounts since startup. An increase without a bridge can help locate an interrupted login. These counters depend on INFO events.
 - `player_bridge` comes from player ownership. A player bridge confirms configured authentication for that lane. Without this evidence, account matching and transparent routing remain unknown.
@@ -678,10 +685,15 @@ CLI report format are versioned separately.
 Rates use the retained event span, not character uptime; percentages use the
 reported sample counts. Missing evidence or a zero denominator yields null.
 `mission_progress.latest_milestones` shows retained quest credit increases,
-quests newly ready to turn in, confirmed rewards, and giver responses, with
-age relative to the last retained event. A giver response is not a reward.
-Initial quest journal hydration and ordinary journal removal are not credit
-or reward evidence. Older captures cannot be retroactively filled in.
+quests newly ready to turn in, authoritative quest completions, and giver
+responses, with age relative to the last retained event. The historical JSON
+key `last_reward` is preserved for compatibility and now explicitly identifies
+`authoritative_quest_completion` evidence with `reward_item_receipt: unverified`.
+New records use `quest_completion_confirmed`; older `quest_reward_confirmed`
+records have the same completion-only meaning. Neither confirms that a selected
+item entered inventory. A giver response is not a reward, and initial journal
+hydration and ordinary removal are not credit or completion evidence. Older
+captures cannot be retroactively filled in.
 
 `action_lifecycle` distinguishes worker dispatch from transport evidence; a
 transport acceptance does not establish a gameplay effect. New worker startup

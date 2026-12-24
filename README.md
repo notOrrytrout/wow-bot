@@ -23,6 +23,9 @@ The project targets the Wrath of the Lich King protocol through Tentacli. It use
 
 This project is under development. See [Project details](docs/PROJECT_DETAILS.md) for the runtime design, implemented paths, and known gaps.
 See [Capability traceability](docs/TRACEABILITY.md) for implementation and verification status by baseline specification.
+The [current lifecycle and data consistency repair](docs/AUDIT_FIXES.md#current-lifecycle-and-data-consistency-repair)
+summarizes the offline-checked safety, scheduler, ownership, and service changes,
+including the remaining collision and live-verification limits.
 
 The current facing path distinguishes a successful local write from an inbound
 server heading. Ordinary combat can reuse a fenced local turn for revalidation

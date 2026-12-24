@@ -136,14 +136,12 @@ impl TransportRouteCatalog {
     }
 }
 
+type TransportRoute = Vec<(u32, AuthoredTransportLeg)>;
+
 impl ValidatedTransportRoutes {
     /// Return the shortest authored map-to-map leg sequence. Map changes are
     /// edges only when a validated authored leg connects their grounded stops.
-    pub fn route_for_maps(
-        &self,
-        from_map: u32,
-        to_map: u32,
-    ) -> Option<Vec<(u32, AuthoredTransportLeg)>> {
+    pub fn route_for_maps(&self, from_map: u32, to_map: u32) -> Option<TransportRoute> {
         use std::collections::{BTreeMap, VecDeque};
         if from_map == to_map {
             return Some(Vec::new());
@@ -174,6 +172,18 @@ impl ValidatedTransportRoutes {
         None
     }
 
+    /// Choose a validated map-to-map route using walking-distance lower bounds.
+    /// Keep the existing shortest-hop reachability bound so replanning after
+    /// arrival on each intermediate map always decreases remaining hops.
+    pub fn route_for_positions(
+        &self,
+        start: WorldPosition,
+        destination: WorldPosition,
+    ) -> Option<TransportRoute> {
+        self.position_route(start, destination, usize::MAX)
+            .map(|(legs, _)| legs)
+    }
+
     /// Estimate a short maintenance detour through at most two validated
     /// transport legs. The walking cost is a straight-line lower bound;
     /// the movement controller still validates actual ground paths.
@@ -183,18 +193,83 @@ impl ValidatedTransportRoutes {
         destination: WorldPosition,
         walking_budget: f32,
     ) -> Option<(usize, f32)> {
-        let legs = self.route_for_maps(start.map, destination.map)?;
-        if legs.len() > 2 || !walking_budget.is_finite() || walking_budget < 0. {
+        if !walking_budget.is_finite() || walking_budget < 0. {
             return None;
         }
-        let mut previous = start;
-        let mut walking = 0.;
-        for (_, leg) in &legs {
-            walking += wow_domain::distance::Yards::between(previous.point, leg.boarding.point)?.0;
-            previous = leg.exit;
-        }
-        walking += wow_domain::distance::Yards::between(previous.point, destination.point)?.0;
+        let (legs, walking) = self.position_route(start, destination, 2)?;
         (walking <= walking_budget).then_some((legs.len(), walking))
+    }
+
+    fn position_route(
+        &self,
+        start: WorldPosition,
+        destination: WorldPosition,
+        max_legs: usize,
+    ) -> Option<(TransportRoute, f32)> {
+        let distance = |from: WorldPosition, to: WorldPosition| {
+            if from.map != to.map {
+                return None;
+            }
+            Yards::between(from.point, to.point).map(|d| d.0)
+        };
+        if start.map == destination.map {
+            return Some((Vec::new(), distance(start, destination)?));
+        }
+        let shortest = self.route_for_maps(start.map, destination.map)?.len();
+        if shortest > max_legs {
+            return None;
+        }
+        // At each hop retain only the cheapest prefix ending at a particular
+        // authored exit. Future walking cost depends on that exit, not the
+        // preceding departure. This bounds state by the number of authored
+        // legs rather than enumerating combinations or guessing transfers.
+        let edges: Vec<_> = self
+            .legs
+            .iter()
+            .filter(|(_, leg)| leg.boarding.map != leg.exit.map)
+            .collect();
+        let mut previous = vec![(start, Vec::<usize>::new(), 0.0)];
+        let mut best: Option<(Vec<usize>, f32)> = None;
+        for _ in 0..shortest {
+            let mut next = Vec::new();
+            for (index, (_, leg)) in edges.iter().enumerate() {
+                let Some((_, path, walking)) = previous
+                    .iter()
+                    .filter_map(|(exit, path, prior)| {
+                        let walking = prior + distance(*exit, leg.boarding)?;
+                        walking.is_finite().then_some((exit, path, walking))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                else {
+                    continue;
+                };
+                let mut path = path.clone();
+                path.push(index);
+                if let Some(finish) = distance(leg.exit, destination) {
+                    let total = walking + finish;
+                    if total.is_finite() && best.as_ref().is_none_or(|(_, known)| total < *known) {
+                        best = Some((path, total));
+                    }
+                } else {
+                    next.push((leg.exit, path, walking));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            previous = next;
+        }
+        let (indices, walking) = best?;
+        Some((
+            indices
+                .into_iter()
+                .map(|index| {
+                    let ((entry, _, _), leg) = edges[index];
+                    (*entry, leg.clone())
+                })
+                .collect(),
+            walking,
+        ))
     }
 
     pub fn legs_for_maps(
@@ -483,5 +558,28 @@ mod tests {
             None
         );
         assert_eq!(routes.short_detour_cost(trainer, start, 30.), None);
+    }
+    #[test]
+    fn alternate_departures_and_transfers_are_ranked_by_walking_cost() {
+        let mut routes = ValidatedTransportRoutes::default();
+        add_leg(&mut routes, 1, position(1, 500.), position(2, 500.));
+        add_leg(&mut routes, 2, position(1, 4.), position(2, 10.));
+        add_leg(&mut routes, 3, position(2, 600.), position(3, 200.));
+        add_leg(&mut routes, 4, position(2, 12.), position(3, 100.));
+        let start = position(1, 0.);
+        let goal = position(3, 103.);
+        assert_eq!(routes.short_detour_cost(start, goal, 9.), Some((2, 9.)));
+        assert_eq!(routes.short_detour_cost(start, goal, 8.), None);
+        let route = routes.route_for_positions(start, goal).unwrap();
+        assert_eq!(
+            route.iter().map(|(entry, _)| *entry).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(routes.short_detour_cost(goal, start, 999.), None);
+        // A direct cross-map edge preserves monotonic hop reduction when
+        // replanning after a transfer, even if a multi-leg lower bound is smaller.
+        add_leg(&mut routes, 5, position(1, 600.), position(3, 100.));
+        assert_eq!(routes.short_detour_cost(start, goal, 9.), None);
+        assert_eq!(routes.route_for_positions(start, goal).unwrap()[0].0, 5);
     }
 }

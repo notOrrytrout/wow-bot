@@ -19,6 +19,8 @@ jobs:
           persist-credentials: false
       - name: Check all Windows targets
         run: cargo check --workspace --all-targets --locked
+      - name: Test portable supervisor and worker lifecycle
+        run: cargo test --locked -p wow-bot-supervisor -p wow-bot-worker --bins
       - name: Check Windows text decoding
         run: cargo test --locked -p wow-infra windows_settings_preserve
       - name: Check the two example files

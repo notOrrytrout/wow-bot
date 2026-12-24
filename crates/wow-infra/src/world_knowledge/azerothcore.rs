@@ -8,7 +8,7 @@ use std::{
 use wow_domain::{Vec3, distance::Yards};
 use wow_state::quests::QuestTargetKind;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum KnowledgeEntityKind {
     Creature,
@@ -24,19 +24,19 @@ pub struct QuestCatalogSource {
     pub quest_spell_inputs: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct GeneratorSource {
     pub name: String,
     pub schema_version: u32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct HashedSourceFile {
     pub name: String,
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct WorldDataSource {
     pub project: String,
     pub source_layout: String,
@@ -54,6 +54,10 @@ pub struct CatalogProvenance {
     pub quest_catalog: QuestCatalogSource,
     pub world_data: WorldDataSource,
     pub note: String,
+    /// Identity of the supplied quest catalog from which definitions and
+    /// explicitly authored rules were inherited, not fresh world SQL.
+    #[serde(default)]
+    pub inherited_quest_catalog_sha256: Option<String>,
 }
 
 impl From<KnowledgeEntityKind> for QuestTargetKind {
@@ -92,6 +96,8 @@ pub struct AzerothCoreCatalog {
     unresolved_quest_action_hints: Vec<QuestActionHintCandidate>,
     #[serde(default)]
     pub(crate) world: WorldKnowledgeData,
+    #[serde(skip)]
+    relations: OnceLock<QuestRelations>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -155,6 +161,9 @@ pub struct WorldKnowledgeData {
     #[serde(default)]
     pub format_version: u32,
     pub source: WorldDataSource,
+    /// Generated from current quest_template starting with world format 4.
+    #[serde(default)]
+    pub quest_required_items: Option<BTreeSet<u32>>,
     #[serde(default)]
     pub quest_starts: Vec<QuestStart>,
     #[serde(default)]
@@ -196,6 +205,7 @@ impl Default for WorldKnowledgeData {
                 },
                 trainer_skill_sources: BTreeMap::new(),
             },
+            quest_required_items: None,
             quest_starts: Vec::new(),
             quest_turn_ins: Vec::new(),
             quest_item_creature_sources: Vec::new(),
@@ -329,6 +339,143 @@ pub struct FishingItem {
     pub name: String,
 }
 
+/// Static hint provenance, never a statement of live world authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestRelationSource {
+    LegacyQuestCatalog,
+    GeneratedWorld,
+}
+
+type ItemSources = BTreeMap<u32, Vec<(KnowledgeEntityKind, u32)>>;
+type SpawnPoints = BTreeMap<(KnowledgeEntityKind, u32, u32), Vec<Vec3>>;
+
+#[derive(Clone, Debug, Default)]
+struct QuestRelations {
+    sources: ItemSources,
+    spawns: SpawnPoints,
+    turn_ins: BTreeMap<(u32, u32), Vec<Vec3>>,
+}
+
+impl QuestRelations {
+    fn source_points(&self, item: u32, map: u32) -> impl Iterator<Item = Vec3> + '_ {
+        self.sources
+            .get(&item)
+            .into_iter()
+            .flatten()
+            .flat_map(move |&(kind, entry)| self.spawn_points(kind, entry, map))
+    }
+
+    fn spawn_points(
+        &self,
+        kind: KnowledgeEntityKind,
+        entry: u32,
+        map: u32,
+    ) -> impl Iterator<Item = Vec3> + '_ {
+        self.spawns
+            .get(&(kind, entry, map))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    fn add_world_spawns(&mut self, kind: KnowledgeEntityKind, entries: &[EntrySpawns]) {
+        for entry in entries {
+            for spawn in &entry.spawns {
+                if let Some(point) = nearest_location(spawn, spawn.map_id) {
+                    self.spawns
+                        .entry((kind, entry.entry_id, spawn.map_id))
+                        .or_default()
+                        .push(point);
+                }
+            }
+        }
+    }
+
+    fn add_legacy_spawns(
+        &mut self,
+        kind: KnowledgeEntityKind,
+        entries: &BTreeMap<u32, Vec<[f32; 5]>>,
+    ) {
+        for (&entry, spawns) in entries {
+            for spawn in spawns {
+                if let Some(map) = legacy_map_id(spawn[0])
+                    && let Some(point) = legacy_location(spawn, map)
+                {
+                    self.spawns
+                        .entry((kind, entry, map))
+                        .or_default()
+                        .push(point);
+                }
+            }
+        }
+    }
+
+    fn from_catalog(catalog: &AzerothCoreCatalog) -> Self {
+        let mut relations = Self::default();
+        match catalog.quest_relation_source() {
+            QuestRelationSource::GeneratedWorld => {
+                let world = &catalog.world;
+                for source in &world.quest_item_creature_sources {
+                    relations.sources.entry(source.item_id).or_default().extend(
+                        source
+                            .creature_entries
+                            .iter()
+                            .map(|&entry| (KnowledgeEntityKind::Creature, entry)),
+                    );
+                }
+                for source in &world.quest_item_gameobject_sources {
+                    relations.sources.entry(source.item_id).or_default().extend(
+                        source
+                            .gameobject_entries
+                            .iter()
+                            .map(|&entry| (KnowledgeEntityKind::GameObject, entry)),
+                    );
+                }
+                relations.add_world_spawns(KnowledgeEntityKind::Creature, &world.creature_spawns);
+                relations
+                    .add_world_spawns(KnowledgeEntityKind::GameObject, &world.gameobject_spawns);
+                for giver in &world.quest_turn_ins {
+                    for spawn in &giver.spawns {
+                        if let Some(point) = nearest_location(spawn, spawn.map_id) {
+                            relations
+                                .turn_ins
+                                .entry((giver.quest_id, spawn.map_id))
+                                .or_default()
+                                .push(point);
+                        }
+                    }
+                }
+            }
+            QuestRelationSource::LegacyQuestCatalog => {
+                relations.sources = catalog.item_sources.clone();
+                relations
+                    .add_legacy_spawns(KnowledgeEntityKind::Creature, &catalog.creature_spawns);
+                relations
+                    .add_legacy_spawns(KnowledgeEntityKind::GameObject, &catalog.gameobject_spawns);
+                for (&quest, entries) in &catalog.quest_ends {
+                    for &(kind, entry) in entries {
+                        for (&(_, _, map), points) in relations
+                            .spawns
+                            .range((kind, entry, 0)..=(kind, entry, u32::MAX))
+                        {
+                            relations
+                                .turn_ins
+                                .entry((quest, map))
+                                .or_default()
+                                .extend(points);
+                        }
+                    }
+                }
+            }
+        }
+        for sources in relations.sources.values_mut() {
+            let mut seen = BTreeSet::new();
+            sources.retain(|source| seen.insert(*source));
+        }
+        relations
+    }
+}
+
 impl AzerothCoreCatalog {
     pub fn catalog_format_version(&self) -> u32 {
         self.catalog_format_version
@@ -366,27 +513,42 @@ impl AzerothCoreCatalog {
     pub fn gameobject_name(&self, entry: u32) -> Option<&str> {
         self.gameobject_names.get(&entry)?.as_deref()
     }
-    /// Catalog sources whose recorded item drops are exclusively quest requirements.
-    /// Mixed ordinary loot and known gathering nodes are not classified as quest-only.
+    pub fn quest_relation_source(&self) -> QuestRelationSource {
+        if self.world.format_version >= 3 {
+            QuestRelationSource::GeneratedWorld
+        } else {
+            QuestRelationSource::LegacyQuestCatalog
+        }
+    }
+
+    fn quest_relations(&self) -> &QuestRelations {
+        self.relations
+            .get_or_init(|| QuestRelations::from_catalog(self))
+    }
+
+    /// Sources whose recorded item drops are exclusively quest requirements.
+    /// Fresh generated data determines positive source eligibility. A stale
+    /// quest-only classification is retained only as a deny-only guard for
+    /// entries absent from the fresh item-source relation.
     pub fn quest_only_gameobject_entries(&self) -> BTreeSet<u32> {
-        let required: BTreeSet<_> = self
+        let mut required: BTreeSet<_> = self
             .quests
             .values()
             .flat_map(|quest| quest.items.iter().map(|item| item.item))
             .collect();
-        let mut quest_sources = BTreeSet::new();
-        let mut ordinary_sources = BTreeSet::new();
-        for (&item, entries) in &self.item_sources {
-            for &(kind, entry) in entries {
-                if kind != KnowledgeEntityKind::GameObject {
-                    continue;
-                }
-                if required.contains(&item) {
-                    quest_sources.insert(entry);
-                } else {
-                    ordinary_sources.insert(entry);
-                }
-            }
+        required.extend(self.world.quest_required_items.iter().flatten());
+        let sources = &self.quest_relations().sources;
+        let (mut quest_sources, mut ordinary_sources) =
+            classify_gameobject_sources(sources, &required);
+        if self.quest_relation_source() == QuestRelationSource::GeneratedWorld {
+            let (legacy_quest, legacy_ordinary) =
+                classify_gameobject_sources(&self.item_sources, &required);
+            // Absence from current data does not prove that a formerly
+            // quest-only object is an ordinary chest. Never use old entries
+            // as positive item-source candidates.
+            quest_sources.extend(legacy_quest.into_iter().filter(|entry| {
+                !legacy_ordinary.contains(entry) && !ordinary_sources.contains(entry)
+            }));
         }
         ordinary_sources.extend(self.world.gather_nodes.iter().map(|node| node.entry_id));
         quest_sources.retain(|entry| !ordinary_sources.contains(entry));
@@ -394,11 +556,12 @@ impl AzerothCoreCatalog {
     }
 
     pub fn item_source_entries(&self, item: u32) -> Vec<(QuestTargetKind, u32)> {
-        self.item_sources
+        self.quest_relations()
+            .sources
             .get(&item)
             .into_iter()
             .flatten()
-            .map(|(kind, entry)| ((*kind).into(), *entry))
+            .map(|&(kind, entry)| (kind.into(), entry))
             .collect()
     }
     pub fn quest_tool_entries(&self, quest: u32) -> Vec<u32> {
@@ -436,9 +599,11 @@ impl AzerothCoreCatalog {
         map: u32,
         from: Vec3,
     ) -> Option<Vec3> {
-        self.target_spawns(kind, entry, map, from)
-            .into_iter()
-            .next()
+        nearest_point(
+            self.quest_relations()
+                .spawn_points(knowledge_kind(kind), entry, map),
+            from,
+        )
     }
     pub fn target_spawns(
         &self,
@@ -447,44 +612,97 @@ impl AzerothCoreCatalog {
         map: u32,
         from: Vec3,
     ) -> Vec<Vec3> {
-        let spawns = match kind {
-            QuestTargetKind::Creature => self.creature_spawns.get(&entry),
-            QuestTargetKind::GameObject => self.gameobject_spawns.get(&entry),
-        };
-        ordered_spawns(spawns.into_iter().flatten(), map, from)
+        ordered_points(
+            self.quest_relations()
+                .spawn_points(knowledge_kind(kind), entry, map),
+            from,
+        )
     }
     pub fn nearest_item_source(&self, item: u32, map: u32, from: Vec3) -> Option<Vec3> {
-        self.nearest_spawn_for_entries(self.item_sources.get(&item)?.iter().copied(), map, from)
+        nearest_point(self.quest_relations().source_points(item, map), from)
     }
     pub fn item_source_spawns(&self, item: u32, map: u32, from: Vec3) -> Vec<Vec3> {
-        let points = self
-            .item_sources
-            .get(&item)
-            .into_iter()
-            .flatten()
-            .flat_map(|(kind, entry)| self.target_spawns((*kind).into(), *entry, map, from));
-        ordered_points(points, from)
+        ordered_points(self.quest_relations().source_points(item, map), from)
     }
     pub fn nearest_turn_in(&self, quest: u32, map: u32, from: Vec3) -> Option<Vec3> {
-        self.nearest_spawn_for_entries(
-            self.quest_ends
-                .get(&quest)?
+        nearest_point(
+            self.quest_relations()
+                .turn_ins
+                .get(&(quest, map))?
                 .iter()
-                .map(|(kind, entry)| (*kind, *entry)),
-            map,
+                .copied(),
             from,
         )
     }
+    /// V3 did not request locations for explicit setup tools or scripted
+    /// item-use targets outside ordinary quest objectives. Retain a legacy
+    /// advisory hint only at these explicit call sites and only when the
+    /// generated relation has no coverage for that entry on any map.
+    fn explicit_spawn_points(
+        &self,
+        kind: KnowledgeEntityKind,
+        entry: u32,
+        map: u32,
+    ) -> (impl Iterator<Item = Vec3> + '_, QuestRelationSource) {
+        let relations = self.quest_relations();
+        let legacy = self.world.format_version == 3
+            && relations
+                .spawns
+                .range((kind, entry, 0)..=(kind, entry, u32::MAX))
+                .next()
+                .is_none();
+        let source = if legacy {
+            QuestRelationSource::LegacyQuestCatalog
+        } else {
+            self.quest_relation_source()
+        };
+        let current = relations.spawn_points(kind, entry, map);
+        let fallback = legacy
+            .then(|| match kind {
+                KnowledgeEntityKind::Creature => self.creature_spawns.get(&entry),
+                KnowledgeEntityKind::GameObject => self.gameobject_spawns.get(&entry),
+            })
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(move |spawn| legacy_location(spawn, map));
+        (current.chain(fallback), source)
+    }
+
+    pub fn nearest_quest_tool_hint(
+        &self,
+        quest: u32,
+        map: u32,
+        from: Vec3,
+    ) -> Option<(Vec3, QuestRelationSource)> {
+        closest_by_distance(self.quest_tools.get(&quest)?.iter().flat_map(|tool| {
+            let (points, source) =
+                self.explicit_spawn_points(KnowledgeEntityKind::GameObject, tool.entry, map);
+            points.filter_map(move |point| {
+                Yards::between(from, point).map(|distance| (distance.0, (point, source)))
+            })
+        }))
+    }
+
     pub fn nearest_quest_tool(&self, quest: u32, map: u32, from: Vec3) -> Option<Vec3> {
-        self.nearest_spawn_for_entries(
-            self.quest_tools
-                .get(&quest)?
-                .iter()
-                .map(|tool| (KnowledgeEntityKind::GameObject, tool.entry)),
-            map,
-            from,
-        )
+        self.nearest_quest_tool_hint(quest, map, from)
+            .map(|(point, _)| point)
     }
+
+    /// Only an explicit scoped item-use rule can request this advisory
+    /// compatibility location. Generic target and item source queries never
+    /// consult stale generated-world relations.
+    pub fn scripted_item_target_spawns(
+        &self,
+        quest: u32,
+        map: u32,
+        from: Vec3,
+    ) -> Option<(Vec<Vec3>, QuestRelationSource)> {
+        let rule = self.quest_item_use_rule(quest)?;
+        let (points, source) = self.explicit_spawn_points(rule.kind, rule.entry, map);
+        Some((ordered_points(points, from), source))
+    }
+
     pub fn nearest_vendor(&self, service: VendorKind, map: u32, from: Vec3) -> Option<(u32, Vec3)> {
         self.nearest_vendor_with_services(&[service], map, from)
     }
@@ -495,7 +713,17 @@ impl AzerothCoreCatalog {
         map: u32,
         from: Vec3,
     ) -> Option<(u32, Vec3)> {
-        nearest_spawn_candidate(
+        self.nearest_vendor_with_services_if(services, map, from, |_, _| true)
+    }
+
+    pub fn nearest_vendor_with_services_if(
+        &self,
+        services: &[VendorKind],
+        map: u32,
+        from: Vec3,
+        eligible: impl Fn(u32, Vec3) -> bool,
+    ) -> Option<(u32, Vec3)> {
+        closest_by_distance(
             self.world
                 .vendor_services
                 .iter()
@@ -505,9 +733,11 @@ impl AzerothCoreCatalog {
                         .spawns
                         .iter()
                         .map(move |spawn| (vendor.entry_id, spawn))
+                })
+                .filter_map(|(entry, spawn)| {
+                    let point = nearest_location(spawn, map)?;
+                    eligible(entry, point).then_some((from.distance(point), (entry, point)))
                 }),
-            map,
-            from,
         )
     }
     pub fn vendor_offers_service(&self, entry_id: u32, service: VendorKind) -> bool {
@@ -565,17 +795,6 @@ impl AzerothCoreCatalog {
             map,
             from,
         )
-    }
-    fn nearest_spawn_for_entries(
-        &self,
-        entries: impl IntoIterator<Item = (KnowledgeEntityKind, u32)>,
-        map: u32,
-        from: Vec3,
-    ) -> Option<Vec3> {
-        closest_by_distance(entries.into_iter().filter_map(|(kind, entry)| {
-            self.nearest_spawn(kind.into(), entry, map, from)
-                .map(|point| (from.distance(point), point))
-        }))
     }
 }
 
@@ -658,34 +877,76 @@ pub(super) fn legacy_map_id(value: f32) -> Option<u32> {
         .then_some(value as u32)
 }
 
+fn knowledge_kind(kind: QuestTargetKind) -> KnowledgeEntityKind {
+    match kind {
+        QuestTargetKind::Creature => KnowledgeEntityKind::Creature,
+        QuestTargetKind::GameObject => KnowledgeEntityKind::GameObject,
+    }
+}
+
+fn classify_gameobject_sources(
+    sources: &ItemSources,
+    required: &BTreeSet<u32>,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let mut quest = BTreeSet::new();
+    let mut ordinary = BTreeSet::new();
+    for (&item, entries) in sources {
+        let target = if required.contains(&item) {
+            &mut quest
+        } else {
+            &mut ordinary
+        };
+        target.extend(entries.iter().filter_map(|&(kind, entry)| {
+            (kind == KnowledgeEntityKind::GameObject).then_some(entry)
+        }));
+    }
+    (quest, ordinary)
+}
+
+fn legacy_location(spawn: &[f32; 5], map: u32) -> Option<Vec3> {
+    if legacy_map_id(spawn[0]) != Some(map) {
+        return None;
+    }
+    let point = Vec3::new(spawn[1], spawn[2], spawn[3]);
+    point.is_finite().then_some(point)
+}
+
+#[cfg(test)]
 fn ordered_spawns<'a>(
     spawns: impl IntoIterator<Item = &'a [f32; 5]>,
     map: u32,
     from: Vec3,
 ) -> Vec<Vec3> {
-    let points = spawns.into_iter().filter_map(|spawn| {
-        if legacy_map_id(spawn[0]) != Some(map) {
-            return None;
-        }
-        let point = Vec3::new(spawn[1], spawn[2], spawn[3]);
-        point.is_finite().then_some(point)
-    });
-    ordered_points(points, from)
+    ordered_points(
+        spawns
+            .into_iter()
+            .filter_map(|spawn| legacy_location(spawn, map)),
+        from,
+    )
+}
+
+fn nearest_point(points: impl IntoIterator<Item = Vec3>, from: Vec3) -> Option<Vec3> {
+    closest_by_distance(
+        points
+            .into_iter()
+            .filter_map(|point| Yards::between(from, point).map(|distance| (distance.0, point))),
+    )
 }
 
 fn ordered_points(points: impl IntoIterator<Item = Vec3>, from: Vec3) -> Vec<Vec3> {
+    let mut seen = BTreeSet::new();
     let mut points: Vec<_> = points
         .into_iter()
-        .filter_map(|point| Yards::between(from, point).map(|distance| (distance.0, point)))
+        .filter_map(|point| {
+            let distance = Yards::between(from, point)?.0;
+            let key = [point.x, point.y, point.z]
+                .map(|axis| if axis == 0.0 { 0 } else { axis.to_bits() });
+            seen.insert(key).then_some((distance, point))
+        })
         .collect();
+    // Stable sort preserves the original source order for equal distances.
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut distinct = Vec::new();
-    for (_, point) in points {
-        if !distinct.contains(&point) {
-            distinct.push(point);
-        }
-    }
-    distinct
+    points.into_iter().map(|(_, point)| point).collect()
 }
 
 fn nearest_location(spawn: &KnowledgeSpawn, map: u32) -> Option<Vec3> {
@@ -746,6 +1007,226 @@ mod tests {
             z: 0.0,
             orientation: 0.0,
         }
+    }
+
+    fn relation_fixture(version: u32) -> AzerothCoreCatalog {
+        let valid_hash = "a".repeat(64);
+        let source = serde_json::json!({
+            "project":"fixture", "quest_spell_rule_generator":"fixture", "quest_spell_inputs":{}
+        });
+        let world_source = serde_json::json!({
+            "project":"fixture", "source_layout":"fixture", "generator":{"name":"fixture","schema_version":1},
+            "files":{}, "gather_lock_source":{"name":"fixture","sha256":valid_hash}, "trainer_skill_sources":{}
+        });
+        let position = |map, x, y| {
+            serde_json::json!({
+                "map_id":map,"zone_id":0,"area_id":0,"x":x,"y":y,"z":0,"orientation":0
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "catalog_format_version":1,"format_version":5,"source":source,
+            "provenance":{"project":"fixture","quest_catalog":source,"world_data":world_source,
+                "inherited_quest_catalog_sha256":valid_hash,"note":"synthetic"},
+            "quests":{
+                "1":{"title":"fixture","targets":[{"kind":"creature","entry":15,"required":1,"text":"fixture"}],"items":[{"item":10,"required":1},{"item":11,"required":1}]},
+                "2":{"title":"removed","targets":[],"items":[]}
+            },
+            "quest_ends":{"1":[["creature",1]],"2":[["creature",1]]},
+            "item_sources":{"10":[["gameobject",1]],"11":[["gameobject",3]]},
+            "creature_spawns":{"1":[[0,1,0,0,0]],"70":[[0,70,0,0,0]]},
+            "gameobject_spawns":{"1":[[0,1,0,0,0]],"2":[[0,2,0,0,0]],"3":[[0,3,0,0,0]],
+                "7":[[0,7,0,0,0]],"8":[[0,8,0,0,0]]},
+            "quest_tools":{"1":[{"entry":7}],"2":[{"entry":8}]},
+            "quest_item_use_rules":{"1":{"kind":"creature","entry":70,"objective_entry":15,"item":10,"spell":1,"count":1,"name":"fixture"}},
+            "world":{
+                "format_version":version,"source":world_source,
+                "quest_required_items":(version == 4).then_some([10,12]),
+                "quest_item_creature_sources":[{"item_id":10,"creature_entries":[2]}],
+                "quest_item_gameobject_sources":[{"item_id":10,"gameobject_entries":[2]},
+                    {"item_id":12,"gameobject_entries":[4,5]},{"item_id":99,"gameobject_entries":[5]}],
+                "creature_spawns":[{"entry_id":2,"spawns":[position(0,20,0.0)]}],
+                "gameobject_spawns":[{"entry_id":2,"spawns":[position(0,20,-0.0),position(0,5,0.0)]},
+                    {"entry_id":8,"spawns":[position(1,80,0.0)]}],
+                "quest_turn_ins":[{"quest_id":1,"giver_entry_id":9,"giver_kind":"creature","spawns":[position(0,90,0.0)]}]
+            }
+        })).unwrap()
+    }
+
+    #[test]
+    fn generated_relations_replace_old_positive_sources_spawns_and_ends() {
+        for version in [3, 4] {
+            let catalog = relation_fixture(version);
+            super::super::validation::validate_azerothcore_catalog(&catalog).unwrap();
+            let origin = Vec3::default();
+            assert_eq!(
+                catalog.quest_relation_source(),
+                QuestRelationSource::GeneratedWorld
+            );
+            assert_eq!(
+                catalog.item_source_entries(10),
+                vec![
+                    (QuestTargetKind::Creature, 2),
+                    (QuestTargetKind::GameObject, 2)
+                ]
+            );
+            assert!(catalog.item_source_entries(11).is_empty());
+            assert!(catalog.item_source_spawns(11, 0, origin).is_empty());
+            assert_eq!(
+                catalog.item_source_spawns(10, 0, origin),
+                vec![Vec3::new(5., 0., 0.), Vec3::new(20., 0., 0.)]
+            );
+            assert_eq!(
+                catalog.nearest_item_source(10, 0, origin),
+                Some(Vec3::new(5., 0., 0.))
+            );
+            assert!(
+                catalog
+                    .target_spawns(QuestTargetKind::GameObject, 1, 0, origin)
+                    .is_empty()
+            );
+            assert_eq!(
+                catalog.nearest_spawn(QuestTargetKind::GameObject, 2, 0, origin),
+                Some(Vec3::new(5., 0., 0.))
+            );
+            assert_eq!(
+                catalog.nearest_turn_in(1, 0, origin),
+                Some(Vec3::new(90., 0., 0.))
+            );
+            assert_eq!(catalog.nearest_turn_in(2, 0, origin), None);
+            // Legacy absent entries are deny-only, current mixed ordinary
+            // drops are not quest-only, and new required items are retained.
+            assert_eq!(
+                catalog.quest_only_gameobject_entries(),
+                if version == 4 {
+                    BTreeSet::from([1, 2, 3, 4])
+                } else {
+                    BTreeSet::from([1, 2, 3])
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn authored_tool_fallback_is_bounded_to_v3_missing_coverage() {
+        let origin = Vec3::default();
+        let v3 = relation_fixture(3);
+        assert_eq!(
+            v3.nearest_quest_tool(1, 0, origin),
+            Some(Vec3::new(7., 0., 0.))
+        );
+        assert_eq!(v3.nearest_quest_tool(2, 0, origin), None);
+        assert_eq!(
+            v3.nearest_quest_tool(2, 1, origin),
+            Some(Vec3::new(80., 0., 0.))
+        );
+        assert!(
+            v3.target_spawns(QuestTargetKind::GameObject, 7, 0, origin)
+                .is_empty()
+        );
+        let v4 = relation_fixture(4);
+        assert_eq!(v4.quest_tool_entries(1), vec![7]);
+        assert_eq!(v4.nearest_quest_tool(1, 0, origin), None);
+        assert_eq!(
+            v4.nearest_quest_tool(2, 1, origin),
+            Some(Vec3::new(80., 0., 0.))
+        );
+        let legacy = relation_fixture(2);
+        assert_eq!(
+            legacy.quest_relation_source(),
+            QuestRelationSource::LegacyQuestCatalog
+        );
+        assert_eq!(
+            legacy.item_source_entries(10),
+            vec![(QuestTargetKind::GameObject, 1)]
+        );
+        assert_eq!(
+            legacy.nearest_turn_in(2, 0, origin),
+            Some(Vec3::new(1., 0., 0.))
+        );
+        assert_eq!(
+            legacy.nearest_quest_tool(1, 0, origin),
+            Some(Vec3::new(7., 0., 0.))
+        );
+    }
+
+    #[test]
+    fn scripted_item_targets_keep_explicit_v3_advisory_location_only() {
+        let origin = Vec3::default();
+        let v3 = relation_fixture(3);
+        assert_eq!(
+            v3.scripted_item_target_spawns(1, 0, origin),
+            Some((
+                vec![Vec3::new(70., 0., 0.)],
+                QuestRelationSource::LegacyQuestCatalog
+            ))
+        );
+        assert!(
+            v3.target_spawns(QuestTargetKind::Creature, 70, 0, origin)
+                .is_empty()
+        );
+        assert_eq!(
+            v3.nearest_quest_tool_hint(1, 0, origin),
+            Some((
+                Vec3::new(7., 0., 0.),
+                QuestRelationSource::LegacyQuestCatalog
+            ))
+        );
+        let v4 = relation_fixture(4);
+        assert!(v4.scripted_item_target_spawns(2, 0, origin).is_none());
+        assert_eq!(
+            v4.scripted_item_target_spawns(1, 0, origin),
+            Some((Vec::new(), QuestRelationSource::GeneratedWorld))
+        );
+        let mut fresh = relation_fixture(4);
+        fresh.world.creature_spawns.push(EntrySpawns {
+            entry_id: 70,
+            spawns: vec![spawn(0, 71.)],
+        });
+        assert_eq!(
+            fresh.scripted_item_target_spawns(1, 0, origin),
+            Some((
+                vec![Vec3::new(71., 0., 0.)],
+                QuestRelationSource::GeneratedWorld
+            ))
+        );
+    }
+
+    #[test]
+    fn generated_v4_requires_matching_provenance_and_item_coverage() {
+        let mut catalog = relation_fixture(4);
+        catalog.world.quest_required_items = None;
+        assert!(super::super::validation::validate_azerothcore_catalog(&catalog).is_err());
+        let mut catalog = relation_fixture(4);
+        catalog.world.source.project = "mismatched".into();
+        assert!(super::super::validation::validate_azerothcore_catalog(&catalog).is_err());
+        let mut catalog = relation_fixture(4);
+        catalog.provenance.inherited_quest_catalog_sha256 = None;
+        assert!(super::super::validation::validate_azerothcore_catalog(&catalog).is_err());
+    }
+
+    #[test]
+    fn ordered_points_deduplicate_large_signed_zero_fixture_and_preserve_ties() {
+        let points = (0..10_000).map(|n| {
+            Vec3::new(
+                (n % 100) as f32,
+                if (n / 100) % 2 == 0 { -0.0 } else { 0.0 },
+                0.0,
+            )
+        });
+        let ordered = ordered_points(points, Vec3::default());
+        assert_eq!(ordered.len(), 100);
+        assert_eq!(ordered.last(), Some(&Vec3::new(99., 0., 0.)));
+        assert_eq!(
+            ordered_points(
+                [
+                    Vec3::new(1., 0., 0.),
+                    Vec3::new(-1., 0., 0.),
+                    Vec3::new(f32::NAN, 0., 0.)
+                ],
+                Vec3::default()
+            ),
+            [Vec3::new(1., 0., 0.), Vec3::new(-1., 0., 0.)]
+        );
     }
 
     #[test]

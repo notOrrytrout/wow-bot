@@ -26,6 +26,7 @@ struct Args {
     control: String,
     maps_dir: std::path::PathBuf,
     mmaps_dir: std::path::PathBuf,
+    vmaps_dir: Option<std::path::PathBuf>,
     transport_routes: Option<std::path::PathBuf>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
 }
@@ -40,6 +41,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut control = None;
     let mut maps_dir = None;
     let mut mmaps_dir = None;
+    let mut vmaps_dir = None;
     let mut transport_routes = None;
     let mut runtime_tuning = None;
     while let Some(arg) = it.next() {
@@ -67,6 +69,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
                     it.next().context("--mmaps-dir requires a value")?,
                 ))
             }
+            "--vmaps-dir" => {
+                vmaps_dir = Some(std::path::PathBuf::from(
+                    it.next().context("--vmaps-dir requires a value")?,
+                ))
+            }
             "--transport-routes" => {
                 transport_routes = Some(std::path::PathBuf::from(
                     it.next().context("--transport-routes requires a value")?,
@@ -81,7 +88,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: wow-bot-worker --lane <id> --generation <n> --control <host:port> --maps-dir <path> --mmaps-dir <path>"
+                    "usage: wow-bot-worker --lane <id> --generation <n> --control <host:port> --maps-dir <path> --mmaps-dir <path> [--vmaps-dir <path>]"
                 );
                 std::process::exit(0);
             }
@@ -94,6 +101,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         control: control.context("missing --control")?,
         maps_dir: maps_dir.context("missing --maps-dir")?,
         mmaps_dir: mmaps_dir.context("missing --mmaps-dir")?,
+        vmaps_dir,
         transport_routes,
         runtime_tuning: runtime_tuning.unwrap_or_default(),
     })
@@ -153,15 +161,22 @@ async fn main() -> Result<()> {
     })?;
     // Keep the existing navmesh step planner. Smaller 100 ms steps preserve
     // normal ground-run speed while giving the client frequent position updates.
-    let movement_controller =
-        wow_navigation::MovementController::new_with_mmaps(terrain, &args.mmaps_dir)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to initialize Detour/MMAP navigation at {}: {e:?}",
-                    args.mmaps_dir.display()
-                )
-            })?
-            .with_maximum_step(0.7);
+    let movement_controller = match &args.vmaps_dir {
+        Some(vmaps) => wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+            terrain,
+            &args.mmaps_dir,
+            vmaps,
+        ),
+        None => wow_navigation::MovementController::new_with_mmaps(terrain, &args.mmaps_dir),
+    }
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "failed to initialize Detour/MMAP navigation at {} (VMAP override: {:?}): {e:?}",
+            args.mmaps_dir.display(),
+            args.vmaps_dir
+        )
+    })?
+    .with_maximum_step(0.7);
     let transport_routes = if let Some(path) =
         args.transport_routes.as_ref().filter(|path| path.is_file())
     {
@@ -572,7 +587,12 @@ mod tests {
         let config = parse_args(
             common
                 .into_iter()
-                .chain(["--mmaps-dir", "/fixture/nav/mesh"])
+                .chain([
+                    "--mmaps-dir",
+                    "/fixture/nav/mesh",
+                    "--vmaps-dir",
+                    "/fixture/collision",
+                ])
                 .map(str::to_owned),
         )
         .unwrap();
@@ -581,6 +601,21 @@ mod tests {
             std::path::Path::new("/fixture/terrain/maps")
         );
         assert_eq!(config.mmaps_dir, std::path::Path::new("/fixture/nav/mesh"));
+        assert_eq!(
+            config.vmaps_dir.as_deref(),
+            Some(std::path::Path::new("/fixture/collision"))
+        );
+        assert!(
+            parse_args(
+                common
+                    .into_iter()
+                    .chain(["--mmaps-dir", "/fixture/nav/mesh"])
+                    .map(str::to_owned)
+            )
+            .unwrap()
+            .vmaps_dir
+            .is_none()
+        );
         assert!(
             parse_args(common.into_iter().map(str::to_owned))
                 .unwrap_err()
@@ -601,6 +636,7 @@ mod tests {
             control: String::new(),
             maps_dir: Default::default(),
             mmaps_dir: Default::default(),
+            vmaps_dir: None,
             transport_routes: None,
             runtime_tuning: Default::default(),
         };

@@ -87,6 +87,19 @@ of prompting. An invalid explicit `--data-root` is an error.
 
 Set `RUST_LOG=debug` or `RUST_LOG=trace` for more diagnostics.
 
+Startup no longer rewrites unchanged persistent configuration; explicit
+configuration saves use the existing private temporary-file publication path
+so an interrupted write does not truncate the previous complete file. Startup
+readiness is withdrawn on retired or stale worker transport. The connection
+report separates current transport heartbeat from fresh matching engine
+evidence; a freshly written status file alone does not establish worker
+readiness. See [connection checks](docs/WOWCTL.md#check-the-player-connection).
+
+On an orderly supervisor stop, workers have a bounded graceful-exit interval
+before forced fallback. Forced cleanup is reported as failure rather than
+as successful graceful shutdown. Keep the game server and database available
+until the worker and supervisor have finished stopping.
+
 ## Check the first session
 
 Use the same data root for the supervisor and CLI. Replace lane 1 with the numeric lane in your roster. The examples read recorded state and do not send commands.
@@ -291,9 +304,9 @@ for the current evidence fields and verification limits.
 
 ### Bot memory status
 
-The current runtime has rich authoritative and mission state in RAM while a worker is alive, plus persistent logs/configuration. A `MemoryStore` abstraction and secure `RemoteMemory` interface exist, but they are not yet connected to lane behavior. Therefore learned gameplay experience does **not** currently survive a process restart in a usable bot-memory form. Treat durable learned memory as a separate incomplete foundation feature; do not confuse action logs or static world knowledge with bot memory.
+The current runtime has rich authoritative and mission state in RAM while a worker is alive, plus persistent logs/configuration. A `MemoryStore` abstraction and secure `RemoteMemory` interface exist, but they are not yet connected to lane behavior. Therefore learned gameplay experience does **not** currently survive a process restart in a usable bot-memory form. Setting `memory.required` is rejected at configuration validation: the runtime cannot currently establish a secure persistent backend at startup. Optional memory configuration does not imply backend readiness. Treat durable learned memory as a separate incomplete foundation feature; do not confuse action logs or static world knowledge with bot memory.
 
 
 ### Multi-level ground navigation
 
-Routed ground movement treats the Detour/MMAP corridor as the vertical authority. Route points retain optional `RouteSurface` identities (map/tile/polygon), and small execution steps are re-projected onto adjacent authorized route polygons when possible. Raw `maps/` terrain remains authoritative for unrouted ground movement, but it does not overwrite a valid routed cave/bridge/interior floor. This prevents stacked geometry from being snapped onto an unrelated outdoor terrain layer.
+Routed ground movement treats the Detour/MMAP corridor as the vertical authority. Route points retain optional `RouteSurface` identities (map/tile/polygon), and small execution steps are re-projected onto adjacent authorized route polygons when possible. Raw `maps/` terrain is a height source, not permission for engine-owned ordinary ground movement without MMAP coverage, and does not overwrite a valid routed cave/bridge/interior floor. The resolved configured VMAP directory is passed to the worker; legacy standalone use without an explicit root keeps the sibling-directory fallback. VMAP provides floor-height support only. See [movement validation limits](docs/LOCAL_NAVIGATION_VISION.md). This prevents stacked geometry from being snapped onto an unrelated outdoor terrain layer.

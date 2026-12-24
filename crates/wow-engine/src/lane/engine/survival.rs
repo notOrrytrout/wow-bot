@@ -1140,11 +1140,7 @@ impl LaneEngine {
                 true
             }
             "recover" => {
-                if self.maintenance_eligible()
-                    && wow_policy::maintenance::select_player_recovery_item(snapshot).is_some()
-                {
-                    self.tick_maintenance().await;
-                }
+                self.service_protected_player_recovery(snapshot, now).await;
                 true
             }
             "hold" => true,

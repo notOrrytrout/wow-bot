@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force -Path $env:WOW_BOT_HOME | Out-Null
 .\wow-bot-supervisor.exe --help
 ```
 
-Expect `local_ipc` to be false. Keep the three programs together. A missing DLL or a failed command must be resolved before you connect. Use the matching build from the same run.
+Expect `local_ipc` to be false. The Windows x64 workflow checks all workspace targets and builds all three programs; it also runs supervisor and worker lifecycle fixtures offline. These checks do not establish live realm compatibility. Keep the three programs together. A missing DLL or a failed command must be resolved before you connect. Use the matching build from the same run.
 
 ## Configure one account
 

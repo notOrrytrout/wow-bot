@@ -18,7 +18,10 @@ unchanged observation and command interface. Use the
   against an uncertain window. Ordinary non-loot work can proceed.
 - Missing definitions yield to other quests while awaiting server data. A
   quest may be queried three times per mission/session, with 5 and 20 second
-  waits between attempts; an observed definition releases the hold. If nothing
+  waits between attempts; an observed definition releases the hold. When proven
+  full bags prevent a safe sale, the existing missing-definition and
+  item-template requests can be rechecked after a slower bounded five-minute
+  interval, without treating repeated identical evidence as fresh. If nothing
   viable remains, the ordinary fallback giver scan runs no more often than
   every ten seconds and records a waiting reason between queries.
 - Local movement predictions support operational navigation and revalidation,
@@ -29,6 +32,33 @@ unchanged observation and command interface. Use the
   operational failure streak without granting confirmed progress. The watchdog
   does not change movement policy or preempt death/survival. See
   [facing and movement provenance](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
+
+- Proven full capacity is distinct from unavailable inventory capacity,
+  money, or equipment-condition evidence. A missing observation invalidates
+  its authority; unchanged values can be reported again when genuinely
+  observed. Solo bag relief may approach an existing known seller hint,
+  but only an observed matching live vendor can authorize the interaction.
+  A missing or blocked vendor location is deferred; an alternate bounded
+  candidate may be selected. Autonomous distant bag detours do not leave
+  a group. Unsafe or unproven sales remain blocked.
+- Stale negative turn-in evidence is not permanent. Meaningfully changed
+  relevant quest, item or money evidence can retire it; a bounded re-probe
+  at the actual nearby giver requires a fresh positive response before
+  rewarding. An immediate in-range reward with a complete, validated
+  item-free offer can proceed with full bags. An empty selectable list alone
+  is not proof: guaranteed rewards and reward-spell ambiguity must also be
+  excluded. Unknown or item-bearing offers retain capacity checks. An
+  authoritative quest completion confirms the quest's terminal state; neither
+  it nor the reward choice alone proves that a selected item entered inventory.
+- A removed or respawned corpse retires its own bag-pressure sentinel, not
+  an independent authoritative zero-slot observation. Delayed-only corpse
+  retries yield to other eligible work; open owned loot keeps normal priority.
+  The shared unconfirmed-arrival cooldown is checked before selecting a corpse,
+  opportunistic loot object, quest-giver or optional combat/vendor opportunity.
+  Deferred candidates remain eligible after their original deadline; the final
+  action validator still owns the same check.
+  Repeat-death grinding also requires the current character and appropriate
+  quest/combat permissions; otherwise eligible quest work may resume.
 
 ## Server status before starter hints
 

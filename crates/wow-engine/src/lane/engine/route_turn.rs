@@ -32,6 +32,7 @@ impl PendingMovement {
             | MovementPurpose::RepairVendor
             | MovementPurpose::RepairFundingVendor
             | MovementPurpose::GearVendor(_)
+            | MovementPurpose::BagVendor(_)
             | MovementPurpose::ClassTrainer
             | MovementPurpose::ClassTrainingVendor
             | MovementPurpose::ProfessionTrainer

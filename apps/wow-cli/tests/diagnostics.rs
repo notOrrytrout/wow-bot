@@ -1910,7 +1910,8 @@ fn diagnosis_reports_only_retained_authoritative_milestone_ages() {
         json!({
             "last_credit_increase":{"quest":380,"unix_ms":2000,"age_at_window_end_ms":6000},
             "last_became_complete":{"quest":380,"unix_ms":3000,"age_at_window_end_ms":5000},
-            "last_reward":{"quest":380,"unix_ms":5000,"age_at_window_end_ms":3000},
+            "last_reward":{"quest":380,"unix_ms":5000,"age_at_window_end_ms":3000,
+                "evidence_kind":"authoritative_quest_completion","reward_item_receipt":"unverified"},
             "last_giver_response":{"quest":null,"unix_ms":1000,"age_at_window_end_ms":7000},
         })
     );

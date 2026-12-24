@@ -16,6 +16,15 @@ pub(crate) fn quest_id(row: &Value) -> Option<u64> {
         .filter(|id| *id > 0 && u32::try_from(*id).is_ok())
 }
 
+// Older retained rows used a reward label for a quest-completion observation.
+// Neither event provides proof of an item grant.
+pub(crate) fn is_quest_completion(event: Option<&str>) -> bool {
+    matches!(
+        event,
+        Some("quest_completion_confirmed" | "quest_reward_confirmed")
+    )
+}
+
 fn matches(row: &Value, kind: &str) -> bool {
     if row["stream"] != "transitions" {
         return false;
@@ -41,7 +50,7 @@ fn matches(row: &Value, kind: &str) -> bool {
         "last_became_complete" => {
             event == Some("quest_progress_confirmed") && row["became_complete"] == true
         }
-        "last_reward" => event == Some("quest_reward_confirmed"),
+        "last_reward" => is_quest_completion(event),
         "last_acceptance" => event == Some("quest_acceptance_confirmed"),
         "last_same_giver_after_reward_acceptance" => {
             event == Some("quest_acceptance_confirmed") && row["same_giver_after_reward"] == true
@@ -65,10 +74,16 @@ fn summarize(rows: &[Value], end_ms: Option<u64>, counts: bool, acceptance_cover
                 })
                 .max_by_key(|(at, row)| (*at, row["sequence"].as_u64()));
             let latest = last.map(|(at, row)| {
-                json!({
+                let mut evidence = json!({
                     "quest":quest_id(row), "unix_ms":at,
                     "age_at_window_end_ms":end_ms.and_then(|end| end.checked_sub(at)),
-                })
+                });
+                // Preserve the historical report key, but describe exactly what it proves.
+                if kind == "last_reward" {
+                    evidence["evidence_kind"] = json!("authoritative_quest_completion");
+                    evidence["reward_item_receipt"] = json!("unverified");
+                }
+                evidence
             });
             let value = if counts {
                 let reported_count = (count > 0
@@ -99,4 +114,25 @@ pub(crate) fn read(rows: &[Value], end_ms: Option<u64>) -> Value {
 
 pub(crate) fn progress(rows: &[Value], end_ms: Option<u64>, acceptance_covered: bool) -> Value {
     summarize(rows, end_ms, true, acceptance_covered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_completion_does_not_confirm_an_item_receipt() {
+        for event in ["quest_completion_confirmed", "quest_reward_confirmed"] {
+            let completion =
+                json!({"stream":"transitions", "record_type":event, "quest":10, "unix_ms":10});
+            let unrelated = json!({"stream":"transitions", "record_type":"authoritative_state_changed", "quest":10, "unix_ms":20, "reward_item_receipt":"confirmed"});
+            let report = progress(&[completion, unrelated.clone()], Some(20), false);
+            assert_eq!(report["last_reward"]["records"], 1);
+            let latest = &report["last_reward"]["latest"];
+            assert_eq!(latest["evidence_kind"], "authoritative_quest_completion");
+            assert_eq!(latest["reward_item_receipt"], "unverified");
+            assert_eq!(latest["unix_ms"], 10);
+            assert!(progress(&[unrelated], Some(20), false)["last_reward"]["latest"].is_null());
+        }
+    }
 }

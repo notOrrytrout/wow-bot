@@ -285,33 +285,36 @@ fn resolve_with_poi_preference(
                         cast_count: rule.count,
                     };
                 }
-                if let Some(player) = player {
-                    let alternatives = static_hints::target_spawns(
-                        target_def.kind,
-                        rule.entry,
-                        player.map,
-                        player.point,
-                    );
-                    if let Some(destination) = alternatives.first().copied() {
-                        let destination = WorldPosition {
-                            map: player.map,
-                            point: destination,
-                            orientation: 0.0,
-                        };
-                        search_fallback = Some(ObjectiveResolution::SearchArea {
-                            objective,
-                            destination,
-                            alternatives: alternatives
-                                .into_iter()
-                                .map(|point| WorldPosition {
-                                    map: player.map,
-                                    point,
-                                    orientation: 0.0,
-                                })
-                                .collect(),
-                            source: "scripted-item-target-spawn",
-                        });
-                    }
+                if let Some(player) = player
+                    && let Some((alternatives, source)) =
+                        static_hints::scripted_item_target_spawns(quest, player.map, player.point)
+                    && let Some(destination) = alternatives.first().copied()
+                {
+                    let destination = WorldPosition {
+                        map: player.map,
+                        point: destination,
+                        orientation: 0.0,
+                    };
+                    search_fallback = Some(ObjectiveResolution::SearchArea {
+                        objective,
+                        destination,
+                        alternatives: alternatives
+                            .into_iter()
+                            .map(|point| WorldPosition {
+                                map: player.map,
+                                point,
+                                orientation: 0.0,
+                            })
+                            .collect(),
+                        source: match source {
+                            wow_infra::world_knowledge::QuestRelationSource::GeneratedWorld => {
+                                "scripted-item-target-spawn"
+                            }
+                            wow_infra::world_knowledge::QuestRelationSource::LegacyQuestCatalog => {
+                                "legacy-scripted-item-target-spawn"
+                            }
+                        },
+                    });
                 }
             }
         }

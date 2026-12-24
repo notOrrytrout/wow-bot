@@ -26,8 +26,23 @@ pub struct QuestOffer {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum QuestTurnInStage {
-    RequestItems { can_complete: bool },
-    OfferReward { reward_items: Vec<u32> },
+    RequestItems {
+        can_complete: bool,
+    },
+    OfferReward {
+        reward_items: Vec<u32>,
+        // True only for the complete validated server offer with no item
+        // choices, guaranteed items, or reward spell. Historical/incomplete
+        // observations default to unknown, not proof of an itemless reward.
+        #[serde(default)]
+        itemless: bool,
+    },
+}
+
+impl QuestTurnInStage {
+    pub fn proven_itemless(&self) -> bool {
+        matches!(self, Self::OfferReward { reward_items, itemless: true } if reward_items.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +113,30 @@ impl QuestState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn itemless_offer_requires_explicit_validated_evidence() {
+        for (reward_items, itemless, expected) in [
+            (vec![], false, false),
+            (vec![], true, true),
+            (vec![123], true, false),
+            (vec![123], false, false),
+        ] {
+            assert_eq!(
+                QuestTurnInStage::OfferReward {
+                    reward_items,
+                    itemless
+                }
+                .proven_itemless(),
+                expected
+            );
+        }
+        assert!(!QuestTurnInStage::RequestItems { can_complete: true }.proven_itemless());
+        let historical: QuestTurnInStage =
+            serde_json::from_value(serde_json::json!({"OfferReward": {"reward_items": []}}))
+                .unwrap();
+        assert!(!historical.proven_itemless());
+    }
 
     #[test]
     fn quest_giver_dialog_statuses_match_azerothcore_335a() {

@@ -239,6 +239,7 @@ impl LaneEngine {
             MovementPurpose::RepairVendor => "repair",
             MovementPurpose::RepairFundingVendor => "repair_funding_vendor",
             MovementPurpose::GearVendor(_) => "gear_vendor",
+            MovementPurpose::BagVendor(_) => "bag_vendor",
             MovementPurpose::ClassTrainer => "class_trainer",
             MovementPurpose::ClassTrainingVendor => "class_training_vendor",
             MovementPurpose::ProfessionTrainer => "profession_trainer",

@@ -1,9 +1,9 @@
 //! Observe existing session messages. Never send commands or change readiness.
 use super::*;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{io::Read, time::Instant};
 use tracing::field::{Field, Visit};
-use wow_infra::logging::structured::{connection_path, publish_snapshot};
+use wow_infra::logging::structured::{connection_path, diagnostic_snapshot_path, publish_snapshot};
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(super) struct Session {
@@ -115,8 +115,80 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Commands {
     }
 }
 
+// Reuse the existing periodically published worker observation. A transport
+// heartbeat alone can remain fresh while the lane engine is stalled.
+#[derive(Default)]
+struct EngineEvidence {
+    checked: Option<Instant>,
+    observed_unix_ms: Option<u64>,
+    pending: Option<oneshot::Receiver<Option<u64>>>,
+}
+
+impl EngineEvidence {
+    fn refresh(
+        &mut self,
+        now: Instant,
+        path: &Path,
+        run: &str,
+        lane: LaneId,
+        generation: WorkerGeneration,
+    ) {
+        if let Some(receiver) = &mut self.pending {
+            match receiver.try_recv() {
+                Ok(observed) => self.observed_unix_ms = observed,
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Err(oneshot::error::TryRecvError::Closed) => self.observed_unix_ms = None,
+            }
+            self.pending = None;
+        }
+        if self
+            .checked
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.checked = Some(now);
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some(rx);
+        let path = path.to_owned();
+        let run = run.to_owned();
+        // At most one outstanding read per lane. A delayed diagnostic file
+        // must not delay control signals or republish old evidence as fresh.
+        tokio::task::spawn_blocking(move || {
+            let observed = File::open(path).ok().and_then(|file| {
+                // Same bounded retained snapshot as portable CLI, never a
+                // source of movement or gameplay authority.
+                let report: Value = serde_json::from_reader(file.take(16 * 1024 * 1024)).ok()?;
+                snapshot_timestamp(&report, &run, lane, generation)
+            });
+            let _ = tx.send(observed);
+        });
+    }
+
+    fn fresh(&self, now_unix_ms: u64) -> bool {
+        self.observed_unix_ms
+            .and_then(|seen| now_unix_ms.checked_sub(seen))
+            .is_some_and(|age| age <= 5000)
+    }
+}
+
+fn snapshot_timestamp(
+    report: &Value,
+    run: &str,
+    lane: LaneId,
+    generation: WorkerGeneration,
+) -> Option<u64> {
+    (report["format_version"] == 1
+        && report["run_id"] == run
+        && report["lane"] == lane.get()
+        && report["worker"] == generation.get())
+    .then(|| report["unix_ms"].as_u64())
+    .flatten()
+}
+
 struct Lane {
     account: String,
+    engine_evidence: EngineEvidence,
     last: Value,
     written: Option<Instant>,
     alert_at: Option<Instant>,
@@ -154,6 +226,7 @@ impl Monitor {
                     Lane {
                         account: a.account_name.to_uppercase(),
                         last: Value::Null,
+                        engine_evidence: EngineEvidence::default(),
                         written: None,
                         alert_at: None,
                     },
@@ -179,7 +252,7 @@ impl Monitor {
     }
     pub(super) fn update(
         &mut self,
-        state: &Path,
+        paths: &AppPaths,
         routes: &HashMap<LaneId, Arc<LaneIo>>,
         listeners: bool,
         stopped: bool,
@@ -189,8 +262,20 @@ impl Monitor {
                 continue;
             };
             let session = *route.connection.lock().unwrap();
-            let worker =
-                !stopped && route.ready.load(Ordering::Acquire) && *route.worker_available.borrow();
+            let now = Instant::now();
+            let now_unix_ms = Millis::wall_clock_now().0;
+            let transport_ready = !stopped && route.transport_ready(now);
+            if !stopped {
+                lane.engine_evidence.refresh(
+                    now,
+                    &diagnostic_snapshot_path(&paths.logs, id),
+                    self.base["run_id"].as_str().unwrap_or_default(),
+                    id,
+                    route.generation,
+                );
+            }
+            let engine_fresh = !stopped && lane.engine_evidence.fresh(now_unix_ms);
+            let worker = transport_ready && engine_fresh;
             let status = session.status(listeners, worker, stopped);
             let (auth_count, last_auth, command) = {
                 let evidence = self.commands.0.lock().unwrap();
@@ -216,6 +301,8 @@ impl Monitor {
                 }
             }
             let mut report = json!({"lane":id.get(),"status":status,"listeners_ready":listeners,"worker_ready":worker,
+                "worker_startup_ready":route.ready.load(Ordering::Acquire),"worker_transport_ready":transport_ready,
+                "engine_snapshot_fresh":engine_fresh,"engine_snapshot_unix_ms":lane.engine_evidence.observed_unix_ms,
                 "process_auth_count":auth_count,"process_last_auth_unix_ms":last_auth,
                 "player_bridge":session.player,"session_connected":session.connected,"in_world":session.world,"bot_allowed":session.allowed,
                 "configured_account_matched":session.player.filter(|p|*p),"player_authentication_confirmed":session.player.filter(|p|*p),
@@ -234,7 +321,7 @@ impl Monitor {
                 .unwrap()
                 .extend(self.base.as_object().unwrap().clone());
             report["unix_ms"] = json!(Millis::wall_clock_now().0);
-            if let Err(error) = publish_snapshot(&connection_path(state, id), &report) {
+            if let Err(error) = publish_snapshot(&connection_path(&paths.state, id), &report) {
                 tracing::error!(lane=%id,%error,"Cannot publish connection diagnostics");
             }
         }
@@ -270,6 +357,27 @@ mod tests {
         assert_eq!(saved.commands["EXAMPLE"]["verb"], ".bot on");
         assert!(!saved.commands["EXAMPLE"].to_string().contains("private"));
     }
+    #[test]
+    fn worker_snapshot_freshness_is_scoped_to_the_current_lane_and_generation() {
+        let snapshot = json!({"format_version":1,"run_id":"run","lane":1,"worker":3,"unix_ms":100});
+        assert_eq!(
+            snapshot_timestamp(&snapshot, "run", LaneId(1), WorkerGeneration(3)),
+            Some(100)
+        );
+        assert!(snapshot_timestamp(&snapshot, "next", LaneId(1), WorkerGeneration(3)).is_none());
+        assert!(snapshot_timestamp(&snapshot, "run", LaneId(2), WorkerGeneration(3)).is_none());
+        assert!(snapshot_timestamp(&snapshot, "run", LaneId(1), WorkerGeneration(4)).is_none());
+        let evidence = EngineEvidence {
+            checked: Some(Instant::now()),
+            observed_unix_ms: Some(100),
+            pending: None,
+        };
+        assert!(evidence.fresh(5100));
+        assert!(!evidence.fresh(5101));
+        assert!(!evidence.fresh(99));
+        assert!(!EngineEvidence::default().fresh(100));
+    }
+
     #[test]
     fn connection_headless_world_does_not_imply_player() {
         let mut s = Session::default();

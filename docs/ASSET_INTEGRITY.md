@@ -3,6 +3,13 @@
 The normal runtime-assets manifest is a quick inventory of configured directories,
 file counts, and modification times. These are **not** proof of equal content.
 The default generation path remains metadata-only, including at startup.
+Map IDs in the inventory are recognized from canonical asset filenames,
+including IDs wider than three digits, instead of treating every
+digit-prefixed filename as a map file. Terrain, MMAP and VMAP caches check
+file metadata for refresh; VMAP also checks supported model dependencies and
+clears stale evidence when a tile disappears. Size and modification time are
+not an atomic multi-file snapshot. Regenerate assets while services are
+quiescent rather than editing them during navigation.
 
 For an explicit offline comparison of trusted, quiescent inputs, use the existing
 asset-manifest generator's opt-in flag:

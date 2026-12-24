@@ -885,12 +885,17 @@ pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Valu
 /// navigation reason codes. Never forward arbitrary text or nested payloads,
 /// even when a future producer adds fields to an existing record type.
 pub fn shareable_record(record: &Value) -> Value {
-    let kind = record["record_type"].as_str().and_then(|value| {
-        SHAREABLE_EVENT_TYPES
-            .iter()
-            .copied()
-            .find(|&known| known == value)
-    });
+    let event = record["record_type"].as_str();
+    let kind = if crate::diagnosis::milestones::is_quest_completion(event) {
+        Some("quest_completion_confirmed")
+    } else {
+        event.and_then(|value| {
+            SHAREABLE_EVENT_TYPES
+                .iter()
+                .copied()
+                .find(|&known| known == value)
+        })
+    };
     let stream = record["stream"].as_str().and_then(|value| {
         DiagnosticStream::WORKER
             .into_iter()
@@ -907,6 +912,9 @@ pub fn shareable_record(record: &Value) -> Value {
         "lane": record["lane"].as_u64(),
         "failure": failure(record),
     });
+    if kind == Some("quest_completion_confirmed") {
+        projection["reward_item_receipt"] = json!("unverified");
+    }
     if stream == Some("navigation")
         && matches!(
             kind,
@@ -942,7 +950,7 @@ const SHAREABLE_EVENT_TYPES: &[&str] = &[
     "quest_progress_confirmed",
     "quest_acceptance_confirmed",
     "progress_recovery",
-    "quest_reward_confirmed",
+    "quest_completion_confirmed",
     "quest_work_selected",
     "loot_close_timeout",
     "bot_movement_command",
@@ -1261,6 +1269,18 @@ mod tests {
         assert_eq!(rows[0]["sequence"], 11);
         assert_eq!(history.quality()["window_truncated"], true);
         assert_eq!(history.quality()["sequence_gaps"], 0);
+    }
+
+    #[test]
+    fn shareable_completion_normalizes_legacy_reward_label() {
+        for kind in ["quest_reward_confirmed", "quest_completion_confirmed"] {
+            let mut record = row("private-run-name", 1, kind);
+            record["stream"] = json!("transitions");
+            record["reward_item_receipt"] = json!("confirmed");
+            let exported = shareable_record(&record);
+            assert_eq!(exported["type"], "quest_completion_confirmed");
+            assert_eq!(exported["reward_item_receipt"], "unverified");
+        }
     }
 
     #[test]

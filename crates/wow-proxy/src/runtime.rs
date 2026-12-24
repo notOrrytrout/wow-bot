@@ -6440,7 +6440,8 @@ mod quest_protocol_tests {
         assert_eq!(
             dialog.stage,
             wow_state::quests::QuestTurnInStage::OfferReward {
-                reward_items: vec![1001, 1002]
+                reward_items: vec![1001, 1002],
+                itemless: false,
             }
         );
         offer.pop();

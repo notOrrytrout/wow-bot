@@ -48,6 +48,55 @@ fn retire_giver_offers(
     quests.offers.len() != before
 }
 
+// A negative request-items dialog is evidence only of the requirements
+// at the time the server generated it. A changed requirement can justify
+// asking again, not upgrading that negative dialog into a reward offer.
+fn retire_unready_turn_ins(
+    state: &mut AuthoritativeState,
+    delta: &mut StateDelta,
+    eligible: impl Fn(u32, &crate::quests::QuestState) -> bool,
+) {
+    let stale: Vec<_> = state
+        .quests
+        .turn_in
+        .iter()
+        .filter_map(|(&quest, dialog)| {
+            (matches!(
+                dialog.stage,
+                crate::quests::QuestTurnInStage::RequestItems {
+                    can_complete: false
+                }
+            ) && eligible(quest, &state.quests))
+            .then_some(quest)
+        })
+        .collect();
+    if !stale.is_empty() {
+        for quest in stale {
+            state.quests.turn_in.remove(&quest);
+        }
+        delta.changed.push("quests".into());
+    }
+}
+
+fn retire_unready_turn_ins_for_items(
+    state: &mut AuthoritativeState,
+    delta: &mut StateDelta,
+    increased: impl Fn(u32) -> bool,
+) {
+    retire_unready_turn_ins(state, delta, |quest, quests| {
+        quests.definitions.get(&quest).is_some_and(|definition| {
+            definition
+                .items
+                .iter()
+                .any(|objective| increased(objective.item))
+                || definition
+                    .targets
+                    .iter()
+                    .any(|objective| objective.item_drop != 0 && increased(objective.item_drop))
+        })
+    });
+}
+
 fn record_quest_completion(state: &mut AuthoritativeState, quest: u32) {
     if !state.quests.completed.contains(&quest) {
         state.quests.completed.push(quest);
@@ -656,6 +705,16 @@ pub fn reduce_with_movement_provenance(
             }
         }
         ProtocolObservation::InventoryCount { item, count } => {
+            if count
+                > state
+                    .inventory
+                    .items
+                    .get(&item)
+                    .copied()
+                    .unwrap_or_default()
+            {
+                retire_unready_turn_ins_for_items(state, &mut delta, |id| id == item);
+            }
             if count == 0 {
                 state.inventory.items.remove(&item);
             } else {
@@ -669,6 +728,22 @@ pub fn reduce_with_movement_provenance(
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::InventoryTotals { items } => {
+            if !state.quests.turn_in.is_empty() {
+                let increased: std::collections::BTreeSet<_> = items
+                    .iter()
+                    .filter_map(|(&item, &count)| {
+                        (count
+                            > state
+                                .inventory
+                                .items
+                                .get(&item)
+                                .copied()
+                                .unwrap_or_default())
+                        .then_some(item)
+                    })
+                    .collect();
+                retire_unready_turn_ins_for_items(state, &mut delta, |id| increased.contains(&id));
+            }
             state.inventory.totals_authoritative = true;
             state.inventory.items = items;
             delta.changed.push("inventory".into());
@@ -692,7 +767,26 @@ pub fn reduce_with_movement_provenance(
                 .collect();
             state.inventory.instances_authoritative = true;
             if !state.inventory.totals_authoritative {
-                state.inventory.items = backpack_totals(&state.inventory);
+                let items = backpack_totals(&state.inventory);
+                if !state.quests.turn_in.is_empty() {
+                    let increased: std::collections::BTreeSet<_> = items
+                        .iter()
+                        .filter_map(|(&item, &count)| {
+                            (count
+                                > state
+                                    .inventory
+                                    .items
+                                    .get(&item)
+                                    .copied()
+                                    .unwrap_or_default())
+                            .then_some(item)
+                        })
+                        .collect();
+                    retire_unready_turn_ins_for_items(state, &mut delta, |id| {
+                        increased.contains(&id)
+                    });
+                }
+                state.inventory.items = items;
             }
             delta.changed.push("inventory".into());
         }
@@ -707,6 +801,11 @@ pub fn reduce_with_movement_provenance(
         ProtocolObservation::InventoryFreeSlots { count } => {
             state.inventory.free_slots = count;
             state.inventory.free_slots_authoritative = true;
+            delta.changed.push("inventory".into());
+        }
+        ProtocolObservation::InventoryFreeSlotsUnavailable => {
+            state.inventory.free_slots = 0;
+            state.inventory.free_slots_authoritative = false;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::EquippedRangedItemUnavailable => {
@@ -726,8 +825,16 @@ pub fn reduce_with_movement_provenance(
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::Money { copper } => {
+            if !state.inventory.money_authoritative || copper > state.inventory.money {
+                retire_unready_turn_ins(state, &mut delta, |_, _| true);
+            }
             state.inventory.money = copper;
             state.inventory.money_authoritative = true;
+            delta.changed.push("inventory".into());
+        }
+        ProtocolObservation::MoneyUnavailable => {
+            state.inventory.money = 0;
+            state.inventory.money_authoritative = false;
             delta.changed.push("inventory".into());
         }
         ProtocolObservation::LootOpened { target, ownership } => {
@@ -905,6 +1012,12 @@ pub fn reduce_with_movement_provenance(
             objectives,
             complete,
         } => {
+            let changed = state.quests.active.get(&quest).is_none_or(|previous| {
+                previous.complete != complete || previous.objectives != objectives
+            });
+            if changed {
+                retire_unready_turn_ins(state, &mut delta, |id, _| id == quest);
+            }
             state.quests.offers.remove(&quest);
             state.quests.active.insert(
                 quest,
@@ -2571,6 +2684,38 @@ mod tests {
     }
 
     #[test]
+    fn wallet_and_durability_evidence_can_be_lost_and_reacquired() {
+        let mut state = AuthoritativeState::default();
+        let condition = crate::inventory::EquipmentCondition {
+            observed: true,
+            lowest_durability_percent: Some(15),
+            broken_items: 1,
+        };
+        for _ in 0..2 {
+            reduce(&mut state, ProtocolObservation::Money { copper: 37 });
+            reduce(
+                &mut state,
+                ProtocolObservation::EquipmentCondition(condition),
+            );
+            assert!(state.inventory.money_authoritative);
+            assert_eq!(state.inventory.money, 37);
+            assert_eq!(state.inventory.equipment_condition, condition);
+            reduce(&mut state, ProtocolObservation::MoneyUnavailable);
+            reduce(
+                &mut state,
+                ProtocolObservation::EquipmentCondition(Default::default()),
+            );
+            assert!(!state.inventory.money_authoritative);
+            assert_eq!(state.inventory.money, 0);
+            assert_eq!(state.inventory.equipment_condition, Default::default());
+        }
+        // An observed empty wallet is distinct from unknown funds.
+        reduce(&mut state, ProtocolObservation::Money { copper: 0 });
+        assert!(state.inventory.money_authoritative);
+        assert_eq!(state.inventory.money, 0);
+    }
+
+    #[test]
     fn equipment_condition_is_authoritative_and_clears_on_world_reset() {
         let mut state = AuthoritativeState::default();
         let condition = crate::inventory::EquipmentCondition {
@@ -3033,6 +3178,126 @@ mod tests {
         assert_eq!(state.capabilities.specialization_tree, None);
         assert_eq!(state.capabilities.active_glyph_properties, None);
     }
+}
+
+#[test]
+fn capacity_invalidation_is_not_an_observed_full_backpack() {
+    let mut state = AuthoritativeState::default();
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryFreeSlots { count: 4 },
+    );
+    assert!(state.inventory.free_slots_authoritative);
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryFreeSlotsUnavailable,
+    );
+    assert!(!state.inventory.free_slots_authoritative);
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryFreeSlots { count: 0 },
+    );
+    assert!(state.inventory.free_slots_authoritative);
+    assert_eq!(state.inventory.free_slots, 0);
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryFreeSlots { count: 2 },
+    );
+    assert_eq!(state.inventory.free_slots, 2);
+}
+
+#[test]
+fn changed_quest_requirement_retires_only_negative_dialog_not_reward_evidence() {
+    use crate::quests::{QuestDefinition, QuestItemObjective, QuestTurnInDialog, QuestTurnInStage};
+    let mut state = AuthoritativeState::default();
+    let giver = EntityId(41);
+    let definition = |quest| QuestDefinition {
+        quest,
+        title: String::new(),
+        poi_map: None,
+        poi_x: None,
+        poi_y: None,
+        targets: Vec::new(),
+        items: vec![QuestItemObjective {
+            item: 7,
+            required: 2,
+        }],
+    };
+    for quest in [1, 2] {
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestDefinition {
+                definition: definition(quest),
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestProgress {
+                quest,
+                objectives: vec![1],
+                complete: true,
+            },
+        );
+    }
+    reduce(
+        &mut state,
+        ProtocolObservation::QuestTurnInDialog {
+            quest: 1,
+            dialog: QuestTurnInDialog {
+                giver,
+                stage: QuestTurnInStage::RequestItems {
+                    can_complete: false,
+                },
+            },
+        },
+    );
+    reduce(
+        &mut state,
+        ProtocolObservation::QuestTurnInDialog {
+            quest: 2,
+            dialog: QuestTurnInDialog {
+                giver,
+                stage: QuestTurnInStage::RequestItems { can_complete: true },
+            },
+        },
+    );
+    reduce(
+        &mut state,
+        ProtocolObservation::QuestProgress {
+            quest: 1,
+            objectives: vec![1],
+            complete: true,
+        },
+    );
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryCount { item: 88, count: 2 },
+    );
+    assert!(state.quests.turn_in.contains_key(&1));
+    reduce(
+        &mut state,
+        ProtocolObservation::InventoryCount { item: 7, count: 2 },
+    );
+    assert!(!state.quests.turn_in.contains_key(&1));
+    assert!(matches!(
+        state.quests.turn_in[&2].stage,
+        QuestTurnInStage::RequestItems { can_complete: true }
+    ));
+    assert!(!state.quests.completed.contains(&1));
+    reduce(
+        &mut state,
+        ProtocolObservation::QuestTurnInDialog {
+            quest: 1,
+            dialog: QuestTurnInDialog {
+                giver,
+                stage: QuestTurnInStage::RequestItems {
+                    can_complete: false,
+                },
+            },
+        },
+    );
+    reduce(&mut state, ProtocolObservation::Money { copper: 15 });
+    assert!(!state.quests.turn_in.contains_key(&1));
 }
 
 #[test]

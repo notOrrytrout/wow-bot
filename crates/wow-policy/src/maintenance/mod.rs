@@ -4917,6 +4917,85 @@ mod tests {
     }
 
     #[test]
+    fn warrior_vendor_boots_upgrade_occupied_zero_armor_starter_slot() {
+        use wow_state::inventory::{ItemTemplateMetadata, VendorInventory};
+        let (mut state, vendor, _) = gear_vendor_state();
+        state.capabilities.class_id = Some(1);
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        state.inventory.money = 2_187;
+        state.inventory.equipped_items.insert(7, 40);
+        state.inventory.item_metadata.insert(
+            40,
+            ItemTemplateMetadata {
+                name: "Recruit's Boots".into(),
+                item_class: 4,
+                subclass: 0,
+                inventory_type: 8,
+                item_level: 1,
+                quality: 1,
+                armor: 0,
+                ..Default::default()
+            },
+        );
+        state.inventory.item_metadata.insert(
+            2383,
+            ItemTemplateMetadata {
+                name: "Tarnished Chain Boots".into(),
+                item_class: 4,
+                subclass: 3,
+                inventory_type: 8,
+                item_level: 5,
+                quality: 1,
+                required_level: 1,
+                armor: 46,
+                ..Default::default()
+            },
+        );
+        state.inventory.vendor_inventory = Some(VendorInventory {
+            vendor,
+            offers: vec![gear_offer(2383, 5, 55)],
+        });
+        let now = Instant::now();
+        let decide = |state: &AuthoritativeState| {
+            gear_vendor_upgrade(
+                &Snapshot::from_state(state),
+                EntityId(7),
+                &BTreeMap::new(),
+                now,
+                Some(vendor),
+            )
+        };
+        let snapshot = Snapshot::from_state(&state);
+        let (old, new) = crate::gear::equipment_score_comparison(&snapshot, 2383).unwrap();
+        assert_eq!(old, 0.0);
+        assert!(new > old);
+        assert_eq!(
+            vendor_gear_upgrade_destination(&snapshot, 2383),
+            Some((7, new))
+        );
+        let expected = Some(MaintenanceDecision::GearVendorBuy {
+            vendor,
+            item: 2383,
+            slot: 5,
+        });
+        assert_eq!(decide(&state), expected);
+        state.inventory.equipped_items.remove(&7);
+        assert_eq!(decide(&state), expected);
+        state.inventory.equipped_items.insert(7, 2383);
+        assert_eq!(
+            decide(&state),
+            None,
+            "no duplicate purchase of equipped item"
+        );
+        state.inventory.equipped_items.insert(7, 40);
+        state.inventory.money = 154;
+        assert_eq!(decide(&state), None, "preserve the 100c reserve");
+        state.inventory.money = 2_187;
+        state.inventory.vendor_inventory.as_mut().unwrap().offers[0].stock = Some(0);
+        assert_eq!(decide(&state), None, "respect observed stock");
+    }
+
+    #[test]
     fn warrior_equips_higher_armor_bracers_despite_lower_quality_and_item_level() {
         use wow_state::inventory::InventoryItemInstance;
         let (mut state, _, _) = gear_vendor_state();

@@ -22,6 +22,29 @@ pub fn validate_azerothcore_catalog(catalog: &AzerothCoreCatalog) -> Result<(), 
             catalog.format_version
         ));
     }
+    if catalog.world.format_version > 4 {
+        return Err(format!(
+            "unsupported generated world format {}",
+            catalog.world.format_version
+        ));
+    }
+    if catalog.world.format_version >= 3 && catalog.world.source != catalog.provenance.world_data {
+        return Err("generated world provenance does not match catalog provenance".into());
+    }
+    if catalog.world.format_version == 4
+        && (catalog
+            .world
+            .quest_required_items
+            .as_ref()
+            .is_none_or(|items| items.contains(&0))
+            || catalog
+                .provenance
+                .inherited_quest_catalog_sha256
+                .as_ref()
+                .is_none_or(|hash| !is_sha256(hash)))
+    {
+        return Err("generated world format 4 requires valid required-item coverage and inherited quest catalog identity".into());
+    }
     if catalog.quests.is_empty() {
         return Err("quest knowledge is empty".into());
     }

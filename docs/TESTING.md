@@ -1,6 +1,6 @@
 # Local verification
 
-The [Windows workflow](../.github/workflows/windows.yml) checks native compilation, TOML decoding, the example roster, a saved movement report and release CLI startup. It packages only the three programs, example settings, a revision file and the [Windows guide](WINDOWS.md). It does not connect to a realm. For an observer test see [movement quality](MOVEMENT_QUALITY.md).
+The [Windows workflow](../.github/workflows/windows.yml) checks native compilation, TOML decoding, the example roster, a saved movement report and release CLI startup. It also runs portable supervisor and worker lifecycle fixtures. It packages only the three programs, example settings, a revision file and the [Windows guide](WINDOWS.md). It does not connect to a realm. For an observer test see [movement quality](MOVEMENT_QUALITY.md).
 
 Run the checks below after source or dependency changes. A successful build does not prove gameplay behavior against a live AzerothCore server.
 
@@ -19,9 +19,16 @@ The legacy Python checks can still be run separately as reference comparisons. T
 
 The workspace pins Tentacli 16.0.0 at revision `8dc29b48` in `Cargo.toml`. If Cargo reports an adapter API mismatch after a dependency change, compare the adapter with that pinned revision before changing the runtime interfaces.
 
+The current lifecycle and data consistency repair has offline regression
+coverage only; see the [audit repair summary](AUDIT_FIXES.md#current-lifecycle-and-data-consistency-repair)
+for its boundaries and follow-up verification. The [lifecycle regression
+follow-up](AUDIT_FIXES.md#lifecycle-regression-follow-up-2026-12-23) separates
+historical integrated results from the focused and pending checks. The revised
+Windows workflow has not yet run for this change set.
+
 The most important regression areas are:
 
-- an unexpected worker process exit or worker control disconnect stops the supervisor and its proxy tasks; headless sessions must not stay connected without a lane engine;
+- an unexpected worker exit or control disconnect retires that lane without treating it as ready; healthy lanes continue. Headless sessions must not retain automation authority without a lane engine. Requested shutdown allows a bounded graceful child exit, retains cleanup failures in the final result, and reports forced cleanup as failure;
 - worker action validation rejects stale state, mission, permission, worker, and ownership generations;
 - proxy transport validation rejects stale worker, ownership, and movement generations;
 - player attach/movement/detach changes only the player-control pause reason;
@@ -31,7 +38,8 @@ The most important regression areas are:
 - transparent sessions do not acquire local bot authority;
 - reducer state changes only from `ProtocolObservation` input; local movement envelopes are fenced, source-labelled, and cannot grant server observation or quest authority;
 - explicit leave or reauthentication closes session authority; a subsequent explicit entry clears previous-session observations and a world-change alone cannot reopen a closed session (synthetic `wow-state` reducer tests);
-- action audit entries produce one terminal result per action;
+- action audit entries produce one terminal result per action; deferred work is not completed dispatch, and unavailable output produces explicit failure;
+- expired, stale, duplicate or contradictory diagnostic receipts cannot alter newer requests; stale or incorrect handoff completion cannot clear the current player pause, and permission reporting uses the same authorization check as actual commands;
 - protected paths and remote-memory configuration fail closed.
 
 ## Headless Warden live check

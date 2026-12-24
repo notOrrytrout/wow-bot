@@ -262,14 +262,44 @@ fn collect_map_ids(path: &Path, ids: &mut BTreeSet<u32>) -> io::Result<()> {
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 3
-            && let Ok(id) = digits[..3].parse::<u32>()
-        {
+        if let Some(id) = asset_map_id(&name) {
             ids.insert(id);
         }
     }
     Ok(())
+}
+
+// MAP/MMAP tile filenames end in exactly two two-digit grid coordinates;
+// VMAP tiles separate the coordinates with underscores. Map IDs use at least
+// three digits, not exactly three. Non-map asset names are not evidence.
+fn asset_map_id(name: &str) -> Option<u32> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    let digit_map = |digits: &str| {
+        if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u32>().ok()
+    };
+    let grid = |value: &str| {
+        value.len() == 2
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && value.parse::<u8>().is_ok_and(|n| n < 64)
+    };
+    match extension {
+        "mmap" | "vmtree" => digit_map(stem),
+        "map" | "mmtile" => {
+            let split = stem.len().checked_sub(4)?;
+            let (id, coords) = stem.split_at_checked(split)?;
+            let (x, y) = coords.split_at_checked(2)?;
+            (grid(x) && grid(y)).then(|| digit_map(id)).flatten()
+        }
+        "vmtile" => {
+            let (prefix, x) = stem.rsplit_once('_')?;
+            let (id, y) = prefix.rsplit_once('_')?;
+            (grid(x) && grid(y)).then(|| digit_map(id)).flatten()
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -446,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn map_id_comes_from_first_three_filename_digits() {
+    fn map_id_uses_asset_filename_format() {
         let dir = std::env::temp_dir().join(format!("wow-bot-manifest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -456,6 +486,20 @@ mod tests {
         collect_map_ids(&dir, &mut ids).unwrap();
         assert!(ids.contains(&1));
         assert!(ids.contains(&530));
+        assert_eq!(asset_map_id("12343209.map"), Some(1234));
+        assert_eq!(asset_map_id("12343209.mmtile"), Some(1234));
+        assert_eq!(asset_map_id("1234_09_32.vmtile"), Some(1234));
+        assert_eq!(asset_map_id("1234.vmtree"), Some(1234));
+        assert_eq!(asset_map_id("1234.mmap"), Some(1234));
+        for name in [
+            "1234.dat",
+            "0019999.map",
+            "1.mmap",
+            "00é12.map",
+            "1234_9_32.vmtile",
+        ] {
+            assert_eq!(asset_map_id(name), None, "{name}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

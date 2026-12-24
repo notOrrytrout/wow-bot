@@ -32,6 +32,7 @@ pub(super) struct PendingDebugAction {
     observations: CastObservations,
     action_id: ActionId,
     task: TaskId,
+    transport_accepted: bool,
     awaiting_stop: Option<AwaitingStop>,
 }
 
@@ -239,16 +240,19 @@ impl LaneEngine {
         }
     }
 
-    fn debug_hold_valid(&self, hold: &DebugHold, now: Instant) -> bool {
+    fn debug_authority_current(&self, player: EntityId, expected: ValidityStamp) -> bool {
         let stamp = self.state.stamp();
-        now < hold.until
-            && self.debug_player() == Ok(hold.player)
+        self.debug_player() == Ok(player)
             && !self.world_transfer_held
-            && hold.stamp.mission == stamp.mission
-            && hold.stamp.permission == stamp.permission
-            && hold.stamp.worker == stamp.worker
-            && hold.stamp.ownership == stamp.ownership
-            && hold.stamp.movement == stamp.movement
+            && expected.mission == stamp.mission
+            && expected.permission == stamp.permission
+            && expected.worker == stamp.worker
+            && expected.ownership == stamp.ownership
+            && expected.movement == stamp.movement
+    }
+
+    fn debug_hold_valid(&self, hold: &DebugHold, now: Instant) -> bool {
+        now < hold.until && self.debug_authority_current(hold.player, hold.stamp)
     }
 
     pub(super) fn clear_debug_hold(&mut self) {
@@ -594,6 +598,7 @@ impl LaneEngine {
             observations: CastObservations::default(),
             action_id,
             task,
+            transport_accepted: false,
             awaiting_stop,
         });
         self.debug_status(request_id, status, reason, false);
@@ -907,6 +912,15 @@ impl LaneEngine {
                 self.pending_debug = Some(pending);
                 return;
             }
+            // A transport receipt cannot renew the original request's authority.
+            if Instant::now() >= pending.until {
+                self.debug_status(pending.id, "timeout", "required_observation_missing", true);
+                return;
+            }
+            if !self.debug_authority_current(pending.player, pending.stamp) {
+                self.debug_status(pending.id, "cancelled", "lane_authority_changed", true);
+                return;
+            }
             if !accepted {
                 self.debug_status(pending.id, "transport_rejected", "stop_rejected", true);
                 return;
@@ -952,22 +966,18 @@ impl LaneEngine {
                 false,
             );
             self.pending_debug = Some(pending);
-        } else if action != pending.action_id {
+        } else if action != pending.action_id || pending.transport_accepted {
+            // A receipt for an old action, or a duplicate of an accepted receipt,
+            // cannot change the outcome. Still wait for the required observations.
             self.pending_debug = Some(pending);
         } else if !accepted {
             self.debug_status(pending.id, "transport_rejected", "action_rejected", true);
-        } else if matches!(pending.evidence, DebugEvidence::StationaryControl) {
-            let stamp = self.state.stamp();
+        } else if matches!(pending.evidence, DebugEvidence::StationaryControl)
+            || (pending.spell.is_none() && matches!(pending.evidence, DebugEvidence::Standard))
+        {
             if Instant::now() >= pending.until {
                 self.debug_status(pending.id, "timeout", "required_observation_missing", true);
-            } else if self.debug_player() != Ok(pending.player)
-                || self.world_transfer_held
-                || pending.stamp.mission != stamp.mission
-                || pending.stamp.permission != stamp.permission
-                || pending.stamp.worker != stamp.worker
-                || pending.stamp.ownership != stamp.ownership
-                || pending.stamp.movement != stamp.movement
-            {
+            } else if !self.debug_authority_current(pending.player, pending.stamp) {
                 self.debug_status(pending.id, "cancelled", "lane_authority_changed", true);
             } else {
                 self.debug_status(
@@ -977,14 +987,8 @@ impl LaneEngine {
                     true,
                 );
             }
-        } else if pending.spell.is_none() && matches!(pending.evidence, DebugEvidence::Standard) {
-            self.debug_status(
-                pending.id,
-                "transport_accepted",
-                "command_routed_no_gameplay_effect_confirmed",
-                true,
-            );
         } else {
+            pending.transport_accepted = true;
             self.debug_status(pending.id, "dispatched", "proxy_transport_accepted", false);
             self.pending_debug = Some(pending);
         }
@@ -2127,7 +2131,9 @@ mod tests {
     fn pet_follow_debug_uses_the_current_owned_pet_and_confirms_only_transport() {
         use wow_state::entities::EntityKind;
 
-        let (mut engine, mut output) = fixture(4, false);
+        let (engine, mut output) = fixture(4, false);
+        let (receipt_tx, mut receipts) = mpsc::channel(16);
+        let mut engine = engine.with_debug_receipts(receipt_tx);
         let player = EntityId(1);
         let pet = EntityId(2);
         let state = &mut engine.state.authoritative;
@@ -2159,6 +2165,21 @@ mod tests {
         engine.debug_transport_result(ActionId(999), true);
         assert!(engine.pending_debug.is_some());
         engine.debug_transport_result(follow.id(), true);
+        assert!(engine.pending_debug.is_none());
+        assert!(output.try_recv().is_err());
+        while receipts.try_recv().is_ok() {}
+
+        engine.start_debug_action(request(3, DebugGameplayAction::PetFollow { pet }));
+        let WorkerToProxy::Action(follow) = output.try_recv().unwrap() else {
+            panic!("missing second action");
+        };
+        engine.state.ownership = engine.state.ownership.next();
+        engine.debug_transport_result(follow.id(), true);
+        let terminal = std::iter::from_fn(|| receipts.try_recv().ok())
+            .find(|receipt| receipt.terminal)
+            .unwrap();
+        assert_eq!(terminal.status, "cancelled");
+        assert_eq!(terminal.reason, "lane_authority_changed");
         assert!(engine.pending_debug.is_none());
         assert!(output.try_recv().is_err());
     }
@@ -2406,6 +2427,111 @@ mod tests {
         assert!(engine.pending_debug.is_none());
         engine.start_debug_action(request(1, DebugGameplayAction::CastSelf { spell: 7 }));
         assert!(output.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_or_expired_stop_ack_cannot_release_a_pending_debug_action() {
+        for case in [
+            "mission",
+            "permission",
+            "worker",
+            "ownership",
+            "movement",
+            "pause",
+            "world transfer",
+            "expired",
+        ] {
+            let (engine, mut output) = fixture(4, true);
+            let (receipt_tx, mut receipts) = mpsc::channel(16);
+            let mut engine = engine.with_debug_receipts(receipt_tx);
+            engine.start_debug_action(request(1, DebugGameplayAction::CastSelf { spell: 7 }));
+            let WorkerToProxy::Action(stop) = output.try_recv().unwrap() else {
+                panic!("missing stop precondition");
+            };
+            assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+            assert!(
+                engine
+                    .pending_debug
+                    .as_ref()
+                    .unwrap()
+                    .awaiting_stop
+                    .is_some()
+            );
+            match case {
+                "mission" => engine.state.mission_revision = engine.state.mission_revision.next(),
+                "permission" => {
+                    engine.state.permission_revision = engine.state.permission_revision.next()
+                }
+                "worker" => engine.state.worker = engine.state.worker.next(),
+                "ownership" => engine.state.ownership = engine.state.ownership.next(),
+                "movement" => engine.state.movement_epoch = engine.state.movement_epoch.next(),
+                "pause" => engine.state.pause.insert(PauseReasons::PLAYER_CONTROL),
+                "world transfer" => engine.world_transfer_held = true,
+                "expired" => engine.pending_debug.as_mut().unwrap().until = Instant::now(),
+                _ => unreachable!(),
+            }
+            engine.debug_transport_result(stop.id(), true);
+            let terminal = std::iter::from_fn(|| receipts.try_recv().ok())
+                .find(|receipt| receipt.terminal)
+                .unwrap();
+            assert_eq!(
+                terminal.status,
+                if case == "expired" {
+                    "timeout"
+                } else {
+                    "cancelled"
+                },
+                "{case}"
+            );
+            assert!(engine.pending_debug.is_none(), "{case}");
+            assert!(
+                matches!(output.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_transport_results_and_cancelled_receipts_cannot_change_pending_debug() {
+        let (engine, mut output) = fixture(4, false);
+        let (receipt_tx, mut receipts) = mpsc::channel(16);
+        let mut engine = engine.with_debug_receipts(receipt_tx);
+        engine.start_debug_action(request(1, DebugGameplayAction::CastSelf { spell: 7 }));
+        let WorkerToProxy::Action(first) = output.try_recv().unwrap() else {
+            panic!("missing first action");
+        };
+        while receipts.try_recv().is_ok() {}
+        engine.debug_transport_result(first.id(), true);
+        let accepted = receipts.try_recv().unwrap();
+        assert_eq!(accepted.status, "dispatched");
+        assert!(!accepted.terminal);
+        for duplicate in [true, false] {
+            engine.debug_transport_result(first.id(), duplicate);
+            assert_eq!(engine.pending_debug.as_ref().unwrap().action_id, first.id());
+            assert!(engine.pending_debug.as_ref().unwrap().transport_accepted);
+            assert!(receipts.try_recv().is_err());
+        }
+        engine.finish_debug_action("cancelled", "synthetic_cancel");
+        let terminal = receipts.try_recv().unwrap();
+        assert!(terminal.terminal);
+        assert_eq!(terminal.request_id, 1);
+        engine.start_debug_action(request(2, DebugGameplayAction::CastSelf { spell: 7 }));
+        let WorkerToProxy::Action(second) = output.try_recv().unwrap() else {
+            panic!("missing second action");
+        };
+        assert_ne!(first.id(), second.id());
+        while receipts.try_recv().is_ok() {}
+        for late in [true, false] {
+            engine.debug_transport_result(first.id(), late);
+            let pending = engine.pending_debug.as_ref().unwrap();
+            assert_eq!(pending.action_id, second.id());
+            assert!(!pending.transport_accepted);
+            assert!(receipts.try_recv().is_err());
+        }
+        assert!(matches!(
+            output.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]

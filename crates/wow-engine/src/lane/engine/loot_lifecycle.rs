@@ -351,10 +351,11 @@ impl LaneEngine {
         // Prefer an arrival already in progress, then the first ready kill. A
         // delayed retry must not keep another eligible corpse from being looted.
         let ready = |(target, queued_at, cached): &QueuedCorpse| {
-            !self
-                .loot_retry_after
-                .get(target)
-                .is_some_and(|(_, retry)| retry.is_some_and(|deadline| deadline > now))
+            !self.arrival_target_deferred(*target, now)
+                && !self
+                    .loot_retry_after
+                    .get(target)
+                    .is_some_and(|(_, retry)| retry.is_some_and(|deadline| deadline > now))
                 && (state
                     .entities
                     .0
@@ -371,9 +372,11 @@ impl LaneEngine {
         let Some(&(target, _, _)) = selected else {
             let (target, _, _) = self.post_combat_loot.front()?;
             self.waiting(format!(
-                "post-combat corpse {target} is waiting for death evidence or its loot retry delay"
+                "post-combat corpse {target} is waiting for death evidence or an interaction/loot retry delay"
             ));
-            return Some(true);
+            // A delayed corpse is still eligible for its later retry, but no
+            // actionable loot work currently needs to own the scheduler.
+            return None;
         };
         let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
         tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "global post-combat corpse loot selected before next mission target");

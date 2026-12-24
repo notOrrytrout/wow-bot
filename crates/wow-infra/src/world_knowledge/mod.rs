@@ -10,8 +10,8 @@ pub use creature_rank::{CreatureRank, creature_rank};
 pub use azerothcore::{
     AzerothCoreCatalog, CatalogProvenance, FishingItem, GatherNode, GatheringKind, GeneratorSource,
     HashedSourceFile, KnowledgeEntityKind, QuestActionHintCandidate, QuestCatalogSource,
-    QuestItemUseRule, QuestKnowledge, QuestSpellRule, QuestStartLocation, TrainerService,
-    VendorKind, VendorService, WorldDataSource, embedded_azerothcore_catalog,
+    QuestItemUseRule, QuestKnowledge, QuestRelationSource, QuestSpellRule, QuestStartLocation,
+    TrainerService, VendorKind, VendorService, WorldDataSource, embedded_azerothcore_catalog,
     load_azerothcore_catalog,
 };
 

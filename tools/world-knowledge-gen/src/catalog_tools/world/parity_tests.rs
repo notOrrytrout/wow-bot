@@ -1,17 +1,24 @@
 //! Standalone generator fixtures: no running server, Python, or installed DBC.
 use super::*;
 use crate::dbc::fixtures::bytes as dbc_bytes;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("wow-world-native-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "wow-world-native-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&path).unwrap();
         let fixture = Self(path);
         fs::create_dir_all(fixture.0.join(SQL_LAYOUT)).unwrap();
@@ -218,6 +225,21 @@ fn composite_stock_fixture_preserves_native_world_contract_and_lock_fallback() {
     assert_eq!(fallback["source"]["gather_lock_source"]["name"], "Lock.dbc");
     assert_eq!(fallback["gather_nodes"], output["gather_nodes"]);
     assert!(fallback["source"]["files"].get("lock_dbc.sql").is_some());
+}
+
+#[test]
+fn consolidated_world_includes_authored_tool_coverage_and_current_required_items() {
+    let (fixture, _) = stock_fixture();
+    let tools = explicit_spawn_targets(&json!({"quest_tools":{"123":[{"entry":25},{"entry":999}]},"quest_item_use_rules":{"123":{"kind":"creature","entry":11}}}))
+        .unwrap();
+    let output = build_with_explicit_targets(&fixture.0, None, Some(&tools)).unwrap();
+    assert_eq!(output["format_version"], 4);
+    assert_eq!(output["quest_required_items"], json!([501, 502]));
+    assert!(output["creature_spawns"].as_array().unwrap().iter().any(|entry| entry["entry_id"] == 11 && !entry["spawns"].as_array().unwrap().is_empty()));
+    let spawns = output["gameobject_spawns"].as_array().unwrap();
+    assert!(spawns.iter().any(|entry| entry["entry_id"] == 25 && !entry["spawns"].as_array().unwrap().is_empty()));
+    assert!(!spawns.iter().any(|entry| entry["entry_id"] == 999));
+    assert!(explicit_spawn_targets(&json!({"quest_tools":{"123":[{"entry":0}]}})).is_err());
 }
 
 #[test]

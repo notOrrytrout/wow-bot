@@ -6,25 +6,44 @@ use wow_infra::logging::wait_evidence::{is_wait_record, summarize_wait_evidence}
 pub fn progress_record(row: &Value) -> bool {
     is_wait_record(row)
         || (row["stream"] == "transitions"
-            && (matches!(
-                row["record_type"].as_str(),
-                Some(
-                    "run_started"
-                        | "quest_work_selected"
-                        | "quest_acceptance_confirmed"
-                        | "quest_progress_confirmed"
-                        | "quest_reward_confirmed"
-                        | "quest_list_confirmed"
-                        | "quest_direct_offer_confirmed"
-                        | "quest_direct_dialog_confirmed"
-                        | "quest_list_timeout"
-                        | "quest_turn_in_result"
-                        | "progress_recovery"
-                        | "progress_watchdog"
-                        | "death_transition"
-                        | "combat_survival_decision"
-                )
-            )))
+            && (milestones::is_quest_completion(row["record_type"].as_str())
+                || matches!(
+                    row["record_type"].as_str(),
+                    Some(
+                        "run_started"
+                            | "quest_work_selected"
+                            | "quest_acceptance_confirmed"
+                            | "quest_progress_confirmed"
+                            | "quest_list_confirmed"
+                            | "quest_direct_offer_confirmed"
+                            | "quest_direct_dialog_confirmed"
+                            | "quest_list_timeout"
+                            | "quest_turn_in_result"
+                            | "progress_recovery"
+                            | "progress_watchdog"
+                            | "death_transition"
+                            | "combat_survival_decision"
+                    )
+                )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_retains_both_completion_labels_without_receipt_inference() {
+        for kind in ["quest_reward_confirmed", "quest_completion_confirmed"] {
+            let row = json!({"stream":"transitions", "record_type":kind, "quest":10, "unix_ms":25});
+            assert!(progress_record(&row));
+            let report = progress(&[row], 1, None, None, json!({}), false);
+            assert_eq!(report["window"]["last_retained_quest_event_ms"], 25);
+            assert_eq!(
+                report["milestones"]["last_reward"]["latest"]["reward_item_receipt"],
+                "unverified"
+            );
+        }
+    }
 }
 
 pub fn progress(
@@ -63,20 +82,20 @@ pub fn progress(
     let timestamps = || {
         rows.iter()
             .filter(|row| {
-                matches!(
-                    row["record_type"].as_str(),
-                    Some(
-                        "quest_work_selected"
-                            | "quest_acceptance_confirmed"
-                            | "quest_progress_confirmed"
-                            | "quest_reward_confirmed"
-                            | "quest_list_confirmed"
-                            | "quest_direct_offer_confirmed"
-                            | "quest_direct_dialog_confirmed"
-                            | "quest_list_timeout"
-                            | "quest_turn_in_result"
+                milestones::is_quest_completion(row["record_type"].as_str())
+                    || matches!(
+                        row["record_type"].as_str(),
+                        Some(
+                            "quest_work_selected"
+                                | "quest_acceptance_confirmed"
+                                | "quest_progress_confirmed"
+                                | "quest_list_confirmed"
+                                | "quest_direct_offer_confirmed"
+                                | "quest_direct_dialog_confirmed"
+                                | "quest_list_timeout"
+                                | "quest_turn_in_result"
+                        )
                     )
-                )
             })
             .filter_map(|row| row["unix_ms"].as_u64())
     };

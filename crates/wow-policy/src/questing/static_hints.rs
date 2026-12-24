@@ -118,6 +118,14 @@ pub fn quest_item_use_rule(quest: u32) -> Option<&'static QuestItemUseRule> {
     embedded_azerothcore_catalog().quest_item_use_rule(quest)
 }
 
+pub fn scripted_item_target_spawns(
+    quest: u32,
+    map: u32,
+    from: Vec3,
+) -> Option<(Vec<Vec3>, wow_infra::world_knowledge::QuestRelationSource)> {
+    embedded_azerothcore_catalog().scripted_item_target_spawns(quest, map, from)
+}
+
 pub fn nearest_item_source(item: u32, map: u32, from: Vec3) -> Option<Vec3> {
     embedded_azerothcore_catalog().nearest_item_source(item, map, from)
 }

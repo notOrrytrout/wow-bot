@@ -28,13 +28,14 @@ pub(super) struct TurnInSearchFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DetourMode {
     Flank(usize),
+    GeometryFlank(usize),
     Backtrack,
 }
 
 impl DetourMode {
     pub(super) fn candidates(self) -> usize {
         match self {
-            Self::Flank(batch) => FLANKS[batch].1.len(),
+            Self::Flank(batch) | Self::GeometryFlank(batch) => FLANKS[batch].1.len(),
             Self::Backtrack => 1,
         }
     }
@@ -51,6 +52,7 @@ pub(super) struct TurnInRetry {
     pub(super) remembered: Vec<Vec3>,
     prior_origin: Option<WorldPosition>,
     pub(super) next_at: Instant,
+    geometry_only: bool,
     batches: u32,
     next_profile: usize,
     backtrack_tried: bool,
@@ -70,12 +72,30 @@ impl TurnInRetry {
             remembered,
             prior_origin,
             next_at: now,
+            geometry_only: false,
             batches: 0,
             next_profile: 0,
             backtrack_tried: false,
             interrupted_flanks: 0,
             rejected_at: None,
         }
+    }
+
+    /// A geometry failure has no fabricated threat anchor. Try each existing
+    /// flank profile once, then await a changed position or real giver.
+    pub(super) fn for_geometry(goal: WorldPosition, now: Instant) -> Self {
+        let mut retry = Self::new(goal, None, Vec::new(), now);
+        retry.geometry_only = true;
+        retry.cool_down(now);
+        retry
+    }
+
+    pub(super) fn geometry_only(&self) -> bool {
+        self.geometry_only
+    }
+
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        now >= self.next_at && (!self.geometry_only || self.batches < FLANKS.len() as u32)
     }
 
     fn cool_down(&mut self, now: Instant) {
@@ -116,7 +136,9 @@ impl TurnInRetry {
         self.cool_down(now);
         // A planning-only miss may be reconsidered later. An actually
         // walked-and-failed approach is barred until material evidence changes.
-        if let (Some(from), DetourMode::Flank(batch)) = (dispatched_from, attempt.mode) {
+        if let (Some(from), DetourMode::Flank(batch) | DetourMode::GeometryFlank(batch)) =
+            (dispatched_from, attempt.mode)
+        {
             self.interrupted_flanks |= 1 << batch;
             self.rejected_at
                 .get_or_insert_with(|| (from, live.to_vec()));
@@ -129,7 +151,7 @@ impl TurnInRetry {
         current: &[Vec3],
         now: Instant,
     ) -> Option<(WorldPosition, TurnInAttempt)> {
-        if now < self.next_at {
+        if !self.ready(now) {
             return None;
         }
         if self.rejected_at.as_ref().is_some_and(|(from, prior)| {
@@ -169,7 +191,11 @@ impl TurnInRetry {
         Some((
             self.goal,
             TurnInAttempt {
-                mode: DetourMode::Flank(batch),
+                mode: if self.geometry_only {
+                    DetourMode::GeometryFlank(batch)
+                } else {
+                    DetourMode::Flank(batch)
+                },
                 remembered: self.remembered.clone(),
             },
         ))
@@ -206,7 +232,10 @@ impl LaneEngine {
         let Some(failure) = self.turn_in_search_failures.get(&quest) else {
             return false;
         };
-        if failure.origin.map != player.map || !self.can_retry_turn_in_around_danger(quest, now) {
+        if failure.origin.map != player.map
+            || !self.turn_in_search_hint_in_failed_area(quest, player)
+            || !self.can_retry_turn_in_alternate(quest, now)
+        {
             return false;
         }
         let Some(retry) = failure.retry.as_ref() else {
@@ -376,7 +405,11 @@ pub(super) fn plan_alternate(
     danger: &[Vec3],
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<PlannedRoute, NavigationError> {
-    let DetourMode::Flank(batch) = attempt.mode else {
+    let batch = match attempt.mode {
+        DetourMode::Flank(batch) | DetourMode::GeometryFlank(batch) => Some(batch),
+        DetourMode::Backtrack => None,
+    };
+    let Some(batch) = batch else {
         if cancelled() {
             return Err(NavigationError::RoutePlanningCancelled);
         }
@@ -385,8 +418,20 @@ pub(super) fn plan_alternate(
             .then_some(plan)
             .ok_or(NavigationError::RetryExhausted);
     };
-    let Some(anchor) = attempt.remembered.first() else {
-        return Err(NavigationError::RetryExhausted);
+    // For a looped or otherwise invalid geometric corridor, sample ordinary
+    // flank waypoints about the route midpoint. These are planning candidates,
+    // never asserted walkable surfaces; the same ground planner validates them.
+    let anchor = if matches!(attempt.mode, DetourMode::GeometryFlank(_)) {
+        Vec3::new(
+            (start.point.x + destination.x) * 0.5,
+            (start.point.y + destination.y) * 0.5,
+            (start.point.z + destination.z) * 0.5,
+        )
+    } else {
+        *attempt
+            .remembered
+            .first()
+            .ok_or(NavigationError::RetryExhausted)?
     };
     let dx = destination.x - start.point.x;
     let dy = destination.y - start.point.y;
@@ -401,6 +446,7 @@ pub(super) fn plan_alternate(
     // Try it in only one profile so a physically interrupted route is not
     // immediately repeated under the names of the other flank profiles.
     if batch == 0
+        && !matches!(attempt.mode, DetourMode::GeometryFlank(_))
         && attempt.remembered.iter().all(|old| !danger.contains(old))
         && let Ok(plan) = controller.plan_route_cancellable(start, destination, &route_cancelled)
         && checked_arrival(&plan, start.point, destination, danger)
@@ -442,9 +488,11 @@ fn flank_planning_interruption(
 }
 
 fn checked_arrival(plan: &PlannedRoute, from: Vec3, to: Vec3, danger: &[Vec3]) -> bool {
-    plan.points()
-        .last()
-        .is_some_and(|end| turn_in_search_arrived(*end, to))
+    plan.integrity_issue().is_none()
+        && plan
+            .points()
+            .last()
+            .is_some_and(|end| turn_in_search_arrived(*end, to))
         && route_is_clear(from, plan.points(), danger)
 }
 
@@ -458,6 +506,28 @@ mod tests {
             point: Vec3::new(x, y, 0.),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn geometry_only_turn_in_attempts_use_each_flank_once_and_then_yield() {
+        let now = Instant::now();
+        let goal = pos(126., 0.);
+        let player = pos(0., 0.);
+        let mut retry = TurnInRetry::for_geometry(goal, now);
+        assert!(retry.geometry_only());
+        assert!(!retry.ready(now));
+        for batch in 0..FLANKS.len() {
+            let due = retry.next_at;
+            let (destination, attempt) = retry.next_attempt(player, &[], due).unwrap();
+            assert_eq!(destination, goal);
+            assert_eq!(attempt.mode, DetourMode::GeometryFlank(batch));
+            assert!(attempt.remembered.is_empty(), "do not invent threats");
+            retry.interrupt(&attempt, due, None, &[]);
+            assert!(retry.next_attempt(player, &[], due).is_none());
+        }
+        let later = retry.next_at + Duration::from_secs(600);
+        assert!(!retry.ready(later));
+        assert!(retry.next_attempt(player, &[], later).is_none());
     }
 
     #[test]

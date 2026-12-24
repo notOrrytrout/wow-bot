@@ -423,6 +423,35 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_itemless_reward_offer_proves_no_item_space_needed() {
+        let mut bytes = Vec::new();
+        bytes.extend(77_u64.to_le_bytes());
+        bytes.extend(42_u32.to_le_bytes());
+        bytes.extend(b"title\0reward\0");
+        bytes.extend([0; 9]); // auto finish, flags, suggested players
+        bytes.extend(0_u32.to_le_bytes()); // emotes
+        bytes.extend(0_u32.to_le_bytes()); // choices
+        let guaranteed = bytes.len();
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend([0; (11 + 3 * 5) * 4]);
+        let itemless = |body: &[u8]| {
+            matches!(parse_quest_offer_reward(body),
+            Some(ProtocolObservation::QuestTurnInDialog { dialog, .. }) if dialog.stage.proven_itemless())
+        };
+        assert!(itemless(&bytes));
+        assert!(!itemless(&bytes[..bytes.len() - 1]));
+        let mut nonempty = bytes.clone();
+        nonempty[guaranteed..guaranteed + 4].copy_from_slice(&1_u32.to_le_bytes());
+        nonempty.splice(
+            guaranteed + 4..guaranteed + 4,
+            [1_u32, 1, 0].into_iter().flat_map(u32::to_le_bytes),
+        );
+        assert!(!itemless(&nonempty));
+        bytes[guaranteed + 4 + 5 * 4..guaranteed + 4 + 6 * 4].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(!itemless(&bytes));
+    }
+
+    #[test]
     fn quest_rejection_packets_are_not_reward_completion() {
         assert!(matches!(
             quest_observations(0x018F, &5_u32.to_le_bytes()).as_slice(),
@@ -1800,11 +1829,26 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
         reward_items.push(item);
         offset = offset.checked_add(12)?;
     }
+    // Matching AzerothCore PlayerMenu::SendQuestGiverOfferReward writes
+    // guaranteed-item count/12-byte entries, eleven reward words and three
+    // arrays of five reputation words after the choice list. Only an exact
+    // complete itemless offer proves that no reward inventory slot is needed.
+    // Legacy/truncated observations may still supply choice IDs, but cannot
+    // grant the itemless exception.
+    let itemless = choice_count == 0
+        && u32_le_at(body, offset) == Some(0)
+        && offset.checked_add(4 + (11 + 3 * 5) * 4) == Some(body.len())
+        && u32_le_at(body, offset + 4 + 5 * 4) == Some(0) // reward spell
+        && u32_le_at(body, offset + 4 + 6 * 4) == Some(0) // reward spell cast
+        && giver.0 != 0 && quest != 0;
     Some(ProtocolObservation::QuestTurnInDialog {
         quest,
         dialog: QuestTurnInDialog {
             giver,
-            stage: QuestTurnInStage::OfferReward { reward_items },
+            stage: QuestTurnInStage::OfferReward {
+                reward_items,
+                itemless,
+            },
         },
     })
 }

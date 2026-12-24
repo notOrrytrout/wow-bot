@@ -426,10 +426,14 @@ pub fn item_score_with_spec(
         metadata.armor as f32 * armor_weight(class, spec_tree, metadata.inventory_type);
     // For a warrior's plain gray/white armor, use the protection it
     // actually provides rather than treating item level or color as a stat.
+    // Starter gear in an armor-bearing slot can have zero armor; it must
+    // use the same scale as its replacement. Keep non-armor items (such as
+    // rings) on their existing score when they supply no armor.
+    let armor_bearing_slot = matches!(metadata.inventory_type, 1 | 3 | 5..=10 | 14 | 16 | 20);
     if class == 1
         && metadata.item_class == 4
         && metadata.quality <= 1
-        && metadata.armor > 0
+        && (metadata.armor > 0 || armor_bearing_slot)
         && metadata.use_spell_id == 0
         && metadata.stats.iter().all(|&(_, value)| value == 0)
     {
@@ -883,6 +887,45 @@ mod tests {
             .insert(100, weapon(13, 7, 40.0));
         state.inventory.equipped_items.insert(MAIN_HAND, 100);
         state
+    }
+
+    #[test]
+    fn plain_warrior_armor_scores_zero_protection_on_the_same_scale() {
+        let recruits = ItemTemplateMetadata {
+            item_class: 4,
+            inventory_type: 8,
+            quality: 1,
+            item_level: 1,
+            ..Default::default()
+        };
+        let chain = ItemTemplateMetadata {
+            subclass: 3,
+            item_level: 5,
+            armor: 46,
+            ..recruits.clone()
+        };
+        for spec in [None, Some(0), Some(2)] {
+            let old = item_score_with_spec(&recruits, 1, spec);
+            let new = item_score_with_spec(&chain, 1, spec);
+            assert_eq!(old, 0.0);
+            assert!(score_improves_by_fraction(new, old, 0.05));
+        }
+        assert!(item_score_with_spec(&recruits, 8, None) > 0.0);
+        let ring = ItemTemplateMetadata {
+            inventory_type: 11,
+            ..recruits.clone()
+        };
+        assert!(item_score_with_spec(&ring, 1, None) > 0.0);
+        let stat_bearing = ItemTemplateMetadata {
+            stats: vec![(4, 2)],
+            ..recruits.clone()
+        };
+        assert!(item_score_with_spec(&stat_bearing, 1, None) > 0.0);
+        let spell_bearing = ItemTemplateMetadata {
+            use_spell_id: 1,
+            ..recruits
+        };
+        assert!(item_score_with_spec(&spell_bearing, 1, None) > 0.0);
     }
 
     #[test]

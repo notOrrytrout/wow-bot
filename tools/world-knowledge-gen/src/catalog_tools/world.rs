@@ -337,6 +337,14 @@ fn revision(root: &Path) -> Option<String> {
 }
 
 pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
+    build_with_explicit_targets(root, dbc, None)
+}
+
+fn build_with_explicit_targets(
+    root: &Path,
+    dbc: Option<&Path>,
+    explicit: Option<&ExplicitSpawnTargets>,
+) -> Result<Value> {
     let sql = WorldSql(root.join(SQL_LAYOUT));
     for table in REQUIRED {
         ensure!(
@@ -486,6 +494,10 @@ pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
     for item in &objective_items {
         objective_creatures.extend(creature_sources.get(item).into_iter().flatten());
     }
+    if let Some(targets) = explicit {
+        objective_creatures.extend(&targets.creatures);
+        objective_objects.extend(&targets.objects);
+    }
     let relevant: Set = objective_creatures
         .iter()
         .chain(&start_npcs)
@@ -608,8 +620,8 @@ pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
         &refs,
         &go_loot,
     );
-    for item in objective_items {
-        objective_objects.extend(object_sources.get(&item).into_iter().flatten());
+    for item in &objective_items {
+        objective_objects.extend(object_sources.get(item).into_iter().flatten());
     }
 
     let quest_classes = &quest_classes;
@@ -683,8 +695,8 @@ pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
         .into_iter()
         .map(|(id, name)| json!({"item_id":id,"name":name}))
         .collect();
-    Ok(json!({
-        "format_version":3,
+    let mut world = json!({
+        "format_version":if explicit.is_some() { 4 } else { 3 },
         "source":{"project":"AzerothCore/azerothcore-wotlk","source_layout":SQL_LAYOUT,"azerothcore_commit":revision(root),
             "generator":{"name":"wow-bot-build-world-knowledge","schema_version":1},"files":files,
             "gather_lock_source":{"name":lock_source.file_name().context("lock source file name")?.to_string_lossy(),
@@ -695,7 +707,56 @@ pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
         "creature_spawns":output_spawns(objective_creatures,&npc_spawns),
         "gameobject_spawns":output_spawns(objective_objects,&go_spawns),
         "vendor_services":vendors,"trainer_services":trainers,"gather_nodes":gather_nodes,"fishing_items":fishing
-    }))
+    });
+    if explicit.is_some() {
+        world["quest_required_items"] = json!(objective_items);
+    }
+    Ok(world)
+}
+
+#[derive(Default)]
+struct ExplicitSpawnTargets {
+    creatures: Set,
+    objects: Set,
+}
+
+fn explicit_spawn_targets(catalog: &Value) -> Result<ExplicitSpawnTargets> {
+    let mut targets = ExplicitSpawnTargets::default();
+    let entry = |record: &Value| {
+        record["entry"]
+            .as_i64()
+            .filter(|id| (1..=i64::from(u32::MAX)).contains(id))
+            .context("invalid explicit quest target entry")
+    };
+    if let Some(tools) = catalog.get("quest_tools") {
+        for records in tools
+            .as_object()
+            .context("quest_tools must be an object")?
+            .values()
+        {
+            for record in records
+                .as_array()
+                .context("quest tool list must be an array")?
+            {
+                targets.objects.insert(entry(record)?);
+            }
+        }
+    }
+    if let Some(rules) = catalog.get("quest_item_use_rules") {
+        for rule in rules
+            .as_object()
+            .context("quest_item_use_rules must be an object")?
+            .values()
+        {
+            let target_kind = match rule["kind"].as_str() {
+                Some("creature") => &mut targets.creatures,
+                Some("gameobject" | "game_object") => &mut targets.objects,
+                _ => bail!("invalid explicit quest target kind"),
+            };
+            target_kind.insert(entry(rule)?);
+        }
+    }
+    Ok(targets)
 }
 
 pub(super) fn run(args: &[OsString], consolidated: bool) -> Result<()> {
@@ -733,13 +794,20 @@ pub(super) fn run(args: &[OsString], consolidated: bool) -> Result<()> {
             crate::checkout_root()
                 .join("crates/wow-infra/data/world-knowledge/azerothcore-catalog.json")
         });
-        let world = build(root, Some(&dbc))?;
+        let inherited_hash = sha256(&input)?;
         let mut catalog = quest::build(root, &dbc, &input)?;
+        ensure!(
+            sha256(&input)? == inherited_hash,
+            "inherited quest catalog changed during generation"
+        );
+        let explicit = explicit_spawn_targets(&catalog)?;
+        let world = build_with_explicit_targets(root, Some(&dbc), Some(&explicit))?;
         catalog["catalog_format_version"] = json!(1);
         catalog["provenance"] = json!({"project":"AzerothCore/azerothcore-wotlk",
             "azerothcore_commit":world["source"]["azerothcore_commit"],
             "quest_catalog":catalog["source"],"world_data":world["source"],
-            "note":"AzerothCore revision is null when the supplied source is not a Git checkout; source file hashes remain available."});
+            "inherited_quest_catalog_sha256":inherited_hash,
+            "note":"Generated world format 4 supplies current item sources, objective and explicit scripted-target/tool spawns, turn-ins and quest-required item IDs. Quest definitions and authored setup tools are inherited from the supplied quest catalog; generated spell and item-use rules are refreshed separately. AzerothCore revision is null outside a Git checkout."});
         catalog["world"] = world;
         atomic_json(&output, &catalog)?;
         println!(

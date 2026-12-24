@@ -46,7 +46,12 @@ data, and malformed catalog entries are rejected. Rejected legs remain
 unavailable and are logged with the transport entry and stop pair.
 
 For a map-aware travel goal, the engine finds a shortest chain of validated
-legs from the current map to the goal map. A local same-map leg can also be
+legs from the current map to the goal map. Among equal minimum-hop paths,
+it ranks validated parallel legs by the position-aware lower bound on walking
+distance. This retains monotonic map progress rather than selecting a
+longer-hop loop. It does not certify that the walking portion is reachable;
+the usual ground route and observed passenger checks still apply. A local
+same-map leg can also be
 selected after ordinary ground navigation fails, when the authored stops
 match the pickup and destination floors or provide a useful local ferry link.
 All platform types share one lifecycle. It approaches each authored boarding

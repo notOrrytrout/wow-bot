@@ -18,7 +18,9 @@ fn prune(entries: &mut VecDeque<Value>, now: u64) {
         {
             entry["terminal"] = json!(true);
             entry["phase"] = json!("unknown");
+            entry["status"] = json!("unknown");
             entry["reason"] = json!("receipt_deadline_elapsed");
+            entry["completion_evidence"] = Value::Null;
             entry["updated_unix_ms"] = json!(now);
         }
     }
@@ -41,8 +43,11 @@ fn prune(entries: &mut VecDeque<Value>, now: u64) {
 }
 impl Receipts {
     pub fn queue(&self, lane: LaneId, request: &DebugGameplayRequest) -> Result<(), &'static str> {
-        let now = Millis::wall_clock_now().0;
         let mut lanes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Millis::wall_clock_now().0;
+        if now >= request.expires_unix_ms {
+            return Err("debug_action_expired");
+        }
         let entries = lanes.entry(lane).or_default();
         prune(entries, now);
         if entries
@@ -81,6 +86,8 @@ impl Receipts {
             return;
         };
         let now = Millis::wall_clock_now().0;
+        // Enforce the same terminal deadline whether or not a reader has queried the receipt.
+        prune(entries, now);
         for entry in entries.iter_mut().filter(|entry| {
             entry["terminal"] == false && entry["worker_generation"] == worker.get()
         }) {
@@ -306,6 +313,80 @@ mod tests {
         assert_eq!(terminal["phase"], "unknown");
         assert_eq!(terminal["dispatch_outcome"], "transport_accepted");
         assert!(terminal["completion_evidence"].is_null());
+    }
+
+    #[test]
+    fn expired_request_does_not_create_a_queued_receipt() {
+        let receipts = Receipts::default();
+        let lane = LaneId(1);
+        let request = DebugGameplayRequest {
+            request_id: 11,
+            expected_run_id: "test".into(),
+            expected_worker: WorkerGeneration(2),
+            expires_unix_ms: 0,
+            action: DebugGameplayAction::Hold { seconds: 10 },
+        };
+        assert_eq!(receipts.queue(lane, &request), Err("debug_action_expired"));
+        assert!(receipts.query(lane, Some(11), 1).is_empty());
+    }
+
+    #[test]
+    fn expired_receipts_remain_terminal_unknown_regardless_of_query_order() {
+        use wow_domain::EntityId;
+        for query_first in [false, true] {
+            let receipts = Receipts::default();
+            let lane = LaneId(1);
+            let worker = WorkerGeneration(2);
+            let vendor = EntityId(1);
+            let request = DebugGameplayRequest {
+                request_id: 12,
+                expected_run_id: "test".into(),
+                expected_worker: worker,
+                expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                action: DebugGameplayAction::VendorList { vendor },
+            };
+            receipts.queue(lane, &request).unwrap();
+            receipts.update(
+                lane,
+                worker,
+                DebugReceiptUpdate {
+                    request_id: 12,
+                    status: "dispatched".into(),
+                    reason: "proxy_transport_accepted".into(),
+                    terminal: false,
+                    vendor_quote: None,
+                },
+            );
+            // Move the synthetic receipt's deadline into the past, without sleeping.
+            receipts.0.lock().unwrap().get_mut(&lane).unwrap()[0]["deadline_unix_ms"] = json!(0);
+            if query_first {
+                assert_eq!(receipts.query(lane, Some(12), 1)[0]["phase"], "unknown");
+            }
+            let late = DebugReceiptUpdate {
+                request_id: 12,
+                status: "vendor_quote_observed".into(),
+                reason: "matching_current_vendor_list".into(),
+                terminal: true,
+                vendor_quote: Some(wow_control_proto::DebugVendorQuote {
+                    vendor,
+                    offers: Vec::new(),
+                    offers_truncated: false,
+                }),
+            };
+            receipts.update(lane, worker, late.clone());
+            let result = receipts.query(lane, Some(12), 1).remove(0);
+            assert_eq!(result["phase"], "unknown", "query_first={query_first}");
+            assert_eq!(result["status"], "unknown");
+            assert_eq!(result["reason"], "receipt_deadline_elapsed");
+            assert_eq!(result["terminal"], true);
+            assert_eq!(result["dispatch_outcome"], "dispatched");
+            assert!(result["completion_evidence"].is_null());
+            assert!(result["vendor"].is_null());
+            assert!(result["offers"].is_null());
+            receipts.lost(lane, worker);
+            receipts.update(lane, worker, late);
+            assert_eq!(receipts.query(lane, Some(12), 1), vec![result]);
+        }
     }
 
     #[test]

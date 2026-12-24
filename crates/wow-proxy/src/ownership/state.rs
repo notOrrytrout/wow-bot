@@ -91,11 +91,7 @@ impl OwnershipSnapshot {
         self.attendance == AccountAttendance::PlayerPresent
     }
     pub fn bot_allowed(self) -> bool {
-        matches!(
-            self.attended_control,
-            AttendedControlState::PlayerAttachedBotOn
-        ) || (self.attended_control == AttendedControlState::Unattended
-            && self.mode == ControlMode::Bot)
+        self.permits(ClientKind::Bot)
     }
 
     /// Whether the session still has bot assistance enabled, including while
@@ -265,11 +261,51 @@ mod tests {
         let a = o.begin(ControlMode::Manual);
         assert!(!o.snapshot().permits(ClientKind::Bot));
         assert!(!o.snapshot().permits(ClientKind::Player));
+        assert!(!o.snapshot().bot_allowed());
         let b = o.begin(ControlMode::Manual);
         assert_ne!(a.generation, b.generation);
+        let current = o.snapshot();
         assert!(!o.commit(a));
+        assert!(!o.fail(a));
+        assert_eq!(o.snapshot(), current);
         assert!(o.commit(b));
-        assert!(o.snapshot().permits(ClientKind::Player));
+        let committed = o.snapshot();
+        assert!(!o.commit(b));
+        assert!(!o.fail(b));
+        assert_eq!(o.snapshot(), committed);
+        assert!(committed.permits(ClientKind::Player));
+    }
+
+    #[test]
+    fn reported_bot_authority_stays_fenced_during_handoff_and_reconnect() {
+        for attended in [false, true] {
+            let mut ownership = AccountOwnership::default();
+            if attended {
+                ownership.player_attached_bot_on();
+            }
+            let manual = ownership.begin(ControlMode::Manual);
+            let snapshot = ownership.snapshot();
+            assert!(snapshot.transitioning());
+            assert!(!snapshot.bot_allowed());
+            assert!(!snapshot.permits(ClientKind::Player));
+            assert!(ownership.commit(manual));
+
+            let bot = ownership.begin(ControlMode::Bot);
+            let snapshot = ownership.snapshot();
+            assert!(snapshot.transitioning());
+            assert!(!snapshot.bot_allowed());
+            assert!(!snapshot.permits(ClientKind::Player));
+            assert!(ownership.fail(bot));
+            assert!(!ownership.snapshot().bot_allowed());
+
+            let reconnect = ownership.reconnect();
+            let snapshot = ownership.snapshot();
+            assert!(snapshot.transitioning());
+            assert!(!snapshot.bot_allowed());
+            assert!(!snapshot.permits(ClientKind::Player));
+            assert!(ownership.fail(reconnect));
+            assert!(!ownership.snapshot().bot_allowed());
+        }
     }
 
     #[test]

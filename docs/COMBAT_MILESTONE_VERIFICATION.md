@@ -133,9 +133,17 @@ transport acknowledgment and an unrelated rank result, and still sends
 a basic attack instead of requeueing. A matching server cast observation
 then permits the next queue. Separate cases cover failure, timeout,
 scope reset, unlearned or unrelated spells, and retained CLI evidence.
-The scoped policy, engine and CLI suite passed 673 tests, with three
-existing ignores and the same five sandbox-blocked socket fixtures
-excluded. No live cast, hit, or damage was observed.
+The historical scoped policy, engine and CLI suite passed 673 tests, with
+three existing ignores and the same five sandbox-blocked socket fixtures
+excluded. No live cast, hit, or damage was observed in that offline pass.
+The later documentation review did not rerun this suite.
+
+The separately reported 64–197 ms interval measured consumption-to-requeue,
+not the initial moment the ability became usable. The original timing evidence
+was not independently recovered in the later review. Queue submission,
+acceptance, execution and a hit or damage remain distinct observations. The
+interval does not establish actual client-server parity, first-readiness timing,
+or successful execution. The Warrior milestone remains partial.
 
 ### Next offline batch: shared gameplay rules
 

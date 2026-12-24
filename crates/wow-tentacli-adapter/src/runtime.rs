@@ -27,6 +27,33 @@ use wow_state::{ProtocolObservation, capabilities::TalentRank, inventory::Invent
 use crate::objects::{object_to_entity, object_to_entity_for_player};
 mod motion;
 
+fn backpack_capacity_observation(
+    previous: Option<u16>,
+    current: Option<u16>,
+) -> Option<ProtocolObservation> {
+    (previous != current).then_some(match current {
+        Some(count) => ProtocolObservation::InventoryFreeSlots { count },
+        None => ProtocolObservation::InventoryFreeSlotsUnavailable,
+    })
+}
+
+#[test]
+fn backpack_capacity_preserves_known_unknown_and_full_distinction() {
+    assert!(backpack_capacity_observation(None, None).is_none());
+    assert!(matches!(
+        backpack_capacity_observation(Some(4), None),
+        Some(ProtocolObservation::InventoryFreeSlotsUnavailable)
+    ));
+    assert!(matches!(
+        backpack_capacity_observation(None, Some(0)),
+        Some(ProtocolObservation::InventoryFreeSlots { count: 0 })
+    ));
+    assert!(matches!(
+        backpack_capacity_observation(Some(0), Some(3)),
+        Some(ProtocolObservation::InventoryFreeSlots { count: 3 })
+    ));
+}
+
 const SMSG_TALENTS_INFO: u16 = 0x04c0;
 const SMSG_TOTEM_CREATED: u16 = 0x0413;
 const SMSG_CANCEL_AUTO_REPEAT: u16 = 0x029c;
@@ -467,11 +494,19 @@ impl ObjectObservationRuntime {
             let guard = self.context.read().await;
             let mut inventory = None;
             let mut inventory_instances = None;
-            let mut backpack_free_slots = None;
             let mut permanent_enchants = BTreeMap::new();
-            if let Some(map) = objects(&guard) {
+            let map = objects(&guard);
+            let inventory_started = measure.then(Instant::now);
+            observe_own_inventory_evidence(
+                map,
+                self.player_guid,
+                &mut self.known_backpack_free_slots,
+                &mut self.last_money,
+                &mut self.known_equipment_condition,
+                &mut observations,
+            );
+            if let Some(map) = map {
                 object_count = Some(map.len() as u64);
-                let inventory_started = measure.then(Instant::now);
                 let names = object_names(&guard);
                 let lifecycle = object_lifecycle(&guard);
                 let player_faction = self
@@ -516,22 +551,10 @@ impl ObjectObservationRuntime {
                     && let Some(owner) = map.get(&PackedGuid(player.0))
                     && let Some(slots) = observed_backpack_slots(owner)
                 {
-                    backpack_free_slots = Some(
-                        slots
-                            .iter()
-                            .filter(|slot| slot.is_none_or(|guid| guid == 0))
-                            .count() as u16,
-                    );
                     inventory_instances = backpack_instances(slots, map, player);
                     if let Some(backpack) = &inventory_instances {
                         inventory = carried_counts(owner, backpack, map, player);
                     }
-                }
-                if self.known_backpack_free_slots != backpack_free_slots {
-                    observations.push(ProtocolObservation::InventoryFreeSlots {
-                        count: backpack_free_slots.unwrap_or(0),
-                    });
-                    self.known_backpack_free_slots = backpack_free_slots;
                 }
                 let ranged = self
                     .player_guid
@@ -548,19 +571,6 @@ impl ObjectObservationRuntime {
                     });
                     self.known_equipped_ranged_item = ranged.flatten();
                     self.equipment_observed = ranged.is_some();
-                }
-                let equipment_condition = self
-                    .player_guid
-                    .and_then(|player| map.values().find(|object| object.guid().0 == player.0))
-                    .and_then(|player| equipment_condition_of(player, map))
-                    .unwrap_or_default();
-                if self
-                    .player_guid
-                    .is_some_and(|player| map.values().any(|object| object.guid().0 == player.0))
-                    && self.known_equipment_condition != Some(equipment_condition)
-                {
-                    observations.push(ProtocolObservation::EquipmentCondition(equipment_condition));
-                    self.known_equipment_condition = Some(equipment_condition);
                 }
                 inventory_us = inventory_started.map(elapsed_us);
                 for object in map.values() {
@@ -754,12 +764,6 @@ impl ObjectObservationRuntime {
                         {
                             observations.push(ProtocolObservation::QuestJournalObserved);
                             self.quest_journal_observed = true;
-                        }
-                        if let Some(money) = player_money(object)
-                            && self.last_money != Some(money)
-                        {
-                            observations.push(ProtocolObservation::Money { copper: money });
-                            self.last_money = Some(money);
                         }
                     }
                     if let Some(effect) = entity.ground_effect.as_mut()
@@ -1018,6 +1022,51 @@ fn equipment_condition_of(
         }
     }
     Some(equipment_condition_from_durabilities(&durabilities))
+}
+
+/// Capacity, wallet and repair evidence are scoped to the observed local
+/// player. Loss of the map or owner is not an observed full backpack, empty
+/// wallet, or proof of healthy gear. Retire cached samples so unchanged
+/// values are emitted when the actual player becomes observable again.
+fn observe_own_inventory_evidence(
+    objects: Option<&ObjectMap>,
+    player: Option<EntityId>,
+    previous_capacity: &mut Option<u16>,
+    previous_money: &mut Option<u64>,
+    previous_condition: &mut Option<wow_state::inventory::EquipmentCondition>,
+    output: &mut Vec<ProtocolObservation>,
+) {
+    let owner = objects.zip(player).and_then(|(map, player)| {
+        map.get(&PackedGuid(player.0))
+            .filter(|object| object.object_type_id() == ObjectTypeId::Player)
+    });
+    let capacity = owner.and_then(observed_backpack_slots).map(|slots| {
+        slots
+            .iter()
+            .filter(|slot| slot.is_none_or(|guid| guid == 0))
+            .count() as u16
+    });
+    if let Some(observation) = backpack_capacity_observation(*previous_capacity, capacity) {
+        output.push(observation);
+        *previous_capacity = capacity;
+    }
+    let money = owner.and_then(player_money);
+    if money != *previous_money {
+        output.push(match money {
+            Some(copper) => ProtocolObservation::Money { copper },
+            None => ProtocolObservation::MoneyUnavailable,
+        });
+        *previous_money = money;
+    }
+    let condition = owner
+        .zip(objects)
+        .and_then(|(owner, map)| equipment_condition_of(owner, map));
+    if condition != *previous_condition {
+        output.push(ProtocolObservation::EquipmentCondition(
+            condition.unwrap_or_default(),
+        ));
+        *previous_condition = condition;
+    }
 }
 
 // The object processor merges sparse updates; omitted zero fields are the
@@ -2091,6 +2140,122 @@ mod tests {
             dynamic_object_fields: Default::default(),
             corpse_fields: Default::default(),
         }
+    }
+
+    #[test]
+    fn own_inventory_evidence_retires_missing_map_and_reemits_unchanged_values() {
+        let owner = EntityId(1);
+        let mut player = inventory_object(owner.0, ObjectTypeId::Player);
+        player
+            .player_fields
+            .insert(PlayerField::Coinage, FieldValue::Integer(37));
+        let mut slots = EMPTY_EQUIPPED.to_vec();
+        slots[0] = Some(10);
+        player
+            .player_fields
+            .insert(PlayerField::InvSlot, FieldValue::LongArray(slots));
+        let mut backpack = EMPTY_BACKPACK.to_vec();
+        backpack[0] = Some(11);
+        player
+            .player_fields
+            .insert(PlayerField::PackSlot, FieldValue::LongArray(backpack));
+        let mut item = inventory_object(10, ObjectTypeId::Item);
+        item.item_fields
+            .insert(ItemField::Owner, FieldValue::Long(owner.0));
+        item.item_fields
+            .insert(ItemField::MaxDurability, FieldValue::Integer(100));
+        item.item_fields
+            .insert(ItemField::Durability, FieldValue::Integer(15));
+        let mut other = inventory_object(2, ObjectTypeId::Player);
+        other
+            .player_fields
+            .insert(PlayerField::Coinage, FieldValue::Integer(999));
+        other.player_fields.insert(
+            PlayerField::InvSlot,
+            FieldValue::LongArray(EMPTY_EQUIPPED.to_vec()),
+        );
+        let mut map = ObjectMap::default();
+        map.insert(PackedGuid(owner.0), player);
+        map.insert(PackedGuid(10), item);
+        map.insert(PackedGuid(2), other);
+        let known_condition = wow_state::inventory::EquipmentCondition {
+            observed: true,
+            lowest_durability_percent: Some(15),
+            broken_items: 0,
+        };
+        let mut capacity = None;
+        let mut money = None;
+        let mut condition = None;
+        let mut project = |map: Option<&ObjectMap>| {
+            let mut output = Vec::new();
+            observe_own_inventory_evidence(
+                map,
+                Some(owner),
+                &mut capacity,
+                &mut money,
+                &mut condition,
+                &mut output,
+            );
+            output
+        };
+        let initially_known = project(Some(&map));
+        assert!(matches!(
+            initially_known.as_slice(),
+            [ProtocolObservation::InventoryFreeSlots { count: 15 }, ProtocolObservation::Money { copper: 37 }, ProtocolObservation::EquipmentCondition(value)]
+                if *value == known_condition
+        ));
+        assert!(project(Some(&map)).is_empty());
+
+        // A missing field on a partial player object is unknown, not empty.
+        let player = map.get_mut(&PackedGuid(owner.0)).unwrap();
+        let coinage = player.player_fields.remove(&PlayerField::Coinage).unwrap();
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::MoneyUnavailable]
+        ));
+        map.get_mut(&PackedGuid(owner.0))
+            .unwrap()
+            .player_fields
+            .insert(PlayerField::Coinage, coinage);
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::Money { copper: 37 }]
+        ));
+
+        // A temporarily missing equipped item must retire durability even while
+        // the wallet remains observed.
+        let item = map.remove(&PackedGuid(10)).unwrap();
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::EquipmentCondition(value)] if !value.observed
+        ));
+        map.insert(PackedGuid(10), item);
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::EquipmentCondition(value)] if *value == known_condition
+        ));
+
+        // Other player objects must not stand in for the local player or
+        // authorize wallet/repair actions while the owner is absent.
+        let player = map.remove(&PackedGuid(owner.0)).unwrap();
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::InventoryFreeSlotsUnavailable, ProtocolObservation::MoneyUnavailable, ProtocolObservation::EquipmentCondition(value)]
+                if !value.observed
+        ));
+        assert!(project(Some(&map)).is_empty());
+        map.insert(PackedGuid(owner.0), player);
+        assert!(matches!(
+            project(Some(&map)).as_slice(),
+            [ProtocolObservation::InventoryFreeSlots { count: 15 }, ProtocolObservation::Money { copper: 37 }, ProtocolObservation::EquipmentCondition(value)]
+                if *value == known_condition
+        ));
+        assert!(matches!(
+            project(None).as_slice(),
+            [ProtocolObservation::InventoryFreeSlotsUnavailable, ProtocolObservation::MoneyUnavailable, ProtocolObservation::EquipmentCondition(value)]
+                if !value.observed
+        ));
+        assert!(project(None).is_empty());
     }
 
     #[test]

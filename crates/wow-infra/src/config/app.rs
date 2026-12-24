@@ -195,9 +195,29 @@ impl AppConfig {
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         #[cfg(unix)]
-        crate::security::paths::secure_private_file(path)
-            .map_err(|e| format!("failed to secure private config {}: {e}", path.display()))?;
-        fs::write(path, format!("{body}\n"))
+        {
+            // Keep existing path/ownership checks, but never create an empty
+            // destination before the first successful atomic publication.
+            use crate::security::paths::{
+                reject_symlink_path, secure_private_dir, secure_private_file,
+            };
+            let protect = || -> std::io::Result<()> {
+                reject_symlink_path(path)?;
+                match fs::symlink_metadata(path) {
+                    Ok(_) => secure_private_file(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            secure_private_dir(parent)?;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            protect()
+                .map_err(|e| format!("failed to secure private config {}: {e}", path.display()))?;
+        }
+        crate::logging::structured::publish_private_bytes(path, format!("{body}\n").as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", path.display()))
     }
 
@@ -226,11 +246,8 @@ impl AppConfig {
         if self.memory.database_url_env.trim().is_empty() {
             return Err("memory.database_url_env must not be empty".into());
         }
-        if self.memory.required && std::env::var_os(&self.memory.database_url_env).is_none() {
-            return Err(format!(
-                "required persistent memory backend is unavailable: environment variable {} is not set",
-                self.memory.database_url_env
-            ));
+        if self.memory.required {
+            return Err("required persistent memory backend is unsupported: this build does not establish persistent memory at startup".into());
         }
         self.proxy
             .auth_bind
@@ -309,6 +326,41 @@ mod tests {
         }],
         "memory": {"database_url_env": "FIXTURE_MEMORY_URL"}
     }"#;
+
+    #[test]
+    fn atomic_config_save_replaces_complete_json_and_load_does_not_rewrite() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("wow-atomic-config-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("config.json");
+        let mut config: AppConfig = serde_json::from_str(MINIMAL_SUPPORTED_CONFIG).unwrap();
+        config.save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(before.ends_with(b"\n"));
+        let loaded = AppConfig::load(&path).unwrap();
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        config.setup_complete = true;
+        config.save(&path).unwrap();
+        assert!(AppConfig::load(&path).unwrap().setup_complete);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn required_memory_without_secure_backend_establishment_is_rejected() {
+        let mut config: AppConfig = serde_json::from_str(MINIMAL_SUPPORTED_CONFIG).unwrap();
+        config.validate().unwrap();
+        config.memory.required = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("required persistent memory backend is unsupported")
+        );
+    }
 
     #[test]
     fn supported_minimal_json_config_defaults_and_round_trips() {

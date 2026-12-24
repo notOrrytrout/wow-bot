@@ -290,8 +290,21 @@ pub fn connection_path(state: &Path, lane: LaneId) -> PathBuf {
 
 /// Write a complete private file before replacing the previous observation.
 pub fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    publish_private_bytes(path, &bytes)
+}
+
+/// Publish a complete file using the existing same-directory replacement path.
+/// Callers owning protected configuration must validate the destination first.
+pub(crate) fn publish_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_private_file(path, |file| file.write_all(bytes))
+}
+
+fn publish_private_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -308,7 +321,7 @@ pub fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
     };
-    let result = file.write_all(&bytes);
+    let result = write(&mut file);
     drop(file);
     let result = result.and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
@@ -411,6 +424,21 @@ fn process_commands<W: Write>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn atomic_publication_preserves_existing_contents_if_staged_write_fails() {
+        let root = test_dir("failed-staged-write");
+        let path = root.join("config.json");
+        publish_private_bytes(&path, b"old complete contents").unwrap();
+        let result = publish_private_file(&path, |file| {
+            file.write_all(b"partial new contents")?;
+            Err(std::io::Error::other("injected write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old complete contents");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn asynchronous_writer_preserves_the_enqueued_event_time() {

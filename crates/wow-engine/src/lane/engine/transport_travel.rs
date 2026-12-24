@@ -208,7 +208,7 @@ impl LaneEngine {
                 Some(leg)
             } else {
                 routes
-                    .route_for_maps(player.map, movement.destination.map)
+                    .route_for_positions(player, movement.destination)
                     .and_then(|route| route.into_iter().next())
             };
             let Some((entry, leg)) = selected_leg else {
@@ -505,6 +505,45 @@ mod tests {
             bot_allowed: allowed,
             world_transfer_held: held,
         }
+    }
+
+    #[tokio::test]
+    async fn position_aware_transport_selection_requires_validated_leg() {
+        let start = position(1, 0.0);
+        let destination = position(2, 200.0);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(start);
+        state.transport.attached = Some(false);
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.transport_routes = Some(Default::default());
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 1,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            2.0,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let movement = engine.pending_movement.take().unwrap();
+        assert!(engine.tick_transport_leg(movement, start, None, None).await);
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            proxy.try_recv().is_err(),
+            "no speculative movement without a validated leg"
+        );
+        assert!(
+            engine
+                .last_wait_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no validated leg route"))
+        );
     }
 
     #[tokio::test]

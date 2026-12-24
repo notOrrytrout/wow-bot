@@ -130,7 +130,39 @@ struct LaneIo {
     command_tx: mpsc::Sender<SupervisorCommand>,
     connection: std::sync::Mutex<connection::Session>,
     ready: AtomicBool,
+    last_heartbeat: std::sync::Mutex<Option<std::time::Instant>>,
     generation: WorkerGeneration,
+}
+
+impl LaneIo {
+    fn record_worker_event(&self, event: &WorkerEvent, lane: LaneId, now: std::time::Instant) {
+        match event {
+            WorkerEvent::Ready {
+                lane: id,
+                generation,
+            } if *id == lane && *generation == self.generation => {
+                self.ready.store(true, Ordering::Release);
+                *self.last_heartbeat.lock().unwrap() = Some(now);
+            }
+            WorkerEvent::Heartbeat {
+                lane: id,
+                generation,
+            } if *id == lane && *generation == self.generation => {
+                *self.last_heartbeat.lock().unwrap() = Some(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn transport_ready(&self, now: std::time::Instant) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && *self.worker_available.borrow()
+            && self
+                .last_heartbeat
+                .lock()
+                .unwrap()
+                .is_some_and(|last| now.saturating_duration_since(last) <= Duration::from_secs(15))
+    }
 }
 
 #[derive(Clone)]
@@ -270,8 +302,13 @@ async fn main() -> Result<()> {
     }
     prepare_runtime_asset_manifest(&config, &app_paths)?;
     ensure_interactive_setup(&mut config, &persistence_path, created)?;
-    if persistence_path == config_path || created {
-        config.save(&persistence_path).map_err(anyhow::Error::msg)?;
+    // Setup and explicitly corrected paths persist themselves. Do not rewrite
+    // an existing user configuration merely because the supervisor restarted.
+    // Retain the previous Unix private-file protection without changing content.
+    #[cfg(unix)]
+    if !source_is_toml {
+        wow_infra::security::paths::secure_private_file(&persistence_path)
+            .context("ensure private supervisor configuration")?;
     }
     config.validate().map_err(anyhow::Error::msg)?;
     check_upstream_services(&config).await?;
@@ -328,6 +365,7 @@ async fn main() -> Result<()> {
                         command_tx: cmd_tx.clone(),
                         connection: Default::default(),
                         ready: AtomicBool::new(false),
+                        last_heartbeat: Default::default(),
                         generation,
                     }),
                 );
@@ -384,6 +422,7 @@ async fn main() -> Result<()> {
         control: &worker_control_endpoint,
         maps_dir: &runtime_paths.maps,
         mmaps_dir: &runtime_paths.mmaps,
+        vmaps_dir: &runtime_paths.vmaps,
         transport_routes: &transport_routes,
         runtime_tuning: &config.runtime.runtime_tuning,
         log_dir: &app_paths.logs,
@@ -458,6 +497,8 @@ async fn main() -> Result<()> {
     ));
     let mut proxy_ready = false;
     let mut readiness_pending = true;
+    let mut readiness_published = false;
+    let mut next_marker_write = std::time::Instant::now();
     let readiness_path = app_paths.state.join("supervisor-ready");
     #[cfg(unix)]
     let operator_available = _operator.is_some();
@@ -489,6 +530,8 @@ async fn main() -> Result<()> {
     let shutdown_signal = shutdown_signal();
     tokio::pin!(shutdown_signal);
     let mut failed_workers = JoinSet::new();
+    // Cleanup failures remain relevant even when other lanes stay healthy.
+    let mut cleanup_failed = false;
     let stop_reason = loop {
         tokio::select! {
             result = &mut proxy_ready_rx, if readiness_pending && !proxy_ready => {
@@ -516,7 +559,9 @@ async fn main() -> Result<()> {
                     "worker disconnect monitor stopped",
                 )),
             },
-            _ = failed_workers.join_next(), if !failed_workers.is_empty() => {}
+            result = failed_workers.join_next(), if !failed_workers.is_empty() => {
+                cleanup_failed |= result.is_some_and(retired_worker_cleanup_failed);
+            }
             _ = worker_check.tick() => match exited_worker(&mut children) {
                 Ok(Some((lane, status))) => {
                     retire_worker_lane(lane, &routes, &mut children, &mut failed_workers).await;
@@ -526,13 +571,21 @@ async fn main() -> Result<()> {
                     }
                 },
                 Ok(None) => {
-                    monitor.update(&app_paths.state, &routes, proxy_ready, false);
-                    if readiness_pending && proxy_ready && operator_available
-                        && routes.values().all(|route| route.ready.load(Ordering::Acquire))
-                    {
-                        readiness_pending = false;
-                        if let Err(error) = std::fs::write(&readiness_path, format!("{}\n", std::process::id())) {
-                            tracing::warn!(%error, "could not publish supervisor readiness");
+                    monitor.update(&app_paths, &routes, proxy_ready, false);
+                    let all_ready = proxy_ready && operator_available
+                        && routes.values().all(|route| route.transport_ready(std::time::Instant::now()));
+                    // The marker is a current all-lane transport readiness
+                    // claim, not a permanent historical startup receipt.
+                    if all_ready && !readiness_published && std::time::Instant::now() >= next_marker_write {
+                        next_marker_write = std::time::Instant::now() + Duration::from_secs(5);
+                        match std::fs::write(&readiness_path, format!("{}\n", std::process::id())) {
+                            Ok(()) => readiness_published = true,
+                            Err(error) => tracing::warn!(%error, "could not publish supervisor readiness"),
+                        }
+                    } else if !all_ready && readiness_published {
+                        match remove_owned_readiness_marker(&readiness_path) {
+                            Ok(()) => readiness_published = false,
+                            Err(error) => tracing::warn!(%error, "could not withdraw supervisor readiness"),
                         }
                     }
                 },
@@ -541,17 +594,16 @@ async fn main() -> Result<()> {
         }
     };
 
-    monitor.update(&app_paths.state, &routes, false, true);
+    monitor.update(&app_paths, &routes, false, true);
     worker_shutdown.store(true, Ordering::Release);
-    if !readiness_pending && proxy_ready {
-        let _ = std::fs::remove_file(&readiness_path);
+    if readiness_published && let Err(error) = remove_owned_readiness_marker(&readiness_path) {
+        tracing::warn!(%error, "could not withdraw supervisor readiness");
     }
     #[cfg(unix)]
     drop(_operator);
     if let Some(task) = terminal_task {
         let _ = cancel_task(task).await;
     }
-    let mut cleanup_failed = false;
     // A full ordinary queue cannot prevent a graceful shutdown frame from
     // reaching a healthy lane. The writer observes this latch independently.
     shutdown_workers.send_replace(true);
@@ -568,8 +620,11 @@ async fn main() -> Result<()> {
         tracing::error!(%error, "worker accept cleanup failed");
         cleanup_failed = true;
     }
-    cleanup_failed |= !reap_workers(&mut children).await;
-    while failed_workers.join_next().await.is_some() {}
+    let graceful = matches!(&stop_reason, StopReason::Signal(_));
+    cleanup_failed |= !reap_workers(&mut children, graceful).await;
+    while let Some(result) = failed_workers.join_next().await {
+        cleanup_failed |= retired_worker_cleanup_failed(result);
+    }
     worker_logs.shutdown().await;
 
     match stop_reason {
@@ -588,6 +643,19 @@ async fn main() -> Result<()> {
     }
     if cleanup_failed {
         bail!("supervisor cleanup failed; see the preceding errors");
+    }
+    Ok(())
+}
+
+fn remove_owned_readiness_marker(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    if std::fs::read_to_string(path)?.trim() == std::process::id().to_string() {
+        std::fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -1307,11 +1375,7 @@ async fn supervise_connection(
                     .await
                     .map_err(|_| anyhow::anyhow!("proxy route closed"))?,
                 WorkerWire::Event(event) => {
-                    if matches!(&event, WorkerEvent::Ready { lane: event_lane, generation: event_generation }
-                        if *event_lane == lane && *event_generation == generation)
-                    {
-                        route.ready.store(true, Ordering::Release);
-                    }
+                    route.record_worker_event(&event, lane, std::time::Instant::now());
                     log_worker_event(event);
                 }
                 WorkerWire::DebugReceipt(update) => route.receipts.update(lane, generation, update),
@@ -1358,6 +1422,7 @@ struct WorkerLaunch<'a> {
     control: &'a str,
     maps_dir: &'a Path,
     mmaps_dir: &'a Path,
+    vmaps_dir: &'a Path,
     transport_routes: &'a Path,
     runtime_tuning: &'a wow_infra::config::runtime_data::RuntimeTuning,
     log_dir: &'a Path,
@@ -1374,6 +1439,7 @@ fn worker_command(
         control,
         maps_dir,
         mmaps_dir,
+        vmaps_dir,
         transport_routes,
         runtime_tuning,
         log_dir,
@@ -1392,6 +1458,8 @@ fn worker_command(
         .arg(maps_dir)
         .arg("--mmaps-dir")
         .arg(mmaps_dir)
+        .arg("--vmaps-dir")
+        .arg(vmaps_dir)
         .arg("--transport-routes")
         .arg(transport_routes)
         .arg("--runtime-tuning-json")
@@ -1444,7 +1512,7 @@ async fn retire_worker_lane(
     lane: LaneId,
     routes: &HashMap<LaneId, Arc<LaneIo>>,
     children: &mut Vec<(LaneId, Child)>,
-    failed_workers: &mut JoinSet<()>,
+    failed_workers: &mut JoinSet<Result<()>>,
 ) -> bool {
     let Some(index) = children.iter().position(|(id, _)| *id == lane) else {
         return false;
@@ -1452,6 +1520,8 @@ async fn retire_worker_lane(
     let (_, mut child) = children.swap_remove(index);
     if let Some(route) = routes.get(&lane) {
         route.worker_available.send_replace(false);
+        route.ready.store(false, Ordering::Release);
+        *route.last_heartbeat.lock().unwrap() = None;
         route.receipts.lost(lane, route.generation);
         // If the worker never attached, close the receiver halves held in
         // the route. A finished transport has already dropped its halves.
@@ -1459,11 +1529,24 @@ async fn retire_worker_lane(
         route.proxy_to_worker.lock().await.take();
     }
     failed_workers.spawn(async move {
-        if let Err(error) = terminate(&mut child).await {
-            tracing::error!(%lane, %error, "failed lane worker cleanup failed");
-        }
+        terminate(&mut child)
+            .await
+            .with_context(|| format!("terminate retired worker lane {lane}"))
     });
     true
+}
+
+fn retired_worker_cleanup_failed(
+    result: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> bool {
+    if let Err(error) = result
+        .context("join retired worker cleanup task")
+        .and_then(|result| result)
+    {
+        tracing::error!(error = %format_args!("{error:#}"), "failed lane worker cleanup failed");
+        return true;
+    }
+    false
 }
 
 fn exited_worker(
@@ -1645,14 +1728,17 @@ async fn rollback_worker_startup(
     {
         tracing::error!(%error, "worker accept cleanup after startup failure failed");
     }
-    reap_workers(children).await;
+    reap_workers(children, false).await;
     worker_logs.shutdown().await;
 }
 
-async fn reap_workers(children: &mut [(LaneId, Child)]) -> bool {
+async fn reap_workers(children: &mut [(LaneId, Child)], graceful: bool) -> bool {
+    // All workers received the same shutdown latch; one deadline bounds the
+    // entire grace period rather than multiplying wait time by lane count.
+    let deadline = graceful.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
     let mut success = true;
     for (lane, child) in children {
-        if let Err(error) = terminate(child).await {
+        if let Err(error) = finish_worker(child, deadline).await {
             tracing::error!(%lane, %error, "worker cleanup failed");
             success = false;
         }
@@ -1663,6 +1749,37 @@ async fn reap_workers(children: &mut [(LaneId, Child)]) -> bool {
 async fn cancel_task<T>(task: tokio::task::JoinHandle<T>) -> Result<T, tokio::task::JoinError> {
     task.abort();
     task.await
+}
+
+async fn finish_worker(
+    child: &mut Child,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<()> {
+    let Some(deadline) = deadline else {
+        return terminate(child).await;
+    };
+    let status = match child.try_wait()? {
+        Some(status) => status,
+        None => match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(result) => result?,
+            Err(_) => {
+                tracing::warn!(
+                    "worker did not exit within graceful shutdown period; forcing cleanup"
+                );
+                terminate(child).await?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "worker required forced cleanup after graceful shutdown deadline",
+                ));
+            }
+        },
+    };
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "worker failed during graceful shutdown: {status}"
+        )));
+    }
+    Ok(())
 }
 
 async fn terminate(child: &mut Child) -> io::Result<()> {
@@ -1705,7 +1822,7 @@ mod tests {
             root: PathBuf::from("/fixture/data"),
             dbc: None,
             maps: Some("/fixture/terrain".into()),
-            vmaps: None,
+            vmaps: Some("/fixture/collision".into()),
             mmaps: Some("/fixture/mesh".into()),
         }
         .resolved();
@@ -1715,6 +1832,7 @@ mod tests {
             control: "127.0.0.1:1",
             maps_dir: &paths.maps,
             mmaps_dir: &paths.mmaps,
+            vmaps_dir: &paths.vmaps,
             transport_routes: Path::new("/fixture/transports.json"),
             runtime_tuning: &runtime_tuning,
             log_dir: Path::new("/fixture/logs"),
@@ -1729,6 +1847,10 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--mmaps-dir", "/fixture/mesh"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--vmaps-dir", "/fixture/collision"])
         );
     }
 
@@ -1830,6 +1952,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graceful_worker_cleanup_waits_for_normal_exit_before_force() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.1; exit 0"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        finish_worker(
+            &mut child,
+            Some(tokio::time::Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(child.try_wait().unwrap().unwrap().success());
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let failure = finish_worker(
+            &mut child,
+            Some(tokio::time::Instant::now() + Duration::from_millis(20)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[tokio::test]
     async fn worker_monitor_reports_the_lane_for_an_exited_child() {
         let mut child = Command::new("/bin/sh")
             .arg("-c")
@@ -1861,6 +2013,7 @@ mod tests {
                 command_tx,
                 connection: Default::default(),
                 ready: AtomicBool::new(true),
+                last_heartbeat: std::sync::Mutex::new(Some(std::time::Instant::now())),
                 worker_available: watch::channel(true).0,
                 generation: WorkerGeneration(1),
             })
@@ -1881,14 +2034,69 @@ mod tests {
         assert!(retire_worker_lane(a, &routes, &mut children, &mut failed).await);
         assert!(!retire_worker_lane(a, &routes, &mut children, &mut failed).await);
         assert!(!*routes[&a].worker_available.borrow());
+        assert!(!routes[&a].ready.load(Ordering::Acquire));
+        assert!(!routes[&a].transport_ready(std::time::Instant::now()));
+        assert!(routes[&b].transport_ready(std::time::Instant::now()));
         assert!(routes[&a].command_tx.is_closed());
         assert!(*routes[&b].worker_available.borrow());
         assert!(!routes[&b].command_tx.is_closed());
         assert_eq!(children[0].0, b);
         assert!(children[0].1.try_wait().unwrap().is_none());
 
-        failed.join_next().await.unwrap().unwrap();
+        assert!(!retired_worker_cleanup_failed(
+            failed.join_next().await.unwrap()
+        ));
         terminate(&mut children[0].1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_worker_cleanup_failure_survives_later_successful_shutdown_drain() {
+        let mut failed_workers = JoinSet::new();
+        let mut cleanup_failed = false;
+        assert!(
+            !failed_workers
+                .join_next()
+                .await
+                .is_some_and(retired_worker_cleanup_failed)
+        );
+        failed_workers.spawn(async { Err(anyhow::anyhow!("synthetic cleanup failure")) });
+        cleanup_failed |= failed_workers
+            .join_next()
+            .await
+            .is_some_and(retired_worker_cleanup_failed);
+        assert!(cleanup_failed);
+        failed_workers.spawn(async { Ok(()) });
+        while let Some(result) = failed_workers.join_next().await {
+            cleanup_failed |= retired_worker_cleanup_failed(result);
+        }
+        assert!(cleanup_failed);
+    }
+
+    #[tokio::test]
+    async fn retired_worker_shutdown_drain_reports_cleanup_and_join_failures() {
+        for cancel in [false, true] {
+            let mut failed_workers = JoinSet::new();
+            if cancel {
+                failed_workers
+                    .spawn(std::future::pending::<Result<()>>())
+                    .abort();
+            } else {
+                failed_workers.spawn(async { Err(anyhow::anyhow!("synthetic cleanup failure")) });
+            }
+            failed_workers.spawn(async { Ok(()) });
+            let mut cleanup_failed = false;
+            while let Some(result) = failed_workers.join_next().await {
+                cleanup_failed |= retired_worker_cleanup_failed(result);
+            }
+            assert!(cleanup_failed);
+        }
+        let mut failed_workers = JoinSet::new();
+        failed_workers.spawn(async { Ok(()) });
+        let mut cleanup_failed = false;
+        while let Some(result) = failed_workers.join_next().await {
+            cleanup_failed |= retired_worker_cleanup_failed(result);
+        }
+        assert!(!cleanup_failed);
     }
 
     #[tokio::test]
@@ -1913,6 +2121,7 @@ mod tests {
             command_tx,
             connection: Default::default(),
             ready: AtomicBool::new(false),
+            last_heartbeat: Default::default(),
             generation,
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2001,6 +2210,7 @@ mod tests {
             command_tx,
             connection: Default::default(),
             ready: AtomicBool::new(false),
+            last_heartbeat: Default::default(),
             generation,
         });
         let hello = WorkerWire::Hello {
@@ -2153,5 +2363,65 @@ mod tests {
 
         assert!(is_worker_eof(&error));
         assert!(!should_log_worker_disconnect(false, &error));
+    }
+}
+
+#[cfg(test)]
+mod portable_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn withdrawing_readiness_keeps_another_supervisors_marker() {
+        let root =
+            std::env::temp_dir().join(format!("wow-readiness-marker-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("supervisor-ready");
+        std::fs::write(&path, "another-owner").unwrap();
+        remove_owned_readiness_marker(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another-owner");
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        remove_owned_readiness_marker(&path).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn readiness_expires_without_matching_worker_heartbeat() {
+        let lane = LaneId(4);
+        let generation = WorkerGeneration(2);
+        let (_proxy, proxy_to_worker) = mpsc::channel(1);
+        let (worker_to_proxy, _worker) = mpsc::channel(1);
+        let (command_tx, commands) = mpsc::channel(1);
+        let route = LaneIo {
+            receipts: Default::default(),
+            worker_available: watch::channel(true).0,
+            worker_to_proxy,
+            proxy_to_worker: Mutex::new(Some(proxy_to_worker)),
+            commands: Mutex::new(Some(commands)),
+            command_tx,
+            connection: Default::default(),
+            ready: AtomicBool::new(false),
+            last_heartbeat: Default::default(),
+            generation,
+        };
+        let now = std::time::Instant::now();
+        route.record_worker_event(&WorkerEvent::Heartbeat { lane, generation }, lane, now);
+        assert!(!route.transport_ready(now));
+        route.record_worker_event(&WorkerEvent::Ready { lane, generation }, lane, now);
+        assert!(route.transport_ready(now));
+        let later = now + Duration::from_secs(16);
+        route.record_worker_event(
+            &WorkerEvent::Heartbeat {
+                lane,
+                generation: WorkerGeneration(1),
+            },
+            lane,
+            later,
+        );
+        assert!(!route.transport_ready(later));
+        route.record_worker_event(&WorkerEvent::Heartbeat { lane, generation }, lane, later);
+        assert!(route.transport_ready(later));
+        route.worker_available.send_replace(false);
+        assert!(!route.transport_ready(later));
     }
 }
