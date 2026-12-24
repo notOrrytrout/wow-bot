@@ -9390,7 +9390,8 @@ impl LaneEngine {
             .run_speed_yards_per_second
             .filter(|speed| speed.is_finite() && (0.1..=100.0).contains(speed))
             .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND);
-        let maximum_step = movement_step_distance(run_speed, movement.last_step, step_started_at);
+        let maximum_step =
+            movement_step_distance(run_speed, movement.last_step, step_started_at, locomotion);
         let step_result = match &self.movement_controller {
             // Terrain height alone does not establish obstacle clearance for
             // an owned ground route. Keep standalone terrain sampling separate.
@@ -15707,12 +15708,26 @@ fn movement_step_due(last_step: Option<Instant>, now: Instant) -> bool {
     })
 }
 
-fn movement_step_distance(run_speed: f32, last_step: Option<Instant>, now: Instant) -> f32 {
+// Integration will replace this cap with the navigation crate's shared
+// exact-step sample budget constant (30 even intervals at 0.25 yards).
+const MAX_VALIDATED_GROUND_STEP_YARDS: f32 = 7.5;
+
+fn movement_step_distance(
+    run_speed: f32,
+    last_step: Option<Instant>,
+    now: Instant,
+    locomotion: wow_navigation::LocomotionMode,
+) -> f32 {
     let elapsed = last_step
         .map(|at| now.saturating_duration_since(at))
         .unwrap_or(MOVEMENT_STEP_INTERVAL)
         .min(Duration::from_millis(250));
-    run_speed * elapsed.as_secs_f32()
+    let distance = run_speed * elapsed.as_secs_f32();
+    if locomotion == wow_navigation::LocomotionMode::Ground {
+        distance.min(MAX_VALIDATED_GROUND_STEP_YARDS)
+    } else {
+        distance
+    }
 }
 
 fn corpse_reclaim_is_safe(
@@ -16334,6 +16349,23 @@ mod tests {
         assert_eq!(validated, [None]);
         assert_eq!(rejected, [(Some(via), "ProjectionTooFar")]);
         assert_eq!(selected, Some((None, None)));
+    }
+
+    #[test]
+    fn movement_step_limits_ground_distance_without_changing_flight() {
+        use wow_navigation::LocomotionMode::{Flight, Ground};
+        let now = Instant::now();
+        let last = Some(now - Duration::from_millis(250));
+        assert_eq!(
+            movement_step_distance(100.0, last, now, Ground),
+            MAX_VALIDATED_GROUND_STEP_YARDS
+        );
+        assert_eq!(movement_step_distance(100.0, last, now, Flight), 25.0);
+        assert_eq!(
+            movement_step_distance(100.0, None, now, Ground),
+            MAX_VALIDATED_GROUND_STEP_YARDS
+        );
+        assert_eq!(movement_step_distance(7.0, last, now, Ground), 1.75);
     }
 
     #[test]
@@ -21812,16 +21844,38 @@ mod tests {
     fn movement_step_uses_elapsed_packet_time_with_a_bounded_gap() {
         let now = Instant::now();
         assert!(
-            (movement_step_distance(7.0, Some(now - Duration::from_millis(95)), now) - 0.665).abs()
+            (movement_step_distance(
+                7.0,
+                Some(now - Duration::from_millis(95)),
+                now,
+                wow_navigation::LocomotionMode::Ground
+            ) - 0.665)
+                .abs()
                 < 0.001
         );
-        assert!((movement_step_distance(7.0, None, now) - 0.7).abs() < 0.001);
         assert!(
-            (movement_step_distance(7.0, Some(now - Duration::from_millis(200)), now) - 1.4).abs()
+            (movement_step_distance(7.0, None, now, wow_navigation::LocomotionMode::Ground) - 0.7)
+                .abs()
                 < 0.001
         );
         assert!(
-            (movement_step_distance(7.0, Some(now - Duration::from_secs(2)), now) - 1.75).abs()
+            (movement_step_distance(
+                7.0,
+                Some(now - Duration::from_millis(200)),
+                now,
+                wow_navigation::LocomotionMode::Ground
+            ) - 1.4)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (movement_step_distance(
+                7.0,
+                Some(now - Duration::from_secs(2)),
+                now,
+                wow_navigation::LocomotionMode::Ground
+            ) - 1.75)
+                .abs()
                 < 0.001
         );
     }
@@ -32688,7 +32742,16 @@ mod tests {
             Some(first_tick),
             first_tick + Duration::from_millis(50),
         ));
-        assert!((movement_step_distance(7.0, Some(first_tick), next_tick) - 0.7).abs() < 0.001);
+        assert!(
+            (movement_step_distance(
+                7.0,
+                Some(first_tick),
+                next_tick,
+                wow_navigation::LocomotionMode::Ground
+            ) - 0.7)
+                .abs()
+                < 0.001
+        );
     }
 
     #[test]
