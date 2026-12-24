@@ -93,18 +93,25 @@ impl IndexedTile {
     }
 
     pub(super) fn nearby(&self, point: [f32; 3]) -> Vec<usize> {
-        if !point.iter().all(|value| value.is_finite()) {
+        self.nearby_with_extent(point, SURFACE_HORIZONTAL_YARDS)
+    }
+
+    /// Broad-phase candidates for the caller's exact horizontal tolerance.
+    /// Never reuse the wider advisory scan as a movement predicate.
+    pub(super) fn nearby_with_extent(&self, point: [f32; 3], extent: f32) -> Vec<usize> {
+        if !point.iter().all(|value| value.is_finite()) || !extent.is_finite() || extent < 0.0 {
             return Vec::new();
         }
         // Detour horizontal axes are WoW Y and X, in that order.
-        let low = (
-            Self::cell(point[1] - SURFACE_HORIZONTAL_YARDS),
-            Self::cell(point[0] - SURFACE_HORIZONTAL_YARDS),
-        );
-        let high = (
-            Self::cell(point[1] + SURFACE_HORIZONTAL_YARDS),
-            Self::cell(point[0] + SURFACE_HORIZONTAL_YARDS),
-        );
+        let low = (Self::cell(point[1] - extent), Self::cell(point[0] - extent));
+        let high = (Self::cell(point[1] + extent), Self::cell(point[0] + extent));
+        // A wider caller must not turn the broad phase into an unbounded
+        // cell traversal. Fall back to the same exact polygon predicate.
+        let width = i64::from(high.0) - i64::from(low.0) + 1;
+        let height = i64::from(high.1) - i64::from(low.1) + 1;
+        if width > 64 || height > 64 || width * height > 256 {
+            return (0..self.polygons.len()).collect();
+        }
         let mut candidates = self.fallback.clone();
         for x in low.0..=high.0 {
             for z in low.1..=high.1 {
@@ -142,6 +149,8 @@ pub enum SurfaceKind {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct RouteSurface {
     pub identity: SurfaceIdentity,
+    /// Polygon indices are valid only for the asset that supplied them.
+    pub(crate) asset_identity: crate::terrain::AssetIdentity,
     pub height: f32,
     pub kind: SurfaceKind,
     pub flags: u16,
@@ -381,4 +390,40 @@ fn observe_surface_polygons(
         .zip(result.selected)
         .map(|(old, new)| old != new);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::format::test_tile;
+    use super::*;
+
+    #[test]
+    fn indexed_route_projection_keeps_its_own_horizontal_tolerance() {
+        // Polygon is just inside the previous broad-phase cell. The wider
+        // route projection must agree with a full exact scan, even though
+        // the stricter movement probe cannot find a supported point there.
+        let tile = IndexedTile::new(test_tile(
+            vec![[7., 0., 0.], [7.98, 0., 0.], [7.98, 0., 2.], [7., 0., 2.]],
+            &[&[0, 1, 2, 3]],
+        ));
+        let probe = DetourPoint::from_wow(1., 8.07, 0.).unwrap();
+        let point = probe.to_wow_array();
+        assert!(tile.nearby(point).is_empty());
+        let expected = tile.nearest_polygon(probe, 0.10, 0.75, true);
+        assert!(expected.is_some());
+        assert_eq!(
+            tile.nearest_polygon_in(
+                probe,
+                0.10,
+                0.75,
+                true,
+                tile.nearby_with_extent(point, 0.10)
+            ),
+            expected
+        );
+        assert_eq!(
+            tile.nearest_polygon_in(probe, 0.05, 0.75, false, tile.nearby(point)),
+            None
+        );
+    }
 }

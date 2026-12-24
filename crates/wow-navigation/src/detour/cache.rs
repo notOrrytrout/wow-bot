@@ -8,6 +8,7 @@ use super::graph::*;
 use super::route::*;
 #[allow(unused_imports)]
 use super::*;
+use crate::terrain::{AssetIdentity, asset_identity};
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 pub(super) struct CachedTile {
     raw: MmapTile,
     parsed: OnceLock<std::result::Result<Arc<super::surface::IndexedTile>, String>>,
-    identity: (u64, Option<std::time::SystemTime>),
+    identity: AssetIdentity,
 }
 
 impl CachedTile {
@@ -63,6 +64,63 @@ impl TileCache {
     }
 }
 
+/// One query owns one checked view of each requested tile. Load lazily so
+/// cancellation and route-projection budgets apply before the next tile is read.
+struct GeometryBatch<'a> {
+    navigation: &'a NavigationData,
+    map_id: u32,
+    tiles: HashMap<(i32, i32), Option<GeometryTile>>,
+}
+
+struct GeometryTile {
+    path: PathBuf,
+    geometry: Arc<super::surface::IndexedTile>,
+    identity: AssetIdentity,
+}
+
+impl<'a> GeometryBatch<'a> {
+    fn new(navigation: &'a NavigationData, map_id: u32) -> Self {
+        Self {
+            navigation,
+            map_id,
+            tiles: HashMap::new(),
+        }
+    }
+
+    fn tile_at(&mut self, point: [f32; 3]) -> Option<&GeometryTile> {
+        let grid = wow_grid(point[0], point[1]).ok()?;
+        self.tiles
+            .entry(grid)
+            .or_insert_with(|| {
+                let (x, y) = grid;
+                let path = self
+                    .navigation
+                    .mmaps_dir
+                    .join(format!("{:03}{x:02}{y:02}.mmtile", self.map_id));
+                let tile = self.navigation.load_cached_tile(&path).ok()?;
+                let geometry = tile.parsed().ok()?;
+                if asset_identity(&path) != Some(tile.identity) {
+                    return None;
+                }
+                Some(GeometryTile {
+                    path,
+                    geometry,
+                    identity: tile.identity,
+                })
+            })
+            .as_ref()
+    }
+
+    // Check each used asset again before returning evidence. A query observes
+    // a stable tile set or returns unknown, never a mixture of revisions.
+    fn is_current(&self) -> bool {
+        self.tiles
+            .values()
+            .flatten()
+            .all(|tile| asset_identity(&tile.path) == Some(tile.identity))
+    }
+}
+
 const NEGATIVE_ROUTE_CACHE_CAPACITY: usize = 64;
 const NEGATIVE_ROUTE_TTL: Duration = Duration::from_secs(10);
 
@@ -76,7 +134,7 @@ struct CachedGraph {
 struct LoadedTiles {
     tiles: Vec<DetourTile>,
     names: Vec<String>,
-    identities: Vec<(String, u64, Option<std::time::SystemTime>)>,
+    identities: Vec<(String, u64, std::time::SystemTime)>,
     cache_hits: usize,
     cache_misses: usize,
 }
@@ -122,7 +180,7 @@ pub struct NavigationData {
 }
 
 // Ordered file identity matters: PolygonRef contains a tile vector index.
-type GraphKey = (u32, bool, Vec<(String, u64, Option<std::time::SystemTime>)>);
+type GraphKey = (u32, bool, Vec<(String, u64, std::time::SystemTime)>);
 
 fn negative_route_cacheable(error: &NavigationError) -> bool {
     matches!(
@@ -139,6 +197,17 @@ pub struct LocalSurfaceSample {
     pub height: Option<f32>,
     pub tile: Option<[i32; 3]>,
     pub polygon: Option<usize>,
+}
+
+impl LocalSurfaceSample {
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            height: None,
+            tile: None,
+            polygon: None,
+        }
+    }
 }
 
 impl NavigationData {
@@ -167,14 +236,11 @@ impl NavigationData {
         map_id: u32,
         points: &[[f32; 3]],
     ) -> Vec<LocalSurfaceSample> {
-        let tiles = self.sensor_tiles(map_id, points);
-        points
+        let mut batch = GeometryBatch::new(self, map_id);
+        let samples = points
             .iter()
             .map(|point| {
-                let tile = wow_grid(point[0], point[1])
-                    .ok()
-                    .and_then(|grid| tiles.get(&grid))
-                    .and_then(Option::as_ref);
+                let tile = batch.tile_at(*point).map(|tile| &tile.geometry);
                 let probe = DetourPoint::from_wow(point[0], point[1], point[2]);
                 match (tile, probe) {
                     (Some(tile), Ok(probe)) => {
@@ -195,15 +261,15 @@ impl NavigationData {
                             polygon: nearest.map(|nearest| nearest.polygon),
                         }
                     }
-                    _ => LocalSurfaceSample {
-                        available: false,
-                        height: None,
-                        tile: None,
-                        polygon: None,
-                    },
+                    _ => LocalSurfaceSample::unavailable(),
                 }
             })
-            .collect()
+            .collect();
+        if batch.is_current() {
+            samples
+        } else {
+            vec![LocalSurfaceSample::unavailable(); points.len()]
+        }
     }
 
     /// Attach the exact navmesh floor to accepted route points. Route points
@@ -253,7 +319,7 @@ impl NavigationData {
             return Err(super::NavigationError::Cancelled.into());
         }
         let started = Instant::now();
-        let tiles = self.sensor_tiles(map_id, points);
+        let mut batch = GeometryBatch::new(self, map_id);
         let mut surfaces = Vec::with_capacity(points.len());
         let mut previous = None::<super::surface::RouteSurface>;
         let mut complete = true;
@@ -268,14 +334,15 @@ impl NavigationData {
             }
 
             let surface = (|| {
-                let grid = wow_grid(point[0], point[1]).ok()?;
-                let tile = tiles.get(&grid)?.as_ref()?;
+                let queried = batch.tile_at(*point)?;
+                let tile = &queried.geometry;
                 let probe = DetourPoint::from_wow(point[0], point[1], point[2]).ok()?;
                 let tile_identity = [tile.header.x, tile.header.y, tile.header.layer];
 
                 if let Some(previous_surface) = previous
                     && previous_surface.identity.map_id == map_id
                     && previous_surface.identity.tile == tile_identity
+                    && previous_surface.asset_identity == queried.identity
                     && let Some(closest) =
                         tile.closest_point_on_polygon(previous_surface.identity.polygon, probe)
                 {
@@ -287,6 +354,7 @@ impl NavigationData {
                     {
                         return Some(super::surface::RouteSurface {
                             identity: previous_surface.identity,
+                            asset_identity: queried.identity,
                             height: closest.to_wow().2,
                             kind: super::surface::SurfaceKind::from_flags(polygon.flags),
                             flags: polygon.flags,
@@ -295,7 +363,13 @@ impl NavigationData {
                     }
                 }
 
-                let nearest = tile.nearest_polygon(probe, 0.10, 0.75, true)?;
+                let nearest = tile.nearest_polygon_in(
+                    probe,
+                    0.10,
+                    0.75,
+                    true,
+                    tile.nearby_with_extent(*point, 0.10),
+                )?;
                 let polygon = tile.polygons.get(nearest.polygon)?;
                 Some(super::surface::RouteSurface {
                     identity: super::surface::SurfaceIdentity {
@@ -303,16 +377,28 @@ impl NavigationData {
                         tile: tile_identity,
                         polygon: nearest.polygon,
                     },
+                    asset_identity: queried.identity,
                     height: nearest.point.to_wow().2,
                     kind: super::surface::SurfaceKind::from_flags(polygon.flags),
                     flags: polygon.flags,
                     area: polygon.area,
                 })
             })();
+            if is_cancelled() {
+                return Err(super::NavigationError::Cancelled.into());
+            }
+            if soft_budget.is_some_and(|budget| started.elapsed() >= budget) {
+                complete = false;
+                break;
+            }
             previous = surface;
             surfaces.push(surface);
         }
 
+        if !batch.is_current() {
+            surfaces.clear();
+            complete = false;
+        }
         surfaces.resize(points.len(), None);
         Ok((surfaces, complete))
     }
@@ -327,17 +413,19 @@ impl NavigationData {
         if !point.iter().all(|value| value.is_finite()) {
             return None;
         }
-        let tiles = self.sensor_tiles(surface.identity.map_id, &[point]);
-        let grid = wow_grid(point[0], point[1]).ok()?;
-        let tile = tiles.get(&grid)?.as_ref()?;
-        if [tile.header.x, tile.header.y, tile.header.layer] != surface.identity.tile {
+        let mut batch = GeometryBatch::new(self, surface.identity.map_id);
+        let queried = batch.tile_at(point)?;
+        let tile = &queried.geometry;
+        if [tile.header.x, tile.header.y, tile.header.layer] != surface.identity.tile
+            || queried.identity != surface.asset_identity
+        {
             return None;
         }
         let probe = DetourPoint::from_wow(point[0], point[1], point[2]).ok()?;
         let closest = tile.closest_point_on_polygon(surface.identity.polygon, probe)?;
         let horizontal = (closest.x - probe.x).hypot(closest.z - probe.z);
         let vertical = (closest.y - probe.y).abs();
-        (horizontal <= 0.75 && vertical <= 2.0).then_some(closest.to_wow().2)
+        (horizontal <= 0.75 && vertical <= 2.0 && batch.is_current()).then_some(closest.to_wow().2)
     }
 
     /// Observe alternative surfaces and load the endpoint tile when needed.
@@ -348,18 +436,22 @@ impl NavigationData {
         map_id: u32,
         probes: &[super::surface::SurfaceProbe],
     ) -> Vec<super::surface::SurfaceObservation> {
-        let points: Vec<_> = probes.iter().map(|probe| probe.point).collect();
-        let tiles = self.sensor_tiles(map_id, &points);
-        probes
+        let mut batch = GeometryBatch::new(self, map_id);
+        let observations = probes
             .iter()
             .map(|probe| {
-                let tile = wow_grid(probe.point[0], probe.point[1])
-                    .ok()
-                    .and_then(|grid| tiles.get(&grid))
-                    .and_then(Option::as_ref);
+                let tile = batch.tile_at(probe.point).map(|tile| &tile.geometry);
                 super::surface::observe_indexed_surface(map_id, tile, probe)
             })
-            .collect()
+            .collect();
+        if batch.is_current() {
+            observations
+        } else {
+            probes
+                .iter()
+                .map(|probe| super::surface::observe_indexed_surface(map_id, None, probe))
+                .collect()
+        }
     }
 
     /// Observe alternative surfaces, checking cached tile identities against
@@ -371,36 +463,6 @@ impl NavigationData {
         probes: &[super::surface::SurfaceProbe],
     ) -> Vec<super::surface::SurfaceObservation> {
         self.surface_candidates(map_id, probes)
-    }
-
-    fn sensor_tiles(
-        &self,
-        map_id: u32,
-        points: &[[f32; 3]],
-    ) -> HashMap<(i32, i32), Option<Arc<super::surface::IndexedTile>>> {
-        let mut grids = HashSet::new();
-        for point in points {
-            if let Ok(grid) = wow_grid(point[0], point[1]) {
-                grids.insert(grid);
-            }
-        }
-        grids
-            .into_iter()
-            .map(|grid @ (x, y)| {
-                let path = self
-                    .mmaps_dir
-                    .join(format!("{map_id:03}{x:02}{y:02}.mmtile"));
-                // Validate the file identity even when the tile is already
-                // cached. The mmap directory can be rebuilt while the bot is
-                // running; returning the old Arc here would keep stale
-                // geometry in route and vision queries.
-                let tile = self
-                    .load_cached_tile(&path)
-                    .ok()
-                    .and_then(|tile| tile.parsed().ok());
-                (grid, tile)
-            })
-            .collect()
     }
 
     pub fn new(mmaps_dir: impl Into<PathBuf>) -> Result<Self> {
@@ -463,9 +525,8 @@ impl NavigationData {
         {
             bail!("movement-map tile path is outside the configured directory");
         }
-        let metadata = fs::metadata(path)
+        let identity = asset_identity(path)
             .with_context(|| format!("failed to inspect movement-map tile {}", path.display()))?;
-        let identity = (metadata.len(), metadata.modified().ok());
         if let Some(tile) = lock_recover(&self.cache, "navigation.tile_cache")
             .entries
             .get(path)
@@ -474,13 +535,16 @@ impl NavigationData {
         {
             return Ok((tile, true));
         }
-        if metadata.len() > (MMAP_HEADER_SIZE + MAX_TILE_BYTES) as u64 {
+        if identity.0 > (MMAP_HEADER_SIZE + MAX_TILE_BYTES) as u64 {
             bail!("movement-map tile exceeds the input limit");
         }
         let tile =
             MmapTile::parse(&fs::read(path).with_context(|| {
                 format!("failed to read movement-map tile {}", path.display())
             })?)?;
+        if asset_identity(path) != Some(identity) {
+            bail!("movement-map tile changed while loading it");
+        }
         let tile = Arc::new(CachedTile {
             raw: tile,
             parsed: OnceLock::new(),
@@ -837,6 +901,172 @@ impl NavigationData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FixtureDirectory(PathBuf);
+
+    impl FixtureDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wow-geometry-batch-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn tile(&self, point: [f32; 3]) -> PathBuf {
+            let (x, y) = wow_grid(point[0], point[1]).unwrap();
+            self.0.join(format!("000{x:02}{y:02}.mmtile"))
+        }
+    }
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Real minimal MMAP/Detour bytes exercise the normal parser, cache and
+    // indexed queries. A triangle and a quad have different asset lengths
+    // but preserve the same polygon identity and support at the test point.
+    fn flat_tile(vertices: &[[f32; 3]]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for value in [
+            DETOUR_NAVMESH_MAGIC,
+            DETOUR_VERSION,
+            0,
+            0,
+            0,
+            0,
+            1,
+            vertices.len() as u32,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+        ] {
+            payload.extend(value.to_le_bytes());
+        }
+        for value in [2.0_f32, 0.5, 1.0, 0.0, 0.0, 0.0, 3.0, 0.0, 3.0, 1.0] {
+            payload.extend(value.to_le_bytes());
+        }
+        for vertex in vertices {
+            for value in vertex {
+                payload.extend(value.to_le_bytes());
+            }
+        }
+        payload.extend(0_u32.to_le_bytes());
+        for index in 0..VERTICES_PER_POLYGON {
+            let vertex = if index < vertices.len() {
+                index as u16
+            } else {
+                0
+            };
+            payload.extend(vertex.to_le_bytes());
+        }
+        payload.extend([0; VERTICES_PER_POLYGON * 2]);
+        payload.extend(NAV_GROUND.to_le_bytes());
+        payload.extend([vertices.len() as u8, 0]);
+        payload.extend([0; 12]); // Empty detail mesh.
+        let mut bytes = Vec::new();
+        for value in [
+            MMAP_MAGIC,
+            DETOUR_VERSION,
+            MMAP_VERSION_MIN,
+            payload.len() as u32,
+        ] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0; MMAP_HEADER_SIZE - 16]);
+        bytes.extend(payload);
+        bytes
+    }
+
+    #[test]
+    fn geometry_queries_reuse_tiles_and_discard_replaced_asset_evidence() {
+        use super::super::surface::SurfaceProbe;
+
+        let root = FixtureDirectory::new();
+        let navigation = NavigationData::new(&root.0).unwrap();
+        let point = [0.5, 0.5, 0.0];
+        let path = root.tile(point);
+        let triangle = [[0., 0., 0.], [3., 0., 0.], [0., 0., 3.]];
+        let quad = [[0., 0., 0.], [3., 0., 0.], [3., 0., 3.], [0., 0., 3.]];
+        fs::write(&path, flat_tile(&triangle)).unwrap();
+
+        let mut batch = GeometryBatch::new(&navigation, 0);
+        let old = Arc::clone(&batch.tile_at(point).unwrap().geometry);
+        assert!(Arc::ptr_eq(
+            &old,
+            &batch.tile_at([1., 1., 0.]).unwrap().geometry
+        ));
+        let old_surface = navigation.route_surfaces(0, &[point])[0].unwrap();
+        assert_eq!(
+            navigation.height_on_route_surface(old_surface, point),
+            Some(0.)
+        );
+        assert_eq!(
+            navigation.cached_surface_samples(0, &[point])[0].height,
+            Some(0.)
+        );
+
+        fs::write(&path, flat_tile(&quad)).unwrap();
+        assert!(!batch.is_current());
+        let mut fresh = GeometryBatch::new(&navigation, 0);
+        assert!(!Arc::ptr_eq(&old, &fresh.tile_at(point).unwrap().geometry));
+        assert_eq!(navigation.height_on_route_surface(old_surface, point), None);
+        let new_surface = navigation.route_surfaces(0, &[point])[0].unwrap();
+        assert_eq!(new_surface.identity, old_surface.identity);
+        assert_eq!(
+            navigation.height_on_route_surface(new_surface, point),
+            Some(0.)
+        );
+
+        let probe = SurfaceProbe {
+            point,
+            raw_terrain_height: None,
+            route_height: None,
+            previous: None,
+        };
+        let observation = &navigation.surface_candidates(0, &[probe])[0];
+        assert!(observation.available);
+        assert!(!observation.world_geometry_verified);
+        fs::write(&path, b"malformed").unwrap();
+        assert!(!navigation.cached_surface_samples(0, &[point])[0].available);
+        assert!(!navigation.surface_candidates(0, &[probe])[0].available);
+        assert_eq!(navigation.height_on_route_surface(new_surface, point), None);
+        fs::remove_file(path).unwrap();
+        assert!(!navigation.cached_surface_samples(0, &[point])[0].available);
+    }
+
+    #[test]
+    fn exhausted_surface_budget_does_not_load_a_tile() {
+        let root = FixtureDirectory::new();
+        let point = [0.5, 0.5, 0.];
+        fs::write(
+            root.tile(point),
+            flat_tile(&[[0., 0., 0.], [3., 0., 0.], [0., 0., 3.]]),
+        )
+        .unwrap();
+        let navigation = NavigationData::new(&root.0).unwrap();
+        let (surfaces, complete) = navigation
+            .route_surfaces_bounded_cancellable(0, &[point], Some(Duration::ZERO), &|| false)
+            .unwrap();
+        assert!(!complete);
+        assert_eq!(surfaces, vec![None]);
+        assert!(
+            lock_recover(&navigation.cache, "navigation.tile_cache")
+                .entries
+                .is_empty()
+        );
+    }
 
     #[test]
     fn failed_routes_do_not_poison_neighboring_endpoint_queries() {

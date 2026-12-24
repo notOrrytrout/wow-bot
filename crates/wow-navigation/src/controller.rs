@@ -330,6 +330,8 @@ impl MovementController {
         Some(serde_json::json!({
             "map":evidence.map, "probes":evidence.probes, "samples":samples,
             "coverage":"sampled_navmesh_support_only",
+            "static_clearance":"unknown",
+            "dynamic_observations":"not_assessed",
             "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
             "ground_contact_failure":evidence.ground_contact_failure,
         }))
