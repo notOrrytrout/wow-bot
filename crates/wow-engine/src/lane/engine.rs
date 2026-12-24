@@ -9133,6 +9133,10 @@ impl LaneEngine {
                     .await;
                 return true;
             }
+            if self.wait_for_initial_vision_sample(&movement, player) {
+                self.pending_movement = Some(movement);
+                return true;
+            }
             let permit = match controller.try_acquire_route_planning_slot() {
                 Ok(permit) => permit,
                 Err(error) => {
@@ -9169,6 +9173,11 @@ impl LaneEngine {
             route_destinations.extend(movement.alternate_destinations.iter().copied());
             let path_straightness = self.runtime_tuning.movement.path_straightness;
             let vision_via = self.take_vision_via(&mut movement, route_start);
+            let vision_frame = if vision_via.is_none() {
+                self.fresh_vision_route_frame(&movement, route_start)
+            } else {
+                None
+            };
             let vision_goal = movement.route_target();
             self.diagnostic(
                 DiagnosticStream::Navigation,
@@ -9182,6 +9191,7 @@ impl LaneEngine {
                     "destination_count": route_destinations.len(),
                     "path_straightness": path_straightness,
                     "vision_via": vision_via,
+                    "vision_frame_available": vision_frame.is_some(),
                 }),
             );
             let diagnostics = self.diagnostics.clone();
@@ -9267,12 +9277,30 @@ impl LaneEngine {
                         destination
                     };
                     let via = vision_via.filter(|_| destination == vision_goal);
+                    let ranking = vision_frame.as_ref().filter(|_| destination == vision_goal);
                     let selected = select_valid_route_candidate(
                         via,
                         interruption,
                         |candidate_via| {
                             let (result, timings) = wow_navigation::measure_route(|| {
                                 if let Some(via) = candidate_via {
+                                    // Optional ranking expires with the frame. Recovery uses the
+                                    // existing checked hint; both obey the shared global deadline.
+                                    let optional_cancelled = || {
+                                        cancelled()
+                                            || ranking.is_some_and(|(frame, facing)| {
+                                                !frame.is_fresh(
+                                                    Instant::now(),
+                                                    route_start,
+                                                    *facing,
+                                                )
+                                            })
+                                    };
+                                    if optional_cancelled() {
+                                        return Err(
+                                            wow_navigation::NavigationError::RoutePlanningCancelled,
+                                        );
+                                    }
                                     // A vision opening is a waypoint hint, not movement authority.
                                     worker_controller.validate_grounded_waypoint(
                                         WorldPosition {
@@ -9285,7 +9313,7 @@ impl LaneEngine {
                                         route_start,
                                         via,
                                         destination,
-                                        &cancelled,
+                                        &optional_cancelled,
                                     )
                                 } else {
                                     worker_controller.plan_route_cancellable_with_straightness(
@@ -9336,6 +9364,42 @@ impl LaneEngine {
                                 RoutePlanError::Integrity(reason) => invalid_route = Some(reason),
                                 RoutePlanError::Navigation(error) => last_error = Some(error),
                             }
+                        },
+                        |ordinary| {
+                            let (frame, facing) = ranking?;
+                            let evidence = frame.assess_route(
+                                Instant::now(),
+                                route_start,
+                                *facing,
+                                ordinary.points(),
+                            )?;
+                            if !evidence.has_adverse_support() {
+                                return None;
+                            }
+                            frame.ranked_openings().into_iter().next()
+                        },
+                        |ordinary, alternate| {
+                            let Some((frame, facing)) = ranking else {
+                                return false;
+                            };
+                            let now = Instant::now();
+                            let normal =
+                                frame.assess_route(now, route_start, *facing, ordinary.points());
+                            let alternative =
+                                frame.assess_route(now, route_start, *facing, alternate.points());
+                            let preferred =
+                                normal
+                                    .zip(alternative)
+                                    .is_some_and(|(normal, alternative)| {
+                                        alternative.preference_over(normal)
+                                    });
+                            if let Some(logger) = &diagnostics {
+                                logger.record(DiagnosticStream::Navigation, lane, "movement_route_vision_comparison", serde_json::json!({
+                                    "movement_id": movement_id, "destination": destination,
+                                    "ordinary": normal, "alternate": alternative, "alternate_preferred": preferred,
+                                }));
+                            }
+                            preferred
                         },
                     )?;
                     if let Some((candidate_via, plan)) = selected {
@@ -9539,7 +9603,11 @@ impl LaneEngine {
                         self.pending_movement = Some(movement);
                         return true;
                     }
-                } else {
+                } else if self
+                    .stop_after_geometry_rejection(&mut movement, locomotion, &error)
+                    .await
+                    .is_none()
+                {
                     movement.vision_blocked_since = None;
                 }
                 let genuine_path_failure = is_terminal_navigation_failure(&error);
@@ -15708,9 +15776,7 @@ fn movement_step_due(last_step: Option<Instant>, now: Instant) -> bool {
     })
 }
 
-// Integration will replace this cap with the navigation crate's shared
-// exact-step sample budget constant (30 even intervals at 0.25 yards).
-const MAX_VALIDATED_GROUND_STEP_YARDS: f32 = 7.5;
+use wow_navigation::detour::MAX_VALIDATED_GROUND_STEP_YARDS;
 
 fn movement_step_distance(
     run_speed: f32,
@@ -15885,9 +15951,11 @@ fn select_valid_route_candidate<T>(
     mut plan: impl FnMut(Option<Vec3>) -> Result<T, wow_navigation::NavigationError>,
     mut validate: impl FnMut(&T) -> Result<(), RouteCandidateRejection>,
     mut rejected: impl FnMut(Option<Vec3>, RouteCandidateRejection),
+    mut propose_alternate: impl FnMut(&T) -> Option<Vec3>,
+    mut prefer_alternate: impl FnMut(&T, &T) -> bool,
 ) -> Result<Option<(Option<Vec3>, T)>, wow_navigation::NavigationError> {
     use wow_navigation::NavigationError::{RoutePlanningCancelled, RoutePlanningDeadlineExceeded};
-    for via in vision_via.into_iter().map(Some).chain([None]) {
+    let mut evaluate = |via| {
         interruption()?;
         let candidate = match plan(via) {
             Err(error @ (RoutePlanningCancelled | RoutePlanningDeadlineExceeded)) => {
@@ -15902,8 +15970,33 @@ fn select_valid_route_candidate<T>(
         });
         interruption()?;
         match result {
-            Ok(candidate) => return Ok(Some((via, candidate))),
-            Err(rejection) => rejected(via, rejection),
+            Ok(candidate) => Ok(Some(candidate)),
+            Err(rejection) => {
+                rejected(via, rejection);
+                Ok(None)
+            }
+        }
+    };
+    for via in vision_via.into_iter().map(Some).chain([None]) {
+        if let Some(candidate) = evaluate(via)? {
+            // Ordinary route is already valid. Try at most one optional ranked
+            // alternative without re-planning the baseline. A stale optional
+            // comparison must not discard the valid ordinary route.
+            if vision_via.is_none()
+                && via.is_none()
+                && let Some(alternate_via) = propose_alternate(&candidate)
+            {
+                let alternate = evaluate(Some(alternate_via));
+                interruption()?;
+                if let Ok(Some(alternate)) = alternate
+                    && prefer_alternate(&candidate, &alternate)
+                {
+                    interruption()?;
+                    return Ok(Some((Some(alternate_via), alternate)));
+                }
+            }
+            interruption()?;
+            return Ok(Some((via, candidate)));
         }
     }
     Ok(None)
@@ -16233,6 +16326,8 @@ mod tests {
                     }
                 },
                 |candidate, rejection| rejected.push((candidate, rejection.reason)),
+                |_| None,
+                |_, _| false,
             )
             .unwrap();
             assert_eq!(planned, [Some(via), None]);
@@ -16264,6 +16359,8 @@ mod tests {
                     }
                 },
                 |candidate, rejection| rejected.push((candidate, rejection.error)),
+                |_| None,
+                |_, _| false,
             )
             .unwrap();
             if valid {
@@ -16304,6 +16401,8 @@ mod tests {
                 },
                 |_| Err(NavigationError::ObservedGroundEffect.into()),
                 |_, _| interrupted.set(true),
+                |_| None,
+                |_, _| false,
             );
             assert_eq!(result, Err(interruption.clone()));
             assert_eq!(planned, [Some(via)]);
@@ -16317,6 +16416,8 @@ mod tests {
                 },
                 |_| panic!("cancelled route is not validated"),
                 |_, _| panic!("cancelled route is not a candidate rejection"),
+                |_| None,
+                |_, _| false,
             );
             assert_eq!(result, Err(interruption));
             assert_eq!(planned, [Some(via)]);
@@ -16344,11 +16445,105 @@ mod tests {
                 Ok(())
             },
             |candidate, rejection| rejected.push((candidate, rejection.reason)),
+            |_| None,
+            |_, _| false,
         )
         .unwrap();
         assert_eq!(validated, [None]);
         assert_eq!(rejected, [(Some(via), "ProjectionTooFar")]);
         assert_eq!(selected, Some((None, None)));
+    }
+
+    #[test]
+    fn ordinary_route_ranking_keeps_only_a_valid_strictly_preferred_alternate() {
+        use wow_navigation::NavigationError;
+        let via = Vec3::new(1., 2., 3.);
+        // No proposal, a tie, a rejected candidate, and a preferred candidate.
+        for (propose, alternate_valid, prefer) in [
+            (false, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut planned = Vec::new();
+            let mut validated = Vec::new();
+            let mut rejected = Vec::new();
+            let selected = select_valid_route_candidate(
+                None,
+                || Ok(()),
+                |candidate| {
+                    planned.push(candidate);
+                    Ok(candidate)
+                },
+                |candidate| {
+                    validated.push(*candidate);
+                    if candidate.is_some() && !alternate_valid {
+                        Err(NavigationError::ObservedGroundEffect.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |candidate, _| rejected.push(candidate),
+                |_| propose.then_some(via),
+                |_, _| prefer,
+            )
+            .unwrap();
+            let expect_alternate = propose && alternate_valid && prefer;
+            assert_eq!(
+                selected,
+                Some((
+                    expect_alternate.then_some(via),
+                    expect_alternate.then_some(via)
+                ))
+            );
+            assert_eq!(
+                planned,
+                if propose {
+                    vec![None, Some(via)]
+                } else {
+                    vec![None]
+                }
+            );
+            assert_eq!(planned, validated);
+            assert_eq!(rejected.len(), usize::from(propose && !alternate_valid));
+        }
+    }
+
+    #[test]
+    fn optional_vision_cancellation_keeps_the_valid_ordinary_route_only_while_authorized() {
+        use std::cell::Cell;
+        use wow_navigation::NavigationError;
+        let via = Vec3::new(1., 2., 3.);
+        for cancel_movement in [false, true] {
+            let cancelled = Cell::new(false);
+            let selected = select_valid_route_candidate(
+                None,
+                || {
+                    if cancelled.get() {
+                        Err(NavigationError::RoutePlanningCancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |candidate| {
+                    if candidate.is_some() {
+                        cancelled.set(cancel_movement);
+                        Err(NavigationError::RoutePlanningCancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| Ok(()),
+                |_, _| panic!("interruption is not a route rejection"),
+                |_| Some(via),
+                |_, _| panic!("interrupted candidate must not rank"),
+            );
+            if cancel_movement {
+                assert_eq!(selected, Err(NavigationError::RoutePlanningCancelled));
+            } else {
+                assert_eq!(selected, Ok(Some((None, ()))));
+            }
+        }
     }
 
     #[test]

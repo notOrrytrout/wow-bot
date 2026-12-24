@@ -171,6 +171,27 @@ impl LaneEngine {
                 .is_some_and(|job| !job.task.is_finished())
     }
 
+    /// Give only the first ordinary grounded admission a short opportunity to
+    /// use a scan already in flight. The existing movement budget still runs;
+    /// recovery, group following, and retries never wait for optional evidence.
+    pub(super) fn wait_for_initial_vision_sample(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+    ) -> bool {
+        let now = Instant::now();
+        if movement.started_at.elapsed() >= wow_navigation::detour::VISION_UPDATE_INTERVAL
+            || movement.route_failures != 0
+            || movement.runtime.route.is_some()
+            || matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+            || !self.vision_repair_eligible(movement)
+        {
+            return false;
+        }
+        self.navigation_vision_context(movement, player, LocomotionMode::Ground)
+            .is_some_and(|context| self.local_vision.initial_sample_pending(context, now))
+    }
+
     /// Snapshot advisory evidence for ordinary route admission. The caller may
     /// compare fully validated candidates while this frame remains fresh. Do
     /// not use this hook to replace a progressing installed route or to relax
@@ -278,33 +299,66 @@ impl LaneEngine {
         )
     }
 
-    pub(super) async fn wait_for_vision_confirmation(
+    /// Request one stop per contiguous hard local-geometry rejection, even
+    /// when advisory evidence is unavailable. This is not proof of a stop.
+    /// No unrelated path error or non-owned movement can issue this request.
+    pub(super) async fn stop_after_geometry_rejection(
         &mut self,
         movement: &mut PendingMovement,
-        player: WorldPosition,
         locomotion: LocomotionMode,
-    ) -> bool {
-        // The caller already has a hard local-geometry rejection. Stop
-        // previously owned ground motion even when the advisory scan cannot
-        // confirm it (e.g. stale vision or the prior repair budget is spent).
-        // This is a stop request, not proof that motion has stopped.
-        if locomotion != LocomotionMode::Ground
+        error: &wow_navigation::NavigationError,
+    ) -> Option<Instant> {
+        use wow_navigation::NavigationError::*;
+        if !matches!(
+            error,
+            LocalGeometryBlocked
+                | LocalGeometryUnknown
+                | LocalGeometryStale
+                | LocalGeometryUnavailable
+                | FloorDiscontinuity
+        ) || locomotion != LocomotionMode::Ground
             || !self.state.runnable()
             || self.state.activation != ActivationStage::Act
             || movement.runtime.epoch != self.state.movement_epoch
             || self.world_transfer_held
             || self.transport_passenger_hold(Some(movement))
         {
-            return false;
+            return None;
         }
         let now = Instant::now();
-        let first_block = movement.vision_blocked_since.is_none();
+        let first_rejection = movement.vision_blocked_since.is_none();
         let first = *movement.vision_blocked_since.get_or_insert(now);
-        if first_block && (movement.awaiting_progress || self.state.authoritative.position.moving) {
-            self.stop_owned_movement(movement, "local_vision_blocked_step")
-                .await;
+        if first_rejection
+            && (movement.awaiting_progress || self.state.authoritative.position.moving)
+        {
+            let reason = if matches!(error, LocalGeometryBlocked) {
+                "local_vision_blocked_step"
+            } else {
+                navigation_reason(error)
+            };
+            self.stop_owned_movement(movement, reason).await;
             movement.awaiting_progress = false;
         }
+        Some(first)
+    }
+
+    pub(super) async fn wait_for_vision_confirmation(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+    ) -> bool {
+        let Some(first) = self
+            .stop_after_geometry_rejection(
+                movement,
+                locomotion,
+                &wow_navigation::NavigationError::LocalGeometryBlocked,
+            )
+            .await
+        else {
+            return false;
+        };
+        let now = Instant::now();
         // Advisory evidence still needs the existing scope and freshness
         // checks; stopping the rejected step does not authorize a repair.
         if !self.vision_repair_eligible(movement)
@@ -668,6 +722,64 @@ mod tests {
             );
             assert!(proxy.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn all_hard_local_geometry_rejections_stop_once_without_vision_confirmation() {
+        use wow_navigation::NavigationError::*;
+        for error in [
+            LocalGeometryBlocked,
+            LocalGeometryUnknown,
+            LocalGeometryStale,
+            LocalGeometryUnavailable,
+            FloorDiscontinuity,
+        ] {
+            let (mut engine, mut proxy, _, _, _) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            movement.awaiting_progress = true;
+            engine.state.authoritative.position.moving = true;
+            engine.observed_vision_pose = None;
+            assert!(
+                engine
+                    .stop_after_geometry_rejection(&mut movement, LocomotionMode::Ground, &error)
+                    .await
+                    .is_some()
+            );
+            assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::StopMovement));
+            assert!(!movement.awaiting_progress);
+            assert!(
+                engine
+                    .stop_after_geometry_rejection(&mut movement, LocomotionMode::Ground, &error)
+                    .await
+                    .is_some()
+            );
+            assert!(proxy.try_recv().is_err());
+        }
+        let (mut engine, mut proxy, _, _, _) = fixture();
+        let mut movement = engine.pending_movement.take().unwrap();
+        movement.awaiting_progress = true;
+        assert!(
+            engine
+                .stop_after_geometry_rejection(
+                    &mut movement,
+                    LocomotionMode::Ground,
+                    &RoutePlannerBusy
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            engine
+                .stop_after_geometry_rejection(
+                    &mut movement,
+                    LocomotionMode::Flight,
+                    &LocalGeometryUnknown
+                )
+                .await
+                .is_none()
+        );
+        assert!(proxy.try_recv().is_err());
     }
 
     #[tokio::test]

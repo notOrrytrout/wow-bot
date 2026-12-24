@@ -25,7 +25,11 @@ moving transport deck. Executed ground steps require MMAP evidence and use
 bounded denser indexed ground-support sampling, including preserved height
 discontinuity checks. The exact sample budget supports a maximum 7.5-yard
 three-dimensional segment at quarter-yard spacing, including its midpoint.
-Terrain elevation alone is not a clearance test.
+Terrain elevation alone is not a clearance test. A rejected ground step due
+to blocked, unavailable, unknown, stale or discontinuous geometry requests
+cessation of previously owned motion once per contiguous rejection sequence.
+Only a verified blocked step can wait for advisory vision confirmation; the
+stop request does not prove that the server stopped movement.
 VMAP support here is floor-height evidence, not general collision geometry.
 The geometry diagnostic labels this coverage `sampled_navmesh_support_only`.
 A supported sample does not prove that every part of a segment is clear. The first ten yards retain their local action
@@ -45,8 +49,15 @@ long comparable prefixes, more supported samples and no increase in either
 blocked or unsafe-elevation samples. Ties retain the original candidate.
 Side openings rank by near-field support first and distant preview only as a
 tie-break. At most four existing side openings can be ranked. The planner
-must still validate the complete candidate route. No new scan or tile load
-is necessary for this comparison.
+must still validate the complete candidate route. Normal admission evaluates
+its ordinary route first. Only a fresh fan with adverse near support may
+propose one optional side route; the same candidate checks apply to both.
+Expired evidence, ties, or an invalid alternate retain the validated ordinary
+route unless the movement itself is cancelled or its shared deadline expires.
+The first ordinary admission can wait for an already-pending fresh scan for
+at most one 200 ms interval, without changing the movement deadline. Recovery,
+group following and retries do not wait for optional evidence. No new scan or
+tile load is necessary for the route-prefix comparison.
 
 ## Route recovery
 

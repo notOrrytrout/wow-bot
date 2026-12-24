@@ -246,6 +246,20 @@ impl LocalVisionHistory {
         self.frames.back()?.frame.as_ref()
     }
 
+    /// The first ordinary admission may allow a pending initial scan one bounded
+    /// grace period. Never wait on an invalidated or failed request.
+    pub(super) fn initial_sample_pending(&self, current: VisionContext, now: Instant) -> bool {
+        self.frames.is_empty()
+            && context_valid(current, now)
+            && self.pending.is_some_and(|request| {
+                same_context(request.context, current)
+                    && current.position_observed_at >= request.context.position_observed_at
+                    && now
+                        .checked_duration_since(request.requested_at)
+                        .is_some_and(|age| age < SAMPLE_INTERVAL)
+            })
+    }
+
     /// Use only the most recent frame in the same fresh movement context.
     /// An unknown observation or a change of owner never exposes an older
     /// frame to a new route admission. Return the provenance of the sampled
@@ -406,6 +420,24 @@ mod tests {
             now,
             middle.map(|cell| frame(request, cell))
         ));
+    }
+
+    #[test]
+    fn initial_admission_waits_only_for_a_matching_pending_first_sample_within_grace() {
+        let start = Instant::now();
+        let pose = context(start);
+        let mut history = LocalVisionHistory::default();
+        assert!(!history.initial_sample_pending(pose, start));
+        let request = history.begin_sample(pose, start).unwrap();
+        assert!(history.initial_sample_pending(pose, start));
+        assert!(!history.initial_sample_pending(pose, start + SAMPLE_INTERVAL));
+        let mut other = pose;
+        other.origin.map = 2;
+        assert!(!history.initial_sample_pending(other, start));
+        assert!(history.record(request, pose, start, None));
+        assert!(!history.initial_sample_pending(pose, start));
+        history.begin_sample(pose, start + SAMPLE_INTERVAL).unwrap();
+        assert!(!history.initial_sample_pending(pose, start + SAMPLE_INTERVAL));
     }
 
     #[test]
