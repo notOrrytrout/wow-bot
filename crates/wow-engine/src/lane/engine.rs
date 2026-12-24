@@ -8560,7 +8560,7 @@ impl LaneEngine {
                 return true;
             }
             if let MovementPurpose::EmptyQuestField(target) = active.purpose
-                && (!self.empty_quest_fallback_allowed()
+                && (!self.quest_fallback_allowed(Instant::now())
                     || self.nearby_quest_discovery_giver(Instant::now()).is_some()
                     || !self
                         .state
@@ -8582,7 +8582,7 @@ impl LaneEngine {
                 return true;
             }
             if active.purpose == MovementPurpose::EmptyQuestHub
-                && (!self.empty_quest_fallback_allowed()
+                && (!self.quest_fallback_allowed(Instant::now())
                     || self.nearby_quest_discovery_giver(Instant::now()).is_some())
             {
                 self.stop_active_movement_for_handoff(
@@ -11135,8 +11135,7 @@ impl LaneEngine {
     }
 
     async fn tick_quest(&mut self) -> bool {
-        let journal = &self.state.authoritative.quests;
-        if !journal.active.is_empty() || !journal.offers.is_empty() || !journal.turn_in.is_empty() {
+        if !self.quest_work_exhausted(Instant::now()) {
             self.empty_quest_hub_goal = None;
             self.empty_quest_hub_pull_until = None;
         }
@@ -11368,6 +11367,10 @@ impl LaneEngine {
         }
 
         let recovery_radius = self.blocked_turn_in_recovery_radius();
+        // A deferred journal is not an unlimited speculative discovery
+        // budget. Authoritative available givers above/below still take priority.
+        let bounded_discovery =
+            self.state.authoritative.quests.active.is_empty() || self.quest_work_exhausted(now);
         if self.state.mission.permissions.contains(PermissionSet::MOVE)
             && let Some((giver, _)) = self.quest_discovery_giver_within(
                 now,
@@ -11406,7 +11409,7 @@ impl LaneEngine {
                 !self
                     .quest_start_search_attempts
                     .contains(&quest_start_search_point_key(player.map, start.location))
-                    && (!active_quests.is_empty()
+                    && (!bounded_discovery
                         || (self.empty_quest_discovery_trips < EMPTY_QUEST_DISCOVERY_TRIP_LIMIT
                             && !self.empty_quest_hub_was_checked(player.map, start.location)))
                     && self.quest_starter_hint_is_eligible(player.map, start, now)
@@ -11430,7 +11433,7 @@ impl LaneEngine {
                         since: now,
                     });
                 }
-                if active_quests.is_empty() {
+                if bounded_discovery {
                     self.record_empty_quest_discovery_trip();
                 }
                 let work = self.set_work(QuestWorkKey::AcquireQuest { quest: None });
@@ -11452,7 +11455,7 @@ impl LaneEngine {
 
         let now = Instant::now();
         if let Some(until) = self.empty_quest_hub_pull_until {
-            if now < until && self.empty_quest_fallback_allowed() {
+            if now < until && self.quest_fallback_allowed(now) {
                 if self.state.authoritative.position.moving {
                     return true;
                 }
@@ -11471,28 +11474,34 @@ impl LaneEngine {
         if self.empty_quest_hub_goal.is_some() && self.try_empty_quest_hub(now) {
             return true;
         }
+        // Give the initial discovery response time to arrive, then check
+        // useful work before repeating the query, even after its cooldown.
         if self
             .last_quest_giver_fallback
-            .is_some_and(|last| now.saturating_duration_since(last) < QUEST_GIVER_FALLBACK_INTERVAL)
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
         {
-            if self
-                .last_quest_giver_fallback
-                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(3))
-            {
-                // An empty journal is not proof of a level gate. Exhaust a
-                // viable new hub before choosing optional local combat.
-                if self.try_empty_quest_hub(now) {
-                    return true;
-                }
-                if let Some(target) = self.empty_quest_pull_target(now) {
-                    return self
-                        .start_empty_quest_pull(target, now, "safe_melee_contact_after_discovery")
-                        .await;
-                }
-                if self.try_empty_quest_field(now) {
-                    return true;
-                }
+            if self.try_empty_quest_hub(now) {
+                return true;
             }
+            if let Some(target) = self.empty_quest_pull_target(now) {
+                return self
+                    .start_empty_quest_pull(target, now, "safe_melee_contact_after_discovery")
+                    .await;
+            }
+            if self.try_empty_quest_field(now) {
+                return true;
+            }
+        }
+        let query_interval =
+            if bounded_discovery && !self.state.authoritative.quests.active.is_empty() {
+                OPPORTUNISTIC_TURN_IN_RETRY_DELAY
+            } else {
+                QUEST_GIVER_FALLBACK_INTERVAL
+            };
+        if self
+            .last_quest_giver_fallback
+            .is_some_and(|last| now.saturating_duration_since(last) < query_interval)
+        {
             self.waiting(if recovery_radius.is_some() {
                 "completed quest turn-in route blocked; no viable alternate work in the local recovery search; awaiting safe route or fresh evidence".into()
             } else {
@@ -11545,7 +11554,7 @@ impl LaneEngine {
     }
 
     fn try_empty_quest_hub(&mut self, now: Instant) -> bool {
-        if !self.empty_quest_fallback_allowed() {
+        if !self.quest_fallback_allowed(now) {
             self.empty_quest_hub_goal = None;
             return false;
         }
@@ -11620,12 +11629,25 @@ impl LaneEngine {
         .await
     }
 
-    fn empty_quest_fallback_allowed(&self) -> bool {
+    /// Reuse the same readiness decisions as tick_quest. An active journal is
+    /// not proof of runnable work: its objectives can be deferred. Unresolved
+    /// offers and dialogs stay primary; never infer quest state from prediction.
+    fn quest_work_exhausted(&self, now: Instant) -> bool {
         let journal = &self.state.authoritative.quests;
-        self.solo_quest_grind_allowed()
-            && journal.active.is_empty()
+        journal.journal_authoritative
             && journal.turn_in.is_empty()
             && journal.offers.is_empty()
+            && (journal.active.is_empty()
+                || (self.select_incomplete_quest().is_none()
+                    && self.fallback_quest_turn_in(now).is_none()
+                    && self.nearby_quest_turn_in(now, None).is_none()))
+    }
+
+    fn quest_fallback_allowed(&self, now: Instant) -> bool {
+        self.state.runnable()
+            && self.state.activation == ActivationStage::Act
+            && self.solo_quest_grind_allowed()
+            && self.quest_work_exhausted(now)
     }
 
     fn solo_quest_grind_allowed(&self) -> bool {
@@ -11667,7 +11689,7 @@ impl LaneEngine {
     }
 
     fn try_empty_quest_field(&mut self, now: Instant) -> bool {
-        if !self.empty_quest_fallback_allowed()
+        if !self.quest_fallback_allowed(now)
             || !self.state.mission.permissions.contains(PermissionSet::MOVE)
             || self.state.authoritative.position.moving
             || self
@@ -11737,7 +11759,7 @@ impl LaneEngine {
     }
 
     fn empty_quest_contact(&self, snapshot: &Snapshot, now: Instant) -> Option<EntityId> {
-        if !self.empty_quest_fallback_allowed() {
+        if !self.quest_fallback_allowed(now) {
             return None;
         }
         self.quest_grind_contact(snapshot, now, |_| true)
@@ -25207,6 +25229,159 @@ mod tests {
             engine.pending_movement.is_none(),
             "yield when journal evidence changes"
         );
+    }
+
+    fn deferred_quest_fallback_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, proxy) = combat_engine();
+        let player = WorldPosition {
+            map: 9999,
+            ..Default::default()
+        };
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(player);
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            783,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        for (id, dx) in [(EntityId(1), 0.), (EntityId(9), 65.)] {
+            let entity = state.entities.0.get_mut(&id).unwrap();
+            entity.health = Some((100, 100));
+            entity.level = Some(6);
+            entity.unit_flags = Some(0);
+            entity.mount_display_id = Some(0);
+            entity.position = Some(WorldPosition {
+                point: Vec3::new(dx, 0., 0.),
+                ..player
+            });
+        }
+        engine.defer_quest_turn_in(783, None);
+        (engine, proxy)
+    }
+
+    #[tokio::test]
+    async fn deferred_quest_fallback_selects_safe_field_and_yields_to_primary_work() {
+        let (mut engine, mut proxy) = deferred_quest_fallback_fixture();
+        let now = Instant::now();
+        // Even after the old query cooldown, check eligible secondary work
+        // before another discovery packet.
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(11));
+        assert!(engine.quest_fallback_allowed(now));
+        assert!(engine.tick_quest().await);
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("valid field target");
+        assert_eq!(
+            movement.purpose,
+            MovementPurpose::EmptyQuestField(EntityId(9))
+        );
+        assert!(movement.resume.is_none());
+        assert!(
+            proxy.try_recv().is_err(),
+            "no unchecked attack or repeated query"
+        );
+        assert!(engine.state.authoritative.quests.active[&783].complete);
+
+        // A fresh runnable competing objective preempts even an admitted
+        // fallback route. The deferred quest remains intact.
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(784, Default::default());
+        assert!(!engine.quest_fallback_allowed(Instant::now()));
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.state.authoritative.quests.active[&783].complete);
+        assert_eq!(engine.select_incomplete_quest(), Some((784, None)));
+    }
+
+    #[test]
+    fn deferred_quest_fallback_preserves_authority_and_primary_work_gates() {
+        let (mut engine, _) = deferred_quest_fallback_fixture();
+        let now = Instant::now();
+        assert!(engine.quest_fallback_allowed(now));
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.state.activation = ActivationStage::Observe;
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.activation = ActivationStage::Act;
+        engine.state.authoritative.quests.journal_authoritative = false;
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.authoritative.quests.journal_authoritative = true;
+        engine.state.authoritative.group.roster_identity = Some((EntityId(123), 1));
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.authoritative.group.roster_identity = None;
+        engine
+            .state
+            .mission
+            .permissions
+            .remove(PermissionSet::COMBAT);
+        assert!(!engine.quest_fallback_allowed(now));
+        engine
+            .state
+            .mission
+            .permissions
+            .insert(PermissionSet::COMBAT);
+        engine
+            .state
+            .authoritative
+            .quests
+            .offers
+            .insert(785, Default::default());
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.authoritative.quests.offers.clear();
+        engine.state.authoritative.quests.turn_in.insert(
+            783,
+            wow_state::quests::QuestTurnInDialog {
+                giver: EntityId(2),
+                stage: wow_state::quests::QuestTurnInStage::RequestItems { can_complete: true },
+            },
+        );
+        assert!(!engine.quest_fallback_allowed(now));
+        engine.state.authoritative.quests.turn_in.clear();
+        assert!(engine.quest_fallback_allowed(now));
+        engine.opportunistic_turn_in_after.insert(783, now);
+        assert!(
+            !engine.quest_fallback_allowed(now),
+            "retryable primary turn-in wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_quest_fallback_without_safe_work_throttles_discovery() {
+        let (mut engine, mut proxy) = deferred_quest_fallback_fixture();
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap()
+            .level = Some(80);
+        let now = Instant::now();
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(11));
+        engine.empty_quest_discovery_trips = EMPTY_QUEST_DISCOVERY_TRIP_LIMIT;
+        assert!(engine.tick_quest().await);
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            proxy.try_recv().is_err(),
+            "no unsafe activity or redundant query"
+        );
+        assert_eq!(
+            engine.empty_quest_discovery_trips,
+            EMPTY_QUEST_DISCOVERY_TRIP_LIMIT
+        );
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(31));
+        assert!(engine.tick_quest().await);
+        assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::QueryQuestGivers));
     }
 
     #[tokio::test]
