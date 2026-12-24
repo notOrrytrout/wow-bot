@@ -10,7 +10,10 @@ clearance measured to the nominal 40-yard cell boundary. Each lane requests at
 most one off-lane scan at a time and at most one every 200 ms. The ten-frame history shares the
 navigation layer's freshness rules (one second, three yards, 30 degrees).
 A movement, route, ownership, permission, or map change invalidates old
-observations. A replayed player pose does not refresh the sensor.
+observations. A replayed player pose does not refresh the sensor. The origin of each frame
+retains its pose provenance (server, prediction or unknown). A prediction is
+not confirmation of server movement; a later server observation does not
+change the provenance of an earlier sampled origin.
 
 A cell reports clear ground, verified missing local ground, unsafe vertical
 difference, unknown geometry, or occlusion. Missing tiles, uncertain stacked
@@ -20,7 +23,9 @@ The vision fan does not establish independent obstacle collision (including
 static fences and props), collision for dynamic objects, or the position of a
 moving transport deck. Executed ground steps require MMAP evidence and use
 bounded denser indexed ground-support sampling, including preserved height
-discontinuity checks. Terrain elevation alone is not a clearance test.
+discontinuity checks. The exact sample budget supports a maximum 7.5-yard
+three-dimensional segment at quarter-yard spacing, including its midpoint.
+Terrain elevation alone is not a clearance test.
 VMAP support here is floor-height evidence, not general collision geometry.
 The geometry diagnostic labels this coverage `sampled_navmesh_support_only`.
 A supported sample does not prove that every part of a segment is clear. The first ten yards retain their local action
@@ -28,11 +33,26 @@ semantics; farther cells provide a preview and can only break ties among
 already supported near openings. Wider coverage does not make clear samples
 permission to move, and distant geometry may still be occluded or unavailable.
 
+## Route assessment
+
+The sensor can compare an ordinary route and an alternate candidate with the
+same fresh fan. It checks at most five points at one, three, five, seven and
+nine yards along the path prefix, using existing nearby fan cells. This is
+an advisory comparison, not exact segment validation. Samples outside the
+near fan, repeated cells, uncertain geometry and incompatible floors report
+unknown support. A candidate can rank ahead of another only with equally
+long comparable prefixes, more supported samples and no increase in either
+blocked or unsafe-elevation samples. Ties retain the original candidate.
+Side openings rank by near-field support first and distant preview only as a
+tie-break. At most four existing side openings can be ranked. The planner
+must still validate the complete candidate route. No new scan or tile load
+is necessary for this comparison.
+
 ## Route recovery
 
 Vision may suggest one bounded route repair per owned movement after two
 distinct fresh, verified near-center blockages and a real blocked movement
-step or observed progress stall. A progressing route or running planning job
+step or operational progress stall. A progressing route or running planning job
 is never interrupted by the advisory sensor. A confirmed side opening is a
 candidate waypoint only: the existing grounded route planner must validate
 both legs to the original destination. When fresh near blockage qualifies for
@@ -45,7 +65,8 @@ openings fall back to ordinary checked planning rather than direct movement.
 There is a three-second repair cooldown across route replacements.
 
 The navigation diagnostic snapshot includes the local vision fan, forward and
-side clearances, drop and verified blockage flags, and any suggested opening.
+side clearances, drop and verified blockage flags, the sampled origin
+provenance, and any suggested opening.
 A `local_vision_route_repair` event records a repair request and
 `movement_route_requested` includes the candidate waypoint. Code regressions
 cover fresh/stale observations, unknown and blocked tiles, floor ambiguity,

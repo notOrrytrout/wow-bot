@@ -16,6 +16,7 @@ use wow_navigation::{
         VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
     },
 };
+use wow_state::position::MovementProvenance;
 
 const HISTORY_CAPACITY: usize = 10;
 const REPLAN_COOLDOWN: Duration = Duration::from_secs(3);
@@ -60,8 +61,10 @@ pub(super) struct VisionContext {
     pub(super) origin: WorldPosition,
     /// Travel heading, using the installed route's current waypoint if known.
     pub(super) facing: f32,
-    /// Time of the latest authoritative observation of the active mover.
+    /// Time of the accepted operational pose, not necessarily a server echo.
     pub(super) position_observed_at: Instant,
+    /// Origin provenance is retained on the request and on the recorded frame.
+    pub(super) position_provenance: MovementProvenance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +246,25 @@ impl LocalVisionHistory {
         self.frames.back()?.frame.as_ref()
     }
 
+    /// Use only the most recent frame in the same fresh movement context.
+    /// An unknown observation or a change of owner never exposes an older
+    /// frame to a new route admission. Return the provenance of the sampled
+    /// origin, not that of the current operational pose.
+    pub(super) fn latest_fresh(
+        &self,
+        current: VisionContext,
+        now: Instant,
+    ) -> Option<(&LocalVisionFrame, MovementProvenance)> {
+        let record = self.frames.back()?;
+        let frame = self.latest()?;
+        (context_valid(current, now)
+            && same_context(record.request.context, current)
+            && current.position_observed_at >= record.request.context.position_observed_at
+            && within_age(record.request.requested_at, now)
+            && frame.is_fresh(now, current.origin, current.facing))
+        .then_some((frame, record.request.context.position_provenance))
+    }
+
     /// Consume a bounded suggestion to ask the existing route planner for a
     /// new safe path. Only a caller-confirmed failed or stalled route may act
     /// on this advisory evidence. A progressing or pending route always wins.
@@ -347,6 +369,7 @@ mod tests {
             },
             facing: 0.,
             position_observed_at: now,
+            position_provenance: MovementProvenance::Server,
         }
     }
 
@@ -425,6 +448,47 @@ mod tests {
         assert_eq!(history.frames.len(), HISTORY_CAPACITY);
         assert_eq!(history.frames.front().unwrap().request.sequence, 12);
         assert!(!history.latest().unwrap().verified_center_blocked());
+    }
+
+    #[test]
+    fn fresh_route_admission_retains_sampled_pose_provenance_and_owner() {
+        let start = Instant::now();
+        let pose = VisionContext {
+            position_provenance: MovementProvenance::BotPrediction,
+            ..context(start)
+        };
+        let mut history = LocalVisionHistory::default();
+        sample(&mut history, pose, start, Some(VisionCell::Clear));
+        let confirmed = VisionContext {
+            position_provenance: MovementProvenance::Server,
+            position_observed_at: start + SAMPLE_INTERVAL,
+            ..pose
+        };
+        assert_eq!(
+            history
+                .latest_fresh(confirmed, start + SAMPLE_INTERVAL)
+                .unwrap()
+                .1,
+            MovementProvenance::BotPrediction
+        );
+        let changed = VisionContext {
+            owner: VisionOwner {
+                movement: MovementId(9),
+                ..confirmed.owner
+            },
+            ..confirmed
+        };
+        assert!(
+            history
+                .latest_fresh(changed, start + SAMPLE_INTERVAL)
+                .is_none()
+        );
+        sample(&mut history, confirmed, start + SAMPLE_INTERVAL, None);
+        assert!(
+            history
+                .latest_fresh(confirmed, start + SAMPLE_INTERVAL)
+                .is_none()
+        );
     }
 
     #[test]

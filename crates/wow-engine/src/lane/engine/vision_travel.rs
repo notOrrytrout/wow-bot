@@ -57,6 +57,7 @@ pub(super) struct ObservedVisionPose {
     position: WorldPosition,
     client_time: u32,
     observed_at: Instant,
+    provenance: MovementProvenance,
 }
 
 impl LaneEngine {
@@ -79,9 +80,25 @@ impl LaneEngine {
         {
             return;
         }
+        // The reducer already retains the exact operational provenance. The
+        // explicit server flag also covers authoritative world-entry poses.
+        // Never upgrade an unspecified non-server observation to server.
+        let provenance = if server_pose {
+            MovementProvenance::Server
+        } else if self.state.authoritative.position.player == Some(position)
+            && self.state.authoritative.position.client_time == client_time
+            && self.state.authoritative.position.provenance.is_prediction()
+        {
+            self.state.authoritative.position.provenance
+        } else {
+            MovementProvenance::Unknown
+        };
         if self.observed_vision_pose.is_none_or(|previous| {
             previous.player != player
                 || (server_pose && previous.position != position)
+                || (server_pose
+                    && previous.client_time == client_time
+                    && previous.provenance != MovementProvenance::Server)
                 || player_client_time_is_newer(client_time, previous.client_time)
         }) {
             self.observed_vision_pose = Some(ObservedVisionPose {
@@ -89,6 +106,7 @@ impl LaneEngine {
                 position,
                 client_time,
                 observed_at: Instant::now(),
+                provenance,
             });
         }
     }
@@ -135,6 +153,7 @@ impl LaneEngine {
             origin: player,
             facing,
             position_observed_at: pose.observed_at,
+            position_provenance: pose.provenance,
         })
     }
 
@@ -150,6 +169,23 @@ impl LaneEngine {
                 .route_job
                 .as_ref()
                 .is_some_and(|job| !job.task.is_finished())
+    }
+
+    /// Snapshot advisory evidence for ordinary route admission. The caller may
+    /// compare fully validated candidates while this frame remains fresh. Do
+    /// not use this hook to replace a progressing installed route or to relax
+    /// destination, ownership, cancellation, risk or integrity checks.
+    pub(super) fn fresh_vision_route_frame(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+    ) -> Option<(LocalVisionFrame, f32)> {
+        if !self.vision_repair_eligible(movement) {
+            return None;
+        }
+        let context = self.navigation_vision_context(movement, player, LocomotionMode::Ground)?;
+        let (frame, _) = self.local_vision.latest_fresh(context, Instant::now())?;
+        Some((frame.clone(), context.facing))
     }
 
     pub(super) async fn try_vision_route_repair(
@@ -176,10 +212,11 @@ impl LaneEngine {
         let Some(authority) = self.vision_via_authority(movement) else {
             return false;
         };
-        let opening = self
-            .local_vision
-            .latest()
-            .and_then(|frame| VisionVia::from_frame(frame, movement.route_target(), authority));
+        let evidence = self.local_vision.latest_fresh(context, Instant::now());
+        let opening = evidence.and_then(|(frame, _)| {
+            VisionVia::from_frame(frame, movement.route_target(), authority)
+        });
+        let origin_provenance = evidence.map(|(_, provenance)| provenance);
         self.diagnostic(
             DiagnosticStream::Navigation,
             "local_vision_route_repair",
@@ -187,9 +224,11 @@ impl LaneEngine {
                 "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
                 "destination":movement.destination, "opening":opening.map(|hint| hint.point),
                 "route_state":format!("{route_state:?}"),
+                "vision_origin_provenance":origin_provenance,
             }),
         );
-        // We only reached here after an actual failed step or authoritative stall.
+        // We only reached here after a failed step or operational progress stall.
+        // Neither proves server-observed movement.
         // Stop the old owned movement before requesting a checked alternative;
         // never dispatch the sampled opening itself as a movement command.
         if movement.awaiting_progress || self.state.authoritative.position.moving {
@@ -208,7 +247,7 @@ impl LaneEngine {
         movement.vision_repair_attempted = true;
         movement.vision_via = opening;
         self.waiting(
-            "vision confirmed a blocked local route; checking an alternate grounded route".into(),
+            "vision observed repeated near-field ground blockage; checking an alternate grounded route".into(),
         );
         true
     }
@@ -289,13 +328,11 @@ impl LaneEngine {
             player,
             LocomotionMode::from_server_flags(false, self.active_movement_flags()),
         )?;
-        let frame = self.local_vision.latest()?;
-        if !frame.is_fresh(Instant::now(), player, context.facing) {
-            return None;
-        }
+        let (frame, provenance) = self.local_vision.latest_fresh(context, Instant::now())?;
         Some(serde_json::json!({
             "map":frame.origin.map,"origin":frame.origin,"facing":frame.facing,
             "age_ms":frame.sampled_at.elapsed().as_millis(),"cells":frame.cells,
+            "origin_provenance":provenance,
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
             "drop_ahead":frame.drop_ahead,"opening":frame.preferred_opening(),
@@ -362,6 +399,7 @@ mod tests {
             position: player,
             client_time: 100,
             observed_at: now - Duration::from_millis(700),
+            provenance: MovementProvenance::Server,
         });
         let movement = engine.pending_movement.as_mut().unwrap();
         movement.last_progress_at = now - Duration::from_millis(650);
@@ -655,6 +693,49 @@ mod tests {
             );
             assert!(proxy.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn ordinary_admission_uses_fresh_frame_without_consuming_a_repair() {
+        let (mut engine, _, player, context, now) = fixture();
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(250),
+            VisionCell::Blocked,
+        );
+        let movement = engine.pending_movement.as_ref().unwrap();
+        let (frame, facing) = engine.fresh_vision_route_frame(movement, player).unwrap();
+        assert!(frame.is_fresh(Instant::now(), player, facing));
+        assert!(!frame.ranked_openings().is_empty());
+        assert!(!movement.vision_repair_attempted);
+        assert!(movement.runtime.route.is_some());
+        engine.local_vision.clear();
+        assert!(
+            engine
+                .fresh_vision_route_frame(engine.pending_movement.as_ref().unwrap(), player)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pose_provenance_distinguishes_predictions_from_server_echoes() {
+        let (mut engine, _, player, _, _) = fixture();
+        engine.state.authoritative.position.client_time = 101;
+        engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
+        engine.observe_vision_player_pose(player, 101, false);
+        assert_eq!(
+            engine.observed_vision_pose.unwrap().provenance,
+            MovementProvenance::BotPrediction
+        );
+        engine.observe_vision_player_pose(player, 101, true);
+        assert_eq!(
+            engine.observed_vision_pose.unwrap().provenance,
+            MovementProvenance::Server
+        );
+        let echo_at = engine.observed_vision_pose.unwrap().observed_at;
+        engine.observe_vision_player_pose(player, 101, true);
+        assert_eq!(engine.observed_vision_pose.unwrap().observed_at, echo_at);
     }
 
     #[test]
