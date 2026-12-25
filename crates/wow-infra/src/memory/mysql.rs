@@ -5,7 +5,7 @@ use sqlx::{
     mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode},
 };
 
-const BOT_MEMORY_TABLES: &[&str] = &[
+pub(super) const BOT_MEMORY_TABLES: &[&str] = &[
     "planner_state",
     "agreed_player_plans",
     "conversation_messages",
@@ -25,11 +25,7 @@ pub async fn clear_bot_memory(database_url_env: &str, bot_id: &str) -> Result<()
     if bot_id.is_empty() {
         return Err("cannot clear persistent memory without a configured bot identity".into());
     }
-    let database_url = env::var(database_url_env).ok();
-    let database_url = configured_database_url(database_url_env, database_url.as_deref())?;
-    let options = MySqlConnectOptions::from_str(database_url)
-        .map_err(|_| "persistent memory database URL is invalid".to_owned())?;
-    validate_connection_security(&options)?;
+    let options = connection_options(database_url_env)?;
     let pool = MySqlPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(5))
@@ -42,6 +38,17 @@ pub async fn clear_bot_memory(database_url_env: &str, bot_id: &str) -> Result<()
     .map_err(|_| {
         "persistent memory clear timed out; check database state before retrying".to_owned()
     })?
+}
+
+/// Shared credential resolution and transport policy. Never return the URL or
+/// driver's potentially credential-bearing connection error to a caller.
+pub(super) fn connection_options(database_url_env: &str) -> Result<MySqlConnectOptions, String> {
+    let database_url = env::var(database_url_env).ok();
+    let database_url = configured_database_url(database_url_env, database_url.as_deref())?;
+    let options = MySqlConnectOptions::from_str(database_url)
+        .map_err(|_| "persistent memory database URL is invalid".to_owned())?;
+    validate_connection_security(&options)?;
+    Ok(options)
 }
 
 fn validate_connection_security(options: &MySqlConnectOptions) -> Result<(), String> {
