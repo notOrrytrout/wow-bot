@@ -74,7 +74,7 @@ pub enum SessionMessage {
         prediction: LocalMovementPrediction,
     },
     ForgetReconnectMemory {
-        committed: tokio::sync::oneshot::Sender<bool>,
+        committed: tokio::sync::oneshot::Sender<wow_control_proto::MemoryForgetOutcome>,
     },
     Shutdown,
 }
@@ -530,7 +530,7 @@ impl ConfiguredSessionActor {
                     .as_ref()
                     .is_some_and(|(_, reply)| !reply.is_closed())
                 {
-                    let _ = committed.send(false);
+                    let _ = committed.send(wow_control_proto::MemoryForgetOutcome::NotConfirmed);
                     return false;
                 }
                 self.state.forget_sequence = self.state.forget_sequence.wrapping_add(1).max(1);
@@ -542,7 +542,7 @@ impl ConfiguredSessionActor {
                 }) {
                     self.state.pending_forget = Some((request, committed));
                 } else {
-                    let _ = committed.send(false);
+                    let _ = committed.send(wow_control_proto::MemoryForgetOutcome::NotConfirmed);
                 }
                 false
             }
@@ -712,7 +712,7 @@ impl ConfiguredSessionActor {
             }
             WorkerToProxy::ShutdownAck => true,
             WorkerToProxy::Ready => false,
-            WorkerToProxy::ReconnectMemoryForgotten(request) => {
+            WorkerToProxy::ReconnectMemoryForgotten(request, outcome) => {
                 if self
                     .state
                     .pending_forget
@@ -720,7 +720,7 @@ impl ConfiguredSessionActor {
                     .is_some_and(|(pending, _)| *pending == request)
                     && let Some((_, committed)) = self.state.pending_forget.take()
                 {
-                    let _ = committed.send(true);
+                    let _ = committed.send(outcome);
                 }
                 false
             }
@@ -1050,6 +1050,7 @@ mod tests {
         actor
             .handle_worker(WorkerToProxy::ReconnectMemoryForgotten(
                 wow_domain::RequestId(0),
+                wow_control_proto::MemoryForgetOutcome::DurableCleared,
             ))
             .await;
         assert!(matches!(
@@ -1058,9 +1059,15 @@ mod tests {
         ));
         assert!(upstream_rx.try_recv().is_err());
         actor
-            .handle_worker(WorkerToProxy::ReconnectMemoryForgotten(request))
+            .handle_worker(WorkerToProxy::ReconnectMemoryForgotten(
+                request,
+                wow_control_proto::MemoryForgetOutcome::LocalOnlyFailed,
+            ))
             .await;
-        assert!(result.await.unwrap());
+        assert_eq!(
+            result.await.unwrap(),
+            wow_control_proto::MemoryForgetOutcome::LocalOnlyFailed
+        );
     }
 
     #[tokio::test]

@@ -3,6 +3,14 @@
 use wow_infra::world_knowledge::{CreatureRank, creature_rank};
 use wow_state::{capabilities::CapabilityState, inventory::EquipmentCondition};
 
+/// Largest observed level advantage permitted by the standard solo pull rule.
+pub const STANDARD_ENEMY_LEVEL_ADVANTAGE: u32 = 2;
+
+/// Shared level limit only; the caller retains resource, rank and threat checks.
+pub fn standard_enemy_level_allowed(player: u32, enemy: u32) -> bool {
+    enemy <= player.saturating_add(STANDARD_ENEMY_LEVEL_ADVANTAGE)
+}
+
 /// Ratio multiplier for known durability damage. A world reset clears the
 /// authoritative `observed` condition; an absent or invalid observation is
 /// neutral. Count broken items, or the lowest valid durability, whichever

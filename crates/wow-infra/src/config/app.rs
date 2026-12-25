@@ -246,9 +246,6 @@ impl AppConfig {
         if self.memory.database_url_env.trim().is_empty() {
             return Err("memory.database_url_env must not be empty".into());
         }
-        if self.memory.required {
-            return Err("required persistent memory backend is unsupported: this build does not establish persistent memory at startup".into());
-        }
         self.proxy
             .auth_bind
             .parse::<std::net::SocketAddr>()
@@ -350,16 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn required_memory_without_secure_backend_establishment_is_rejected() {
+    fn required_memory_is_retained_for_the_runtime_startup_gate() {
         let mut config: AppConfig = serde_json::from_str(MINIMAL_SUPPORTED_CONFIG).unwrap();
         config.validate().unwrap();
         config.memory.required = true;
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .contains("required persistent memory backend is unsupported")
-        );
+        config.validate().unwrap();
+        let encoded = serde_json::to_string(&config).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.memory.required);
     }
 
     #[test]

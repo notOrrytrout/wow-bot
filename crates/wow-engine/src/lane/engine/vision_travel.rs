@@ -1,5 +1,5 @@
 //! Connect advisory local geometry to the existing grounded route planner.
-use super::local_vision::{VisionContext, VisionOwner, VisionRouteState};
+use super::local_vision::{GiverEnvironmentTarget, VisionContext, VisionOwner, VisionRouteState};
 use super::*;
 use wow_navigation::{
     LocalGeometryFailureKind, LocomotionMode,
@@ -111,6 +111,27 @@ impl LaneEngine {
         }
     }
 
+    /// Current accepted player evidence is independent of whether a forward
+    /// route heading exists. An exact contact has no directional vision fan.
+    fn fresh_navigation_player_pose(&self, player: WorldPosition) -> Option<ObservedVisionPose> {
+        let pose = self.observed_vision_pose?;
+        if !self.state.authoritative.session.in_world
+            || Some(pose.player) != self.authoritative_player_id()
+            || pose.position != player
+            || pose.client_time != self.state.authoritative.position.client_time
+            || pose.observed_at.elapsed() > VISION_MAX_AGE
+        {
+            return None;
+        }
+        Some(pose)
+    }
+    pub(super) fn fresh_navigation_player_provenance(
+        &self,
+        player: WorldPosition,
+    ) -> Option<MovementProvenance> {
+        Some(self.fresh_navigation_player_pose(player)?.provenance)
+    }
+
     pub(super) fn navigation_vision_context(
         &self,
         movement: &PendingMovement,
@@ -131,14 +152,7 @@ impl LaneEngine {
         {
             return None;
         }
-        let pose = self.observed_vision_pose?;
-        if Some(pose.player) != self.authoritative_player_id()
-            || pose.position != player
-            || pose.client_time != self.state.authoritative.position.client_time
-            || pose.observed_at.elapsed() > VISION_MAX_AGE
-        {
-            return None;
-        }
+        let pose = self.fresh_navigation_player_pose(player)?;
         let (facing, route_revision) = self
             .movement_controller
             .as_ref()?
@@ -155,6 +169,116 @@ impl LaneEngine {
             position_observed_at: pose.observed_at,
             position_provenance: pose.provenance,
         })
+    }
+
+    /// Resolve only an exact observed NPC associated with this quest work.
+    /// Static marker entries and generic discovery commands provide no NPC
+    /// position evidence. The result cannot authorize movement/interaction.
+    pub(super) fn quest_giver_environment_target(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+    ) -> Option<GiverEnvironmentTarget> {
+        use wow_state::entities::EntityKind;
+        if movement.resume_origin != PlanOrigin::SystemPolicy
+            || !movement.destination_map_known
+            || movement.destination.map != player.map
+            || !matches!(
+                movement.purpose,
+                MovementPurpose::ApproachGroundedTarget | MovementPurpose::SearchArea
+            )
+        {
+            return None;
+        }
+        let state = &self.state.authoritative;
+        if !state.session.in_world || state.session.awaiting_world_entry {
+            return None;
+        }
+        let (giver, quest) = match (&movement.work.key, movement.resume.as_ref()?) {
+            (
+                QuestWorkKey::AcquireQuest { quest: work },
+                GameplayCommand::AcceptQuest { quest, giver },
+            ) if work.is_none_or(|work| work == *quest) => (*giver, Some(*quest)),
+            (
+                QuestWorkKey::TurnIn { quest: work },
+                GameplayCommand::TurnInQuest { quest, giver }
+                | GameplayCommand::RequestQuestReward { quest, giver }
+                | GameplayCommand::ChooseQuestReward { quest, giver, .. },
+            ) if work == quest => (*giver, Some(*quest)),
+            (QuestWorkKey::AcquireQuest { quest }, GameplayCommand::Interact(giver))
+                if state.quests.giver_status.contains_key(giver)
+                    || state.quests.offers.iter().any(|(offered, offer)| {
+                        quest.is_none_or(|quest| quest == *offered) && offer.giver == *giver
+                    }) =>
+            {
+                (*giver, *quest)
+            }
+            (QuestWorkKey::TurnIn { quest }, GameplayCommand::Interact(giver))
+                if state.quests.giver_status.contains_key(giver)
+                    || state
+                        .quests
+                        .turn_in
+                        .get(quest)
+                        .is_some_and(|dialog| dialog.giver == *giver) =>
+            {
+                (*giver, Some(*quest))
+            }
+            _ => return None,
+        };
+        let entity = state.entities.0.get(&giver)?;
+        let position = entity.position?;
+        if giver == EntityId(0)
+            || entity.entry == 0
+            || entity.kind != EntityKind::Unit
+            || !entity.interactable
+            || entity.hostile
+            || entity.is_dead()
+            || position.map != player.map
+            || !position.point.is_finite()
+            || !position.orientation.is_finite()
+        {
+            return None;
+        }
+        Some(GiverEnvironmentTarget {
+            giver,
+            entry: entity.entry,
+            position,
+            quest,
+            work: movement.work.id,
+            world_entry: state.session.world_entry_revision?,
+        })
+    }
+
+    pub(super) fn quest_giver_environment_diagnostics(
+        &self,
+        movement: &PendingMovement,
+        pose: Option<WorldPosition>,
+    ) -> serde_json::Value {
+        use wow_navigation::environment::{EnvironmentSource, LocalEnvironment};
+        let target = pose.and_then(|player| self.quest_giver_environment_target(movement, player));
+        let observation = pose.zip(target).and_then(|(player, target)| {
+            if !self
+                .travel_source_proof
+                .as_ref()
+                .is_some_and(|proof| proof.current())
+            {
+                return None;
+            }
+            let locomotion = LocomotionMode::from_server_flags(
+                self.state.authoritative.control.mover.is_some(),
+                self.state.authoritative.position.flags,
+            );
+            let context = self.navigation_vision_context(movement, player, locomotion)?;
+            self.local_vision
+                .latest_giver_environment(context, target, Instant::now())
+        });
+        let (player, giver, provenance) = observation
+            .map_or((None, None, MovementProvenance::Unknown), |sample| {
+                (sample.player, sample.giver, sample.player_provenance)
+            });
+        // No GUID, location, private asset identity or inferred entrance is
+        // exported in this advisory classification; Unknown remains explicit.
+        serde_json::json!({"basis":"captured_local_static_environment_not_server_phase_or_entrance", "npc_entry":target.map(|target|target.entry),"quest":target.and_then(|target|target.quest),"target_evidence":if target.is_some(){"current_observed_entity"}else{"unknown"},"player_environment":player.map_or(LocalEnvironment::Unknown,|e|e.environment),"player_source":player.map_or(EnvironmentSource::Unknown,|e|e.source),"player_pose_provenance":provenance,"giver_environment":giver.map_or(LocalEnvironment::Unknown,|e|e.environment),"giver_source":giver.map_or(EnvironmentSource::Unknown,|e|e.source)})
     }
 
     fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
@@ -967,6 +1091,93 @@ mod tests {
                     replay,
                     LocomotionMode::Ground
                 )
+                .is_none()
+        );
+    }
+    #[test]
+    fn observed_quest_giver_classifier_requires_exact_live_npc_and_quest_work_not_travel_spell() {
+        let (mut engine, _out, player, _context, _now) = fixture();
+        let giver = EntityId(99);
+        let position = WorldPosition {
+            point: Vec3::new(25., 0., 2.),
+            ..player
+        };
+        engine.state.authoritative.session.world_entry_revision = Some(StateRevision(1));
+        engine.state.authoritative.entities.0.insert(
+            giver,
+            wow_state::entities::EntityState {
+                id: giver,
+                entry: 197,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        let movement = engine.pending_movement.as_mut().unwrap();
+        movement.work.key = QuestWorkKey::TurnIn { quest: 783 };
+        movement.purpose = MovementPurpose::ApproachGroundedTarget;
+        movement.resume_origin = PlanOrigin::SystemPolicy;
+        movement.resume = Some(GameplayCommand::TurnInQuest { quest: 783, giver });
+        movement.travel_preparation_done = true;
+        let movement = engine.pending_movement.as_ref().unwrap();
+        let target = engine
+            .quest_giver_environment_target(movement, player)
+            .unwrap();
+        assert_eq!(target.position, position);
+        assert_eq!(target.entry, 197);
+        assert_eq!(target.quest, Some(783));
+        assert!(engine.state.authoritative.capabilities.spells.is_empty());
+        let mut changed = movement.clone();
+        changed.resume = Some(GameplayCommand::QueryQuestGivers);
+        assert!(
+            engine
+                .quest_giver_environment_target(&changed, player)
+                .is_none()
+        );
+        changed.resume = Some(GameplayCommand::Interact(giver));
+        assert!(
+            engine
+                .quest_giver_environment_target(&changed, player)
+                .is_none()
+        );
+        engine
+            .state
+            .authoritative
+            .quests
+            .giver_status
+            .insert(giver, 6);
+        assert!(
+            engine
+                .quest_giver_environment_target(&changed, player)
+                .is_some()
+        );
+        changed.resume_origin = PlanOrigin::Operator;
+        assert!(
+            engine
+                .quest_giver_environment_target(&changed, player)
+                .is_none()
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&giver)
+            .unwrap()
+            .position = Some(WorldPosition {
+            map: player.map + 1,
+            ..position
+        });
+        assert!(
+            engine
+                .quest_giver_environment_target(engine.pending_movement.as_ref().unwrap(), player)
+                .is_none()
+        );
+        engine.state.authoritative.entities.0.remove(&giver);
+        assert!(
+            engine
+                .quest_giver_environment_target(engine.pending_movement.as_ref().unwrap(), player)
                 .is_none()
         );
     }

@@ -1,7 +1,8 @@
 //! Adapted from ref-wow-bot-old's encounter power assessment and escape search.
 use crate::risk::encounter_power::{
-    creature_rank_pressure_multiplier, equipment_pressure_multiplier,
-    observed_class_pressure_multiplier, solo_ranged_profile,
+    STANDARD_ENEMY_LEVEL_ADVANTAGE, creature_rank_pressure_multiplier,
+    equipment_pressure_multiplier, observed_class_pressure_multiplier, solo_ranged_profile,
+    standard_enemy_level_allowed,
 };
 use serde::Serialize;
 use wow_domain::{EntityId, GameplayCommand, Vec3, WorldPosition};
@@ -18,6 +19,8 @@ pub struct Encounter {
     pub band: &'static str,
     pub decision: &'static str,
     pub reason: &'static str,
+    /// True when verified solo normal-enemy evidence overrides only the ratio cutoff.
+    pub standard_level_allowance_applied: bool,
     pub escape_routes: Vec<Vec3>,
     #[serde(skip)]
     pub escape_danger: Vec<Vec3>,
@@ -222,7 +225,7 @@ pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
 }
 
 /// First level gap that makes a healthy solo warrior retreat from one attacker.
-pub const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = 3;
+pub const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = STANDARD_ENEMY_LEVEL_ADVANTAGE + 1;
 
 /// Critical-health retreat threshold for a solo warrior facing one attacker.
 const WARRIOR_LONE_ENEMY_CRITICAL_HEALTH: f32 = 0.10;
@@ -368,24 +371,59 @@ pub fn assess_toward(
     } else {
         hp < 0.25
     };
-    let lone_warrior_level_gap = if lone_warrior
+    // Reuse observed lone-enemy evidence for both the existing warrior
+    // cutoff and the standard pull-level allowance. No default level or health
+    // estimate can establish eligibility.
+    let healthy_lone_enemy = if solo
+        && out.player == 1
         && let [enemy] = out.attackers.as_slice()
         && enemy.position.is_some()
         && health.is_some_and(|hp| hp >= 0.75)
         && !recent_death_risk
-        // Preserve the existing healthy normal-enemy level rule unless new
-        // verified evidence establishes materially worse pressure. Ordinary
-        // wear still increases the risk ratio, but does not override it.
         && !ranked_threat
-        && equipment_pressure < 1.2
     {
-        me.and_then(|player| player.level)
-            .zip(state.entities.0.get(&enemy.id).and_then(|unit| unit.level))
-            .filter(|(player, enemy)| *player > 0 && *enemy > 0)
-            .map(|(player, enemy)| enemy.saturating_sub(player))
+        state.entities.0.get(&enemy.id).and_then(|unit| {
+            me.and_then(|player| player.level)
+                .zip(unit.level)
+                .filter(|(player, enemy)| *player > 0 && *enemy > 0)
+                .map(|(player, enemy)| (unit, player, enemy))
+        })
     } else {
         None
     };
+    // Preserve the legacy warrior rule, including its durability allowance
+    // and its retreat at a gap of three even when the raw ratio is low.
+    let lone_warrior_level_gap = healthy_lone_enemy
+        .filter(|_| lone_warrior && equipment_pressure < 1.2)
+        .map(|(_, player, enemy)| enemy.saturating_sub(player));
+
+    // At early levels the absolute enemy/player level ratio can cross the
+    // retreat cutoff for a normal enemy the standard pull policy permits.
+    // Only narrowly confirmed solo, healthy, well-resourced defense can
+    // override that cutoff. Keep the original ratio and all other safeguards.
+    let standard_level_allowance = healthy_lone_enemy.is_some_and(|(unit, player, enemy)| {
+        !lone_warrior
+            && state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && state.group.roster_identity.is_none()
+            && state.group.members.is_empty()
+            && state.control.mover.is_none()
+            && state.transport.attached != Some(true)
+            && start.is_finite()
+            && state
+                .capabilities
+                .class_id
+                .is_some_and(|class| matches!(class, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11))
+            && wow_infra::world_knowledge::creature_rank(unit.entry)
+                == Some(wow_infra::world_knowledge::CreatureRank::Normal)
+            && fraction(unit.health).is_some_and(|hp| hp > 0.)
+            && equipment_pressure == 1.
+            && me.is_some_and(|player| match player.power_type {
+                Some(0) => mana.is_some_and(|mana| mana >= 0.35),
+                Some(1 | 3 | 6) => !ranged,
+                _ => false,
+            })
+            && standard_enemy_level_allowed(player, enemy)
+    });
     let reason = if protected {
         "post_resurrection"
     } else if count >= 5 {
@@ -397,7 +435,7 @@ pub fn assess_toward(
     } else if count == 1 && out.companions == 1 && hp >= 0.6 && out.ratio < 2.25 {
         out.reason = "defend_companion";
         return out;
-    } else if lone_warrior_level_gap.map_or(out.ratio >= 1.7, |gap| {
+    } else if lone_warrior_level_gap.map_or(out.ratio >= 1.7 && !standard_level_allowance, |gap| {
         gap >= WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP
     }) || out.ratio >= 1.1 && hp < 0.45
     {
@@ -406,6 +444,7 @@ pub fn assess_toward(
         "resource_pressure"
     } else {
         out.reason = "defend";
+        out.standard_level_allowance_applied = standard_level_allowance && out.ratio >= 1.7;
         return out;
     };
     out.decision = "flee";
@@ -830,6 +869,142 @@ mod tests {
         let ranged = assess(&snapshot, |_, _| false, false);
         snapshot.state.capabilities.specialization_tree = Some(2);
         assert_eq!(assess(&snapshot, |_, _| false, false).ratio, ranged.ratio);
+    }
+
+    fn normal_mage_encounter(level: u32, enemy_level: u32) -> Snapshot {
+        let mut snapshot = pack(1, level);
+        snapshot.state.capabilities.class_id = Some(8);
+        let player = snapshot.state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power_type = Some(0);
+        player.power = Some((217, 225));
+        let enemy = snapshot.state.entities.0.get_mut(&EntityId(2)).unwrap();
+        enemy.entry = 6; // verified stock normal Kobold Vermin
+        enemy.level = Some(enemy_level);
+        enemy.health = Some((55, 55));
+        snapshot
+    }
+
+    #[test]
+    fn healthy_solo_normal_enemy_defense_matches_standard_pull_level_allowance() {
+        for (level, enemy, expected) in [
+            (1, 2, "continue"),
+            (1, 3, "continue"),
+            (1, 4, "flee"),
+            (2, 4, "continue"),
+            (2, 5, "flee"),
+        ] {
+            let snapshot = normal_mage_encounter(level, enemy);
+            let assessment = assess(&snapshot, |_, _| false, false);
+            assert!(assessment.ratio >= 1.7, "exercise the original flee cutoff");
+            assert_eq!(assessment.decision, expected, "{level} vs {enemy}");
+            assert_eq!(
+                assessment.standard_level_allowance_applied,
+                standard_enemy_level_allowed(level, enemy)
+            );
+            assert_eq!(
+                assessment.reason,
+                if expected == "continue" {
+                    "defend"
+                } else {
+                    "encounter_power"
+                }
+            );
+        }
+        let even = normal_mage_encounter(10, 10);
+        let assessment = assess(&even, |_, _| false, false);
+        assert_eq!(assessment.decision, "continue");
+        assert!(
+            !assessment.standard_level_allowance_applied,
+            "no override needed"
+        );
+    }
+
+    #[test]
+    fn standard_level_allowance_never_masks_protection_or_uncertain_or_excess_pressure() {
+        use wow_state::group::GroupLifecycle;
+        let healthy = normal_mage_encounter(1, 3);
+        let protected = assess(&healthy, |_, _| false, true);
+        assert_eq!(protected.reason, "post_resurrection");
+        assert!(!protected.standard_level_allowance_applied);
+        let recent = assess(&healthy, |_, _| true, false);
+        assert_eq!(recent.reason, "encounter_power");
+        assert!(!recent.standard_level_allowance_applied);
+        for (case, expected_reason) in [
+            ("health_drop", "encounter_power"),
+            ("critical_health", "critical_health"),
+            ("unknown_health", "encounter_power"),
+            ("low_mana", "encounter_power"),
+            ("unknown_mana", "encounter_power"),
+            ("unknown_power_type", "encounter_power"),
+            ("elite", "encounter_power"),
+            ("unknown_rank", "encounter_power"),
+            ("unknown_enemy_health", "encounter_power"),
+            ("broken_equipment", "encounter_power"),
+            ("unknown_group", "encounter_power"),
+            ("active_group", "encounter_power"),
+            ("pack", "solo_ranged_pack"),
+        ] {
+            let mut snapshot = normal_mage_encounter(1, 3);
+            let state = &mut snapshot.state;
+            match case {
+                "health_drop" => {
+                    state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((74, 100))
+                }
+                "critical_health" => {
+                    state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((24, 100))
+                }
+                "unknown_health" => state.entities.0.get_mut(&EntityId(1)).unwrap().health = None,
+                "low_mana" => {
+                    state.entities.0.get_mut(&EntityId(1)).unwrap().power = Some((34, 100))
+                }
+                "unknown_mana" => state.entities.0.get_mut(&EntityId(1)).unwrap().power = None,
+                "unknown_power_type" => {
+                    state.entities.0.get_mut(&EntityId(1)).unwrap().power_type = None
+                }
+                "elite" => state.entities.0.get_mut(&EntityId(2)).unwrap().entry = 193,
+                "unknown_rank" => state.entities.0.get_mut(&EntityId(2)).unwrap().entry = 19833,
+                "unknown_enemy_health" => {
+                    state.entities.0.get_mut(&EntityId(2)).unwrap().health = None
+                }
+                "broken_equipment" => {
+                    state.inventory.equipment_condition =
+                        wow_state::inventory::EquipmentCondition {
+                            observed: true,
+                            lowest_durability_percent: Some(0),
+                            broken_items: 1,
+                        };
+                }
+                "unknown_group" => state.group.lifecycle = GroupLifecycle::Unknown,
+                "active_group" => state.group.lifecycle = GroupLifecycle::Active,
+                "pack" => {
+                    let mut second = state.entities.0[&EntityId(2)].clone();
+                    second.id = EntityId(3);
+                    state.entities.0.insert(second.id, second);
+                }
+                _ => unreachable!(),
+            }
+            let assessment = assess(&snapshot, |_, _| false, false);
+            assert_eq!(assessment.decision, "flee", "{case}");
+            assert_eq!(assessment.reason, expected_reason, "{case}");
+            assert!(!assessment.standard_level_allowance_applied, "{case}");
+        }
+        // Missing level never grants the exception, whether or not the
+        // baseline estimate on its own is high enough to retreat.
+        let mut missing = normal_mage_encounter(1, 3);
+        missing
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(2))
+            .unwrap()
+            .level = None;
+        assert!(!assess(&missing, |_, _| false, false).standard_level_allowance_applied);
+        // Boundary: adequate observed resources at 75% health are eligible.
+        let mut boundary = normal_mage_encounter(1, 3);
+        let player = boundary.state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.health = Some((75, 100));
+        player.power = Some((35, 100));
+        assert!(assess(&boundary, |_, _| false, false).standard_level_allowance_applied);
     }
 
     #[test]

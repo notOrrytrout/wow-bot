@@ -874,6 +874,19 @@ fn validate_spatial_command(
             }
         }
         GameplayCommand::MaintainBuff { spell, target } => {
+            if wow_policy::maintenance::confirmed_self_buff_maintenance_ready(
+                snapshot,
+                *target,
+                *spell,
+                Millis::wall_clock_now().0,
+            ) == Some(false)
+            {
+                return Err(reject(
+                    "self_buff_not_needed",
+                    "Automatic self buff requires a ready learned rank and current authoritative aura need",
+                    true,
+                ));
+            }
             if wow_policy::maintenance::hunter_ranged_aspect_maintenance_ready(
                 snapshot,
                 *target,
@@ -883,7 +896,7 @@ fn validate_spatial_command(
             {
                 return Err(reject(
                     "hunter_aspect_not_needed",
-                    "Automatic Hawk or Dragonhawk requires a ready cast and confirmed empty aspect slot",
+                    "Automatic Hunter aspect requires a ready cast and confirmed empty aspect slot",
                     true,
                 ));
             }
@@ -2673,6 +2686,64 @@ mod tests {
                 Err(ValidationOutcome::Rejected(ActionFailure { code, .. })) if code == "transport_passenger")
             );
         }
+    }
+
+    #[test]
+    fn mage_armor_dispatch_rechecks_actual_self_aura_and_learned_rank() {
+        use wow_state::{ProtocolObservation, auras::AuraInstance, reduce};
+        let mage = EntityId(7);
+        let mut state = in_world_state();
+        state.session.in_world = true;
+        state.session.character_guid = Some(mage.0);
+        state.capabilities.class_id = Some(8);
+        state.capabilities.spells.insert(168);
+        state.entities.0.insert(
+            mage,
+            EntityState {
+                id: mage,
+                kind: EntityKind::Player,
+                level: Some(1),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                health: Some((100, 100)),
+                power_type: Some(0),
+                power: Some((1000, 1000)),
+                base_mana: Some(1000),
+                power_cost_modifiers: Some([0; 7]),
+                power_cost_multipliers: Some([0.; 7]),
+                shapeshift_form: Some(0),
+                ..Default::default()
+            },
+        );
+        state.auras.by_entity.entry(mage).or_default();
+        state
+            .auras
+            .full_snapshot_revision
+            .insert(mage, state.revision);
+        let command = GameplayCommand::MaintainBuff {
+            spell: 168,
+            target: mage,
+        };
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_ok());
+        reduce(
+            &mut state,
+            ProtocolObservation::AuraSlot {
+                entity: mage,
+                slot: 0,
+                aura: Some(AuraInstance {
+                    slot: 0,
+                    spell: 6117,
+                    positive: Some(true),
+                    caster: Some(mage),
+                    max_duration_ms: None,
+                    remaining_ms: None,
+                    observed_at_ms: None,
+                }),
+            },
+        );
+        assert!(
+            matches!(validate_command(&Snapshot::from_state(&state), &command), Err(ValidationOutcome::Rejected(failure)) if failure.code == "self_buff_not_needed")
+        );
     }
 
     #[test]

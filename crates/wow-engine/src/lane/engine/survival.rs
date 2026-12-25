@@ -68,11 +68,11 @@ fn environmental_escape_candidates(
         .collect()
 }
 
-// Local, session-only avoidance evidence; never persisted or logged.
-const DEATH_RISK_TTL: Duration = Duration::from_secs(5 * 60);
-const MAX_DEATH_RISKS: usize = 32;
-const DEATH_RISK_RADIUS: f32 = 24.;
-const DEATH_RISK_FLOOR_YARDS: f32 = 8.;
+// Bounded advisory avoidance evidence. Durable import retains its original expiry.
+use wow_infra::memory::durable::{
+    DEATH_RISK_FLOOR_YARDS, DEATH_RISK_TTL, DeathRiskRecord, MAX_DEATH_RISKS,
+    death_risk_area_matches, wall_time_ms,
+};
 
 struct DeathRisk {
     entry: u32,
@@ -82,13 +82,7 @@ struct DeathRisk {
 
 impl DeathRisk {
     fn matches(&self, entry: u32, position: WorldPosition) -> bool {
-        self.entry == entry
-            && self.position.map == position.map
-            && position.point.is_finite()
-            && (self.position.point.x - position.point.x)
-                .hypot(self.position.point.y - position.point.y)
-                <= DEATH_RISK_RADIUS
-            && (self.position.point.z - position.point.z).abs() <= DEATH_RISK_FLOOR_YARDS
+        death_risk_area_matches(self.entry, self.position, entry, position)
     }
 }
 
@@ -108,7 +102,17 @@ struct DeathRisks {
 
 impl DeathRisks {
     fn record(&mut self, owner: EntityId, entry: u32, position: WorldPosition, now: Instant) {
-        if entry == 0 || !position.point.is_finite() {
+        self.record_with_expiry(owner, entry, position, now, now + DEATH_RISK_TTL);
+    }
+    fn record_with_expiry(
+        &mut self,
+        owner: EntityId,
+        entry: u32,
+        position: WorldPosition,
+        now: Instant,
+        expires: Instant,
+    ) {
+        if entry == 0 || !position.point.is_finite() || expires <= now {
             return;
         }
         if self.owner != Some(owner) {
@@ -121,18 +125,32 @@ impl DeathRisks {
             .iter()
             .position(|risk| risk.matches(entry, position))
         {
-            // Refresh a repeated death in this area without letting it drift.
+            // Preserve existing anchor and newer local evidence on reload.
+            if self.recent[index].expires >= expires {
+                return;
+            }
             self.recent.remove(index).position
         } else {
             position
         };
         if self.recent.len() >= MAX_DEATH_RISKS {
-            self.recent.remove(0);
+            let oldest = self
+                .recent
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, risk)| risk.expires)
+                .map(|(index, risk)| (index, risk.expires));
+            if let Some((index, first_expiry)) = oldest {
+                if first_expiry > expires {
+                    return;
+                }
+                self.recent.remove(index);
+            }
         }
         self.recent.push(DeathRisk {
             entry,
             position,
-            expires: now + DEATH_RISK_TTL,
+            expires,
         });
     }
 
@@ -315,12 +333,17 @@ impl Safety {
             .count()
     }
 
-    pub(super) fn record_death(&mut self, state: &wow_state::AuthoritativeState) {
+    pub(super) fn record_death(
+        &mut self,
+        state: &wow_state::AuthoritativeState,
+    ) -> Vec<DeathRiskRecord> {
         let Some((player, at)) = confirmed_death_risk_owner(state).zip(state.position.player)
         else {
-            return;
+            return Vec::new();
         };
         let now = Instant::now();
+        let observed_at = wall_time_ms();
+        let mut durable = Vec::new();
         for enemy in state.entities.0.values().filter(|enemy| {
             enemy.id != player
                 && enemy.kind == wow_state::entities::EntityKind::Unit
@@ -334,6 +357,40 @@ impl Safety {
                     .is_some_and(|distance| distance.0 <= 40.)
             {
                 self.death_risks.record(player, enemy.entry, position, now);
+                // Local avoidance may use operational pose; persistence requires
+                // actual server pose plus observed hostile targeting evidence.
+                if state.position.provenance.is_server()
+                    && enemy.hostile
+                    && let Some(record) =
+                        DeathRiskRecord::observed(enemy.entry, position, observed_at)
+                    && durable.len() < MAX_DEATH_RISKS
+                {
+                    durable.push(record);
+                }
+            }
+        }
+        durable
+    }
+
+    pub(super) fn restore_death_risks(
+        &mut self,
+        character: u64,
+        records: Vec<DeathRiskRecord>,
+        now: Instant,
+    ) {
+        let wall_now = wall_time_ms();
+        for record in records.into_iter().take(MAX_DEATH_RISKS) {
+            if record.valid_at(wall_now)
+                && let Some(expires) =
+                    now.checked_add(Duration::from_millis(record.expires_at_ms - wall_now))
+            {
+                self.death_risks.record_with_expiry(
+                    EntityId(character),
+                    record.entry,
+                    record.position,
+                    now,
+                    expires,
+                );
             }
         }
     }
@@ -808,9 +865,13 @@ impl LaneEngine {
         &mut self,
         ground_control: bool,
         reason: &'static str,
-    ) {
+    ) -> bool {
+        let mut running = true;
         if ground_control {
-            self.stop_active_movement_for_handoff(reason).await;
+            running = self
+                .stop_active_movement_for_handoff(reason)
+                .await
+                .driver_alive();
         } else if self.pending_movement.is_some() {
             // Passenger/airborne/controlled mover observations are not proof
             // that a grounded stop is valid. Cancel only our local route lease.
@@ -819,6 +880,7 @@ impl LaneEngine {
             self.current_work = None;
         }
         self.safety.environmental_escape.movement = None;
+        running
     }
 
     async fn preempt_work_for_environmental_escape(&mut self, now: Instant) {
@@ -861,15 +923,15 @@ impl LaneEngine {
         let ground_control = self.environmental_ground_control(snapshot);
         self.safety.environmental_escape.observe(&effects, position);
         if !self.safety.environmental_escape.confirmed() {
-            if owned_escape {
-                self.relinquish_environmental_movement(
-                    ground_control,
-                    "environmental exposure cleared",
-                )
-                .await;
-            }
+            let running = !owned_escape
+                || self
+                    .relinquish_environmental_movement(
+                        ground_control,
+                        "environmental exposure cleared",
+                    )
+                    .await;
             self.clear_environmental_escape();
-            return None;
+            return (!running).then_some(false);
         }
         if self.player_life_status() != PlayerLifeStatus::Alive
             || !snapshot.state.session.in_world
@@ -936,12 +998,15 @@ impl LaneEngine {
             // path against live hazard evidence. Do not restart it each tick.
             return Some(true);
         }
-        if self.pending_movement.is_some() {
-            self.relinquish_environmental_movement(
-                ground_control,
-                "environmental safety took control",
-            )
-            .await;
+        if self.pending_movement.is_some()
+            && !self
+                .relinquish_environmental_movement(
+                    ground_control,
+                    "environmental safety took control",
+                )
+                .await
+        {
+            return Some(false);
         }
         if !can_escape {
             self.waiting(
@@ -985,7 +1050,7 @@ impl LaneEngine {
         Some(true)
     }
 
-    pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> bool {
+    pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> Option<bool> {
         let now = Instant::now();
         let protected = self.safety.protection.is_some_and(|t| now < t);
         let player = confirmed_death_risk_owner(&snapshot.state);
@@ -1083,11 +1148,15 @@ impl LaneEngine {
             );
         }
         if keep_tactical {
-            return true;
+            return Some(true);
         }
-        if tactical {
-            self.stop_active_movement_for_handoff("tactical reposition yielded to defense")
-                .await;
+        if tactical
+            && !self
+                .stop_active_movement_for_handoff("tactical reposition yielded to defense")
+                .await
+                .driver_alive()
+        {
+            return Some(false);
         }
         self.safety.caster_engagement.active = None;
         if mode == "flee" && escaping {
@@ -1102,7 +1171,7 @@ impl LaneEngine {
                         .redirect(from.point, m.destination.point)
                 });
             if !redirect || self.safety.escape_retry.is_some_and(|t| now < t) {
-                return true;
+                return Some(true);
             }
             self.diagnostic(
                 DiagnosticStream::Transition,
@@ -1120,31 +1189,36 @@ impl LaneEngine {
             {
                 self.defer_interrupted_turn_in_search(player);
             }
-            self.stop_active_movement_for_handoff("survival state changed")
-                .await;
+            if !self
+                .stop_active_movement_for_handoff("survival state changed")
+                .await
+                .driver_alive()
+            {
+                return Some(false);
+            }
         }
         match mode {
             "flee" => {
                 self.pending_quest_action = None;
                 self.finish_pending_facing("cancelled", "escape");
                 if self.safety.escape_retry.is_some_and(|t| now < t) {
-                    return true;
+                    return Some(true);
                 }
                 self.safety.escape_retry = Some(now + Duration::from_secs(2));
                 let routes = self.safety.encounter.escape_routes.clone();
                 if routes.is_empty() || !can_plan_escape {
                     self.waiting("no safer escape route available".into());
-                    return self.safety.encounter.player == 0;
+                    return (self.safety.encounter.player == 0).then_some(true);
                 }
                 self.safety_route(MovementPurpose::Escape, routes, 3.);
-                true
+                Some(true)
             }
             "recover" => {
                 self.service_protected_player_recovery(snapshot, now).await;
-                true
+                Some(true)
             }
-            "hold" => true,
-            _ => false,
+            "hold" => Some(true),
+            _ => None,
         }
     }
 }
@@ -1346,7 +1420,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_replacement_cannot_inherit_removed_or_changed_exposure_source() {
         for reuse_guid in [false, true] {
-            let (mut engine, _) = ground_effect_engine(true);
+            let (mut engine, mut output) = ground_effect_engine(true);
             let exposed = Snapshot::from_state(&engine.state.authoritative);
             assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
             assert!(engine.owns_environmental_escape(engine.pending_movement.as_ref().unwrap()));
@@ -1374,6 +1448,9 @@ mod tests {
                 GroundEffectRisk::Unknown
             );
             assert_eq!(engine.tick_environmental_safety(&replacement).await, None);
+            assert!(
+                matches!(output.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command() == &GameplayCommand::StopMovement)
+            );
             assert!(!engine.safety.environmental_escape.confirmed());
             assert!(engine.pending_movement.is_none());
             // Further ordinary work is no longer captured by the old episode.
@@ -1385,7 +1462,7 @@ mod tests {
 
     #[tokio::test]
     async fn old_visible_but_clear_source_cannot_inherit_unrelated_unknown() {
-        let (mut engine, _) = ground_effect_engine(true);
+        let (mut engine, mut output) = ground_effect_engine(true);
         let exposed = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
         let outside = WorldPosition {
@@ -1416,6 +1493,25 @@ mod tests {
         let effects = observed_hostile_ground_effects(&replacement, Millis::wall_clock_now().0);
         assert_eq!(effects.position_risk(outside), GroundEffectRisk::Unknown);
         assert_eq!(engine.tick_environmental_safety(&replacement).await, None);
+        assert!(
+            matches!(output.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command() == &GameplayCommand::StopMovement)
+        );
+        assert!(!engine.safety.environmental_escape.confirmed());
+        assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn environmental_clear_releases_local_exposure_even_if_stop_driver_closed() {
+        let (mut engine, output) = ground_effect_engine(true);
+        let exposed = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
+        drop(output);
+        engine.state.authoritative.entities.0.remove(&EntityId(8));
+        let cleared = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&cleared).await,
+            Some(false)
+        );
         assert!(!engine.safety.environmental_escape.confirmed());
         assert!(engine.pending_movement.is_none());
     }
@@ -1560,7 +1656,7 @@ mod tests {
                 work,
                 MovementPurpose::SearchArea,
             );
-            engine.tick_safety(&snapshot).await;
+            let _ = engine.tick_safety(&snapshot).await;
             assert_eq!(
                 engine.safety.encounter.escape_routes,
                 baseline.escape_routes
@@ -1662,7 +1758,7 @@ mod tests {
             .unwrap()
             .power = None;
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(engine.tick_safety(&snapshot).await);
+        assert_eq!(engine.tick_safety(&snapshot).await, Some(true));
         assert!(engine.pending_movement.is_some());
         engine
             .state
@@ -1679,7 +1775,7 @@ mod tests {
             .0
             .insert(EntityId(10), enemy(10, 8.));
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(engine.tick_safety(&snapshot).await);
+        assert_eq!(engine.tick_safety(&snapshot).await, Some(true));
         assert_eq!(engine.safety.encounter.attackers.len(), 2);
         assert!(engine.pending_movement.is_some());
         // The second creature switches away. The remaining observed opponent
@@ -1693,7 +1789,7 @@ mod tests {
             .unwrap()
             .target = Some(EntityId(99));
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(!engine.tick_safety(&snapshot).await);
+        assert!(engine.tick_safety(&snapshot).await.is_none());
         assert!(engine.pending_movement.is_none());
         assert_eq!(engine.safety.encounter.attackers.len(), 1);
         assert_eq!(engine.safety.encounter.decision, "continue");

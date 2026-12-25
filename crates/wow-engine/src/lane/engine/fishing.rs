@@ -74,7 +74,9 @@ impl LaneEngine {
                 !attempt.preexisting_bobbers.contains(&entity.id)
                     && ready_owned_bobber(entity, player, position)
             });
-            if let Some(bobber) = ready.next().filter(|_| ready.next().is_none()) {
+            if !self.solo_item_collection_blocked()
+                && let Some(bobber) = ready.next().filter(|_| ready.next().is_none())
+            {
                 let running = self
                     .propose_command(GameplayCommand::UseFishingBobber(bobber.id), false)
                     .await;
@@ -91,6 +93,10 @@ impl LaneEngine {
         if self.fishing.retry_after.is_some_and(|retry| now < retry)
             || snapshot.state.inventory.current_loot.is_some()
         {
+            return true;
+        }
+        if self.solo_item_collection_blocked() {
+            self.waiting("fishing deferred until space is available".into());
             return true;
         }
         if !can_start_cast(&snapshot, player) {

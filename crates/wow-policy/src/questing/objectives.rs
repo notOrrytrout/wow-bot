@@ -214,7 +214,7 @@ pub fn resolve_for_source(
     excluded: &BTreeSet<(usize, EntityId)>,
     source: Option<EntityId>,
 ) -> ObjectiveResolution {
-    resolve_with_poi_preference(snapshot, quest, excluded, true, source)
+    resolve_for_source_with_storage(snapshot, quest, excluded, true, source, true)
 }
 
 /// Retry resolution using only observed targets and authored static hints.
@@ -224,15 +224,18 @@ pub fn resolve_without_poi(
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
 ) -> ObjectiveResolution {
-    resolve_with_poi_preference(snapshot, quest, excluded, false, None)
+    resolve_for_source_with_storage(snapshot, quest, excluded, false, None, true)
 }
 
-fn resolve_with_poi_preference(
+/// Keep target objectives and their search hints eligible when a caller
+/// has authoritative evidence that new item collection cannot proceed.
+pub fn resolve_for_source_with_storage(
     snapshot: &Snapshot,
     quest: u32,
     excluded: &BTreeSet<(usize, EntityId)>,
     allow_poi: bool,
     source: Option<EntityId>,
+    allow_item_collection: bool,
 ) -> ObjectiveResolution {
     let Some(progress) = snapshot.state.quests.active.get(&quest) else {
         return ObjectiveResolution::NoSupportedObjective;
@@ -450,7 +453,7 @@ fn resolve_with_poi_preference(
         }
     }
 
-    for item in &definition.items {
+    for item in definition.items.iter().filter(|_| allow_item_collection) {
         let current = snapshot.state.inventory.count(item.item);
         if current < item.required {
             let source_entries = static_hints::item_source_entries(item.item);
@@ -1128,6 +1131,65 @@ mod tests {
                 spell: 19938,
                 cast_count: 1
             }
+        );
+    }
+
+    #[test]
+    fn storage_filter_keeps_mixed_quest_kill_objectives_available() {
+        let mut state = AuthoritativeState::default();
+        state.position.player = Some(WorldPosition::default());
+        state.quests.active.insert(1, QuestProgress::default());
+        state.quests.definitions.insert(
+            1,
+            QuestDefinition {
+                quest: 1,
+                title: String::new(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![QuestTargetObjective {
+                    slot: 0,
+                    kind: QuestTargetKind::Creature,
+                    entry: 8,
+                    required: 1,
+                    item_drop: 0,
+                    text: String::new(),
+                }],
+                items: vec![wow_state::quests::QuestItemObjective {
+                    item: 16305,
+                    required: 1,
+                }],
+            },
+        );
+        state.entities.0.insert(
+            EntityId(9),
+            EntityState {
+                id: EntityId(9),
+                entry: 8,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition::default()),
+                ..Default::default()
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            resolve_for_source_with_storage(&snapshot, 1, &BTreeSet::new(), true, None, false),
+            ObjectiveResolution::GroundedCreature {
+                objective: 0,
+                target: EntityId(9)
+            }
+        );
+        state
+            .quests
+            .definitions
+            .get_mut(&1)
+            .unwrap()
+            .targets
+            .clear();
+        let snapshot = Snapshot::from_state(&state);
+        assert_eq!(
+            resolve_for_source_with_storage(&snapshot, 1, &BTreeSet::new(), true, None, false),
+            ObjectiveResolution::NoSupportedObjective
         );
     }
 

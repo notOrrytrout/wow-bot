@@ -43,6 +43,7 @@ use wow_infra::config::{
     },
 };
 use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
+use wow_infra::memory::durable::{self, MemoryNamespace, MemoryStartup, WorkerMemoryConfig};
 use wow_proxy::{
     commands::bot::{self, TerminalBotInput},
     runtime::{ManagedLane, ProxyAccountConfig, ProxyRuntimeConfig, TerminalBotCommand},
@@ -311,6 +312,17 @@ async fn main() -> Result<()> {
             .context("ensure private supervisor configuration")?;
     }
     config.validate().map_err(anyhow::Error::msg)?;
+    // Required memory must establish secure, writable storage before opening
+    // listeners or launching workers. Optional failure is explicit degradation.
+    match durable::establish(&config.memory)
+        .await
+        .map_err(anyhow::Error::msg)?
+    {
+        MemoryStartup::Ready(_) => tracing::info!("durable memory backend readiness verified"),
+        MemoryStartup::Unavailable(reason) => {
+            tracing::warn!(%reason, "optional durable memory unavailable")
+        }
+    }
     check_upstream_services(&config).await?;
     let worker_bin = resolve_worker_bin(args.worker_bin).await?;
 
@@ -417,6 +429,24 @@ async fn main() -> Result<()> {
 
     let runtime_paths = config.runtime.runtime_data.resolved();
     let transport_routes = app_paths.root.join("transports.json");
+    let worker_memory = config
+        .accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .map(|account| {
+            (
+                account.lane,
+                WorkerMemoryConfig {
+                    config: config.memory.clone(),
+                    namespace: MemoryNamespace::configured(
+                        &config.upstream,
+                        account,
+                        effective_bot_id(account),
+                    ),
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
     let launch = WorkerLaunch {
         path: &worker_bin,
         control: &worker_control_endpoint,
@@ -426,6 +456,7 @@ async fn main() -> Result<()> {
         vmaps_dir: &runtime_paths.vmaps,
         transport_routes: &transport_routes,
         runtime_tuning: &config.runtime.runtime_tuning,
+        memory: &worker_memory,
         log_dir: &app_paths.logs,
         run_id: &run_id,
     };
@@ -1427,6 +1458,7 @@ struct WorkerLaunch<'a> {
     vmaps_dir: &'a Path,
     transport_routes: &'a Path,
     runtime_tuning: &'a wow_infra::config::runtime_data::RuntimeTuning,
+    memory: &'a HashMap<LaneId, WorkerMemoryConfig>,
     log_dir: &'a Path,
     run_id: &'a str,
 }
@@ -1445,6 +1477,7 @@ fn worker_command(
         vmaps_dir,
         transport_routes,
         runtime_tuning,
+        memory,
         log_dir,
         run_id,
     } = *launch;
@@ -1469,6 +1502,15 @@ fn worker_command(
         .arg(transport_routes)
         .arg("--runtime-tuning-json")
         .arg(serde_json::to_string(runtime_tuning).context("serialize worker runtime tuning")?)
+        .arg("--memory-config-json")
+        .arg(
+            serde_json::to_string(
+                memory
+                    .get(&lane)
+                    .context("missing worker memory configuration")?,
+            )
+            .context("serialize non-secret worker memory configuration")?,
+        )
         .env("WOW_BOT_RUN_ID", run_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1832,6 +1874,29 @@ mod tests {
         }
         .resolved();
         let runtime_tuning = Default::default();
+        let account = AccountConfig {
+            lane: LaneId(1),
+            account: AccountId(1),
+            account_name: "fixture".into(),
+            bot_id: "test".into(),
+            password: "fixture-secret-not-serialized".into(),
+            character: "Fixture".into(),
+            enabled: true,
+        };
+        let memory = HashMap::from([(
+            LaneId(1),
+            WorkerMemoryConfig {
+                config: wow_infra::config::app::MemoryConfig {
+                    database_url_env: "FIXTURE_MEMORY_URL".into(),
+                    required: true,
+                },
+                namespace: MemoryNamespace::configured(
+                    &Default::default(),
+                    &account,
+                    effective_bot_id(&account),
+                ),
+            },
+        )]);
         let launch = WorkerLaunch {
             path: Path::new("fake-worker"),
             control: "127.0.0.1:1",
@@ -1841,11 +1906,23 @@ mod tests {
             vmaps_dir: &paths.vmaps,
             transport_routes: Path::new("/fixture/transports.json"),
             runtime_tuning: &runtime_tuning,
+            memory: &memory,
             log_dir: Path::new("/fixture/logs"),
             run_id: "test",
         };
         let command = worker_command(&launch, LaneId(1), WorkerGeneration(2)).unwrap();
         let args = command.as_std().get_args().collect::<Vec<_>>();
+        let memory_arg = args
+            .windows(2)
+            .find(|pair| pair[0] == "--memory-config-json")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        let forwarded: WorkerMemoryConfig = serde_json::from_str(memory_arg).unwrap();
+        assert!(forwarded.config.required);
+        assert_eq!(forwarded.config.database_url_env, "FIXTURE_MEMORY_URL");
+        assert_eq!(forwarded.namespace, memory[&LaneId(1)].namespace);
+        assert!(!memory_arg.contains(&account.password));
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--maps-dir", "/fixture/terrain"])

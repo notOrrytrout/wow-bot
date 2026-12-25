@@ -418,6 +418,42 @@ pub(super) fn plan_alternate(
             .then_some(plan)
             .ok_or(NavigationError::RetryExhausted);
     };
+    let waypoints = flank_waypoints(start, destination, attempt, batch)?;
+    let started_at = Instant::now();
+    let interruption = || flank_planning_interruption(started_at, cancelled);
+    let route_cancelled = || interruption().is_some();
+    // The normal path can become useful once the original danger is cleared.
+    // Try it in only one profile so a physically interrupted route is not
+    // immediately repeated under the names of the other flank profiles.
+    if batch == 0
+        && !matches!(attempt.mode, DetourMode::GeometryFlank(_))
+        && attempt.remembered.iter().all(|old| !danger.contains(old))
+        && let Ok(plan) = controller.plan_route_cancellable(start, destination, &route_cancelled)
+        && checked_arrival(&plan, start.point, destination, danger)
+    {
+        return interruption().map_or(Ok(plan), Err);
+    }
+    for (_, waypoint) in waypoints {
+        if let Some(cause) = interruption() {
+            return Err(cause);
+        }
+        if let Ok(plan) =
+            controller.plan_ground_route_via(start, waypoint, destination, &route_cancelled)
+            && checked_arrival(&plan, start.point, destination, danger)
+        {
+            return interruption().map_or(Ok(plan), Err);
+        }
+    }
+    // A candidate can hit the batch limit during the final planner call.
+    Err(interruption().unwrap_or(NavigationError::RetryExhausted))
+}
+
+fn flank_waypoints(
+    start: WorldPosition,
+    destination: Vec3,
+    attempt: &TurnInAttempt,
+    batch: usize,
+) -> Result<[(f32, Vec3); 4], NavigationError> {
     // For a looped or otherwise invalid geometric corridor, sample ordinary
     // flank waypoints about the route midpoint. These are planning candidates,
     // never asserted walkable surfaces; the same ground planner validates them.
@@ -439,39 +475,71 @@ pub(super) fn plan_alternate(
     if !span.is_finite() || span < 1.0 {
         return Err(NavigationError::InvalidCoordinate);
     }
-    let started_at = Instant::now();
-    let interruption = || flank_planning_interruption(started_at, cancelled);
-    let route_cancelled = || interruption().is_some();
-    // The normal path can become useful once the original danger is cleared.
-    // Try it in only one profile so a physically interrupted route is not
-    // immediately repeated under the names of the other flank profiles.
-    if batch == 0
-        && !matches!(attempt.mode, DetourMode::GeometryFlank(_))
-        && attempt.remembered.iter().all(|old| !danger.contains(old))
-        && let Ok(plan) = controller.plan_route_cancellable(start, destination, &route_cancelled)
-        && checked_arrival(&plan, start.point, destination, danger)
-    {
-        return interruption().map_or(Ok(plan), Err);
-    }
     let (ahead, offsets) = FLANKS[batch];
-    for offset in offsets {
-        if let Some(cause) = interruption() {
-            return Err(cause);
-        }
-        let waypoint = Vec3::new(
-            anchor.x + (dx * ahead - dy * offset) / span,
-            anchor.y + (dy * ahead + dx * offset) / span,
-            anchor.z,
-        );
-        if let Ok(plan) =
-            controller.plan_ground_route_via(start, waypoint, destination, &route_cancelled)
-            && checked_arrival(&plan, start.point, destination, danger)
-        {
-            return interruption().map_or(Ok(plan), Err);
-        }
-    }
-    // A candidate can hit the batch limit during the final planner call.
-    Err(interruption().unwrap_or(NavigationError::RetryExhausted))
+    Ok(offsets.map(|offset| {
+        (
+            offset,
+            Vec3::new(
+                anchor.x + (dx * ahead - dy * offset) / span,
+                anchor.y + (dy * ahead + dx * offset) / span,
+                anchor.z,
+            ),
+        )
+    }))
+}
+
+pub(super) struct GeometryFlankRequest<'a> {
+    pub(super) start: WorldPosition,
+    pub(super) destination: Vec3,
+    pub(super) attempt: &'a TurnInAttempt,
+    pub(super) danger: &'a [Vec3],
+}
+
+/// Compare the same original geometry recovery flank batch. No ordinary raw
+/// path is retried here: this is recovery for a previously failed raw route.
+/// Existing arrival and live threat gates precede the shared checked-prefix
+/// and risk admission, and only comparable projected endpoints are ranked.
+pub(super) fn compare_geometry_flanks(
+    controller: &MovementController,
+    request: GeometryFlankRequest<'_>,
+    control: RouteComparisonControl<'_>,
+    validate: impl Fn(&PlannedRoute, &(dyn Fn() -> bool + Sync)) -> Result<(), RouteCandidateRejection>,
+    report: impl FnMut(serde_json::Value),
+) -> Result<PlannedRoute, RouteCandidateRejection> {
+    let GeometryFlankRequest {
+        start,
+        destination,
+        attempt,
+        danger,
+    } = request;
+    let DetourMode::GeometryFlank(batch) = attempt.mode else {
+        return Err(NavigationError::RetryExhausted.into());
+    };
+    let candidates=flank_waypoints(start,destination,attempt,batch)?.into_iter().map(|(offset,waypoint)|RouteComparisonSpec {value:waypoint,diagnostic:serde_json::json!({"geometry_flank":{"batch":batch,"offset":offset,"waypoint":waypoint}}),routine_variation:false}).collect();
+    compare_route_candidate_batch(
+        RouteComparisonBatch {
+            origin: start,
+            candidates,
+            variation_straightness: None,
+            winner_phase: "geometry_flank_comparison_winner",
+            validation_scope: "geometry_flank_arrival_threat_risk_integrity_and_bounded_ground_prefix_not_whole_route",
+        },
+        control,
+        |waypoint, cancelled| {
+            controller.plan_ground_route_via(start, waypoint, destination, cancelled)
+        },
+        |plan, cancelled| {
+            if let Some(reason) = checked_arrival_rejection(plan, start.point, destination, danger)
+            {
+                return Err(RouteCandidateRejection {
+                    reason,
+                    error: NavigationError::RetryExhausted.into(),
+                });
+            }
+            validate(plan, cancelled)
+        },
+        report,
+    )
 }
 
 fn flank_planning_interruption(
@@ -487,13 +555,30 @@ fn flank_planning_interruption(
     }
 }
 
+fn checked_arrival_rejection(
+    plan: &PlannedRoute,
+    from: Vec3,
+    to: Vec3,
+    danger: &[Vec3],
+) -> Option<&'static str> {
+    if let Some(issue) = plan.integrity_issue() {
+        return Some(issue);
+    }
+    if !plan
+        .points()
+        .last()
+        .is_some_and(|end| turn_in_search_arrived(*end, to))
+    {
+        return Some("turn_in_arrival_envelope_unconfirmed");
+    }
+    if !route_is_clear(from, plan.points(), danger) {
+        return Some("turn_in_threat_route_rejected");
+    }
+    None
+}
+
 fn checked_arrival(plan: &PlannedRoute, from: Vec3, to: Vec3, danger: &[Vec3]) -> bool {
-    plan.integrity_issue().is_none()
-        && plan
-            .points()
-            .last()
-            .is_some_and(|end| turn_in_search_arrived(*end, to))
-        && route_is_clear(from, plan.points(), danger)
+    checked_arrival_rejection(plan, from, to, danger).is_none()
 }
 
 #[cfg(test)]
@@ -506,6 +591,189 @@ mod tests {
             point: Vec3::new(x, y, 0.),
             ..Default::default()
         }
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_distance_move23_compares_actual_geometry_flank_candidates() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        // Persistent TEST2 run1798153364504-61569 seq520/522 move23.
+        // Geometry-only replay: historical observed hostile snapshot is not
+        // available, so no result claims actual risk authorization.
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8951.959, -136.403_03, 83.419_22),
+            orientation: 2.862_996_3,
+        };
+        let destination = Vec3::new(-8902.59, -162.606, 82.0223);
+        let danger = [];
+        let inspect = |label: &str, result: &Result<PlannedRoute, NavigationError>| match result {
+            Ok(plan) => eprintln!(
+                "move23 {label}: lengths={:?} points={} geometry_only_arrival={} integrity={:?} physical_prefix={:?}",
+                plan.measurements(start),
+                plan.points().len(),
+                checked_arrival(plan, start.point, destination, &danger),
+                plan.integrity_issue(),
+                controller.preview_ground_route_prefix(plan, start, 0.98, 5., true, &|| false)
+            ),
+            Err(error) => eprintln!("move23 {label}: failure={error:?}"),
+        };
+        inspect(
+            "direct target",
+            &controller.plan_route_cancellable(start, destination, &|| false),
+        );
+        let batch = 0;
+        let attempt = TurnInAttempt {
+            mode: DetourMode::GeometryFlank(batch),
+            remembered: Vec::new(),
+        };
+        for (offset, waypoint) in flank_waypoints(start, destination, &attempt, batch).unwrap() {
+            eprintln!("move23 actual geometry offset {offset} requested waypoint {waypoint:?}");
+            inspect(
+                "geometry via",
+                &controller.plan_ground_route_via(start, waypoint, destination, &|| false),
+            );
+        }
+        let actual = plan_alternate(
+            &controller,
+            start,
+            destination,
+            &TurnInAttempt {
+                mode: DetourMode::GeometryFlank(batch),
+                remembered: Vec::new(),
+            },
+            &danger,
+            &|| false,
+        );
+        inspect("existing geometry-only selected", &actual);
+        assert!(
+            actual.is_ok(),
+            "captured route had an installed geometry alternate; replay differs: {actual:?}"
+        );
+        let mut records = Vec::new();
+        let request = || GeometryFlankRequest {
+            start,
+            destination,
+            attempt: &attempt,
+            danger: &danger,
+        };
+        let validate = |plan: &PlannedRoute, cancelled: &(dyn Fn() -> bool + Sync)| {
+            controller
+                .preview_ground_route_prefix(plan, start, 0.98, 5., true, cancelled)
+                .map_err(|failure| RouteCandidateRejection::from(failure.error))
+        };
+        let selected = compare_geometry_flanks(
+            &controller,
+            request(),
+            RouteComparisonControl {
+                interruption: &|| Ok(()),
+                optional_budget_expired: &|| false,
+            },
+            validate,
+            |record| records.push(record),
+        )
+        .unwrap();
+        assert_eq!(
+            records.iter().filter(|r| r["phase"] == "candidate").count(),
+            4
+        );
+        assert_eq!(
+            records.last().unwrap()["candidate"]["geometry_flank"]["offset"],
+            48.
+        );
+        assert_eq!(
+            records.last().unwrap()["physical_necessity_vs_straight_chord"],
+            "unknown"
+        );
+        assert!(
+            (selected
+                .measurements(start)
+                .unwrap()
+                .planned_polyline
+                .three_d_yards
+                - 135.53354)
+                .abs()
+                < 0.05
+        );
+        for record in &records {
+            eprintln!("move23 comparison {record}");
+        }
+        let dangerous = [destination];
+        let mut denied = Vec::new();
+        assert!(
+            compare_geometry_flanks(
+                &controller,
+                GeometryFlankRequest {
+                    start,
+                    destination,
+                    attempt: &attempt,
+                    danger: &dangerous
+                },
+                RouteComparisonControl {
+                    interruption: &|| Ok(()),
+                    optional_budget_expired: &|| false
+                },
+                |_, _| panic!("threat rejection is earlier than prefix"),
+                |record| denied.push(record)
+            )
+            .is_err()
+        );
+        assert!(
+            denied
+                .iter()
+                .any(|r| r["reason"] == "turn_in_threat_route_rejected")
+        );
+        assert!(
+            !denied
+                .iter()
+                .any(|r| r["phase"] == "geometry_flank_comparison_winner")
+        );
+        let validated = std::sync::atomic::AtomicBool::new(false);
+        let mut incomplete = Vec::new();
+        assert!(
+            compare_geometry_flanks(
+                &controller,
+                request(),
+                RouteComparisonControl {
+                    interruption: &|| Ok(()),
+                    optional_budget_expired: &|| validated
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                },
+                |plan, cancelled| {
+                    validate(plan, cancelled)?;
+                    validated.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+                |record| incomplete.push(record)
+            )
+            .is_ok()
+        );
+        assert_eq!(incomplete.last().unwrap()["comparison_incomplete"], true);
+        assert_eq!(
+            incomplete.last().unwrap()["reason"],
+            "best_checked_before_optional_budget"
+        );
+        let cancelled = compare_geometry_flanks(
+            &controller,
+            request(),
+            RouteComparisonControl {
+                interruption: &|| Err(NavigationError::RoutePlanningDeadlineExceeded),
+                optional_budget_expired: &|| false,
+            },
+            |_, _| panic!("hard deadline cannot validate"),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            cancelled.error,
+            RoutePlanError::Navigation(NavigationError::RoutePlanningDeadlineExceeded)
+        );
     }
 
     #[test]
@@ -871,7 +1139,7 @@ mod tests {
             },
         );
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(engine.tick_safety(&snapshot).await);
+        assert_eq!(engine.tick_safety(&snapshot).await, Some(true));
         assert!(
             engine
                 .pending_movement
@@ -900,7 +1168,7 @@ mod tests {
             ..parked
         });
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(!engine.tick_safety(&snapshot).await);
+        assert!(engine.tick_safety(&snapshot).await.is_none());
         assert_eq!(engine.fallback_quest_turn_in(Instant::now()), Some(quest));
         assert!(engine.tick_complete_quest(quest).await);
         let movement = engine.pending_movement.as_ref().unwrap();

@@ -4891,38 +4891,48 @@ async fn execute_bot_command(
                 account.config.debug_enabled,
             )?;
             let (committed, receiver) = oneshot::channel();
-            let local_cleared = tokio::time::timeout(Duration::from_secs(2), async {
+            use wow_control_proto::MemoryForgetOutcome;
+            let outcome = tokio::time::timeout(Duration::from_secs(10), async {
                 if account
                     .session_tx
                     .send(SessionMessage::ForgetReconnectMemory { committed })
                     .await
                     .is_err()
                 {
-                    return false;
+                    return MemoryForgetOutcome::NotConfirmed;
                 }
-                receiver.await.unwrap_or(false)
+                receiver.await.unwrap_or(MemoryForgetOutcome::NotConfirmed)
             })
             .await
-            .unwrap_or(false);
-            let persistent = wow_infra::memory::mysql::clear_bot_memory(
+            .unwrap_or(MemoryForgetOutcome::NotConfirmed);
+            // Preserve the existing explicit protected legacy clear, separate
+            // from the new current-character durable generation transaction.
+            let legacy = wow_infra::memory::mysql::clear_bot_memory(
                 &account.config.memory_database_url_env,
                 &account.config.bot_id,
             )
             .await;
-            match (local_cleared, persistent) {
-                (true, Ok(())) => {
-                    tracing::info!(account=%account.config.account_name, command=".bot forget", "reconnect and persistent bot memory cleared");
-                    Ok(vec![
-                        "reconnect and persistent memory cleared for this bot".into(),
-                    ])
+            let message = match outcome {
+                MemoryForgetOutcome::DurableCleared => {
+                    "local and current-character durable memory cleared"
                 }
-                (true, Err(error)) => Err(format!("reconnect memory cleared; {error}")),
-                (false, Ok(())) => Err(
-                    "persistent memory cleared; reconnect memory clear was not confirmed".into(),
-                ),
-                (false, Err(error)) => {
-                    Err(format!("reconnect memory clear was not confirmed; {error}"))
+                MemoryForgetOutcome::LocalOnlyUnavailable => {
+                    "local memory cleared; durable backend unavailable"
                 }
+                MemoryForgetOutcome::LocalOnlyNoCharacter => {
+                    "local memory cleared; no confirmed current character for durable clear"
+                }
+                MemoryForgetOutcome::LocalOnlyFailed => {
+                    "local memory cleared; durable clear not confirmed"
+                }
+                MemoryForgetOutcome::NotConfirmed => "local and durable clear not confirmed",
+            };
+            match (outcome, legacy) {
+                (MemoryForgetOutcome::DurableCleared, Ok(())) => {
+                    Ok(vec![format!("{message}; legacy bot memory cleared")])
+                }
+                (_, Ok(())) => Err(format!("{message}; legacy bot memory cleared")),
+                (_, Err(error)) => Err(format!("{message}; legacy memory clear failed: {error}")),
             }
         }
         BotCommand::Status => {

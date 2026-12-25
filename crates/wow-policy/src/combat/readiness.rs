@@ -79,17 +79,7 @@ fn check_spell_readiness_inner(
     {
         return Err(SpellUnavailableReason::Cooldown);
     }
-    if let (Some(source), Some(started)) = (
-        snapshot.state.capabilities.global_cooldown_spell,
-        snapshot.state.capabilities.global_cooldown_started_at_ms,
-    ) && let Some(source_spell) = crate::combat::spells::metadata(source)
-        && metadata.global_cooldown.category != 0
-        && source_spell.global_cooldown.category == metadata.global_cooldown.category
-        && wow_domain::time::Millis(started)
-            .saturating_add(u64::from(source_spell.global_cooldown.duration_ms))
-            .0
-            > now_ms
-    {
+    if global_cooldown_active(&snapshot.state.capabilities, metadata.id, now_ms) {
         return Err(SpellUnavailableReason::GlobalCooldown);
     }
 
@@ -198,6 +188,26 @@ fn check_spell_readiness_inner(
         return Err(SpellUnavailableReason::UnsupportedRequirement);
     }
     Ok(SpellUsePermit)
+}
+
+/// Test the observed global cooldown for this spell's category.
+pub fn global_cooldown_active(
+    capabilities: &wow_state::capabilities::CapabilityState,
+    spell: u32,
+    now_ms: u64,
+) -> bool {
+    let (Some(source), Some(started), Some(spell)) = (
+        capabilities.global_cooldown_spell,
+        capabilities.global_cooldown_started_at_ms,
+        crate::combat::spells::metadata(spell),
+    ) else {
+        return false;
+    };
+    crate::combat::spells::metadata(source).is_some_and(|source_spell| {
+        spell.global_cooldown.category != 0
+            && source_spell.global_cooldown.category == spell.global_cooldown.category
+            && started.saturating_add(u64::from(source_spell.global_cooldown.duration_ms)) > now_ms
+    })
 }
 
 fn check_power(

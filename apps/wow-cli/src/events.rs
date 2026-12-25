@@ -587,11 +587,11 @@ pub fn operational_evidence(
                 "scheduler" => &["gate","configured_wait_ms","elapsed_ms","overshoot_ms","wake_source"],
                 "movement" => &["movement_id","work_id","movement_epoch","phase","action_id",
                     "transport_accepted","observed_after_dispatch","projected_after_dispatch",
-                    "locomotion","mover_controlled","purpose","reason","source","provenance","revision","remaining","outcome","attempts"],
+                    "locomotion","mover_controlled","purpose","reason","source","provenance","revision","remaining","remaining_basis","step_remaining","step_remaining_basis","outcome","attempts"],
                 "watchdog" => &["activity","attempts","elapsed_ms","last_confirmed_progress_ms_ago",
                     "meaningful_progress","repeated_failure","recommended_action"],
                 "navigation" if op == "surfaces" => &["movement_id","work_id","purpose","locomotion",
-                    "reason","maximum_step","step_remaining","use_3d_arrival"],
+                    "reason","maximum_step","step_remaining","step_remaining_basis","use_3d_arrival"],
                 "navigation" if op == "alternatives" => &["movement_id","quest","kind","reason",
                     "estimated_walk_yards","competing_walk_yards"],
                 _ => &["movement_id","work_id","purpose","reason","status","source","planning_ms",
@@ -604,6 +604,9 @@ pub fn operational_evidence(
                 }
             }
             if group == "movement" {
+                if let Some(distances) = local_route_distance_evidence(&row["distance_evidence"]) {
+                    evidence["distance_evidence"] = distances;
+                }
                 for name in ["planned_position","requested_position","dispatched_position","observed_position","projected_position"] {
                     evidence[name] = local_movement_point(&row[name]);
                 }
@@ -829,6 +832,19 @@ pub fn project_survival_decision(row: &Value) -> Value {
     })})
 }
 
+fn local_route_distance_evidence(value: &Value) -> Option<Value> {
+    value.as_object()?;
+    let distance = |value: &Value| json!({"planar_yards":value["planar_yards"].as_f64(),"three_d_yards":value["three_d_yards"].as_f64()});
+    let remaining = &value["remaining_route"];
+    Some(json!({
+        "requested_goal_direct":value["requested_goal_direct"].is_object().then(||distance(&value["requested_goal_direct"])),
+        "selected_approach_direct":value["selected_approach_direct"].is_object().then(||distance(&value["selected_approach_direct"])),
+        "route_target_direct":value["route_target_direct"].is_object().then(||distance(&value["route_target_direct"])),
+        "remaining_route":remaining.is_object().then(||json!({"route_revision":remaining["route_revision"].as_u64(),"cursor_index":remaining["cursor_index"].as_u64(),
+            "planned_corridor_after_waypoint":distance(&remaining["planned_corridor_after_waypoint"]),"pose_to_waypoint_unvalidated":distance(&remaining["pose_to_waypoint_unvalidated"]),"remaining_path_estimate":distance(&remaining["remaining_path_estimate"])})),
+    }))
+}
+
 pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Value {
     use wow_infra::logging::structured::{MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED};
 
@@ -860,6 +876,7 @@ pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Valu
         json!({
             "type":v["record_type"],"seq":v["sequence"],"stream":v["stream"],
             "unix_ms":v["unix_ms"],"movement_id":v["movement_id"],"reason":v["reason"],
+            "distance_evidence":local_route_distance_evidence(&v["distance_evidence"]),
         })
     };
     let outcome = latest_navigation
@@ -875,6 +892,8 @@ pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Valu
         "last_rejection":last_rejection.map(describe),
         "last_progress_record":last_progress.map(|v| json!({
             "source":v["source"],"unix_ms":v["unix_ms"],"remaining_yards":v["remaining"],
+            "remaining_yards_basis":v["remaining_basis"].as_str().filter(|basis| matches!(*basis,"planar_yards"|"three_d_yards")),
+            "distance_evidence":local_route_distance_evidence(&v["distance_evidence"]),
             "sequence":v["sequence"],"stream":v["stream"],"revision":v["revision"],
         })),
         "arrival_confirmed":null,
@@ -1051,6 +1070,29 @@ pub fn shareable_summary(rows: &[Value]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navigation_evidence_reports_distance_basis_without_fabricating_missing_measurements() {
+        use super::*;
+        let rows = vec![
+            json!({"record_type":"movement_progress","movement_id":7,"remaining":12,"remaining_basis":"planar_yards","distance_evidence":{"requested_goal_direct":{"planar_yards":12,"three_d_yards":13},"remaining_route":{"route_revision":8,"cursor_index":2,"planned_corridor_after_waypoint":{"planar_yards":20,"three_d_yards":21},"pose_to_waypoint_unvalidated":{"planar_yards":2,"three_d_yards":3},"remaining_path_estimate":{"planar_yards":22,"three_d_yards":24}},"private_unrelated":"ignored"}}),
+        ];
+        let v = navigation_evidence(&rows, Some(7));
+        let progress = &v["last_progress_record"];
+        assert_eq!(progress["remaining_yards"], 12);
+        assert_eq!(progress["remaining_yards_basis"], "planar_yards");
+        assert_eq!(
+            progress["distance_evidence"]["remaining_route"]["remaining_path_estimate"]["three_d_yards"],
+            24.
+        );
+        assert!(progress["distance_evidence"]["private_unrelated"].is_null());
+        let old = navigation_evidence(
+            &[json!({"record_type":"movement_progress","movement_id":7,"remaining":12})],
+            Some(7),
+        );
+        assert!(old["last_progress_record"]["remaining_yards_basis"].is_null());
+        assert!(old["last_progress_record"]["distance_evidence"].is_null());
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -70,12 +70,10 @@ impl LaneEngine {
     /// Retire an invalid or expired break before ordinary movement takes over.
     /// Only stop the exact route owned by the break, never survival or a route
     /// selected later by another subsystem.
-    pub(super) async fn expire_quest_batch_maintenance(&mut self, now: Instant) -> bool {
-        let Some(window) = self.quest_batch_maintenance else {
-            return false;
-        };
+    pub(super) async fn expire_quest_batch_maintenance(&mut self, now: Instant) -> Option<bool> {
+        let window = self.quest_batch_maintenance?;
         if now < window.deadline && self.quest_batch_maintenance_context() {
-            return false;
+            return None;
         }
         let stop_owned_route = window.route.is_some_and(|owned| {
             self.pending_movement
@@ -84,11 +82,13 @@ impl LaneEngine {
         }) && self.state.authoritative.transport.attached != Some(true);
         self.finish_quest_batch_maintenance(now, "expired_or_context_changed");
         if stop_owned_route {
-            self.stop_active_movement_for_handoff("quest batch maintenance window closed")
-                .await;
-            return true;
+            return Some(
+                self.stop_active_movement_for_handoff("quest batch maintenance window closed")
+                    .await
+                    .driver_alive(),
+            );
         }
-        false
+        None
     }
 
     /// Use the ordinary maintenance chain while holding fresh acquisition.
@@ -215,9 +215,23 @@ mod tests {
             !engine.maintenance_eligible(),
             "ordinary post-quest pacing blocks maintenance"
         );
-        assert!(engine.tick_mission().await);
+        // Explicitly establish an already-dispatched sale; new voluntary
+        // maintenance must not outrank a ready follow-up.
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine
+                .service_quest_batch_maintenance(&snapshot, Instant::now())
+                .await,
+            Some(true)
+        );
         assert!(
             matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::VendorSell { vendor, item: 39, item_guid, count: 1 })
+        );
+        assert!(engine.bag_relief_sale_pending.is_some());
+        assert!(engine.tick_mission().await);
+        assert!(
+            output.try_recv().is_err(),
+            "active sale receipt owns the lane before ready follow-up"
         );
         assert!(engine.quest_batch_maintenance.is_some());
         assert!(engine.follow_up.is_some());
@@ -245,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_break_prioritizes_existing_maintenance_over_a_fresh_offer() {
+    async fn batch_break_yields_to_ready_offer_after_existing_quest_receipt() {
         let (mut engine, mut output, vendor, item_guid) = vendor_sale_fixture(5);
         engine.state.authoritative.quests.journal_authoritative = true;
         engine
@@ -276,22 +290,24 @@ mod tests {
         engine.pending_quest_transport = None;
         assert!(engine.tick_mission().await);
         assert!(
-            matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::VendorSell { vendor, item: 39, item_guid, count: 1 })
-        );
-        assert!(engine.state.authoritative.quests.offers.contains_key(&102));
-        engine
-            .state
-            .authoritative
-            .inventory
-            .instances
-            .remove(&item_guid);
-        engine.state.authoritative.inventory.money += 1;
-        engine.last_maintenance_tick = Some(Instant::now() - Duration::from_secs(3));
-        assert!(engine.tick_mission().await);
-        assert!(
             matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::AcceptQuest { quest: 102, giver: vendor })
         );
-        assert!(engine.quest_batch_maintenance.is_none());
+        assert!(engine.state.authoritative.quests.offers.contains_key(&102));
+        assert!(
+            !engine.state.authoritative.quests.active.contains_key(&102),
+            "transport acceptance is not journal credit"
+        );
+        assert!(engine.pending_accept.is_some());
+        assert!(engine.bag_relief_sale_pending.is_none());
+        assert!(
+            engine
+                .state
+                .authoritative
+                .inventory
+                .instances
+                .contains_key(&item_guid)
+        );
+        assert!(output.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -317,7 +333,10 @@ mod tests {
         let window = engine.quest_batch_maintenance.as_mut().unwrap();
         window.route = Some(route);
         window.deadline = Instant::now() - Duration::from_millis(1);
-        assert!(engine.expire_quest_batch_maintenance(Instant::now()).await);
+        assert_eq!(
+            engine.expire_quest_batch_maintenance(Instant::now()).await,
+            Some(true)
+        );
         assert!(
             matches!(output.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::StopMovement)
         );
@@ -359,7 +378,10 @@ mod tests {
         let window = engine.quest_batch_maintenance.as_mut().unwrap();
         window.route = Some(old_route);
         window.deadline = Instant::now() - Duration::from_millis(1);
-        assert!(!engine.expire_quest_batch_maintenance(Instant::now()).await);
+        assert_eq!(
+            engine.expire_quest_batch_maintenance(Instant::now()).await,
+            None
+        );
         assert!(output.try_recv().is_err());
         assert_eq!(
             engine.pending_movement.as_ref().unwrap().runtime.id,

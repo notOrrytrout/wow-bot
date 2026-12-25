@@ -11,9 +11,11 @@ pub fn voluntary_pull_is_safe(snapshot: &Snapshot, target: EntityId) -> bool {
 
 /// The same optional-pull gate, with the first known rejection reason.
 pub fn voluntary_pull_rejection(snapshot: &Snapshot, target: EntityId) -> Option<&'static str> {
-    voluntary_pull_rejection_with_level_rule(snapshot, target, |player, target| {
-        target <= player.saturating_add(2)
-    })
+    voluntary_pull_rejection_with_level_rule(
+        snapshot,
+        target,
+        crate::risk::encounter_power::standard_enemy_level_allowed,
+    )
 }
 
 pub(crate) fn voluntary_pull_is_safe_with_level_rule(
@@ -248,6 +250,27 @@ mod tests {
 
     fn safe(state: &AuthoritativeState) -> bool {
         voluntary_pull_is_safe(&Snapshot::from_state(state), EntityId(2))
+    }
+
+    #[test]
+    fn standard_pull_level_limit_still_allows_two_higher_and_rejects_three() {
+        for (player, enemy, allowed) in [
+            (1, 2, true),
+            (1, 3, true),
+            (1, 4, false),
+            (60, 62, true),
+            (60, 63, false),
+            (u32::MAX - 1, u32::MAX, true),
+        ] {
+            let state = fixture(6, player, enemy);
+            assert_eq!(safe(&state), allowed, "{player} vs {enemy}");
+        }
+        let equal = fixture(6, 1, 2);
+        assert!(!voluntary_pull_is_safe_with_level_rule(
+            &Snapshot::from_state(&equal),
+            EntityId(2),
+            |player, target| target <= player
+        ));
     }
 
     #[test]

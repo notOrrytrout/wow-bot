@@ -383,6 +383,25 @@ pub fn permanently_unusable_equipment(metadata: &ItemTemplateMetadata, class: u8
     }
 }
 
+/// Preferred body armor is the highest currently wearable armor tier.
+/// Derive it from the same class/level eligibility used for equipment.
+pub fn preferred_body_armor_subclass(class: u8, level: u8) -> Option<u32> {
+    if !matches!(class, 1..=9 | 11) {
+        return None;
+    }
+    (1..=4)
+        .rev()
+        .find(|&subclass| armor_subclass_allowed(class, level, subclass))
+}
+
+pub fn preferred_body_armor(metadata: &ItemTemplateMetadata, class: u8, level: u8) -> bool {
+    metadata.item_class == 4
+        && Some(metadata.subclass) == preferred_body_armor_subclass(class, level)
+        && destination_slots(metadata)
+            .iter()
+            .any(|slot| matches!(slot, 0 | 2 | 4 | 5 | 6 | 7 | 8 | 9))
+}
+
 fn armor_subclass_allowed(class: u8, level: u8, subclass: u32) -> bool {
     match subclass {
         0 | 1 => true, // misc / cloth

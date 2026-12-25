@@ -8,6 +8,16 @@ const CORPSE_QUEUE_CAPACITY: usize = 32;
 const CORPSE_QUEUE_LIFETIME: Duration = Duration::from_secs(60);
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOT_HANDOFF_WAIT: Duration = Duration::from_secs(3);
+const LOOT_HANDOFF_RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct CorpseMovementHandoff {
+    target: EntityId,
+    deadline: Instant,
+    handoff: MovementHandoff,
+}
+
 // Stock UNIT_FLAG_LOOTING represents the visible corpse-loot pose. It is
 // not a window identity, inventory receipt, or close acknowledgement.
 const CORPSE_LOOTING_POSE: u32 = 0x0000_0400;
@@ -17,6 +27,7 @@ pub(super) struct LootLifecycle {
     open: Option<(EntityId, u64, Instant)>,
     completed: Option<(EntityId, u64)>,
     uncertain: Option<EntityId>,
+    movement_handoff: Option<CorpseMovementHandoff>,
 }
 
 impl LootLifecycle {
@@ -179,6 +190,13 @@ impl LaneEngine {
     pub(super) fn remove_queued_corpse(&mut self, target: EntityId) {
         self.post_combat_loot.retain(|(id, _, _)| *id != target);
         self.corpses_ready_to_loot.remove(&target);
+        if self
+            .loot_lifecycle
+            .movement_handoff
+            .is_some_and(|handoff| handoff.target == target)
+        {
+            self.loot_lifecycle.movement_handoff = None;
+        }
     }
 
     /// The existing lifecycle is the confirmation authority even if urgent
@@ -211,7 +229,18 @@ impl LaneEngine {
     /// Shared post-combat scheduler. Mission-specific collection work uses the same
     /// arrival, dispatch, and server-confirmation paths as these ordinary corpses.
     pub(super) async fn tick_global_corpse_loot(&mut self) -> Option<bool> {
+        self.release_terminal_pending_combat();
+        if self.loot_lifecycle.movement_handoff.is_some_and(|handoff| {
+            !handoff.handoff.context_matches(&self.state)
+                || !self
+                    .post_combat_loot
+                    .iter()
+                    .any(|(id, _, _)| *id == handoff.target)
+        }) {
+            self.loot_lifecycle.movement_handoff = None;
+        }
         if !self.state.mission.permissions.contains(PermissionSet::LOOT) {
+            self.loot_lifecycle.movement_handoff = None;
             self.post_combat_loot.clear();
             return None;
         }
@@ -254,6 +283,21 @@ impl LaneEngine {
         {
             return None;
         }
+        if self.pending_movement.is_some()
+            && (self
+                .ordinary_quest_search_route(&snapshot, false)
+                .is_none_or(|route| route.short_recovery.is_some())
+                || snapshot.state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
+                || !matches!(
+                    self.state.mission.intent,
+                    MissionIntent::Quest | MissionIntent::Goal { .. }
+                )
+                || snapshot.state.desync.suspect
+                || !self.state.runnable()
+                || self.state.activation != ActivationStage::Act)
+        {
+            return None;
+        }
         if self.observed_group_mission()
             && wow_policy::group::encounter::from_observed(&snapshot)
                 .preferred_target
@@ -261,25 +305,31 @@ impl LaneEngine {
         {
             return None;
         }
-        // A group combat cycle is not proof of kill ownership. Only the kill
-        // observation adds its corpse; allow a finished cycle to yield to it.
-        if let Some(PendingQuestAction::Combat {
-            target,
-            started,
-            cycle,
-        }) = self.pending_quest_action
-            && matches!(
-                self.state.mission.intent,
-                MissionIntent::Party { .. } | MissionIntent::Raid { .. }
-            )
-            && (started.elapsed() >= cycle
-                || state
-                    .entities
-                    .0
-                    .get(&target)
-                    .is_none_or(|entity| entity.is_dead()))
-        {
-            self.pending_quest_action = None;
+        // Local movement ownership was released, but a queued stop is not
+        // the server's stop acknowledgement. Do not start another approach
+        // until the operational pose is stationary, or defer the corpse on
+        // a bounded timeout. Predicted stationarity is not treated as server
+        // evidence; normal range/loot confirmation still applies afterward.
+        if let Some(handoff) = self.loot_lifecycle.movement_handoff {
+            let now = Instant::now();
+            if handoff.handoff.operationally_stationary(&state.position) {
+                self.loot_lifecycle.movement_handoff = None;
+            } else if now >= handoff.deadline {
+                self.loot_lifecycle.movement_handoff = None;
+                self.unconfirmed_arrival_targets
+                    .insert(handoff.target, now + LOOT_HANDOFF_RETRY);
+                self.waiting(format!(
+                    "corpse {} deferred: movement stop remains unconfirmed",
+                    handoff.target
+                ));
+                return None;
+            } else {
+                self.waiting(format!(
+                    "corpse {} awaiting a stationary pose after quest-search handoff",
+                    handoff.target
+                ));
+                return Some(true);
+            }
         }
         if matches!(
             self.pending_quest_action,
@@ -378,6 +428,25 @@ impl LaneEngine {
             // actionable loot work currently needs to own the scheduler.
             return None;
         };
+        if self.pending_movement.is_some() {
+            // The same selection above proves this corpse is eligible now.
+            // Stop only the authorized ordinary search; the next mission tick
+            // rechecks all combat, inventory, ownership, and spatial gates.
+            tracing::info!(lane=?self.state.lane, ?target,
+                "eligible post-combat corpse preempted ordinary quest search");
+            let handoff = self
+                .stop_active_movement_for_handoff("eligible post-combat corpse")
+                .await;
+            if !handoff.driver_alive() {
+                return Some(false);
+            }
+            self.loot_lifecycle.movement_handoff = Some(CorpseMovementHandoff {
+                target,
+                deadline: Instant::now() + LOOT_HANDOFF_WAIT,
+                handoff,
+            });
+            return Some(true);
+        }
         let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
         tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "global post-combat corpse loot selected before next mission target");
         Some(
@@ -585,5 +654,54 @@ mod fixtures {
         reduce(&mut world, close);
         assert!(lifecycle.completed(b, 0));
         assert!(!lifecycle.completed(a, 0));
+    }
+}
+
+#[cfg(test)]
+mod movement_handoff_tests {
+    use super::*;
+    #[test]
+    fn handoff_requires_stationary_evidence_and_does_not_equate_queue_with_server_stop() {
+        let mut position = wow_state::position::PositionState {
+            moving: true,
+            player: Some(WorldPosition::default()),
+            client_time: 12,
+            provenance: MovementProvenance::BotPrediction,
+            ..Default::default()
+        };
+        let mut handoff = MovementHandoff {
+            disposition: MovementStopDisposition::StopQueued,
+            stamp: ValidityStamp {
+                state: StateRevision::ZERO,
+                mission: MissionRevision::ZERO,
+                permission: PermissionRevision::ZERO,
+                worker: WorkerGeneration(1),
+                ownership: OwnershipGeneration::ZERO,
+                movement: MovementEpoch::ZERO,
+            },
+            client_time: 12,
+            map: Some(0),
+            character: Some(1),
+            controlled_mover: None,
+            initial_provenance: MovementProvenance::BotPrediction,
+            initially_moving: true,
+            awaiting_step: true,
+            started: Instant::now(),
+        };
+        assert!(handoff.authority_matches(handoff.stamp));
+        let changed_owner = ValidityStamp {
+            ownership: handoff.stamp.ownership.next(),
+            ..handoff.stamp
+        };
+        assert!(!handoff.authority_matches(changed_owner));
+        assert!(!handoff.operationally_stationary(&position));
+        position.moving = false;
+        assert!(!handoff.operationally_stationary(&position));
+        position.client_time = 13;
+        assert!(handoff.operationally_stationary(&position));
+        handoff.disposition = MovementStopDisposition::StopRejected;
+        assert!(!handoff.operationally_stationary(&position));
+        position.provenance = MovementProvenance::Server;
+        assert!(handoff.operationally_stationary(&position));
     }
 }

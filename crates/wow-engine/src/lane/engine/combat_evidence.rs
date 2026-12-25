@@ -166,6 +166,58 @@ impl CombatEvidence {
         )
     }
 
+    /// A targetless server failure can use the existing pending request's
+    /// target only when its spell and bounded observation window match.
+    pub(super) fn correlated_failure_target(
+        &self,
+        observation: &ProtocolObservation,
+        now: Instant,
+    ) -> Option<EntityId> {
+        let pending = self.pending.as_ref()?;
+        if let ProtocolObservation::CastFailed {
+            spell,
+            target: None,
+            ..
+        } = observation
+            && *spell == pending.spell
+            && within_cast_evidence_window(pending.sent_at, now)
+        {
+            return pending.target;
+        }
+        None
+    }
+
+    /// A server rejection closes only the active local cast that belongs to
+    /// the matching queued request. A failure without a target is insufficient
+    /// to retire observed active-cast state; its observed end remains bounded.
+    pub(super) fn rejected_active_cast(
+        &self,
+        state: &AuthoritativeState,
+        observation: &ProtocolObservation,
+        now: Instant,
+    ) -> Option<(EntityId, u32)> {
+        let pending = self.pending.as_ref()?;
+        let caster = state.session.character_guid.map(EntityId)?;
+        let active = state.active_casts.get(&caster)?;
+        if !within_cast_evidence_window(pending.sent_at, now)
+            || active.spell != pending.spell
+            || active.started_at_ms < pending.sent_unix_ms
+            || !matches!(
+                matching_cast_observation(
+                    observation,
+                    Some(caster),
+                    pending.spell,
+                    pending.target,
+                    FailureTarget::RequireRequested,
+                ),
+                Some(ObservedCast::Failed(_))
+            )
+        {
+            return None;
+        }
+        Some((caster, active.spell))
+    }
+
     pub fn observe(
         &mut self,
         observation: &ProtocolObservation,
@@ -229,6 +281,66 @@ mod tests {
             now + Duration::from_millis(600),
         );
         assert!(!evidence.awaiting_recovery_cast_response(now + Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn active_cast_rejection_requires_matching_player_request_spell_target_and_time() {
+        let now = Instant::now();
+        let player = EntityId(1);
+        let victim = EntityId(2);
+        let mut evidence = CombatEvidence::default();
+        evidence.record_cast(ActionId(1), 133, Some(victim), now);
+        let sent = evidence.pending.as_ref().unwrap().sent_unix_ms;
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(player.0);
+        state.active_casts.insert(
+            player,
+            wow_state::ActiveCastState {
+                spell: 133,
+                started_at_ms: sent,
+                ends_at_ms: sent + 1500,
+            },
+        );
+        let fail = |spell, target| ProtocolObservation::CastFailed {
+            spell,
+            reason: 40,
+            target,
+        };
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(133, Some(victim)), now),
+            Some((player, 133))
+        );
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(133, Some(EntityId(3))), now),
+            None
+        );
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(133, None), now),
+            None
+        );
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(143, Some(victim)), now),
+            None
+        );
+        assert_eq!(
+            evidence.rejected_active_cast(
+                &state,
+                &fail(133, Some(victim)),
+                now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1)
+            ),
+            None
+        );
+        state.active_casts.get_mut(&player).unwrap().started_at_ms = sent.saturating_sub(1);
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(133, Some(victim)), now),
+            None
+        );
+        state.active_casts.get_mut(&player).unwrap().started_at_ms = sent;
+        state.active_casts.get_mut(&player).unwrap().spell = 686;
+        assert_eq!(
+            evidence.rejected_active_cast(&state, &fail(133, Some(victim)), now),
+            None
+        );
     }
 
     #[test]

@@ -226,11 +226,13 @@ wowctl quest search 7 --offline --run RUN_ID --json
 These views read the selected lane and run's worker snapshot. Quest
 objectives are server-observed active quest progress. Search and blocker
 details appear only when the worker publishes them. Inspecting memory
-returns session-scoped counts of remembered trainers and bankers, and
-when recorded, a short-lived death-risk count scoped to the same worker
-and character across reconnects. It does not expose character IDs,
-locations, or individual entries, and it never reads or changes a
-persistent memory store. Use `evidence` to distinguish `recorded` (which
+returns session-scoped counts of remembered trainers and bankers, and,
+when recorded, the current snapshot's short-lived death-risk count. This
+count may include unexpired advisory risk loaded from persistent storage
+for the confirmed character. It does not prove persistence or backend
+readiness. The CLI does not expose character IDs, locations, or
+individual entries, and never reads or changes a persistent memory store.
+Use `evidence` to distinguish `recorded` (which
 can have an empty array) from `not_recorded` (`data: null`). A missing snapshot or
 a different run is an error, not empty evidence. Offline evidence is
 reported as stale and cannot confirm current state.

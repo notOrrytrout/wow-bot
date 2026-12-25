@@ -32,18 +32,20 @@ impl GiftTrade {
 
 struct TradeStop {
     generation: u64,
-    epoch: MovementEpoch,
+    handoff: MovementHandoff,
     deadline: Instant,
-    stationary: bool,
+    server_stationary_observed: bool,
 }
 
 impl LaneEngine {
-    pub(super) fn observe_gift_trade_motion(&mut self, moving: bool) {
+    pub(super) fn observe_gift_trade_motion(&mut self) {
         if let Some(stop) = self.gift_trade.stopping.as_mut()
-            && stop.epoch == self.state.movement_epoch
+            && stop.handoff.context_matches(&self.state)
             && self.state.authoritative.control.mover.is_none()
         {
-            stop.stationary = !moving;
+            let pos = &self.state.authoritative.position;
+            stop.server_stationary_observed =
+                pos.provenance.is_server() && stop.handoff.operationally_stationary(pos);
         }
     }
 
@@ -111,9 +113,15 @@ impl LaneEngine {
             }
             if let Some(stop) = self.gift_trade.stopping.as_ref() {
                 let current =
-                    stop.generation == generation && stop.epoch == self.state.movement_epoch;
+                    stop.generation == generation && stop.handoff.context_matches(&self.state);
                 if current && eligible && Instant::now() < stop.deadline {
-                    if !stop.stationary || !ready {
+                    if !stop.server_stationary_observed
+                        || !ready
+                        || !snapshot.state.position.provenance.is_server()
+                        || !stop
+                            .handoff
+                            .operationally_stationary(&snapshot.state.position)
+                    {
                         return Some(true);
                     }
                     self.gift_trade.stopping = None;
@@ -139,18 +147,19 @@ impl LaneEngine {
                         )
                 })
             {
-                self.stop_active_movement_for_handoff("gift trade needs stationary player")
+                let handoff = self
+                    .stop_active_movement_for_handoff("gift trade needs stationary player")
                     .await;
-                if self.last_dispatch == DispatchOutcome::Sent {
+                if handoff.stop_queued() {
                     self.gift_trade.stopping = Some(TradeStop {
                         generation,
-                        epoch: self.state.movement_epoch,
+                        handoff,
                         deadline: Instant::now() + STOP_WAIT,
-                        stationary: false,
+                        server_stationary_observed: false,
                     });
                     return Some(true);
                 }
-                if self.last_dispatch == DispatchOutcome::TransportClosed {
+                if !handoff.driver_alive() {
                     return Some(false);
                 }
             }
@@ -193,15 +202,14 @@ impl LaneEngine {
                 && (snapshot.state.position.moving || self.pending_movement.is_some())
             {
                 window.stop_attempted = true;
-                if self.pending_movement.is_some() {
-                    self.stop_active_movement_for_handoff(
-                        "open gift trade needs stationary player",
-                    )
-                    .await;
+                let running = if self.pending_movement.is_some() {
+                    self.stop_active_movement_for_handoff("open gift trade needs stationary player")
+                        .await
+                        .driver_alive()
                 } else {
-                    self.propose_recovery(GameplayCommand::StopMovement).await;
-                }
-                if self.last_dispatch == DispatchOutcome::TransportClosed {
+                    self.propose_recovery(GameplayCommand::StopMovement).await
+                };
+                if !running {
                     return Some(false);
                 }
             }
@@ -391,6 +399,8 @@ mod tests {
             if action.command() == &(GameplayCommand::TradeRespond { generation: 3, open: false })));
 
         engine.state.authoritative.inventory.trade.generation = 4;
+        engine.state.authoritative.position.client_time = 12;
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
         let work = engine.set_work(QuestWorkKey::TravelToObjective {
             quest: 55,
             objective: 0,
@@ -420,7 +430,24 @@ mod tests {
                         position: pos,
                         moving: false,
                         flags: 0,
-                        client_time: 1,
+                        client_time: 11,
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert!(
+            proxy.try_recv().is_err(),
+            "stale server position must not open gift trade"
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::PlayerPosition {
+                        position: pos,
+                        moving: false,
+                        flags: 0,
+                        client_time: 13,
                     }
                 ))
                 .await

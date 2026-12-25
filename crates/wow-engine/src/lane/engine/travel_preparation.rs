@@ -1029,9 +1029,10 @@ mod tests {
         for id in 0..engine.proxy.max_capacity() {
             engine
                 .proxy
-                .try_send(WorkerToProxy::ReconnectMemoryForgotten(RequestId(
-                    id as u64,
-                )))
+                .try_send(WorkerToProxy::ReconnectMemoryForgotten(
+                    RequestId(id as u64),
+                    wow_control_proto::MemoryForgetOutcome::LocalOnlyUnavailable,
+                ))
                 .unwrap();
         }
         let decision = tokio::time::timeout(

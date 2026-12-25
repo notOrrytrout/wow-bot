@@ -22,6 +22,12 @@ pub struct BuffFamilyPolicy {
     pub family: String,
     pub party: bool,
     pub spells: Vec<RankedSpell>,
+    #[serde(default)]
+    pub satisfying_auras: Vec<u32>,
+    #[serde(default)]
+    pub confirmed_self: bool,
+    #[serde(default)]
+    pub max_default_level_exclusive: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct RankedSpell {
@@ -276,6 +282,39 @@ pub fn decide_next_with_nearby_services(
     nearby_class_trainer: Option<EntityId>,
     can_spend_warlock_shards: bool,
 ) -> MaintenanceDecision {
+    decide_next_with_vendor_context(
+        snapshot,
+        retry_after,
+        now,
+        include_party,
+        NearbyVendorContext {
+            sell: nearby_sell_vendor,
+            gear: nearby_sell_vendor,
+        },
+        nearby_class_trainer,
+        can_spend_warlock_shards,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NearbyVendorContext {
+    pub sell: Option<EntityId>,
+    pub gear: Option<EntityId>,
+}
+
+pub fn decide_next_with_vendor_context(
+    snapshot: &Snapshot,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    include_party: bool,
+    nearby_vendors: NearbyVendorContext,
+    nearby_class_trainer: Option<EntityId>,
+    can_spend_warlock_shards: bool,
+) -> MaintenanceDecision {
+    let NearbyVendorContext {
+        sell: nearby_sell_vendor,
+        gear: nearby_gear_vendor,
+    } = nearby_vendors;
     let Some(class_id) = snapshot.state.capabilities.class_id else {
         return MaintenanceDecision::Deferred {
             family: "player_class".into(),
@@ -361,7 +400,7 @@ pub fn decide_next_with_nearby_services(
         return pet_decision;
     }
     if let Some(decision) =
-        equipment_decision(snapshot, player, retry_after, now, nearby_sell_vendor)
+        equipment_decision(snapshot, player, retry_after, now, nearby_gear_vendor)
     {
         return decision;
     }
@@ -394,9 +433,14 @@ pub fn decide_next_with_nearby_services(
     {
         return decision;
     }
-    if gear_ready_for_recovery_purchase(snapshot, player, now, nearby_sell_vendor)
-        && let Some(decision) =
-            recovery_supply_restock(snapshot, retry_after, now, nearby_sell_vendor)
+    if gear_ready_for_recovery_purchase_with_context(
+        snapshot,
+        player,
+        now,
+        nearby_sell_vendor,
+        nearby_gear_vendor,
+    ) && let Some(decision) =
+        recovery_supply_restock(snapshot, retry_after, now, nearby_sell_vendor)
     {
         return decision;
     }
@@ -427,6 +471,9 @@ pub fn decide_next_with_nearby_services(
             continue;
         };
         let spell = desired.spell;
+        if family.confirmed_self && !confirmed_self_buff_context(snapshot, player, family) {
+            continue;
+        }
         if !has_same_or_better(snapshot, player, family, desired.strength) {
             let Some(decision) =
                 cast_decision(snapshot, &family.family, spell, player, retry_after, now)
@@ -468,6 +515,16 @@ pub fn nearby_vendor_maintenance_decision(
     now: Instant,
     vendor: EntityId,
 ) -> Option<MaintenanceDecision> {
+    nearby_vendor_maintenance_decision_with_gear(snapshot, retry_after, now, vendor, Some(vendor))
+}
+
+pub fn nearby_vendor_maintenance_decision_with_gear(
+    snapshot: &Snapshot,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    vendor: EntityId,
+    gear_vendor: Option<EntityId>,
+) -> Option<MaintenanceDecision> {
     let player = EntityId(snapshot.state.session.character_guid?);
     let class = snapshot.state.capabilities.class_id?;
     let inventory = &snapshot.state.inventory;
@@ -487,7 +544,7 @@ pub fn nearby_vendor_maintenance_decision(
     {
         return None;
     }
-    if let Some(decision) = equipment_decision(snapshot, player, retry_after, now, Some(vendor)) {
+    if let Some(decision) = equipment_decision(snapshot, player, retry_after, now, gear_vendor) {
         return Some(decision);
     }
     if class == 4
@@ -498,8 +555,13 @@ pub fn nearby_vendor_maintenance_decision(
     if let Some(decision) = spell_reagent_restock(snapshot, retry_after, now, Some(vendor)) {
         return Some(decision);
     }
-    if gear_ready_for_recovery_purchase(snapshot, player, now, Some(vendor))
-        && let Some(decision) = recovery_supply_restock(snapshot, retry_after, now, Some(vendor))
+    if gear_ready_for_recovery_purchase_with_context(
+        snapshot,
+        player,
+        now,
+        Some(vendor),
+        gear_vendor,
+    ) && let Some(decision) = recovery_supply_restock(snapshot, retry_after, now, Some(vendor))
     {
         return Some(decision);
     }
@@ -1766,10 +1828,37 @@ fn gear_ready_for_recovery_purchase(
     now: Instant,
     vendor: Option<EntityId>,
 ) -> bool {
+    gear_ready_for_recovery_purchase_inner(snapshot, player, now, vendor, vendor)
+}
+
+fn gear_ready_for_recovery_purchase_with_context(
+    snapshot: &Snapshot,
+    player: EntityId,
+    now: Instant,
+    vendor: Option<EntityId>,
+    gear_vendor: Option<EntityId>,
+) -> bool {
+    if vendor == gear_vendor {
+        gear_ready_for_recovery_purchase(snapshot, player, now, vendor)
+    } else {
+        gear_ready_for_recovery_purchase_inner(snapshot, player, now, vendor, gear_vendor)
+    }
+}
+
+fn gear_ready_for_recovery_purchase_inner(
+    snapshot: &Snapshot,
+    player: EntityId,
+    now: Instant,
+    vendor: Option<EntityId>,
+    gear_vendor: Option<EntityId>,
+) -> bool {
     let inventory = &snapshot.state.inventory;
     let Some(vendor) = vendor else {
         return false;
     };
+    let irrelevant_gear = nearby_low_level_vendor_affinity(snapshot, vendor)
+        == Some(GearVendorAffinity::Irrelevant)
+        || (low_level_gear_vendor_policy(snapshot) && gear_vendor != Some(vendor));
     inventory.money_authoritative
         && inventory.free_slots_authoritative
         && snapshot.state.capabilities.class_id.is_some()
@@ -1779,12 +1868,20 @@ fn gear_ready_for_recovery_purchase(
             .equipped_items
             .values()
             .all(|item| *item == 0 || inventory.item_metadata.contains_key(item))
-        && inventory.vendor == Some(vendor)
-        && inventory
-            .vendor_inventory
-            .as_ref()
-            .is_some_and(|list| list.vendor == vendor)
-        && equipment_decision(snapshot, player, &BTreeMap::new(), now, Some(vendor)).is_none()
+        && (irrelevant_gear
+            || (inventory.vendor == Some(vendor)
+                && inventory
+                    .vendor_inventory
+                    .as_ref()
+                    .is_some_and(|list| list.vendor == vendor)))
+        && equipment_decision(
+            snapshot,
+            player,
+            &BTreeMap::new(),
+            now,
+            if irrelevant_gear { None } else { Some(vendor) },
+        )
+        .is_none()
 }
 
 /// Reused for regular equipment maintenance and urgent full-bag relief.
@@ -1928,13 +2025,8 @@ pub fn vendor_gear_purchase_allowed(snapshot: &Snapshot, player: EntityId) -> bo
         && !nearby_quest_offer(snapshot, position)
 }
 
-/// Return the best valid equipment destination and score gain for a vendor item.
-pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option<(u8, f32)> {
-    let player = snapshot.state.session.character_guid.map(EntityId)?;
-    let inventory = &snapshot.state.inventory;
-    // A failed or delayed equip must not turn a usable item already owned
-    // into another purchase. Manual purchases use their own explicit policy.
-    if inventory
+fn already_owns_gear(inventory: &wow_state::inventory::InventoryState, item: u32) -> bool {
+    inventory
         .equipped_items
         .values()
         .any(|&equipped| equipped == item)
@@ -1943,7 +2035,15 @@ pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option
             .instances
             .values()
             .any(|row| row.item == item && row.count > 0)
-    {
+}
+
+/// Return the best valid equipment destination and score gain for a vendor item.
+pub fn vendor_gear_upgrade_destination(snapshot: &Snapshot, item: u32) -> Option<(u8, f32)> {
+    let player = snapshot.state.session.character_guid.map(EntityId)?;
+    let inventory = &snapshot.state.inventory;
+    // A failed or delayed equip must not turn a usable item already owned
+    // into another purchase. Manual purchases use their own explicit policy.
+    if already_owns_gear(inventory, item) {
         return None;
     }
     let metadata = inventory.item_metadata.get(&item)?;
@@ -1966,11 +2066,15 @@ pub const SUB_10_GEAR_RESERVE_COPPER: u64 = 100;
 /// Budget for vendor gear purchases; levels `< 10` may spend above a 1-silver
 /// reserve to fill empty non-exempt gear slots.
 pub fn vendor_gear_purchase_budget_for_level(money_copper: u64, level: Option<u32>) -> u64 {
-    if level.is_some_and(|lvl| lvl < 10) {
+    let budget = if level.is_some_and(|lvl| lvl < 10) {
         money_copper.saturating_sub(SUB_10_GEAR_RESERVE_COPPER)
     } else {
         vendor_gear_purchase_budget(money_copper)
-    }
+    };
+    // The shared action validator requires the maintenance reserve for every
+    // system purchase. Low-level gear may exceed the percentage cap, but not
+    // that reserve. Use the same effective budget for hints and actual quotes.
+    budget.min(copper_after_maintenance_reserve(money_copper))
 }
 
 fn best_gear_destination(
@@ -1993,6 +2097,187 @@ pub const SOLO_GEAR_PRICE_CHECK_RETRY_KEY: u32 = u32::MAX - 1;
 /// An occasional nearby price check, even when only a small budget is available.
 pub const SOLO_GEAR_PRICE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Advisory low-level discretionary gear relevance. An unknown quote or
+/// unresolved stock template is not evidence of incompatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GearVendorAffinity {
+    Irrelevant,
+    Unknown,
+    Compatible,
+    PreferredBodyArmor,
+    NeededMainHand,
+}
+
+/// Only solo sub-10 gear selection uses advisory stock preferences.
+pub fn low_level_gear_vendor_policy(snapshot: &Snapshot) -> bool {
+    snapshot.state.group.lifecycle == GroupLifecycle::Solo
+        && snapshot.state.capabilities.class_id.is_some()
+        && snapshot
+            .state
+            .session
+            .character_guid
+            .map(EntityId)
+            .and_then(|player| crate::gear::player_level(snapshot, player))
+            .is_some_and(|level| level < 10)
+}
+
+/// Exact quote maintenance uses the same owned-upgrade and purchase selector.
+pub fn nearby_gear_quote_decision(
+    snapshot: &Snapshot,
+    retry: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    vendor: EntityId,
+) -> Option<MaintenanceDecision> {
+    let player = EntityId(snapshot.state.session.character_guid?);
+    equipment_decision(snapshot, player, retry, now, Some(vendor))
+}
+
+/// A current matching vendor list always overrides base-SQL hints. Hints
+/// only guide the next quote; they cannot authorize a purchase.
+pub fn low_level_gear_vendor_affinity(
+    snapshot: &Snapshot,
+    entry: u32,
+    vendor: Option<EntityId>,
+) -> Option<GearVendorAffinity> {
+    use GearVendorAffinity::*;
+    let state = &snapshot.state;
+    if state.group.lifecycle != GroupLifecycle::Solo {
+        return None;
+    }
+    let player = EntityId(state.session.character_guid?);
+    let class = state.capabilities.class_id?;
+    let level = crate::gear::player_level(snapshot, player)?;
+    if level >= 10 {
+        return None;
+    }
+    let level = level as u8;
+    let inventory = &state.inventory;
+    if !inventory.money_authoritative || !inventory.equipment_slots_authoritative {
+        return Some(Unknown);
+    }
+    let budget = vendor_gear_purchase_budget_for_level(inventory.money, Some(u32::from(level)));
+    if budget == 0 {
+        return Some(Irrelevant);
+    }
+    let baseline_known = inventory
+        .equipped_items
+        .values()
+        .all(|item| *item == 0 || inventory.item_metadata.contains_key(item));
+    let rank = |metadata: &wow_state::inventory::ItemTemplateMetadata, slot: u8| {
+        if fills_warrior_main_hand(snapshot, slot) {
+            NeededMainHand
+        } else if crate::gear::preferred_body_armor(metadata, class, level) {
+            PreferredBodyArmor
+        } else {
+            Compatible
+        }
+    };
+    let blocker_rank = |metadata: &wow_state::inventory::ItemTemplateMetadata| {
+        crate::gear::equipment_blocker(state, metadata, class, level).map(|reason| {
+            if reason == "proficiency_unobserved" {
+                Unknown
+            } else {
+                Irrelevant
+            }
+        })
+    };
+    let observed_rank = |item, metadata: &wow_state::inventory::ItemTemplateMetadata| {
+        if let Some(blocked) = blocker_rank(metadata) {
+            return blocked;
+        }
+        if baseline_known {
+            vendor_gear_upgrade_destination(snapshot, item)
+                .map_or(Irrelevant, |(slot, _)| rank(metadata, slot))
+        } else if crate::gear::player_can_use(metadata, class, level)
+            && !crate::gear::destination_slots(metadata).is_empty()
+        {
+            Unknown
+        } else {
+            Irrelevant
+        }
+    };
+    if let Some(vendor) = vendor
+        && let Some(list) = inventory
+            .vendor_inventory
+            .as_ref()
+            .filter(|list| list.vendor == vendor && inventory.vendor == Some(vendor))
+    {
+        return Some(
+            list.offers
+                .iter()
+                .filter(|offer| {
+                    offer.buy_count == 1
+                        && standard_lot_affordable(offer, budget)
+                        && !already_owns_gear(inventory, offer.item)
+                })
+                .map(|offer| {
+                    inventory
+                        .item_metadata
+                        .get(&offer.item)
+                        .map_or(Unknown, |metadata| observed_rank(offer.item, metadata))
+                })
+                .max()
+                .unwrap_or(Irrelevant),
+        );
+    }
+    let Some(stock) =
+        wow_infra::world_knowledge::embedded_azerothcore_catalog().vendor_gear_stock(entry)
+    else {
+        return Some(Unknown);
+    };
+    Some(
+        stock
+            .iter()
+            .filter(|hint| {
+                hint.buy_count == 1
+                    && standard_lot_affordable(
+                        &wow_state::inventory::VendorOffer {
+                            item: hint.item_id,
+                            price_copper: hint.price_copper,
+                            buy_count: hint.buy_count,
+                            extended_cost: hint.extended_cost,
+                            ..Default::default()
+                        },
+                        budget,
+                    )
+                    && !already_owns_gear(inventory, hint.item_id)
+            })
+            .map(|hint| {
+                if let Some(metadata) = inventory.item_metadata.get(&hint.item_id) {
+                    return observed_rank(hint.item_id, metadata);
+                }
+                let metadata = wow_state::inventory::ItemTemplateMetadata {
+                    item_class: hint.item_class,
+                    subclass: hint.subclass,
+                    inventory_type: hint.inventory_type,
+                    allowable_class: hint.allowable_class,
+                    required_level: hint.required_level,
+                    ..Default::default()
+                };
+                if let Some(blocked) = blocker_rank(&metadata) {
+                    return blocked;
+                }
+                crate::gear::destination_slots(&metadata)
+                    .iter()
+                    .copied()
+                    .filter(|slot| crate::gear::equipment_slot_allowed(state, &metadata, *slot))
+                    .map(|slot| rank(&metadata, slot))
+                    .max()
+                    .unwrap_or(Irrelevant)
+            })
+            .max()
+            .unwrap_or(Irrelevant),
+    )
+}
+
+fn nearby_low_level_vendor_affinity(
+    snapshot: &Snapshot,
+    vendor: EntityId,
+) -> Option<GearVendorAffinity> {
+    let entry = snapshot.state.entities.0.get(&vendor)?.entry;
+    low_level_gear_vendor_affinity(snapshot, entry, Some(vendor))
+}
+
 fn gear_vendor_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
@@ -2002,17 +2287,14 @@ fn gear_vendor_upgrade(
 ) -> Option<MaintenanceDecision> {
     let inventory = &snapshot.state.inventory;
     let vendor = nearby_vendor?;
+    if nearby_low_level_vendor_affinity(snapshot, vendor) == Some(GearVendorAffinity::Irrelevant) {
+        return None;
+    }
     if !vendor_gear_purchase_allowed(snapshot, player) {
         return None;
     }
     let solo = snapshot.state.group.lifecycle == GroupLifecycle::Solo;
     if solo && (!inventory.money_authoritative || !inventory.free_slots_authoritative) {
-        return None;
-    }
-    if retry_after
-        .get(&(0, vendor))
-        .is_some_and(|deadline| *deadline > now)
-    {
         return None;
     }
     let money = inventory.money;
@@ -2022,11 +2304,26 @@ fn gear_vendor_upgrade(
         return None;
     }
 
+    // Only the exact low-level quote path may act on a newly observed list
+    // while its short open-request cooldown remains. Preserve ordinary timing.
+    if !low_level_gear_vendor_policy(snapshot)
+        && retry_after
+            .get(&(0, vendor))
+            .is_some_and(|deadline| *deadline > now)
+    {
+        return None;
+    }
     let offers = inventory
         .vendor_inventory
         .as_ref()
         .filter(|offers| offers.vendor == vendor && inventory.vendor == Some(vendor));
     let Some(offers) = offers else {
+        if retry_after
+            .get(&(0, vendor))
+            .is_some_and(|deadline| *deadline > now)
+        {
+            return None;
+        }
         if solo
             && retry_after
                 .get(&(SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor))
@@ -2555,9 +2852,77 @@ fn has_same_or_better(
 ) -> bool {
     let active = snapshot.state.auras.spells(target);
     family
-        .spells
+        .satisfying_auras
         .iter()
-        .any(|ranked| active.contains(&ranked.spell) && ranked.strength >= desired_strength)
+        .any(|spell| active.contains(spell))
+        || family
+            .spells
+            .iter()
+            .any(|ranked| active.contains(&ranked.spell) && ranked.strength >= desired_strength)
+}
+
+fn confirmed_self_buff_context(
+    snapshot: &Snapshot,
+    player: EntityId,
+    family: &BuffFamilyPolicy,
+) -> bool {
+    let state = &snapshot.state;
+    state.session.in_world
+        && state.session.character_guid == Some(player.0)
+        && state.capabilities.class_id == Some(family.class_id)
+        && !state.desync.suspect
+        && crate::safety::player_can_do_stationary_work(snapshot)
+        && state.auras.full_snapshot_revision.contains_key(&player)
+        && state.auras.by_entity.contains_key(&player)
+        && !state
+            .auras
+            .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
+        && state.entities.0.get(&player).is_some_and(|unit| {
+            unit.in_combat() == Some(false)
+                && unit
+                    .health
+                    .is_some_and(|(health, max)| 0 < health && health <= max)
+                && family
+                    .max_default_level_exclusive
+                    .is_none_or(|max| unit.level.is_some_and(|level| level < max))
+        })
+        && crate::combat::engagement::attackers(snapshot).is_empty()
+}
+
+/// Recheck the new observed self-only families at actual dispatch, including
+/// a deferred command resumed after travel cleanup. Existing unrelated spells
+/// retain their current validators. A known alternate aura is not a spell to cast.
+fn confirmed_self_buff_family(spell: u32) -> Option<&'static BuffFamilyPolicy> {
+    catalog().policies.iter().find(|family| {
+        family.confirmed_self && family.spells.iter().any(|ranked| ranked.spell == spell)
+    })
+}
+
+pub fn is_confirmed_self_buff_spell(spell: u32) -> bool {
+    confirmed_self_buff_family(spell).is_some()
+}
+
+pub fn confirmed_self_buff_maintenance_ready(
+    snapshot: &Snapshot,
+    player: EntityId,
+    spell: u32,
+    now_ms: u64,
+) -> Option<bool> {
+    let family = confirmed_self_buff_family(spell)?;
+    Some(
+        confirmed_self_buff_context(snapshot, player, family)
+            && highest_known(snapshot, family).is_some_and(|desired| {
+                desired.spell == spell
+                    && !has_same_or_better(snapshot, player, family, desired.strength)
+            })
+            && crate::combat::readiness::check_spell_readiness(
+                snapshot,
+                spell,
+                Some(player),
+                now_ms,
+            )
+            .is_ok(),
+    )
 }
 
 fn party_member_nearby(
@@ -2876,7 +3241,7 @@ mod tests {
         state
     }
 
-    fn observe_hunter_aspect(state: &mut AuthoritativeState, spell: Option<u32>) {
+    fn observe_self_aura_snapshot(state: &mut AuthoritativeState, spell: Option<u32>) {
         wow_state::reducer::reduce(
             state,
             wow_state::observation::ProtocolObservation::AuraSnapshot {
@@ -2913,7 +3278,7 @@ mod tests {
         let no_retry = BTreeMap::new();
         state.auras.by_entity.entry(player).or_default(); // partial is not authoritative
         assert_ne!(select(&state, &no_retry), expected(61_847));
-        observe_hunter_aspect(&mut state, None);
+        observe_self_aura_snapshot(&mut state, None);
         assert_eq!(select(&state, &no_retry), expected(61_847));
         let retry = BTreeMap::from([((61_847, player), now + Duration::from_secs(3))]);
         assert_eq!(select(&state, &retry), MaintenanceDecision::Satisfied);
@@ -2937,7 +3302,7 @@ mod tests {
         for active in [
             13_165, 61_846, 34_074, 13_163, 13_161, 5_118, 13_159, 49_071,
         ] {
-            observe_hunter_aspect(&mut state, Some(active));
+            observe_self_aura_snapshot(&mut state, Some(active));
             assert_eq!(select(&state, &no_retry), MaintenanceDecision::Satisfied);
         }
     }
@@ -2946,7 +3311,7 @@ mod tests {
     fn hunter_aspect_requires_stationary_ranged_role_and_healthy_mana_evidence() {
         let mut baseline = hunter_aspect_state();
         let player = EntityId(7);
-        observe_hunter_aspect(&mut baseline, None);
+        observe_self_aura_snapshot(&mut baseline, None);
         let candidate = |state: &AuthoritativeState| {
             hunter_ranged_aspect_can_fill_empty_slot(&Snapshot::from_state(state), player)
         };
@@ -4744,6 +5109,260 @@ mod tests {
     }
 
     #[test]
+    fn low_level_vendor_affinity_uses_shared_armor_tier_and_real_base_stock() {
+        use GearVendorAffinity::*;
+        let (mut state, vendor, _) = gear_vendor_state();
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        state.inventory.money = 2_000;
+        for (class, cloth_leather, chainmail) in [
+            (8, PreferredBodyArmor, Irrelevant),
+            (5, PreferredBodyArmor, Irrelevant),
+            (9, PreferredBodyArmor, Irrelevant),
+            (1, Compatible, PreferredBodyArmor),
+            (2, Compatible, PreferredBodyArmor),
+            (3, PreferredBodyArmor, Irrelevant),
+            (4, PreferredBodyArmor, Irrelevant),
+            (7, PreferredBodyArmor, Compatible),
+            (11, PreferredBodyArmor, Irrelevant),
+        ] {
+            state.capabilities.class_id = Some(class);
+            let snapshot = Snapshot::from_state(&state);
+            assert_eq!(
+                low_level_gear_vendor_affinity(&snapshot, 190, Some(vendor)),
+                Some(cloth_leather),
+                "class {class}"
+            );
+            assert_eq!(
+                low_level_gear_vendor_affinity(&snapshot, 1213, Some(vendor)),
+                Some(chainmail),
+                "class {class}"
+            );
+        }
+        state.capabilities.class_id = Some(8);
+        state.professions.skills.insert(136, (1, 25));
+        assert_eq!(
+            low_level_gear_vendor_affinity(&Snapshot::from_state(&state), 78, Some(vendor)),
+            Some(Compatible)
+        );
+        assert_eq!(
+            low_level_gear_vendor_affinity(&Snapshot::from_state(&state), u32::MAX, Some(vendor)),
+            Some(Unknown)
+        );
+        state.inventory.money = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        assert_eq!(
+            low_level_gear_vendor_affinity(&Snapshot::from_state(&state), 190, Some(vendor)),
+            Some(Irrelevant)
+        );
+        assert_eq!(crate::gear::preferred_body_armor_subclass(3, 39), Some(2));
+        assert_eq!(crate::gear::preferred_body_armor_subclass(3, 40), Some(3));
+        assert_eq!(crate::gear::preferred_body_armor_subclass(1, 40), Some(4));
+    }
+
+    #[test]
+    fn gear_vendor_open_retry_bypass_is_only_current_solo_low_level_quote() {
+        let (mut state, vendor, _) = gear_vendor_state();
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 50)],
+        });
+        state.inventory.item_metadata.insert(
+            100,
+            wow_state::inventory::ItemTemplateMetadata {
+                subclass: 1,
+                ..gear_metadata(5)
+            },
+        );
+        let now = Instant::now();
+        let retry = BTreeMap::from([((0, vendor), now + Duration::from_secs(10))]);
+        assert_eq!(
+            gear_vendor_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &retry,
+                now,
+                Some(vendor)
+            ),
+            None
+        );
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        assert_eq!(
+            gear_vendor_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &retry,
+                now,
+                Some(vendor)
+            ),
+            Some(MaintenanceDecision::GearVendorBuy {
+                vendor,
+                item: 100,
+                slot: 3
+            })
+        );
+        state.group.lifecycle = GroupLifecycle::Active;
+        assert_eq!(
+            gear_vendor_upgrade(
+                &Snapshot::from_state(&state),
+                EntityId(7),
+                &retry,
+                now,
+                Some(vendor)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn low_level_vendor_affinity_distinguishes_unobserved_and_absent_weapon_proficiency() {
+        use GearVendorAffinity::*;
+        let (mut state, vendor, position) = gear_vendor_state();
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        state.entities.0.insert(
+            vendor,
+            wow_state::entities::EntityState {
+                id: vendor,
+                entry: 78,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.inventory.money = 2_000;
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 50)],
+        });
+        state.inventory.item_metadata.insert(
+            100,
+            wow_state::inventory::ItemTemplateMetadata {
+                item_class: 2,
+                subclass: 10,
+                inventory_type: 17,
+                damage_min: 1.0,
+                damage_max: 2.0,
+                delay_ms: 1000,
+                ..gear_metadata(5)
+            },
+        );
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 78, Some(vendor)),
+            Some(Unknown)
+        );
+        assert_eq!(
+            gear_vendor_upgrade(
+                &snap,
+                EntityId(7),
+                &BTreeMap::new(),
+                Instant::now(),
+                Some(vendor)
+            ),
+            None
+        );
+        state.professions.known = true;
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 78, Some(vendor)),
+            Some(Irrelevant)
+        );
+        assert_eq!(
+            gear_vendor_upgrade(
+                &snap,
+                EntityId(7),
+                &BTreeMap::new(),
+                Instant::now(),
+                Some(vendor)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn low_level_vendor_affinity_live_quote_overrides_base_hint_and_purchase_stays_validated() {
+        use GearVendorAffinity::*;
+        let (mut state, vendor, position) = gear_vendor_state();
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(5);
+        state.entities.0.insert(
+            vendor,
+            wow_state::entities::EntityState {
+                id: vendor,
+                entry: 1213,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.inventory.money = 2_000;
+        let now = Instant::now();
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 1213, Some(vendor)),
+            Some(Irrelevant)
+        );
+        assert_eq!(
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            None
+        );
+        assert!(gear_ready_for_recovery_purchase(
+            &snap,
+            EntityId(7),
+            now,
+            Some(vendor)
+        ));
+        state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 50)],
+        });
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 1213, Some(vendor)),
+            Some(Unknown)
+        );
+        state.inventory.item_metadata.insert(
+            100,
+            wow_state::inventory::ItemTemplateMetadata {
+                subclass: 1,
+                ..gear_metadata(5)
+            },
+        );
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 1213, Some(vendor)),
+            Some(PreferredBodyArmor)
+        );
+        assert_eq!(
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            Some(MaintenanceDecision::GearVendorBuy {
+                vendor,
+                item: 100,
+                slot: 3
+            })
+        );
+        state
+            .inventory
+            .item_metadata
+            .get_mut(&100)
+            .unwrap()
+            .subclass = 3;
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(
+            low_level_gear_vendor_affinity(&snap, 190, Some(vendor)),
+            Some(Irrelevant)
+        );
+        assert_eq!(
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            None
+        );
+        state.group.lifecycle = GroupLifecycle::Active;
+        assert_eq!(
+            low_level_gear_vendor_affinity(&Snapshot::from_state(&state), 1213, Some(vendor)),
+            None
+        );
+    }
+
+    #[test]
     fn recovery_purchases_wait_for_observed_gear_and_then_use_existing_stock_budget() {
         let (mut state, vendor, _) = gear_vendor_state();
         let player = EntityId(7);
@@ -4988,8 +5607,8 @@ mod tests {
             "no duplicate purchase of equipped item"
         );
         state.inventory.equipped_items.insert(7, 40);
-        state.inventory.money = 154;
-        assert_eq!(decide(&state), None, "preserve the 100c reserve");
+        state.inventory.money = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER + 54;
+        assert_eq!(decide(&state), None, "preserve the validator reserve");
         state.inventory.money = 2_187;
         state.inventory.vendor_inventory.as_mut().unwrap().offers[0].stock = Some(0);
         assert_eq!(decide(&state), None, "respect observed stock");
@@ -5552,6 +6171,258 @@ mod tests {
                 player: EntityId(7)
             }
         ));
+    }
+
+    fn confirmed_buff_state(
+        class: u8,
+        level: u32,
+        spells: &[u32],
+        active: Option<u32>,
+    ) -> AuthoritativeState {
+        let player = EntityId(7);
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(class);
+        state.capabilities.spells.extend(spells.iter().copied());
+        authoritative_caster(&mut state, player);
+        let unit = state.entities.0.get_mut(&player).unwrap();
+        unit.level = Some(level);
+        unit.unit_flags = Some(0);
+        unit.mount_display_id = Some(0);
+        if class == 1 {
+            unit.power_type = Some(1);
+            unit.power = Some((1000, 1000));
+        }
+        observe_self_aura_snapshot(&mut state, active);
+        state
+    }
+
+    #[test]
+    fn confirmed_low_level_self_buff_families_require_exact_aura_need_and_readiness() {
+        let player = EntityId(7);
+        let now = Instant::now();
+        for (class, spell, level, alternate, family) in [
+            (8, 168, 1, 6117, "mage_frost_armor"),
+            (1, 6673, 1, 469, "battle_shout"),
+            (2, 465, 1, 7294, "devotion_aura"),
+            (2, 19740, 4, 19742, "blessing_of_might"),
+            (2, 21084, 1, 20165, "seal_of_righteousness"),
+            (11, 467, 6, 467, "thorns"),
+        ] {
+            let mut state = confirmed_buff_state(class, level, &[spell], None);
+            let select = |state: &AuthoritativeState| {
+                decide_next(&Snapshot::from_state(state), &BTreeMap::new(), now, true)
+            };
+            let expected = MaintenanceDecision::Cast {
+                family: family.into(),
+                spell,
+                target: player,
+            };
+            assert_eq!(select(&state), expected, "class {class}: {spell}");
+            assert_eq!(
+                confirmed_self_buff_maintenance_ready(
+                    &Snapshot::from_state(&state),
+                    player,
+                    spell,
+                    Millis::wall_clock_now().0
+                ),
+                Some(true)
+            );
+            assert_eq!(
+                confirmed_self_buff_maintenance_ready(
+                    &Snapshot::from_state(&state),
+                    EntityId(8),
+                    spell,
+                    Millis::wall_clock_now().0
+                ),
+                Some(false)
+            );
+            assert_ne!(
+                decide_next(
+                    &Snapshot::from_state(&state),
+                    &BTreeMap::from([((spell, player), now + Duration::from_secs(5))]),
+                    now,
+                    true
+                ),
+                expected
+            );
+            state.auras.full_snapshot_revision.clear();
+            assert_ne!(
+                select(&state),
+                expected,
+                "partial/unknown aura cannot trigger maintenance"
+            );
+            observe_self_aura_snapshot(&mut state, Some(alternate));
+            assert_ne!(select(&state), expected, "preserve active alternatives");
+            assert_eq!(
+                confirmed_self_buff_maintenance_ready(
+                    &Snapshot::from_state(&state),
+                    player,
+                    spell,
+                    Millis::wall_clock_now().0
+                ),
+                Some(false)
+            );
+            observe_self_aura_snapshot(&mut state, Some(spell));
+            assert_ne!(select(&state), expected, "no recast while retained");
+            observe_self_aura_snapshot(&mut state, None);
+            state.position.moving = true;
+            assert_ne!(select(&state), expected);
+            state.position.moving = false;
+            state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0x0008_0000);
+            assert_ne!(select(&state), expected, "combat has priority");
+            state.entities.0.get_mut(&player).unwrap().unit_flags = Some(0);
+            if class == 1 || class == 2 {
+                state.entities.0.get_mut(&player).unwrap().level = Some(10);
+                assert_ne!(
+                    select(&state),
+                    expected,
+                    "no high-level automatic role or spec choice"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mage_armor_progression_manual_alternatives_and_resource_backoff() {
+        let player = EntityId(7);
+        let now = Instant::now();
+        let mut state = confirmed_buff_state(8, 20, &[168, 7300, 7302], Some(168));
+        let select = |state: &AuthoritativeState| {
+            decide_next(&Snapshot::from_state(state), &BTreeMap::new(), now, false)
+        };
+        assert_eq!(
+            select(&state),
+            MaintenanceDecision::Cast {
+                family: "mage_frost_armor".into(),
+                spell: 7302,
+                target: player
+            }
+        );
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&state),
+                player,
+                7300,
+                Millis::wall_clock_now().0
+            ),
+            Some(false)
+        );
+        observe_self_aura_snapshot(&mut state, Some(30482));
+        assert_eq!(select(&state), MaintenanceDecision::Satisfied);
+        observe_self_aura_snapshot(&mut state, None);
+        state.capabilities.spells.clear();
+        state.capabilities.spells.insert(6117);
+        assert_eq!(
+            select(&state),
+            MaintenanceDecision::Satisfied,
+            "no automatic alternative choice"
+        );
+        state.capabilities.spells.insert(168);
+        let now_ms = Millis::wall_clock_now().0;
+        state.capabilities.global_cooldown_spell = Some(168);
+        state.capabilities.global_cooldown_started_at_ms = Some(now_ms);
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&state),
+                player,
+                168,
+                now_ms
+            ),
+            Some(false)
+        );
+        state.capabilities.global_cooldown_spell = None;
+        state.capabilities.global_cooldown_started_at_ms = None;
+        state.active_casts.insert(
+            player,
+            wow_state::authoritative::ActiveCastState {
+                spell: 133,
+                started_at_ms: now_ms,
+                ends_at_ms: now_ms + 1000,
+            },
+        );
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&state),
+                player,
+                168,
+                now_ms
+            ),
+            Some(false)
+        );
+        state.active_casts.clear();
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&state),
+                player,
+                168,
+                now_ms
+            ),
+            Some(true)
+        );
+        state.entities.0.get_mut(&player).unwrap().power = Some((0, 10000));
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&state),
+                player,
+                168,
+                Millis::wall_clock_now().0
+            ),
+            Some(false)
+        );
+        let mut warrior = confirmed_buff_state(1, 1, &[6673], None);
+        warrior.entities.0.get_mut(&player).unwrap().power = Some((0, 1000));
+        assert_eq!(
+            confirmed_self_buff_maintenance_ready(
+                &Snapshot::from_state(&warrior),
+                player,
+                6673,
+                Millis::wall_clock_now().0
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn hunter_monkey_fallback_preserves_existing_aspect_gate() {
+        let mut state = hunter_aspect_state();
+        let player = EntityId(7);
+        state.entities.0.get_mut(&player).unwrap().level = Some(4);
+        state
+            .capabilities
+            .spells
+            .retain(|spell| !is_hunter_aspect(*spell));
+        state.capabilities.spells.insert(13163);
+        observe_self_aura_snapshot(&mut state, None);
+        let select = |state: &AuthoritativeState| {
+            decide_next(
+                &Snapshot::from_state(state),
+                &BTreeMap::new(),
+                Instant::now(),
+                false,
+            )
+        };
+        assert_eq!(
+            select(&state),
+            MaintenanceDecision::Cast {
+                family: HUNTER_RANGED_ASPECT_FAMILY.into(),
+                spell: 13163,
+                target: player
+            }
+        );
+        observe_self_aura_snapshot(&mut state, Some(13163));
+        state.capabilities.spells.insert(13165);
+        assert_eq!(select(&state), MaintenanceDecision::Satisfied);
+        observe_self_aura_snapshot(&mut state, None);
+        assert_eq!(
+            select(&state),
+            MaintenanceDecision::Cast {
+                family: HUNTER_RANGED_ASPECT_FAMILY.into(),
+                spell: 13165,
+                target: player
+            }
+        );
     }
 
     #[test]

@@ -547,7 +547,7 @@ mod audit_round2 {
 
     #[test]
     fn audit_exhausted_searches_do_not_block_new_valid_anchor() {
-        let (mut engine, origin, _) = super::super::tests::local_search_fixture();
+        let (mut engine, _output, origin, _) = super::super::tests::local_search_fixture();
         for entry in 1..=64 {
             let key = (entry, usize::MAX, 0);
             engine.remember_search_anchor(key, Some(origin), &[], 0);

@@ -7,8 +7,9 @@ use std::{
 use tokio::task::JoinHandle;
 use wow_domain::{
     EntityId, MissionRevision, MovementEpoch, MovementId, OwnershipGeneration, PermissionRevision,
-    ValidityStamp, WorkerGeneration, WorldPosition,
+    StateRevision, ValidityStamp, WorkerGeneration, WorldPosition,
 };
+use wow_navigation::environment::{EnvironmentTables, LocalEnvironmentEvidence};
 use wow_navigation::{
     MovementController,
     detour::{
@@ -16,6 +17,7 @@ use wow_navigation::{
         VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
     },
 };
+use wow_policy::questing::tasks::QuestWorkId;
 use wow_state::position::MovementProvenance;
 
 const HISTORY_CAPACITY: usize = 10;
@@ -75,11 +77,45 @@ pub(super) enum VisionRouteState {
     Failed,
 }
 
+/// Exact observed giver bound to semantic quest work and world entry. This
+/// is a local-static query target, not an entrance or server phase proof.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GiverEnvironmentTarget {
+    pub(super) giver: EntityId,
+    pub(super) entry: u32,
+    pub(super) position: WorldPosition,
+    pub(super) quest: Option<u32>,
+    pub(super) work: QuestWorkId,
+    pub(super) world_entry: StateRevision,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EnvironmentRequest {
+    pub(super) travel: bool,
+    pub(super) giver: Option<GiverEnvironmentTarget>,
+    pub(super) tables: Option<&'static EnvironmentTables>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct VisionRequest {
     sequence: u64,
     context: VisionContext,
     requested_at: Instant,
+    giver: Option<GiverEnvironmentTarget>,
+    travel_environment: bool,
+}
+
+#[derive(Default)]
+struct VisionScan {
+    frame: Option<LocalVisionFrame>,
+    environment: Option<LocalEnvironmentEvidence>,
+    giver_environment: Option<LocalEnvironmentEvidence>,
+}
+
+pub(super) struct GiverEnvironmentObservation<'a> {
+    pub(super) player: Option<&'a LocalEnvironmentEvidence>,
+    pub(super) giver: Option<&'a LocalEnvironmentEvidence>,
+    pub(super) player_provenance: MovementProvenance,
 }
 
 struct VisionRecord {
@@ -87,15 +123,13 @@ struct VisionRecord {
     /// An unsuccessful scan is still a frame in the history: unknown cannot
     /// bridge two verified blocked samples.
     frame: Option<LocalVisionFrame>,
-    environment: Option<wow_navigation::environment::LocalEnvironmentEvidence>,
+    environment: Option<LocalEnvironmentEvidence>,
+    giver_environment: Option<LocalEnvironmentEvidence>,
 }
 
 struct VisionJob {
     request: VisionRequest,
-    task: JoinHandle<(
-        Option<LocalVisionFrame>,
-        Option<wow_navigation::environment::LocalEnvironmentEvidence>,
-    )>,
+    task: JoinHandle<VisionScan>,
 }
 
 pub(super) struct LocalVisionHistory {
@@ -139,18 +173,25 @@ impl LocalVisionHistory {
         &mut self,
         controller: &MovementController,
         context: VisionContext,
-        tables: Option<&'static wow_navigation::environment::EnvironmentTables>,
+        environment_request: EnvironmentRequest,
     ) {
         self.refresh_context(context, Instant::now());
         if self.job.as_ref().is_some_and(|job| job.task.is_finished()) {
             let job = self.job.take().expect("completed vision job");
-            let (frame, environment) = job.task.await.unwrap_or((None, None));
-            self.record_with_environment(job.request, context, Instant::now(), frame, environment);
+            let mut scan = job.task.await.unwrap_or_default();
+            if job.request.giver != environment_request.giver
+                || environment_request.tables.is_none()
+            {
+                scan.giver_environment = None;
+            }
+            self.record_scan(job.request, context, Instant::now(), scan);
         }
         if self.job.is_some() {
             return;
         }
-        if let Some(request) = self.begin_sample(context, Instant::now()) {
+        if let Some(request) =
+            self.begin_sample_with_environment(context, Instant::now(), environment_request)
+        {
             let controller = controller.clone();
             let origin = request.context.origin;
             let facing = request.context.facing;
@@ -158,12 +199,37 @@ impl LocalVisionHistory {
             self.job = Some(VisionJob {
                 request,
                 task: tokio::task::spawn_blocking(move || {
-                    let environment =
-                        tables.map(|tables| controller.local_environment(origin, tables));
-                    (
-                        controller.sample_local_vision_for_route(origin, facing, route_revision),
+                    // Preserve existing mount-sample order and frame work.
+                    let mut environment = environment_request
+                        .travel
+                        .then_some(environment_request.tables)
+                        .flatten()
+                        .map(|tables| controller.local_environment(origin, tables));
+                    let frame =
+                        controller.sample_local_vision_for_route(origin, facing, route_revision);
+                    // Extra diagnostic sampling is optional in this same job.
+                    // If existing work consumed the cadence, report Unknown
+                    // rather than extending it with another sample or wait.
+                    if !environment_request.travel
+                        && request.giver.is_some()
+                        && request.requested_at.elapsed() < SAMPLE_INTERVAL / 2
+                    {
+                        environment = environment_request
+                            .tables
+                            .map(|tables| controller.local_environment(origin, tables));
+                    }
+                    let giver_environment = (request.requested_at.elapsed() < SAMPLE_INTERVAL)
+                        .then_some(environment_request.tables)
+                        .flatten()
+                        .zip(request.giver)
+                        .map(|(tables, giver)| {
+                            controller.local_environment(giver.position, tables)
+                        });
+                    VisionScan {
+                        frame,
                         environment,
-                    )
+                        giver_environment,
+                    }
                 }),
             });
         }
@@ -184,7 +250,17 @@ impl LocalVisionHistory {
         true
     }
 
+    #[cfg(test)]
     fn begin_sample(&mut self, context: VisionContext, now: Instant) -> Option<VisionRequest> {
+        self.begin_sample_with_environment(context, now, EnvironmentRequest::default())
+    }
+
+    fn begin_sample_with_environment(
+        &mut self,
+        context: VisionContext,
+        now: Instant,
+        environment_request: EnvironmentRequest,
+    ) -> Option<VisionRequest> {
         if !self.refresh_context(context, now)
             || self.pending.is_some()
             || self.last_requested_at.is_some_and(|previous| {
@@ -198,6 +274,8 @@ impl LocalVisionHistory {
             sequence: self.next_sequence,
             context,
             requested_at: now,
+            giver: environment_request.giver,
+            travel_environment: environment_request.travel,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
         self.last_requested_at = Some(now);
@@ -213,17 +291,29 @@ impl LocalVisionHistory {
         now: Instant,
         frame: Option<LocalVisionFrame>,
     ) -> bool {
-        self.record_with_environment(request, current, now, frame, None)
+        self.record_scan(
+            request,
+            current,
+            now,
+            VisionScan {
+                frame,
+                ..Default::default()
+            },
+        )
     }
 
-    fn record_with_environment(
+    fn record_scan(
         &mut self,
         request: VisionRequest,
         current: VisionContext,
         now: Instant,
-        frame: Option<LocalVisionFrame>,
-        environment: Option<wow_navigation::environment::LocalEnvironmentEvidence>,
+        scan: VisionScan,
     ) -> bool {
+        let VisionScan {
+            frame,
+            environment,
+            giver_environment,
+        } = scan;
         if self
             .pending
             .is_none_or(|expected| expected.sequence != request.sequence)
@@ -256,6 +346,7 @@ impl LocalVisionHistory {
             request,
             frame,
             environment,
+            giver_environment,
         });
         true
     }
@@ -300,11 +391,42 @@ impl LocalVisionHistory {
         now: Instant,
     ) -> Option<&wow_navigation::environment::LocalEnvironmentEvidence> {
         self.latest_fresh(current, now)?;
-        self.frames
-            .back()?
+        let record = self.frames.back()?;
+        if !record.request.travel_environment {
+            return None;
+        }
+        record
             .environment
             .as_ref()
             .filter(|evidence| evidence.is_fresh(now, current.origin))
+    }
+
+    pub(super) fn latest_giver_environment(
+        &self,
+        current: VisionContext,
+        giver: GiverEnvironmentTarget,
+        now: Instant,
+    ) -> Option<GiverEnvironmentObservation<'_>> {
+        let record = self.frames.back()?;
+        if !context_valid(current, now)
+            || !same_context(record.request.context, current)
+            || current.position_observed_at < record.request.context.position_observed_at
+            || !within_age(record.request.requested_at, now)
+            || record.request.giver != Some(giver)
+        {
+            return None;
+        }
+        Some(GiverEnvironmentObservation {
+            player: record
+                .environment
+                .as_ref()
+                .filter(|value| value.is_fresh(now, current.origin)),
+            giver: record
+                .giver_environment
+                .as_ref()
+                .filter(|value| value.is_fresh(now, giver.position)),
+            player_provenance: record.request.context.position_provenance,
+        })
     }
 
     pub(super) fn latest_fresh(
@@ -955,5 +1077,232 @@ mod tests {
             VisionRouteState::Stalled,
             next
         ));
+    }
+    #[test]
+    fn giver_environment_history_is_exact_to_target_work_world_owner_and_age() {
+        let now = Instant::now();
+        let pose = context(now);
+        let mut history = LocalVisionHistory::default();
+        let target = GiverEnvironmentTarget {
+            giver: EntityId(7),
+            entry: 197,
+            position: WorldPosition {
+                point: Vec3::new(1., 0., 0.),
+                ..pose.origin
+            },
+            quest: Some(783),
+            work: QuestWorkId(3),
+            world_entry: StateRevision(1),
+        };
+        let request = history
+            .begin_sample_with_environment(
+                pose,
+                now,
+                EnvironmentRequest {
+                    travel: false,
+                    giver: Some(target),
+                    tables: None,
+                },
+            )
+            .unwrap();
+        assert!(history.record_scan(
+            request,
+            pose,
+            now,
+            VisionScan {
+                frame: Some(frame(request, VisionCell::Clear)),
+                ..Default::default()
+            }
+        ));
+        let observed = history.latest_giver_environment(pose, target, now).unwrap();
+        assert!(
+            observed.player.is_none() && observed.giver.is_none(),
+            "missing static evidence remains Unknown"
+        );
+        for different in [
+            GiverEnvironmentTarget {
+                giver: EntityId(8),
+                ..target
+            },
+            GiverEnvironmentTarget {
+                position: WorldPosition {
+                    point: Vec3::new(1.1, 0., 0.),
+                    ..target.position
+                },
+                ..target
+            },
+            GiverEnvironmentTarget {
+                work: QuestWorkId(4),
+                ..target
+            },
+            GiverEnvironmentTarget {
+                world_entry: StateRevision(2),
+                ..target
+            },
+        ] {
+            assert!(
+                history
+                    .latest_giver_environment(pose, different, now)
+                    .is_none()
+            );
+        }
+        let mut other_owner = pose;
+        other_owner.owner.ownership = OwnershipGeneration(2);
+        assert!(
+            history
+                .latest_giver_environment(other_owner, target, now)
+                .is_none()
+        );
+        assert!(
+            history
+                .latest_giver_environment(pose, target, now + MAX_AGE + Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(
+            LocalVisionHistory::default()
+                .latest_giver_environment(pose, target, now)
+                .is_none(),
+            "another lane has no shared giver evidence"
+        );
+        assert!(
+            history.latest_environment(pose, now).is_none(),
+            "diagnostics cannot establish mount admission"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires verified actual extracted MMAP/VMAP/DBC data; independent same-map indoor/outdoor controls, not an entrance witness"]
+    fn giver_environment_separates_real_indoor_and_outdoor_controls_without_mount_request() {
+        use wow_navigation::environment::LocalEnvironment;
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let metadata = wow_policy::combat::spells::travel_metadata().unwrap();
+        assert!(
+            wow_infra::world_knowledge::generate::verify_hashed_files(
+                &root.join("dbc"),
+                &metadata.source.sha256
+            )
+            .unwrap()
+            .current()
+        );
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let control = |points: &[(f32, f32, f32)], expected| {
+            points
+                .iter()
+                .map(|&(x, y, z)| WorldPosition {
+                    map: 0,
+                    point: Vec3::new(x, y, z),
+                    orientation: 0.,
+                })
+                .find(|&p| {
+                    controller
+                        .local_environment(p, &metadata.environment)
+                        .environment
+                        == expected
+                })
+                .expect("known same-map control")
+        };
+        let indoor = control(
+            &[
+                (-6178.96, 131.833, 425.442),
+                (-6131.969, 75.54, 417.728),
+                (-5671.266, 722.6027, 388.87793),
+            ],
+            LocalEnvironment::Indoor,
+        );
+        let outdoor = control(
+            &[
+                (-9159.686, -99.639, 74.899),
+                (-8994.61, -107.461, 85.808),
+                (-5585.736, -476.40277, 397.6889),
+            ],
+            LocalEnvironment::Outdoor,
+        );
+        let now = Instant::now();
+        let pose = VisionContext {
+            origin: outdoor,
+            ..context(now)
+        };
+        let target = GiverEnvironmentTarget {
+            giver: EntityId(7),
+            entry: 1,
+            position: indoor,
+            quest: Some(42),
+            work: QuestWorkId(3),
+            world_entry: StateRevision(1),
+        };
+        let mut history = LocalVisionHistory::default();
+        let request = history
+            .begin_sample_with_environment(
+                pose,
+                now,
+                EnvironmentRequest {
+                    travel: false,
+                    giver: Some(target),
+                    tables: Some(&metadata.environment),
+                },
+            )
+            .unwrap();
+        let environment = controller.local_environment(outdoor, &metadata.environment);
+        let giver_environment = controller.local_environment(indoor, &metadata.environment);
+        let complete = Instant::now();
+        assert!(history.record_scan(
+            request,
+            pose,
+            complete,
+            VisionScan {
+                frame: Some(frame(request, VisionCell::Clear)),
+                environment: Some(environment),
+                giver_environment: Some(giver_environment)
+            }
+        ));
+        let observed = history
+            .latest_giver_environment(pose, target, complete)
+            .unwrap();
+        assert_eq!(
+            observed.player.unwrap().environment,
+            LocalEnvironment::Outdoor
+        );
+        assert_eq!(
+            observed.giver.unwrap().environment,
+            LocalEnvironment::Indoor
+        );
+        assert!(history.latest_environment(pose, complete).is_none());
+        // Captured observed Abbey entry 197 position, represented exactly at
+        // WorldPosition's f32 precision. This only classifies current static
+        // assets at the XYZ; no server-phase or entrance claim.
+        let abbey = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8902.59, -162.606, 82.0223),
+            orientation: 1.9241294,
+        };
+        let captured = controller.local_environment(abbey, &metadata.environment);
+        let fresh = captured.is_fresh(Instant::now(), abbey);
+        println!(
+            "captured_abbey_entry197_position={abbey:?} local_static_environment={:?} source={:?} fresh={fresh}",
+            captured.environment, captured.source
+        );
+        println!(
+            "independent_outdoor_control={outdoor:?} local_static_environment={:?} source={:?}",
+            observed.player.unwrap().environment,
+            observed.player.unwrap().source
+        );
+        if captured.environment == LocalEnvironment::Unknown {
+            assert_eq!(
+                captured.source,
+                wow_navigation::environment::EnvironmentSource::Unknown
+            );
+            assert!(!fresh);
+        } else {
+            assert_ne!(
+                captured.source,
+                wow_navigation::environment::EnvironmentSource::Unknown
+            );
+            assert!(fresh);
+        }
     }
 }

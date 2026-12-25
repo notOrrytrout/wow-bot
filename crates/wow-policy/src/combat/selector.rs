@@ -105,15 +105,9 @@ fn select_with_next_swing_guard(
         {
             continue;
         }
-        if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
-            metadata.damage_over_time
-                && owned_dot_is_active(
-                    snapshot,
-                    target,
-                    metadata.family_id,
-                    snapshot.state.session.character_guid.map(EntityId),
-                )
-        }) {
+        if crate::combat::spells::metadata(spell)
+            .is_some_and(|metadata| pure_dot_refresh_blocked(snapshot, target, metadata))
+        {
             continue;
         }
         if crate::combat::readiness::check_spell_readiness(
@@ -349,15 +343,9 @@ fn ordinary_candidate_rejection(
     if spell == OVERPOWER_SPELL && !overpower_in_range(snapshot, target) {
         return Some("overpower_range_unconfirmed".into());
     }
-    if crate::combat::spells::metadata(spell).is_some_and(|metadata| {
-        metadata.damage_over_time
-            && owned_dot_is_active(
-                snapshot,
-                target,
-                metadata.family_id,
-                snapshot.state.session.character_guid.map(EntityId),
-            )
-    }) {
+    if crate::combat::spells::metadata(spell)
+        .is_some_and(|metadata| pure_dot_refresh_blocked(snapshot, target, metadata))
+    {
         return Some("owned_dot_still_active".into());
     }
     match crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(target), now_ms) {
@@ -534,8 +522,6 @@ fn select_ranged_attack_fallback(
     now_ms: u64,
 ) -> Option<u32> {
     const MIN_RANGED_ATTACK_RANGE_YARDS: f32 = 5.5;
-    let player = snapshot.state.session.character_guid.map(EntityId);
-
     let mut candidates = snapshot
         .state
         .capabilities
@@ -544,10 +530,7 @@ fn select_ranged_attack_fallback(
         .filter_map(|spell| crate::combat::spells::metadata(*spell))
         .filter(|spell| spell.classes.contains(&class_id))
         .filter(|spell| spell.attack_spell)
-        .filter(|spell| {
-            !spell.damage_over_time
-                || !owned_dot_is_active(snapshot, target, spell.family_id, player)
-        })
+        .filter(|spell| !pure_dot_refresh_blocked(snapshot, target, spell))
         .filter(|spell| spell.id != 5019)
         .filter_map(|spell| {
             let (_, maximum) = crate::combat::spells::range_for(spell.id, true)?;
@@ -664,6 +647,22 @@ pub fn select_action_with_next_swing_guard(
         return Ok(cast_action(spell, target, CAST_POLL_INTERVAL));
     }
     select_action_with_combat_history(snapshot, target, false, next_swing_blocked, |_| false)
+}
+
+/// Explicitly authorized legacy grind pulls allowed a basic attack before
+/// class data arrived. Preserve that case only; a known caster must use its
+/// normal rotation and cannot fall back to melee solely because it is blocked.
+pub fn authorized_pull_fallback(
+    decision: Result<CombatAction, &'static str>,
+    target: EntityId,
+) -> Result<CombatAction, &'static str> {
+    match decision {
+        Err("class_not_authoritative") => Ok(CombatAction {
+            command: GameplayCommand::Attack(target),
+            cycle: SLOW_FALLBACK_CYCLE,
+        }),
+        other => other,
+    }
 }
 
 /// Use the ordinary combat rotation after the caller has handled urgent casts.
@@ -1189,6 +1188,23 @@ fn select_damage_over_time(snapshot: &Snapshot, target: EntityId) -> Option<u32>
         }
     }
     None
+}
+
+// A hybrid spell remains a normal direct-damage choice while its periodic
+// aura is present. Only a pure periodic spell needs to wait for a refresh.
+fn pure_dot_refresh_blocked(
+    snapshot: &Snapshot,
+    target: EntityId,
+    spell: &crate::combat::spells::SpellMetadata,
+) -> bool {
+    spell.damage_over_time
+        && !spell.direct_damage
+        && owned_dot_is_active(
+            snapshot,
+            target,
+            spell.family_id,
+            snapshot.state.session.character_guid.map(EntityId),
+        )
 }
 
 fn owned_dot_is_active(
@@ -3349,6 +3365,41 @@ mod tests {
         assert_eq!(
             select(&Snapshot::from_state(&no_spell), target),
             CombatDecision::Wand { target }
+        );
+    }
+
+    #[test]
+    fn hybrid_fireball_remains_a_direct_damage_choice_with_its_periodic_aura() {
+        let target = EntityId(9);
+        let mut state = state(8, 1, 0, 100, target);
+        state.capabilities.spells.insert(133);
+        state.entities.0.get_mut(&target).unwrap().hostile = true;
+        state.auras.by_entity.entry(target).or_default().insert(
+            0,
+            wow_state::auras::AuraInstance {
+                slot: 0,
+                spell: 133,
+                positive: Some(false),
+                caster: Some(EntityId(1)),
+                max_duration_ms: Some(4000),
+                remaining_ms: Some(3500),
+                observed_at_ms: None,
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        let metadata = crate::combat::spells::metadata(133).unwrap();
+        assert!(metadata.direct_damage && metadata.damage_over_time);
+        assert_eq!(select_damage_over_time(&snapshot, target), None);
+        assert_eq!(
+            select(&snapshot, target),
+            CombatDecision::Cast { spell: 133, target }
+        );
+        assert_eq!(
+            select_action(&snapshot, target).unwrap().command,
+            GameplayCommand::Cast {
+                spell: 133,
+                target: Some(target)
+            }
         );
     }
 

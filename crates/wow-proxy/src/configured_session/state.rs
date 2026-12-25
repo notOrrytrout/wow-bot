@@ -16,7 +16,10 @@ pub struct ConfiguredSessionState {
     pub world_transfer_held: bool,
     pub worker_running: bool,
     pub(super) forget_sequence: u64,
-    pub(super) pending_forget: Option<(RequestId, oneshot::Sender<bool>)>,
+    pub(super) pending_forget: Option<(
+        RequestId,
+        oneshot::Sender<wow_control_proto::MemoryForgetOutcome>,
+    )>,
 }
 impl ConfiguredSessionState {
     /// Human movement immediately fences bot movement, but preserves the

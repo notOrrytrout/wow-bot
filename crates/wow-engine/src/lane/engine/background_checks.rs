@@ -29,7 +29,7 @@ impl LaneEngine {
                 && matches!(movement.purpose, MovementPurpose::SearchArea | MovementPurpose::ApproachGroundedTarget | MovementPurpose::FrostmaneExploration)
                 && matches!(movement.work.key, QuestWorkKey::TravelToObjective { quest, .. } | QuestWorkKey::CombatObjective { quest, .. } | QuestWorkKey::InteractObjective { quest, .. } | QuestWorkKey::CollectItem { quest, .. } | QuestWorkKey::TurnIn { quest } if quest != 0)
         }) && self.urgent_maintenance_safe(snapshot)
-            && (self.bag_relief_needed()
+            && (self.bag_relief_actionable(snapshot, Instant::now())
                 || (wow_policy::maintenance::equipment_needs_repair(snapshot.state.inventory.equipment_condition)
                     && self.repair_retry_after.is_none_or(|deadline| Instant::now() >= deadline)
                     && self.repair_funding.is_none()))

@@ -67,8 +67,9 @@ claim.
 - [Service lifecycle](../RUNNING.md#normal-startup) now separates current
   transport and engine readiness, allows bounded graceful shutdown, avoids
   startup rewrites of unchanged configuration, and uses atomic explicit
-  saves. Required persistent memory is rejected while secure establishment
-  is unsupported. [Windows](WINDOWS.md) has the existing workspace build
+  saves. Required persistent memory must establish a secure, usable backend
+  before startup; optional backend failure is explicitly reported as degraded.
+  [Windows](WINDOWS.md) has the existing workspace build
   and additional portable runtime tests; its live operator endpoint is
   still Unix-only.
 - [Asset and transport data](ASSET_INTEGRITY.md) use the configured VMAP

@@ -17,6 +17,7 @@ use wow_engine::{
     lane::{LaneEngine, LaneMessage, LaneState},
 };
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
+use wow_infra::memory::durable::{self, MemoryStartup, WorkerMemoryConfig};
 use wow_state::AuthoritativeState;
 
 #[derive(Debug)]
@@ -30,6 +31,7 @@ struct Args {
     dbc_dir: Option<std::path::PathBuf>,
     transport_routes: Option<std::path::PathBuf>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
+    memory: Option<WorkerMemoryConfig>,
 }
 
 fn args() -> Result<Args> {
@@ -46,6 +48,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut dbc_dir = None;
     let mut transport_routes = None;
     let mut runtime_tuning = None;
+    let mut memory = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--lane" => {
@@ -93,6 +96,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
                 runtime_tuning =
                     Some(serde_json::from_str(&value).context("parse runtime tuning")?);
             }
+            "--memory-config-json" => {
+                let value = it.next().context("--memory-config-json requires a value")?;
+                memory = Some(
+                    serde_json::from_str(&value)
+                        .context("parse non-secret memory configuration")?,
+                );
+            }
             "--help" | "-h" => {
                 println!(
                     "usage: wow-bot-worker --lane <id> --generation <n> --control <host:port> --maps-dir <path> --mmaps-dir <path> [--vmaps-dir <path>]"
@@ -112,6 +122,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         dbc_dir,
         transport_routes,
         runtime_tuning: runtime_tuning.unwrap_or_default(),
+        memory,
     })
 }
 
@@ -151,6 +162,26 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = args()?;
+    // A managed worker independently verifies the backend before Hello/Ready;
+    // the supervisor's earlier success does not prove this worker is ready.
+    let durable_memory = if let Some(memory) = &args.memory {
+        match durable::establish(&memory.config)
+            .await
+            .map_err(anyhow::Error::msg)?
+        {
+            MemoryStartup::Ready(backend) => {
+                tracing::info!("worker durable memory backend readiness verified");
+                Some(backend.start_actor(memory.namespace))
+            }
+            MemoryStartup::Unavailable(reason) => {
+                tracing::warn!(%reason, "worker optional durable memory unavailable");
+                None
+            }
+        }
+    } else {
+        tracing::warn!("standalone worker has no durable memory configuration");
+        None
+    };
     let run_id = env::var("WOW_BOT_RUN_ID").unwrap_or_else(|_| "unknown-run".into());
     let diagnostics = DiagnosticLogger::worker_from_env(run_id, args.lane);
     for stream in DiagnosticStream::WORKER {
@@ -251,7 +282,13 @@ async fn main() -> Result<()> {
         .with_debug_receipts(receipt_tx)
         .with_movement_controller(movement_controller)
         .with_runtime_tuning(args.runtime_tuning.clone())
-        .with_diagnostics(diagnostics.clone());
+        .with_diagnostics(diagnostics.clone())
+        .with_durable_memory(
+            durable_memory,
+            args.memory
+                .as_ref()
+                .is_some_and(|memory| memory.config.required),
+        );
     if let Some(routes) = transport_routes {
         engine = engine.with_transport_routes(routes);
     }
@@ -651,6 +688,7 @@ mod tests {
             dbc_dir: None,
             transport_routes: None,
             runtime_tuning: Default::default(),
+            memory: None,
         };
         let lane = args.lane;
         let generation = args.generation;

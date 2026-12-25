@@ -194,6 +194,23 @@ pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
     })
 }
 
+// Use a single snapshot-aware range calculation for known targeted casts.
+fn effective_profile(snapshot: &Snapshot, command: &GameplayCommand) -> Option<SpatialProfile> {
+    let mut profile = profile(command)?;
+    if let GameplayCommand::Cast {
+        spell,
+        target: Some(_),
+    } = command
+    {
+        let hostile = snapshot.state.entities.0.get(&profile.target)?.hostile;
+        let band = spell_range_band(*spell, hostile);
+        profile.minimum_range = band.minimum;
+        profile.maximum_range = band.maximum;
+        profile.approach_range = band.preferred;
+    }
+    Some(profile)
+}
+
 pub fn active_mover(snapshot: &Snapshot) -> Option<WorldPosition> {
     snapshot
         .state
@@ -440,7 +457,7 @@ pub fn movement_requirement(
     ) {
         return None;
     }
-    let profile = profile(command)?;
+    let profile = effective_profile(snapshot, command)?;
     let mover = active_mover(snapshot)?;
     let target = target_position(snapshot, profile.target)?;
     if mover.map != target.map {
@@ -456,52 +473,6 @@ pub fn movement_requirement(
         )
     } else if matches!(command, GameplayCommand::Loot(_)) {
         loot_approach_requirement(mover, target, profile)
-    } else if matches!(command, GameplayCommand::Attack(_)) {
-        range_band_requirement_with_metric(
-            mover,
-            target,
-            RangeBand {
-                minimum: 0.0,
-                maximum: MOB_MELEE_MAX_RANGE,
-                preferred: MOB_MELEE_APPROACH_RANGE,
-            },
-            movement_uses_3d_distance(snapshot),
-        )
-    } else if let GameplayCommand::Cast {
-        spell,
-        target: Some(_),
-    } = command
-    {
-        let hostile_target = snapshot
-            .state
-            .entities
-            .0
-            .get(&profile.target)
-            .is_some_and(|entity| entity.hostile);
-        range_band_requirement_with_metric(
-            mover,
-            target,
-            spell_range_band(*spell, hostile_target),
-            movement_uses_3d_distance(snapshot),
-        )
-    } else if matches!(
-        command,
-        GameplayCommand::MaintainBuff { .. }
-            | GameplayCommand::VehicleCast {
-                target: Some(_),
-                ..
-            }
-    ) {
-        range_band_requirement_with_metric(
-            mover,
-            target,
-            RangeBand {
-                minimum: 0.0,
-                maximum: MOB_CAST_MAX_RANGE,
-                preferred: MOB_CAST_APPROACH_RANGE,
-            },
-            movement_uses_3d_distance(snapshot),
-        )
     } else {
         range_band_requirement_with_metric(
             mover,
@@ -523,26 +494,21 @@ pub fn combat_approach_candidates(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Option<(Vec<Vec3>, f32)> {
-    let profile = profile(command)?;
-    let band = match command {
-        GameplayCommand::Attack(_) => RangeBand {
-            minimum: 0.0,
-            maximum: MOB_MELEE_MAX_RANGE,
-            preferred: MOB_MELEE_APPROACH_RANGE,
-        },
-        GameplayCommand::Cast {
-            spell,
-            target: Some(_),
-        } => {
-            let hostile_target = snapshot
-                .state
-                .entities
-                .0
-                .get(&profile.target)
-                .is_some_and(|entity| entity.hostile);
-            spell_range_band(*spell, hostile_target)
-        }
-        _ => return None,
+    let profile = effective_profile(snapshot, command)?;
+    if !matches!(
+        command,
+        GameplayCommand::Attack(_)
+            | GameplayCommand::Cast {
+                target: Some(_),
+                ..
+            }
+    ) {
+        return None;
+    }
+    let band = RangeBand {
+        minimum: profile.minimum_range,
+        maximum: profile.maximum_range,
+        preferred: profile.approach_range,
     };
     let mover = active_mover(snapshot)?;
     let target = target_position(snapshot, profile.target)?;
@@ -591,7 +557,7 @@ pub fn combat_approach_candidates(
 /// Report whether a targeted action is authoritatively in range. `None` means
 /// the mover or target position is unavailable, or the action has no spatial profile.
 pub fn is_in_range(snapshot: &Snapshot, command: &GameplayCommand) -> Option<bool> {
-    let profile = profile(command)?;
+    let profile = effective_profile(snapshot, command)?;
     let mover = active_mover(snapshot)?;
     let target = target_position(snapshot, profile.target)?;
     if mover.map != target.map {
@@ -1150,6 +1116,55 @@ mod tests {
         s.state.control.mover_position = s.state.position.player;
         s.state.control.movement_flags = 0x0200_0000;
         assert!(movement_requirement(&s, &command).is_some());
+    }
+
+    #[test]
+    fn fireball_range_check_and_approach_share_the_same_band() {
+        let mover = WorldPosition {
+            map: 1,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let target = WorldPosition {
+            map: 1,
+            point: Vec3::new(34., 0., 0.),
+            orientation: 0.,
+        };
+        let mut snapshot = snapshot(mover, target);
+        snapshot
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(7))
+            .unwrap()
+            .hostile = true;
+        let command = GameplayCommand::Cast {
+            spell: 133,
+            target: Some(EntityId(7)),
+        };
+        assert_eq!(is_in_range(&snapshot, &command), Some(true));
+        assert!(movement_requirement(&snapshot, &command).is_none());
+        assert!(combat_approach_candidates(&snapshot, &command).is_none());
+        snapshot
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(7))
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 40.;
+        assert_eq!(is_in_range(&snapshot, &command), Some(false));
+        assert_eq!(
+            movement_requirement(&snapshot, &command)
+                .unwrap()
+                .acceptable_range,
+            33.
+        );
+        let (points, _) = combat_approach_candidates(&snapshot, &command).unwrap();
+        assert!((points[0].distance(Vec3::new(40., 0., 0.)) - 33.).abs() < 0.001);
     }
 
     #[test]
