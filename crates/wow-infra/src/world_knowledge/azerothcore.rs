@@ -285,6 +285,23 @@ pub struct VendorService {
     pub can_repair: bool,
     pub can_auction: bool,
     pub spawns: Vec<KnowledgeSpawn>,
+    /// Advisory base-SQL equipment offers for players below level 10. None
+    /// means unknown/unresolved stock, not a confirmed empty merchant.
+    #[serde(default)]
+    pub gear_stock: Option<Vec<VendorGearHint>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct VendorGearHint {
+    pub item_id: u32,
+    pub item_class: u32,
+    pub subclass: u32,
+    pub inventory_type: u32,
+    pub allowable_class: u32,
+    pub required_level: u32,
+    pub price_copper: u32,
+    pub buy_count: u32,
+    pub extended_cost: u32,
 }
 
 impl VendorService {
@@ -740,6 +757,15 @@ impl AzerothCoreCatalog {
                 }),
         )
     }
+    pub fn vendor_gear_stock(&self, entry_id: u32) -> Option<&[VendorGearHint]> {
+        self.world
+            .vendor_services
+            .iter()
+            .find(|vendor| vendor.entry_id == entry_id && vendor.can_sell)?
+            .gear_stock
+            .as_deref()
+    }
+
     pub fn vendor_offers_service(&self, entry_id: u32, service: VendorKind) -> bool {
         self.vendor_offers_services(entry_id, &[service])
     }

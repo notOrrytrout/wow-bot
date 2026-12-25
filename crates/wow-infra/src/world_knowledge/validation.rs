@@ -171,6 +171,22 @@ pub fn validate_azerothcore_catalog(catalog: &AzerothCoreCatalog) -> Result<(), 
         if service.entry_id == 0 || service.spawns.iter().any(|spawn| !valid_spawn(spawn)) {
             return Err("vendor service catalog contains an invalid entry or spawn".into());
         }
+        if let Some(stock) = &service.gear_stock
+            && (!service.can_sell
+                || stock.iter().any(|hint| {
+                    hint.item_id == 0
+                        || !matches!(hint.item_class, 2 | 4)
+                        || hint.inventory_type == 0
+                        || hint.required_level >= 10
+                        || hint.buy_count == 0
+                })
+                || stock.windows(2).any(|rows| {
+                    (rows[0].item_id, rows[0].extended_cost)
+                        >= (rows[1].item_id, rows[1].extended_cost)
+                }))
+        {
+            return Err("vendor advisory gear stock contains an invalid or unordered offer".into());
+        }
     }
     for start in &catalog.world.quest_starts {
         if start.quest_id == 0

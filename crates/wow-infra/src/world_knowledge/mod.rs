@@ -11,8 +11,8 @@ pub use azerothcore::{
     AzerothCoreCatalog, CatalogProvenance, FishingItem, GatherNode, GatheringKind, GeneratorSource,
     HashedSourceFile, KnowledgeEntityKind, QuestActionHintCandidate, QuestCatalogSource,
     QuestItemUseRule, QuestKnowledge, QuestRelationSource, QuestSpellRule, QuestStartLocation,
-    TrainerService, VendorKind, VendorService, WorldDataSource, embedded_azerothcore_catalog,
-    load_azerothcore_catalog,
+    TrainerService, VendorGearHint, VendorKind, VendorService, WorldDataSource,
+    embedded_azerothcore_catalog, load_azerothcore_catalog,
 };
 
 /// Embedded, versioned AzerothCore static knowledge catalog.

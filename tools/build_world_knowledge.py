@@ -196,6 +196,39 @@ def runtime_spawn_key(entry: int, spawn: dict) -> tuple:
         spawn["orientation"],
     )
 
+def gear_stock_hints(sql: Path) -> dict[int, list[dict]]:
+    """Low-level base SQL equipment hints, never a current vendor quote."""
+    vendor_path = sql / "npc_vendor.sql"
+    if not vendor_path.is_file():
+        return {}
+    item_path = sql / "item_template.sql"
+    columns = indexes(item_path, ["entry", "class", "subclass", "InventoryType", "AllowableClass", "RequiredLevel", "BuyPrice", "BuyCount"])
+    known = set()
+    templates = {}
+    for row in rows(item_path):
+        item, cls, subclass, inventory, mask, level, price, count = (as_int(row[columns[key]]) for key in columns)
+        if item <= 0:
+            continue
+        known.add(item)
+        if cls in (2, 4) and inventory > 0 and 0 <= level < 10 and 0 <= price <= 0xFFFFFFFF and count > 0:
+            templates[item] = {"item_id": item, "item_class": cls, "subclass": subclass, "inventory_type": inventory,
+                               "allowable_class": mask & 0xFFFFFFFF, "required_level": level, "price_copper": price, "buy_count": count}
+    columns = indexes(vendor_path, ["entry", "item", "ExtendedCost"])
+    offers = defaultdict(dict)
+    unknown = set()
+    for row in rows(vendor_path):
+        vendor, item, cost = (as_int(row[columns[key]]) for key in columns)
+        if vendor <= 0:
+            continue
+        if item <= 0 or item not in known:
+            unknown.add(vendor)
+            continue
+        stock = offers[vendor]
+        if item in templates:
+            stock[(item, cost)] = dict(templates[item], extended_cost=cost)
+    return {vendor: [stock[key] for key in sorted(stock)] for vendor, stock in sorted(offers.items()) if vendor not in unknown}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("azerothcore_root", type=Path, help="path to an AzerothCore source checkout")
@@ -754,6 +787,7 @@ def main() -> None:
         for entry in sorted(objective_gameobjects | objective_item_gameobject_entries)
         if gameobject_spawns_by_entry.get(entry)
     ]
+    gear_stock = gear_stock_hints(sql)
     vendor_services = [
         {
             "entry_id": entry,
@@ -761,6 +795,7 @@ def main() -> None:
             "can_repair": vendor_service_flags[entry][1],
             "can_auction": vendor_service_flags[entry][2],
             "spawns": sorted(spawns_by_entry[entry], key=lambda value: (value["map_id"], value["x"], value["y"], value["z"])),
+            **({"gear_stock": gear_stock[entry]} if vendor_service_flags[entry][0] and entry in gear_stock else {}),
         }
         for entry in sorted(vendor_service_entries)
         if spawns_by_entry.get(entry)
@@ -793,6 +828,8 @@ def main() -> None:
         )
 
     source_files = [sql / name for name in required]
+    if (sql / "npc_vendor.sql").is_file():
+        source_files.append(sql / "npc_vendor.sql")
     if lock_sql_path is not None:
         source_files.append(lock_sql_path)
     payload = {

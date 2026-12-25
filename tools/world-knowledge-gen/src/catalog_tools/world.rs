@@ -336,6 +336,50 @@ fn revision(root: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+// Low-level advisory vendor equipment, never an authoritative quote. An
+// unresolved item/reference makes the vendor's stock unknown, not empty.
+fn gear_stock_hints(sql: &WorldSql) -> Result<BTreeMap<i64, Vec<Value>>> {
+    if !sql.path("npc_vendor").is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let mut known = Set::new();
+    let mut templates = BTreeMap::new();
+    sql.rows("item_template", ["entry", "class", "subclass", "InventoryType", "AllowableClass", "RequiredLevel", "BuyPrice", "BuyCount"], |r| {
+        let item = integer(r[0])?;
+        if item <= 0 { return Ok(()); }
+        known.insert(item);
+        let (class, subclass, inventory, mask, level, price, count) = (integer(r[1])?, integer(r[2])?, integer(r[3])?, integer(r[4])?, integer(r[5])?, integer(r[6])?, integer(r[7])?);
+        if matches!(class, 2 | 4) && inventory > 0 && (0..10).contains(&level) && (0..=i64::from(u32::MAX)).contains(&price) && count > 0 {
+            templates.insert(item, json!({"item_id":item,"item_class":class,"subclass":subclass,"inventory_type":inventory,"allowable_class":mask as u32,"required_level":level,"price_copper":price,"buy_count":count}));
+        }
+        Ok(())
+    })?;
+    let mut offers: BTreeMap<i64, BTreeMap<(i64, i64), Value>> = BTreeMap::new();
+    let mut unknown = Set::new();
+    sql.rows("npc_vendor", ["entry", "item", "ExtendedCost"], |r| {
+        let (vendor, item, cost) = (integer(r[0])?, integer(r[1])?, integer(r[2])?);
+        if vendor <= 0 {
+            return Ok(());
+        }
+        if item <= 0 || !known.contains(&item) {
+            unknown.insert(vendor);
+            return Ok(());
+        }
+        let rows = offers.entry(vendor).or_default();
+        if let Some(template) = templates.get(&item) {
+            let mut hint = template.clone();
+            hint["extended_cost"] = json!(cost);
+            rows.insert((item, cost), hint);
+        }
+        Ok(())
+    })?;
+    Ok(offers
+        .into_iter()
+        .filter(|(vendor, _)| !unknown.contains(vendor))
+        .map(|(vendor, rows)| (vendor, rows.into_values().collect()))
+        .collect())
+}
+
 pub(super) fn build(root: &Path, dbc: Option<&Path>) -> Result<Value> {
     build_with_explicit_targets(root, dbc, None)
 }
@@ -658,9 +702,13 @@ fn build_with_explicit_targets(
             .map(|entry| json!({"entry_id":entry,"spawns":spawn_values(spawns,entry)}))
             .collect::<Vec<_>>()
     };
+    let gear_stock = gear_stock_hints(&sql)?;
     let vendors: Vec<_> = vendors.into_iter().filter(|(entry,_)|npc_spawns.contains_key(entry))
-        .map(|(entry,[sell,repair,auction])|
-            json!({"entry_id":entry,"can_sell":sell,"can_repair":repair,"can_auction":auction,"spawns":spawn_values(&npc_spawns,entry)})).collect();
+        .map(|(entry,[sell,repair,auction])| {
+            let mut vendor = json!({"entry_id":entry,"can_sell":sell,"can_repair":repair,"can_auction":auction,"spawns":spawn_values(&npc_spawns,entry)});
+            if sell && let Some(stock) = gear_stock.get(&entry) { vendor["gear_stock"] = json!(stock); }
+            vendor
+        }).collect();
     let trainers: Vec<_> = trainer_by_creature.into_iter().filter(|(entry,_)|npc_spawns.contains_key(entry))
         .map(|(entry,trainer)| {
             let spell_skills: Vec<_> = trainer_spells[&trainer].iter().map(|&(spell,skill)|json!({"spell":spell,"skill":skill})).collect();
@@ -683,6 +731,12 @@ fn build_with_explicit_targets(
                 .to_string_lossy()
                 .into_owned(),
             json!(sha256(&path)?),
+        );
+    }
+    if sql.path("npc_vendor").is_file() {
+        files.insert(
+            "npc_vendor.sql".into(),
+            json!(sha256(&sql.path("npc_vendor"))?),
         );
     }
     let sources = |sources: Relation, key: &str| {
