@@ -1,5 +1,6 @@
 use crate::{
-    NavigationError, TerrainSampler,
+    NavigationError, PlannedRouteMeasurements, RemainingRouteEstimate, RouteArcPosition,
+    RouteCorrectionOutcome, RouteDistance, RouteDistanceBasis, TerrainSampler,
     detour::{
         LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, NavigationData, RouteSurface,
         SurfaceProbe, local_segment_points, local_vision_points, nearby_route_height,
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
-use wow_domain::{Vec3, WorldPosition};
+use wow_domain::{ValidityStamp, Vec3, WorldPosition};
 
 const MOVEMENTFLAG_FALLING: u32 = 0x0000_1000;
 const MOVEMENTFLAG_FALLING_FAR: u32 = 0x0000_2000;
@@ -75,7 +76,54 @@ pub struct MovementStep {
     pub next: Vec3,
     /// Route surface and contact height at the final sampled XY.
     pub ground_heights: Option<(f32, f32)>,
+    /// Legacy pre-step distance to the current step target (route waypoint),
+    /// using that step's arrival metric. Not remaining route length or travel.
     pub remaining: f32,
+    pub remaining_basis: RouteDistanceBasis,
+    pub remaining_target: Vec3,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundRoutePreviewFailure {
+    pub error: NavigationError,
+    pub static_obstruction: bool,
+    segment: Option<(WorldPosition, Vec3)>,
+}
+
+impl From<NavigationError> for GroundRoutePreviewFailure {
+    fn from(error: NavigationError) -> Self {
+        Self {
+            error,
+            static_obstruction: false,
+            segment: None,
+        }
+    }
+}
+
+/// Scope for advisory obstruction memory. State revisions may advance while
+/// the exact authoritative/operational pose and all authority fences remain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroundPreviewContext {
+    pub stamp: ValidityStamp,
+    pub character: u64,
+}
+
+impl GroundPreviewContext {
+    fn matches(self, other: Self) -> bool {
+        self.character == other.character
+            && ValidityStamp {
+                state: other.stamp.state,
+                ..self.stamp
+            } == other.stamp
+    }
+}
+
+#[derive(Clone)]
+struct RecentObstruction {
+    context: GroundPreviewContext,
+    origin: WorldPosition,
+    segment: (WorldPosition, Vec3),
+    recorded_at: Instant,
 }
 
 /// One verified physical WMO departure to an ordinary connected MMAP floor.
@@ -108,9 +156,113 @@ struct RouteCursor {
     points: Vec<Vec3>,
     surfaces: Vec<Option<RouteSurface>>,
     index: usize,
+    measurements: Option<PlannedRouteMeasurements>,
+    remaining_distances: Arc<[Option<RouteDistance>]>,
 }
 
 impl RouteCursor {
+    fn remaining_distances(points: &[Vec3]) -> Arc<[Option<RouteDistance>]> {
+        let mut suffix = vec![None; points.len()];
+        if points.last().is_some_and(|p| p.is_finite()) {
+            suffix[points.len() - 1] = Some(RouteDistance::default());
+            for index in (0..points.len().saturating_sub(1)).rev() {
+                suffix[index] = RouteDistance::between(points[index], points[index + 1])
+                    .and_then(|segment| segment.checked_sum(suffix[index + 1]?));
+            }
+        }
+        suffix.into()
+    }
+
+    /// Bounded local projection around the actual cursor, including points
+    /// behind a predicted lookahead. Reject ambiguous adjacent corridors or
+    /// floors instead of snapping to globally nearest route points.
+    fn project_arc(&self, current: WorldPosition) -> Option<RouteArcPosition> {
+        if current.map != self.map
+            || !current.point.is_finite()
+            || self.last_position.distance(current.point) > ROUTE_LOOKAHEAD_DISTANCE
+            || self.points.len() < 2
+        {
+            return None;
+        }
+        let total = self.remaining_distances.first()?.as_ref()?.three_d_yards;
+        let start = self.index.saturating_sub(32);
+        let end = self.index.saturating_add(32).min(self.points.len() - 2);
+        if start > end {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for index in start..=end {
+            let a = self.points[index];
+            let b = self.points[index + 1];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let run = dx.hypot(dy);
+            if !run.is_finite() || run < 0.001 {
+                continue;
+            }
+            let fraction = (((current.point.x - a.x) * dx + (current.point.y - a.y) * dy)
+                / (run * run))
+                .clamp(0., 1.);
+            let projected_point = Vec3::new(
+                a.x + dx * fraction,
+                a.y + dy * fraction,
+                a.z + (b.z - a.z) * fraction,
+            );
+            let planar_offset_yards =
+                (current.point.x - projected_point.x).hypot(current.point.y - projected_point.y);
+            let vertical_offset_yards = (current.point.z - projected_point.z).abs();
+            if planar_offset_yards > INTERMEDIATE_WAYPOINT_RANGE
+                || vertical_offset_yards > crate::vmap::FLOOR_MATCH_YARDS
+            {
+                continue;
+            }
+            let suffix = self.remaining_distances.get(index)?.as_ref()?.three_d_yards;
+            let arc = (total - suffix + a.distance(b) * fraction).clamp(0., total);
+            candidates.push(RouteArcPosition {
+                route_revision: self.revision,
+                cursor_index: self.index,
+                segment_index: index,
+                projected_point,
+                arc_from_plan_start_three_d_yards: arc,
+                planar_offset_yards,
+                vertical_offset_yards,
+            });
+        }
+        let best = *candidates.iter().min_by(|a, b| {
+            a.planar_offset_yards
+                .total_cmp(&b.planar_offset_yards)
+                .then_with(|| a.vertical_offset_yards.total_cmp(&b.vertical_offset_yards))
+                .then_with(|| a.segment_index.cmp(&b.segment_index))
+        })?;
+        // A nearby fold or parallel leg is not contiguous progress. Reject
+        // competing floor-matched projections whose arc separation exceeds
+        // their physical separation, even when one is a little closer.
+        if candidates.iter().any(|other| {
+            (other.vertical_offset_yards - best.vertical_offset_yards).abs() <= 0.25
+                && (other.arc_from_plan_start_three_d_yards
+                    - best.arc_from_plan_start_three_d_yards)
+                    .abs()
+                    > other.projected_point.distance(best.projected_point)
+                        + INTERMEDIATE_WAYPOINT_RANGE
+        }) {
+            return None;
+        }
+        // Limit projection to the current contiguous corridor span, not
+        // merely a spatially close branch located many route yards away.
+        let cursor = self.index.min(self.points.len() - 1);
+        let arc_at = |index: usize| {
+            self.remaining_distances
+                .get(index)?
+                .as_ref()
+                .map(|distance| total - distance.three_d_yards)
+        };
+        let min_arc = arc_at(cursor.saturating_sub(1))? - ROUTE_LOOKAHEAD_DISTANCE;
+        let max_arc = arc_at(cursor)? + ROUTE_LOOKAHEAD_DISTANCE;
+        (min_arc..=max_arc)
+            .contains(&best.arc_from_plan_start_three_d_yards)
+            .then_some(best)
+    }
+
     fn matches(&self, current: WorldPosition, destination: Vec3) -> bool {
         self.map == current.map
             && self.destination.distance(destination) <= ROUTE_DESTINATION_EPSILON
@@ -137,6 +289,46 @@ fn route_length(points: &[[f32; 3]]) -> f32 {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrdinaryRouteCandidate {
+    Direct,
+    RoutineVia { side: usize, waypoint: Vec3 },
+}
+
+impl OrdinaryRouteCandidate {
+    pub fn candidates(current: WorldPosition, destination: Vec3, straightness: f32) -> Vec<Self> {
+        let mut candidates = vec![Self::Direct];
+        let straightness = if straightness.is_finite() {
+            straightness.clamp(0., 1.)
+        } else {
+            1.
+        };
+        if let Some(waypoints) = routine_route_waypoints(current.point, destination, straightness) {
+            let side = ((current.point.x.to_bits() ^ destination.y.to_bits()) & 1) as usize;
+            candidates.extend([side, 1 - side].map(|side| Self::RoutineVia {
+                side,
+                waypoint: waypoints[side],
+            }));
+        }
+        candidates
+    }
+
+    /// Bounded intended extra length of a midpoint lateral variation on a
+    /// straight chord. This is a preference allowance, not a route validity limit.
+    pub fn variation_allowance(chord_3d: f32, straightness: f32) -> f32 {
+        if !chord_3d.is_finite() || !straightness.is_finite() {
+            return 0.;
+        }
+        let offset = routine_variation_offset(straightness.clamp(0., 1.));
+        (2. * (chord_3d * 0.5).hypot(offset) - chord_3d).max(0.) + 0.01
+    }
+}
+
+fn routine_variation_offset(straightness: f32) -> f32 {
+    (1.0 - straightness) * 12.0
+}
+
 fn routine_route_waypoints(start: Vec3, destination: Vec3, straightness: f32) -> Option<[Vec3; 2]> {
     let dx = destination.x - start.x;
     let dy = destination.y - start.y;
@@ -144,7 +336,7 @@ fn routine_route_waypoints(start: Vec3, destination: Vec3, straightness: f32) ->
     if !distance.is_finite() || distance < 20.0 || straightness >= 1.0 {
         return None;
     }
-    let offset = (1.0 - straightness) * 12.0;
+    let offset = routine_variation_offset(straightness);
     let normal = (-dy / distance, dx / distance);
     Some([-offset, offset].map(|offset| {
         Vec3::new(
@@ -175,6 +367,14 @@ fn planned_route(
 impl PlannedRoute {
     pub fn points(&self) -> &[Vec3] {
         &self.points
+    }
+
+    pub fn measurements(&self, origin: WorldPosition) -> Option<PlannedRouteMeasurements> {
+        (origin.map == self.map)
+            .then(|| {
+                PlannedRouteMeasurements::measure(origin.point, self.destination, &self.points)
+            })
+            .flatten()
     }
 
     /// Refuse structurally invalid routes before they become movement work.
@@ -271,6 +471,7 @@ pub struct MovementController {
     route_revision: Arc<AtomicU64>,
     route: Arc<Mutex<Option<RouteCursor>>>,
     route_planning_slots: Arc<Semaphore>,
+    recent_obstruction: Arc<Mutex<Option<RecentObstruction>>>,
 }
 
 impl MovementController {
@@ -317,6 +518,7 @@ impl MovementController {
             route_revision: Arc::new(AtomicU64::new(0)),
             route: Arc::new(Mutex::new(None)),
             route_planning_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ROUTE_PLANS)),
+            recent_obstruction: Default::default(),
         }
     }
 
@@ -327,6 +529,12 @@ impl MovementController {
         self
     }
 
+    pub fn installed_route_revision(&self) -> Option<u64> {
+        lock_recover(&self.route)
+            .as_ref()
+            .map(|route| route.revision)
+    }
+
     pub fn route_snapshot(&self) -> Option<serde_json::Value> {
         let guard = lock_recover(&self.route);
         let route = guard.as_ref()?;
@@ -334,8 +542,134 @@ impl MovementController {
         let end = (start + 128).min(route.points.len());
         Some(
             serde_json::json!({"map":route.map,"revision":route.revision,"destination":route.destination,"index":start,
-            "point_count":route.points.len(),"waypoints":&route.points[start..end],"truncated":end<route.points.len()}),
+            "point_count":route.points.len(),"waypoints":&route.points[start..end],"truncated":end<route.points.len(),"measurements":route.measurements}),
         )
+    }
+
+    /// Non-mutating estimate for a matching installed route and exact target.
+    /// The connector from the current operational pose is NOT validated by
+    /// reading the cursor; neither distance nor ETA implies arrival.
+    pub fn remaining_route_estimate(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> Option<RemainingRouteEstimate> {
+        let guard = lock_recover(&self.route);
+        let route = guard.as_ref().filter(|route| {
+            route.matches(current, destination) && route.destination == destination
+        })?;
+        let active_waypoint = *route.points.get(route.index)?;
+        let corridor = *route.remaining_distances.get(route.index)?.as_ref()?;
+        let connector = RouteDistance::between(current.point, active_waypoint)?;
+        Some(RemainingRouteEstimate {
+            route_revision: route.revision,
+            cursor_index: route.index,
+            active_waypoint,
+            planned_corridor_after_waypoint: corridor,
+            pose_to_waypoint_unvalidated: connector,
+            remaining_path_estimate: connector.checked_sum(corridor)?,
+        })
+    }
+
+    /// Read-only local arc projection for the exact installed route. Callers
+    /// must separately fence authority and label position provenance.
+    pub fn route_arc_position(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        revision: u64,
+    ) -> Option<RouteArcPosition> {
+        let guard = lock_recover(&self.route);
+        let route = guard
+            .as_ref()
+            .filter(|route| route.revision == revision && route.destination == destination)?;
+        route.project_arc(current)
+    }
+
+    /// Invalidate only the exact revision and target, even when a distant
+    /// correction no longer passes the ordinary matching-position radius.
+    pub fn invalidate_route_revision(&self, revision: u64, destination: Vec3) -> bool {
+        let mut route = lock_recover(&self.route);
+        if !route
+            .as_ref()
+            .is_some_and(|route| route.revision == revision && route.destination == destination)
+        {
+            return false;
+        }
+        *route = None;
+        drop(route);
+        *lock_recover(&self.geometry) = None;
+        true
+    }
+
+    /// Rebase a contradicted cursor only from a unique local projection and
+    /// an exact checked step using the same current assets. This does not send
+    /// movement or establish arrival. No global nearest waypoint shortcut.
+    pub fn rebase_route_after_correction(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        revision: u64,
+        maximum_step: f32,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+    ) -> RouteCorrectionOutcome {
+        let route = lock_recover(&self.route)
+            .as_ref()
+            .filter(|route| route.revision == revision && route.destination == destination)
+            .cloned();
+        let Some(mut route) = route else {
+            return RouteCorrectionOutcome::NotCurrent;
+        };
+        let invalidate = || {
+            if self.invalidate_route_revision(revision, destination) {
+                RouteCorrectionOutcome::Invalidated
+            } else {
+                RouteCorrectionOutcome::NotCurrent
+            }
+        };
+        let Some(arc) = route.project_arc(current) else {
+            return invalidate();
+        };
+        let next_index = arc.segment_index + 1;
+        let previous_index = route.index;
+        if next_index >= previous_index {
+            return RouteCorrectionOutcome::Unchanged;
+        }
+        if !self.has_navigation_data() {
+            return invalidate();
+        }
+        route.index = next_index;
+        route.last_position = current.point;
+        let probe = self.isolated_probe(maximum_step);
+        *lock_recover(&probe.route) = Some(route.clone());
+        if !matches!(
+            probe.next_step_with_3d_arrival(
+                current,
+                destination,
+                acceptable_range,
+                LocomotionMode::Ground,
+                use_3d_arrival
+            ),
+            Ok(Some(_))
+        ) {
+            return invalidate();
+        }
+        if probe.installed_route_revision() != Some(revision) {
+            return invalidate();
+        }
+        let mut installed = lock_recover(&self.route);
+        if !installed.as_ref().is_some_and(|route| {
+            route.revision == revision
+                && route.destination == destination
+                && route.index == previous_index
+        }) {
+            return RouteCorrectionOutcome::NotCurrent;
+        }
+        *installed = Some(route);
+        drop(installed);
+        *lock_recover(&self.geometry) = None;
+        RouteCorrectionOutcome::Rebased
     }
 
     /// Read current exact evidence, not an older vision frame or a prior
@@ -423,12 +757,7 @@ impl MovementController {
         }
         let started = Instant::now();
         let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(350);
-        // Keep the exact same assets and validation, but isolate provisional
-        // route cursor and evidence from the lane's installed route.
-        let mut probe = self.clone().with_maximum_step(0.7);
-        probe.route = Default::default();
-        probe.route_revision = Default::default();
-        probe.geometry = Default::default();
+        let probe = self.isolated_probe(0.7);
         let mut separating = None;
         for distance in [0.7, 1.0] {
             for index in [0, 1, 7, 2, 6, 3, 5, 4] {
@@ -498,6 +827,188 @@ impl MovementController {
             return Err(NavigationError::RoutePlanningCancelled);
         }
         Ok(separating)
+    }
+
+    fn isolated_probe(&self, maximum_step: f32) -> Self {
+        // Share immutable assets/caches, never the installed route or evidence.
+        let mut probe = self.clone().with_maximum_step(maximum_step);
+        probe.route = Default::default();
+        probe.route_revision = Default::default();
+        probe.geometry = Default::default();
+        probe
+    }
+
+    /// Preview only a small grounded prefix with the actual checked executor.
+    /// This is local planning evidence, not movement authority or a state update.
+    /// Unknown coverage, cancellation and unsafe steps retain their typed errors.
+    pub fn preview_ground_route_prefix(
+        &self,
+        plan: &PlannedRoute,
+        current: WorldPosition,
+        maximum_step: f32,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), GroundRoutePreviewFailure> {
+        if !self.has_navigation_data() {
+            return Err(NavigationError::MissingNavigationData.into());
+        }
+        let probe = self.isolated_probe(maximum_step);
+        let destination = plan.destination;
+        probe.install_route(plan.clone(), current.point);
+        probe.preview_installed_prefix(
+            current,
+            destination,
+            acceptable_range,
+            use_3d_arrival,
+            4,
+            cancelled,
+        )
+    }
+
+    /// Rolling lookahead starts at a copy of the actual installed cursor,
+    /// never the first waypoint of the original route. The caller must still
+    /// perform the ordinary checked execution step before sending movement.
+    pub fn preview_current_ground_prefix(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        maximum_step: f32,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+    ) -> Result<(), GroundRoutePreviewFailure> {
+        let route = lock_recover(&self.route)
+            .as_ref()
+            .filter(|route| route.matches(current, destination))
+            .cloned()
+            .ok_or(NavigationError::RouteCursorMissing)?;
+        let probe = self.isolated_probe(maximum_step);
+        *lock_recover(&probe.route) = Some(route);
+        let start = Instant::now();
+        probe.preview_installed_prefix(
+            current,
+            destination,
+            acceptable_range,
+            use_3d_arrival,
+            2,
+            &|| start.elapsed() >= Duration::from_millis(35),
+        )
+    }
+
+    fn preview_installed_prefix(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+        step_count: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), GroundRoutePreviewFailure> {
+        let mut pose = current;
+        let mut distance = 0.0;
+        for _ in 0..step_count {
+            if cancelled() {
+                return Err(NavigationError::RoutePlanningCancelled.into());
+            }
+            let step = self.next_step_with_3d_arrival(
+                pose,
+                destination,
+                acceptable_range,
+                LocomotionMode::Ground,
+                use_3d_arrival,
+            );
+            if cancelled() {
+                return Err(NavigationError::RoutePlanningCancelled.into());
+            }
+            let Some(step) = step.map_err(|error| {
+                let static_obstruction = error == NavigationError::LocalGeometryBlocked
+                    && self.local_geometry_failure(pose)
+                        == Some(LocalGeometryFailureKind::StaticObstruction);
+                let segment = static_obstruction
+                    .then(|| {
+                        lock_recover(&self.geometry)
+                            .as_ref()?
+                            .probes
+                            .as_ref()?
+                            .last()
+                            .copied()
+                            .map(|[x, y, z]| (pose, Vec3::new(x, y, z)))
+                    })
+                    .flatten();
+                GroundRoutePreviewFailure {
+                    static_obstruction,
+                    segment,
+                    error,
+                }
+            })?
+            else {
+                break;
+            };
+            distance += pose.point.distance(step.next);
+            pose.point = step.next;
+            if distance >= 3.0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record only confirmed static geometry from this exact prefix check.
+    /// One recent entry is enough to bias the next work at an unchanged pose.
+    pub fn remember_ground_obstruction(
+        &self,
+        context: GroundPreviewContext,
+        origin: WorldPosition,
+        failure: &GroundRoutePreviewFailure,
+    ) {
+        if failure.static_obstruction
+            && let Some(segment) = failure.segment
+        {
+            *lock_recover(&self.recent_obstruction) = Some(RecentObstruction {
+                context,
+                origin,
+                segment,
+                recorded_at: Instant::now(),
+            });
+        }
+    }
+
+    /// Revalidate the recorded exact segment against the current loaded assets
+    /// before it can affect ranking. This never authorizes a movement or
+    /// permanently excludes a model/polygon; changed or missing assets yield.
+    pub fn recent_ground_obstruction(
+        &self,
+        context: GroundPreviewContext,
+        origin: WorldPosition,
+    ) -> bool {
+        let memo = lock_recover(&self.recent_obstruction).clone();
+        let Some(memo) = memo.filter(|memo| {
+            memo.context.matches(context)
+                && memo.origin == origin
+                && memo.recorded_at.elapsed() <= Duration::from_secs(30)
+        }) else {
+            return false;
+        };
+        let Some(nav) = self.navigation.as_ref() else {
+            return false;
+        };
+        let probe = self.isolated_probe(self.maximum_step);
+        let (from, to) = memo.segment;
+        probe
+            .validate_local_geometry(
+                nav,
+                from,
+                MovementStep {
+                    next: to,
+                    ground_heights: None,
+                    remaining: 0.,
+                    remaining_basis: RouteDistanceBasis::ThreeD,
+                    remaining_target: to,
+                },
+            )
+            .is_err()
+            && probe.local_geometry_failure(from)
+                == Some(LocalGeometryFailureKind::StaticObstruction)
     }
 
     /// Exact failure must be at a known loaded tile with no origin polygon.
@@ -629,6 +1140,8 @@ impl MovementController {
             next: departure.landing,
             ground_heights: Some((surface.height, departure.landing.z)),
             remaining: current.point.distance(departure.landing),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: departure.landing,
         })
     }
 
@@ -1116,6 +1629,49 @@ impl MovementController {
         crate::environment::LocalEnvironmentEvidence::assess(tables, position, at, terrain, wmo)
     }
 
+    pub fn static_asset_roots(&self) -> Option<[&Path; 3]> {
+        Some([
+            self.terrain.maps_dir(),
+            self.navigation.as_ref()?.mmaps_dir(),
+            &self.vmaps_dir,
+        ])
+    }
+
+    pub fn ground_surface_identity(
+        &self,
+        position: WorldPosition,
+    ) -> Option<crate::detour::SurfaceIdentity> {
+        let navigation = self.navigation.as_ref()?;
+        navigation
+            .route_surfaces(
+                position.map,
+                &[[position.point.x, position.point.y, position.point.z]],
+            )
+            .into_iter()
+            .next()
+            .flatten()
+            .filter(|surface| surface.kind == crate::detour::SurfaceKind::Ground)
+            .map(|surface| surface.identity)
+    }
+
+    /// Positive clearance for the exact latest checked step, not a prefix or
+    /// a transport acknowledgement. Separating escape is intentionally not a
+    /// proof of a discretionary ingress step.
+    pub fn positively_checked_ground_step(&self, current: WorldPosition, next: Vec3) -> bool {
+        lock_recover(&self.geometry)
+            .as_ref()
+            .is_some_and(|evidence| {
+                evidence.map == current.map
+                    && evidence.recorded_at.elapsed() <= LOCAL_VISION_MAX_AGE
+                    && evidence.assessment == Some(LocalRouteAssessment::Clear)
+                    && evidence.static_clearance == Some(StaticClearance::Clear)
+                    && evidence.probes.as_ref().is_some_and(|probes| {
+                        probes.first() == Some(&[current.point.x, current.point.y, current.point.z])
+                            && probes.last() == Some(&[next.x, next.y, next.z])
+                    })
+            })
+    }
+
     pub fn surface_kind_at(&self, position: WorldPosition) -> Option<crate::detour::SurfaceKind> {
         let navigation = self.navigation.as_ref()?;
         let point = [[position.point.x, position.point.y, position.point.z]];
@@ -1186,6 +1742,28 @@ impl MovementController {
                 .collect();
             planned_route(current.map, destination, points, surfaces)
         })
+    }
+
+    /// Plan exactly one ordinary candidate; the caller's shared cancellation
+    /// fence covers all candidates. Raw planners remain available for replay
+    /// and specialized recovery without recursively invoking selection.
+    pub fn plan_ordinary_route_candidate(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        candidate: OrdinaryRouteCandidate,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<PlannedRoute, NavigationError> {
+        match candidate {
+            OrdinaryRouteCandidate::Direct => {
+                self.plan_route_cancellable(current, destination, cancelled)
+            }
+            OrdinaryRouteCandidate::RoutineVia { waypoint, .. } => {
+                within_route_planning_budget(cancelled, Instant::now(), |route_cancelled| {
+                    self.plan_route_via_until(current, waypoint, destination, route_cancelled)
+                })
+            }
+        }
     }
 
     /// Plan both legs through a caller-selected waypoint. The joined route
@@ -1285,6 +1863,12 @@ impl MovementController {
             last_position: current,
             map: plan.map,
             destination: plan.destination,
+            measurements: PlannedRouteMeasurements::measure(
+                current,
+                plan.destination,
+                &plan.points,
+            ),
+            remaining_distances: RouteCursor::remaining_distances(&plan.points),
             points: plan.points,
             surfaces: plan.surfaces,
             index,
@@ -1726,6 +2310,12 @@ impl MovementController {
                 last_position: current.point,
                 map: current.map,
                 destination,
+                measurements: PlannedRouteMeasurements::measure(
+                    current.point,
+                    destination,
+                    &points,
+                ),
+                remaining_distances: RouteCursor::remaining_distances(&points),
                 points,
                 surfaces,
                 index,
@@ -2010,12 +2600,1121 @@ pub fn next_step_with_3d_arrival(
         ground_heights: None,
         next,
         remaining: distance as f32,
+        remaining_basis: if !ground || use_3d_arrival {
+            RouteDistanceBasis::ThreeD
+        } else {
+            RouteDistanceBasis::Planar
+        },
+        remaining_target: destination,
     }))
+}
+
+pub fn crosses_exact_ground_portal(path: &[WorldPosition], portal: [Vec3; 2]) -> bool {
+    let cross = |a: Vec3, b: Vec3| a.x * b.y - a.y * b.x;
+    let p = portal[0];
+    let q = portal[1];
+    let edge = Vec3::new(q.x - p.x, q.y - p.y, q.z - p.z);
+    path.windows(2).any(|segment| {
+        let a = segment[0].point;
+        let b = segment[1].point;
+        let motion = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+        let offset = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z);
+        let determinant = cross(motion, edge);
+        if determinant.abs() < 0.0001 {
+            return false;
+        }
+        let t = cross(offset, edge) / determinant;
+        let u = cross(offset, motion) / determinant;
+        (-0.001..=1.001).contains(&t)
+            && (-0.001..=1.001).contains(&u)
+            && ((a.z + motion.z * t) - (p.z + edge.z * u)).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy)]
+    struct PilotLeg<'a> {
+        destination: Vec3,
+        range: f32,
+        max_steps: usize,
+        max_length: f32,
+        environment: Option<(
+            &'a crate::environment::EnvironmentTables,
+            crate::environment::LocalEnvironment,
+        )>,
+        contact_endpoint: Option<(
+            crate::detour::SurfaceIdentity,
+            &'a crate::environment::EnvironmentTables,
+            crate::environment::LocalEnvironment,
+        )>,
+    }
+    impl<'a> PilotLeg<'a> {
+        fn range(destination: Vec3, range: f32, max_steps: usize, max_length: f32) -> Self {
+            Self {
+                destination,
+                range,
+                max_steps,
+                max_length,
+                environment: None,
+                contact_endpoint: None,
+            }
+        }
+        fn environment(
+            mut self,
+            tables: &'a crate::environment::EnvironmentTables,
+            expected: crate::environment::LocalEnvironment,
+        ) -> Self {
+            self.environment = Some((tables, expected));
+            self
+        }
+        fn surface(
+            mut self,
+            surface: crate::detour::SurfaceIdentity,
+            tables: &'a crate::environment::EnvironmentTables,
+            expected: crate::environment::LocalEnvironment,
+        ) -> Self {
+            self.contact_endpoint = Some((surface, tables, expected));
+            self
+        }
+    }
+    // Offline pilot only. Every step uses the same checked routed ground
+    // executor as production; stricter Clear-only static proof rejects even
+    // a legal separating escape. A prefix or a route plan alone cannot pass.
+    fn checked_entrance_pilot_path(
+        controller: &MovementController,
+        start: WorldPosition,
+        leg: PilotLeg<'_>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<WorldPosition>, String> {
+        let PilotLeg {
+            destination,
+            range,
+            max_steps,
+            max_length,
+            environment,
+            contact_endpoint,
+        } = leg;
+        if cancelled() {
+            return Err("deadline".into());
+        }
+        controller
+            .validate_grounded_waypoint(start)
+            .map_err(|_| "unproven_start_ground".to_owned())?;
+        let plan = controller
+            .plan_route_cancellable(start, destination, cancelled)
+            .map_err(|_| "route_unavailable".to_owned())?;
+        if plan.integrity_issue().is_some() {
+            return Err("route_integrity".into());
+        }
+        let length = plan
+            .measurements(start)
+            .ok_or("route_measurement_unavailable")?
+            .planned_polyline
+            .three_d_yards;
+        if !length.is_finite() || length > max_length {
+            return Err("route_exceeds_pilot_leg_bound".into());
+        }
+        let probe = controller.isolated_probe(0.7);
+        probe.install_route(plan, start.point);
+        let revision = probe
+            .installed_route_revision()
+            .ok_or("route_revision_missing")?;
+        let mut pose = start;
+        let mut path = vec![pose];
+        let mut walked = 0.0;
+        for _ in 0..=max_steps {
+            if cancelled() {
+                return Err("deadline".into());
+            }
+            if let Some((tables, expected)) = environment {
+                let evidence = probe.local_environment(pose, tables);
+                if evidence.environment != expected || !evidence.is_fresh(Instant::now(), pose) {
+                    return Err("static_environment_unconfirmed_on_leg".into());
+                }
+            }
+            if let Some((expected_surface, tables, expected_environment)) = contact_endpoint {
+                // A real checked contact can be a little below baked mesh Z.
+                // Only a non-action side point may complete at exact reached
+                // XY, actual checked contact, exact floor and fresh local
+                // classification. Do not request vertical-only movement or
+                // substitute baked Z. All prior steps were checked Clear.
+                let reached_exact_xy =
+                    pose.point.x == destination.x && pose.point.y == destination.y;
+                if path.len() > 1 && (reached_exact_xy || pose.point.distance(destination) <= range)
+                {
+                    let current = probe.navigation.as_ref().and_then(|nav| {
+                        nav.route_surfaces(pose.map, &[[pose.point.x, pose.point.y, pose.point.z]])
+                            .into_iter()
+                            .next()
+                            .flatten()
+                    });
+                    let evidence = probe.local_environment(pose, tables);
+                    let valid = pilot_exact_surface_contact(
+                        expected_surface,
+                        current
+                            .as_ref()
+                            .map(|surface| (surface.identity, surface.kind)),
+                        expected_environment,
+                        evidence.environment,
+                        evidence.source,
+                        evidence.is_fresh(Instant::now(), pose),
+                    );
+                    if valid {
+                        return Ok(path);
+                    }
+                    if reached_exact_xy {
+                        return Err("contact_endpoint_wrong_surface_or_environment".into());
+                    }
+                }
+            } else if pose.point.distance(destination) <= range {
+                return Ok(path);
+            }
+            if path.len() > max_steps {
+                return Err("step_budget".into());
+            }
+            let step = probe
+                .next_step_with_3d_arrival(pose, destination, range, LocomotionMode::Ground, true)
+                .map_err(|error| {
+                    let route=probe.route_snapshot();
+                    eprintln!("pilot_checked_step_rejected error={error:?} pose={pose:?} destination={destination:?} cursor={:?} next_waypoint={:?} geometry={:?}",route.as_ref().and_then(|route|route.get("index")),route.as_ref().and_then(|route|route.get("waypoints")).and_then(|points|points.get(0)),probe.geometry_snapshot());
+                    format!("checked_ground_step:{error:?}")
+                })?
+                .ok_or("mesh_arrival_without_requested_envelope")?;
+            if probe.installed_route_revision() != Some(revision) {
+                return Err("route_replanned".into());
+            }
+            if !lock_recover(&probe.geometry)
+                .as_ref()
+                .is_some_and(|evidence| evidence.static_clearance == Some(StaticClearance::Clear))
+            {
+                return Err("body_clearance_not_positive".into());
+            }
+            let distance = pose.point.distance(step.next);
+            if !distance.is_finite() || distance <= 0.001 {
+                return Err("no_checked_progress".into());
+            }
+            walked += distance;
+            if walked > max_length {
+                return Err("checked_leg_exceeds_bound".into());
+            }
+            pose.point = step.next;
+            path.push(pose);
+        }
+        Err("step_budget".into())
+    }
+
+    fn pilot_exact_surface_contact(
+        expected: crate::detour::SurfaceIdentity,
+        actual: Option<(crate::detour::SurfaceIdentity, crate::detour::SurfaceKind)>,
+        expected_environment: crate::environment::LocalEnvironment,
+        environment: crate::environment::LocalEnvironment,
+        source: crate::environment::EnvironmentSource,
+        fresh: bool,
+    ) -> bool {
+        use crate::environment::{EnvironmentSource, LocalEnvironment};
+        fresh
+            && actual == Some((expected, crate::detour::SurfaceKind::Ground))
+            && environment == expected_environment
+            && environment != LocalEnvironment::Unknown
+            && source != EnvironmentSource::Unknown
+            && (environment != LocalEnvironment::Indoor || source == EnvironmentSource::WmoGroup)
+    }
+
+    #[test]
+    fn entrance_pilot_contact_requires_exact_ground_surface_and_positive_current_environment() {
+        use crate::{
+            detour::{SurfaceIdentity, SurfaceKind},
+            environment::{EnvironmentSource, LocalEnvironment},
+        };
+        let expected = SurfaceIdentity {
+            map_id: 0,
+            tile: [12, 13, 0],
+            polygon: 1984,
+        };
+        let other = SurfaceIdentity {
+            tile: [12, 13, 1],
+            ..expected
+        };
+        assert!(pilot_exact_surface_contact(
+            expected,
+            Some((expected, SurfaceKind::Ground)),
+            LocalEnvironment::Indoor,
+            LocalEnvironment::Indoor,
+            EnvironmentSource::WmoGroup,
+            true
+        ));
+        assert!(!pilot_exact_surface_contact(
+            expected,
+            Some((other, SurfaceKind::Ground)),
+            LocalEnvironment::Indoor,
+            LocalEnvironment::Indoor,
+            EnvironmentSource::WmoGroup,
+            true
+        ));
+        assert!(!pilot_exact_surface_contact(
+            expected,
+            Some((expected, SurfaceKind::Ground)),
+            LocalEnvironment::Indoor,
+            LocalEnvironment::Unknown,
+            EnvironmentSource::Unknown,
+            true
+        ));
+        assert!(!pilot_exact_surface_contact(
+            expected,
+            Some((expected, SurfaceKind::Ground)),
+            LocalEnvironment::Indoor,
+            LocalEnvironment::Indoor,
+            EnvironmentSource::WmoGroup,
+            false
+        ));
+    }
+
+    #[test]
+    fn entrance_pilot_requires_actual_portal_segment_crossing_and_floor() {
+        let pose = |x, y, z| WorldPosition {
+            map: 0,
+            point: Vec3::new(x, y, z),
+            orientation: 0.,
+        };
+        let portal = [Vec3::new(0., -1., 0.), Vec3::new(0., 1., 0.)];
+        assert!(crosses_exact_ground_portal(
+            &[pose(-1., 0., 0.), pose(1., 0., 0.)],
+            portal
+        ));
+        assert!(!crosses_exact_ground_portal(
+            &[pose(-1., 2., 0.), pose(1., 2., 0.)],
+            portal
+        ));
+        assert!(!crosses_exact_ground_portal(
+            &[pose(-1., 0., 5.), pose(1., 0., 5.)],
+            portal
+        ));
+        assert!(!crosses_exact_ground_portal(
+            &[pose(0., -2., 0.), pose(0., 2., 0.)],
+            portal
+        ));
+    }
+
+    /// Source hashes are checked independently against the deployed DBC root
+    /// before/after the ignored test, as in the existing Abbey pilot.
+    fn abbey_pilot_assets() -> (MovementController, crate::environment::EnvironmentTables) {
+        use crate::environment::EnvironmentTables;
+        use std::collections::BTreeMap;
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            travel_metadata: Travel,
+        }
+        #[derive(serde::Deserialize)]
+        struct Travel {
+            format_version: u32,
+            source: Source,
+            environment: EnvironmentTables,
+        }
+        #[derive(serde::Deserialize)]
+        struct Source {
+            kind: String,
+            sha256: BTreeMap<String, String>,
+        }
+        let catalog_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../wow-policy/data/spell-catalog.json");
+        let catalog: Catalog =
+            serde_json::from_reader(std::fs::File::open(catalog_path).unwrap()).unwrap();
+        assert_eq!(catalog.travel_metadata.format_version, 1);
+        assert_eq!(
+            catalog.travel_metadata.source.kind,
+            "deployed_world_read_only"
+        );
+        assert!(!catalog.travel_metadata.source.sha256.is_empty());
+        println!(
+            "expected_dbc_sha256={:?}",
+            catalog.travel_metadata.source.sha256
+        );
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        (c, catalog.travel_metadata.environment)
+    }
+
+    #[test]
+    #[ignore = "requires independently verified deployed DBC and current extracted MMAP/VMAP assets; offline static pilot, not proof of live entrance traversal"]
+    fn abbey_entrance_pilot_uses_connected_ground_portals_and_full_checked_legs() {
+        use crate::environment::{EnvironmentSource, LocalEnvironment};
+        use std::collections::BTreeMap;
+        let (c, environment_tables) = abbey_pilot_assets();
+        let tables = &environment_tables;
+        let npc = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8902.59, -162.606, 82.0223),
+            orientation: 1.9241294,
+        };
+        let captured_exterior_approach = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8951.959, -136.40303, 83.41922),
+            orientation: 2.8629963,
+        };
+        let classify = |pose| {
+            let evidence = c.local_environment(pose, tables);
+            evidence
+                .is_fresh(Instant::now(), pose)
+                .then_some((evidence.environment, evidence.source))
+        };
+        let npc_environment = classify(npc);
+        let exterior_environment = classify(captured_exterior_approach);
+        println!(
+            "npc_captured_static={npc_environment:?} exterior_capture_static={exterior_environment:?}"
+        );
+        let local_capture = std::env::var_os("WOW_ABBEY_CAPTURE2")
+            .and_then(|path| {
+                let samples = read_manual_abbey_samples(&std::path::PathBuf::from(path));
+                (samples.len() == 51)
+                    .then(|| {
+                        samples
+                            .into_iter()
+                            .find(|sample| sample.unix_ms == 1798166953645)
+                    })
+                    .flatten()
+            })
+            .and_then(|sample| project_manual_abbey_sample(&c, sample).ok())
+            .filter(|&pose| classify(pose).map(|e| e.0) == Some(LocalEnvironment::Outdoor));
+        println!(
+            "independent local captured exterior approach={local_capture:?} (client hint only)"
+        );
+        let started = Instant::now();
+        let cancelled = || started.elapsed() >= Duration::from_secs(90);
+        let navigation = c.navigation.as_ref().unwrap();
+        let survey = navigation
+            .local_ground_portals(npc, 80., &cancelled)
+            .unwrap();
+        let mut counts = BTreeMap::<String, usize>::new();
+        let mut fully_verified = 0;
+        let mut local_verified = 0;
+        let mut crossing_verified = 0;
+        let mut sampled = 0;
+        let mut incomplete = !survey.complete;
+        for portal in &survey.portals {
+            if cancelled() {
+                incomplete = true;
+                break;
+            }
+            sampled += 1;
+            let side_points = portal
+                .sides
+                .map(|pose| [pose.point.x, pose.point.y, pose.point.z]);
+            let observed_surfaces = navigation.route_surfaces(npc.map, &side_points);
+            if observed_surfaces.len() != 2
+                || observed_surfaces
+                    .iter()
+                    .zip(portal.surfaces)
+                    .any(|(surface, expected)| {
+                        surface.as_ref().is_none_or(|surface| {
+                            surface.identity != expected
+                                || surface.kind != crate::detour::SurfaceKind::Ground
+                        })
+                    })
+            {
+                *counts
+                    .entry("adjacent_floor_projection_ambiguous".into())
+                    .or_default() += 1;
+                continue;
+            }
+            let left = classify(portal.sides[0]);
+            let right = classify(portal.sides[1]);
+            let (outside, inside) = match (left, right) {
+                (
+                    Some((LocalEnvironment::Outdoor, _)),
+                    Some((LocalEnvironment::Indoor, EnvironmentSource::WmoGroup)),
+                ) => (portal.sides[0], portal.sides[1]),
+                (
+                    Some((LocalEnvironment::Indoor, EnvironmentSource::WmoGroup)),
+                    Some((LocalEnvironment::Outdoor, _)),
+                ) => (portal.sides[1], portal.sides[0]),
+                (None, _) | (_, None) => {
+                    *counts.entry("unknown_side".into()).or_default() += 1;
+                    continue;
+                }
+                _ => {
+                    *counts
+                        .entry("not_verified_outdoor_to_indoor".into())
+                        .or_default() += 1;
+                    continue;
+                }
+            };
+            println!(
+                "positive_static_split outside={outside:?} inside={inside:?} boundary={:?} surfaces={:?}",
+                portal.boundary, portal.surfaces
+            );
+            let outside_index = usize::from(outside != portal.sides[0]);
+            let inside_index = 1 - outside_index;
+            let crossing = checked_entrance_pilot_path(
+                &c,
+                outside,
+                PilotLeg::range(inside.point, 0.1, 12, 6.).surface(
+                    portal.surfaces[inside_index],
+                    tables,
+                    LocalEnvironment::Indoor,
+                ),
+                &cancelled,
+            );
+            let crossing = match crossing {
+                Ok(path)
+                    if crosses_exact_ground_portal(&path, portal.boundary)
+                        && path.last().copied().and_then(classify).is_some_and(
+                            |(environment, source)| {
+                                environment == LocalEnvironment::Indoor
+                                    && source == EnvironmentSource::WmoGroup
+                            },
+                        ) =>
+                {
+                    path
+                }
+                Ok(_) => {
+                    *counts.entry("different_crossing".into()).or_default() += 1;
+                    continue;
+                }
+                Err(reason) => {
+                    *counts.entry(format!("crossing:{reason}")).or_default() += 1;
+                    continue;
+                }
+            };
+            crossing_verified += 1;
+            println!(
+                "checked_short_crossing outside={outside:?} inside={inside:?} boundary={:?} surfaces={:?} steps={} (static only)",
+                portal.boundary,
+                portal.surfaces,
+                crossing.len() - 1
+            );
+            if npc_environment.map(|e| e.0) != Some(LocalEnvironment::Indoor)
+                || exterior_environment.map(|e| e.0) != Some(LocalEnvironment::Outdoor)
+            {
+                *counts
+                    .entry("captured_leg_environment_unconfirmed".into())
+                    .or_default() += 1;
+                continue;
+            }
+            // Independent short crossing above screened the canonical pair;
+            // full proof must be a contiguous sequence starting at each
+            // preceding leg's actual checked endpoint, never a snap across
+            // even its small arrival envelope.
+            let exact_surface = |pose: WorldPosition, expected| {
+                navigation
+                    .route_surfaces(pose.map, &[[pose.point.x, pose.point.y, pose.point.z]])
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|surface| {
+                        surface.identity == expected
+                            && surface.kind == crate::detour::SurfaceKind::Ground
+                    })
+            };
+            let (approach, local_only) = match checked_entrance_pilot_path(
+                &c,
+                captured_exterior_approach,
+                PilotLeg::range(outside.point, 0.1, 300, 210.)
+                    .environment(tables, LocalEnvironment::Outdoor)
+                    .surface(
+                        portal.surfaces[outside_index],
+                        tables,
+                        LocalEnvironment::Outdoor,
+                    ),
+                &cancelled,
+            ) {
+                Ok(path) => (path, false),
+                Err(reason) => {
+                    *counts.entry(format!("exterior:{reason}")).or_default() += 1;
+                    let Some(sample) =
+                        local_capture.filter(|sample| sample.point.distance(outside.point) <= 12.)
+                    else {
+                        continue;
+                    };
+                    match checked_entrance_pilot_path(
+                        &c,
+                        sample,
+                        PilotLeg::range(outside.point, 0.1, 32, 12.)
+                            .environment(tables, LocalEnvironment::Outdoor)
+                            .surface(
+                                portal.surfaces[outside_index],
+                                tables,
+                                LocalEnvironment::Outdoor,
+                            ),
+                        &cancelled,
+                    ) {
+                        Ok(path) => (path, true),
+                        Err(reason) => {
+                            *counts
+                                .entry(format!("local_exterior:{reason}"))
+                                .or_default() += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let actual_outside = *approach.last().expect("checked path has origin");
+            if classify(actual_outside).map(|e| e.0) != Some(LocalEnvironment::Outdoor)
+                || !exact_surface(actual_outside, portal.surfaces[outside_index])
+            {
+                *counts
+                    .entry("exterior_endpoint_not_exact_positive_floor".into())
+                    .or_default() += 1;
+                continue;
+            }
+            let crossing = checked_entrance_pilot_path(
+                &c,
+                actual_outside,
+                PilotLeg::range(inside.point, 0.1, 12, 6.).surface(
+                    portal.surfaces[inside_index],
+                    tables,
+                    LocalEnvironment::Indoor,
+                ),
+                &cancelled,
+            );
+            let crossing = match crossing {
+                Ok(path) if crosses_exact_ground_portal(&path, portal.boundary) => path,
+                Ok(_) => {
+                    *counts
+                        .entry("contiguous_crossing_differs".into())
+                        .or_default() += 1;
+                    continue;
+                }
+                Err(reason) => {
+                    *counts
+                        .entry(format!("contiguous_crossing:{reason}"))
+                        .or_default() += 1;
+                    continue;
+                }
+            };
+            let actual_inside = *crossing.last().expect("checked crossing has origin");
+            if classify(actual_inside)
+                != Some((LocalEnvironment::Indoor, EnvironmentSource::WmoGroup))
+                || !exact_surface(actual_inside, portal.surfaces[inside_index])
+            {
+                *counts
+                    .entry("interior_endpoint_not_exact_positive_floor".into())
+                    .or_default() += 1;
+                continue;
+            }
+            let interior = checked_entrance_pilot_path(
+                &c,
+                actual_inside,
+                PilotLeg::range(npc.point, 4., 128, 90.)
+                    .environment(tables, LocalEnvironment::Indoor),
+                &cancelled,
+            );
+            let interior = match interior {
+                Ok(path) => path,
+                Err(reason) => {
+                    *counts.entry(format!("interior:{reason}")).or_default() += 1;
+                    continue;
+                }
+            };
+            assert_eq!(approach.last(), crossing.first());
+            assert_eq!(crossing.last(), interior.first());
+            if !survey.assets_current()
+                || classify(actual_outside).map(|e| e.0) != Some(LocalEnvironment::Outdoor)
+                || classify(actual_inside).map(|e| e.0) != Some(LocalEnvironment::Indoor)
+            {
+                *counts
+                    .entry("assets_or_classification_changed".into())
+                    .or_default() += 1;
+                continue;
+            }
+            if local_only {
+                local_verified += 1;
+            } else {
+                fully_verified += 1;
+            }
+            println!(
+                "STATIC_PILOT_VERIFIED local_exterior_only={local_only} actual_approach_start={:?} contiguous_outside={actual_outside:?} contiguous_inside={actual_inside:?} surfaces={:?} exterior_steps={} crossing_steps={} interior_steps={} npc_envelope=4yd endpoint={:?}",
+                approach.first(),
+                portal.surfaces,
+                approach.len() - 1,
+                crossing.len() - 1,
+                interior.len() - 1,
+                interior.last()
+            );
+        }
+        if cancelled() {
+            incomplete = true;
+        }
+        assert!(
+            survey.assets_current(),
+            "pilot MMAP assets changed; no accepted evidence"
+        );
+        println!(
+            "Abbey pilot tiles={:?} local_portals={} sampled={sampled} short_crossings_verified={crossing_verified} full_west_static_candidates={fully_verified} local_exterior_static_candidates={local_verified} incomplete={incomplete} rejection_counts={counts:?}",
+            survey.tile_names,
+            survey.portals.len()
+        );
+        println!(
+            "asset_scope=MMAP enumerated window identities unchanged; local terrain/VMAP floor and body checks used current assets at each sample; not an atomic whole-dataset snapshot"
+        );
+        // A zero-result or partial survey is truthful evidence of this bounded
+        // pilot only. It is not a catalog entry or proof that no door exists.
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ManualAbbeySample {
+        unix_ms: u64,
+        position: WorldPosition,
+    }
+
+    fn read_manual_abbey_samples(path: &std::path::Path) -> Vec<ManualAbbeySample> {
+        use std::io::BufRead;
+        let file = std::fs::File::open(path).unwrap();
+        std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| {
+                let row: serde_json::Value = serde_json::from_str(&line).ok()?;
+                if row["event"] != "position"
+                    || row["source"] != "client_movement"
+                    || row["mover"].as_u64() != Some(3173)
+                    || row["map"].as_u64() != Some(0)
+                {
+                    return None;
+                }
+                Some(ManualAbbeySample {
+                    unix_ms: row["unix_ms"].as_u64()?,
+                    position: WorldPosition {
+                        map: 0,
+                        point: Vec3::new(
+                            row["x"].as_f64()? as f32,
+                            row["y"].as_f64()? as f32,
+                            row["z"].as_f64()? as f32,
+                        ),
+                        orientation: row["orientation"].as_f64()? as f32,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn project_manual_abbey_sample(
+        c: &MovementController,
+        sample: ManualAbbeySample,
+    ) -> Result<WorldPosition, String> {
+        c.validate_grounded_waypoint(sample.position)
+            .map_err(|error| format!("raw_hint_ground_projection:{error:?}"))?;
+        let projected = c
+            .project_grounded_waypoint(sample.position)
+            .map_err(|error| format!("raw_hint_projection:{error:?}"))?;
+        println!(
+            "manual_client_hint unix_ms={} raw={:?} projected={projected:?} (no server traversal proof)",
+            sample.unix_ms, sample.position
+        );
+        Ok(projected)
+    }
+
+    #[test]
+    #[ignore = "requires verified deployed assets and authorized capture2; one bounded local static candidate only"]
+    fn abbey_exact_captured_exterior_contact_to_npc() {
+        use crate::environment::{EnvironmentSource, LocalEnvironment};
+        let (c, tables) = abbey_pilot_assets();
+        let path = std::path::PathBuf::from(std::env::var_os("WOW_ABBEY_CAPTURE2").unwrap());
+        let samples = read_manual_abbey_samples(&path);
+        assert_eq!(samples.len(), 51);
+        let sample = |timestamp| {
+            samples
+                .iter()
+                .find(|s| s.unix_ms == timestamp)
+                .copied()
+                .unwrap()
+        };
+        let npc = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8902.59, -162.606, 82.0223),
+            orientation: 1.9241294,
+        };
+        let started = Instant::now();
+        let cancelled = || started.elapsed() >= Duration::from_secs(90);
+        let nav = c.navigation.as_ref().unwrap();
+        let survey = nav.local_ground_portals(npc, 80., &cancelled).unwrap();
+        let result = (|| -> Result<(), String> {
+            let portal = survey
+                .portals
+                .iter()
+                .find(|portal| {
+                    portal
+                        .surfaces
+                        .iter()
+                        .all(|surface| surface.tile == [12, 13, 0])
+                        && portal
+                            .surfaces
+                            .iter()
+                            .any(|surface| surface.polygon == 1983)
+                        && portal
+                            .surfaces
+                            .iter()
+                            .any(|surface| surface.polygon == 1984)
+                })
+                .ok_or("exact captured portal unavailable")?;
+            let outside_index = usize::from(portal.surfaces[0].polygon != 1983);
+            let inside_index = 1 - outside_index;
+            let classify = |pose| {
+                let evidence = c.local_environment(pose, &tables);
+                evidence
+                    .is_fresh(Instant::now(), pose)
+                    .then_some((evidence.environment, evidence.source))
+            };
+            let surface = |pose: WorldPosition| {
+                nav.route_surfaces(pose.map, &[[pose.point.x, pose.point.y, pose.point.z]])
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .filter(|surface| surface.kind == crate::detour::SurfaceKind::Ground)
+                    .map(|surface| surface.identity)
+            };
+            let start = project_manual_abbey_sample(&c, sample(1798166953645))?;
+            let goal = project_manual_abbey_sample(&c, sample(1798166954147))?;
+            let approach = checked_entrance_pilot_path(
+                &c,
+                start,
+                PilotLeg::range(goal.point, INTERMEDIATE_WAYPOINT_RANGE, 24, 10.)
+                    .environment(&tables, LocalEnvironment::Outdoor),
+                &cancelled,
+            )
+            .map_err(|reason| format!("captured_exterior:{reason}"))?;
+            let outside = *approach.last().unwrap();
+            println!(
+                "actual_exterior_contact={outside:?} class={:?} surface={:?} checked_steps={}",
+                classify(outside),
+                surface(outside),
+                approach.len() - 1
+            );
+            if approach.len() != 6 || outside.point != Vec3::new(-8909.94, -143.62091, 81.95021) {
+                return Err("captured exterior replay differs from prior checked contact".into());
+            }
+            if classify(outside) != Some((LocalEnvironment::Outdoor, EnvironmentSource::WmoGroup)) {
+                return Err("exterior contact lacks fresh positive local classification".into());
+            }
+            let connector = if surface(outside) == Some(portal.surfaces[outside_index]) {
+                vec![outside]
+            } else {
+                checked_entrance_pilot_path(
+                    &c,
+                    outside,
+                    PilotLeg::range(portal.sides[outside_index].point, 0.1, 12, 6.)
+                        .environment(&tables, LocalEnvironment::Outdoor)
+                        .surface(
+                            portal.surfaces[outside_index],
+                            &tables,
+                            LocalEnvironment::Outdoor,
+                        ),
+                    &cancelled,
+                )
+                .map_err(|reason| format!("exterior_connector:{reason}"))?
+            };
+            let actual_outside = *connector.last().unwrap();
+            println!(
+                "actual_portal_exterior={actual_outside:?} class={:?} surface={:?} checked_connector_steps={}",
+                classify(actual_outside),
+                surface(actual_outside),
+                connector.len() - 1
+            );
+            if surface(actual_outside) != Some(portal.surfaces[outside_index])
+                || classify(actual_outside).map(|e| e.0) != Some(LocalEnvironment::Outdoor)
+            {
+                return Err("wrong exterior portal floor or class".into());
+            }
+            let crossing = checked_entrance_pilot_path(
+                &c,
+                actual_outside,
+                PilotLeg::range(portal.sides[inside_index].point, 0.1, 12, 6.).surface(
+                    portal.surfaces[inside_index],
+                    &tables,
+                    LocalEnvironment::Indoor,
+                ),
+                &cancelled,
+            )
+            .map_err(|reason| format!("crossing:{reason}"))?;
+            let actual_inside = *crossing.last().unwrap();
+            println!(
+                "actual_interior_contact={actual_inside:?} class={:?} surface={:?} checked_crossing_steps={}",
+                classify(actual_inside),
+                surface(actual_inside),
+                crossing.len() - 1
+            );
+            if !crosses_exact_ground_portal(&crossing, portal.boundary)
+                || surface(actual_inside) != Some(portal.surfaces[inside_index])
+                || classify(actual_inside)
+                    != Some((LocalEnvironment::Indoor, EnvironmentSource::WmoGroup))
+            {
+                return Err("wrong exact portal crossing or interior contact".into());
+            }
+            let interior = checked_entrance_pilot_path(
+                &c,
+                actual_inside,
+                PilotLeg::range(npc.point, 4., 128, 90.)
+                    .environment(&tables, LocalEnvironment::Indoor),
+                &cancelled,
+            )
+            .map_err(|reason| format!("interior:{reason}"))?;
+            assert_eq!(approach.last(), connector.first());
+            assert_eq!(connector.last(), crossing.first());
+            assert_eq!(crossing.last(), interior.first());
+            println!(
+                "STATIC_LOCAL_CAPTURE_CANDIDATE_VERIFIED npc_envelope=4yd endpoint={:?} steps={} (offline local static only, not long approach or server traversal)",
+                interior.last(),
+                interior.len() - 1
+            );
+            Ok(())
+        })();
+        assert!(
+            survey.assets_current(),
+            "MMAP identities changed, no accepted proof"
+        );
+        println!(
+            "asset_scope=MMAP window identities unchanged; current local VMAP/terrain checks; not atomic whole-dataset snapshot; bounded_candidate_result={result:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires independently verified deployed DBC/MMAP/VMAP and two authorized local manual position captures; offline static replay only"]
+    fn abbey_manual_capture_contiguous_checked_replay_and_automatic_comparison() {
+        use crate::environment::{EnvironmentSource, LocalEnvironment};
+        let (c, tables) = abbey_pilot_assets();
+        let capture1 = std::path::PathBuf::from(std::env::var_os("WOW_ABBEY_CAPTURE1").unwrap());
+        let capture2 = std::path::PathBuf::from(std::env::var_os("WOW_ABBEY_CAPTURE2").unwrap());
+        let first = read_manual_abbey_samples(&capture1);
+        let second = read_manual_abbey_samples(&capture2);
+        assert_eq!(first.len(), 106);
+        assert_eq!(second.len(), 51);
+        let ordered = &second[..24];
+        assert_eq!(ordered[0].unix_ms, 1798166945111);
+        assert_eq!(ordered[23].unix_ms, 1798166956656);
+        assert!(
+            ordered
+                .windows(2)
+                .all(|pair| pair[0].unix_ms <= pair[1].unix_ms)
+        );
+        let npc = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8902.59, -162.606, 82.0223),
+            orientation: 1.9241294,
+        };
+        let classify = |pose| {
+            let evidence = c.local_environment(pose, &tables);
+            evidence
+                .is_fresh(Instant::now(), pose)
+                .then_some((evidence.environment, evidence.source))
+        };
+        let length = |path: &[WorldPosition]| {
+            path.windows(2)
+                .map(|pair| pair[0].point.distance(pair[1].point))
+                .sum::<f32>()
+        };
+        let raw_length = ordered
+            .windows(2)
+            .map(|pair| pair[0].position.point.distance(pair[1].position.point))
+            .sum::<f32>();
+        println!(
+            "manual trace provenance=client_movement only; samples={} raw_polyline_yards={raw_length} raw_chord_yards={} raw_max_gap={}",
+            ordered.len(),
+            ordered[0]
+                .position
+                .point
+                .distance(ordered[23].position.point),
+            ordered
+                .windows(2)
+                .map(|pair| pair[0].position.point.distance(pair[1].position.point))
+                .fold(0.0f32, f32::max)
+        );
+        let started = Instant::now();
+        let cancelled = || started.elapsed() >= Duration::from_secs(90);
+        // Repeated local doorway spans from both separate client captures.
+        // Each proof is independent; it does not fill a failed full replay gap.
+        for (samples, from_ms, to_ms) in [
+            (&first, 1798166786694, 1798166787234),
+            (&second, 1798166953645, 1798166954147),
+        ] {
+            let a = samples
+                .iter()
+                .find(|s| s.unix_ms == from_ms)
+                .copied()
+                .unwrap();
+            let b = samples
+                .iter()
+                .find(|s| s.unix_ms == to_ms)
+                .copied()
+                .unwrap();
+            let replay = project_manual_abbey_sample(&c, a).and_then(|start| {
+                project_manual_abbey_sample(&c, b).and_then(|goal| {
+                    checked_entrance_pilot_path(
+                        &c,
+                        start,
+                        PilotLeg::range(goal.point, INTERMEDIATE_WAYPOINT_RANGE, 24, 10.),
+                        &cancelled,
+                    )
+                })
+            });
+            match replay {
+                Ok(path) => {
+                    let evidence = path
+                        .iter()
+                        .copied()
+                        .map(|pose| (pose, classify(pose)))
+                        .collect::<Vec<_>>();
+                    println!(
+                        "independent_doorway_span {from_ms}->{to_ms} checked_path={evidence:?}"
+                    );
+                }
+                Err(reason) => {
+                    println!("independent_doorway_span {from_ms}->{to_ms} rejected={reason}")
+                }
+            }
+        }
+        // Exact captured automatic run1798166529006-79089 movement2 seq143
+        // grounded segment, not a fresh guessed route. Static support can be
+        // clear while the existing swept body check rejects the fence.
+        let blocked_from = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8932.833, -171.81973, 80.822014),
+            orientation: -0.5641783,
+        };
+        let blocked_to = Vec3::new(-8933.1045, -172.46478, 80.8263);
+        let negative = c.validate_local_geometry(
+            c.navigation.as_ref().unwrap(),
+            blocked_from,
+            MovementStep {
+                next: blocked_to,
+                ground_heights: None,
+                remaining: blocked_from.point.distance(blocked_to),
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: blocked_to,
+            },
+        );
+        let evidence = c.geometry_snapshot().unwrap();
+        println!("captured_fence_negative result={negative:?} evidence={evidence}");
+        assert_eq!(negative, Err(NavigationError::LocalGeometryBlocked));
+        assert_eq!(evidence["static_blocker"], "Elwynnstonefence.m2.vmo");
+
+        // Both comparison routes start at exactly the same projected client
+        // hint and target the same captured NPC's normal 4yd approach envelope.
+        let Ok(start) = project_manual_abbey_sample(&c, ordered[0]) else {
+            println!("manual replay unavailable: start projection unknown");
+            return;
+        };
+        let mut path = vec![start];
+        let mut failure = None;
+        let mut completed = false;
+        for (index, sample) in ordered.iter().copied().enumerate().skip(1) {
+            if cancelled() {
+                failure = Some("deadline".to_owned());
+                break;
+            }
+            let goal = match project_manual_abbey_sample(&c, sample) {
+                Ok(goal) => goal,
+                Err(reason) => {
+                    failure = Some(format!("sample{index}:{reason}"));
+                    break;
+                }
+            };
+            let actual = *path.last().unwrap();
+            // Existing intermediate tolerance, not an action range or a
+            // teleport. The next leg begins at the actual previous endpoint.
+            match checked_entrance_pilot_path(
+                &c,
+                actual,
+                PilotLeg::range(goal.point, INTERMEDIATE_WAYPOINT_RANGE, 32, 12.),
+                &cancelled,
+            ) {
+                Ok(leg) => {
+                    assert_eq!(leg.first(), path.last());
+                    for pose in leg.into_iter().skip(1) {
+                        path.push(pose);
+                        if pose.point.distance(npc.point) <= 4. {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    if completed {
+                        break;
+                    }
+                }
+                Err(reason) => {
+                    failure = Some(format!("sample{index}:{reason}"));
+                    break;
+                }
+            }
+        }
+        if failure.is_none() && !completed {
+            let actual = *path.last().unwrap();
+            match checked_entrance_pilot_path(
+                &c,
+                actual,
+                PilotLeg::range(npc.point, 4., 32, 12.),
+                &cancelled,
+            ) {
+                Ok(leg) => {
+                    assert_eq!(leg.first(), path.last());
+                    path.extend(leg.into_iter().skip(1));
+                    completed = path.last().unwrap().point.distance(npc.point) <= 4.;
+                }
+                Err(reason) => failure = Some(format!("true_npc_envelope:{reason}")),
+            }
+        }
+        let mut transitions = Vec::new();
+        let mut unknown = 0;
+        let mut last = None;
+        for &pose in &path {
+            if cancelled() {
+                unknown += 1;
+                last = None;
+                continue;
+            }
+            let current = classify(pose);
+            if current.is_none() {
+                unknown += 1;
+            }
+            if let (
+                Some((before, Some((LocalEnvironment::Outdoor, _)))),
+                Some((LocalEnvironment::Indoor, EnvironmentSource::WmoGroup)),
+            ) = (last, current)
+            {
+                transitions.push((before, pose));
+            }
+            last = Some((pose, current));
+        }
+        let ingress = completed
+            && failure.is_none()
+            && unknown == 0
+            && !transitions.is_empty()
+            && classify(start).is_some_and(|e| e.0 == LocalEnvironment::Outdoor)
+            && path
+                .last()
+                .copied()
+                .and_then(classify)
+                .is_some_and(|e| e.0 == LocalEnvironment::Indoor);
+        println!(
+            "manual contiguous checked_steps={} static_path_yards={} reached_true_4yd_envelope={} failure={failure:?} unknown_environment_samples={unknown} checked_outdoor_to_indoor_steps={transitions:?} full_static_ingress_verified={ingress}",
+            path.len() - 1,
+            length(&path),
+            completed
+        );
+        // An independent raw planner control with matching start/goal/range,
+        // not the exact historic runtime auto route with different endpoints.
+        let auto = checked_entrance_pilot_path(
+            &c,
+            start,
+            PilotLeg::range(npc.point, 4., 320, 224.),
+            &cancelled,
+        );
+        match auto {
+            Ok(path) => println!(
+                "automatic_matched_static_control checked_path_yards={} steps={} reached_true_4yd_envelope=true",
+                length(&path),
+                path.len() - 1
+            ),
+            Err(reason) => println!("automatic_matched_static_control failed={reason}"),
+        }
+        // Results are local static proof only, never server traversal or a
+        // generated route hint. No partial/unknown path approves an entrance.
+    }
 
     #[test]
     fn configured_vmaps_root_is_distinct_from_standalone_default() {
@@ -2158,6 +3857,222 @@ mod tests {
     }
 
     #[test]
+    fn local_route_arc_rejects_ambiguous_floor_and_preserves_unrelated_revision_on_correction() {
+        let maps_dir = std::env::temp_dir().join(format!(
+            "wow-controller-arc-correction-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&maps_dir).unwrap();
+        let c = MovementController::new(TerrainSampler::new(&maps_dir).unwrap());
+        let independent = MovementController::new(TerrainSampler::new(&maps_dir).unwrap());
+        let pose = WorldPosition {
+            map: 1,
+            point: Vec3::new(0., 0., 0.),
+            orientation: 0.,
+        };
+        let points = vec![
+            pose.point,
+            Vec3::new(3., 0., 0.),
+            Vec3::new(3., 3., 0.),
+            Vec3::new(6., 3., 0.),
+        ];
+        let goal = points[3];
+        let plan = planned_route(1, goal, points, vec![None; 4]).unwrap();
+        c.install_route(plan.clone(), pose.point);
+        independent.install_route(plan, pose.point);
+        let revision = c.installed_route_revision().unwrap();
+        let progressed = WorldPosition {
+            point: Vec3::new(3., 2.5, 0.),
+            ..pose
+        };
+        c.advance_route_cursor(Vec3::new(3., 0., 0.));
+        c.advance_route_cursor(progressed.point);
+        let forward = c.route_arc_position(progressed, goal, revision).unwrap();
+        assert_eq!(forward.cursor_index, 3);
+        assert!((forward.arc_from_plan_start_three_d_yards - 5.5).abs() < 0.01);
+        let corrected = WorldPosition {
+            point: Vec3::new(2.5, 0., 0.),
+            ..pose
+        };
+        let behind = c.route_arc_position(corrected, goal, revision).unwrap();
+        assert!(behind.segment_index < forward.segment_index);
+        assert_eq!(behind.arc_from_plan_start_three_d_yards, 2.5);
+        let saved = c.route_snapshot();
+        assert_eq!(
+            c.rebase_route_after_correction(corrected, goal, revision + 1, 0.7, 0., true),
+            RouteCorrectionOutcome::NotCurrent
+        );
+        assert_eq!(c.route_snapshot(), saved);
+        // No MMAP/VMAP evidence in this synthetic fixture: never rebase blindly.
+        assert_eq!(
+            c.rebase_route_after_correction(corrected, goal, revision, 0.7, 0., true),
+            RouteCorrectionOutcome::Invalidated
+        );
+        assert!(c.route_snapshot().is_none());
+        assert!(independent.route_snapshot().is_some());
+        let rev = independent.installed_route_revision().unwrap();
+        let distant = WorldPosition {
+            point: Vec3::new(100., 0., 0.),
+            ..pose
+        };
+        assert_eq!(
+            independent.rebase_route_after_correction(distant, goal, rev, 0.7, 0., true),
+            RouteCorrectionOutcome::Invalidated
+        );
+        // Parallel near paths must not choose a convenient distant arc.
+        let parallel = vec![
+            pose.point,
+            Vec3::new(4., 0., 0.),
+            Vec3::new(4., 0.5, 0.),
+            Vec3::new(0., 0.5, 0.),
+        ];
+        let end = *parallel.last().unwrap();
+        let between = WorldPosition {
+            point: Vec3::new(2., 0.25, 0.),
+            ..pose
+        };
+        c.install_route(
+            planned_route(1, end, parallel, vec![None; 4]).unwrap(),
+            between.point,
+        );
+        let rev = c.installed_route_revision().unwrap();
+        assert!(c.route_arc_position(between, end, rev).is_none());
+        assert!(
+            c.route_arc_position(
+                WorldPosition {
+                    point: Vec3::new(2., 0.25, 4.),
+                    ..pose
+                },
+                end,
+                rev
+            )
+            .is_none()
+        );
+        assert!(
+            c.route_arc_position(WorldPosition { map: 2, ..between }, end, rev)
+                .is_none()
+        );
+        std::fs::remove_dir(maps_dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_open_route_rebases_corrected_pose_with_checked_connector() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8908.877, -133.393_98, 80.496_38),
+            orientation: 4.143_132_7,
+        };
+        let goal = Vec3::new(-8947.64, -132.319, 83.7199);
+        let plan = c.plan_route_cancellable(origin, goal, &|| false).unwrap();
+        c.install_route(plan, origin.point);
+        let rev = c.installed_route_revision().unwrap();
+        let mut projected = origin;
+        for _ in 0..4 {
+            let step = c
+                .next_step(projected, goal, 5., LocomotionMode::Ground)
+                .unwrap()
+                .unwrap();
+            projected.point = step.next;
+        }
+        let before = c.route_snapshot().unwrap();
+        let outcome = c.rebase_route_after_correction(origin, goal, rev, 0.7, 5., true);
+        assert_eq!(outcome, RouteCorrectionOutcome::Rebased);
+        let after = c.route_snapshot().unwrap();
+        assert_eq!(after["revision"], rev);
+        assert!(after["index"].as_u64().unwrap() < before["index"].as_u64().unwrap());
+        assert!(
+            c.next_step(origin, goal, 5., LocomotionMode::Ground)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn route_distance_measurements_keep_actual_endpoints_and_cursor_estimate_separate() {
+        let maps_dir = std::env::temp_dir().join(format!(
+            "wow-controller-route-distance-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&maps_dir).unwrap();
+        let controller = MovementController::new(TerrainSampler::new(&maps_dir).unwrap());
+        let pose = WorldPosition {
+            map: 1,
+            point: Vec3::new(-1., 0., 0.),
+            orientation: 0.,
+        };
+        let goal = Vec3::new(7., 0., 4.);
+        let points = vec![
+            Vec3::new(0., 0., 0.),
+            Vec3::new(3., 0., 4.),
+            Vec3::new(6., 0., 4.),
+        ];
+        let plan = planned_route(1, goal, points.clone(), vec![None; 3]).unwrap();
+        let m = plan.measurements(pose).unwrap();
+        assert_eq!(m.actual_endpoint, points[2]);
+        assert_eq!(
+            m.planned_polyline,
+            RouteDistance {
+                planar_yards: 6.,
+                three_d_yards: 8.
+            }
+        );
+        assert_eq!(m.direct_plan_endpoints.planar_yards, 6.);
+        assert!(m.direct_plan_endpoints.three_d_yards < m.planned_polyline.three_d_yards);
+        assert_eq!(m.observed_origin_gap_unvalidated.three_d_yards, 1.);
+        assert_eq!(m.requested_target_gap_unvalidated.three_d_yards, 1.);
+        assert!(
+            plan.measurements(WorldPosition { map: 2, ..pose })
+                .is_none()
+        );
+        assert!(controller.remaining_route_estimate(pose, goal).is_none());
+        controller.install_route(plan, pose.point);
+        controller.advance_route_cursor(points[1]);
+        let current = WorldPosition {
+            point: points[1],
+            ..pose
+        };
+        let snapshot = controller.route_snapshot();
+        let remaining = controller.remaining_route_estimate(current, goal).unwrap();
+        assert_eq!(remaining.cursor_index, 2);
+        assert_eq!(remaining.remaining_path_estimate.three_d_yards, 3.);
+        assert_eq!(remaining.planned_corridor_after_waypoint.three_d_yards, 0.);
+        assert_eq!(remaining.pose_to_waypoint_unvalidated.three_d_yards, 3.);
+        assert_eq!(controller.route_snapshot(), snapshot);
+        assert!(
+            controller
+                .remaining_route_estimate(current, points[2])
+                .is_none(),
+            "near but different requested endpoint is not same measure"
+        );
+        assert!(
+            controller
+                .remaining_route_estimate(WorldPosition { map: 2, ..current }, goal)
+                .is_none()
+        );
+        assert!(
+            controller
+                .remaining_route_estimate(
+                    WorldPosition {
+                        point: Vec3::new(100., 0., 0.),
+                        ..current
+                    },
+                    goal
+                )
+                .is_none()
+        );
+        std::fs::remove_dir(maps_dir).unwrap();
+    }
+
+    #[test]
     fn installed_route_evidence_is_bounded_and_revisions_survive_clear() {
         let maps_dir = std::env::temp_dir().join(format!(
             "wow-controller-route-evidence-{}",
@@ -2209,6 +4124,182 @@ mod tests {
         controller.install_route(plan, origin);
         assert_eq!(controller.route_snapshot().unwrap()["revision"], 2);
         std::fs::remove_dir(maps_dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_distance_moves_10_and_4_compare_raw_and_routine_routes() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        // Persistent TEST2 run1798153364504-61569, seq301/304 move10
+        // and seq46–49 move4. Reproduce same start/goal and .7 straightness.
+        // Both had 7 yd/s nominal run speed; arrival range and 3D mode
+        // are not in their captured records. The far-goal four-step prefix
+        // uses a 5-yard 3D fixture envelope only, not an asserted historical value.
+        for (name, origin, goal) in [
+            (
+                "move10",
+                WorldPosition {
+                    map: 0,
+                    point: Vec3::new(-8949.64, -185.389_62, 79.536_19),
+                    orientation: -1.524_923_4,
+                },
+                Vec3::new(-8903.282, -160.729_55, 82.181_77),
+            ),
+            (
+                "move4",
+                WorldPosition {
+                    map: 0,
+                    point: Vec3::new(-8908.877, -133.393_98, 80.496_38),
+                    orientation: 4.143_132_7,
+                },
+                Vec3::new(-8947.64, -132.319, 83.7199),
+            ),
+        ] {
+            let inspect = |label: &str, result: &Result<PlannedRoute, NavigationError>| match result
+            {
+                Ok(plan) => eprintln!(
+                    "{name} {label}: endpoints_and_lengths={:?} points={} integrity={:?} physical_prefix={:?}",
+                    plan.measurements(origin),
+                    plan.points().len(),
+                    plan.integrity_issue(),
+                    controller.preview_ground_route_prefix(plan, origin, 0.7, 5., true, &|| false)
+                ),
+                Err(error) => eprintln!("{name} {label}: failure={error:?}"),
+            };
+            let direct = controller.plan_route_cancellable(origin, goal, &|| false);
+            inspect("direct target", &direct);
+            let waypoints = routine_route_waypoints(origin.point, goal, 0.7).unwrap();
+            let side = ((origin.point.x.to_bits() ^ goal.y.to_bits()) & 1) as usize;
+            for i in [side, 1 - side] {
+                let plan = controller.plan_route_via_until(origin, waypoints[i], goal, &|| false);
+                eprintln!("{name} routine via {i} waypoint {:?}", waypoints[i]);
+                inspect("routine via", &plan);
+            }
+            let actual =
+                controller.plan_route_cancellable_with_straightness(origin, goal, 0.7, &|| false);
+            inspect("existing policy selected", &actual);
+            assert!(
+                actual.is_ok(),
+                "captured episode had an installed plan; actual asset replay differs: {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MMAP and VMAP assets"]
+    fn recorded_northshire_basin_replays_exact_blocked_ground_step() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.693_908);
+        // TEST2 run 1798147992440-49132 sequence 3142, movement 61,
+        // route revision 88/cursor 2. Reconstruct the *recorded* next
+        // world-space waypoint, not a possibly different freshly planned cursor.
+        let pose = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8929.621, -158.2211, 81.138_14),
+            orientation: 0.889_693_8,
+        };
+        let first = Vec3::new(-8928.993, -157.448_26, 81.495_186);
+        let second = Vec3::new(-8928.679, -157.061_83, 81.493_225);
+        let goal = Vec3::new(-8902.59, -162.606, 82.0223);
+        let endpoint = Vec3::new(-8929.185, -157.683_69, 81.151_73);
+        let nav = c.navigation.as_ref().unwrap();
+        let exact = MovementStep {
+            next: endpoint,
+            ground_heights: None,
+            remaining: goal.distance(endpoint),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: goal,
+        };
+        assert_eq!(
+            c.validate_local_geometry(nav, pose, exact),
+            Err(NavigationError::LocalGeometryBlocked)
+        );
+        let evidence = c.geometry_snapshot().unwrap();
+        eprintln!("exact captured step evidence: {evidence}");
+        assert_eq!(evidence["assessment"], "clear");
+        assert_eq!(evidence["static_clearance"], "blocked");
+        assert_eq!(evidence["static_blocker"], "Waterbasin.m2.vmo");
+        let points = vec![pose.point, first, second];
+        let samples = points.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>();
+        let surfaces = nav.route_surfaces(pose.map, &samples);
+        c.install_route(
+            planned_route(pose.map, goal, points, surfaces).unwrap(),
+            pose.point,
+        );
+        let result = c.next_step_with_3d_arrival(pose, goal, 5., LocomotionMode::Ground, true);
+        eprintln!(
+            "captured cursor result: {result:?}; evidence: {:?}",
+            c.geometry_snapshot()
+        );
+        assert_eq!(result, Err(NavigationError::LocalGeometryBlocked));
+        c.clear_route();
+        let fresh = c.plan_route_cancellable(pose, goal, &|| false).unwrap();
+        eprintln!(
+            "fresh route first points (not captured cursor): {:?}",
+            &fresh.points()[..fresh.points().len().min(5)]
+        );
+        let original_route = c.route_snapshot();
+        let original_geometry = c.geometry_snapshot();
+        let failure = c
+            .preview_ground_route_prefix(&fresh, pose, 0.693_908, 5., true, &|| false)
+            .unwrap_err();
+        assert_eq!(failure.error, NavigationError::LocalGeometryBlocked);
+        assert!(failure.static_obstruction);
+        let context = GroundPreviewContext {
+            stamp: ValidityStamp::default(),
+            character: 1,
+        };
+        c.remember_ground_obstruction(context, pose, &failure);
+        assert!(c.recent_ground_obstruction(context, pose));
+        assert!(!c.recent_ground_obstruction(
+            GroundPreviewContext {
+                character: 2,
+                ..context
+            },
+            pose
+        ));
+        assert!(!c.recent_ground_obstruction(
+            context,
+            WorldPosition {
+                point: Vec3::new(pose.point.x + 1., pose.point.y, pose.point.z),
+                ..pose
+            }
+        ));
+        lock_recover(&c.recent_obstruction)
+            .as_mut()
+            .unwrap()
+            .recorded_at -= Duration::from_secs(31);
+        assert!(!c.recent_ground_obstruction(context, pose));
+        assert_eq!(c.route_snapshot(), original_route);
+        assert_eq!(c.geometry_snapshot(), original_geometry);
+        assert_eq!(
+            c.preview_ground_route_prefix(&fresh, pose, 0.693_908, 5., true, &|| true),
+            Err(NavigationError::RoutePlanningCancelled.into())
+        );
+        c.install_route(fresh, pose.point);
+        let installed = c.route_snapshot();
+        let rolling = c
+            .preview_current_ground_prefix(pose, goal, 0.693_908, 5., true)
+            .unwrap_err();
+        assert!(rolling.static_obstruction);
+        assert_eq!(c.route_snapshot(), installed);
+        assert!(c.geometry_snapshot().is_none());
+        eprintln!(
+            "fresh first step: {:?}",
+            c.next_step_with_3d_arrival(pose, goal, 5., LocomotionMode::Ground, true)
+        );
     }
 
     #[test]

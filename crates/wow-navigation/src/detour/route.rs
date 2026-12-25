@@ -270,6 +270,8 @@ fn route_between_loaded_polygons(
         tracing::info!(
             direct_yards = direct,
             route_yards = length,
+            route_yards_basis = "planar_yards",
+            direct_yards_basis = "planar_yards",
             execution_points = route.len(),
             "using connected near-direct mmap surface route"
         );
@@ -524,6 +526,7 @@ fn route_to_off_mesh_transition_entry(
     tracing::info!(
         off_mesh_user_id = user_id,
         route_yards = route_length,
+        route_yards_basis = "planar_yards",
         entry_x = entry_wow.0,
         entry_y = entry_wow.1,
         entry_z = entry_wow.2,
@@ -875,6 +878,8 @@ pub(super) fn funnel_corridor_surface_route(
         execution_points = route.len(),
         direct_yards = direct,
         route_yards = length,
+        route_yards_basis = "planar_yards",
+        direct_yards_basis = "planar_yards",
         "built funnel-smoothed collision-constrained navigation corridor"
     );
 

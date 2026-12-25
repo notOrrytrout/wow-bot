@@ -210,7 +210,201 @@ impl LocalSurfaceSample {
     }
 }
 
+// Pilot-only geometry witnesses. These are graph edges, never doorway
+// identities or movement authority. Production consumption requires separate
+// verified connector and asset/catalog policy.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct LocalGroundPortal {
+    pub boundary: [wow_domain::Vec3; 2],
+    pub sides: [wow_domain::WorldPosition; 2],
+    pub surfaces: [SurfaceIdentity; 2],
+}
+#[cfg(test)]
+pub(crate) struct LocalPortalSurvey {
+    pub portals: Vec<LocalGroundPortal>,
+    pub tile_names: Vec<String>,
+    pub complete: bool,
+    identities: Vec<(PathBuf, AssetIdentity)>,
+}
+#[cfg(test)]
+impl LocalPortalSurvey {
+    pub fn assets_current(&self) -> bool {
+        self.identities
+            .iter()
+            .all(|(path, identity)| asset_identity(path) == Some(*identity))
+    }
+}
+
+#[cfg(test)]
 impl NavigationData {
+    /// Enumerate reciprocal ground graph edges inside a bounded pilot window.
+    /// Each sample is projected onto its *own adjacent polygon*, not a global
+    /// nearest floor. Completeness covers the clipped loaded graph only.
+    pub(crate) fn local_ground_portals(
+        &self,
+        center: wow_domain::WorldPosition,
+        radius: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<LocalPortalSurvey> {
+        use wow_domain::{Vec3, WorldPosition};
+        if !radius.is_finite() || !(0.1..=80.).contains(&radius) {
+            bail!("pilot entrance region radius is invalid");
+        }
+        let point = center.point;
+        let first = wow_grid(point.x - radius, point.y - radius)?;
+        let last = wow_grid(point.x + radius, point.y + radius)?;
+        let (min_x, max_x) = (first.0.min(last.0), first.0.max(last.0));
+        let (min_y, max_y) = (first.1.min(last.1), first.1.max(last.1));
+        let expected = (max_x - min_x + 1) * (max_y - min_y + 1);
+        if expected > 4 {
+            bail!("pilot entrance region crosses too many tiles");
+        }
+        let params_path = self.mmaps_dir.join(format!("{:03}.mmap", center.map));
+        let params_identity = asset_identity(&params_path).context("missing pilot map identity")?;
+        let params = self.map_params(center.map)?;
+        let LoadedTiles {
+            tiles,
+            names,
+            identities,
+            ..
+        } = self.load_tile_window(center.map, min_x..=max_x, min_y..=max_y, &params, cancelled)?;
+        if tiles.is_empty() {
+            bail!("pilot entrance region has no movement-map data");
+        }
+        let mut complete = tiles.len() == expected as usize;
+        let graph = build_graph(&tiles, false, cancelled)?;
+        let mut polygons = graph.edges().keys().copied().collect::<Vec<_>>();
+        polygons.sort_by_key(|polygon| (polygon.tile, polygon.polygon));
+        let mut portals = Vec::new();
+        let center_detour = DetourPoint::from_wow(point.x, point.y, point.z)?;
+        'survey: for from in polygons {
+            if cancelled() {
+                complete = false;
+                break;
+            }
+            let mut edges = graph.edges()[&from].clone();
+            edges.sort_by_key(|edge| (edge.to.tile, edge.to.polygon));
+            for edge in edges {
+                if (from.tile, from.polygon) >= (edge.to.tile, edge.to.polygon) {
+                    continue;
+                }
+                let a = edge.portal[0];
+                let b = edge.portal[1];
+                let midpoint = DetourPoint {
+                    x: (a.x + b.x) * 0.5,
+                    y: (a.y + b.y) * 0.5,
+                    z: (a.z + b.z) * 0.5,
+                };
+                if (midpoint.x - center_detour.x).abs() > radius
+                    || (midpoint.z - center_detour.z).abs() > radius
+                    || (a.x - b.x).hypot(a.z - b.z) < 0.1
+                {
+                    continue;
+                }
+                if !graph.edges().get(&edge.to).is_some_and(|back| {
+                    back.iter().any(|candidate| {
+                        candidate.to == from && same_portal(candidate.portal, edge.portal)
+                    })
+                }) {
+                    continue;
+                }
+                let side = |poly: PolygonRef| -> Option<(WorldPosition, SurfaceIdentity)> {
+                    let tile = tiles.get(poly.tile)?;
+                    let polygon = tile.polygons.get(poly.polygon)?;
+                    if !polygon.walkable(false)
+                        || SurfaceKind::from_flags(polygon.flags) != SurfaceKind::Ground
+                    {
+                        return None;
+                    }
+                    let center_point = tile.polygon_center(poly.polygon).ok()?;
+                    let dx = center_point.x - midpoint.x;
+                    let dz = center_point.z - midpoint.z;
+                    let len = dx.hypot(dz);
+                    if len < 0.1 {
+                        return None;
+                    }
+                    let fraction = (0.8 / len).min(0.8);
+                    let projected = tile.closest_point_on_polygon(
+                        poly.polygon,
+                        DetourPoint {
+                            x: midpoint.x + dx * fraction,
+                            y: midpoint.y + (center_point.y - midpoint.y) * fraction,
+                            z: midpoint.z + dz * fraction,
+                        },
+                    )?;
+                    let (x, y, z) = projected.to_wow();
+                    if (x - point.x).abs() > radius || (y - point.y).abs() > radius {
+                        return None;
+                    }
+                    Some((
+                        WorldPosition {
+                            map: center.map,
+                            point: Vec3::new(x, y, z),
+                            orientation: 0.,
+                        },
+                        SurfaceIdentity {
+                            map_id: center.map,
+                            tile: [tile.header.x, tile.header.y, tile.header.layer],
+                            polygon: poly.polygon,
+                        },
+                    ))
+                };
+                let Some((first, second)) = side(from).zip(side(edge.to)) else {
+                    continue;
+                };
+                if first.0.point.distance(second.0.point) < 0.1 {
+                    continue;
+                }
+                let world = |p: DetourPoint| {
+                    let (x, y, z) = p.to_wow();
+                    Vec3::new(x, y, z)
+                };
+                portals.push(LocalGroundPortal {
+                    boundary: [world(a), world(b)],
+                    sides: [first.0, second.0],
+                    surfaces: [first.1, second.1],
+                });
+                if portals.len() >= 4096 {
+                    complete = false;
+                    break 'survey;
+                }
+            }
+        }
+        portals.sort_by(|a, b| {
+            let distance = |p: &LocalGroundPortal| {
+                let a = p.boundary[0];
+                let b = p.boundary[1];
+                Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5)
+                    .distance(center.point)
+            };
+            distance(a)
+                .total_cmp(&distance(b))
+                .then_with(|| a.surfaces.cmp(&b.surfaces))
+        });
+        let mut identities = identities
+            .into_iter()
+            .map(|(name, len, modified)| (self.mmaps_dir.join(name), (len, modified)))
+            .collect::<Vec<_>>();
+        identities.push((params_path, params_identity));
+        let survey = LocalPortalSurvey {
+            portals,
+            tile_names: names,
+            complete,
+            identities,
+        };
+        if !survey.assets_current() {
+            bail!("pilot movement-map assets changed during enumeration");
+        }
+        Ok(survey)
+    }
+}
+
+impl NavigationData {
+    pub(crate) fn mmaps_dir(&self) -> &Path {
+        &self.mmaps_dir
+    }
+
     /// Agent shape and grade must come from the same checked MMAP assets
     /// that supply the ground probes. At a seam use the conservative limits
     /// across every sampled tile.
