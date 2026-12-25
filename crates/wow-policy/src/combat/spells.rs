@@ -28,6 +28,7 @@ pub struct SpellMetadata {
     pub school_mask: u32,
     pub attack_spell: bool,
     pub damage_over_time: bool,
+    pub direct_damage: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

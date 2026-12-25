@@ -106,7 +106,9 @@ fn catalog_ranges_and_priorities_share_rank_family_and_input_validation() {
     assert_eq!(catalog["spells"][0]["power_type"], json!(-1));
     assert_eq!(catalog["spells"][0]["attack_spell"], true);
     assert_eq!(catalog["spells"][0]["damage_over_time"], false);
+    assert_eq!(catalog["spells"][0]["direct_damage"], true);
     assert_eq!(catalog["spells"][1]["damage_over_time"], true);
+    assert_eq!(catalog["spells"][1]["direct_damage"], false);
     assert_eq!(catalog["spells"][0]["classes"], json!([1]));
     assert_eq!(catalog["spells"][0]["range"]["hostile_max"], 20.0);
     assert_eq!(catalog["stealth_required_spells"], json!([7, 8]));

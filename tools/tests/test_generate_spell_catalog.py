@@ -26,7 +26,7 @@ class AttackSpellClassificationTests(unittest.TestCase):
     def test_direct_damage_is_offensive(self):
         row = self.row_with_effects([(1, 0), (0, 0), (0, 0)])
 
-        self.assertEqual(GENERATOR.attack_spell_flags(row), (True, False))
+        self.assertEqual(GENERATOR.attack_spell_flags(row), (True, False, True))
 
     def test_periodic_damage_and_leech_are_offensive_damage_over_time(self):
         for aura in (GENERATOR.SPELL_AURA_PERIODIC_DAMAGE, GENERATOR.SPELL_AURA_PERIODIC_LEECH):
@@ -35,19 +35,23 @@ class AttackSpellClassificationTests(unittest.TestCase):
                     [(GENERATOR.SPELL_EFFECT_APPLY_AURA, aura), (0, 0), (0, 0)]
                 )
 
-                self.assertEqual(GENERATOR.attack_spell_flags(row), (True, True))
+                self.assertEqual(GENERATOR.attack_spell_flags(row), (True, True, False))
+
+    def test_direct_and_periodic_spell_preserves_both_effect_types(self):
+        row = self.row_with_effects([(2, 0), (GENERATOR.SPELL_EFFECT_APPLY_AURA, GENERATOR.SPELL_AURA_PERIODIC_DAMAGE)])
+        self.assertEqual(GENERATOR.attack_spell_flags(row), (True, True, True))
 
     def test_non_damage_aura_is_not_offensive(self):
         row = self.row_with_effects([(GENERATOR.SPELL_EFFECT_APPLY_AURA, 4), (0, 0), (0, 0)])
 
-        self.assertEqual(GENERATOR.attack_spell_flags(row), (False, False))
+        self.assertEqual(GENERATOR.attack_spell_flags(row), (False, False, False))
 
     def test_pet_lifecycle_effect_cannot_become_offensive(self):
         row = self.row_with_effects(
             [(1, 0), (min(GENERATOR.PET_LIFECYCLE_EFFECTS), 0), (0, 0)]
         )
 
-        self.assertEqual(GENERATOR.attack_spell_flags(row), (False, False))
+        self.assertEqual(GENERATOR.attack_spell_flags(row), (False, False, False))
 
 
 class CatalogueBuildTests(unittest.TestCase):

@@ -107,22 +107,21 @@ def signed_value(bits: int) -> int:
     return struct.unpack("<i", struct.pack("<I", bits))[0]
 
 
-def attack_spell_flags(row: tuple[int, ...]) -> tuple[bool, bool]:
+def attack_spell_flags(row: tuple[int, ...]) -> tuple[bool, bool, bool]:
     """Match the old bot's DBC rule for offensive and damage-over-time spells."""
-    attack = False
+    direct = False
     dot = False
     for effect in range(3):
         effect_kind = row[FIELDS["effect_start"] + effect]
         if effect_kind in PET_LIFECYCLE_EFFECTS:
-            return False, False
+            return False, False, False
         if effect_kind in DIRECT_DAMAGE_EFFECTS:
-            attack = True
+            direct = True
         if effect_kind == SPELL_EFFECT_APPLY_AURA:
             aura = row[FIELDS["effect_aura_start"] + effect]
             if aura in (SPELL_AURA_PERIODIC_DAMAGE, SPELL_AURA_PERIODIC_LEECH):
-                attack = True
                 dot = True
-    return attack, dot
+    return direct or dot, dot, direct
 
 
 def generate(dbc_dir: Path) -> dict:
@@ -226,7 +225,7 @@ def generate(dbc_dir: Path) -> dict:
         if value("attributes") & ONLY_STEALTHED_ATTRIBUTE:
             stealth_required_spells.append(spell_id)
         rank = dbc_string(spell_strings, value("rank_offset"))
-        attack_spell, damage_over_time = attack_spell_flags(row)
+        attack_spell, damage_over_time, direct_damage = attack_spell_flags(row)
         range_row = ranges.get(value("range_index"))
         cast_row = cast_times.get(value("cast_time_index"))
         duration_row = durations.get(value("duration_index"))
@@ -311,6 +310,7 @@ def generate(dbc_dir: Path) -> dict:
             "school_mask": value("school_mask"),
             "attack_spell": attack_spell,
             "damage_over_time": damage_over_time,
+            "direct_damage": direct_damage,
         })
 
     stealth_aura_spells = sorted(

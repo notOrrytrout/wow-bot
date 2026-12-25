@@ -31,17 +31,17 @@ fn index(name: &str, file: &WdbcFile, width: usize) -> Result<BTreeMap<u32, Vec<
     Ok(rows)
 }
 
-fn attack_flags(row: &[u32]) -> (bool, bool) {
+fn attack_flags(row: &[u32]) -> (bool, bool, bool) {
     let (mut direct, mut periodic) = (false, false);
     for effect in 0..3 {
         let kind = row[71 + effect];
         if matches!(kind, 55 | 56 | 57 | 101 | 102 | 109) {
-            return (false, false);
+            return (false, false, false);
         }
         direct |= matches!(kind, 1 | 2 | 7 | 8 | 9 | 17 | 31 | 58 | 62);
         periodic |= kind == 6 && matches!(row[95 + effect], 3 | 53);
     }
-    (direct || periodic, periodic)
+    (direct || periodic, periodic, direct)
 }
 
 fn lookup<'a>(
@@ -201,7 +201,7 @@ pub(super) fn generate(dir: &Path) -> Result<Value> {
         if row[4] & ONLY_STEALTHED != 0 {
             stealth_required.push(id);
         }
-        let (direct, periodic) = attack_flags(row);
+        let (offensive, periodic, direct) = attack_flags(row);
         let range = lookup(&ranges, row[46], id, "range")?;
         let cast = lookup(&cast_times, row[28], id, "cast time")?;
         let duration = lookup(&durations, row[40], id, "duration")?;
@@ -253,7 +253,7 @@ pub(super) fn generate(dir: &Path) -> Result<Value> {
             "equipment": {"class": row[68] as i32, "subclass_mask": row[69] as i32, "inventory_mask": row[70] as i32},
             "requirements": requirements, "spell_family": row[208], "family_flags": &row[209..212],
             "requires_combo_points": row[5] & 0x00500000 != 0,
-            "cost_spell_modifiers": modifiers, "school_mask": row[225], "attack_spell": direct, "damage_over_time": periodic,
+            "cost_spell_modifiers": modifiers, "school_mask": row[225], "attack_spell": offensive, "damage_over_time": periodic, "direct_damage": direct,
         }));
     }
     ensure!(
