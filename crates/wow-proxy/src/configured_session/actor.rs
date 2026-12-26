@@ -859,8 +859,12 @@ impl ConfiguredSessionActor {
                     && self.state.upstream_connected
                     && !self.manual_airborne_blocks(now)
                 {
-                    let _movement_guard = self.lock_movement_gate().await;
-                    let ticket = self.state.ownership.begin(ControlMode::Bot);
+                    let ticket = {
+                        let _movement_guard = self.lock_movement_gate().await;
+                        let ticket = self.state.ownership.begin(ControlMode::Bot);
+                        self.publish_local_ownership();
+                        ticket
+                    };
                     match self.finish_bot_handoff(ticket, now).await {
                         Ok(true) => {
                             let owner = self.state.ownership.snapshot();
@@ -1063,6 +1067,9 @@ impl ConfiguredSessionActor {
     }
 
     fn manual_airborne_blocks(&mut self, now: Instant) -> bool {
+        const MANUAL_AIRBORNE_DIAGNOSE_AFTER: std::time::Duration =
+            std::time::Duration::from_secs(10);
+        const MANUAL_AIRBORNE_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
         let owner = self.state.ownership.snapshot();
         for hold in [
             &mut self.state.manual_airborne,
@@ -1075,12 +1082,15 @@ impl ConfiguredSessionActor {
             }) {
                 *hold = None;
             }
-            if let Some(hold) = hold.as_mut()
-                && !hold.diagnosed
-                && now.saturating_duration_since(hold.started) >= std::time::Duration::from_secs(10)
-            {
-                hold.diagnosed = true;
-                tracing::warn!(lane=?self.state.lane, mover=?hold.sample.mover, map=hold.sample.map, world=hold.sample.world, "manual airborne handoff remains blocked; awaiting actual landing or current write outcome");
+            if let Some(current) = hold.as_mut() {
+                let elapsed = now.saturating_duration_since(current.started);
+                if elapsed >= MANUAL_AIRBORNE_MAX_HOLD {
+                    tracing::warn!(lane=?self.state.lane, mover=?current.sample.mover, map=current.sample.map, world=current.sample.world, elapsed_ms=elapsed.as_millis() as u64, "manual airborne hold expired without landing; clearing stale hold so bot handoff can resume");
+                    *hold = None;
+                } else if !current.diagnosed && elapsed >= MANUAL_AIRBORNE_DIAGNOSE_AFTER {
+                    current.diagnosed = true;
+                    tracing::warn!(lane=?self.state.lane, mover=?current.sample.mover, map=current.sample.map, world=current.sample.world, "manual airborne handoff remains blocked; awaiting actual landing or current write outcome");
+                }
             }
         }
         self.state.manual_airborne.is_some() || self.state.manual_airborne_intent.is_some()
@@ -1247,19 +1257,27 @@ impl ConfiguredSessionActor {
     async fn enable_bot_control(&mut self, explicit: bool) -> bool {
         if !self.worker_ready()
             || (!explicit && self.state.player.operator_manual_off)
-            || self.manual_airborne_blocks(Instant::now())
+            || (!explicit && self.manual_airborne_blocks(Instant::now()))
         {
             return false;
         }
-        let _movement_guard = self.lock_movement_gate().await;
-        if !self.worker_ready() {
-            return false;
-        }
         if explicit {
-            self.state.player.bot_on();
+            self.clear_manual_airborne();
         }
-        let ticket = self.state.ownership.begin(ControlMode::Bot);
-        self.publish_ownership().await;
+        let (ticket, wire_before) = {
+            let _movement_guard = self.lock_movement_gate().await;
+            if !self.worker_ready() {
+                return false;
+            }
+            if explicit {
+                self.state.player.bot_on();
+            }
+            let ticket = self.state.ownership.begin(ControlMode::Bot);
+            let wire = self.publish_local_ownership();
+            (ticket, wire)
+        };
+        self.send_worker(ProxyToWorker::OwnershipChanged(wire_before))
+            .await;
         let committed = match self.finish_bot_handoff(ticket, Instant::now()).await {
             Ok(committed) => committed,
             Err(error) => {
@@ -1274,8 +1292,8 @@ impl ConfiguredSessionActor {
     }
 
     /// Finish either an explicit enable or idle resume only after the existing
-    /// supervisor pause-clear delivery succeeds. The caller holds the movement
-    /// gate until the resulting ownership is published.
+    /// supervisor pause-clear delivery succeeds. Never hold the movement gate
+    /// across supervisor channel I/O so manual movement writes are not stalled.
     async fn finish_bot_handoff(
         &mut self,
         ticket: crate::ownership::TransitionTicket,
@@ -1290,7 +1308,8 @@ impl ConfiguredSessionActor {
         } else {
             Err("upstream unavailable".into())
         };
-        match result {
+        let _movement_guard = self.lock_movement_gate().await;
+        let outcome = match result {
             Ok(()) if self.worker_ready() => {
                 let committed = self.state.ownership.commit(ticket);
                 if committed {
@@ -1310,25 +1329,32 @@ impl ConfiguredSessionActor {
                 }
                 Err(error)
             }
-        }
+        };
+        self.publish_local_ownership();
+        outcome
     }
 
     async fn attach_player(&mut self, connection: u64) -> bool {
-        let _movement_guard = self.lock_movement_gate().await;
         self.state.player.attach(connection);
         if !self.state.player.is_current(connection) {
             self.state.player.detach(connection);
             return false;
         }
         let paused = self.update_player_pause(true).await.is_ok();
-        let mut movement_stopped = false;
-        if paused {
+        let (wire, movement_stopped) = if paused {
+            let _movement_guard = self.lock_movement_gate().await;
             self.state.player.enter_attended_manual();
             self.state.ownership.player_attached_manual_off();
-            self.publish_ownership().await;
-            movement_stopped = self.send_movement_stop();
+            let wire = self.publish_local_ownership();
+            let stopped = self.send_movement_stop();
+            (Some(wire), stopped)
         } else {
             self.state.player.detach(connection);
+            (None, false)
+        };
+        if let Some(wire) = wire {
+            self.send_worker(ProxyToWorker::OwnershipChanged(wire))
+                .await;
         }
         self.diagnostics.record(
             DiagnosticStream::ProxySession,
@@ -2414,6 +2440,16 @@ mod tests {
             ))
             .await;
         assert!(actor.state.ownership.snapshot().bot_allowed());
+    }
+
+    #[tokio::test]
+    async fn manual_airborne_hold_expires_after_bounded_timeout() {
+        let (mut actor, _worker_rx, _supervisor_rx, at, _position) =
+            airborne_manual_actor_fixture("accepted").await;
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(11)));
+        assert!(!actor.manual_airborne_blocks(at + std::time::Duration::from_secs(21)));
+        assert!(actor.state.manual_airborne.is_none());
+        assert!(actor.state.manual_airborne_intent.is_none());
     }
 
     #[tokio::test]
@@ -4444,5 +4480,171 @@ mod tests {
             .await;
         assert!(!result.await.unwrap());
         assert_eq!(actor.state.ownership.snapshot(), initial_owner);
+    }
+
+    #[tokio::test]
+    async fn manual_takeover_preempts_short_and_long_routes_and_stale_stops() {
+        for destination in [Vec3::new(5.0, 0.0, 0.0), Vec3::new(500.0, 0.0, 0.0)] {
+            let (_, rx) = mpsc::channel(8);
+            let (worker_tx, _worker_rx) = mpsc::channel(8);
+            let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
+            let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+            let mut state =
+                ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration::ZERO));
+            state.world_authoritative = true;
+            state.upstream_connected = true;
+            state.observed_character = Some(wow_domain::EntityId(7));
+            state.observed_player_map = Some(0);
+            state.player.bot_on();
+            state.ownership.player_attached_bot_on();
+            let initial_owner = state.ownership.snapshot();
+            let (ownership_state, ownership_rx) = tokio::sync::watch::channel(initial_owner);
+            let manual_input_revision = ManualInputRevision::default();
+            let mut actor = ConfiguredSessionActor {
+                worker_lifecycle: test_worker_lifecycle(state.worker),
+                state,
+                rx,
+                worker_tx: Some(worker_tx),
+                upstream_tx,
+                supervisor_tx,
+                diagnostics: test_diagnostics(),
+                assistance_armed: tokio::sync::watch::channel(true).0,
+                ownership_state,
+                movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                manual_input_revision: manual_input_revision.clone(),
+                writer_sessions: test_writer_sessions(),
+                admission_receipts: ReceiptAdmissionLedger::default(),
+                world_generation: 1,
+                movement_sequence: 0,
+                last_worker_movement_sequence: None,
+            };
+
+            // Bot queues a MoveTo and a StopMovement while running.
+            actor
+                .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
+                    movement: MovementId(1),
+                    epoch: initial_owner.movement_epoch,
+                    destination,
+                }))
+                .await;
+            let queued_move = upstream_rx.recv().await.expect("queued bot move");
+            actor
+                .handle_fixture(SessionMessage::Worker(WorkerToProxy::StopMovement {
+                    movement: MovementId(2),
+                    epoch: initial_owner.movement_epoch,
+                }))
+                .await;
+            let queued_stop = upstream_rx.recv().await.expect("queued bot stop");
+            assert!(queued_move.is_current(*ownership_rx.borrow(), actor.world_generation));
+            assert!(queued_stop.is_current(*ownership_rx.borrow(), actor.world_generation));
+
+            // Manual takeover commits immediately and fences both queued bot commands.
+            let t0 = Instant::now();
+            let (committed, ack) = tokio::sync::oneshot::channel();
+            actor
+                .handle_fixture(SessionMessage::PlayerMovement {
+                    at: t0,
+                    airborne: None,
+                    committed,
+                })
+                .await;
+            ack.await.expect("manual takeover must commit");
+            let manual_owner = *ownership_rx.borrow();
+            assert!(manual_owner.permits(ClientKind::Player));
+            assert!(!manual_owner.permits(ClientKind::Bot));
+            assert!(!queued_move.is_current(manual_owner, actor.world_generation));
+            assert!(!queued_stop.is_current(manual_owner, actor.world_generation));
+
+            // A stale ProxyHandoffStop from the first manual frame is invalidated
+            // by a subsequent manual movement input (manual continuation).
+            let handoff_stop = GameplayDispatch::proxy_handoff_stop(
+                manual_input_revision.stamp(manual_owner),
+                actor.world_generation,
+                wow_domain::EntityId(7),
+                0,
+            )
+            .expect("handoff stop");
+            assert!(handoff_stop.is_current(
+                manual_input_revision.stamp(manual_owner),
+                actor.world_generation
+            ));
+            let (committed2, ack2) = tokio::sync::oneshot::channel();
+            actor
+                .handle_fixture(SessionMessage::PlayerMovement {
+                    at: t0 + std::time::Duration::from_millis(200),
+                    airborne: None,
+                    committed: committed2,
+                })
+                .await;
+            ack2.await.expect("manual continuation must commit");
+            let continued_owner = *ownership_rx.borrow();
+            assert!(continued_owner.permits(ClientKind::Player));
+            assert!(!continued_owner.permits(ClientKind::Bot));
+            assert_eq!(continued_owner.generation, manual_owner.generation);
+            assert_eq!(continued_owner.movement_epoch, manual_owner.movement_epoch);
+            assert!(!handoff_stop.is_current(
+                manual_input_revision.stamp(continued_owner),
+                actor.world_generation
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_bot_handoff_does_not_hold_movement_gate_across_supervisor_io() {
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, _worker_rx) = mpsc::channel(8);
+        let (upstream_tx, _upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, mut supervisor_rx) = mpsc::channel(1);
+        // Fill supervisor_tx so update_player_pause(false) suspends on channel I/O.
+        supervisor_tx
+            .send(SupervisorCommand::UpdatePause {
+                lane: LaneId(1),
+                set: PauseReasons::empty(),
+                clear: PauseReasons::empty(),
+            })
+            .await
+            .unwrap();
+        let mut state =
+            ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration::ZERO));
+        state.upstream_connected = true;
+        state.world_authoritative = true;
+        state.player.bot_on();
+        state.ownership.player_movement_takeover();
+        let owner = state.ownership.snapshot();
+        let (ownership_state, _ownership_rx) = tokio::sync::watch::channel(owner);
+        let movement_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed: tokio::sync::watch::channel(true).0,
+            ownership_state,
+            movement_gate: movement_gate.clone(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
+            world_generation: 1,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let ticket = actor.state.ownership.begin(ControlMode::Bot);
+        let handoff = tokio::spawn(async move {
+            let result = actor.finish_bot_handoff(ticket, Instant::now()).await;
+            (result, actor)
+        });
+        tokio::task::yield_now().await;
+        // Player movement writer must still be able to acquire movement_gate immediately.
+        let guard = movement_gate
+            .try_lock()
+            .expect("movement_gate must not be held while awaiting supervisor pause-clear");
+        drop(guard);
+        let _ = supervisor_rx.recv().await;
+        let (result, actor) = handoff.await.unwrap();
+        assert!(result.unwrap());
+        assert!(actor.state.ownership.snapshot().permits(ClientKind::Bot));
     }
 }

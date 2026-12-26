@@ -39,7 +39,7 @@ pub struct RankedSpell {
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub const REPAIR_DURABILITY_THRESHOLD_PERCENT: u8 = 25;
-pub const QUEST_OFFER_PRIORITY_RADIUS_YARDS: f32 = 40.0;
+pub const QUEST_OFFER_PRIORITY_RADIUS_YARDS: f32 = 60.0;
 const ETERNAL_WATER_GLYPH_SPELL: u32 = 70_937;
 const MAGE_WATER_ELEMENTAL_SPELL: u32 = 31_687;
 const PLAYER_RECOVERY_HEALTH_TRIGGER_PERCENT: u32 = 55;
@@ -633,7 +633,7 @@ fn class_training(
         .iter()
         .filter(|offer| {
             class_training_offer_is_eligible(snapshot, offer, player_level)
-                && class_training_required_budget(offer) <= money
+                && class_training_required_budget(offer, player_level) <= money
                 && !retry_after
                     .get(&(offer.spell, trainer))
                     .is_some_and(|deadline| *deadline > now)
@@ -679,11 +679,25 @@ fn class_training_authoritative_money(snapshot: &Snapshot) -> Option<u64> {
         .then_some(state.inventory.money)
 }
 
-fn class_training_required_budget(offer: &wow_state::trainer::TrainerSpellOffer) -> u64 {
-    u64::from(offer.cost_copper) + wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER
+/// Maximum character level exempt from the class-training cash reserve.
+pub const CLASS_TRAINING_NO_RESERVE_MAX_LEVEL: u32 = 9;
+
+/// Required copper budget to buy a class-trainer offer:
+/// - Levels 1–9: actual trainer price only (no minimum money reserve).
+/// - Level 10+: trainer price plus `MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER`.
+pub fn class_training_required_budget(
+    offer: &wow_state::trainer::TrainerSpellOffer,
+    player_level: u32,
+) -> u64 {
+    let cost = u64::from(offer.cost_copper);
+    if (1..=CLASS_TRAINING_NO_RESERVE_MAX_LEVEL).contains(&player_level) {
+        cost
+    } else {
+        cost.saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
+    }
 }
 
-/// Cheapest currently learnable class spell, including the existing cash reserve.
+/// Cheapest currently learnable class spell, using the level-appropriate reserve rule.
 pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
     if snapshot.state.trainer.trainer_type != Some(0) {
         return None;
@@ -695,7 +709,7 @@ pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
         .offers
         .iter()
         .filter(|offer| class_training_offer_is_eligible(snapshot, offer, player_level))
-        .map(class_training_required_budget)
+        .map(|offer| class_training_required_budget(offer, player_level))
         .min()
 }
 
@@ -808,7 +822,7 @@ pub fn class_training_report(
             let affordable_with_reserve = (status == ClassTrainingOfferStatus::Eligible)
                 .then_some(report.money_copper)
                 .flatten()
-                .map(|money| money >= class_training_required_budget(offer));
+                .map(|money| money >= class_training_required_budget(offer, level));
             ClassTrainingOfferReport {
                 spell: offer.spell,
                 status,
@@ -4567,6 +4581,192 @@ mod tests {
             decide(&state, &BTreeMap::new()),
             MaintenanceDecision::Satisfied
         );
+    }
+
+    #[test]
+    fn class_training_reserve_exempts_levels_1_to_9_and_enforces_at_level_10() {
+        let trainer = EntityId(17379390977860436595);
+        let player = EntityId(3178);
+        let position = wow_domain::WorldPosition {
+            map: 0,
+            point: wow_domain::Vec3::new(0.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(8);
+        state.inventory.money_authoritative = true;
+        state.position.player = Some(position);
+        state.auras.by_entity.entry(player).or_default();
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                level: Some(3),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                npc_flags: Some(0x30),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+        let decide = |state: &AuthoritativeState| {
+            decide_next_with_nearby_services(
+                &Snapshot::from_state(state),
+                &BTreeMap::new(),
+                now,
+                false,
+                None,
+                Some(trainer),
+                true,
+            )
+        };
+        let offer = wow_state::trainer::TrainerSpellOffer {
+            spell: 1459,
+            usable: 0,
+            cost_copper: 9,
+            required_level: 1,
+            required_skill_line: 0,
+            required_skill_rank: 0,
+        };
+        state.trainer = wow_state::trainer::TrainerState {
+            trainer: Some(trainer),
+            trainer_type: Some(0),
+            offers: vec![offer.clone()],
+        };
+
+        // Level 3 Mage with 108c buying a 9c spell (no reserve below level 10).
+        state.inventory.money = 108;
+        assert_eq!(class_training_required_budget(&offer, 3), 9);
+        assert_eq!(
+            class_training_minimum_budget(&Snapshot::from_state(&state)),
+            Some(9)
+        );
+        assert!(class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            class_training_report(&Snapshot::from_state(&state), Some(trainer))
+                .offers
+                .unwrap()[0]
+                .affordable_with_reserve,
+            Some(true)
+        );
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 1459,
+            }
+        );
+
+        // Insufficient funds at level 3 (8c < 9c).
+        state.inventory.money = 8;
+        assert!(!class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            class_training_report(&Snapshot::from_state(&state), Some(trainer))
+                .offers
+                .unwrap()[0]
+                .affordable_with_reserve,
+            Some(false)
+        );
+        assert_eq!(decide(&state), MaintenanceDecision::Satisfied);
+
+        // Level 9 exact boundary (no reserve).
+        state.entities.0.get_mut(&player).unwrap().level = Some(9);
+        let offer_50 = wow_state::trainer::TrainerSpellOffer {
+            spell: 2000,
+            usable: 0,
+            cost_copper: 50,
+            required_level: 8,
+            required_skill_line: 0,
+            required_skill_rank: 0,
+        };
+        state.trainer.offers = vec![offer_50.clone()];
+        assert_eq!(class_training_required_budget(&offer_50, 9), 50);
+        state.inventory.money = 49;
+        assert!(!class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(decide(&state), MaintenanceDecision::Satisfied);
+        state.inventory.money = 50;
+        assert!(class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            class_training_report(&Snapshot::from_state(&state), Some(trainer))
+                .offers
+                .unwrap()[0]
+                .affordable_with_reserve,
+            Some(true)
+        );
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 2000,
+            }
+        );
+
+        // Level 10 exact boundary (1,000c reserve applies).
+        state.entities.0.get_mut(&player).unwrap().level = Some(10);
+        let reserve = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        assert_eq!(class_training_required_budget(&offer_50, 10), reserve + 50);
+        state.inventory.money = reserve + 49;
+        assert_eq!(
+            class_training_minimum_budget(&Snapshot::from_state(&state)),
+            Some(reserve + 50)
+        );
+        assert!(!class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            class_training_report(&Snapshot::from_state(&state), Some(trainer))
+                .offers
+                .unwrap()[0]
+                .affordable_with_reserve,
+            Some(false)
+        );
+        assert_eq!(decide(&state), MaintenanceDecision::Satisfied);
+        state.inventory.money = reserve + 50;
+        assert!(class_training_has_affordable_offer(&Snapshot::from_state(
+            &state
+        )));
+        assert_eq!(
+            class_training_report(&Snapshot::from_state(&state), Some(trainer))
+                .offers
+                .unwrap()[0]
+                .affordable_with_reserve,
+            Some(true)
+        );
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 2000,
+            }
+        );
+
+        // Authoritative learned-spell confirmation still governs completion.
+        state.capabilities.spells.insert(2000);
+        let row = &class_training_report(&Snapshot::from_state(&state), Some(trainer))
+            .offers
+            .unwrap()[0];
+        assert_eq!(row.status, ClassTrainingOfferStatus::Known);
+        assert_eq!(row.affordable_with_reserve, None);
+        assert_eq!(decide(&state), MaintenanceDecision::Satisfied);
     }
     use wow_state::{
         AuthoritativeState, Snapshot,

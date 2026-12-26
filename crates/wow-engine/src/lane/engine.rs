@@ -3194,6 +3194,37 @@ impl LaneEngine {
                     self.maintenance_retry_after.remove(&(u32::MAX, trainer));
                 }
                 self.observe_travel_preparation(&o);
+                if let ProtocolObservation::SpellEvaded {
+                    caster,
+                    target,
+                    spell,
+                } = &o
+                {
+                    let player = self
+                        .state
+                        .authoritative
+                        .session
+                        .character_guid
+                        .map(EntityId);
+                    let pet = self.state.authoritative.pet.guid;
+                    if player == Some(*caster) || pet == Some(*caster) {
+                        self.defer_combat_target_for(*target, Duration::from_secs(10));
+                        if matches!(
+                            self.pending_quest_action,
+                            Some(PendingQuestAction::Combat { target: pending, .. })
+                                if pending == *target
+                        ) {
+                            self.pending_quest_action = None;
+                        }
+                        tracing::info!(
+                            lane = ?self.state.lane,
+                            ?caster,
+                            ?target,
+                            spell,
+                            "server reported spell evade; pausing attack until target resets"
+                        );
+                    }
+                }
                 if let ProtocolObservation::CastFailed {
                     spell,
                     reason,
@@ -14635,15 +14666,24 @@ impl LaneEngine {
         true
     }
 
-    fn defer_unconfirmed_arrival(&mut self, target: EntityId) {
-        let until = self.defer_combat_target(target);
+    fn defer_unconfirmed_arrival_for(&mut self, target: EntityId, delay: Duration) {
+        let until = Instant::now() + delay;
+        self.combat_target_retry_after.insert(target, until);
         self.unconfirmed_arrival_targets.insert(target, until);
     }
 
-    fn defer_combat_target(&mut self, target: EntityId) -> Instant {
-        let until = Instant::now() + Duration::from_secs(30);
+    fn defer_unconfirmed_arrival(&mut self, target: EntityId) {
+        self.defer_unconfirmed_arrival_for(target, Duration::from_secs(30));
+    }
+
+    fn defer_combat_target_for(&mut self, target: EntityId, delay: Duration) -> Instant {
+        let until = Instant::now() + delay;
         self.combat_target_retry_after.insert(target, until);
         until
+    }
+
+    fn defer_combat_target(&mut self, target: EntityId) -> Instant {
+        self.defer_combat_target_for(target, Duration::from_secs(30))
     }
 
     async fn reject_invalid_planned_route(
@@ -14709,8 +14749,21 @@ impl LaneEngine {
             return false;
         };
         if matches!(movement.resume, Some(GameplayCommand::Loot(_))) {
-            // The corpse queue checks arrival delays independently of combat.
-            self.defer_unconfirmed_arrival(target);
+            // If the tighter center approach was blocked by geometry, stop
+            // repeating that exact 0.25yd route and allow a durable loot retry
+            // from ordinary interaction range.
+            if movement.acceptable_range <= loot_lifecycle::TIGHT_CORPSE_RETRY_RANGE {
+                self.mark_tight_corpse_approach_failed(target);
+            }
+            // Loot has priority over leaving for turn-ins: a single invalid
+            // planned route should retry briefly instead of parking the corpse
+            // for 30s and abandoning it.
+            if reason == "route_revisits_point" {
+                self.defer_unconfirmed_arrival_for(target, Duration::from_secs(2));
+            } else {
+                // The corpse queue checks arrival delays independently of combat.
+                self.defer_unconfirmed_arrival(target);
+            }
         } else {
             self.defer_combat_target(target);
         }
@@ -15324,6 +15377,62 @@ impl LaneEngine {
             .map(|(&quest, offer)| (quest, offer.giver))
     }
 
+    fn nearby_available_quest_giver(&self, now: Instant) -> Option<(EntityId, f32)> {
+        let state = &self.state.authoritative;
+        if state.quests.is_log_full()
+            || state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
+            || self.pending_giver_interaction.is_some()
+            || self.pending_accept.is_some()
+            || self
+                .movement_controller
+                .as_ref()
+                .is_none_or(|c| !c.has_navigation_data())
+        {
+            return None;
+        }
+        let player_id = state.session.character_guid.map(EntityId)?;
+        if state
+            .entities
+            .0
+            .get(&player_id)
+            .and_then(wow_state::entities::EntityState::in_combat)
+            != Some(false)
+        {
+            return None;
+        }
+        let player = self.active_mover_position()?;
+        state
+            .quests
+            .giver_status
+            .iter()
+            .filter_map(|(&giver, &status)| {
+                if !wow_state::quests::quest_giver_has_available_quest(status)
+                    || self.los_blocked.contains(&giver)
+                    || self.on_foot_arrival_target_deferred(giver, now)
+                    || self
+                        .giver_retry_after
+                        .get(&giver)
+                        .is_some_and(|(_, until)| *until > now)
+                    || state.quests.offers.values().any(|offer| offer.giver == giver)
+                {
+                    return None;
+                }
+                let entity = state.entities.0.get(&giver)?;
+                if entity.kind != wow_state::entities::EntityKind::Unit || !entity.interactable {
+                    return None;
+                }
+                let pos = entity.position?;
+                if pos.map != player.map || (pos.point.z - player.point.z).abs() > 8.0 {
+                    return None;
+                }
+                let distance = pos.point.distance(player.point);
+                (distance.is_finite()
+                    && distance <= wow_policy::maintenance::QUEST_OFFER_PRIORITY_RADIUS_YARDS)
+                    .then_some((giver, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+    }
+
     fn nearby_quest_turn_in(
         &self,
         now: Instant,
@@ -15715,6 +15824,21 @@ impl LaneEngine {
             && self.turn_in_can_replan(quest, self.active_mover_position(), now)
         {
             return self.tick_complete_quest(quest).await;
+        }
+
+        // Scoop up nearby available quest givers in the hub before running out
+        // to work on distant active objectives.
+        if let Some((giver, distance)) = self.nearby_available_quest_giver(now) {
+            self.set_work(QuestWorkKey::AcquireQuest { quest: None });
+            tracing::info!(
+                lane = ?self.state.lane,
+                ?giver,
+                distance,
+                "quest scheduler gathering nearby available quest before heading out"
+            );
+            return self
+                .propose_command(GameplayCommand::Interact(giver), true)
+                .await;
         }
 
         // Status icons and static starters are discovery hints. Do not chase
@@ -18018,6 +18142,27 @@ impl LaneEngine {
                 .is_some_and(|controller| controller.has_navigation_data())
     }
 
+    fn turn_in_distance(&self, quest: u32, player: WorldPosition) -> Option<f32> {
+        let state = &self.state.authoritative;
+        let live = state
+            .quests
+            .turn_in
+            .get(&quest)
+            .map(|dialog| dialog.giver)
+            .or_else(|| self.quest_reward_giver(quest, false).map(|(giver, _)| giver));
+        let live_position = live
+            .and_then(|giver| state.entities.0.get(&giver))
+            .and_then(|entity| entity.position);
+        live_position
+            .filter(|position| position.map == player.map)
+            .and_then(|position| Yards::between(player.point, position.point))
+            .or_else(|| {
+                wow_policy::questing::static_hints::nearest_turn_in(quest, player.map, player.point)
+                    .and_then(|hint| Yards::between(player.point, hint))
+            })
+            .map(|distance| distance.0)
+    }
+
     fn fallback_quest_turn_in(&self, now: Instant) -> Option<u32> {
         let player = self.active_mover_position();
         self.state
@@ -18034,12 +18179,23 @@ impl LaneEngine {
                         .is_none_or(|&until| until <= now)
             })
             // A fresh completed quest is preferable to reattempting a failed
-            // approach when no incomplete objective is runnable.
-            .min_by_key(|(quest, _)| {
-                (
-                    player.is_some_and(|p| self.turn_in_search_hint_in_failed_area(**quest, p)),
-                    **quest,
-                )
+            // approach when no incomplete objective is runnable; prefer the
+            // closer turn-in before falling back to quest ID.
+            .min_by(|(left, _), (right, _)| {
+                let left_failed =
+                    player.is_some_and(|p| self.turn_in_search_hint_in_failed_area(**left, p));
+                let right_failed =
+                    player.is_some_and(|p| self.turn_in_search_hint_in_failed_area(**right, p));
+                let left_dist = player
+                    .and_then(|p| self.turn_in_distance(**left, p))
+                    .unwrap_or(f32::INFINITY);
+                let right_dist = player
+                    .and_then(|p| self.turn_in_distance(**right, p))
+                    .unwrap_or(f32::INFINITY);
+                left_failed
+                    .cmp(&right_failed)
+                    .then_with(|| left_dist.total_cmp(&right_dist))
+                    .then_with(|| left.cmp(right))
             })
             .map(|(&quest, _)| quest)
     }
@@ -32566,7 +32722,7 @@ mod tests {
             EntityState {
                 id: player,
                 kind: EntityKind::Player,
-                level: Some(8),
+                level: Some(10),
                 unit_flags: Some(0),
                 health: Some((100, 100)),
                 ..Default::default()
@@ -38727,6 +38883,54 @@ mod tests {
         assert!(
             matches!(engine.pending_quest_action, Some(PendingQuestAction::CorpseLootDelay{target: id,..}) if id == target)
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_tight_corpse_approach_falls_back_to_ordinary_loot_retry() {
+        let (mut engine, _out) = corpse_release_only_fixture(2.07, false).await;
+        let target = EntityId(77);
+        assert_eq!(
+            engine.tight_corpse_retry_range(target),
+            Some(loot_lifecycle::TIGHT_CORPSE_RETRY_RANGE)
+        );
+        assert!(engine.mark_tight_corpse_approach_failed(target));
+        assert!(!engine.mark_tight_corpse_approach_failed(target));
+        assert!(engine.tight_corpse_retry_range(target).is_none());
+        assert!(!engine.corpse_release_retry_blocked(target));
+        assert_eq!(engine.tick_global_corpse_loot().await, Some(true));
+        assert!(
+            matches!(engine.pending_quest_action, Some(PendingQuestAction::CorpseLootDelay{target: id,..}) if id == target)
+        );
+    }
+
+    #[tokio::test]
+    async fn loot_route_revisit_rejection_uses_short_retry_delay() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.position.player = Some(Default::default());
+        let (mut engine, _out) = test_engine(Mission::quest(MissionId(1)), state);
+        let corpse = EntityId(78);
+        let work = engine.set_work(QuestWorkKey::CombatObjective {
+            quest: 170,
+            objective: 1,
+            target: corpse,
+        });
+        engine.queue_world_movement(
+            WorldPosition {
+                point: Vec3::new(19.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            2.0,
+            Some(GameplayCommand::Loot(corpse)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let movement = engine.pending_movement.take().unwrap();
+        let before = Instant::now();
+        assert!(engine.defer_combat_approach_target(&movement, "route_revisits_point"));
+        let until = engine.unconfirmed_arrival_targets[&corpse];
+        assert!(until.saturating_duration_since(before) <= Duration::from_secs(3));
     }
 
     #[tokio::test]
@@ -52844,6 +53048,135 @@ mod tests {
             engine.nearby_quest_turn_in(now, Some(100.)).is_none(),
             "different floor cannot be promoted"
         );
+    }
+
+    #[test]
+    fn fallback_quest_turn_in_prefers_closer_completed_quest_over_lower_id() {
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        let player = WorldPosition {
+            map: 0,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        state.position.player = Some(player);
+        for (quest, x) in [(100u32, 200.0f32), (200u32, 25.0f32)] {
+            let giver = EntityId(u64::from(quest));
+            state.quests.active.insert(
+                quest,
+                wow_state::quests::QuestProgress {
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+            state.quests.turn_in.insert(
+                quest,
+                wow_state::quests::QuestTurnInDialog {
+                    giver,
+                    stage: wow_state::quests::QuestTurnInStage::RequestItems { can_complete: true },
+                },
+            );
+            state.entities.0.insert(
+                giver,
+                wow_state::entities::EntityState {
+                    id: giver,
+                    kind: wow_state::entities::EntityKind::Unit,
+                    interactable: true,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(x, 0.0, 0.0),
+                        ..player
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let (engine, _out) = test_engine(Mission::quest(MissionId(1)), state);
+        assert_eq!(engine.fallback_quest_turn_in(Instant::now()), Some(200));
+    }
+
+    #[test]
+    fn nearby_available_quest_giver_prefers_nearest_within_radius() {
+        let player_id = EntityId(3180);
+        let far_giver = EntityId(500);
+        let near_giver = EntityId(501);
+        let out_of_range = EntityId(502);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player_id.0);
+        let player_pos = WorldPosition {
+            map: 0,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            orientation: 0.0,
+        };
+        state.position.player = Some(player_pos);
+        state.entities.0.insert(
+            player_id,
+            wow_state::entities::EntityState {
+                id: player_id,
+                unit_flags: Some(0),
+                ..Default::default()
+            },
+        );
+        for (giver, x, status) in [
+            (far_giver, 50.0f32, 8u8),
+            (near_giver, 15.0f32, 8u8),
+            (out_of_range, 75.0f32, 8u8),
+        ] {
+            state.quests.giver_status.insert(giver, status);
+            state.entities.0.insert(
+                giver,
+                wow_state::entities::EntityState {
+                    id: giver,
+                    kind: wow_state::entities::EntityKind::Unit,
+                    interactable: true,
+                    position: Some(WorldPosition {
+                        point: Vec3::new(x, 0.0, 0.0),
+                        ..player_pos
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut engine = test_engine(Mission::quest(MissionId(1)), state).0;
+        // Without navigation data loaded, returns None safely.
+        assert_eq!(engine.nearby_available_quest_giver(Instant::now()), None);
+        let directory = std::env::current_dir().unwrap();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        assert_eq!(
+            engine
+                .nearby_available_quest_giver(Instant::now())
+                .map(|(g, _)| g),
+            Some(near_giver)
+        );
+    }
+
+    #[tokio::test]
+    async fn spell_evaded_pauses_active_combat_and_defers_target() {
+        let player = EntityId(3180);
+        let mob = EntityId(9001);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        let (mut engine, _out) = test_engine(Mission::quest(MissionId(1)), state);
+        engine.pending_quest_action = Some(PendingQuestAction::Combat {
+            target: mob,
+            started: Instant::now(),
+            cycle: Duration::from_secs(2),
+            cast: Some(133),
+        });
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::SpellEvaded {
+                caster: player,
+                target: mob,
+                spell: 133,
+            }))
+            .await;
+        assert!(engine.pending_quest_action.is_none());
+        let until = engine.combat_target_retry_after[&mob];
+        assert!(until > Instant::now());
+        assert!(until.saturating_duration_since(Instant::now()) <= Duration::from_secs(11));
     }
 
     #[test]

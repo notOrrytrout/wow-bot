@@ -16,6 +16,7 @@ pub(super) struct QueuedCorpse {
     pub(super) cached: Option<wow_state::entities::EntityState>,
     pub(super) credited_at: Option<Instant>,
     failed_release: Option<CorpseLootRequest>,
+    tight_approach_failed: bool,
 }
 impl QueuedCorpse {
     pub(super) fn new(
@@ -30,11 +31,12 @@ impl QueuedCorpse {
             cached,
             credited_at: (admission == CorpseAdmission::CreditedKill).then_some(queued_at),
             failed_release: None,
+            tight_approach_failed: false,
         }
     }
 }
 // A conservative, untried center approach, not a claimed realm loot radius.
-const TIGHT_CORPSE_RETRY_RANGE: f32 = 0.25;
+pub(super) const TIGHT_CORPSE_RETRY_RANGE: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 struct CorpseLootRequest {
@@ -895,7 +897,23 @@ impl LaneEngine {
         Some((player, victim))
     }
 
+    pub(super) fn mark_tight_corpse_approach_failed(&mut self, target: EntityId) -> bool {
+        if let Some(queued) = self
+            .post_combat_loot
+            .iter_mut()
+            .find(|queued| queued.target == target && queued.failed_release.is_some())
+            && !queued.tight_approach_failed
+        {
+            queued.tight_approach_failed = true;
+            return true;
+        }
+        false
+    }
+
     fn release_retry_available(&self, queued: &QueuedCorpse) -> bool {
+        if queued.tight_approach_failed {
+            return true;
+        }
         let Some((player, victim)) = self.same_failed_corpse_approach(queued) else {
             return true;
         };
@@ -913,6 +931,9 @@ impl LaneEngine {
             .post_combat_loot
             .iter()
             .find(|queued| queued.target == target)?;
+        if queued.tight_approach_failed {
+            return None;
+        }
         let (player, victim) = self.same_failed_corpse_approach(queued)?;
         (player.point.distance(victim.point) > TIGHT_CORPSE_RETRY_RANGE)
             .then_some(TIGHT_CORPSE_RETRY_RANGE)
@@ -1500,8 +1521,10 @@ impl LaneEngine {
             None
         } else {
             match attempts {
-                1 => Some(Duration::from_secs(5)),
-                2 => Some(Duration::from_secs(20)),
+                1 => Some(Duration::from_secs(2)),
+                2 => Some(Duration::from_secs(5)),
+                3 => Some(Duration::from_secs(10)),
+                4 => Some(Duration::from_secs(20)),
                 _ => None,
             }
         };

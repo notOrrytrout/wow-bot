@@ -151,6 +151,11 @@ pub enum ProtocolObservation {
         reason: u8,
         target: Option<EntityId>,
     },
+    SpellEvaded {
+        caster: EntityId,
+        target: EntityId,
+        spell: u32,
+    },
     CastStarted {
         caster: EntityId,
         spell: u32,

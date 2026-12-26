@@ -1415,15 +1415,23 @@ fn validate_economy_command_for_selection(
                 wow_policy::gathering::professions::is_current_profession_trainer(
                     snapshot, *trainer,
                 ) && wow_policy::gathering::professions::training_state_safe(snapshot);
+            let required_budget = |offer: &wow_state::trainer::TrainerSpellOffer, level: u32| {
+                if class_trainer {
+                    wow_policy::maintenance::class_training_required_budget(offer, level)
+                } else {
+                    u64::from(offer.cost_copper)
+                        .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
+                }
+            };
             let valid = snapshot.state.trainer.trainer == Some(*trainer)
                 && (class_trainer || profession_trainer)
                 && offer.is_some_and(|offer| {
                     offer.usable == 0
-                        && player_level.is_some_and(|level| offer.required_level as u32 <= level)
                         && !snapshot.state.capabilities.spells.contains(&offer.spell)
-                        && u64::from(offer.cost_copper)
-                            .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
-                            <= snapshot.state.inventory.money
+                        && player_level.is_some_and(|level| {
+                            offer.required_level as u32 <= level
+                                && required_budget(offer, level) <= snapshot.state.inventory.money
+                        })
                 })
                 && required_skill_is_known
                 && (class_trainer
@@ -4339,6 +4347,81 @@ mod tests {
             point: Vec3::new(6.0, 0.0, 0.0),
             ..player_position
         });
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_err());
+    }
+
+    #[test]
+    fn class_training_validation_matches_level_reserve_boundaries() {
+        let trainer = EntityId(17379390977860436595);
+        let player = EntityId(3178);
+        let player_position = WorldPosition {
+            map: 0,
+            point: Vec3::default(),
+            orientation: 0.0,
+        };
+        let mut state = AuthoritativeState::default();
+        state.revision = base_stamp().state;
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(player_position);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                level: Some(3),
+                health: Some((82, 82)),
+                position: Some(player_position),
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: EntityKind::Unit,
+                npc_flags: Some(0x30),
+                interactable: true,
+                position: Some(player_position),
+                ..Default::default()
+            },
+        );
+        state.trainer = wow_state::trainer::TrainerState {
+            trainer: Some(trainer),
+            trainer_type: Some(0),
+            offers: vec![wow_state::trainer::TrainerSpellOffer {
+                spell: 1459,
+                usable: 0,
+                cost_copper: 9,
+                required_level: 1,
+                required_skill_line: 0,
+                required_skill_rank: 0,
+            }],
+        };
+        let command = GameplayCommand::TrainerBuy {
+            trainer,
+            spell: 1459,
+        };
+
+        // Level 3 Mage: 108c allows 9c purchase; 8c fails.
+        state.inventory.money = 108;
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_ok());
+        state.inventory.money = 8;
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_err());
+
+        // Level 9 exact boundary: 50c allowed, 49c rejected.
+        state.entities.0.get_mut(&player).unwrap().level = Some(9);
+        state.trainer.offers[0].cost_copper = 50;
+        state.inventory.money = 50;
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_ok());
+        state.inventory.money = 49;
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_err());
+
+        // Level 10 exact boundary: reserve + 50c allowed, reserve + 49c rejected.
+        let reserve = wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER;
+        state.entities.0.get_mut(&player).unwrap().level = Some(10);
+        state.inventory.money = reserve + 50;
+        assert!(validate_command(&Snapshot::from_state(&state), &command).is_ok());
+        state.inventory.money = reserve + 49;
         assert!(validate_command(&Snapshot::from_state(&state), &command).is_err());
     }
 

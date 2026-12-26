@@ -2869,6 +2869,7 @@ async fn configured_world(
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         let near_deadline = pending_near_teleport.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
+            biased;
             _ = wait_optional_deadline(near_deadline) => {
                 if let Some(pending) = pending_near_teleport.as_mut()
                     && pending.expire(tokio::time::Instant::now()) {
@@ -4224,6 +4225,7 @@ async fn run_headless_world_session(
         let trade_deadline = headless_trade.deadline();
         let near_deadline = headless_near_pending.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
+            biased;
             _ = wait_optional_deadline(near_deadline) => {
                 if let Some(pending) = headless_near_pending.as_mut() && pending.expire(tokio::time::Instant::now()) {
                     tracing::warn!(account=%account.config.account_name, world=pending.world, mover=?pending.request.mover, order=pending.request.order, ambiguous=pending.ambiguous,

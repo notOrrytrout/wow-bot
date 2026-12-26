@@ -502,7 +502,7 @@ pub fn reduce_with_movement_provenance(
                 delta.changed.push("totems".into());
             }
         }
-        ProtocolObservation::CastFailed { .. } => {}
+        ProtocolObservation::CastFailed { .. } | ProtocolObservation::SpellEvaded { .. } => {}
         ProtocolObservation::CastStarted {
             caster,
             spell,

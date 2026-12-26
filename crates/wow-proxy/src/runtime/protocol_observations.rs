@@ -268,6 +268,32 @@ mod tests {
         assert!(parse_trainer_list(&packet[..packet.len() - 9]).is_none());
     }
 
+    #[test]
+    fn spell_log_miss_extracts_only_evade_entries() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&133_u32.to_le_bytes()); // Fireball
+        body.extend_from_slice(&3180_u64.to_le_bytes()); // caster
+        body.push(0); // log type
+        body.extend_from_slice(&3_u32.to_le_bytes()); // count
+        body.extend_from_slice(&111_u64.to_le_bytes());
+        body.push(7); // reflect (has extra byte)
+        body.push(1);
+        body.extend_from_slice(&222_u64.to_le_bytes());
+        body.push(1); // miss (not evade)
+        body.extend_from_slice(&333_u64.to_le_bytes());
+        body.push(11); // SPELL_MISS_EVADE
+        let parsed = maintenance_observations(0x024B, &body);
+        assert!(matches!(
+            parsed.as_slice(),
+            [ProtocolObservation::SpellEvaded {
+                caster: EntityId(3180),
+                target: EntityId(333),
+                spell: 133,
+            }]
+        ));
+        assert!(maintenance_observations(0x024B, &body[..body.len() - 1]).is_empty());
+    }
+
     fn value_u32(value: u32) -> [u8; 4] {
         value.to_le_bytes()
     }
@@ -618,6 +644,7 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_SPELL_COOLDOWN: u32 = 0x0134;
     const SMSG_SPELL_START: u32 = 0x0131;
     const SMSG_SPELL_GO: u32 = 0x0132;
+    const SMSG_SPELLLOGMISS: u32 = 0x024B;
     const MSG_CHANNEL_START: u32 = 0x0139;
     const MSG_CHANNEL_UPDATE: u32 = 0x013A;
     const SMSG_RESYNC_RUNES: u32 = 0x0487;
@@ -678,6 +705,7 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
         SMSG_SPELL_COOLDOWN => parse_spell_cooldowns(body),
         SMSG_SPELL_START => parse_spell_start(body).into_iter().collect(),
         SMSG_SPELL_GO => parse_spell_go(body).into_iter().collect(),
+        SMSG_SPELLLOGMISS => parse_spell_log_miss_evade(body),
         MSG_CHANNEL_START => parse_channel_start(body).into_iter().collect(),
         MSG_CHANNEL_UPDATE => parse_channel_update(body).into_iter().collect(),
         SMSG_RESYNC_RUNES => vec![ProtocolObservation::PlayerRunes {
@@ -1125,6 +1153,49 @@ fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
             mails,
         },
     ))
+}
+
+fn parse_spell_log_miss_evade(body: &[u8]) -> Vec<ProtocolObservation> {
+    const MAX_TARGETS: usize = 64;
+    const SPELL_MISS_REFLECT: u8 = 7;
+    const SPELL_MISS_EVADE: u8 = 11;
+    let Some(spell) = u32_le_at(body, 0).filter(|&spell| spell != 0) else {
+        return Vec::new();
+    };
+    let Some(caster) = u64_le_at(body, 4).filter(|&guid| guid != 0) else {
+        return Vec::new();
+    };
+    let Some(count) = u32_le_at(body, 13).and_then(|c| usize::try_from(c).ok()) else {
+        return Vec::new();
+    };
+    if count > MAX_TARGETS {
+        return Vec::new();
+    }
+    let mut cursor = 17;
+    let mut evades = Vec::new();
+    for _ in 0..count {
+        let Some(target) = u64_le_at(body, cursor) else {
+            return Vec::new();
+        };
+        cursor += 8;
+        let Some(&miss_info) = body.get(cursor) else {
+            return Vec::new();
+        };
+        cursor += 1;
+        if miss_info == SPELL_MISS_REFLECT {
+            if body.get(cursor).is_none() {
+                return Vec::new();
+            }
+            cursor += 1;
+        } else if miss_info == SPELL_MISS_EVADE && target != 0 {
+            evades.push(ProtocolObservation::SpellEvaded {
+                caster: EntityId(caster),
+                target: EntityId(target),
+                spell,
+            });
+        }
+    }
+    evades
 }
 
 fn parse_trainer_list(body: &[u8]) -> Option<ProtocolObservation> {
