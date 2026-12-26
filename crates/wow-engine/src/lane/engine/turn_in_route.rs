@@ -1106,7 +1106,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (engine, _proxy) =
+        let (engine, mut proxy) =
             super::super::tests::test_engine(Mission::quest(MissionId(1)), state);
         let mut engine = engine.with_movement_controller(controller);
         assert!(
@@ -1140,6 +1140,14 @@ mod tests {
             },
         );
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        // Direct defense remains available while the interrupted route stops.
+        assert_eq!(engine.tick_safety(&snapshot).await, None);
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = proxy.try_recv().expect("turn-in stop") else {
+            panic!("expected a scoped movement stop");
+        };
+        super::super::tests::settle_test_owned_stop(&mut engine, &stop).await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(engine.tick_safety(&snapshot).await, Some(true));
         assert!(
             engine
@@ -1170,6 +1178,10 @@ mod tests {
         });
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert!(engine.tick_safety(&snapshot).await.is_none());
+        let WorkerToProxy::Action(stop) = proxy.try_recv().expect("escape stop") else {
+            panic!("expected a scoped movement stop");
+        };
+        super::super::tests::settle_test_owned_stop(&mut engine, &stop).await;
         assert_eq!(engine.fallback_quest_turn_in(Instant::now()), Some(quest));
         assert!(engine.tick_complete_quest(quest).await);
         let movement = engine.pending_movement.as_ref().unwrap();
