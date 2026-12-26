@@ -18290,6 +18290,17 @@ impl LaneEngine {
                         MovementPurpose::SearchArea | MovementPurpose::ApproachGroundedTarget
                     ) =>
             {
+                // SearchArea records this on route release. A live giver
+                // approach also needs a bounded alternate after a path failure.
+                if movement.purpose == MovementPurpose::ApproachGroundedTarget
+                    && !self
+                        .turn_in_search_failures
+                        .get(&quest)
+                        .and_then(|failure| failure.retry.as_ref())
+                        .is_some_and(|retry| !retry.geometry_only())
+                {
+                    self.record_failed_search_destination(movement);
+                }
                 turn_in_search_key(quest)
             }
             QuestWorkKey::AcquireQuest { quest: None }
@@ -52850,6 +52861,61 @@ mod tests {
             Vec3::new(2.0, 0.0, 17.0),
             destination
         ));
+    }
+
+    #[test]
+    fn blocked_live_turn_in_uses_bounded_search_before_direct_retry() {
+        let (mut engine, _proxy) = combat_engine();
+        let quest = 179;
+        let player = WorldPosition {
+            point: Vec3::new(-6258.8223, 320.54984, 382.44467),
+            ..Default::default()
+        };
+        let goal = WorldPosition {
+            point: Vec3::new(-6238.7207, 331.39136, 383.36496),
+            ..player
+        };
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(player);
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            quest,
+            wow_state::quests::QuestProgress {
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let dir = std::env::temp_dir();
+        let terrain = wow_navigation::TerrainSampler::new(&dir).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &dir).unwrap());
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest });
+        engine.queue_world_movement(
+            goal,
+            0.6,
+            Some(GameplayCommand::TurnInQuest {
+                quest,
+                giver: EntityId(44),
+            }),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let movement = engine.pending_movement.take().unwrap();
+        engine.release_static_geometry_recovery(&movement, "local_vision_blocked_step");
+        let now = Instant::now();
+        assert_eq!(engine.fallback_quest_turn_in(now), None);
+        let due = now + OPPORTUNISTIC_TURN_IN_RETRY_DELAY;
+        assert!(engine.turn_in_geometry_deferred(quest, goal, due));
+        assert_eq!(engine.fallback_quest_turn_in(due), Some(quest));
+        assert!(engine.queue_due_turn_in_retry(quest, player, due));
+        let retry = engine.pending_movement.unwrap();
+        assert_eq!(retry.destination, goal);
+        assert!(matches!(
+            retry.turn_in_danger.unwrap().mode,
+            turn_in_route::DetourMode::GeometryFlank(_)
+        ));
+        assert_eq!(retry.resume, Some(GameplayCommand::QueryQuestGivers));
     }
 
     #[tokio::test]
