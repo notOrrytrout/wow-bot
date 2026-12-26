@@ -288,6 +288,16 @@ impl MovementArcProgress {
     }
 }
 
+struct MovementStepContext {
+    player: WorldPosition,
+    mover: Option<EntityId>,
+    locomotion: wow_navigation::LocomotionMode,
+    ground_risk: ground_effect_route::GroundRouteRisk,
+    step_started_at: Instant,
+    distance: f32,
+    use_3d_arrival: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
@@ -12618,6 +12628,37 @@ impl LaneEngine {
             self.last_wait_reason = None;
             return true;
         }
+        // Keep route planning and dispatch off the stack when an escape
+        // arrival immediately runs the mission safety checks.
+        self.advance_movement_step(
+            movement,
+            MovementStepContext {
+                player,
+                mover,
+                locomotion,
+                ground_risk,
+                step_started_at,
+                distance,
+                use_3d_arrival,
+            },
+        )
+        .await
+    }
+
+    async fn advance_movement_step(
+        &mut self,
+        mut movement: PendingMovement,
+        step: MovementStepContext,
+    ) -> bool {
+        let MovementStepContext {
+            player,
+            mover,
+            locomotion,
+            ground_risk,
+            step_started_at,
+            distance,
+            use_3d_arrival,
+        } = step;
         if locomotion == wow_navigation::LocomotionMode::Ground
             && let Some(controller) = self.movement_controller.clone()
             && controller.has_navigation_data()
@@ -35197,13 +35238,19 @@ mod tests {
             "queued but unexecuted route must retain retry"
         );
         leg.lifecycle.projected = Some(StateRevision(1));
-        assert!(engine.completed_combat_escape_leg(&leg));
-        assert_eq!(engine.tick_safety(&snapshot).await, Some(true));
+        // Exercise the full arrival and immediate mission reassessment on
+        // the default test thread stack, with both attackers still active.
+        leg.destination = engine.state.authoritative.position.player.unwrap();
+        leg.arrival_stop_issued = true;
+        let arrived = leg.runtime.id;
+        engine.pending_movement = Some(leg);
+        assert!(engine.tick_movement().await);
         assert_eq!(
             engine.pending_movement.as_ref().map(|m| m.purpose),
             Some(MovementPurpose::Escape)
         );
         let mut leg = engine.pending_movement.take().unwrap();
+        assert_ne!(leg.runtime.id, arrived);
         leg.lifecycle.observed = Some(StateRevision(2));
         for enemy in [EntityId(9), EntityId(10)] {
             engine
