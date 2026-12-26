@@ -12450,9 +12450,7 @@ impl LaneEngine {
                 ) == Some(false)
             {
                 let reason = "arrival_range_unconfirmed";
-                self.unconfirmed_arrival_targets
-                    .insert(profile.target, Instant::now() + Duration::from_secs(30));
-                self.defer_combat_target(profile.target);
+                self.defer_unconfirmed_arrival(profile.target);
                 tracing::warn!(lane=?self.state.lane, work_id=?movement.work.id, movement_id=?movement.runtime.id, reason, "route endpoint reached but interaction range remains unconfirmed; target deferred");
                 self.diagnostic(
                     DiagnosticStream::Navigation,
@@ -14596,9 +14594,15 @@ impl LaneEngine {
         true
     }
 
-    fn defer_combat_target(&mut self, target: EntityId) {
-        self.combat_target_retry_after
-            .insert(target, Instant::now() + Duration::from_secs(30));
+    fn defer_unconfirmed_arrival(&mut self, target: EntityId) {
+        let until = self.defer_combat_target(target);
+        self.unconfirmed_arrival_targets.insert(target, until);
+    }
+
+    fn defer_combat_target(&mut self, target: EntityId) -> Instant {
+        let until = Instant::now() + Duration::from_secs(30);
+        self.combat_target_retry_after.insert(target, until);
+        until
     }
 
     async fn reject_invalid_planned_route(
@@ -14663,7 +14667,12 @@ impl LaneEngine {
         else {
             return false;
         };
-        self.defer_combat_target(target);
+        if matches!(movement.resume, Some(GameplayCommand::Loot(_))) {
+            // The corpse queue checks arrival delays independently of combat.
+            self.defer_unconfirmed_arrival(target);
+        } else {
+            self.defer_combat_target(target);
+        }
         self.diagnostic(
             DiagnosticStream::Navigation,
             "movement_recovery",
@@ -14680,7 +14689,7 @@ impl LaneEngine {
             lane = ?self.state.lane,
             ?target,
             reason,
-            "combat approach route failed; target deferred while quest search continues"
+            "grounded approach route failed; target deferred while quest search continues"
         );
         true
     }
@@ -38231,9 +38240,29 @@ mod tests {
                 },
             ))
             .await;
-        engine
-            .unconfirmed_arrival_targets
-            .insert(a, Instant::now() + Duration::from_secs(30));
+        // A failed route must defer the corpse without charging a loot request.
+        let destination = engine.state.authoritative.entities.0[&a].position.unwrap();
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination,
+        });
+        engine.queue_world_movement(
+            destination,
+            0.25,
+            Some(GameplayCommand::Loot(a)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let mut movement = engine.pending_movement.take().unwrap();
+        movement.route_failures = 3;
+        assert!(engine.record_unreachable_combat_approach(
+            &movement,
+            &wow_navigation::NavigationError::VerticalOnlyMovement,
+        ));
+        assert!(!engine.loot_retry_after.contains_key(&a));
+        assert!(!engine.looted_corpses.contains(&a));
         assert_eq!(engine.tick_global_corpse_loot().await, None);
         assert!(engine.pending_quest_action.is_none());
         assert!(out.try_recv().is_err());
