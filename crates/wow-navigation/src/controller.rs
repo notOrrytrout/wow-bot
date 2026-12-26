@@ -1404,6 +1404,30 @@ impl MovementController {
         })
     }
 
+    /// Check beyond the ordinary ten-yard preview. A small sideways
+    /// diversion can turn straight back into the same obstacle.
+    pub fn checked_bypass_prefix(
+        &self,
+        plan: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> bool {
+        const STEPS: usize = 48;
+        self.prove_static_join_prefix(
+            plan,
+            request,
+            StaticJoinProofLimits {
+                required: STEPS,
+                preferred: STEPS,
+                cancelled,
+                optional_cutoff: &|_| false,
+            },
+            &|_, step| step.is_none_or(|(from, next)| allowed(from, next)),
+        )
+        .is_some()
+    }
+
     fn prove_static_join_prefix(
         &self,
         plan: &PlannedRoute,

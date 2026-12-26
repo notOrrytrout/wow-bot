@@ -13564,7 +13564,20 @@ impl LaneEngine {
                     let ordinary_winner_reason = std::cell::RefCell::new(None::<String>);
                     let ordinary_static_rejected = std::cell::Cell::new(false);
                     let advisory_preferred = std::cell::Cell::new(false);
-                    let selected = select_valid_route_candidate(
+                    let plan_via = |via,
+                                    cancel: &(dyn Fn() -> bool + Sync)|
+                     -> Result<_, RouteCandidateRejection> {
+                        interruption()?;
+                        let plan = worker_controller.plan_ground_route_via(
+                            route_start,
+                            via,
+                            destination,
+                            cancel,
+                        )?;
+                        validate_plan(&plan, cancel, false)?;
+                        Ok(plan)
+                    };
+                    let mut selected = select_valid_route_candidate(
                         RouteCandidateHints {
                             vision_via: via.or(remembered_alternate),
                             blocked_alternate: blocked_alternate
@@ -13577,10 +13590,7 @@ impl LaneEngine {
                                     let optional_cancelled = || cancelled() || ranking.is_some_and(|(frame,facing)| !frame.is_fresh(Instant::now(), route_start,*facing));
                                     if optional_cancelled() {return Err(wow_navigation::NavigationError::RoutePlanningCancelled.into());}
                                     worker_controller.validate_grounded_waypoint(WorldPosition {point:via,..route_start})?;
-                                    interruption()?;
-                                    let plan = worker_controller.plan_ground_route_via(route_start,via,destination,&optional_cancelled)?;
-                                    validate_plan(&plan,&optional_cancelled,false)?;
-                                    Ok(plan)
+                                    plan_via(via,&optional_cancelled)
                                 } else if ordinary_preview_context.is_some() {
                                     compare_ordinary_route_plans(&worker_controller,route_start,destination,path_straightness,RouteComparisonControl {interruption:&interruption,optional_budget_expired:&||planning_started_at.elapsed() >= ROUTE_PLAN_DEADLINE.saturating_sub(Duration::from_millis(350))},|plan,cancelled| validate_plan(plan,cancelled,true),|mut event| {
                                         if event["phase"] == "ordinary_comparison_winner" { *ordinary_winner_reason.borrow_mut() = event["reason"].as_str().map(str::to_owned); }
@@ -13674,8 +13684,68 @@ impl LaneEngine {
                             preferred
                         },
                     )?;
+                    // Keep the original endpoint. A nearby recovery step can
+                    // already be within the interaction radius at the start.
+                    let mut local_bypass = false;
+                    if selected.is_none()
+                        && ordinary_static_rejected.get()
+                        && let Some(context) = ordinary_preview_context
+                        && !ingress_active
+                        && !ground_effect_blocked
+                        && invalid_route.is_none()
+                    {
+                        let heading = (destination.y - route_start.point.y)
+                            .atan2(destination.x - route_start.point.x);
+                        let (sin, cos) = heading.sin_cos();
+                        let request = wow_navigation::GroundStaticJoinRequest {
+                            context,
+                            current: route_start,
+                            destination,
+                            maximum_step: preview_step,
+                            acceptable_range,
+                            use_3d_arrival,
+                        };
+                        // Probe both sides of narrow openings before wider detours.
+                        // These offsets are hints, never movement commands.
+                        const BYPASS_OFFSETS: [(f32, f32); 8] = [
+                            (6., 4.),
+                            (6., 6.),
+                            (6., 8.),
+                            (0., 18.),
+                            (0., 6.),
+                            (6., 12.),
+                            (12., 6.),
+                            (12., 30.),
+                        ];
+                        for (ahead, offset) in BYPASS_OFFSETS
+                            .into_iter()
+                            .flat_map(|(ahead, side)| [(ahead, side), (ahead, -side)])
+                        {
+                            interruption()?;
+                            let via = Vec3::new(
+                                route_start.point.x + cos * ahead - sin * offset,
+                                route_start.point.y + sin * ahead + cos * offset,
+                                route_start.point.z,
+                            );
+                            if let Ok(plan) = plan_via(via, &cancelled)
+                                && worker_controller.checked_bypass_prefix(
+                                    &plan,
+                                    request,
+                                    &cancelled,
+                                    |from, next| planning_ground_risk.allows_step(from, next),
+                                )
+                            {
+                                interruption()?;
+                                selected = Some((Some(via), plan));
+                                local_bypass = true;
+                                break;
+                            }
+                        }
+                    }
                     if let Some((candidate_via, plan)) = selected {
-                        let selection_reason = if candidate_via.is_none() {
+                        let selection_reason = if local_bypass {
+                            "checked_local_bypass".into()
+                        } else if candidate_via.is_none() {
                             ordinary_winner_reason
                                 .borrow()
                                 .clone()
@@ -13699,7 +13769,8 @@ impl LaneEngine {
                                 serde_json::json!({
                                     "movement_id": movement_id,
                                     "destination": destination,
-                                    "candidate": if candidate_via.is_some() { "vision_via" } else { "ordinary" },
+                                    "candidate": if local_bypass { "local_bypass" } else if candidate_via.is_some() { "vision_via" } else { "ordinary" },
+                                    "via": candidate_via,
                                     "selection_reason": selection_reason,
                                     "measurements":plan.measurements(route_start),
                                     "validation_scope":if preview_context.is_some(){"integrity_risk_and_bounded_ground_prefix_not_whole_route"}else{"existing_specialized_policy"},
@@ -13710,7 +13781,7 @@ impl LaneEngine {
                         return Ok((
                             destination,
                             plan,
-                            via.is_some() && candidate_via.is_some(),
+                            local_bypass || (via.is_some() && candidate_via.is_some()),
                             None,
                         ));
                     }
@@ -23698,6 +23769,178 @@ mod tests {
             departure: None,
         });
         (engine, output, origin, landing)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    async fn turn_in_recovery_keeps_original_goal_at_coldridge_obstruction() {
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6348.2017, 456.5798, 377.60663),
+            orientation: -0.21609235,
+        };
+        for quest in [170, 3364, 3114, 3361] {
+            let goal = WorldPosition {
+                point: wow_policy::questing::static_hints::nearest_turn_in(
+                    quest,
+                    origin.map,
+                    origin.point,
+                )
+                .unwrap(),
+                ..origin
+            };
+            check_coldridge_route(origin, goal, QuestWorkKey::TurnIn { quest }, false).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    async fn coldridge_item_search_keeps_cave_goal() {
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6532.2036, 432.74127, 384.9101),
+            orientation: -0.13461226,
+        };
+        let goal = WorldPosition {
+            point: Vec3::new(-6508.82, 300.758, 370.446),
+            ..origin
+        };
+        let entrance = WorldPosition {
+            point: Vec3::new(-6467.61, 368.78305, 378.86993),
+            orientation: 0.,
+            ..origin
+        };
+        for pose in [
+            entrance,
+            origin,
+            WorldPosition {
+                point: Vec3::new(-6533.6006, 432.8808, 384.89807),
+                orientation: 2.7655623,
+                ..origin
+            },
+        ] {
+            check_coldridge_route(
+                pose,
+                goal,
+                QuestWorkKey::CollectItem {
+                    quest: 218,
+                    item: 2004,
+                },
+                pose == entrance,
+            )
+            .await;
+        }
+    }
+
+    async fn check_coldridge_route(
+        origin: WorldPosition,
+        goal: WorldPosition,
+        key: QuestWorkKey,
+        require_arrival: bool,
+    ) {
+        let (mut engine, mut output) = combat_engine();
+        engine.runtime_tuning.movement.path_straightness = 0.7;
+        let assets = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        engine.movement_controller = Some(
+            wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+                wow_navigation::TerrainSampler::new(assets.join("maps")).unwrap(),
+                assets.join("mmaps"),
+                assets.join("vmaps"),
+            )
+            .unwrap(),
+        );
+        let (quest, complete, range, resume) = match key {
+            QuestWorkKey::TurnIn { quest } => (
+                quest,
+                true,
+                TURN_IN_SEARCH_RANGE,
+                Some(GameplayCommand::QueryQuestGivers),
+            ),
+            QuestWorkKey::CollectItem { quest, .. } => {
+                (quest, false, QUEST_SEARCH_ARRIVAL_RANGE, None)
+            }
+            _ => unreachable!(),
+        };
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(origin);
+        state.position.provenance = MovementProvenance::Server;
+        state.transport.attached = Some(false);
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            quest,
+            wow_state::quests::QuestProgress {
+                complete,
+                ..Default::default()
+            },
+        );
+        let work = engine.set_work(key);
+        engine.queue_world_movement(
+            goal,
+            range,
+            resume,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let started = Instant::now();
+        while started.elapsed() < ROUTE_PLAN_DEADLINE {
+            assert!(Box::pin(engine.tick_movement()).await);
+            let movement = engine
+                .pending_movement
+                .as_ref()
+                .unwrap_or_else(|| panic!("quest {quest} retired {:?}", engine.last_wait_reason));
+            assert_eq!(movement.destination, goal);
+            assert_eq!(movement.runtime.destination, goal);
+            while let Ok(WorkerToProxy::Action(action)) = output.try_recv() {
+                match action.command() {
+                    GameplayCommand::MoveTo(point) => {
+                        assert!(origin.point.distance(*point) > 0.15);
+                        let controller = engine
+                            .movement_controller
+                            .as_ref()
+                            .unwrap()
+                            .clone()
+                            .with_maximum_step(0.7);
+                        let mut pose = WorldPosition {
+                            point: *point,
+                            ..origin
+                        };
+                        let target_distance = if require_arrival {
+                            range
+                        } else {
+                            origin.point.distance(goal.point) - 12.
+                        };
+                        for _ in 0..360 {
+                            let step = controller
+                                .next_step_with_3d_arrival(
+                                    pose,
+                                    goal.point,
+                                    range,
+                                    wow_navigation::LocomotionMode::Ground,
+                                    true,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!("quest {quest} blocked at {pose:?}: {e:?}")
+                                })
+                                .expect("route ended early");
+                            pose.point = step.next;
+                            if pose.point.distance(goal.point) <= target_distance {
+                                break;
+                            }
+                        }
+                        assert!(
+                            pose.point.distance(goal.point) <= target_distance,
+                            "no progress beyond obstruction: {pose:?}"
+                        );
+                        return;
+                    }
+                    GameplayCommand::QueryQuestGivers => panic!("false arrival at recovery step"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no checked movement step dispatched");
     }
 
     #[tokio::test]
