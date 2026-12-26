@@ -476,6 +476,14 @@ fn flank_waypoints(
         return Err(NavigationError::InvalidCoordinate);
     }
     let (ahead, offsets) = FLANKS[batch];
+    // Keep the first geometry retry local when the target is inside the first flank.
+    // Later batches and threat detours keep their full clearance.
+    let offsets = if matches!(attempt.mode, DetourMode::GeometryFlank(0)) && span < offsets[0].abs() {
+        let side = span / 6.;
+        [-side, side, -2. * side, 2. * side]
+    } else {
+        offsets
+    };
     Ok(offsets.map(|offset| {
         (
             offset,

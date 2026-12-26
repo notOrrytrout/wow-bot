@@ -23795,6 +23795,21 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    async fn coldridge_stairs_retry_reaches_observed_giver() {
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6059.943, 378.8471, 392.7635),
+            orientation: 1.2925283,
+        };
+        let goal = WorldPosition {
+            point: Vec3::new(-6058.053, 387.79337, 393.2152),
+            ..origin
+        };
+        check_coldridge_route(origin, goal, QuestWorkKey::TurnIn { quest: 3114 }, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
     async fn coldridge_item_search_keeps_cave_goal() {
         let origin = WorldPosition {
             map: 0,
@@ -23882,6 +23897,15 @@ mod tests {
             work,
             MovementPurpose::SearchArea,
         );
+        // Replay the geometry retry only for the close turn-in at the stairs.
+        if require_arrival && complete {
+            let movement = engine.pending_movement.as_mut().unwrap();
+            movement.turn_in_safe_anchor = Some(origin);
+            movement.turn_in_danger = Some(turn_in_route::TurnInAttempt {
+                mode: turn_in_route::DetourMode::GeometryFlank(0),
+                remembered: Vec::new(),
+            });
+        }
         let started = Instant::now();
         while started.elapsed() < ROUTE_PLAN_DEADLINE {
             assert!(Box::pin(engine.tick_movement()).await);
