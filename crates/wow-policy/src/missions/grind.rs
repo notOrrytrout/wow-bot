@@ -175,7 +175,7 @@ pub fn select_grind_target(
     select_grind_target_with_safety(
         snapshot,
         max_distance,
-        eligible,
+        |unit| unit.hostile && eligible(unit),
         crate::combat::pull::voluntary_pull_is_safe,
     )
 }
@@ -493,6 +493,11 @@ mod tests {
         let eligible = |state: &AuthoritativeState, name| {
             named_neutral_grind_target_is_eligible(&Snapshot::from_state(state), name, target)
         };
+        assert_eq!(
+            select_grind_target(&Snapshot::from_state(&state), 80., |_| true),
+            None,
+            "ordinary field travel requires a hostile target"
+        );
         assert_eq!(selected(&state, " pig "), Some(target));
         assert!(eligible(&state, "Pig"));
         for name in ["", "boar", "Dire Pig"] {
