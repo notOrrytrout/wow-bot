@@ -14,7 +14,10 @@ use tentacli::{
         types::{
             movement::{MovementFlags, MovementInfo, ObjectUpdateFlags, UnitMoveType},
             packed_guid::PackedGuid,
-            update_fields::{ContainerField, FieldValue, ItemField, PlayerField, UnitField},
+            update_data::ObjectTypeMask,
+            update_fields::{
+                ContainerField, FieldValue, ItemField, ObjectField, PlayerField, UnitField,
+            },
         },
     },
 };
@@ -229,6 +232,196 @@ impl ProjectionMeter {
     }
 }
 
+// The pinned processor serializes its decoded, ordered update blocks before
+// applying them to its canonical object map. Lifetime timestamps alone cannot
+// distinguish a missing max at CREATE from a later sparse max update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OmittedCreateHealth {
+    Unit,
+    OwnPlayer,
+}
+
+impl OmittedCreateHealth {
+    fn from_create(
+        block: &serde_json::Value,
+        guid: EntityId,
+        player: Option<EntityId>,
+    ) -> Option<Self> {
+        let data = block.get("update_data")?;
+        let fields = data.get("object_fields")?.as_object()?;
+        let unit = data.get("unit_fields")?.as_object()?;
+        if guid.0 == 0
+            || fields.get("Guid")?.as_u64()? != guid.0
+            || unit.contains_key("Health")
+            || !(1..=i64::from(i32::MAX)).contains(&unit.get("MaxHealth")?.as_i64()?)
+        {
+            return None;
+        }
+        match (
+            block.get("object_type_id")?.as_str()?,
+            fields.get("Type")?.as_i64()?,
+        ) {
+            ("Unit", 9) => Some(Self::Unit),
+            ("Player", 25)
+                if player == Some(guid)
+                    && block
+                        .get("movement")?
+                        .get("object_update_flags")?
+                        .as_str()?
+                        .split('|')
+                        .any(|flag| flag.trim() == "SELF") =>
+            {
+                Some(Self::OwnPlayer)
+            }
+            _ => None,
+        }
+    }
+
+    fn current_max(self, object: &Object, player: Option<EntityId>) -> Option<u32> {
+        let (kind, mask, raw_type) = match self {
+            Self::Unit => (
+                ObjectTypeId::Unit,
+                ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT,
+                9,
+            ),
+            Self::OwnPlayer
+                if player == Some(EntityId(object.guid().0))
+                    && object.movement.as_ref().is_some_and(|movement| {
+                        movement
+                            .object_update_flags
+                            .contains(ObjectUpdateFlags::SELF)
+                    }) =>
+            {
+                (
+                    ObjectTypeId::Player,
+                    ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT | ObjectTypeMask::PLAYER,
+                    25,
+                )
+            }
+            Self::OwnPlayer => return None,
+        };
+        if object.guid().0 == 0
+            || object.object_type_id() != kind
+            || object.object_type_mask != mask
+            || object.object_fields.get(&ObjectField::Guid)
+                != Some(&FieldValue::Long(object.guid().0))
+            || object.object_fields.get(&ObjectField::Type) != Some(&FieldValue::Integer(raw_type))
+            || object.unit_fields.contains_key(&UnitField::Health)
+        {
+            return None;
+        }
+        match object.unit_fields.get(&UnitField::MaxHealth) {
+            Some(FieldValue::Integer(max)) if *max > 0 => Some(*max as u32),
+            _ => None,
+        }
+    }
+}
+
+// Only the parser-owned structured metadata is consulted here. No duplicate
+// packet decoder or mutation of Tentacli's raw field cache.
+fn update_object_provenance(
+    evidence: &mut BTreeMap<EntityId, OmittedCreateHealth>,
+    json: &str,
+    player: Option<EntityId>,
+) -> Option<BTreeSet<EntityId>> {
+    let packet: serde_json::Value = serde_json::from_str(json).ok()?;
+    let blocks = packet.get("blocks")?.as_array()?;
+    if packet.get("blocks_amount")?.as_u64()? != u64::try_from(blocks.len()).ok()? {
+        return None;
+    }
+    // A final-map projection cannot see an actual removal followed by
+    // recreation of the same GUID in this packet. Keep only the latest
+    // coherent candidate; apply it to previously represented units below.
+    let mut removed = BTreeSet::new();
+    let mut recreated_units = BTreeSet::new();
+    for block in blocks {
+        match block.get("block_type")?.as_str()? {
+            "CreateObject" | "CreateObject2" => {
+                let guid = EntityId(block.get("guid")?.as_u64()?);
+                evidence.remove(&guid);
+                recreated_units.remove(&guid);
+                if removed.contains(&guid) && coherent_unit_create(block, guid) {
+                    recreated_units.insert(guid);
+                }
+                if let Some(proof) = OmittedCreateHealth::from_create(block, guid, player) {
+                    evidence.insert(guid, proof);
+                }
+            }
+            "Values" => {
+                let guid = EntityId(block.get("guid")?.as_u64()?);
+                let data = block.get("update_data")?.as_object()?;
+                let health_written = match data.get("unit_fields") {
+                    Some(fields) => fields.as_object()?.contains_key("Health"),
+                    None => false,
+                };
+                let identity_written = match data.get("object_fields") {
+                    Some(fields) => {
+                        let fields = fields.as_object()?;
+                        fields.contains_key("Guid") || fields.contains_key("Type")
+                    }
+                    None => false,
+                };
+                if health_written || identity_written {
+                    evidence.remove(&guid);
+                }
+                if identity_written {
+                    recreated_units.remove(&guid);
+                }
+            }
+            "OutOfRangeObjects" | "NearObjects" => {
+                let count = block.get("guid_count")?.as_u64()?;
+                let guids = match block.get("guids") {
+                    Some(value) => value.as_array()?.as_slice(),
+                    None if count == 0 => &[],
+                    None => return None,
+                };
+                if count != u64::try_from(guids.len()).ok()? {
+                    return None;
+                }
+                for guid in guids {
+                    let guid = EntityId(guid.as_u64()?);
+                    if block["block_type"] == "OutOfRangeObjects" {
+                        evidence.remove(&guid);
+                        recreated_units.remove(&guid);
+                        removed.insert(guid);
+                    }
+                }
+            }
+            "Movement" => {
+                block.get("guid")?.as_u64()?;
+                block.get("movement")?.as_object()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(recreated_units)
+}
+
+fn coherent_unit_create(block: &serde_json::Value, guid: EntityId) -> bool {
+    let Some(fields) = block
+        .get("update_data")
+        .and_then(|data| data.get("object_fields"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    guid.0 != 0
+        && block
+            .get("object_type_id")
+            .and_then(serde_json::Value::as_str)
+            == Some("Unit")
+        && fields.get("Guid").and_then(serde_json::Value::as_u64) == Some(guid.0)
+        && fields.get("Type").and_then(serde_json::Value::as_i64) == Some(9)
+}
+
+fn coherent_current_unit(object: &Object, guid: EntityId) -> bool {
+    object.guid().0 == guid.0
+        && object.object_type_id() == ObjectTypeId::Unit
+        && object.object_type_mask == (ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT)
+        && object.object_fields.get(&ObjectField::Guid) == Some(&FieldValue::Long(guid.0))
+        && object.object_fields.get(&ObjectField::Type) == Some(&FieldValue::Integer(9))
+}
+
 /// Stateful bridge around Tentacli's WotLK ObjectProcessor.
 ///
 /// The proxy owns this adapter per configured WorldSession. Tentacli maintains
@@ -241,6 +434,7 @@ pub struct ObjectObservationRuntime {
     context: Arc<RwLock<CtxMap>>,
     motion: BTreeMap<EntityId, motion::Motion>,
     known: BTreeMap<EntityId, wow_state::entities::EntityState>,
+    omitted_create_health: BTreeMap<EntityId, OmittedCreateHealth>,
     known_quest_slots: QuestSlots,
     quest_journal_observed: bool,
     known_inventory: Option<BTreeMap<u32, u32>>,
@@ -282,6 +476,7 @@ impl ObjectObservationRuntime {
             context,
             motion: BTreeMap::new(),
             known: BTreeMap::new(),
+            omitted_create_health: BTreeMap::new(),
             known_quest_slots: BTreeMap::new(),
             quest_journal_observed: false,
             known_inventory: None,
@@ -346,6 +541,7 @@ impl ObjectObservationRuntime {
         (self.processor, self.context) = new_processor_context()?;
         self.motion.clear();
         self.known.clear();
+        self.omitted_create_health.clear();
         self.known_inventory = None;
         self.known_inventory_instances = None;
         self.known_backpack_free_slots = None;
@@ -389,6 +585,8 @@ impl ObjectObservationRuntime {
 
     pub fn set_player_guid(&mut self, player_guid: EntityId) {
         if self.player_guid != Some(player_guid) {
+            self.omitted_create_health
+                .retain(|_, proof| *proof == OmittedCreateHealth::Unit);
             self.known_quest_slots.clear();
             self.quest_journal_observed = false;
         }
@@ -488,13 +686,35 @@ impl ObjectObservationRuntime {
         packet.set_packet_size(body.len());
         packet.set_body(body.to_vec());
 
-        if let Some(outputs) = self
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let object_update = matches!(
+            opcode,
+            Opcode::SMSG_UPDATE_OBJECT | Opcode::SMSG_COMPRESSED_UPDATE_OBJECT
+        );
+        let processed = self
             .processor
             .process(&mut packet, self.context.clone())
-            .await?
-        {
+            .await;
+        if object_update && processed.as_ref().is_err() {
+            self.omitted_create_health.clear();
+        }
+        let mut recreated_units = BTreeSet::new();
+        if let Some(outputs) = processed? {
             self.apply_outputs(outputs).await;
+            if object_update {
+                match update_object_provenance(
+                    &mut self.omitted_create_health,
+                    &packet.content.json,
+                    self.player_guid,
+                ) {
+                    Some(units) => recreated_units = units,
+                    None => self.omitted_create_health.clear(),
+                }
+            }
         } else {
+            if object_update {
+                self.omitted_create_health.clear();
+            }
             // Without a completed processor handler, do not associate the
             // frame header with a path retained from an older object update.
             incoming_motion = None;
@@ -540,6 +760,15 @@ impl ObjectObservationRuntime {
                 object_count = Some(map.len() as u64);
                 let names = object_names(&guard);
                 let lifecycle = object_lifecycle(&guard);
+                self.omitted_create_health.retain(|id, proof| {
+                    let guid = PackedGuid(id.0);
+                    lifecycle
+                        .and_then(|registry| registry.get(&guid))
+                        .is_some_and(|entry| !entry.is_removed())
+                        && map.get(&guid).is_some_and(|object| {
+                            proof.current_max(object, self.player_guid).is_some()
+                        })
+                });
                 let player_faction = self
                     .player_guid
                     .and_then(|player| map.get(&PackedGuid(player.0)))
@@ -556,6 +785,29 @@ impl ObjectObservationRuntime {
                         .find(|object| object.guid().0 == player.0)
                         .and_then(controlled_mover_of)
                 });
+                for id in recreated_units {
+                    let guid = PackedGuid(id.0);
+                    if Some(id) != self.player_guid
+                        && Some(id) != self.known_controlled_mover
+                        && Some(id) != controlled_mover
+                        && self.known.get(&id).is_some_and(|entity| {
+                            entity.kind == wow_state::entities::EntityKind::Unit
+                        })
+                        && lifecycle
+                            .and_then(|registry| registry.get(&guid))
+                            .is_some_and(|entry| !entry.is_removed())
+                        && map
+                            .get(&guid)
+                            .is_some_and(|object| coherent_current_unit(object, id))
+                    {
+                        // Retire only the old represented NPC. The canonical
+                        // replacement remains and must produce a fresh upsert,
+                        // even if its public fields are identical.
+                        self.known.remove(&id);
+                        self.motion.remove(&id);
+                        observations.push(ProtocolObservation::EntityRemoved { entity: id });
+                    }
+                }
                 let controlled_object = controlled_mover
                     .and_then(|mover| map.values().find(|object| object.guid().0 == mover.0));
                 let controlled_position = controlled_object
@@ -615,6 +867,14 @@ impl ObjectObservationRuntime {
                         player_faction,
                         complete_create_observed,
                     );
+                    if entity.health.is_none()
+                        && let Some(max) = self
+                            .omitted_create_health
+                            .get(&entity.id)
+                            .and_then(|proof| proof.current_max(object, self.player_guid))
+                    {
+                        entity.health = Some((0, max));
+                    }
                     if incoming_motion
                         .as_ref()
                         .is_some_and(|(id, _)| *id == entity.id)
@@ -1747,8 +2007,10 @@ mod tests {
                 direction: 0.0,
             },
             taxi_info: None,
+            pitch: None,
             fall_time: 0,
             jump_info: None,
+            spline_elevation: None,
         };
         assert_eq!(player_movement(&info), (true, 0x101, 1234));
         info.movement_flags = MovementFlags::LEFT;
@@ -1941,6 +2203,917 @@ mod tests {
         );
     }
 
+    // Stock UPDATE_OBJECT fixtures; the adapter's actual pinned processor
+    // decodes and applies these blocks before projecting the reducer state.
+    fn health_fixture_fields(block: &mut Vec<u8>, fields: &[(usize, u32)]) {
+        let mut fields = fields.to_vec();
+        fields.sort_unstable_by_key(|(index, _)| *index);
+        let mut masks = vec![0_u32; fields.last().unwrap().0 / 32 + 1];
+        for &(index, _) in &fields {
+            masks[index / 32] |= 1 << (index % 32);
+        }
+        block.push(u8::try_from(masks.len()).unwrap());
+        for mask in masks {
+            block.extend(mask.to_le_bytes());
+        }
+        for (_, value) in fields {
+            block.extend(value.to_le_bytes());
+        }
+    }
+
+    fn health_fixture_create(guid: u8, kind: u8, own: bool, fields: &[(usize, u32)]) -> Vec<u8> {
+        let mut block = vec![if own { 3 } else { 2 }, 1, guid, kind];
+        if own {
+            block.extend(0x21_u16.to_le_bytes()); // SELF | LIVING
+            block.extend(0_u32.to_le_bytes()); // movement flags
+            block.extend(0_u16.to_le_bytes());
+            block.extend(1_u32.to_le_bytes()); // movement time
+            for value in [10_f32, 20., 30., 0.] {
+                block.extend(value.to_le_bytes());
+            }
+            block.extend(0_u32.to_le_bytes()); // fall time
+            for _ in 0..9 {
+                block.extend(7_f32.to_le_bytes());
+            }
+        } else {
+            block.extend(0_u16.to_le_bytes());
+        }
+        health_fixture_fields(&mut block, fields);
+        block
+    }
+
+    fn health_fixture_values(guid: u8, fields: &[(usize, u32)]) -> Vec<u8> {
+        let mut block = vec![0, 1, guid];
+        health_fixture_fields(&mut block, fields);
+        block
+    }
+
+    async fn object_fixture_observations(
+        adapter: &mut ObjectObservationRuntime,
+        blocks: Vec<Vec<u8>>,
+    ) -> Vec<ProtocolObservation> {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut body = u32::try_from(blocks.len()).unwrap().to_le_bytes().to_vec();
+        for block in blocks {
+            body.extend(block);
+        }
+        adapter
+            .observe(Opcode::SMSG_UPDATE_OBJECT, &body)
+            .await
+            .unwrap()
+    }
+
+    async fn health_fixture_observe(
+        adapter: &mut ObjectObservationRuntime,
+        state: &mut wow_state::AuthoritativeState,
+        blocks: Vec<Vec<u8>>,
+    ) {
+        for observation in object_fixture_observations(adapter, blocks).await {
+            wow_state::reduce(state, observation);
+        }
+    }
+
+    fn npc_lifecycle_create(guid: u8, raw_guid: u8, health: u32) -> Vec<u8> {
+        health_fixture_create(
+            guid,
+            3,
+            false,
+            &[
+                (0, u32::from(raw_guid)),
+                (2, 9),
+                (3, 113),
+                (24, health),
+                (32, 100),
+            ],
+        )
+    }
+
+    fn npc_lifecycle_remove(guid: u8) -> Vec<u8> {
+        vec![4, 1, 0, 0, 0, 1, guid]
+    }
+
+    fn lifecycle_events(rows: &[ProtocolObservation], id: EntityId) -> Vec<&'static str> {
+        rows.iter()
+            .filter_map(|row| match row {
+                ProtocolObservation::EntityRemoved { entity } if *entity == id => Some("remove"),
+                ProtocolObservation::EntityUpsert { entity } if entity.id == id => Some("upsert"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn ordered_npc_recreation_emits_old_removal_before_identical_upsert() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let npc = EntityId(42);
+        let other = EntityId(43);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![
+                npc_lifecycle_create(42, 42, 70),
+                npc_lifecycle_create(43, 43, 70),
+            ],
+        )
+        .await;
+        let old = state.entities.0[&npc].clone();
+        for id in [npc, other] {
+            wow_state::reduce(
+                &mut state,
+                ProtocolObservation::QuestGiverStatus {
+                    giver: id,
+                    status: 8,
+                },
+            );
+            wow_state::reduce(
+                &mut state,
+                ProtocolObservation::CastStarted {
+                    caster: id,
+                    spell: 133,
+                    started_at_ms: 1,
+                    ends_at_ms: 1000,
+                },
+            );
+            state.auras.by_entity.entry(id).or_default().insert(
+                0,
+                wow_state::auras::AuraInstance {
+                    slot: 0,
+                    spell: 168,
+                    positive: Some(true),
+                    caster: None,
+                    max_duration_ms: None,
+                    remaining_ms: None,
+                    observed_at_ms: None,
+                },
+            );
+        }
+        wow_state::reduce(
+            &mut state,
+            ProtocolObservation::VendorOpened { vendor: npc },
+        );
+        // Model only old reducer semantic ownership, not an upstream physical
+        // window or a server completion.
+        state.inventory.current_loot = Some(npc);
+        let rows = object_fixture_observations(
+            &mut adapter,
+            vec![npc_lifecycle_remove(42), npc_lifecycle_create(42, 42, 70)],
+        )
+        .await;
+        let events = lifecycle_events(&rows, npc);
+        assert!(lifecycle_events(&rows, other).is_empty());
+        for row in rows {
+            wow_state::reduce(&mut state, row);
+        }
+        assert_eq!(events, ["remove", "upsert"]);
+        assert_eq!(state.entities.0[&npc], old);
+        assert!(!state.quests.giver_status.contains_key(&npc));
+        assert!(!state.active_casts.contains_key(&npc));
+        assert!(!state.auras.by_entity.contains_key(&npc));
+        assert_eq!(state.inventory.vendor, None);
+        assert_eq!(state.inventory.current_loot, None);
+        assert!(state.quests.giver_status.contains_key(&other));
+        assert!(state.active_casts.contains_key(&other));
+        assert!(state.auras.by_entity.contains_key(&other));
+    }
+
+    #[tokio::test]
+    async fn ordered_npc_recreation_retires_old_motion_and_projects_changed_replacement() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let npc = EntityId(42);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![npc_lifecycle_create(42, 42, 70)],
+        )
+        .await;
+        // Model the old exact motion cache from a parsed stationary spline
+        // sample; the new raw CREATE has no movement position.
+        let mut bytes = vec![1, 42, 0];
+        for point in [10_f32, 20., 30.] {
+            bytes.extend(point.to_le_bytes());
+        }
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.push(1);
+        let (id, movement) = motion::parse(&bytes).unwrap();
+        assert_eq!(id, npc);
+        adapter.motion.insert(id, movement);
+        for row in adapter.observe(0, &[]).await.unwrap() {
+            wow_state::reduce(&mut state, row);
+        }
+        assert!(state.entities.0[&npc].position.is_some());
+        let rows = object_fixture_observations(
+            &mut adapter,
+            vec![npc_lifecycle_remove(42), npc_lifecycle_create(42, 42, 90)],
+        )
+        .await;
+        assert_eq!(lifecycle_events(&rows, npc), ["remove", "upsert"]);
+        for row in rows {
+            wow_state::reduce(&mut state, row);
+        }
+        assert!(!adapter.motion.contains_key(&npc));
+        assert_eq!(state.entities.0[&npc].position, None);
+        assert_eq!(state.entities.0[&npc].health, Some((90, 100)));
+    }
+
+    #[tokio::test]
+    async fn npc_lifecycle_replacement_does_not_invent_removal_without_exact_order_and_identity() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut other_lane = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let mut other_state = wow_state::AuthoritativeState::default();
+        let npc = EntityId(42);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![
+                npc_lifecycle_create(42, 42, 70),
+                npc_lifecycle_create(43, 43, 70),
+                npc_lifecycle_create(44, 44, 70),
+                npc_lifecycle_create(45, 45, 70),
+            ],
+        )
+        .await;
+        health_fixture_observe(
+            &mut other_lane,
+            &mut other_state,
+            vec![npc_lifecycle_create(42, 42, 70)],
+        )
+        .await;
+        let rows = object_fixture_observations(
+            &mut adapter,
+            vec![
+                npc_lifecycle_create(42, 42, 70), // duplicate CREATE without removal
+                npc_lifecycle_remove(43),         // exact final absence
+                npc_lifecycle_remove(44),
+                npc_lifecycle_create(44, 99, 70), // incoherent latest identity
+                npc_lifecycle_remove(45),
+                health_fixture_values(45, &[(24, 90)]), // sparse cannot recreate
+                npc_lifecycle_remove(46),
+                npc_lifecycle_create(46, 46, 70), // no old represented entity
+            ],
+        )
+        .await;
+        assert!(lifecycle_events(&rows, npc).is_empty());
+        assert_eq!(lifecycle_events(&rows, EntityId(43)), ["remove"]);
+        assert!(!lifecycle_events(&rows, EntityId(44)).contains(&"remove"));
+        assert_eq!(lifecycle_events(&rows, EntityId(45)), ["remove"]);
+        assert_eq!(lifecycle_events(&rows, EntityId(46)), ["upsert"]);
+        let separate =
+            object_fixture_observations(&mut adapter, vec![npc_lifecycle_create(43, 43, 80)]).await;
+        assert_eq!(lifecycle_events(&separate, EntityId(43)), ["upsert"]);
+        let mut invalid = 1_u32.to_le_bytes().to_vec();
+        invalid.extend([4, 1]); // truncated removal block
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        assert!(
+            adapter
+                .observe(Opcode::SMSG_UPDATE_OBJECT, &invalid)
+                .await
+                .is_err()
+        );
+        assert!(lifecycle_events(&adapter.observe(0, &[]).await.unwrap(), npc).is_empty());
+        assert!(lifecycle_events(&other_lane.observe(0, &[]).await.unwrap(), npc).is_empty());
+        assert_eq!(other_state.entities.0[&npc].health, Some((70, 100)));
+    }
+
+    // Stock configured-server BuildMovementPacket order, with distinguishable
+    // values so a conditional-field cursor shift cannot pass as valid data.
+    fn conditional_movement_fixture(flags: u32, extra: u16) -> Vec<u8> {
+        let mut movement = flags.to_le_bytes().to_vec();
+        movement.extend(extra.to_le_bytes());
+        movement.extend(0x0102_0304_u32.to_le_bytes());
+        for value in [10_f32, 20., 30., 1.25] {
+            movement.extend(value.to_le_bytes());
+        }
+        if flags & 0x200 != 0 {
+            movement.extend([1, 99]); // transport packed GUID
+            for value in [1_f32, 2., 3., 0.5] {
+                movement.extend(value.to_le_bytes());
+            }
+            movement.extend(123_u32.to_le_bytes());
+            movement.push(2);
+            if extra & 0x400 != 0 {
+                movement.extend(456_u32.to_le_bytes());
+            }
+        }
+        if flags & 0x0220_0000 != 0 || extra & 0x20 != 0 {
+            movement.extend(0.625_f32.to_le_bytes());
+        }
+        movement.extend(0x1122_3344_u32.to_le_bytes());
+        if flags & 0x1000 != 0 {
+            for value in [4_f32, 0.5, 0.75, 6.] {
+                movement.extend(value.to_le_bytes());
+            }
+        }
+        if flags & 0x0400_0000 != 0 {
+            movement.extend(2.75_f32.to_le_bytes());
+        }
+        movement
+    }
+
+    fn conditional_create_fixture(flags: u32, extra: u16) -> Vec<u8> {
+        let mut block = vec![3, 1, 42, 4]; // CREATE2 exact own Player
+        block.extend(0x21_u16.to_le_bytes());
+        block.extend(conditional_movement_fixture(flags, extra));
+        for value in [2_f32, 7.25, 4., 4.5, 3.5, 10., 6., 3., 1.5] {
+            block.extend(value.to_le_bytes());
+        }
+        health_fixture_fields(&mut block, &[(0, 42), (2, 25), (24, 65), (32, 100)]);
+        block
+    }
+
+    fn object_fixture_body(blocks: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut body = u32::try_from(blocks.len()).unwrap().to_le_bytes().to_vec();
+        for block in blocks {
+            body.extend(block);
+        }
+        body
+    }
+
+    // Valid zlib stream with one final uncompressed DEFLATE block. No added
+    // fixture dependency, and no compressed malformed-input claim here.
+    fn compressed_object_fixture(body: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(body.len()).unwrap();
+        let mut compressed = u32::from(len).to_le_bytes().to_vec();
+        compressed.extend([0x78, 0x01, 0x01]);
+        compressed.extend(len.to_le_bytes());
+        compressed.extend((!len).to_le_bytes());
+        compressed.extend(body);
+        let (a, b) = body.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+            let a = (a + u32::from(*byte)) % 65521;
+            (a, (b + a) % 65521)
+        });
+        compressed.extend(((b << 16) | a).to_be_bytes());
+        compressed
+    }
+
+    async fn assert_conditional_create_fixture(flags: u32, extra: u16, compressed: bool) {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let own = EntityId(42);
+        let sentinel = EntityId(43);
+        adapter
+            .set_world(WorldPosition::default(), Some(own))
+            .unwrap();
+        state.session.in_world = true;
+        state.session.character_guid = Some(own.0);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![npc_lifecycle_create(43, 43, 70)],
+        )
+        .await;
+        let payload = object_fixture_body(vec![
+            conditional_create_fixture(flags, extra),
+            health_fixture_values(43, &[(24, 81)]),
+        ]);
+        let (opcode, body) = if compressed {
+            (
+                Opcode::SMSG_COMPRESSED_UPDATE_OBJECT,
+                compressed_object_fixture(&payload),
+            )
+        } else {
+            (Opcode::SMSG_UPDATE_OBJECT, payload)
+        };
+        let observations = adapter
+            .observe(opcode, &body)
+            .await
+            .expect("valid conditional movement update and following VALUES");
+        assert!(observations.iter().any(|row| matches!(row,ProtocolObservation::RunSpeedChanged{yards_per_second} if *yards_per_second == 7.25)));
+        for row in observations {
+            wow_state::reduce(&mut state, row);
+        }
+        let entity = &state.entities.0[&own];
+        assert_eq!(entity.health, Some((65, 100)));
+        assert_eq!(entity.movement_flags, Some(flags));
+        assert_eq!(
+            entity.position.unwrap().point,
+            wow_domain::Vec3::new(10., 20., 30.)
+        );
+        assert_eq!(state.entities.0[&sentinel].health, Some((81, 100)));
+        let guard = adapter.context.read().await;
+        let map = objects(&guard).unwrap();
+        let movement = map[&PackedGuid(42)].movement.as_ref().unwrap();
+        let info = movement.movement_info.as_ref().unwrap();
+        assert_eq!(info.fall_time, 0x1122_3344);
+        assert_eq!(info.time, 0x0102_0304);
+        assert_eq!(
+            info.pitch,
+            (flags & 0x0220_0000 != 0 || extra & 0x20 != 0).then_some(0.625)
+        );
+        assert_eq!(
+            info.spline_elevation,
+            (flags & 0x0400_0000 != 0).then_some(2.75)
+        );
+        assert_eq!(
+            movement.movement_speed.as_ref().unwrap().0[&UnitMoveType::PitchRate],
+            1.5
+        );
+        if flags & 0x200 != 0 {
+            let transport = info.taxi_info.as_ref().unwrap();
+            assert_eq!(transport.guid.0, 99);
+            assert_eq!(transport.time2, Some(456));
+        }
+        if flags & 0x1000 != 0 {
+            assert_eq!(info.jump_info.as_ref().unwrap().vertical_speed, 4.);
+        }
+    }
+
+    #[tokio::test]
+    async fn movement_create_swim_pitch_keeps_following_values_aligned() {
+        assert_conditional_create_fixture(0x0020_0000, 0, false).await;
+    }
+
+    #[tokio::test]
+    async fn movement_create_fly_pitch_keeps_following_values_aligned() {
+        assert_conditional_create_fixture(0x0200_0000, 0, false).await;
+    }
+
+    #[tokio::test]
+    async fn movement_create_extra_pitch_keeps_following_values_aligned() {
+        assert_conditional_create_fixture(0, 0x20, false).await;
+    }
+
+    #[tokio::test]
+    async fn movement_create_spline_elevation_keeps_following_values_aligned() {
+        assert_conditional_create_fixture(0x0400_0000, 0, false).await;
+    }
+
+    #[tokio::test]
+    async fn movement_create_combined_transport_pitch_fall_elevation_compressed() {
+        assert_conditional_create_fixture(0x0620_1200, 0x420, true).await;
+    }
+
+    #[tokio::test]
+    async fn movement_create_plain_walk_control_keeps_following_values_aligned() {
+        assert_conditional_create_fixture(0x101, 0, false).await;
+        assert_conditional_create_fixture(0x101, 0, true).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_movement_truncation_does_not_apply_earlier_block() {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![npc_lifecycle_create(43, 43, 70)],
+        )
+        .await;
+        let mut truncated = vec![3, 1, 42, 4];
+        truncated.extend(0x21_u16.to_le_bytes());
+        // The announced swimming pitch is incomplete. Earlier valid VALUES
+        // must not commit when decoding the later block fails.
+        let movement = conditional_movement_fixture(0x0020_0000, 0);
+        truncated.extend(&movement[..28]);
+        let body = object_fixture_body(vec![health_fixture_values(43, &[(24, 81)]), truncated]);
+        assert!(
+            adapter
+                .observe(Opcode::SMSG_UPDATE_OBJECT, &body)
+                .await
+                .is_err()
+        );
+        let guard = adapter.context.read().await;
+        let map = objects(&guard).unwrap();
+        assert!(!map.contains_key(&PackedGuid(42)));
+        assert_eq!(
+            map[&PackedGuid(43)].unit_fields.get(&UnitField::Health),
+            Some(&FieldValue::Integer(70))
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_movement_update_trailing_bytes_do_not_apply_earlier_block() {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![npc_lifecycle_create(43, 43, 70)],
+        )
+        .await;
+        let mut body = object_fixture_body(vec![
+            health_fixture_values(43, &[(24, 81)]),
+            conditional_create_fixture(0x101, 0),
+        ]);
+        body.extend([0xaa, 0xbb]); // unexplained data beyond declared blocks
+        let result = adapter.observe(Opcode::SMSG_UPDATE_OBJECT, &body).await;
+        let guard = adapter.context.read().await;
+        let map = objects(&guard).unwrap();
+        assert!(
+            result.is_err(),
+            "unconsumed bytes are not a complete update packet"
+        );
+        assert!(!map.contains_key(&PackedGuid(42)));
+        assert_eq!(
+            map[&PackedGuid(43)].unit_fields.get(&UnitField::Health),
+            Some(&FieldValue::Integer(70))
+        );
+    }
+
+    fn compressed_integrity_payload() -> Vec<u8> {
+        object_fixture_body(vec![
+            health_fixture_values(43, &[(24, 81)]),
+            conditional_create_fixture(0x0020_0000, 0),
+        ])
+    }
+
+    async fn assert_compressed_integrity_rejected(body: Vec<u8>) {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        adapter
+            .set_world(WorldPosition::default(), Some(EntityId(42)))
+            .unwrap();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![npc_lifecycle_create(43, 43, 70)],
+        )
+        .await;
+        let before_lifecycle = {
+            let guard = adapter.context.read().await;
+            *object_lifecycle(&guard)
+                .unwrap()
+                .get(&PackedGuid(43))
+                .unwrap()
+        };
+        let result = adapter
+            .observe(Opcode::SMSG_COMPRESSED_UPDATE_OBJECT, &body)
+            .await;
+        let rejected = result.is_err();
+        if let Ok(rows) = result {
+            for row in rows {
+                wow_state::reduce(&mut state, row);
+            }
+        }
+        let (prior_health, no_new_object, same_lifecycle) = {
+            let guard = adapter.context.read().await;
+            let map = objects(&guard).unwrap();
+            let lifecycle = object_lifecycle(&guard).unwrap();
+            (
+                map[&PackedGuid(43)]
+                    .unit_fields
+                    .get(&UnitField::Health)
+                    .cloned(),
+                !map.contains_key(&PackedGuid(42)) && lifecycle.get(&PackedGuid(42)).is_none(),
+                lifecycle.get(&PackedGuid(43)) == Some(&before_lifecycle),
+            )
+        };
+        let prior_reducer_health = state.entities.0[&EntityId(43)].health;
+        let no_new_reducer_entity = !state.entities.0.contains_key(&EntityId(42));
+        // A valid following packet is still usable, even after an invalid one.
+        let valid = compressed_object_fixture(&compressed_integrity_payload());
+        for row in adapter
+            .observe(Opcode::SMSG_COMPRESSED_UPDATE_OBJECT, &valid)
+            .await
+            .unwrap()
+        {
+            wow_state::reduce(&mut state, row);
+        }
+        assert_eq!(state.entities.0[&EntityId(43)].health, Some((81, 100)));
+        assert_eq!(state.entities.0[&EntityId(42)].health, Some((65, 100)));
+        assert!(rejected, "invalid compressed frame was not rejected");
+        assert_eq!(prior_health, Some(FieldValue::Integer(70)));
+        assert!(no_new_object && same_lifecycle);
+        assert_eq!(prior_reducer_health, Some((70, 100)));
+        assert!(no_new_reducer_entity);
+    }
+
+    async fn assert_compressed_integrity_mutation(mutate: impl FnOnce(&mut Vec<u8>, usize)) {
+        let payload = compressed_integrity_payload();
+        let mut body = compressed_object_fixture(&payload);
+        mutate(&mut body, payload.len());
+        assert_compressed_integrity_rejected(body).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_declared_length_too_small_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, len| {
+            body[..4].copy_from_slice(&u32::try_from(len - 1).unwrap().to_le_bytes())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_declared_length_too_large_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, len| {
+            body[..4].copy_from_slice(&u32::try_from(len + 1).unwrap().to_le_bytes())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_declared_length_below_block_count_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| {
+            body[..4].copy_from_slice(&3_u32.to_le_bytes())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_declared_length_over_supported_bound_rejected_atomically() {
+        // Local supported decoded size bound follows configured uncompressed
+        // WorldSocket queued-packet limit minus its four-byte accounting.
+        assert_compressed_integrity_mutation(|body, _| {
+            body[..4].copy_from_slice(&(16_u32 * 1024 * 1024 - 3).to_le_bytes())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_declared_u32_max_rejected_without_reserving_it() {
+        assert_compressed_integrity_mutation(|body, _| {
+            body[..4].copy_from_slice(&u32::MAX.to_le_bytes())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_invalid_zlib_header_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| body[4] = 0).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_corrupt_adler_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| *body.last_mut().unwrap() ^= 1).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_truncated_trailer_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| {
+            body.pop();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_truncated_deflate_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| body.truncate(body.len() - 6)).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_trailing_bytes_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| body.extend([0xaa, 0xbb])).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_concatenated_member_rejected_atomically() {
+        assert_compressed_integrity_mutation(|body, _| {
+            let second =
+                compressed_object_fixture(&object_fixture_body(vec![health_fixture_values(
+                    43,
+                    &[(24, 99)],
+                )]));
+            body.extend(&second[4..]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_short_prefix_rejected_without_panic() {
+        let mut failed = Vec::new();
+        for len in 0..6 {
+            let result = tokio::spawn(async move {
+                assert_compressed_integrity_rejected(vec![0; len]).await;
+            })
+            .await;
+            if let Err(error) = result {
+                failed.push((len, error.is_panic()));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "short compressed prefix task failures: {failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compressed_update_valid_stream_and_uncompressed_control_preserve_alignment() {
+        assert_conditional_create_fixture(0x0020_0000, 0, true).await;
+        assert_conditional_create_fixture(0x0020_0000, 0, false).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_update_valid_stream_with_later_malformed_block_is_atomic() {
+        let mut malformed = vec![3, 1, 42, 4];
+        malformed.extend(0x21_u16.to_le_bytes());
+        malformed.extend(&conditional_movement_fixture(0x0020_0000, 0)[..28]);
+        let payload = object_fixture_body(vec![health_fixture_values(43, &[(24, 81)]), malformed]);
+        assert_compressed_integrity_rejected(compressed_object_fixture(&payload)).await;
+    }
+
+    #[tokio::test]
+    async fn standalone_conditional_player_move_preserves_fall_and_transport_fields() {
+        use tentacli::plugins::wow::wotlk::opcodes::Opcode;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        adapter
+            .set_world(WorldPosition::default(), Some(EntityId(42)))
+            .unwrap();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![conditional_create_fixture(0x101, 0)],
+        )
+        .await;
+        let mut body = vec![1, 42];
+        body.extend(conditional_movement_fixture(0x0620_1200, 0x420));
+        adapter
+            .observe(Opcode::MSG_MOVE_HEARTBEAT, &body)
+            .await
+            .unwrap();
+        let guard = adapter.context.read().await;
+        let map = objects(&guard).unwrap();
+        let info = map[&PackedGuid(42)]
+            .movement
+            .as_ref()
+            .unwrap()
+            .movement_info
+            .as_ref()
+            .unwrap();
+        assert_eq!(info.fall_time, 0x1122_3344);
+        assert_eq!(info.pitch, Some(0.625));
+        assert_eq!(info.spline_elevation, Some(2.75));
+        assert_eq!(info.taxi_info.as_ref().unwrap().time2, Some(456));
+        assert_eq!(info.jump_info.as_ref().unwrap().vertical_speed, 4.);
+    }
+
+    #[tokio::test]
+    async fn complete_create_omitted_health_preserves_actual_zero_across_sparse_values() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let npc = EntityId(42);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_create(
+                42,
+                3,
+                false,
+                &[(0, 42), (2, 9), (3, 113), (32, 100)],
+            )],
+        )
+        .await;
+        assert_eq!(state.entities.0[&npc].health, Some((0, 100)));
+        assert!(state.entities.0[&npc].is_dead());
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_values(42, &[(54, 7)])],
+        )
+        .await;
+        assert_eq!(state.entities.0[&npc].health, Some((0, 100)));
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_values(42, &[(24, 7)])],
+        )
+        .await;
+        assert_eq!(state.entities.0[&npc].health, Some((7, 100)));
+        assert!(!state.entities.0[&npc].is_dead());
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_values(42, &[(24, 0)])],
+        )
+        .await;
+        assert_eq!(state.entities.0[&npc].health, Some((0, 100)));
+    }
+
+    #[tokio::test]
+    async fn complete_self_create_omitted_health_exposes_explicit_resurrection_then_respawn() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let player = EntityId(42);
+        adapter
+            .set_world(WorldPosition::default(), Some(player))
+            .unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(WorldPosition::default());
+        state.transport.attached = Some(false);
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_create(
+                42,
+                4,
+                true,
+                &[(0, 42), (2, 25), (24, 50), (32, 100)],
+            )],
+        )
+        .await;
+        assert_eq!(state.entities.0[&player].health, Some((50, 100)));
+        let generation = state.life.recovery_generation;
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_create(
+                42,
+                4,
+                true,
+                &[(0, 42), (2, 25), (32, 100), (1199, 20707)],
+            )],
+        )
+        .await;
+        assert_eq!(state.entities.0[&player].health, Some((0, 100)));
+        assert_eq!(state.life.recovery_generation, generation + 1);
+        assert_eq!(
+            wow_state::life::observed_self_resurrection(&state, player),
+            Some(20707)
+        );
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_values(42, &[(24, 25)])],
+        )
+        .await;
+        assert_eq!(state.entities.0[&player].health, Some((25, 100)));
+        assert_eq!(
+            wow_state::life::observed_self_resurrection(&state, player),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_create_health_provenance_is_not_inferred_from_later_max_or_replacement() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![
+                health_fixture_create(42, 3, false, &[(0, 42), (2, 9), (3, 113), (32, 100)]),
+                health_fixture_create(43, 3, false, &[(0, 43), (2, 9), (3, 113)]),
+                health_fixture_values(43, &[(32, 100)]),
+                health_fixture_create(44, 3, false, &[(0, 44), (2, 9), (3, 113), (32, 100)]),
+                health_fixture_values(44, &[(24, 9)]),
+                health_fixture_create(45, 3, false, &[(0, 45), (2, 9), (3, 113), (32, 100)]),
+                health_fixture_create(45, 3, false, &[(0, 45), (2, 9), (3, 113)]),
+                health_fixture_values(45, &[(32, 100)]),
+                health_fixture_create(46, 3, false, &[(0, 46), (2, 9), (3, 113), (32, 100)]),
+                vec![4, 1, 0, 0, 0, 1, 46], // OUT_OF_RANGE_OBJECTS, one packed GUID
+                health_fixture_create(
+                    46,
+                    3,
+                    false,
+                    &[(0, 46), (2, 9), (3, 113), (24, 11), (32, 100)],
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(state.entities.0[&EntityId(43)].health, None);
+        assert_eq!(state.entities.0[&EntityId(44)].health, Some((9, 100)));
+        assert_eq!(state.entities.0[&EntityId(45)].health, None);
+        assert_eq!(state.entities.0[&EntityId(46)].health, Some((11, 100)));
+        assert_eq!(state.entities.0[&EntityId(42)].health, Some((0, 100)));
+    }
+
+    #[tokio::test]
+    async fn omitted_health_without_coherent_create_identity_or_max_is_unknown() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        adapter
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![
+                health_fixture_values(41, &[(32, 100)]),
+                health_fixture_create(42, 3, false, &[(0, 42), (2, 9), (3, 113)]),
+                health_fixture_create(43, 3, false, &[(0, 43), (2, 9), (3, 113), (32, 0)]),
+                health_fixture_create(44, 3, false, &[(0, 99), (2, 9), (3, 113), (32, 100)]),
+                health_fixture_create(45, 3, false, &[(0, 45), (2, 25), (3, 113), (32, 100)]),
+                health_fixture_create(46, 4, false, &[(0, 46), (2, 25), (32, 100)]),
+                health_fixture_create(1, 4, false, &[(0, 1), (2, 25), (32, 100)]),
+            ],
+        )
+        .await;
+        health_fixture_observe(
+            &mut adapter,
+            &mut state,
+            vec![health_fixture_values(42, &[(32, 100)])],
+        )
+        .await;
+        assert!(!state.entities.0.contains_key(&EntityId(41)));
+        for guid in [42, 43, 44, 45, 46, 1] {
+            assert!(
+                state
+                    .entities
+                    .0
+                    .get(&EntityId(guid))
+                    .is_none_or(|entity| entity.health.is_none()),
+                "no inferred health for {guid}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn empty_quest_journal_is_observed_only_from_full_self_object() {
         use tentacli::plugins::wow::wotlk::realm::object::{
@@ -2025,8 +3198,10 @@ mod tests {
                             direction: orientation,
                         },
                         taxi_info: None,
+                        pitch: None,
                         fall_time: 0,
                         jump_info: None,
+                        spline_elevation: None,
                     }),
                     ..Default::default()
                 });
@@ -2135,8 +3310,10 @@ mod tests {
                                                     direction: 0.,
                                                 },
                                                 taxi_info: None,
+                                                pitch: None,
                                                 fall_time: 0,
                                                 jump_info: None,
+                                                spline_elevation: None,
                                             }),
                                             ..Default::default()
                                         });

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/tentacli"]
 members = [
     "crates/wow-domain",
     "crates/wow-state",
@@ -46,8 +47,8 @@ wow-control-proto = { path = "crates/wow-control-proto" }
 wow-supervisor = { path = "crates/wow-supervisor" }
 wow-infra = { path = "crates/wow-infra" }
 
-# Exact Tentacli reference selected by the architecture spec.
-tentacli = { git = "https://github.com/tench-rt/tentacli", rev = "8dc29b48f2b784670be0569003af75eeb20c3515", default-features = false, features = ["wow-wotlk"] }
+# Exact Tentacli baseline and scoped local protocol fixes: vendor/tentacli/LOCAL-PATCHES.md.
+tentacli = { path = "vendor/tentacli", default-features = false, features = ["wow-wotlk"] }
 
 [patch.crates-io]
 binrw = { path = "vendor/binrw-compat" }

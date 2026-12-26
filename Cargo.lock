@@ -2362,7 +2362,6 @@ dependencies = [
 [[package]]
 name = "tentacli"
 version = "16.0.0"
-source = "git+https://github.com/tench-rt/tentacli?rev=8dc29b48f2b784670be0569003af75eeb20c3515#8dc29b48f2b784670be0569003af75eeb20c3515"
 dependencies = [
  "anyhow",
  "anymap2",
@@ -3297,6 +3296,7 @@ name = "wow-tentacli-adapter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde_json",
  "tentacli",
  "tokio",
  "tracing",

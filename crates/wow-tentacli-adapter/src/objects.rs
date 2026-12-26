@@ -886,8 +886,10 @@ mod tests {
                     direction: 0.0,
                 },
                 taxi_info: None,
+                pitch: None,
                 fall_time: 0,
                 jump_info: None,
+                spline_elevation: None,
             }),
             spline_info: Some(SplineInfo {
                 time_passed: 500,
