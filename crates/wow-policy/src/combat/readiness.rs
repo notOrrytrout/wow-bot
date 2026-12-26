@@ -79,24 +79,7 @@ fn check_spell_readiness_inner(
     {
         return Err(SpellUnavailableReason::Cooldown);
     }
-    if global_cooldown_active(&snapshot.state.capabilities, metadata.id, now_ms) {
-        return Err(SpellUnavailableReason::GlobalCooldown);
-    }
-
-    let player_id = snapshot
-        .state
-        .session
-        .character_guid
-        .map(EntityId)
-        .ok_or(SpellUnavailableReason::UnknownState)?;
-    if snapshot
-        .state
-        .active_casts
-        .get(&player_id)
-        .is_some_and(|cast| cast.ends_at_ms == u64::MAX || cast.ends_at_ms > now_ms)
-    {
-        return Err(SpellUnavailableReason::CastInProgress);
-    }
+    let player_id = check_shared_cast_readiness(snapshot, metadata.id, now_ms)?;
     let player = snapshot
         .state
         .entities
@@ -188,6 +171,33 @@ fn check_spell_readiness_inner(
         return Err(SpellUnavailableReason::UnsupportedRequirement);
     }
     Ok(SpellUsePermit)
+}
+
+/// Check the global cooldown and active cast independently of the spell's own cooldown.
+pub(crate) fn check_shared_cast_readiness(
+    snapshot: &Snapshot,
+    spell: u32,
+    now_ms: u64,
+) -> Result<EntityId, SpellUnavailableReason> {
+    if global_cooldown_active(&snapshot.state.capabilities, spell, now_ms) {
+        return Err(SpellUnavailableReason::GlobalCooldown);
+    }
+
+    let player_id = snapshot
+        .state
+        .session
+        .character_guid
+        .map(EntityId)
+        .ok_or(SpellUnavailableReason::UnknownState)?;
+    if snapshot
+        .state
+        .active_casts
+        .get(&player_id)
+        .is_some_and(|cast| cast.ends_at_ms == u64::MAX || cast.ends_at_ms > now_ms)
+    {
+        return Err(SpellUnavailableReason::CastInProgress);
+    }
+    Ok(player_id)
 }
 
 /// Test the observed global cooldown for this spell's category.

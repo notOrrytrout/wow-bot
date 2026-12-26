@@ -33791,6 +33791,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn solo_maintenance_leaf_cooldown_sends_later_ready_frost_family() {
+        let (mut engine, mut out) = self_family_continuation_fixture(8, [1459, 168]);
+        let player = EntityId(1);
+        let at = Millis::wall_clock_now().0;
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::SpellCooldown {
+                        spell: 1459,
+                        ready_at_ms: at + 60000
+                    }
+                ))
+                .await
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            wow_policy::combat::readiness::check_spell_readiness(&snapshot, 1459, Some(player), at),
+            Err(wow_policy::combat::readiness::SpellUnavailableReason::Cooldown)
+        );
+        assert!(
+            wow_policy::combat::readiness::check_spell_readiness(&snapshot, 168, Some(player), at)
+                .is_ok()
+        );
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(action) =
+            out.try_recv().expect("ready Frost Armor must dispatch")
+        else {
+            panic!("expected action")
+        };
+        assert_eq!(
+            action.command(),
+            &GameplayCommand::MaintainBuff {
+                spell: 168,
+                target: player
+            }
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Sent);
+        assert_eq!(
+            engine
+                .self_family_continuation
+                .expect("only actual Sent arms continuation")
+                .spell,
+            168
+        );
+        assert!(!engine.maintenance_retry_after.contains_key(&(1459, player)));
+        assert!(engine.maintenance_retry_after.contains_key(&(168, player)));
+    }
+
+    #[tokio::test]
+    async fn solo_maintenance_leaf_cooldown_allows_nearby_trainer_list() {
+        let (mut engine, mut out) = self_family_continuation_fixture(8, [1459, 168]);
+        engine.state.authoritative.capabilities.spells.remove(&168);
+        let at = Millis::wall_clock_now().0;
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::SpellCooldown {
+                        spell: 1459,
+                        ready_at_ms: at + 60000
+                    }
+                ))
+                .await
+        );
+        let player = EntityId(1);
+        let trainer = EntityId(55);
+        let position = engine.state.authoritative.position.player;
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EntityUpsert {
+                        entity: wow_state::entities::EntityState {
+                            id: trainer,
+                            kind: wow_state::entities::EntityKind::Unit,
+                            interactable: true,
+                            npc_flags: Some(0x30),
+                            position,
+                            ..Default::default()
+                        }
+                    }
+                ))
+                .await
+        );
+        assert_eq!(
+            nearby_class_trainer(&Snapshot::from_state(&engine.state.authoritative)),
+            Some(trainer)
+        );
+        assert_eq!(engine.tick_maintenance().await, Some(true));
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::TrainerList {trainer})
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Sent);
+        assert!(engine.self_family_continuation.is_none());
+        assert!(!engine.maintenance_retry_after.contains_key(&(1459, player)));
+        assert!(
+            !engine
+                .state
+                .authoritative
+                .capabilities
+                .spells
+                .contains(&116)
+        );
+    }
+
+    #[tokio::test]
+    async fn solo_maintenance_no_ready_family_has_no_send_or_lease() {
+        let (mut engine, mut out) = self_family_continuation_fixture(8, [1459, 168]);
+        let at = Millis::wall_clock_now().0;
+        for spell in [1459, 168] {
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::SpellCooldown {
+                            spell,
+                            ready_at_ms: at + 60000
+                        }
+                    ))
+                    .await
+            );
+        }
+        assert_eq!(engine.tick_maintenance().await, None);
+        assert!(out.try_recv().is_err());
+        assert!(engine.self_family_continuation.is_none());
+        assert!(
+            !engine
+                .maintenance_retry_after
+                .contains_key(&(1459, EntityId(1)))
+        );
+        assert!(
+            !engine
+                .maintenance_retry_after
+                .contains_key(&(168, EntityId(1)))
+        );
+    }
+
+    #[tokio::test]
     async fn self_family_continuation_waits_for_actual_gcd_before_next_quest() {
         let (mut engine, mut out) = self_family_continuation_fixture(8, [1459, 168]);
         observe_first_maintenance_family(&mut engine, &mut out, 1459).await;

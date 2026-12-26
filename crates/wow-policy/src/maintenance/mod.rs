@@ -457,6 +457,9 @@ pub fn decide_next_with_vendor_context(
         .and_then(|entity| entity.position)
         .or(snapshot.state.position.player);
 
+    let solo = snapshot.state.group.lifecycle == GroupLifecycle::Solo
+        && snapshot.state.group.members.is_empty();
+    let mut first_deferred = None;
     for family in catalog()
         .policies
         .iter()
@@ -472,6 +475,25 @@ pub fn decide_next_with_vendor_context(
             else {
                 continue;
             };
+            // A spell cooldown can mask a global cooldown or an active cast.
+            if solo
+                && matches!(
+                    decision,
+                    MaintenanceDecision::Deferred {
+                        reason: SPELL_COOLDOWN,
+                        ..
+                    }
+                )
+                && crate::combat::readiness::check_shared_cast_readiness(
+                    snapshot,
+                    spell,
+                    Millis::wall_clock_now().0,
+                )
+                .is_ok()
+            {
+                first_deferred.get_or_insert(decision);
+                continue;
+            }
             return decision;
         }
         if include_party && family.party {
@@ -496,7 +518,7 @@ pub fn decide_next_with_vendor_context(
     if let Some(decision) = class_training(snapshot, retry_after, now, nearby_class_trainer) {
         return decision;
     }
-    MaintenanceDecision::Satisfied
+    first_deferred.unwrap_or(MaintenanceDecision::Satisfied)
 }
 
 /// Reuse the ordinary gear and supply selectors for a bounded nearby vendor
@@ -2803,6 +2825,8 @@ fn cast_decision(
     })
 }
 
+const SPELL_COOLDOWN: &str = "spell_cooldown";
+
 fn readiness_reason(reason: crate::combat::readiness::SpellUnavailableReason) -> &'static str {
     use crate::combat::readiness::SpellUnavailableReason::*;
     match reason {
@@ -2810,7 +2834,7 @@ fn readiness_reason(reason: crate::combat::readiness::SpellUnavailableReason) ->
         UnknownMetadata => "spell_metadata_unknown",
         UnknownState => "required_state_unknown",
         WrongClass => "spell_wrong_class",
-        Cooldown => "spell_cooldown",
+        Cooldown => SPELL_COOLDOWN,
         GlobalCooldown => "global_cooldown",
         CastInProgress => "cast_in_progress",
         InsufficientPower => "insufficient_power",
@@ -6369,6 +6393,228 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn solo_maintenance_selects_ready_later_family_after_leaf_cooldown() {
+        let player = EntityId(7);
+        let now = Instant::now();
+        let mut state = confirmed_buff_state(8, 5, &[1459, 168], None);
+        let retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next(&Snapshot::from_state(state), &retry, now, true)
+        };
+        let arcane = MaintenanceDecision::Cast {
+            family: "arcane_intellect".into(),
+            spell: 1459,
+            target: player,
+        };
+        let frost = MaintenanceDecision::Cast {
+            family: "mage_frost_armor".into(),
+            spell: 168,
+            target: player,
+        };
+        assert_eq!(decide(&state), arcane);
+        state.capabilities.spell_cooldowns.insert(1459, u64::MAX);
+        let snap = Snapshot::from_state(&state);
+        let at = Millis::wall_clock_now().0;
+        assert_eq!(
+            crate::combat::readiness::check_spell_readiness(&snap, 1459, Some(player), at),
+            Err(crate::combat::readiness::SpellUnavailableReason::Cooldown)
+        );
+        assert!(
+            crate::combat::readiness::check_spell_readiness(&snap, 168, Some(player), at).is_ok()
+        );
+        assert_eq!(decide(&state), frost);
+        state.capabilities.spell_cooldowns.clear();
+        assert_eq!(decide(&state), arcane);
+        assert!(retry.is_empty());
+    }
+
+    #[test]
+    fn solo_maintenance_leaf_deferred_does_not_shadow_authoritative_class_training() {
+        let player = EntityId(7);
+        let trainer = EntityId(55);
+        let mut state = confirmed_buff_state(8, 5, &[1459], None);
+        let position = wow_domain::WorldPosition::default();
+        state.position.player = Some(position);
+        state.entities.0.get_mut(&player).unwrap().position = Some(position);
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                npc_flags: Some(0x30),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.capabilities.spell_cooldowns.insert(1459, u64::MAX);
+        let now = Instant::now();
+        let retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next_with_nearby_services(
+                &Snapshot::from_state(state),
+                &retry,
+                now,
+                true,
+                None,
+                Some(trainer),
+                true,
+            )
+        };
+        assert_eq!(decide(&state), MaintenanceDecision::TrainerList { trainer });
+        state.inventory.money = 5000;
+        state.inventory.money_authoritative = true;
+        state.trainer = wow_state::trainer::TrainerState {
+            trainer: Some(trainer),
+            trainer_type: Some(0),
+            offers: vec![wow_state::trainer::TrainerSpellOffer {
+                spell: 116,
+                usable: 0,
+                cost_copper: 100,
+                required_level: 4,
+                required_skill_line: 0,
+                required_skill_rank: 0,
+            }],
+        };
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 116
+            }
+        );
+        assert!(!state.capabilities.spells.contains(&116));
+        state.inventory.money_authoritative = false;
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "spell_cooldown"
+            }
+        );
+    }
+
+    #[test]
+    fn solo_maintenance_all_unavailable_and_group_keep_existing_deferred_priority() {
+        let player = EntityId(7);
+        let mut state = confirmed_buff_state(8, 5, &[1459, 168], None);
+        let now = Instant::now();
+        let retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next(&Snapshot::from_state(state), &retry, now, true)
+        };
+        let deferred = MaintenanceDecision::Deferred {
+            family: "arcane_intellect".into(),
+            reason: "spell_cooldown",
+        };
+        state
+            .capabilities
+            .spell_cooldowns
+            .extend([(1459, u64::MAX), (168, u64::MAX)]);
+        assert_eq!(decide(&state), deferred);
+        state.capabilities.spell_cooldowns.remove(&168);
+        state.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        state.group.roster_identity = Some((EntityId(100), 1));
+        state.group.members.push(wow_state::group::GroupMember {
+            entity: EntityId(8),
+            online: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            decide(&state),
+            deferred,
+            "existing group order is unchanged"
+        );
+        state.group = Default::default();
+        state.capabilities.spell_cooldowns.clear();
+        let player_state = state.entities.0.get_mut(&player).unwrap();
+        player_state.power = Some((0, 10000));
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "insufficient_power"
+            }
+        );
+        state.entities.0.get_mut(&player).unwrap().power = Some((10000, 10000));
+        state.capabilities.global_cooldown_spell = Some(1459);
+        state.capabilities.global_cooldown_started_at_ms = Some(Millis::wall_clock_now().0);
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "global_cooldown"
+            }
+        );
+    }
+
+    #[test]
+    fn solo_maintenance_global_or_active_cast_wait_does_not_dispatch_training() {
+        let trainer = EntityId(55);
+        let player = EntityId(7);
+        let mut state = confirmed_buff_state(8, 5, &[1459], None);
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                npc_flags: Some(0x30),
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+        let retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next_with_nearby_services(
+                &Snapshot::from_state(state),
+                &retry,
+                now,
+                true,
+                None,
+                Some(trainer),
+                true,
+            )
+        };
+        state.capabilities.global_cooldown_spell = Some(1459);
+        state.capabilities.global_cooldown_started_at_ms = Some(Millis::wall_clock_now().0);
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "global_cooldown"
+            }
+        );
+        state.capabilities.spell_cooldowns.insert(1459, u64::MAX);
+        // The earlier leaf cooldown can mask the actual shared GCD in readiness.
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "spell_cooldown"
+            }
+        );
+        state.capabilities.global_cooldown_spell = None;
+        state.capabilities.global_cooldown_started_at_ms = None;
+        let at = Millis::wall_clock_now().0;
+        state.active_casts.insert(
+            player,
+            wow_state::authoritative::ActiveCastState {
+                spell: 133,
+                started_at_ms: at,
+                ends_at_ms: at + 60000,
+            },
+        );
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::Deferred {
+                family: "arcane_intellect".into(),
+                reason: "spell_cooldown"
+            }
+        );
     }
 
     #[test]
