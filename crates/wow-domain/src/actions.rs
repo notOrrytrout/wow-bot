@@ -598,6 +598,13 @@ pub struct ProposedAction {
     pub command: GameplayCommand,
 }
 
+/// Physical scope of an automated player stop, captured before route retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedStopScope {
+    pub player: EntityId,
+    pub map: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendableAction {
     id: ActionId,
@@ -605,6 +612,8 @@ pub struct SendableAction {
     origin: PlanOrigin,
     stamp: ValidityStamp,
     command: GameplayCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owned_stop_scope: Option<Box<OwnedStopScope>>,
 }
 impl SendableAction {
     pub fn from_validated(value: ValidatedAction) -> Self {
@@ -614,6 +623,7 @@ impl SendableAction {
             origin: value.origin,
             stamp: value.stamp,
             command: value.command,
+            owned_stop_scope: None,
         }
     }
     pub fn id(&self) -> ActionId {
@@ -631,6 +641,19 @@ impl SendableAction {
     pub fn command(&self) -> &GameplayCommand {
         &self.command
     }
+    pub fn with_owned_stop_scope(mut self, scope: OwnedStopScope) -> Self {
+        if self.command == GameplayCommand::StopMovement
+            && matches!(self.origin, PlanOrigin::SystemPolicy | PlanOrigin::Recovery)
+        {
+            self.owned_stop_scope = Some(Box::new(scope));
+        }
+        self
+    }
+
+    pub fn owned_stop_scope(&self) -> Option<OwnedStopScope> {
+        self.owned_stop_scope.as_deref().copied()
+    }
+
     pub fn into_command(self) -> GameplayCommand {
         self.command
     }

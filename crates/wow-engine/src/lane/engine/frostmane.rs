@@ -21,17 +21,22 @@ impl LaneEngine {
         {
             return true;
         }
-        if self.frostmane_exploration_sent {
-            self.defer_frostmane_exploration();
-            self.waiting(
-                "Frostmane Hold exploration submitted; waiting for authoritative quest completion"
-                    .into(),
-            );
-            return true;
-        }
         let Some(player) = self.authoritative_player_id() else {
             return true;
         };
+        if let Some(attempt) = self.frostmane_exploration_attempt {
+            if attempt.payload == player {
+                self.defer_frostmane_exploration();
+                self.waiting(if Instant::now() < attempt.deadline {
+                    "Frostmane Hold exploration submitted; awaiting authoritative quest completion".into()
+                } else {
+                    "Frostmane Hold exploration confirmation expired; deferring uncertain credit without replay".into()
+                });
+                return true;
+            }
+            // A different authoritative character does not inherit this attempt.
+            self.frostmane_exploration_attempt = None;
+        }
         let Some(from) = frostmane::eligible_position(snapshot, player) else {
             self.defer_frostmane_exploration();
             self.waiting("Frostmane Hold exploration is waiting for the verified living player to be safe on map 0".into());
@@ -49,9 +54,6 @@ impl LaneEngine {
             let running = self
                 .propose_command(GameplayCommand::ExploreFrostmaneHold { player }, true)
                 .await;
-            if self.last_dispatch == DispatchOutcome::Sent {
-                self.frostmane_exploration_sent = true;
-            }
             self.defer_frostmane_exploration();
             return running;
         }

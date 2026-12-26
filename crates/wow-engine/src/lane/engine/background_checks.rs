@@ -103,14 +103,27 @@ impl LaneEngine {
         None
     }
 
-    /// Only replaceable foreground movement/heading and optional travel casts
-    /// use nonblocking admission. A full channel is not a closed transport and
-    /// does not authorize a pending action or a physical progress claim. Other
-    /// actions retain existing delivery semantics (especially recovery stops).
+    /// Replaceable foreground movement/heading stays nonblocking. Ordinary
+    /// SystemPolicy actions wait at most one movement interval for a permit.
+    /// A full channel is not closed, and does not authorize a receipt or
+    /// progress claim. Scoped owned stops use the same bounded permit; their
+    /// physical obligation stays with the lane until exact stop evidence.
     pub(super) async fn queue_validated_proxy_action(
         &self,
         action: SendableAction,
     ) -> ProxyQueueResult {
+        let action = if action.command() == &GameplayCommand::StopMovement
+            && let Some(stop) = self.pending_owned_stop.as_ref()
+            && stop.same_physical_scope(&self.state)
+            && let (Some(player), Some(map)) = (stop.handoff.character, stop.handoff.map)
+        {
+            action.with_owned_stop_scope(wow_domain::OwnedStopScope {
+                player: EntityId(player),
+                map,
+            })
+        } else {
+            action
+        };
         let replaceable = action.origin() == PlanOrigin::SystemPolicy
             && match action.command() {
                 GameplayCommand::MoveTo(_) | GameplayCommand::FaceDirection { .. } => true,
@@ -132,6 +145,37 @@ impl LaneEngine {
                     ProxyQueueResult::Backpressure
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => ProxyQueueResult::Closed,
+            }
+        } else if (action.origin() == PlanOrigin::SystemPolicy
+            && !matches!(action.command(), GameplayCommand::StopMovement))
+            || action.owned_stop_scope().is_some()
+        {
+            let id = action.id();
+            match self.proxy.try_reserve() {
+                Ok(permit) => {
+                    permit.send(WorkerToProxy::Action(action));
+                    ProxyQueueResult::Sent
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => ProxyQueueResult::Closed,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    match tokio::time::timeout(MOVEMENT_STEP_INTERVAL, self.proxy.reserve()).await {
+                        Ok(Ok(permit))
+                            if self.state.runnable()
+                                && action.stamp() == self.state.stamp()
+                                && self.rx.is_empty() =>
+                        {
+                            permit.send(WorkerToProxy::Action(action));
+                            ProxyQueueResult::Sent
+                        }
+                        Ok(Err(_)) => ProxyQueueResult::Closed,
+                        // The reserved permit was not sent, or the wait timed out.
+                        // A queued lane message must get its authority check first.
+                        _ => {
+                            self.diagnostic(DiagnosticStream::Transition, "ordinary_action_backpressure", serde_json::json!({"action_id":id,"pending_lane_messages":self.rx.len(),"queue_capacity":self.proxy.capacity()}));
+                            ProxyQueueResult::Backpressure
+                        }
+                    }
+                }
             }
         } else if self.proxy.send(WorkerToProxy::Action(action)).await.is_ok() {
             ProxyQueueResult::Sent
@@ -247,6 +291,94 @@ mod tests {
         assert_eq!(
             engine.background_wake(PlayerLifeStatus::Alive, None, false, true),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_proxy_admission_is_bounded_and_never_arms_unsent_sale() {
+        let (mut engine, mut out, vendor, _) = vendor_sale_fixture(5);
+        let capacity = engine.proxy.capacity();
+        for item in 1000..1000 + capacity as u32 {
+            assert!(
+                engine
+                    .propose_command(GameplayCommand::QueryItem { item }, false)
+                    .await
+            );
+            assert_eq!(engine.last_dispatch, DispatchOutcome::Sent);
+        }
+        assert_eq!(engine.proxy.capacity(), 0);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                engine.tick_vendor_sales(&snapshot, VendorSalePurpose::Nearby(vendor))
+            )
+            .await
+            .expect("ordinary queue must yield"),
+            Some(true)
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(engine.bag_relief_sale_pending.is_none());
+        for _ in 0..capacity {
+            assert!(
+                matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if matches!(action.command(), GameplayCommand::QueryItem { .. }))
+            );
+        }
+        assert!(out.try_recv().is_err(), "no deferred implicit send");
+        assert!(
+            engine
+                .propose_command(GameplayCommand::QueryItem { item: 2000 }, false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Sent);
+        assert!(
+            matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::QueryItem { item: 2000 })
+        );
+        drop(out);
+        assert!(
+            !engine
+                .propose_command(GameplayCommand::QueryItem { item: 2001 }, false)
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::TransportClosed);
+    }
+
+    #[tokio::test]
+    async fn delayed_ordinary_proxy_permit_yields_to_pending_lane_authority_message() {
+        let (mut engine, mut out, _, _) = vendor_sale_fixture(5);
+        let (lane_tx, lane_rx) = mpsc::channel(1);
+        engine.rx = lane_rx;
+        let capacity = engine.proxy.capacity();
+        for item in 1000..1000 + capacity as u32 {
+            assert!(
+                engine
+                    .propose_command(GameplayCommand::QueryItem { item }, false)
+                    .await
+            );
+        }
+        // A lane message not yet reduced prevents delayed ordinary permission
+        // from being used on the old snapshot.
+        lane_tx
+            .send(LaneMessage::Observation(ProtocolObservation::Money {
+                copper: 500,
+            }))
+            .await
+            .unwrap();
+        let (running, drained) = tokio::join!(
+            engine.propose_command(GameplayCommand::QueryItem { item: 2000 }, false),
+            out.recv()
+        );
+        assert!(running);
+        assert!(drained.is_some());
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        for _ in 1..capacity {
+            assert!(
+                matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if matches!(action.command(), GameplayCommand::QueryItem { .. }))
+            );
+        }
+        assert!(
+            out.try_recv().is_err(),
+            "delayed permit never sent stale work"
         );
     }
 

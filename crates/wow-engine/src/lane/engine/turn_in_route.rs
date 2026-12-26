@@ -536,7 +536,7 @@ pub(super) fn compare_geometry_flanks(
                     error: NavigationError::RetryExhausted.into(),
                 });
             }
-            validate(plan, cancelled)
+            validate(plan, cancelled).map(|_| None)
         },
         report,
     )
@@ -666,6 +666,7 @@ mod tests {
         let validate = |plan: &PlannedRoute, cancelled: &(dyn Fn() -> bool + Sync)| {
             controller
                 .preview_ground_route_prefix(plan, start, 0.98, 5., true, cancelled)
+                .map(|_| ())
                 .map_err(|failure| RouteCandidateRejection::from(failure.error))
         };
         let selected = compare_geometry_flanks(

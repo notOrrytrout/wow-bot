@@ -247,7 +247,9 @@ pub fn reduce_with_movement_provenance(
     let mut delta = StateDelta::default();
     if matches!(
         &observation,
-        ProtocolObservation::MovementPrediction(_) | ProtocolObservation::FacingWritten { .. }
+        ProtocolObservation::MovementPrediction(_)
+            | ProtocolObservation::FacingWritten { .. }
+            | ProtocolObservation::StopWritten { .. }
     ) {
         delta.revision = state.revision;
         return delta;
@@ -299,6 +301,7 @@ pub fn reduce_with_movement_provenance(
         ProtocolObservation::ProjectionPerformance(_)
         | ProtocolObservation::SocialChat { .. }
         | ProtocolObservation::FacingWritten { .. }
+        | ProtocolObservation::StopWritten { .. }
         | ProtocolObservation::MovementPrediction(_)
         | ProtocolObservation::QuestDirectOffer { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
@@ -843,7 +846,8 @@ pub fn reduce_with_movement_provenance(
             advance_loot_generation(state, ownership);
             delta.changed.push("inventory".into());
         }
-        ProtocolObservation::LootRejected { .. } => {}
+        ProtocolObservation::LootRejected { .. }
+        | ProtocolObservation::LootReleasedWithoutWindow { .. } => {}
         ProtocolObservation::LootClosed { ownership } => {
             // A delayed release cannot close a window opened by a different
             // owner. With no current owner, retain the receipt as a generation

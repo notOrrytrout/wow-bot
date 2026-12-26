@@ -27,6 +27,11 @@ impl LaneEngine {
             return None;
         }
         let now = Instant::now();
+        if snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && !self.maintenance_transactions_idle(now)
+        {
+            return None;
+        }
         let (spell, player) = wow_policy::maintenance::select_confirmed_warlock_summon(
             snapshot,
             &self.maintenance_retry_after,
@@ -50,6 +55,13 @@ impl LaneEngine {
         let running = self
             .propose_command(GameplayCommand::SummonPet { spell, player }, false)
             .await;
+        if running && self.last_dispatch == DispatchOutcome::Rejected {
+            // A definite non-send cannot establish a pet confirmation lease.
+            // Delay only this existing family and let valid voluntary work run.
+            self.maintenance_retry_after
+                .insert((spell, player), now + Duration::from_secs(15));
+            return None;
+        }
         if self.last_dispatch == DispatchOutcome::Sent {
             self.maintenance_retry_after
                 .insert((spell, player), now + Duration::from_secs(15));

@@ -65,6 +65,7 @@ impl ProcessingEvidence {
                 self.closed = true;
             }
             ProtocolObservation::LootRejected { target, .. }
+            | ProtocolObservation::LootReleasedWithoutWindow { target, .. }
                 if *target == self.selection.item_guid =>
             {
                 return Some(("processing_unconfirmed", "processing_loot_rejected"));

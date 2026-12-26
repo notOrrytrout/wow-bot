@@ -5,6 +5,10 @@ const INTERACTION_FACING_TOLERANCE: f32 = PI / 4.0;
 const CAST_FACING_TOLERANCE: f32 = PI / 9.0;
 const INTERACTION_MAX_RANGE: f32 = 5.0;
 const INTERACTION_APPROACH_RANGE: f32 = 4.0;
+// True reward/turn-in stages use the smaller local arrival envelope.
+pub const TURN_IN_INTERACTION_MAX_RANGE: f32 = 3.75;
+const TURN_IN_INTERACTION_APPROACH_RANGE: f32 = 3.0;
+const TURN_IN_NPC_FRONT_TOLERANCE: f32 = 0.6;
 // Keep the corpse approach inside the server interaction limit.
 const CORPSE_LOOT_SAFE_RANGE: f32 = 2.5;
 pub const NPC_FRONT_STANDOFF: f32 = 2.0;
@@ -89,7 +93,26 @@ pub enum ServerRangeCorrection {
     MoveFarther,
 }
 
+fn quest_turn_in_giver(command: &GameplayCommand) -> Option<EntityId> {
+    match command {
+        GameplayCommand::TurnInQuest { giver, .. }
+        | GameplayCommand::RequestQuestReward { giver, .. }
+        | GameplayCommand::ChooseQuestReward { giver, .. } => Some(*giver),
+        _ => None,
+    }
+}
+
 pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
+    if let Some(target) = quest_turn_in_giver(command) {
+        return Some(SpatialProfile {
+            target,
+            minimum_range: 0.,
+            maximum_range: TURN_IN_INTERACTION_MAX_RANGE,
+            approach_range: TURN_IN_INTERACTION_APPROACH_RANGE,
+            facing_tolerance: Some(INTERACTION_FACING_TOLERANCE),
+            requires_line_of_sight: true,
+        });
+    }
     let (
         target,
         minimum_range,
@@ -130,9 +153,6 @@ pub fn profile(command: &GameplayCommand) -> Option<SpatialProfile> {
             ..
         }
         | GameplayCommand::AcceptQuest { giver: target, .. }
-        | GameplayCommand::TurnInQuest { giver: target, .. }
-        | GameplayCommand::RequestQuestReward { giver: target, .. }
-        | GameplayCommand::ChooseQuestReward { giver: target, .. }
         | GameplayCommand::VendorBuy { vendor: target, .. }
         | GameplayCommand::VendorList { vendor: target }
         | GameplayCommand::VendorSell { vendor: target, .. } => (
@@ -425,17 +445,15 @@ fn target_approach_point(target: WorldPosition, angle_offset: f32, standoff: f32
 }
 
 fn requires_npc_front_approach(command: &GameplayCommand) -> bool {
-    matches!(
-        command,
-        GameplayCommand::Interact(_)
-            | GameplayCommand::AcceptQuest { .. }
-            | GameplayCommand::TurnInQuest { .. }
-            | GameplayCommand::RequestQuestReward { .. }
-            | GameplayCommand::ChooseQuestReward { .. }
-            | GameplayCommand::VendorBuy { .. }
-            | GameplayCommand::VendorList { .. }
-            | GameplayCommand::VendorSell { .. }
-    )
+    quest_turn_in_giver(command).is_some()
+        || matches!(
+            command,
+            GameplayCommand::Interact(_)
+                | GameplayCommand::AcceptQuest { .. }
+                | GameplayCommand::VendorBuy { .. }
+                | GameplayCommand::VendorList { .. }
+                | GameplayCommand::VendorSell { .. }
+        )
 }
 
 pub fn npc_front_approach_target(command: &GameplayCommand) -> Option<EntityId> {
@@ -465,10 +483,15 @@ pub fn movement_requirement(
     }
     if requires_npc_front_approach(command) {
         let destination = npc_front_approach_point(target, NPC_FRONT_STANDOFF)?;
-        (movement_distance(snapshot, mover.point, destination) > NPC_FRONT_TOLERANCE).then_some(
+        let tolerance = if quest_turn_in_giver(command).is_some() {
+            TURN_IN_NPC_FRONT_TOLERANCE
+        } else {
+            NPC_FRONT_TOLERANCE
+        };
+        (movement_distance(snapshot, mover.point, destination) > tolerance).then_some(
             MovementRequirement {
                 destination,
-                acceptable_range: NPC_FRONT_TOLERANCE,
+                acceptable_range: tolerance,
             },
         )
     } else if matches!(command, GameplayCommand::Loot(_)) {
@@ -1031,7 +1054,56 @@ mod tests {
     }
 
     #[test]
-    fn npc_turn_in_approach_targets_two_yards_with_eight_tenths_tolerance() {
+    fn turn_in_radius_all_reward_stages_share_tighter_range_and_unchanged_standoff() {
+        let giver = EntityId(7);
+        for command in [
+            GameplayCommand::TurnInQuest { quest: 170, giver },
+            GameplayCommand::RequestQuestReward { quest: 170, giver },
+            GameplayCommand::ChooseQuestReward {
+                quest: 170,
+                giver,
+                reward: 0,
+            },
+        ] {
+            let profile = profile(&command).unwrap();
+            assert_eq!(profile.maximum_range, 3.75);
+            assert_eq!(profile.approach_range, 3.);
+            let (mover, target) = positions_at_x(3.75, 0.);
+            assert_eq!(is_in_range(&snapshot(mover, target), &command), Some(true));
+            let (mover, target) = positions_at_x(3.76, 0.);
+            assert_eq!(is_in_range(&snapshot(mover, target), &command), Some(false));
+            let requirement = movement_requirement(&snapshot(mover, target), &command).unwrap();
+            assert_eq!(requirement.destination, Vec3::new(2., 0., 5.));
+            assert_eq!(requirement.acceptable_range, 0.6);
+            let (mover, target) = positions_at_x(2.59, 0.);
+            assert!(movement_requirement(&snapshot(mover, target), &command).is_none());
+            let (mover, target) = positions_at_x(2.61, 0.);
+            assert!(movement_requirement(&snapshot(mover, target), &command).is_some());
+        }
+    }
+
+    #[test]
+    fn turn_in_radius_does_not_change_accept_interact_or_vendor_approaches() {
+        let giver = EntityId(7);
+        for command in [
+            GameplayCommand::AcceptQuest { quest: 170, giver },
+            GameplayCommand::Interact(giver),
+            GameplayCommand::VendorList { vendor: giver },
+        ] {
+            let profile = profile(&command).unwrap();
+            assert_eq!(profile.maximum_range, 5.);
+            assert_eq!(profile.approach_range, 4.);
+            let (mover, target) = positions_at_x(5., 0.);
+            let snapshot = snapshot(mover, target);
+            assert_eq!(is_in_range(&snapshot, &command), Some(true));
+            let req = movement_requirement(&snapshot, &command).unwrap();
+            assert_eq!(req.destination, Vec3::new(2., 0., 5.));
+            assert_eq!(req.acceptable_range, 0.8);
+        }
+    }
+
+    #[test]
+    fn npc_turn_in_approach_targets_two_yards_with_six_tenths_tolerance() {
         let s = snapshot(
             WorldPosition {
                 map: 1,
@@ -1054,7 +1126,7 @@ mod tests {
         .expect("NPC front approach is required");
 
         assert_eq!(requirement.destination, Vec3::new(2.0, 0.0, 0.0));
-        assert_eq!(requirement.acceptable_range, 0.8);
+        assert_eq!(requirement.acceptable_range, 0.6);
     }
 
     #[test]
@@ -1093,7 +1165,7 @@ mod tests {
         let mut s = snapshot(
             WorldPosition {
                 map: 1,
-                point: Vec3::new(NPC_FRONT_STANDOFF, 0.799_881_76, 2.5),
+                point: Vec3::new(NPC_FRONT_STANDOFF, 0.599_881_76, 2.5),
                 orientation: 0.0,
             },
             WorldPosition {
@@ -1107,7 +1179,7 @@ mod tests {
             giver: EntityId(7),
         };
 
-        // Ground movement reports arrival at horizontal distance 0.799881756,
+        // Ground movement reports arrival at horizontal distance 0.599881756,
         // even though the active mover has a vertical offset from the NPC.
         assert!(movement_requirement(&s, &command).is_none());
 

@@ -33,7 +33,7 @@ pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option
 const CAST_EVIDENCE_WINDOW: Duration = Duration::from_secs(15);
 /// Preserve the old bounded retry window only for an unanswered ordinary
 /// cast, not all actions against the same target.
-const RECOVERY_CAST_RESPONSE_WAIT: Duration = Duration::from_millis(2750);
+pub(super) const RECOVERY_CAST_RESPONSE_WAIT: Duration = Duration::from_millis(2750);
 
 pub(super) fn within_cast_evidence_window(sent: Instant, now: Instant) -> bool {
     now.saturating_duration_since(sent) <= CAST_EVIDENCE_WINDOW
@@ -141,6 +141,35 @@ impl CombatEvidence {
         self.pending.as_ref().is_some_and(|cast| {
             now.saturating_duration_since(cast.sent_at) < RECOVERY_CAST_RESPONSE_WAIT
         })
+    }
+
+    /// The active cast packet has no target. Correlate only the bounded
+    /// current player request, not the last rotation or a diagnostic string.
+    pub(super) fn settling_target(
+        &self,
+        state: &AuthoritativeState,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Option<EntityId> {
+        let pending = self.pending.as_ref()?;
+        let player = state.session.character_guid.map(EntityId)?;
+        if !within_cast_evidence_window(pending.sent_at, now) {
+            return None;
+        }
+        if let Some(active) = state.active_casts.get(&player) {
+            let matches_request =
+                active.spell == pending.spell && active.started_at_ms >= pending.sent_unix_ms;
+            if active.ends_at_ms > wall_ms {
+                return matches_request.then_some(pending.target).flatten();
+            }
+            // The observed end is the bound; don't add a post-cast wait.
+            if matches_request {
+                return None;
+            }
+        }
+        self.awaiting_recovery_cast_response(now)
+            .then_some(pending.target)
+            .flatten()
     }
 
     #[cfg(test)]
@@ -253,6 +282,63 @@ impl CombatEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settling_corpse_target_is_exact_and_bounded_by_response_or_observed_end() {
+        let target = EntityId(2);
+        let player = EntityId(1);
+        let now = Instant::now();
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(player.0);
+        let mut evidence = CombatEvidence::default();
+        evidence.record_cast(ActionId(1), 133, Some(target), now);
+        let sent = evidence.pending.as_ref().unwrap().sent_unix_ms;
+        assert_eq!(evidence.settling_target(&state, now, sent), Some(target));
+        assert_eq!(
+            evidence.settling_target(&state, now + RECOVERY_CAST_RESPONSE_WAIT, sent + 2750),
+            None
+        );
+        state.active_casts.insert(
+            player,
+            wow_state::ActiveCastState {
+                spell: 133,
+                started_at_ms: sent,
+                ends_at_ms: sent + 4000,
+            },
+        );
+        assert_eq!(
+            evidence.settling_target(&state, now + Duration::from_secs(3), sent + 3000),
+            Some(target)
+        );
+        assert_eq!(
+            evidence.settling_target(&state, now + Duration::from_secs(1), sent + 4000),
+            None,
+            "observed end must not add a response delay"
+        );
+        state.active_casts.get_mut(&player).unwrap().spell = 143;
+        assert_eq!(evidence.settling_target(&state, now, sent), None);
+        state.active_casts.get_mut(&player).unwrap().spell = 133;
+        state.active_casts.get_mut(&player).unwrap().started_at_ms = sent.saturating_sub(1);
+        assert_eq!(evidence.settling_target(&state, now, sent), None);
+        state.active_casts.get_mut(&player).unwrap().started_at_ms = sent;
+        assert_eq!(
+            evidence.settling_target(
+                &state,
+                now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1),
+                sent + 1000
+            ),
+            None
+        );
+        evidence.observe(
+            &ProtocolObservation::CastFinished {
+                caster: player,
+                spell: 133,
+            },
+            Some(player),
+            now,
+        );
+        assert_eq!(evidence.settling_target(&state, now, sent), None);
+    }
 
     #[test]
     fn recovery_cast_wait_is_bounded_and_released_by_matching_server_result() {

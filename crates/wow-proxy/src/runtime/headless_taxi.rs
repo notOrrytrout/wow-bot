@@ -465,6 +465,7 @@ mod tests {
         GameplayDispatch::BotAction {
             command,
             action_id: None,
+            owned_stop_scope: None,
             generation: owner.generation,
             movement_epoch: owner.movement_epoch,
             sequence: 1,

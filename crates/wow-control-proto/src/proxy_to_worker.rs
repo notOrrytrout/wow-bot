@@ -82,6 +82,50 @@ mod tests {
     }
 
     #[test]
+    fn owned_stop_write_roundtrips_exact_local_evidence() {
+        use wow_domain::{ActionId, EntityId, WorldPosition};
+        use wow_state::{LocalMovementPrediction, position::MovementProvenance};
+        let position = WorldPosition::default();
+        let prediction = LocalMovementPrediction {
+            source: MovementProvenance::BotPrediction,
+            owner: OwnershipGeneration(4),
+            epoch: MovementEpoch(6),
+            mover: EntityId(1),
+            client_time: 8,
+            observation: ProtocolObservation::StopWritten {
+                action: ActionId(91),
+                mover: EntityId(1),
+                position,
+                flags: 2,
+                client_time: 8,
+            },
+        };
+        let wire = ProxyToWorker::observation(ProtocolObservation::MovementPrediction(Box::new(
+            prediction,
+        )));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(
+            matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),
+            ProxyToWorker::Observation(value) if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                if pred.position() == Some(position) && matches!(pred.observation, ProtocolObservation::StopWritten { action: ActionId(91), flags: 2, client_time: 8, .. })))
+        );
+    }
+
+    #[test]
+    fn loot_release_keeps_exact_local_action_identity() {
+        let wire = ProxyToWorker::observation(ProtocolObservation::LootReleasedWithoutWindow {
+            target: wow_domain::EntityId(42),
+            action: wow_domain::ActionId(91),
+        });
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(
+            matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
+            if matches!(*value, ProtocolObservation::LootReleasedWithoutWindow { target: wow_domain::EntityId(42), action: wow_domain::ActionId(91) }))
+        );
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 10);
+    }
+
+    #[test]
     fn observation_keeps_the_original_wire_format() {
         let json = r#"{"Observation":{"EnteredWorld":{"character_guid":1,"position":null}}}"#;
         let message = ProxyToWorker::observation(ProtocolObservation::EnteredWorld {

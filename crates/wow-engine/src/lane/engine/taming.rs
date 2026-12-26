@@ -27,6 +27,48 @@ impl TamingLesson {
 }
 
 impl LaneEngine {
+    pub(super) fn taming_lesson_for_command(
+        &self,
+        command: &GameplayCommand,
+    ) -> Option<(u32, EntityId, EntityId)> {
+        let GameplayCommand::UseItemInstance {
+            item,
+            item_guid,
+            spell,
+            target: Some(target),
+            cast_count: 0,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        let state = &self.state.authoritative;
+        if state.capabilities.class_id != Some(3) {
+            return None;
+        }
+        let entity = state.entities.0.get(target)?;
+        state.quests.active.iter().find_map(|(&quest, progress)| {
+            let lesson = TamingLesson::for_quest(quest)?;
+            (!progress.complete
+                && lesson.item == *item
+                && lesson.spell == *spell
+                && entity.entry == lesson.creature
+                && entity.kind == wow_state::entities::EntityKind::Unit
+                && state
+                    .quests
+                    .definitions
+                    .get(&quest)
+                    .is_some_and(|definition| {
+                        definition.targets.is_empty()
+                            && definition
+                                .items
+                                .iter()
+                                .any(|objective| objective.item == *item)
+                    }))
+            .then_some((quest, *item_guid, *target))
+        })
+    }
+
     pub(super) async fn tick_hunter_taming(&mut self, quest: u32, lesson: TamingLesson) -> bool {
         let state = &self.state.authoritative;
         let Some(player) = self.authoritative_player_id() else {
@@ -79,8 +121,14 @@ impl LaneEngine {
             ));
             return true;
         }
-        if self.taming_lesson_attempts.contains(&quest) {
-            self.waiting(format!("hunter quest {quest} already used its rod once; waiting for authoritative completion"));
+        if let Some(receipt) = self.taming_lesson_attempts.get(&quest)
+            && receipt.context.character == Some(player.0)
+        {
+            self.waiting(if Instant::now() < receipt.deadline {
+                format!("hunter quest {quest} rod submitted; awaiting authoritative completion")
+            } else {
+                format!("hunter quest {quest} rod confirmation expired; deferring uncertain use without replay")
+            });
             return true;
         }
         let snapshot = Snapshot::from_state(state);
@@ -96,8 +144,8 @@ impl LaneEngine {
         match item_use_metadata_status(&snapshot, lesson.item, lesson.spell) {
             ItemUseMetadataStatus::Matches => {}
             ItemUseMetadataStatus::Missing => {
-                if !self.queried_item_templates.contains_key(&lesson.item) {
-                    return self.query_item_template_once(lesson.item).await;
+                if self.item_template_retry_ready(lesson.item, Instant::now()) {
+                    return self.request_item_template(lesson.item).await;
                 }
                 self.waiting(format!(
                     "hunter quest {quest} is waiting for authoritative rod metadata"
@@ -147,11 +195,7 @@ impl LaneEngine {
             .map(|(target, _)| target);
         if let Some(target) = target {
             self.last_dispatch = DispatchOutcome::Rejected;
-            let running = self.propose_command(action(target), true).await;
-            if running && self.last_dispatch == DispatchOutcome::Sent {
-                self.taming_lesson_attempts.insert(quest);
-            }
-            return running;
+            return self.propose_command(action(target), true).await;
         }
         self.waiting(format!("hunter quest {quest} is waiting for the correct living beast in the local interaction envelope"));
         true

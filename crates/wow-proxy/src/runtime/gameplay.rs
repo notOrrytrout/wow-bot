@@ -319,34 +319,46 @@ impl MovementClock {
     }
 }
 
-pub(super) fn parse_server_near_teleport(body: &[u8]) -> Option<(EntityId, u32, Vec3, f32)> {
-    let (&mask, mut rest) = body.split_first()?;
-    let mut guid = 0_u64;
-    for index in 0..8 {
-        if mask & (1 << index) != 0 {
-            let (&byte, tail) = rest.split_first()?;
-            rest = tail;
-            guid |= u64::from(byte) << (index * 8);
-        }
-    }
-    if guid == 0 {
-        return None;
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct NearTeleportRequest {
+    pub mover: EntityId,
+    pub order: u32,
+    pub flags: u32,
+    pub point: Vec3,
+    pub orientation: f32,
+}
 
-    // Server near-teleport requests contain packed mover GUID, order counter,
-    // then MovementInfo. The client ACK contains the GUID, flags, and its own
-    // movement timestamp.
-    let movement = rest.get(4..)?;
-    let flags = u32::from_le_bytes(movement.get(..4)?.try_into().ok()?);
-    let position = movement.get(10..26)?;
-    let x = f32::from_le_bytes(position.get(..4)?.try_into().ok()?);
-    let y = f32::from_le_bytes(position.get(4..8)?.try_into().ok()?);
-    let z = f32::from_le_bytes(position.get(8..12)?.try_into().ok()?);
-    let orientation = f32::from_le_bytes(position.get(12..16)?.try_into().ok()?);
-    let point = Vec3::new(x, y, z);
-    (orientation.is_finite()
+pub(super) fn parse_server_near_teleport(body: &[u8]) -> Option<NearTeleportRequest> {
+    let mut cursor = 0;
+    let mover = EntityId(read_packed_guid(body, &mut cursor)?);
+    let order = read_u32(body, &mut cursor)?;
+    let (flags, _, point, orientation) = decode_movement_info_payload(body, &mut cursor)?;
+    (mover.0 != 0
+        && cursor == body.len()
+        && orientation.is_finite()
         && validate_movement_position(None, point, 0, MovementSource::Player).is_ok())
-    .then_some((EntityId(guid), flags, point, orientation))
+    .then_some(NearTeleportRequest {
+        mover,
+        order,
+        flags,
+        point,
+        orientation,
+    })
+}
+
+pub(super) fn encode_near_teleport_ack(
+    mover: EntityId,
+    client_flags: u32,
+    client_time: u32,
+) -> ClientFrame {
+    let mut body = Vec::with_capacity(17);
+    push_packed_guid(&mut body, mover);
+    body.extend_from_slice(&client_flags.to_le_bytes());
+    body.extend_from_slice(&client_time.to_le_bytes());
+    ClientFrame {
+        opcode: 0x00C7,
+        body,
+    }
 }
 
 fn timestamp_is_after(candidate: u32, previous: u32) -> bool {
@@ -1476,9 +1488,8 @@ pub(super) fn parse_force_run_speed_change(body: &[u8]) -> Option<(EntityId, u32
 }
 
 const ROOT: u32 = 0x0000_0800;
-const MOVING_FLAGS: u32 = 0x04C0_30CF;
 pub(super) fn has_movement_flags(flags: u32) -> bool {
-    flags & MOVING_FLAGS != 0
+    wow_state::position::has_movement_flags(flags)
 }
 pub(super) const FORCE_ROOT: u32 = 0x00E8;
 pub(super) const FORCE_UNROOT: u32 = 0x00EA;
@@ -1497,7 +1508,7 @@ impl PlayerMotion {
 
     pub fn root_flags(flags: u32, rooted: bool) -> u32 {
         if rooted {
-            (flags & !MOVING_FLAGS) | ROOT
+            (flags & !wow_state::position::MOVING_FLAGS) | ROOT
         } else {
             flags & !ROOT
         }
@@ -1571,7 +1582,6 @@ pub(super) struct MovementCorrectionExpectation {
     pub ack_opcode: u32,
     pub mover: EntityId,
     pub counter: u32,
-    pub near_teleport_flags: Option<u32>,
 }
 
 fn decode_movement_info_payload(body: &[u8], cursor: &mut usize) -> Option<(u32, u32, Vec3, f32)> {
@@ -1813,20 +1823,16 @@ pub(super) fn movement_correction_expectation(
         return None;
     }
     let counter = read_u32(body, &mut cursor)?;
-    let near_teleport_flags = if request_opcode == 0x00C7 {
-        let (flags, _, _, _) = decode_movement_info_payload(body, &mut cursor)?;
-        if cursor != body.len() {
-            return None;
-        }
-        Some(flags)
-    } else {
-        None
-    };
+    if request_opcode == 0x00C7 {
+        // The near request has a full MovementInfo; client ACK flags are
+        // independent of both the order counter and server movement flags.
+        parse_server_near_teleport(body)?;
+    }
+
     Some(MovementCorrectionExpectation {
         ack_opcode,
         mover,
         counter,
-        near_teleport_flags,
     })
 }
 
@@ -1841,10 +1847,10 @@ pub(super) fn validate_movement_correction_ack(
     let format = correction_ack_format(opcode)
         .ok_or("unsupported movement correction acknowledgement opcode")?;
     if format == CorrectionAckFormat::NearTeleport {
-        let (mover, flags, _) = decode_near_teleport_ack(body)
+        let (mover, _, _) = decode_near_teleport_ack(body)
             .ok_or("near-teleport acknowledgement has malformed layout")?;
-        if mover != expectation.mover || expectation.near_teleport_flags != Some(flags) {
-            return Err("near-teleport acknowledgement mover or flags do not match request");
+        if mover != expectation.mover {
+            return Err("near-teleport acknowledgement mover does not match request");
         }
         return Ok(mover);
     }
@@ -2967,6 +2973,60 @@ mod movement_clock_tests {
     fn recent_bot_echo_match_takes_precedence_over_takeover_classification() {
         assert!(should_suppress_bot_echo(true));
         assert!(!should_suppress_bot_echo(false));
+    }
+
+    #[test]
+    fn near_teleport_request_requires_complete_movement_info() {
+        let mover = EntityId(7);
+        let point = Vec3::new(12.0, 25.0, 3.0);
+        let movement = encode_simple_movement(mover, 0, 123, point, 0.5);
+        let mut request = Vec::new();
+        push_packed_guid(&mut request, mover);
+        let guid_len = request.len();
+        request.extend_from_slice(&33_u32.to_le_bytes());
+        request.extend_from_slice(&movement[guid_len..]);
+        assert_eq!(
+            parse_server_near_teleport(&request),
+            Some(NearTeleportRequest {
+                mover,
+                order: 33,
+                flags: 0,
+                point,
+                orientation: 0.5
+            })
+        );
+        // The server MovementInfo has a fall-time field even when grounded.
+        assert!(
+            parse_server_near_teleport(&request[..request.len() - 1]).is_none(),
+            "missing fall-time byte cannot create a relocation lease"
+        );
+        request.push(0);
+        assert!(
+            parse_server_near_teleport(&request).is_none(),
+            "trailing bytes cannot create a relocation lease"
+        );
+    }
+
+    #[test]
+    fn near_teleport_ack_shared_correction_contract_does_not_require_flag_echo() {
+        let mover = EntityId(7);
+        let movement = encode_simple_movement(mover, 0, 123, Vec3::new(12.0, 25.0, 3.0), 0.5);
+        let mut request = Vec::new();
+        push_packed_guid(&mut request, mover);
+        let guid_len = request.len();
+        request.extend_from_slice(&33_u32.to_le_bytes());
+        request.extend_from_slice(&movement[guid_len..]);
+        let expected =
+            movement_correction_expectation(0x00C7, &request).expect("known server request");
+        assert_eq!(expected.counter, 33);
+        let mut ack = Vec::new();
+        push_packed_guid(&mut ack, mover);
+        ack.extend_from_slice(&7_u32.to_le_bytes());
+        ack.extend_from_slice(&999_u32.to_le_bytes());
+        assert_eq!(
+            validate_movement_correction_ack(0x00C7, &ack, expected),
+            Ok(mover)
+        );
     }
 
     #[test]

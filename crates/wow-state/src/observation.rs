@@ -40,6 +40,17 @@ impl LocalMovementPrediction {
             } if *mover == self.mover && self.source == MovementProvenance::BotPrediction => {
                 *position
             }
+            ProtocolObservation::StopWritten {
+                mover,
+                position,
+                client_time,
+                ..
+            } if *mover == self.mover
+                && *client_time == self.client_time
+                && self.source == MovementProvenance::BotPrediction =>
+            {
+                *position
+            }
             _ => return None,
         };
         (position.point.is_finite() && position.orientation.is_finite()).then_some(position)
@@ -95,6 +106,15 @@ pub enum ProtocolObservation {
         action: ActionId,
         mover: EntityId,
         position: WorldPosition,
+    },
+    /// Exact bot stop packet written upstream under the movement fence.
+    /// This is local evidence, not a server acknowledgement.
+    StopWritten {
+        action: ActionId,
+        mover: EntityId,
+        position: WorldPosition,
+        flags: u32,
+        client_time: u32,
     },
     RunSpeedChanged {
         yards_per_second: f32,
@@ -208,6 +228,12 @@ pub enum ProtocolObservation {
         target: EntityId,
         loot_type: u8,
         error: Option<u8>,
+    },
+    /// A matching bot lease received a release before any loot response.
+    /// Action identifies the local serialized request, not a realm action ID.
+    LootReleasedWithoutWindow {
+        target: EntityId,
+        action: ActionId,
     },
     LootClosed {
         ownership: LootOwnership,

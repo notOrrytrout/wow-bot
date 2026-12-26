@@ -3,8 +3,7 @@
 //! traversal or long exterior approach proof. All execution still uses the
 //! ordinary route planner, authority, safety and checked movement executor.
 use super::{
-    DispatchOutcome, LaneEngine, MovementHandoff, MovementStopDisposition, PendingMovement,
-    ShortRecoveryDispatch,
+    DispatchOutcome, LaneEngine, MovementHandoff, PendingMovement, ShortRecoveryDispatch,
     local_vision::{GiverEnvironmentTarget, VisionOwner},
 };
 use std::time::{Duration, Instant};
@@ -126,22 +125,6 @@ pub(super) struct AbbeyIngress {
 #[derive(Clone, Copy, Debug)]
 struct IngressStop {
     handoff: MovementHandoff,
-    action: ActionId,
-    transport: Option<bool>,
-}
-impl IngressStop {
-    fn transport_result(&mut self, action: ActionId, accepted: bool) {
-        if self.action == action {
-            self.transport = Some(self.transport.unwrap_or(true) && accepted);
-        }
-    }
-    fn settled(self, state: &super::LaneState) -> bool {
-        self.transport == Some(true)
-            && self.handoff.context_matches(state)
-            && self
-                .handoff
-                .operationally_stationary(&state.authoritative.position)
-    }
 }
 impl AbbeyIngress {
     pub(super) fn target(self) -> Vec3 {
@@ -153,9 +136,6 @@ impl AbbeyIngress {
     pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool) {
         if let Some(sent) = self.sent.as_mut() {
             sent.transport_result(action, accepted);
-        }
-        if let Some(stop) = self.stop.as_mut() {
-            stop.transport_result(action, accepted);
         }
     }
     pub(super) fn note_server_position(&mut self, pose: WorldPosition, revision: StateRevision) {
@@ -382,22 +362,18 @@ impl LaneEngine {
         let stop = if handoff.operationally_stationary(&self.state.authoritative.position) {
             None
         } else {
+            self.arm_owned_stop(handoff, wow_domain::PlanOrigin::SystemPolicy);
             self.last_dispatch = DispatchOutcome::Rejected;
-            let action = ActionId(self.next_action);
             let running = self
                 .propose_command(wow_domain::GameplayCommand::StopMovement, false)
                 .await;
             handoff.disposition =
                 MovementHandoff::dispatch_disposition(running, self.last_dispatch);
-            if handoff.disposition != MovementStopDisposition::StopQueued {
+            if !running || self.pending_owned_stop.is_none() {
                 self.release_static_geometry_recovery(movement, "abbey_ingress_stop_rejected");
                 return Some(IngressService::Released(handoff.driver_alive()));
             }
-            Some(IngressStop {
-                handoff,
-                action,
-                transport: None,
-            })
+            Some(IngressStop { handoff })
         };
         self.cancel_route_job();
         if let Some(controller) = &self.movement_controller {
@@ -443,13 +419,17 @@ impl LaneEngine {
         }
         ingress.giver = current.expect("context checked").0;
         if let Some(stop) = ingress.stop {
-            if !stop.handoff.context_matches(&self.state) || stop.transport == Some(false) {
+            if !stop.handoff.context_matches(&self.state) {
                 return Some(IngressService::Released(
                     self.fail_abbey_ingress(movement, "abbey_ingress_stop_context_changed")
                         .await,
                 ));
             }
-            if !stop.settled(&self.state) {
+            self.refresh_owned_stop();
+            if self.pending_owned_stop.is_some()
+                || self.state.authoritative.position.moving
+                || wow_state::position::has_movement_flags(self.state.authoritative.position.flags)
+            {
                 return Some(IngressService::Requeue);
             }
             let outside = self.movement_controller.as_ref().is_some_and(|controller| {
@@ -784,28 +764,30 @@ mod tests {
         engine.state.authoritative.position.moving = true;
         let mut handoff = MovementHandoff::capture(&engine.state, true);
         handoff.disposition = MovementHandoff::dispatch_disposition(true, DispatchOutcome::Sent);
-        let mut stop = IngressStop {
+        let mut stop = super::super::PendingOwnedStop {
             handoff,
-            action: ActionId(2),
-            transport: None,
+            origin: wow_domain::PlanOrigin::SystemPolicy,
+            action: Some(ActionId(2)),
+            actor_accepted: false,
+            written: None,
+            retry_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(3),
         };
         assert!(!stop.settled(&engine.state));
         engine.state.authoritative.position.client_time = 11;
         engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
         engine.state.authoritative.position.moving = false;
-        stop.transport_result(ActionId(1), true);
+        stop.actor_accepted = true;
         assert!(!stop.settled(&engine.state));
-        stop.transport_result(ActionId(2), true);
+        stop.written = Some((11, 0));
         assert!(stop.settled(&engine.state));
-        stop.transport_result(ActionId(2), false);
-        assert!(!stop.settled(&engine.state));
         assert_eq!(
             MovementHandoff::dispatch_disposition(true, DispatchOutcome::Rejected),
-            MovementStopDisposition::StopRejected
+            super::super::MovementStopDisposition::StopRejected
         );
         assert_eq!(
             MovementHandoff::dispatch_disposition(false, DispatchOutcome::Sent),
-            MovementStopDisposition::TransportClosed
+            super::super::MovementStopDisposition::TransportClosed
         );
     }
     #[tokio::test]

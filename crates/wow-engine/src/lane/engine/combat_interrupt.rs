@@ -19,12 +19,47 @@ impl From<&ActiveCastState> for CastKey {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InterruptAttempt {
+    cast: CastKey,
+    action: ActionId,
+    context: EconomicReceiptContext,
+}
+
 #[derive(Default)]
 pub(super) struct PveInterrupts {
-    attempted: BTreeMap<EntityId, CastKey>,
+    attempted: BTreeMap<EntityId, InterruptAttempt>,
+    retry_after: BTreeMap<EntityId, (CastKey, Instant)>,
 }
 
 impl LaneEngine {
+    pub(super) fn interrupt_transport_rejected(&mut self, action: ActionId) {
+        let now_ms = Millis::wall_clock_now().0;
+        let rejected = self
+            .pve_interrupts
+            .attempted
+            .iter()
+            .find_map(|(&target, attempt)| {
+                (attempt.action == action
+                    && attempt.context.matches(&self.state)
+                    && self
+                        .state
+                        .authoritative
+                        .active_casts
+                        .get(&target)
+                        .is_some_and(|cast| {
+                            cast.ends_at_ms > now_ms && CastKey::from(cast) == attempt.cast
+                        }))
+                .then_some((target, attempt.cast))
+            });
+        if let Some((target, cast)) = rejected {
+            self.pve_interrupts.attempted.remove(&target);
+            self.pve_interrupts
+                .retry_after
+                .insert(target, (cast, Instant::now() + MOVEMENT_STEP_INTERVAL));
+        }
+    }
+
     /// A prior queue request is not a confirmed cast. Only suppress replay of
     /// the observed opportunity in the decision snapshot; keep server state intact.
     pub(super) fn combat_snapshot(&self) -> Snapshot {
@@ -185,11 +220,20 @@ impl LaneEngine {
 
         self.pve_interrupts.attempted.retain(|id, attempted| {
             state.active_casts.get(id).is_some_and(|active| {
-                active.ends_at_ms > now_ms && CastKey::from(active) == *attempted
+                active.ends_at_ms > now_ms && CastKey::from(active) == attempted.cast
             })
         });
+        let now = Instant::now();
+        self.pve_interrupts.retry_after.retain(|id, (key, until)| {
+            *until > now
+                && state.active_casts.get(id).is_some_and(|active| {
+                    active.ends_at_ms > now_ms && CastKey::from(active) == *key
+                })
+        });
         if self.pve_interrupts.attempted.contains_key(&target)
-            || self.pve_interrupts.attempted.len() >= MAX_OBSERVED_INTERRUPTS
+            || self.pve_interrupts.retry_after.contains_key(&target)
+            || self.pve_interrupts.attempted.len() + self.pve_interrupts.retry_after.len()
+                >= MAX_OBSERVED_INTERRUPTS
         {
             return None;
         }
@@ -242,8 +286,28 @@ impl LaneEngine {
 
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
-        self.pve_interrupts.attempted.insert(target, cast_key);
-        let running = self.send_validated_action(action).await;
+        let context = EconomicReceiptContext::capture(&self.state);
+        let urgent_cast =
+            recovery || wow_policy::combat::engagement::attackers(&snapshot).contains(&target);
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let running = self
+            .send_validated_action_with_stop_policy(action, urgent_cast)
+            .await;
+        let sent = self.last_dispatch == DispatchOutcome::Sent;
+        if sent {
+            self.pve_interrupts.attempted.insert(
+                target,
+                InterruptAttempt {
+                    cast: cast_key,
+                    action: action_id,
+                    context,
+                },
+            );
+        } else if running {
+            self.pve_interrupts
+                .retry_after
+                .insert(target, (cast_key, Instant::now() + MOVEMENT_STEP_INTERVAL));
+        }
         self.diagnostic(
             DiagnosticStream::Transition,
             "pve_interrupt_attempt",
@@ -251,9 +315,9 @@ impl LaneEngine {
                 "action_id": action_id,
                 "hostile_spell": cast_key.spell,
                 "response_spell": spell,
-                "queued": running,
+                "queued": sent,
             }),
         );
-        Some(running)
+        (sent || !running).then_some(running)
     }
 }

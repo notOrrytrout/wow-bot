@@ -18,8 +18,6 @@ use std::{
 use tokio::sync::Semaphore;
 use wow_domain::{ValidityStamp, Vec3, WorldPosition};
 
-const MOVEMENTFLAG_FALLING: u32 = 0x0000_1000;
-const MOVEMENTFLAG_FALLING_FAR: u32 = 0x0000_2000;
 const MOVEMENTFLAG_DISABLE_GRAVITY: u32 = 0x0000_0400;
 const MOVEMENTFLAG_CAN_FLY: u32 = 0x0100_0000;
 const MOVEMENTFLAG_FLYING: u32 = 0x0200_0000;
@@ -56,7 +54,7 @@ impl LocomotionMode {
     /// Falling observations do not authorize a ground step. Explicit
     /// controlled flight remains subject to its separate 3D locomotion.
     pub fn blocks_ground_steps(self, flags: u32) -> bool {
-        self == Self::Ground && flags & (MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) != 0
+        self == Self::Ground && wow_state::position::has_ground_falling_flag(flags)
     }
 
     pub fn from_server_flags(controlled_mover: bool, flags: u32) -> Self {
@@ -83,10 +81,84 @@ pub struct MovementStep {
     pub remaining_target: Vec3,
 }
 
+const GROUND_PREVIEW_HORIZON_YARDS: f32 = 10.0;
+const GROUND_PREVIEW_MAX_STEPS: usize = 24;
+const GROUND_ROLLING_PREVIEW_BUDGET: Duration = Duration::from_millis(35);
+const ROOM_ARC_BINS: [f32; 2] = [2.5, 5.0];
+const ROOM_SENSOR_BUDGET: Duration = Duration::from_millis(10);
+const ROOM_PROBE_OFFSET_YARDS: f32 = 1.0;
+const ROOM_SAMPLE_BIN_SPAN_YARDS: f32 = 1.0;
+
+/// Local virtual sweeps, not movement authority. None means Unknown;
+/// false requires positive static obstruction evidence.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct GroundRoomSample {
+    pub checked_arc_yards: f32,
+    pub left_clear: Option<bool>,
+    pub right_clear: Option<bool>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct GroundRoomEvidence {
+    pub samples: [Option<GroundRoomSample>; 2],
+}
+impl GroundRoomEvidence {
+    /// Only positive evidence at both matched arc bins and both sides.
+    pub fn verified_bilateral_sites(self) -> Option<u8> {
+        let mut sites = 0;
+        for (bin, sample) in ROOM_ARC_BINS.into_iter().zip(self.samples) {
+            let sample = sample?;
+            if !sample.checked_arc_yards.is_finite()
+                || !(bin..=bin + ROOM_SAMPLE_BIN_SPAN_YARDS).contains(&sample.checked_arc_yards)
+            {
+                return None;
+            }
+            let (left, right) = (sample.left_clear?, sample.right_clear?);
+            if left && right {
+                sites += 1;
+            }
+        }
+        Some(sites)
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct GroundPreviewOptions {
+    budget: Option<Duration>,
+    measure_room: bool,
+}
+#[derive(Clone, Copy)]
+struct GroundPreviewRequest {
+    current: WorldPosition,
+    maximum_step: f32,
+    acceptable_range: f32,
+    use_3d_arrival: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundPreviewCompletion {
+    Horizon,
+    Arrival,
+    StepLimitPartial,
+    BudgetPartial,
+    Interrupted,
+    Error,
+}
+
+/// Measured checked 3-D arc, not whole-route clearance or server movement.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct GroundPreviewMeasurement {
+    pub checked_arc_yards: f32,
+    pub checked_steps: usize,
+    pub elapsed_micros: u64,
+    pub completion: GroundPreviewCompletion,
+    pub room: Option<GroundRoomEvidence>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroundRoutePreviewFailure {
     pub error: NavigationError,
     pub static_obstruction: bool,
+    pub measurement: Option<GroundPreviewMeasurement>,
     segment: Option<(WorldPosition, Vec3)>,
 }
 
@@ -95,6 +167,7 @@ impl From<NavigationError> for GroundRoutePreviewFailure {
         Self {
             error,
             static_obstruction: false,
+            measurement: None,
             segment: None,
         }
     }
@@ -118,8 +191,9 @@ impl GroundPreviewContext {
     }
 }
 
-#[derive(Clone)]
-struct RecentObstruction {
+/// Exact positive static segment retained for a bounded advisory retry.
+#[derive(Clone, Copy)]
+pub struct GroundObstructionWitness {
     context: GroundPreviewContext,
     origin: WorldPosition,
     segment: (WorldPosition, Vec3),
@@ -471,7 +545,7 @@ pub struct MovementController {
     route_revision: Arc<AtomicU64>,
     route: Arc<Mutex<Option<RouteCursor>>>,
     route_planning_slots: Arc<Semaphore>,
-    recent_obstruction: Arc<Mutex<Option<RecentObstruction>>>,
+    recent_obstruction: Arc<Mutex<Option<GroundObstructionWitness>>>,
 }
 
 impl MovementController {
@@ -838,9 +912,8 @@ impl MovementController {
         probe
     }
 
-    /// Preview only a small grounded prefix with the actual checked executor.
-    /// This is local planning evidence, not movement authority or a state update.
-    /// Unknown coverage, cancellation and unsafe steps retain their typed errors.
+    /// Preview a bounded checked route arc, not a chord or clearance radius.
+    /// The worker's original cancellation/deadline remains authoritative.
     pub fn preview_ground_route_prefix(
         &self,
         plan: &PlannedRoute,
@@ -849,26 +922,70 @@ impl MovementController {
         acceptable_range: f32,
         use_3d_arrival: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(), GroundRoutePreviewFailure> {
+    ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
+        self.preview_plan_prefix(
+            plan,
+            GroundPreviewRequest {
+                current,
+                maximum_step,
+                acceptable_range,
+                use_3d_arrival,
+            },
+            false,
+            cancelled,
+        )
+    }
+    /// Ordinary candidate planning only: advisory side-room evidence from
+    /// the same checked prefix, never a separate route or live motion.
+    pub fn preview_ground_route_prefix_with_room(
+        &self,
+        plan: &PlannedRoute,
+        current: WorldPosition,
+        maximum_step: f32,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
+        self.preview_plan_prefix(
+            plan,
+            GroundPreviewRequest {
+                current,
+                maximum_step,
+                acceptable_range,
+                use_3d_arrival,
+            },
+            true,
+            cancelled,
+        )
+    }
+    fn preview_plan_prefix(
+        &self,
+        plan: &PlannedRoute,
+        request: GroundPreviewRequest,
+        measure_room: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
         if !self.has_navigation_data() {
             return Err(NavigationError::MissingNavigationData.into());
         }
-        let probe = self.isolated_probe(maximum_step);
-        let destination = plan.destination;
-        probe.install_route(plan.clone(), current.point);
+        let probe = self.isolated_probe(request.maximum_step);
+        probe.install_route(plan.clone(), request.current.point);
         probe.preview_installed_prefix(
-            current,
-            destination,
-            acceptable_range,
-            use_3d_arrival,
-            4,
+            request.current,
+            plan.destination,
+            request.acceptable_range,
+            request.use_3d_arrival,
+            GroundPreviewOptions {
+                measure_room,
+                ..Default::default()
+            },
             cancelled,
         )
     }
 
     /// Rolling lookahead starts at a copy of the actual installed cursor,
-    /// never the first waypoint of the original route. The caller must still
-    /// perform the ordinary checked execution step before sending movement.
+    /// never the first waypoint. A partial budget result is not clearance.
+    /// The caller still performs the ordinary checked execution step.
     pub fn preview_current_ground_prefix(
         &self,
         current: WorldPosition,
@@ -876,7 +993,7 @@ impl MovementController {
         maximum_step: f32,
         acceptable_range: f32,
         use_3d_arrival: bool,
-    ) -> Result<(), GroundRoutePreviewFailure> {
+    ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
         let route = lock_recover(&self.route)
             .as_ref()
             .filter(|route| route.matches(current, destination))
@@ -884,14 +1001,16 @@ impl MovementController {
             .ok_or(NavigationError::RouteCursorMissing)?;
         let probe = self.isolated_probe(maximum_step);
         *lock_recover(&probe.route) = Some(route);
-        let start = Instant::now();
         probe.preview_installed_prefix(
             current,
             destination,
             acceptable_range,
             use_3d_arrival,
-            2,
-            &|| start.elapsed() >= Duration::from_millis(35),
+            GroundPreviewOptions {
+                budget: Some(GROUND_ROLLING_PREVIEW_BUDGET),
+                measure_room: false,
+            },
+            &|| false,
         )
     }
 
@@ -901,16 +1020,47 @@ impl MovementController {
         destination: Vec3,
         acceptable_range: f32,
         use_3d_arrival: bool,
-        step_count: usize,
+        options: GroundPreviewOptions,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(), GroundRoutePreviewFailure> {
+    ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
+        let started = Instant::now();
         let mut pose = current;
         let mut distance = 0.0;
-        for _ in 0..step_count {
+        let mut checked_steps = 0;
+        let mut room = options.measure_room.then(GroundRoomEvidence::default);
+        let mut room_started = None;
+        let mut next_room_bin = 0;
+        let measure = |distance, checked_steps, completion, room| GroundPreviewMeasurement {
+            checked_arc_yards: distance,
+            checked_steps,
+            elapsed_micros: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            completion,
+            room,
+        };
+        for _ in 0..GROUND_PREVIEW_MAX_STEPS {
             if cancelled() {
-                return Err(NavigationError::RoutePlanningCancelled.into());
+                let mut failure =
+                    GroundRoutePreviewFailure::from(NavigationError::RoutePlanningCancelled);
+                failure.measurement = Some(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::Interrupted,
+                    room,
+                ));
+                return Err(failure);
             }
-            let step = self.next_step_with_3d_arrival(
+            if options
+                .budget
+                .is_some_and(|limit| started.elapsed() >= limit)
+            {
+                return Ok(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::BudgetPartial,
+                    room,
+                ));
+            }
+            let result = self.next_step_with_3d_arrival(
                 pose,
                 destination,
                 acceptable_range,
@@ -918,9 +1068,28 @@ impl MovementController {
                 use_3d_arrival,
             );
             if cancelled() {
-                return Err(NavigationError::RoutePlanningCancelled.into());
+                let mut failure =
+                    GroundRoutePreviewFailure::from(NavigationError::RoutePlanningCancelled);
+                failure.measurement = Some(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::Interrupted,
+                    room,
+                ));
+                return Err(failure);
             }
-            let Some(step) = step.map_err(|error| {
+            if options
+                .budget
+                .is_some_and(|limit| started.elapsed() >= limit)
+            {
+                return Ok(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::BudgetPartial,
+                    room,
+                ));
+            }
+            let Some(step) = result.map_err(|error| {
                 let static_obstruction = error == NavigationError::LocalGeometryBlocked
                     && self.local_geometry_failure(pose)
                         == Some(LocalGeometryFailureKind::StaticObstruction);
@@ -939,18 +1108,183 @@ impl MovementController {
                     static_obstruction,
                     segment,
                     error,
+                    measurement: Some(measure(
+                        distance,
+                        checked_steps,
+                        GroundPreviewCompletion::Error,
+                        room,
+                    )),
                 }
             })?
             else {
-                break;
+                return Ok(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::Arrival,
+                    room,
+                ));
             };
             distance += pose.point.distance(step.next);
+            checked_steps += 1;
+            let direction = Vec3::new(
+                step.next.x - pose.point.x,
+                step.next.y - pose.point.y,
+                step.next.z - pose.point.z,
+            );
             pose.point = step.next;
-            if distance >= 3.0 {
-                break;
+            if let Some(room) = room.as_mut()
+                && let Some(&bin) = ROOM_ARC_BINS.get(next_room_bin)
+                && distance >= bin
+            {
+                // Only actual checked endpoints, not interpolation or the
+                // same endpoint for different bins. Missing bins stay Unknown.
+                let index = next_room_bin;
+                next_room_bin += 1;
+                if distance <= bin + ROOM_SAMPLE_BIN_SPAN_YARDS
+                    && lock_recover(&self.geometry)
+                        .as_ref()
+                        .is_some_and(|e| e.static_clearance == Some(StaticClearance::Clear))
+                {
+                    let started = *room_started.get_or_insert_with(Instant::now);
+                    let sensor_cancelled =
+                        || cancelled() || started.elapsed() >= ROOM_SENSOR_BUDGET;
+                    let left_clear = self.measured_room_side(
+                        pose,
+                        direction,
+                        ROOM_PROBE_OFFSET_YARDS,
+                        &sensor_cancelled,
+                    );
+                    let right_clear = self.measured_room_side(
+                        pose,
+                        direction,
+                        -ROOM_PROBE_OFFSET_YARDS,
+                        &sensor_cancelled,
+                    );
+                    room.samples[index] = Some(GroundRoomSample {
+                        checked_arc_yards: distance,
+                        left_clear,
+                        right_clear,
+                    });
+                }
+            }
+            if cancelled() {
+                let mut failure =
+                    GroundRoutePreviewFailure::from(NavigationError::RoutePlanningCancelled);
+                failure.measurement = Some(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::Interrupted,
+                    room,
+                ));
+                return Err(failure);
+            }
+            // Keep the real last checked step, even if it slightly exceeds
+            // the target horizon. Report the actual checked arc.
+            if distance >= GROUND_PREVIEW_HORIZON_YARDS {
+                return Ok(measure(
+                    distance,
+                    checked_steps,
+                    GroundPreviewCompletion::Horizon,
+                    room,
+                ));
             }
         }
-        Ok(())
+        Ok(measure(
+            distance,
+            checked_steps,
+            GroundPreviewCompletion::StepLimitPartial,
+            room,
+        ))
+    }
+
+    // Advisory side sensor. Unknown projection, actual support, floor,
+    // grade or static coverage is not a positive Clear/Blocked observation.
+    fn measured_room_side(
+        &self,
+        pose: WorldPosition,
+        direction: Vec3,
+        side: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<bool> {
+        let run = direction.x.hypot(direction.y);
+        if run < 0.05 || cancelled() {
+            return None;
+        }
+        let desired = WorldPosition {
+            point: Vec3::new(
+                pose.point.x - direction.y / run * side,
+                pose.point.y + direction.x / run * side,
+                pose.point.z,
+            ),
+            ..pose
+        };
+        let probe = self.isolated_probe(0.7);
+        let projected = probe
+            .project_grounded_waypoint_until(desired, cancelled)
+            .ok()?;
+        if (projected.point.x - desired.point.x).hypot(projected.point.y - desired.point.y) > 0.25 {
+            return None;
+        }
+        let nav = probe.navigation.as_ref()?;
+        let points = [
+            [pose.point.x, pose.point.y, pose.point.z],
+            [projected.point.x, projected.point.y, projected.point.z],
+        ];
+        let surfaces = nav
+            .route_surfaces_cancellable(pose.map, &points, cancelled)
+            .ok()?;
+        if surfaces
+            .iter()
+            .any(|surface| surface.is_none_or(|s| s.kind != crate::detour::SurfaceKind::Ground))
+        {
+            return None;
+        }
+        let agent = nav.ground_agent(pose.map, &points)?;
+        let physical_height = lock_recover(&probe.floors)
+            .support_height(&probe.vmaps_dir, pose.map, projected.point, agent)
+            .or_else(|| {
+                probe
+                    .terrain
+                    .ground_height(pose.map, projected.point.x, projected.point.y)
+                    .ok()
+                    .filter(|height| {
+                        (height - projected.point.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+                    })
+            })?;
+        if (physical_height - pose.point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS {
+            return None;
+        }
+        let endpoint = Vec3 {
+            z: physical_height,
+            ..projected.point
+        };
+        if cancelled() || !agent.supports_grade(pose.point, endpoint) {
+            return None;
+        }
+        let actual = probe.validate_local_geometry(
+            nav,
+            pose,
+            MovementStep {
+                next: endpoint,
+                ground_heights: None,
+                remaining: pose.point.distance(endpoint),
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: endpoint,
+            },
+        );
+        if cancelled() {
+            return None;
+        }
+        match (
+            actual,
+            lock_recover(&probe.geometry).as_ref()?.static_clearance,
+        ) {
+            (Ok(()), Some(StaticClearance::Clear)) => Some(true),
+            (Err(NavigationError::LocalGeometryBlocked), Some(StaticClearance::Blocked)) => {
+                Some(false)
+            }
+            _ => None,
+        }
     }
 
     /// Record only confirmed static geometry from this exact prefix check.
@@ -960,17 +1294,16 @@ impl MovementController {
         context: GroundPreviewContext,
         origin: WorldPosition,
         failure: &GroundRoutePreviewFailure,
-    ) {
-        if failure.static_obstruction
-            && let Some(segment) = failure.segment
-        {
-            *lock_recover(&self.recent_obstruction) = Some(RecentObstruction {
-                context,
-                origin,
-                segment,
-                recorded_at: Instant::now(),
-            });
-        }
+    ) -> Option<GroundObstructionWitness> {
+        let segment = failure.segment.filter(|_| failure.static_obstruction)?;
+        let witness = GroundObstructionWitness {
+            context,
+            origin,
+            segment,
+            recorded_at: Instant::now(),
+        };
+        *lock_recover(&self.recent_obstruction) = Some(witness);
+        Some(witness)
     }
 
     /// Revalidate the recorded exact segment against the current loaded assets
@@ -981,14 +1314,24 @@ impl MovementController {
         context: GroundPreviewContext,
         origin: WorldPosition,
     ) -> bool {
-        let memo = lock_recover(&self.recent_obstruction).clone();
-        let Some(memo) = memo.filter(|memo| {
-            memo.context.matches(context)
-                && memo.origin == origin
-                && memo.recorded_at.elapsed() <= Duration::from_secs(30)
-        }) else {
+        let memo = *lock_recover(&self.recent_obstruction);
+        memo.is_some_and(|memo| self.revalidate_ground_obstruction(memo, context, origin))
+    }
+
+    /// Revalidate the particular segment associated with a failed candidate,
+    /// independent of a later write to the shared latest-advisory memo.
+    pub fn revalidate_ground_obstruction(
+        &self,
+        memo: GroundObstructionWitness,
+        context: GroundPreviewContext,
+        origin: WorldPosition,
+    ) -> bool {
+        if !memo.context.matches(context)
+            || memo.origin != origin
+            || memo.recorded_at.elapsed() > Duration::from_secs(30)
+        {
             return false;
-        };
+        }
         let Some(nav) = self.navigation.as_ref() else {
             return false;
         };
@@ -4191,6 +4534,561 @@ mod tests {
         }
     }
 
+    // Test-only instrumentation: measure the same checked executor from an
+    // isolated cursor. Never infer that the raw route polyline is walkable.
+    struct MeasuredPrefix {
+        steps: usize,
+        arc: f32,
+        elapsed: Duration,
+        outcome: &'static str,
+        blocker: Option<String>,
+        segment: Option<(WorldPosition, Vec3)>,
+    }
+
+    fn measure_isolated_prefix(
+        controller: &MovementController,
+        cursor: &RouteCursor,
+        origin: WorldPosition,
+        goal: Vec3,
+        horizon: f32,
+        step_limit: usize,
+        budget: Duration,
+    ) -> MeasuredPrefix {
+        let probe = controller.isolated_probe(0.7);
+        *lock_recover(&probe.route) = Some(cursor.clone());
+        let started = Instant::now();
+        let mut pose = origin;
+        let mut measured = MeasuredPrefix {
+            steps: 0,
+            arc: 0.,
+            elapsed: Duration::ZERO,
+            outcome: "step_cap",
+            blocker: None,
+            segment: None,
+        };
+        for _ in 0..step_limit {
+            if started.elapsed() >= budget {
+                measured.outcome = "budget_partial";
+                break;
+            }
+            let result =
+                probe.next_step_with_3d_arrival(pose, goal, 5., LocomotionMode::Ground, true);
+            if started.elapsed() >= budget {
+                measured.outcome = "budget_partial";
+                break;
+            }
+            match result {
+                Ok(Some(step)) => {
+                    measured.steps += 1;
+                    measured.arc += pose.point.distance(step.next);
+                    pose.point = step.next;
+                    if measured.arc >= horizon {
+                        measured.outcome = "horizon";
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    measured.outcome = "arrival";
+                    break;
+                }
+                Err(NavigationError::LocalGeometryBlocked)
+                    if probe.local_geometry_failure(pose)
+                        == Some(LocalGeometryFailureKind::StaticObstruction) =>
+                {
+                    measured.outcome = "confirmed_static_blocker";
+                    if let Some(evidence) = probe.geometry_snapshot() {
+                        measured.blocker = evidence
+                            .get("static_blocker")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    measured.segment = lock_recover(&probe.geometry)
+                        .as_ref()
+                        .and_then(|evidence| evidence.probes.as_ref()?.last().copied())
+                        .map(|[x, y, z]| (pose, Vec3::new(x, y, z)));
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("measured prefix other error: {error:?}");
+                    measured.outcome = "unknown_or_other_error";
+                    break;
+                }
+            }
+        }
+        measured.elapsed = started.elapsed();
+        measured
+    }
+
+    fn log_measured_prefix(label: &str, result: &MeasuredPrefix) {
+        eprintln!(
+            "{label}: steps={} checked_arc={:.3}yd time_us={} outcome={} blocker={:?} segment={:?}",
+            result.steps,
+            result.arc,
+            result.elapsed.as_micros(),
+            result.outcome,
+            result.blocker,
+            result.segment
+        );
+    }
+
+    fn lookahead_asset_controller(root: &std::path::Path) -> MovementController {
+        MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7)
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn checked_ten_yard_lookahead_detects_same_route_blocker_before_close_contact() {
+        use std::collections::VecDeque;
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        // Fresh raw routes from captured endpoints, not historical cursors or
+        // a splice across revisions. Each candidate is installed only once;
+        // the earlier pose and blocker must belong to that exact route.
+        let candidates = [
+            (
+                "move10 endpoints",
+                Vec3::new(-8_949.64, -185.38962, 79.53619),
+                Vec3::new(-8_903.282, -160.72955, 82.18177),
+            ),
+            (
+                "move23 endpoints",
+                Vec3::new(-8_951.959, -136.40303, 83.41922),
+                Vec3::new(-8_902.59, -162.606, 82.0223),
+            ),
+            (
+                "fence earlier endpoints",
+                Vec3::new(-8_933.252, -163.21306, 80.9673),
+                Vec3::new(-8_850.29, -224.03, 81.7778),
+            ),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut witness = None;
+        for (name, from, goal) in candidates {
+            let mut pose = WorldPosition {
+                map: 0,
+                point: from,
+                orientation: 0.,
+            };
+            let Ok(plan) =
+                controller.plan_route_cancellable(pose, goal, &|| Instant::now() >= deadline)
+            else {
+                eprintln!("{name}: raw route unavailable");
+                continue;
+            };
+            controller.install_route(plan, pose.point);
+            let revision = controller.installed_route_revision().unwrap();
+            let mut history = VecDeque::new();
+            let mut arc = 0.;
+            for _ in 0..180 {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let cursor = lock_recover(&controller.route).as_ref().unwrap().clone();
+                if history.len() >= 32 {
+                    history.pop_front();
+                }
+                history.push_back((pose, cursor, arc));
+                match controller.next_step_with_3d_arrival(
+                    pose,
+                    goal,
+                    5.,
+                    LocomotionMode::Ground,
+                    true,
+                ) {
+                    Ok(Some(step)) => {
+                        arc += pose.point.distance(step.next);
+                        pose.point = step.next;
+                    }
+                    Err(NavigationError::LocalGeometryBlocked)
+                        if controller.local_geometry_failure(pose)
+                            == Some(LocalGeometryFailureKind::StaticObstruction) =>
+                    {
+                        let actual = controller.geometry_snapshot().unwrap();
+                        let model = actual["static_blocker"].as_str().unwrap().to_owned();
+                        let actual_endpoint = lock_recover(&controller.geometry)
+                            .as_ref()
+                            .unwrap()
+                            .probes
+                            .as_ref()
+                            .unwrap()
+                            .last()
+                            .copied()
+                            .unwrap();
+                        let actual_segment = (
+                            pose,
+                            Vec3::new(actual_endpoint[0], actual_endpoint[1], actual_endpoint[2]),
+                        );
+                        if let Some((earlier, cursor, earlier_arc)) = history
+                            .into_iter()
+                            .rev()
+                            .find(|(_, _, at)| (5.0..=8.0).contains(&(arc - *at)))
+                        {
+                            assert_eq!(cursor.revision, revision);
+                            eprintln!(
+                                "{name}: constructed same-revision replay {revision}, positive {model} at checked_arc {:.3}yd after earlier pose {:?}; segment {actual_segment:?}",
+                                arc - earlier_arc,
+                                earlier
+                            );
+                            witness = Some((earlier, cursor, goal, model, actual_segment));
+                        } else {
+                            eprintln!(
+                                "{name}: blocker at arc {arc}, no earlier 5–8yd checked cursor"
+                            );
+                        }
+                        break;
+                    }
+                    other => {
+                        eprintln!("{name}: stopped at arc {arc}: {other:?}");
+                        break;
+                    }
+                }
+            }
+            if witness.is_some() {
+                break;
+            }
+        }
+        let (earlier,cursor,goal,model,actual_segment) = witness.expect("bounded same-route fixture must provide positive blocker; no cross-revision assumption");
+        *lock_recover(&controller.route) = Some(cursor.clone());
+        let original = controller.route_snapshot();
+        let stable_geometry = || {
+            controller.geometry_snapshot().map(|mut snapshot| {
+                snapshot.as_object_mut().unwrap().remove("record_age_ms");
+                snapshot
+            })
+        };
+        let original_geometry = stable_geometry();
+        let baseline = measure_isolated_prefix(
+            &controller,
+            &cursor,
+            earlier,
+            goal,
+            3.,
+            2,
+            Duration::from_millis(35),
+        );
+        log_measured_prefix("historical rolling warm 2", &baseline);
+        let baseline_plan = measure_isolated_prefix(
+            &controller,
+            &cursor,
+            earlier,
+            goal,
+            3.,
+            4,
+            Duration::from_millis(35),
+        );
+        log_measured_prefix("historical prefix warm 4", &baseline_plan);
+        assert!(baseline.blocker.is_none() && baseline_plan.blocker.is_none());
+        let cold = lookahead_asset_controller(&root);
+        let cold_result = measure_isolated_prefix(
+            &cold,
+            &cursor,
+            earlier,
+            goal,
+            10.,
+            24,
+            Duration::from_millis(35),
+        );
+        log_measured_prefix("proposed ten-yard cold at original budget", &cold_result);
+        let mut elapsed = Vec::new();
+        for index in 0..8 {
+            let trial = measure_isolated_prefix(
+                &controller,
+                &cursor,
+                earlier,
+                goal,
+                10.,
+                24,
+                Duration::from_millis(35),
+            );
+            if trial.outcome == "confirmed_static_blocker" {
+                assert_eq!(trial.blocker.as_deref(), Some(model.as_str()));
+                assert_eq!(trial.segment, Some(actual_segment));
+            }
+            log_measured_prefix(
+                &format!("proposed ten-yard warm sample {index} at original budget"),
+                &trial,
+            );
+            elapsed.push(trial.elapsed.as_micros());
+        }
+        elapsed.sort_unstable();
+        eprintln!(
+            "warm 8 samples time_us p50={} p95={} max={}",
+            elapsed[3], elapsed[7], elapsed[7]
+        );
+        let proof = measure_isolated_prefix(
+            &controller,
+            &cursor,
+            earlier,
+            goal,
+            10.,
+            24,
+            Duration::from_millis(250),
+        );
+        log_measured_prefix("ten-yard diagnostic only, 250ms cap", &proof);
+        assert_eq!(proof.blocker.as_deref(), Some(model.as_str()));
+        assert_eq!(proof.segment, Some(actual_segment));
+        assert!((5.0..=10.0).contains(&proof.arc));
+        let cancelled = controller.isolated_probe(0.7);
+        *lock_recover(&cancelled.route) = Some(cursor.clone());
+        assert_eq!(
+            cancelled
+                .preview_installed_prefix(
+                    earlier,
+                    goal,
+                    5.,
+                    true,
+                    GroundPreviewOptions::default(),
+                    &|| true
+                )
+                .unwrap_err()
+                .error,
+            NavigationError::RoutePlanningCancelled
+        );
+        let actual = controller.preview_current_ground_prefix(earlier, goal, 0.7, 5., true);
+        assert_eq!(controller.route_snapshot(), original);
+        assert_eq!(stable_geometry(), original_geometry);
+        let actual = actual.expect_err(
+            "rolling API must report the exact positive obstruction before close contact",
+        );
+        assert!(actual.static_obstruction);
+        assert_eq!(actual.segment, Some(actual_segment));
+        let measurement = actual.measurement.unwrap();
+        assert_eq!(measurement.completion, GroundPreviewCompletion::Error);
+        assert_eq!(measurement.checked_steps, proof.steps);
+        assert!((measurement.checked_arc_yards - proof.arc).abs() < 0.001);
+        eprintln!("production rolling measured {measurement:?}");
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn checked_ten_yard_lookahead_open_route_and_unknown_control() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let pose = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8908.877, -133.39398, 80.49638),
+            orientation: 4.1431327,
+        };
+        let goal = Vec3::new(-8947.64, -132.319, 83.7199);
+        assert!(matches!(
+            controller.preview_current_ground_prefix(pose, goal, 0.7, 5., true),
+            Err(GroundRoutePreviewFailure {
+                error: NavigationError::RouteCursorMissing,
+                static_obstruction: false,
+                ..
+            })
+        ));
+        let plan = controller
+            .plan_route_cancellable(pose, goal, &|| false)
+            .unwrap();
+        controller.install_route(plan, pose.point);
+        let cursor = lock_recover(&controller.route).as_ref().unwrap().clone();
+        let original = controller.route_snapshot();
+        let original_geometry = controller.geometry_snapshot();
+        let probe = controller.isolated_probe(0.7);
+        *lock_recover(&probe.route) = Some(cursor.clone());
+        let partial_report = probe
+            .preview_installed_prefix(
+                pose,
+                goal,
+                5.,
+                true,
+                GroundPreviewOptions {
+                    budget: Some(Duration::ZERO),
+                    measure_room: false,
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(
+            partial_report.completion,
+            GroundPreviewCompletion::BudgetPartial
+        );
+        assert_eq!(partial_report.checked_steps, 0);
+        assert_eq!(partial_report.checked_arc_yards, 0.);
+        let partial =
+            measure_isolated_prefix(&controller, &cursor, pose, goal, 10., 24, Duration::ZERO);
+        assert_eq!(partial.outcome, "budget_partial");
+        assert!(partial.blocker.is_none());
+        let proof = measure_isolated_prefix(
+            &controller,
+            &cursor,
+            pose,
+            goal,
+            10.,
+            24,
+            Duration::from_millis(250),
+        );
+        log_measured_prefix("open route ten-yard diagnostic", &proof);
+        assert_eq!(proof.outcome, "horizon");
+        assert!(proof.arc >= 10. && proof.blocker.is_none());
+        assert_eq!(
+            controller
+                .preview_current_ground_prefix(pose, goal, 0.7, 5., true)
+                .unwrap()
+                .completion,
+            GroundPreviewCompletion::Horizon
+        );
+        assert_eq!(controller.route_snapshot(), original);
+        assert_eq!(controller.geometry_snapshot(), original_geometry);
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn route_room_real_asset_sensor_open_and_wall_adjacent_checked_center() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let cancelled = || Instant::now() >= deadline;
+        let mut open = false;
+        let mut wall_adjacent = false;
+        for (name, from, goal) in [
+            (
+                "open route",
+                Vec3::new(-8908.877, -133.39398, 80.49638),
+                Vec3::new(-8947.64, -132.319, 83.7199),
+            ),
+            (
+                "move10 constructed raw route",
+                Vec3::new(-8_949.64, -185.38962, 79.53619),
+                Vec3::new(-8_903.282, -160.72955, 82.18177),
+            ),
+        ] {
+            let mut pose = WorldPosition {
+                map: 0,
+                point: from,
+                orientation: 0.,
+            };
+            let plan = controller
+                .plan_route_cancellable(pose, goal, &cancelled)
+                .unwrap();
+            let preview = controller
+                .preview_ground_route_prefix_with_room(&plan, pose, 0.7, 5., true, &cancelled);
+            eprintln!("{name}: same checked prefix with matched room samples {preview:?}");
+            controller.install_route(plan, pose.point);
+            for _ in 0..40 {
+                if cancelled() {
+                    break;
+                }
+                let Ok(Some(step)) = controller.next_step_with_3d_arrival(
+                    pose,
+                    goal,
+                    5.,
+                    LocomotionMode::Ground,
+                    true,
+                ) else {
+                    break;
+                };
+                let center_clear = lock_recover(&controller.geometry)
+                    .as_ref()
+                    .is_some_and(|e| e.static_clearance == Some(StaticClearance::Clear));
+                if center_clear {
+                    let cursor_before = controller.route_snapshot();
+                    let left = controller.measured_room_side(
+                        pose,
+                        Vec3::new(
+                            step.next.x - pose.point.x,
+                            step.next.y - pose.point.y,
+                            step.next.z - pose.point.z,
+                        ),
+                        1.,
+                        &cancelled,
+                    );
+                    let right = controller.measured_room_side(
+                        pose,
+                        Vec3::new(
+                            step.next.x - pose.point.x,
+                            step.next.y - pose.point.y,
+                            step.next.z - pose.point.z,
+                        ),
+                        -1.,
+                        &cancelled,
+                    );
+                    assert_eq!(controller.route_snapshot(), cursor_before);
+                    if name == "open route" && left == Some(true) && right == Some(true) {
+                        open = true;
+                        eprintln!(
+                            "{name} checked center {:?}->{:?}; positive lateral support and static clear both sides",
+                            pose.point, step.next
+                        );
+                        break;
+                    }
+                    if name != "open route"
+                        && matches!(
+                            (left, right),
+                            (Some(true), Some(false)) | (Some(false), Some(true))
+                        )
+                    {
+                        wall_adjacent = true;
+                        eprintln!(
+                            "{name} checked center {:?}->{:?}; positive left/right probes {left:?}/{right:?}",
+                            pose.point, step.next
+                        );
+                        break;
+                    }
+                }
+                pose.point = step.next;
+            }
+        }
+        assert!(
+            open,
+            "actual asset open control needs positive bilateral clearance"
+        );
+        assert!(
+            wall_adjacent,
+            "actual asset wall-adjacent control needs forward clear and positive side obstruction, not inferred narrowness"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MMAP and VMAP assets"]
+    fn recorded_graveyard_fence_replays_exact_blocked_corpse_departure() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(1.05);
+        // TEST2 run1798253922305-36401, map0, movement1/rev1/cursor12,
+        // sequence8: actual checked support existed, static fence rejected.
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.916_56, 399.892_58),
+            orientation: 2.132_412_4,
+        };
+        let next = Vec3::new(-6164.1084, 349.785_92, 399.940_5);
+        let target = Vec3::new(-6449.0825, 493.631_68, 386.312_56);
+        let step = MovementStep {
+            next,
+            ground_heights: None,
+            remaining: next.distance(target),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: target,
+        };
+        assert_eq!(
+            controller.validate_local_geometry(
+                controller.navigation.as_ref().unwrap(),
+                origin,
+                step
+            ),
+            Err(NavigationError::LocalGeometryBlocked)
+        );
+        let evidence = controller
+            .geometry_snapshot()
+            .expect("exact static geometry evidence");
+        eprintln!("captured graveyard departure evidence: {evidence}");
+        assert_eq!(evidence["static_clearance"], "blocked");
+        assert_eq!(evidence["static_blocker"], "Dunmoroghstonefence01.m2.vmo");
+    }
+
     #[test]
     #[ignore = "requires local extracted MMAP and VMAP assets"]
     fn recorded_northshire_basin_replays_exact_blocked_ground_step() {
@@ -4261,7 +5159,7 @@ mod tests {
             stamp: ValidityStamp::default(),
             character: 1,
         };
-        c.remember_ground_obstruction(context, pose, &failure);
+        let _ = c.remember_ground_obstruction(context, pose, &failure);
         assert!(c.recent_ground_obstruction(context, pose));
         assert!(!c.recent_ground_obstruction(
             GroundPreviewContext {
@@ -4285,8 +5183,10 @@ mod tests {
         assert_eq!(c.route_snapshot(), original_route);
         assert_eq!(c.geometry_snapshot(), original_geometry);
         assert_eq!(
-            c.preview_ground_route_prefix(&fresh, pose, 0.693_908, 5., true, &|| true),
-            Err(NavigationError::RoutePlanningCancelled.into())
+            c.preview_ground_route_prefix(&fresh, pose, 0.693_908, 5., true, &|| true)
+                .unwrap_err()
+                .error,
+            NavigationError::RoutePlanningCancelled
         );
         c.install_route(fresh, pose.point);
         let installed = c.route_snapshot();

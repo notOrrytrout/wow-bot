@@ -134,6 +134,7 @@ fn rejected_loot_target_without_response(
 }
 
 struct BotLootLease {
+    direct_loot_action: Option<wow_domain::ActionId>,
     target: EntityId,
     processing_type: Option<u8>,
     owner: wow_domain::OwnershipGeneration,
@@ -155,7 +156,15 @@ impl BotLootLease {
     ) -> Option<Self> {
         let target = bot_loot_target_for_command(command)?;
         let (owner, movement, _, world) = dispatch.bot_stamp()?;
+        let direct_loot_action = match (command, dispatch) {
+            (
+                GameplayCommand::Loot(_),
+                crate::configured_session::GameplayDispatch::BotAction { action_id, .. },
+            ) => *action_id,
+            _ => None,
+        };
         Some(Self {
+            direct_loot_action,
             target,
             processing_type: processing_loot_type(command),
             owner,
@@ -214,6 +223,19 @@ impl BotLootLease {
 
     fn visibly_looting(&self) -> bool {
         self.opened && !self.interrupted
+    }
+
+    fn failed_open_observation(&self) -> Option<ProtocolObservation> {
+        let target = rejected_loot_target_without_response(Some(self.target), self.response_seen)?;
+        if let Some(action) = self.direct_loot_action.filter(|_| !self.interrupted) {
+            Some(ProtocolObservation::LootReleasedWithoutWindow { target, action })
+        } else {
+            Some(ProtocolObservation::LootRejected {
+                target,
+                loot_type: 0,
+                error: None,
+            })
+        }
     }
 
     fn close_observation(&self) -> ProtocolObservation {
@@ -373,17 +395,19 @@ async fn observe_bot_loot(
             true
         }
         0x0161 if expected_bot_release(Some(lease.target), body) => {
-            if let Some(target) =
-                rejected_loot_target_without_response(Some(lease.target), lease.response_seen)
-            {
-                let _ = observe(ProtocolObservation::LootRejected {
-                    target,
-                    loot_type: 0,
-                    error: None,
-                })
-                .await;
+            let mut no_window = false;
+            if let Some(observation) = lease.failed_open_observation() {
+                no_window = matches!(
+                    observation,
+                    ProtocolObservation::LootReleasedWithoutWindow { .. }
+                );
+                let _ = observe(observation).await;
             }
-            let _ = observe(lease.close_observation()).await;
+            // No window opened: an unscoped close is not needed and must not
+            // accidentally close a newer worker-side window.
+            if !no_window {
+                let _ = observe(lease.close_observation()).await;
+            }
             *current = None;
             true
         }
@@ -448,15 +472,135 @@ impl AttendedTransfer {
     }
 }
 
+fn headless_near_transfer_starts(
+    player: Option<EntityId>,
+    mover: EntityId,
+    position_known: bool,
+    world_transfer_pending: bool,
+) -> bool {
+    player == Some(mover) && position_known && !world_transfer_pending
+}
+
+fn headless_near_transfer_can_finish(
+    pending: Option<PendingNearTeleport>,
+    request: NearTeleportRequest,
+    session: u64,
+    world: u64,
+) -> bool {
+    pending.is_some_and(|pending| {
+        !pending.ambiguous
+            && pending.request == request
+            && pending.session == session
+            && pending.world == world
+            && pending.position.is_some()
+    })
+}
+
+const NEAR_TRANSFER_ACK_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+struct PendingNearTeleport {
+    request: NearTeleportRequest,
+    position: Option<WorldPosition>,
+    session: u64,
+    world: u64,
+    deadline: tokio::time::Instant,
+    timed_out: bool,
+    ambiguous: bool,
+}
+
+impl PendingNearTeleport {
+    fn new(
+        request: NearTeleportRequest,
+        origin: Option<WorldPosition>,
+        session: u64,
+        world: u64,
+        now: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            request,
+            position: origin.map(|origin| WorldPosition {
+                map: origin.map,
+                point: request.point,
+                orientation: request.orientation,
+            }),
+            session,
+            world,
+            deadline: now + NEAR_TRANSFER_ACK_WAIT,
+            timed_out: false,
+            ambiguous: false,
+        }
+    }
+
+    fn register(current: &mut Option<Self>, next: Self) {
+        if let Some(previous) = current.as_mut()
+            && previous.session == next.session
+            && previous.world == next.world
+        {
+            // A repeated identical request does not renew the deadline. Two
+            // distinct outstanding requests are not distinguishable by ACK.
+            if previous.request != next.request || previous.position != next.position {
+                previous.ambiguous = true;
+            }
+        } else {
+            *current = Some(next);
+        }
+    }
+
+    fn wait_deadline(self) -> Option<tokio::time::Instant> {
+        (!self.timed_out).then_some(self.deadline)
+    }
+
+    fn expire(&mut self, now: tokio::time::Instant) -> bool {
+        if !self.timed_out && now >= self.deadline {
+            self.timed_out = true;
+            return true;
+        }
+        false
+    }
+
+    fn validate(
+        self,
+        body: &[u8],
+        session: u64,
+        world: u64,
+        player: Option<EntityId>,
+        controlled: Option<EntityId>,
+    ) -> Result<(EntityId, u32, u32), &'static str> {
+        if self.session != session || self.world != world || self.ambiguous {
+            return Err("near-teleport acknowledgement has no unique current correction");
+        }
+        validate_near_teleport_ack(body, Some(self.request.mover), player, controlled)
+    }
+
+    fn committed_pose(
+        self,
+        write_succeeded: bool,
+        client_time: u32,
+    ) -> Option<(EntityId, WorldPosition, u32, u32)> {
+        if !write_succeeded || self.ambiguous {
+            return None;
+        }
+        self.position.map(|position| {
+            (
+                self.request.mover,
+                position,
+                self.request.flags,
+                client_time,
+            )
+        })
+    }
+}
+
 fn validate_near_teleport_ack(
     body: &[u8],
-    expected: Option<(EntityId, u32)>,
+    expected: Option<EntityId>,
     player_guid: Option<EntityId>,
     controlled_mover: Option<EntityId>,
 ) -> Result<(EntityId, u32, u32), &'static str> {
     let decoded =
         decode_near_teleport_ack(body).ok_or("malformed near-teleport acknowledgement")?;
-    if expected != Some((decoded.0, decoded.1)) {
+    if expected != Some(decoded.0) {
         return Err("near-teleport acknowledgement does not match pending correction");
     }
     if player_guid != Some(decoded.0) && controlled_mover != Some(decoded.0) {
@@ -2082,8 +2226,7 @@ async fn configured_world(
     let mut last_bot_movement_at: Option<std::time::Instant> = None;
     let mut last_bot_command_sequence: Option<(u64, u64, u64)> = None;
     let mut transfer = AttendedTransfer::default();
-    let mut pending_near_teleport_ack: Option<(EntityId, u32)> = None;
-    let mut pending_near_teleport_position: Option<(EntityId, WorldPosition)> = None;
+    let mut pending_near_teleport: Option<PendingNearTeleport> = None;
     let mut pending_movement_corrections: VecDeque<MovementCorrectionExpectation> = VecDeque::new();
     let (movement_mirror_tx, mut movement_mirror_rx) = watch::channel(None::<MovementMirror>);
     let mut movement_mirror_sequence = 0_u64;
@@ -2114,7 +2257,15 @@ async fn configured_world(
     let (server_reader, mut server_frames) = frame_reader!(read_server_frame(&mut ur, &mut up_dec));
     let result: Result<()> = loop {
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
+        let near_deadline = pending_near_teleport.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
+            _ = wait_optional_deadline(near_deadline) => {
+                if let Some(pending) = pending_near_teleport.as_mut()
+                    && pending.expire(tokio::time::Instant::now()) {
+                    tracing::warn!(account=%account_name, session=pending.session, world=pending.world, mover=?pending.request.mover, order=pending.request.order, ambiguous=pending.ambiguous,
+                        "near transfer acknowledgement timed out; movement remains fenced until a valid unique acknowledgement or fresh world entry");
+                }
+            }
             debug_say = recv_debug_say(&mut debug_say_rx) => {
                 #[cfg(debug_assertions)]
                 if let Err(error) = handle_debug_say_request(
@@ -2164,29 +2315,19 @@ async fn configured_world(
                 let mut suppress_client_movement_upstream = false;
                 let mut player_movement_stamp = None;
                 let mut player_movement_prediction = None;
+                let mut airborne_intent = None;
                 let mut proxy_handoff_stamp = None;
                 let mut near_transfer_arrival = None;
                 let mut validated_near_teleport_pose = None;
                 if frame.opcode == 0x00C7 {
-                    let expected_ack = pending_near_teleport_ack;
-                    let decoded_ack = validate_near_teleport_ack(
-                        &frame.body,
-                        expected_ack,
-                        player_guid,
-                        controlled_mover,
-                    );
-                    if let Err(reason) = decoded_ack {
-                        tracing::warn!(account=%account_name, source="server_correction", sequence=movement_mirror_sequence, session=movement_session_id, world_generation=movement_world_generation, opcode=frame.opcode, expected_ack=?expected_ack, ownership_generation=?ownership_state.borrow().generation, movement_epoch=?ownership_state.borrow().movement_epoch, reason, "dropped unmatched or malformed near-teleport acknowledgement");
+                    let decoded_ack = pending_near_teleport.ok_or("no pending near correction").and_then(|pending| pending.validate(&frame.body, movement_session_id, movement_world_generation, player_guid, controlled_mover));
+                    let Ok((_, _, client_time)) = decoded_ack else {
+                        tracing::warn!(account=%account_name, source="server_correction", session=movement_session_id, world_generation=movement_world_generation, opcode=frame.opcode, reason=?decoded_ack.err(), "dropped unmatched or malformed near-teleport acknowledgement");
                         continue;
-                    }
-                    if let (Ok((mover, flags, client_time)), Some((expected_mover, position))) =
-                        (decoded_ack, pending_near_teleport_position)
-                        && mover == expected_mover
-                    {
-                        // The correction is server-owned, but do not advance
-                        // the acknowledged pose until the fenced upstream write.
-                        validated_near_teleport_pose = Some((mover, position, flags, client_time));
-                    }
+                    };
+                    // Stash only the validated lease and ACK time. Commit the
+                    // server-owned pose after the fenced upstream write below.
+                    validated_near_teleport_pose = pending_near_teleport.map(|pending| (pending, client_time));
                     let sequence = next_movement_sequence(&mut movement_mirror_sequence);
                     proxy_handoff_stamp = Some(MovementStamp::new(
                         MovementVisualSource::ProxyHandoff,
@@ -2260,8 +2401,11 @@ async fn configured_world(
                         tracing::info!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, owner=?ownership_state.borrow().mode, session=movement_session_id, world_generation=movement_world_generation, movement_epoch=?ownership_state.borrow().movement_epoch, ownership_generation=?ownership_state.borrow().generation, reason="validated explicit player intent", "accepted player movement takeover");
                         last_bot_visual = None;
                         invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
+                        airborne_intent = decoded.zip(canonical_position).and_then(|((mover, flags, client_time, _, _), position)| {
+                            wow_state::position::has_ground_falling_flag(flags).then_some(crate::configured_session::state::ManualAirborneSample { mover, map: position.map, client_time, world: movement_world_generation })
+                        });
                         let (committed, receiver) = oneshot::channel();
-                        if account.session_tx.send(SessionMessage::PlayerMovement { at: now, committed }).await.is_err() {
+                        if account.session_tx.send(SessionMessage::PlayerMovement { at: now, airborne: airborne_intent, committed }).await.is_err() {
                             tracing::warn!(account=%account_name, opcode=frame.opcode, reason="session actor unavailable", "dropped player movement because ownership handoff could not be committed");
                             continue;
                         }
@@ -2429,6 +2573,9 @@ async fn configured_world(
                     }
                 }
                 if suppress_client_movement_upstream {
+                    if let Some(sample) = airborne_intent {
+                        let _ = account.session_tx.send(SessionMessage::PlayerAirborneWriteAbandoned(sample)).await;
+                    }
                     continue;
                 }
                 let manual_talent = is_player_talent_request(frame.opcode, &frame.body);
@@ -2487,6 +2634,10 @@ async fn configured_world(
                         )
                     {
                         tracing::warn!(account=%account_name, source=?stamp.source, sequence=stamp.sequence, session=stamp.session_id, owner=?owner.mode, ownership_generation=stamp.ownership_generation, movement_epoch=stamp.movement_epoch, world_generation=stamp.world_generation, reason="movement fence changed before upstream write", "dropped stale player movement packet");
+                        drop(movement_guard);
+                        if let Some(sample) = airborne_intent {
+                            let _ = account.session_tx.send(SessionMessage::PlayerAirborneWriteAbandoned(sample)).await;
+                        }
                         continue;
                     }
                     if stamp.source == MovementVisualSource::Player {
@@ -2494,7 +2645,12 @@ async fn configured_world(
                     }
                     let write_result = write_client_frame(&mut uw, &mut up_enc, &frame).await;
                     drop(movement_guard);
-                    if let Err(error) = write_result { break Err(error); }
+                    if let Err(error) = write_result {
+                        if let Some(sample) = airborne_intent {
+                            let _ = account.session_tx.send(SessionMessage::PlayerAirborneWriteAbandoned(sample)).await;
+                        }
+                        break Err(error);
+                    }
                     if stamp.source == MovementVisualSource::Player
                         && let Some((guid, current, flags, client_time)) = player_movement_prediction.take()
                     {
@@ -2503,40 +2659,47 @@ async fn configured_world(
                         server_motion.reset_to(guid, current, client_time);
                         projected_mover = Some(guid);
                         movement_clock.observe(client_time);
+                        let source = if frame.opcode == 0x00C9 { WrittenMovementSource::PlayerFallLand } else { WrittenMovementSource::Ordinary(MovementProvenance::PlayerPrediction) };
                         publish_local_movement(&account, owner, movement_world_generation,
-                            MovementProvenance::PlayerPrediction, Some(guid), client_time,
+                            source, Some(guid), client_time,
                             ProtocolObservation::PlayerPosition { position: current, moving: has_movement_flags(flags), flags, client_time }).await;
+                    } else if let Some(sample) = airborne_intent {
+                        let _ = account.session_tx.send(SessionMessage::PlayerAirborneWriteAbandoned(sample)).await;
                     }
                 } else if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
-                if frame.opcode == 0x00C7 {
-                    if let Some((mover, position, flags, client_time)) = validated_near_teleport_pose {
+                if frame.opcode == 0x00C7
+                    && let Some((pending, client_time)) = validated_near_teleport_pose
+                {
+                    if let Some((mover, position, flags, client_time)) = pending.committed_pose(true, client_time) {
                         if transfer == AttendedTransfer::Near && player_guid == Some(mover) {
                             near_transfer_arrival = Some((mover, position, flags, client_time));
                         }
                         movement_clock.observe(client_time);
-                        if controlled_mover == Some(mover) {
+                        if controlled_mover == Some(mover) && player_guid != Some(mover) {
                             controlled_position = Some(position);
+                            controlled_flags = flags;
+                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::ControlledMover { mover: Some(mover), position: Some(position), flags })).await;
                         } else {
                             canonical_position = Some(position);
+                            canonical_flags = flags;
                         }
                         server_motion.reset_to(mover, position, client_time);
                         projected_mover = Some(mover);
                     }
-                    pending_near_teleport_ack = None;
-                    pending_near_teleport_position = None;
+                    pending_near_teleport = None;
                 }
                 if let Some((mover, position, flags, client_time)) = near_transfer_arrival {
                     canonical_flags = flags;
                     let _ = account.session_tx.send(SessionMessage::Observation(
                         ProtocolObservation::PlayerPosition { position, moving: has_movement_flags(flags), flags, client_time }
                     )).await;
-                    let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                    let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
                     transfer = AttendedTransfer::None;
                     tracing::debug!(?mover, "resumed after authoritative near transfer was acknowledged");
                 }
                 if transfer.can_finish_far(&frame) {
                     let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
-                    let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                    let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
                     transfer = AttendedTransfer::None;
                 }
             }
@@ -2556,6 +2719,10 @@ async fn configured_world(
                                 crate::configured_session::GameplayDispatch::Unfenced(_) => (None, None, None, None),
                             };
                             tracing::warn!(account=%account_name, source="bot", sequence, session=movement_session_id, ownership_generation=generation, current_generation=owner.generation.get(), movement_epoch, current_epoch=owner.movement_epoch.get(), world_generation, current_world_generation=movement_world_generation, owner=?owner.mode, attended_control=?owner.attended_control, reason="stale stamp or sequence", "dropped stale bot gameplay command before upstream routing");
+                            continue;
+                        }
+                        if !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                            tracing::warn!("dropped scoped owned stop before encoding because mover or map changed");
                             continue;
                         }
                         let command = dispatch.command().clone();
@@ -2609,7 +2776,8 @@ async fn configured_world(
                                 } else {
                                     None
                                 };
-                                if !dispatch.is_current(*ownership_state.borrow(), movement_world_generation) {
+                                if !dispatch.is_current(*ownership_state.borrow(), movement_world_generation)
+                                    || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                                     tracing::warn!(account=%account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during encoding");
                                     continue;
                                 }
@@ -2651,7 +2819,11 @@ async fn configured_world(
                                 if let Some((position, moving, flags, client_time)) = movement {
                                     let current_owner = *ownership_state.borrow();
                                     let bot_visual_stamp = dispatch.bot_stamp();
-                                    if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
+                                    if let Some(observation) = written_player_stop(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position, flags, client_time) {
+                                        canonical_position = Some(position);
+                                        canonical_flags = flags;
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
+                                    } else if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
                                         // Keep the local encoding pose aligned with what was written;
                                         // the worker receives a distinct non-authoritative receipt.
                                         canonical_position = Some(position);
@@ -2818,8 +2990,7 @@ async fn configured_world(
                         break Err(anyhow::anyhow!("world-transition movement fence failed"));
                     }
                     last_bot_visual = None;
-                    pending_near_teleport_ack = None;
-                    pending_near_teleport_position = None;
+                    pending_near_teleport = None;
                     pending_movement_corrections.clear();
                     if hold_for_server {
                         let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(false)).await;
@@ -2861,16 +3032,10 @@ async fn configured_world(
                 let mut client_correction = None;
                 if u32::from(frame.opcode) == 0x00C7 {
                     let parsed = parse_server_near_teleport(&frame.body)
-                        .filter(|(mover, _, _, _)| player_guid == Some(*mover) || controlled_mover == Some(*mover));
+                        .filter(|request| player_guid == Some(request.mover) || controlled_mover == Some(request.mover));
                     if !transfer.holds_bot_actions() && canonical_position.is_some()
-                        && parsed.is_some_and(|(mover, _, _, _)| Some(mover) == player_guid) {
-                        if !fence_world_movement(
-                            &account,
-                            &mut movement_world_generation,
-                            &mut movement_mirror_epoch,
-                            &movement_mirror_tx,
-                            true,
-                        ).await {
+                        && parsed.is_some_and(|request| Some(request.mover) == player_guid) {
+                        if !fence_world_movement(&account, &mut movement_world_generation, &mut movement_mirror_epoch, &movement_mirror_tx, true).await {
                             break Err(anyhow::anyhow!("near-transfer action fence failed"));
                         }
                         transfer = AttendedTransfer::Near;
@@ -2878,11 +3043,10 @@ async fn configured_world(
                         abandon_bot_loot(&account, &mut bot_loot).await;
                         last_bot_cast = None;
                     }
-                    pending_near_teleport_ack = parsed.map(|(mover, flags, _, _)| (mover, flags));
-                    pending_near_teleport_position = parsed.and_then(|(mover, _, point, orientation)| {
-                        canonical_position.map(|origin| (mover, WorldPosition { map: origin.map, point, orientation }))
-                    });
-                    if pending_near_teleport_ack.is_none() {
+                    if let Some(request) = parsed {
+                        let origin = if player_guid == Some(request.mover) { canonical_position } else { controlled_position };
+                        PendingNearTeleport::register(&mut pending_near_teleport, PendingNearTeleport::new(request, origin, movement_session_id, movement_world_generation, tokio::time::Instant::now()));
+                    } else {
                         tracing::warn!(account=%account_name, opcode=frame.opcode, "server near-teleport request has an invalid or unexpected mover; client acknowledgement will be rejected");
                     }
                 } else if let Some(expected) = movement_correction_expectation(u32::from(frame.opcode), &frame.body)
@@ -2956,7 +3120,7 @@ async fn configured_world(
                                 let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
                                 let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: true, headless_completion: false })).await;
                                 let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
-                                let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                                let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
                                 transfer = AttendedTransfer::None;
                             }
                             None => {
@@ -2969,7 +3133,7 @@ async fn configured_world(
                     }
                 }
                 if let Some(ProtocolObservation::TaxiActivationReply {accepted})=protocol_observations::taxi_observations(u32::from(frame.opcode),&frame.body){taxi_guard.observe_reply(accepted);taxi_request_until=None;}
-                forward_protocol_observations(&account, player_guid, &account_name, u32::from(frame.opcode), &frame.body).await;
+                forward_protocol_observations(&account, &mut object_observer, player_guid, &account_name, u32::from(frame.opcode), &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => {
                         replaces_projection |= observations.iter().any(is_movement_observation);
@@ -2986,7 +3150,7 @@ async fn configured_world(
                                     client_correction = if !*moving && *flags == 0 && !mover_spline
                                         && !taxi_guard.blocks_commands() && !taxi_request_until.is_some_and(|until|std::time::Instant::now()<until)
                                         && controlled_mover.is_none() && !transfer.holds_bot_actions()
-                                        && pending_near_teleport_ack.is_none()
+                                        && pending_near_teleport.is_none()
                                     {
                                         server_motion.reconcile_stationary(guid, *position, time)
                                     } else {
@@ -3279,6 +3443,9 @@ async fn run_headless_world_session(
         .await
         .context("could not commit initial headless movement fence")?
         .1;
+    // This socket's initial actor world fence is its unique local session scope.
+    let headless_session = movement_world_generation;
+    let mut headless_near_pending: Option<PendingNearTeleport> = None;
     let mut last_bot_command_sequence: Option<(u64, u64, u64)> = None;
     let (_server_reader, mut server_rx) = frame_reader!(read_server_frame(&mut reader, &mut dec));
     let ping_interval = Duration::from_secs(30);
@@ -3303,7 +3470,14 @@ async fn run_headless_world_session(
                 == crate::ownership::AttendedControlState::Unattended
                 && !world_transfer_pending
         });
+        let near_deadline = headless_near_pending.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
+            _ = wait_optional_deadline(near_deadline) => {
+                if let Some(pending) = headless_near_pending.as_mut() && pending.expire(tokio::time::Instant::now()) {
+                    tracing::warn!(account=%account.config.account_name, world=pending.world, mover=?pending.request.mover, order=pending.request.order, ambiguous=pending.ambiguous,
+                        "headless near transfer acknowledgement timed out; awaiting an exact repeated correction or fresh world entry");
+                }
+            }
             debug_say = recv_debug_say(&mut debug_say_rx) => {
                 #[cfg(debug_assertions)]
                 if matches!(debug_say.kind, DebugChatKind::Say) {
@@ -3367,6 +3541,10 @@ async fn run_headless_world_session(
                                 crate::configured_session::GameplayDispatch::Unfenced(_) => (None, None, None, None),
                             };
                             tracing::warn!(account=%account.config.account_name, source="bot", sequence, session="headless", ownership_generation=generation, current_generation=owner.generation.get(), movement_epoch, current_epoch=owner.movement_epoch.get(), world_generation, current_world_generation=movement_world_generation, owner=?owner.mode, attended_control=?owner.attended_control, reason="stale stamp or sequence", "dropped stale bot gameplay command before headless routing");
+                            continue;
+                        }
+                        if !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                            tracing::warn!("dropped scoped owned stop before headless encoding because mover or map changed");
                             continue;
                         }
                         let mut command = dispatch.command().clone();
@@ -3458,7 +3636,8 @@ async fn run_headless_world_session(
                                 } else {
                                     None
                                 };
-                                if !dispatch.is_current(*account.ownership_state.borrow(), movement_world_generation) {
+                                if !dispatch.is_current(*account.ownership_state.borrow(), movement_world_generation)
+                                    || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                                     tracing::warn!(account=%account.config.account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during headless encoding");
                                     continue;
                                 }
@@ -3503,7 +3682,11 @@ async fn run_headless_world_session(
                                 drop(movement_guard);
                                 if let Some((position, moving, flags, client_time)) = movement {
                                     let current_owner = *account.ownership_state.borrow();
-                                    if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
+                                    if let Some(observation) = written_player_stop(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position, flags, client_time) {
+                                        canonical_position = Some(position);
+                                        canonical_flags = flags;
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
+                                    } else if let Some(observation) = written_player_facing(&dispatch, current_owner, movement_world_generation, controlled_mover, movement_context.mover, position) {
                                         canonical_position = Some(position);
                                         publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     } else if should_publish_movement_prediction(&command)
@@ -3552,6 +3735,8 @@ async fn run_headless_world_session(
                 let frame = server.context("headless upstream reader ended")??;
                 let opcode = u32::from(frame.opcode);
                 if matches!(opcode, 0x003E | 0x003F | 0x0236) {
+                    headless_near_pending = None;
+
                     taxi = headless_taxi::HeadlessTaxi::default();
                     let hold_for_server = matches!(opcode, 0x003E | 0x003F);
                     if hold_for_server {
@@ -3678,60 +3863,63 @@ async fn run_headless_world_session(
                     continue;
                 }
                 if opcode == 0x00C7
-                    && let Some((mover, flags, point, orientation)) = parse_server_near_teleport(&frame.body)
-                    && (player_guid == Some(mover) || controlled_mover == Some(mover))
+                    && let Some(request) = parse_server_near_teleport(&frame.body)
+                    && (player_guid == Some(request.mover) || controlled_mover == Some(request.mover))
                 {
                     taxi.suspend_completion();
-                    let holding_near_transfer = player_guid == Some(mover)
-                        && canonical_position.is_some()
-                        && !world_transfer_pending;
-                    if holding_near_transfer {
-                        let (_, generation) = fence_actor_movement(&account, true).await
-                            .context("headless near-transfer action fence failed")?;
+                    let mover = request.mover;
+                    let flags = request.flags;
+                    let origin = if player_guid == Some(mover) { canonical_position } else { controlled_position };
+                    if headless_near_transfer_starts(player_guid, mover, canonical_position.is_some(), world_transfer_pending) {
+                        let (_, generation) = fence_actor_movement(&account, true).await.context("headless near-transfer action fence failed")?;
                         movement_world_generation = generation;
+                        world_transfer_pending = true;
+                        headless_near_pending = Some(PendingNearTeleport::new(request, origin, headless_session, movement_world_generation, tokio::time::Instant::now()));
                         abandon_bot_loot(&account, &mut bot_loot).await;
                         last_bot_cast = None;
+                    } else if headless_near_pending.is_some() {
+                        PendingNearTeleport::register(&mut headless_near_pending, PendingNearTeleport::new(request, origin, headless_session, movement_world_generation, tokio::time::Instant::now()));
                     }
-                    let mut body = Vec::with_capacity(17);
-                    push_packed_guid(&mut body, mover);
-                    body.extend_from_slice(&flags.to_le_bytes());
-                    body.extend_from_slice(&movement_clock.next_timestamp().to_le_bytes());
-                    let ack = ClientFrame {
-                        opcode: 0x00C7,
-                        body,
-                    };
-                    shared.action_logs.packet(
-                        &account.config.account_name,
-                        "proxy",
-                        "C2S",
-                        ack.opcode,
-                        &ack.body,
-                    ).await;
+                    let holding_near_transfer = headless_near_transfer_can_finish(headless_near_pending, request, headless_session, movement_world_generation);
+                    if headless_near_pending.is_some() && !holding_near_transfer {
+                        // Competing outstanding near requests have no ACK token
+                        // to disambiguate them. Never release the existing fence.
+                        continue;
+                    }
+                    let client_time = movement_clock.next_timestamp();
+                    let ack = encode_near_teleport_ack(mover, flags, client_time);
+                    shared.action_logs.packet(&account.config.account_name, "proxy", "C2S", ack.opcode, &ack.body).await;
+                    let movement_guard = account.movement_gate.clone().lock_owned().await;
+                    let owner = *account.ownership_state.borrow();
+                    if owner.transitioning() {
+                        // Do not acknowledge under a handoff in progress. A
+                        // fresh world/server correction can resolve this fence.
+                        tracing::warn!(account=%account.config.account_name, ?mover, "headless near teleport remains fenced during ownership transition");
+                        drop(movement_guard);
+                        continue;
+                    }
                     write_client_frame(&mut writer, &mut enc, &ack).await?;
-                    if let Some(mut position) = canonical_position.or(controlled_position) {
-                        position.point = point;
-                        position.orientation = orientation;
+                    drop(movement_guard);
+                    let arrived = if holding_near_transfer {
+                        headless_near_pending.and_then(|pending| pending.committed_pose(true, client_time)).map(|(_, position, _, _)| position)
+                    } else {
+                        origin.map(|origin| WorldPosition { map: origin.map, point: request.point, orientation: request.orientation })
+                    };
+                    if let Some(position) = arrived {
                         if player_guid == Some(mover) {
                             canonical_position = Some(position);
                             canonical_flags = flags;
-                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition {
-                                position,
-                                moving: has_movement_flags(flags),
-                                flags,
-                                client_time: movement_clock.current_timestamp(),
-                            })).await;
+                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::PlayerPosition {position, moving: has_movement_flags(flags), flags, client_time})).await;
                         } else if controlled_mover == Some(mover) {
                             controlled_position = Some(position);
                             controlled_flags = flags;
-                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::ControlledMover {
-                                mover: Some(mover),
-                                position: Some(position),
-                                flags,
-                            })).await;
+                            let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::ControlledMover { mover: Some(mover), position: Some(position), flags })).await;
                         }
-                    }
-                    if holding_near_transfer {
-                        let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                        if holding_near_transfer {
+                            headless_near_pending = None;
+                            world_transfer_pending = false;
+                            let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
+                        }
                     }
                     tracing::info!(account=%account.config.account_name, ?mover, "headless near teleport acknowledged");
                 }
@@ -3820,7 +4008,7 @@ async fn run_headless_world_session(
                     if valid_world {
                         world_transfer_pending = false;
                         let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
-                        let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                        let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
                     }
                     tracing::info!(account=%account.config.account_name, opcode, "headless world transfer acknowledged");
                 }
@@ -3836,7 +4024,7 @@ async fn run_headless_world_session(
                             let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
                             let _ = account.session_tx.send(SessionMessage::Observation(ProtocolObservation::TaxiClientAvailable { attended: false, headless_completion: true })).await;
                             let _ = account.session_tx.send(SessionMessage::WorldAuthoritative(true)).await;
-                            let _ = account.session_tx.send(SessionMessage::WorldTransferReady).await;
+                            let _ = account.session_tx.send(SessionMessage::WorldTransferReady { world: movement_world_generation }).await;
                             world_transfer_pending = false;
                             let default_mission = MissionId(account.mission_counter.fetch_add(1, Ordering::Relaxed));
                             let (committed, receiver) = oneshot::channel();
@@ -3855,7 +4043,7 @@ async fn run_headless_world_session(
                 if !world_transfer_pending && controlled_mover.is_none() {
                     taxi.observe_spline(opcode, &frame.body, player_guid, tokio::time::Instant::now());
                 }
-                forward_protocol_observations(&account, player_guid, &account.config.account_name, opcode, &frame.body).await;
+                forward_protocol_observations(&account, &mut object_observer, player_guid, &account.config.account_name, opcode, &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => for mut observation in observations {
                         if let ProtocolObservation::EntityUpsert { entity } = &observation
@@ -4013,16 +4201,30 @@ fn is_locomotion(command: &GameplayCommand) -> bool {
     )
 }
 
+enum WrittenMovementSource {
+    Ordinary(MovementProvenance),
+    PlayerFallLand,
+}
+impl From<MovementProvenance> for WrittenMovementSource {
+    fn from(source: MovementProvenance) -> Self {
+        Self::Ordinary(source)
+    }
+}
+
 async fn publish_local_movement(
     account: &AccountRuntime,
     owner: crate::ownership::OwnershipSnapshot,
     world: u64,
-    source: MovementProvenance,
+    source: impl Into<WrittenMovementSource>,
     mover: Option<EntityId>,
     client_time: u32,
     observation: ProtocolObservation,
 ) {
     if let Some(mover) = mover {
+        let (source, fall_land) = match source.into() {
+            WrittenMovementSource::Ordinary(source) => (source, false),
+            WrittenMovementSource::PlayerFallLand => (MovementProvenance::PlayerPrediction, true),
+        };
         let prediction = LocalMovementPrediction {
             source,
             owner: owner.generation,
@@ -4033,7 +4235,11 @@ async fn publish_local_movement(
         };
         let _ = account
             .session_tx
-            .send(SessionMessage::MovementPrediction { world, prediction })
+            .send(SessionMessage::MovementPrediction {
+                world,
+                prediction,
+                fall_land,
+            })
             .await;
     }
 }
@@ -4080,6 +4286,44 @@ fn written_player_facing(
         action: *action,
         mover: mover?,
         position,
+    })
+}
+
+/// Exact post-write bot stop evidence. Residual flags are retained, not cleared.
+#[allow(clippy::too_many_arguments)]
+fn written_player_stop(
+    dispatch: &crate::configured_session::GameplayDispatch,
+    owner: crate::ownership::OwnershipSnapshot,
+    world_generation: u64,
+    controlled_mover: Option<EntityId>,
+    mover: Option<EntityId>,
+    position: WorldPosition,
+    flags: u32,
+    client_time: u32,
+) -> Option<ProtocolObservation> {
+    let crate::configured_session::GameplayDispatch::BotAction {
+        command: GameplayCommand::StopMovement,
+        action_id: Some(action),
+        owned_stop_scope: Some(scope),
+        ..
+    } = dispatch
+    else {
+        return None;
+    };
+    if controlled_mover.is_some()
+        || mover != Some(scope.player)
+        || position.map != scope.map
+        || !dispatch.is_current(owner, world_generation)
+        || !movement_pose_is_finite(position)
+    {
+        return None;
+    }
+    Some(ProtocolObservation::StopWritten {
+        action: *action,
+        mover: mover?,
+        position,
+        flags,
+        client_time,
     })
 }
 
@@ -4202,6 +4446,7 @@ mod bot_loot_target_tests {
         let dispatch = GameplayDispatch::BotAction {
             command: command.clone(),
             action_id: None,
+            owned_stop_scope: None,
             generation: original.generation,
             movement_epoch: original.movement_epoch,
             sequence: 1,
@@ -4250,6 +4495,7 @@ mod bot_loot_target_tests {
         let dispatch = GameplayDispatch::BotAction {
             command: command.clone(),
             action_id: None,
+            owned_stop_scope: None,
             generation: original.generation,
             movement_epoch: original.movement_epoch,
             sequence: 1,
@@ -4404,6 +4650,68 @@ mod bot_loot_target_tests {
     }
 
     #[test]
+    fn direct_loot_release_provenance_requires_exact_uninterrupted_unanswered_lease() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let target = EntityId(42);
+        let action = wow_domain::ActionId(91);
+        let command = GameplayCommand::Loot(target);
+        let dispatch = GameplayDispatch::BotAction {
+            command: command.clone(),
+            action_id: Some(action),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        let mut lease = BotLootLease::for_command(&command, &dispatch).unwrap();
+        assert!(lease.is_current(owner, 8));
+        assert!(!lease.is_current(owner, 9));
+        assert!(!expected_bot_release(
+            Some(target),
+            &EntityId(43).0.to_le_bytes()
+        ));
+        assert!(
+            matches!(lease.failed_open_observation(), Some(ProtocolObservation::LootReleasedWithoutWindow {target: id, action: sent}) if id == target && sent == action)
+        );
+        // Any actual response, including an incomplete type-zero response, uses
+        // the existing generic rejection path, never the special release proof.
+        lease.open(
+            &LootResponse {
+                guid: target.0,
+                loot_type: 0,
+                error: None,
+                gold: 0,
+                slots: vec![],
+            },
+            tokio::time::Instant::now(),
+        );
+        assert!(lease.failed_open_observation().is_none());
+        let mut lease = BotLootLease::for_command(&command, &dispatch).unwrap();
+        lease.open(
+            &LootResponse {
+                guid: target.0,
+                loot_type: 1,
+                error: None,
+                gold: 0,
+                slots: vec![],
+            },
+            tokio::time::Instant::now(),
+        );
+        assert!(lease.failed_open_observation().is_none());
+        let mut lease = BotLootLease::for_command(&command, &dispatch).unwrap();
+        lease.interrupt(tokio::time::Instant::now());
+        assert!(matches!(
+            lease.failed_open_observation(),
+            Some(ProtocolObservation::LootRejected { error: None, .. })
+        ));
+    }
+
+    #[test]
     fn release_without_loot_response_is_a_failed_open_but_successful_open_is_not() {
         let target = EntityId(42);
         assert_eq!(
@@ -4465,6 +4773,73 @@ mod gameplay_movement_context_tests {
     }
 
     #[test]
+    fn owned_stop_write_requires_exact_current_scope_and_preserves_residual_flags() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let mover = EntityId(3163);
+        let action = wow_domain::ActionId(536);
+        let pose = WorldPosition::default();
+        let dispatch = GameplayDispatch::BotAction {
+            command: GameplayCommand::StopMovement,
+            action_id: Some(action),
+            owned_stop_scope: Some(wow_domain::OwnedStopScope {
+                player: mover,
+                map: pose.map,
+            }),
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 7,
+        };
+        assert!(dispatch.owned_stop_matches(Some(mover), None, Some(pose), 0));
+        assert!(!dispatch.owned_stop_matches(Some(mover), Some(EntityId(9)), Some(pose), 0));
+        assert!(!dispatch.owned_stop_matches(Some(EntityId(9)), None, Some(pose), 0));
+        assert!(!dispatch.owned_stop_matches(
+            Some(mover),
+            None,
+            Some(WorldPosition { map: 1, ..pose }),
+            0
+        ));
+        assert!(!dispatch.owned_stop_matches(Some(mover), None, Some(pose), 0x0200));
+        assert!(!dispatch.owned_stop_matches(Some(mover), None, Some(pose), 0x1000));
+        assert!(
+            matches!(written_player_stop(&dispatch, owner, 7, None, Some(mover), pose, 2, 8),
+            Some(ProtocolObservation::StopWritten { action: id, mover: target, flags: 2, client_time: 8, .. })
+                if id == action && target == mover)
+        );
+        assert!(written_player_stop(&dispatch, owner, 8, None, Some(mover), pose, 0, 8).is_none());
+        assert!(
+            written_player_stop(
+                &dispatch,
+                owner,
+                7,
+                Some(EntityId(9)),
+                Some(mover),
+                pose,
+                0,
+                8
+            )
+            .is_none()
+        );
+        assert!(
+            written_player_stop(
+                &GameplayDispatch::Unfenced(GameplayCommand::StopMovement),
+                owner,
+                7,
+                None,
+                Some(mover),
+                pose,
+                0,
+                8
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn written_facing_receipt_requires_a_current_worker_action_and_player_mover() {
         use crate::{
             configured_session::GameplayDispatch,
@@ -4485,6 +4860,7 @@ mod gameplay_movement_context_tests {
                 orientation: position.orientation,
             },
             action_id: Some(action),
+            owned_stop_scope: None,
             generation: current.generation,
             movement_epoch: current.movement_epoch,
             sequence: 1,
@@ -4550,6 +4926,7 @@ fn parse_headless_pong(body: &[u8]) -> Option<u32> {
 
 async fn forward_protocol_observations(
     account: &AccountRuntime,
+    object_observer: &mut ObjectObservationRuntime,
     player: Option<EntityId>,
     account_name: &str,
     opcode: u32,
@@ -4605,6 +4982,7 @@ async fn forward_protocol_observations(
             .await;
     }
     for observation in maintenance_observations(opcode, body) {
+        object_observer.apply_server_observation(&observation).await;
         tracing::debug!(
             account = account_name,
             ?observation,
@@ -5495,6 +5873,62 @@ mod runtime_chat_tests {
     }
 
     #[test]
+    fn near_teleport_ack_accepts_independent_client_flags_for_current_mover() {
+        // Configured server sends order + server MovementInfo. The realm
+        // receives ACK client flags/time independently, not a flags echo.
+        let mover = EntityId(7);
+        let point = Vec3::new(12.0, 25.0, 3.0);
+        let movement = encode_simple_movement(mover, 0, 123, point, 0.5);
+        let mut request = Vec::new();
+        push_packed_guid(&mut request, mover);
+        let guid_len = request.len();
+        request.extend_from_slice(&33_u32.to_le_bytes());
+        request.extend_from_slice(&movement[guid_len..]);
+        let NearTeleportRequest {
+            mover: expected_mover,
+            flags: server_flags,
+            point: position,
+            orientation,
+            order,
+        } = parse_server_near_teleport(&request).expect("complete server correction");
+        assert_eq!(order, 33);
+        assert_eq!(
+            (expected_mover, server_flags, position, orientation),
+            (mover, 0, point, 0.5)
+        );
+        let mut ack = Vec::new();
+        push_packed_guid(&mut ack, mover);
+        ack.extend_from_slice(&7_u32.to_le_bytes());
+        ack.extend_from_slice(&999_u32.to_le_bytes());
+        assert_eq!(
+            validate_near_teleport_ack(&ack, Some(expected_mover), Some(mover), None),
+            Ok((mover, 7, 999))
+        );
+        // The accepted ACK flags cannot replace the server movement flags or destination.
+        assert_eq!((server_flags, position), (0, point));
+    }
+
+    #[test]
+    fn near_teleport_ack_cannot_match_missing_wrong_or_malformed_lease() {
+        let mover = EntityId(7);
+        let mut ack = Vec::new();
+        push_packed_guid(&mut ack, mover);
+        ack.extend_from_slice(&0_u32.to_le_bytes());
+        ack.extend_from_slice(&999_u32.to_le_bytes());
+        let expected = Some(mover);
+        assert!(validate_near_teleport_ack(&ack, None, Some(mover), None).is_err());
+        assert!(validate_near_teleport_ack(&ack, Some(EntityId(8)), Some(mover), None).is_err());
+        assert!(validate_near_teleport_ack(&ack, expected, Some(EntityId(8)), None).is_err());
+        assert!(
+            validate_near_teleport_ack(&ack[..ack.len() - 1], expected, Some(mover), None).is_err()
+        );
+        ack.push(0);
+        assert!(validate_near_teleport_ack(&ack, expected, Some(mover), None).is_err());
+        let zero = [0_u8; 9];
+        assert!(validate_near_teleport_ack(&zero, expected, Some(mover), None).is_err());
+    }
+
+    #[test]
     fn near_teleport_ack_requires_a_matching_pending_correction() {
         let mut body = Vec::new();
         push_packed_guid(&mut body, EntityId(7));
@@ -5502,26 +5936,20 @@ mod runtime_chat_tests {
         body.extend_from_slice(&99_u32.to_le_bytes());
 
         assert_eq!(
-            validate_near_teleport_ack(&body, Some((EntityId(7), 0x20)), Some(EntityId(7)), None,),
+            validate_near_teleport_ack(&body, Some(EntityId(7)), Some(EntityId(7)), None,),
             Ok((EntityId(7), 0x20, 99)),
         );
         assert!(validate_near_teleport_ack(&body, None, Some(EntityId(7)), None).is_err());
         assert!(
-            validate_near_teleport_ack(&body, Some((EntityId(8), 0x20)), Some(EntityId(7)), None)
-                .is_err()
+            validate_near_teleport_ack(&body, Some(EntityId(8)), Some(EntityId(7)), None).is_err()
         );
         assert!(
-            validate_near_teleport_ack(&body, Some((EntityId(7), 0x21)), Some(EntityId(7)), None)
-                .is_err()
-        );
-        assert!(
-            validate_near_teleport_ack(&body, Some((EntityId(7), 0x20)), Some(EntityId(8)), None)
-                .is_err()
+            validate_near_teleport_ack(&body, Some(EntityId(7)), Some(EntityId(8)), None).is_err()
         );
         assert_eq!(
             validate_near_teleport_ack(
                 &body,
-                Some((EntityId(7), 0x20)),
+                Some(EntityId(7)),
                 Some(EntityId(8)),
                 Some(EntityId(7))
             ),
@@ -5530,11 +5958,181 @@ mod runtime_chat_tests {
         assert!(
             validate_near_teleport_ack(
                 &body[..body.len() - 1],
-                Some((EntityId(7), 0x20)),
+                Some(EntityId(7)),
                 Some(EntityId(7)),
                 None
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn headless_near_teleport_replay_can_finish_its_own_hold_after_skipped_ack() {
+        let mover = EntityId(7);
+        let request = NearTeleportRequest {
+            mover,
+            order: 33,
+            flags: 0,
+            point: Vec3::new(12., 25., 3.),
+            orientation: 0.5,
+        };
+        let origin = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 0.,
+        };
+        let now = tokio::time::Instant::now();
+        assert!(headless_near_transfer_starts(
+            Some(mover),
+            mover,
+            true,
+            false
+        ));
+        assert!(!headless_near_transfer_starts(
+            Some(mover),
+            mover,
+            true,
+            true
+        ));
+        let mut pending = Some(PendingNearTeleport::new(request, Some(origin), 4, 9, now));
+        // Skipped ACK retains the original near lease. A repeat of that exact
+        // request under the current world may complete it without refencing.
+        PendingNearTeleport::register(
+            &mut pending,
+            PendingNearTeleport::new(request, Some(origin), 4, 9, now + Duration::from_secs(1)),
+        );
+        assert!(headless_near_transfer_can_finish(pending, request, 4, 9));
+        assert!(pending.unwrap().committed_pose(false, 999).is_none());
+        assert!(pending.unwrap().committed_pose(true, 999).is_some());
+        assert!(!headless_near_transfer_can_finish(pending, request, 4, 10));
+        assert!(!headless_near_transfer_can_finish(pending, request, 5, 9));
+        assert!(
+            !headless_near_transfer_can_finish(None, request, 4, 9),
+            "a far hold has no near lease and must not release on a near ACK"
+        );
+        PendingNearTeleport::register(
+            &mut pending,
+            PendingNearTeleport::new(
+                NearTeleportRequest {
+                    order: 34,
+                    ..request
+                },
+                Some(origin),
+                4,
+                9,
+                now,
+            ),
+        );
+        assert!(!headless_near_transfer_can_finish(pending, request, 4, 9));
+    }
+
+    #[test]
+    fn near_teleport_pending_is_fenced_single_use_and_late_valid_after_diagnostic() {
+        let mover = EntityId(7);
+        let request = NearTeleportRequest {
+            mover,
+            order: 33,
+            flags: 0,
+            point: Vec3::new(12., 25., 3.),
+            orientation: 0.5,
+        };
+        let origin = WorldPosition {
+            map: 1,
+            point: Vec3::new(1., 2., 3.),
+            orientation: 0.,
+        };
+        let now = tokio::time::Instant::now();
+        let mut current = None;
+        PendingNearTeleport::register(
+            &mut current,
+            PendingNearTeleport::new(request, Some(origin), 4, 9, now),
+        );
+        let original_deadline = current.unwrap().deadline;
+        PendingNearTeleport::register(
+            &mut current,
+            PendingNearTeleport::new(request, Some(origin), 4, 9, now + Duration::from_secs(1)),
+        );
+        assert_eq!(current.unwrap().deadline, original_deadline);
+        let ack = encode_near_teleport_ack(mover, 7, 999);
+        assert_eq!(decode_near_teleport_ack(&ack.body), Some((mover, 7, 999)));
+        assert!(
+            current
+                .unwrap()
+                .validate(&ack.body, 5, 9, Some(mover), None)
+                .is_err()
+        );
+        assert!(
+            current
+                .unwrap()
+                .validate(&ack.body, 4, 10, Some(mover), None)
+                .is_err()
+        );
+        assert!(
+            current
+                .unwrap()
+                .validate(&ack.body, 4, 9, Some(EntityId(8)), None)
+                .is_err()
+        );
+        let pending = current.as_mut().unwrap();
+        assert!(pending.expire(original_deadline));
+        assert!(!pending.expire(original_deadline + Duration::from_secs(1)));
+        assert!(pending.wait_deadline().is_none());
+        assert!(AttendedTransfer::Near.holds_bot_actions());
+        assert_eq!(
+            pending.validate(&ack.body, 4, 9, Some(mover), None),
+            Ok((mover, 7, 999))
+        );
+        assert!(pending.committed_pose(false, 999).is_none());
+        assert_eq!(
+            pending.committed_pose(true, 999),
+            Some((
+                mover,
+                WorldPosition {
+                    map: 1,
+                    point: request.point,
+                    orientation: request.orientation
+                },
+                0,
+                999
+            ))
+        );
+        current = None; // consumed only after successful fenced write
+        assert!(current.is_none());
+        // Different unresolved requests in one world are ambiguous: never
+        // guess which server correction the client acknowledged.
+        PendingNearTeleport::register(
+            &mut current,
+            PendingNearTeleport::new(request, Some(origin), 4, 9, now),
+        );
+        PendingNearTeleport::register(
+            &mut current,
+            PendingNearTeleport::new(
+                NearTeleportRequest {
+                    order: 34,
+                    ..request
+                },
+                Some(origin),
+                4,
+                9,
+                now,
+            ),
+        );
+        assert!(
+            current
+                .unwrap()
+                .validate(&ack.body, 4, 9, Some(mover), None)
+                .is_err()
+        );
+        assert!(current.unwrap().committed_pose(true, 999).is_none());
+        PendingNearTeleport::register(
+            &mut current,
+            PendingNearTeleport::new(request, Some(origin), 4, 10, now),
+        );
+        assert!(
+            current
+                .unwrap()
+                .validate(&ack.body, 4, 10, Some(mover), None)
+                .is_ok()
         );
     }
 
@@ -5679,7 +6277,7 @@ mod player_world_handoff_tests {
         let (actor, mut messages) = mpsc::channel(1);
         // Exercise both registration cleanup and a busy actor mailbox.
         actor
-            .send(SessionMessage::WorldTransferReady)
+            .send(SessionMessage::WorldTransferReady { world: 1 })
             .await
             .unwrap();
         let mut handoff = PlayerWorldHandoff::begin(worlds, enabled);
@@ -5690,7 +6288,7 @@ mod player_world_handoff_tests {
         assert!(!*receiver.borrow());
         assert!(matches!(
             messages.recv().await,
-            Some(SessionMessage::WorldTransferReady)
+            Some(SessionMessage::WorldTransferReady { world: 1 })
         ));
         assert!(
             matches!(messages.recv().await, Some(SessionMessage::PlayerDetached { connection: detach }) if detach == connection)
@@ -5714,6 +6312,207 @@ mod player_world_handoff_tests {
 #[cfg(test)]
 mod quest_protocol_tests {
     use super::*;
+
+    // Local parser fixtures only. Same public Unit CREATE/VALUES fields as
+    // the pinned object adapter; no network, remote target or packet send.
+    fn kill_cache_unit_create(guid: u8, health: u32) -> Vec<u8> {
+        let mut create = 1_u32.to_le_bytes().to_vec();
+        create.extend([2, 1, guid, 3]); // CREATE, packed guid, Unit
+        create.extend(0_u16.to_le_bytes());
+        create.push(2);
+        create.extend((0x0d_u32 | (1 << 24)).to_le_bytes()); // guid, type, entry, Health
+        create.extend(1_u32.to_le_bytes()); // MaxHealth index32
+        for value in [u32::from(guid), 9, 113, health, 100] {
+            create.extend(value.to_le_bytes());
+        }
+        create
+    }
+
+    fn kill_cache_values(guid: u8, field: u32, value: u32) -> Vec<u8> {
+        let mut values = 1_u32.to_le_bytes().to_vec();
+        values.extend([0, 1, guid, 2]);
+        values.extend((if field < 32 { 1_u32 << field } else { 0 }).to_le_bytes());
+        values.extend(
+            (if field >= 32 {
+                1_u32 << (field - 32)
+            } else {
+                0
+            })
+            .to_le_bytes(),
+        );
+        values.extend(value.to_le_bytes());
+        values
+    }
+
+    // Reproduce the common server-frame boundary: independent typed packet
+    // observations first, then the actual merged Tentacli object projection.
+    async fn kill_cache_frame(
+        observer: &mut ObjectObservationRuntime,
+        state: &mut wow_state::AuthoritativeState,
+        opcode: u16,
+        body: &[u8],
+    ) -> Vec<ProtocolObservation> {
+        let mut observations = maintenance_observations(u32::from(opcode), body);
+        for observation in &observations {
+            observer.apply_server_observation(observation).await;
+        }
+        observations.extend(observer.observe(opcode, body).await.unwrap());
+        for observation in &observations {
+            wow_state::reduce(state, observation.clone());
+        }
+        observations
+    }
+
+    async fn kill_cache_credit(
+        observer: &mut ObjectObservationRuntime,
+        state: &mut wow_state::AuthoritativeState,
+        victim: EntityId,
+    ) {
+        let mut body = 1_u64.to_le_bytes().to_vec();
+        body.extend(victim.0.to_le_bytes());
+        let events = kill_cache_frame(observer, state, 0x01f5, &body).await;
+        assert!(events.iter().any(|event|matches!(event,ProtocolObservation::CreatureKilled {killer:EntityId(1),victim:id} if *id==victim)));
+        assert!(
+            state.entities.0[&victim].is_dead(),
+            "actual parsed kill evidence marks known victim dead"
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_cache_projection_nonhealth_delta_cannot_revive_credited_unit() {
+        let mut observer = ObjectObservationRuntime::new().unwrap();
+        observer
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let target = EntityId(42);
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(42, 1),
+        )
+        .await;
+        assert_eq!(state.entities.0[&target].health, Some((1, 100)));
+        kill_cache_credit(&mut observer, &mut state, target).await;
+        // Only UNIT_FIELD_FLAGS is present in this VALUES update. Positive
+        // health retained inside the adapter is not a new health observation.
+        let events = kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_values(42, 59, 0x0008_0000),
+        )
+        .await;
+        assert!(events.iter().any(|event|matches!(event,ProtocolObservation::EntityUpsert {entity} if entity.id==target && entity.unit_flags==Some(0x0008_0000))));
+        assert_eq!(
+            state.entities.0[&target].health,
+            Some((0, 100)),
+            "an actual nonhealth delta cannot replay pre-credit alive health"
+        );
+        // Even an explicit subsequent positive health value numerically equal
+        // to the old cached value is genuinely newer evidence.
+        let events = kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_values(42, 24, 1),
+        )
+        .await;
+        assert!(events.iter().any(|event|matches!(event,ProtocolObservation::EntityUpsert {entity} if entity.id==target && entity.health==Some((1,100)))));
+        assert_eq!(state.entities.0[&target].health, Some((1, 100)));
+    }
+
+    #[tokio::test]
+    async fn kill_cache_projection_explicit_same_positive_health_must_be_observed() {
+        let mut observer = ObjectObservationRuntime::new().unwrap();
+        observer
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let target = EntityId(42);
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(42, 1),
+        )
+        .await;
+        kill_cache_credit(&mut observer, &mut state, target).await;
+        let events = kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_values(42, 24, 1),
+        )
+        .await;
+        assert!(events.iter().any(|event|matches!(event,ProtocolObservation::EntityUpsert {entity} if entity.id==target && entity.health==Some((1,100)))),"fresh explicit health must not be hidden by the prekill merged cache");
+        assert_eq!(state.entities.0[&target].health, Some((1, 100)));
+    }
+
+    #[tokio::test]
+    async fn kill_cache_projection_fresh_create_remove_world_and_other_identity_remain_authoritative()
+     {
+        let mut observer = ObjectObservationRuntime::new().unwrap();
+        observer
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let target = EntityId(42);
+        let other = EntityId(43);
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(42, 1),
+        )
+        .await;
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(43, 99),
+        )
+        .await;
+        kill_cache_credit(&mut observer, &mut state, target).await;
+        assert_eq!(state.entities.0[&other].health, Some((99, 100)));
+        let mut removed = target.0.to_le_bytes().to_vec();
+        removed.push(0);
+        let events = kill_cache_frame(&mut observer, &mut state, 170, &removed).await;
+        assert!(events.iter().any(
+            |event| matches!(event,ProtocolObservation::EntityRemoved {entity} if *entity==target)
+        ));
+        assert!(!state.entities.0.contains_key(&target));
+        // A new CREATE of the same GUID is current identity evidence.
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(42, 100),
+        )
+        .await;
+        assert_eq!(state.entities.0[&target].health, Some((100, 100)));
+        kill_cache_credit(&mut observer, &mut state, target).await;
+        observer
+            .change_world(
+                WorldPosition {
+                    map: 1,
+                    ..Default::default()
+                },
+                Some(EntityId(1)),
+            )
+            .unwrap();
+        state = wow_state::AuthoritativeState::default();
+        kill_cache_frame(
+            &mut observer,
+            &mut state,
+            169,
+            &kill_cache_unit_create(42, 100),
+        )
+        .await;
+        assert_eq!(state.entities.0[&target].health, Some((100, 100)));
+        assert!(!state.entities.0.contains_key(&other));
+    }
 
     #[test]
     fn parses_azerothcore_vehicle_action_bar_spells() {

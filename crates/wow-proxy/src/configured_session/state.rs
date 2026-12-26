@@ -5,6 +5,23 @@ use crate::{
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use wow_domain::{AccountId, LaneId, RequestId, WorkerGeneration};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualAirborneSample {
+    pub mover: wow_domain::EntityId,
+    pub map: u32,
+    pub client_time: u32,
+    pub world: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ManualAirborneHold {
+    pub sample: ManualAirborneSample,
+    pub owner: wow_domain::OwnershipGeneration,
+    pub epoch: wow_domain::MovementEpoch,
+    pub started: Instant,
+    pub diagnosed: bool,
+}
+
 pub struct ConfiguredSessionState {
     pub account: AccountId,
     pub lane: LaneId,
@@ -14,6 +31,9 @@ pub struct ConfiguredSessionState {
     pub upstream_connected: bool,
     pub world_authoritative: bool,
     pub world_transfer_held: bool,
+    pub(super) manual_airborne: Option<ManualAirborneHold>,
+    pub(super) manual_airborne_intent: Option<ManualAirborneHold>,
+    pub(super) observed_character: Option<wow_domain::EntityId>,
     pub worker_running: bool,
     pub(super) forget_sequence: u64,
     pub(super) pending_forget: Option<(
@@ -56,6 +76,9 @@ impl ConfiguredSessionState {
             upstream_connected: false,
             world_authoritative: false,
             world_transfer_held: false,
+            manual_airborne: None,
+            manual_airborne_intent: None,
+            observed_character: None,
             worker_running: worker.is_some(),
             forget_sequence: 0,
             pending_forget: None,

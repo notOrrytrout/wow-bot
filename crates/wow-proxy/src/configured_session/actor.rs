@@ -1,4 +1,4 @@
-use super::state::ConfiguredSessionState;
+use super::state::{ConfiguredSessionState, ManualAirborneHold, ManualAirborneSample};
 use crate::{
     ownership::{ClientKind, ControlMode},
     transport_gate::{authorize, is_explicit_debug_command},
@@ -32,6 +32,7 @@ pub enum SessionMessage {
     },
     PlayerMovement {
         at: Instant,
+        airborne: Option<ManualAirborneSample>,
         committed: tokio::sync::oneshot::Sender<()>,
     },
     PlayerCast {
@@ -42,6 +43,7 @@ pub enum SessionMessage {
         at: Instant,
         committed: tokio::sync::oneshot::Sender<()>,
     },
+    PlayerAirborneWriteAbandoned(ManualAirborneSample),
     PlayerMovementContinued {
         at: Instant,
         generation: OwnershipGeneration,
@@ -58,7 +60,9 @@ pub enum SessionMessage {
     Tick(Instant),
     UpstreamConnected(bool),
     WorldAuthoritative(bool),
-    WorldTransferReady,
+    WorldTransferReady {
+        world: u64,
+    },
     HeadlessReady {
         character_guid: u64,
         default_mission: wow_domain::MissionId,
@@ -71,6 +75,7 @@ pub enum SessionMessage {
     Observation(ProtocolObservation),
     MovementPrediction {
         world: u64,
+        fall_land: bool,
         prediction: LocalMovementPrediction,
     },
     ForgetReconnectMemory {
@@ -85,6 +90,7 @@ pub enum GameplayDispatch {
     BotAction {
         command: GameplayCommand,
         action_id: Option<ActionId>,
+        owned_stop_scope: Option<wow_domain::OwnedStopScope>,
         generation: OwnershipGeneration,
         movement_epoch: MovementEpoch,
         sequence: u64,
@@ -102,6 +108,33 @@ impl GameplayDispatch {
     pub fn into_command(self) -> GameplayCommand {
         match self {
             Self::Unfenced(command) | Self::BotAction { command, .. } => command,
+        }
+    }
+
+    pub fn owned_stop_matches(
+        &self,
+        player: Option<wow_domain::EntityId>,
+        controlled: Option<wow_domain::EntityId>,
+        position: Option<wow_domain::WorldPosition>,
+        flags: u32,
+    ) -> bool {
+        match self {
+            Self::BotAction {
+                owned_stop_scope: Some(scope),
+                command: GameplayCommand::StopMovement,
+                ..
+            } => {
+                controlled.is_none()
+                    && flags & 0x0000_0200 == 0
+                    && !wow_state::position::has_ground_falling_flag(flags)
+                    && player == Some(scope.player)
+                    && position.is_some_and(|pose| pose.map == scope.map)
+            }
+            Self::BotAction {
+                owned_stop_scope: Some(_),
+                ..
+            } => false,
+            _ => true,
         }
     }
 
@@ -270,6 +303,8 @@ impl ConfiguredSessionActor {
                     self.state.upstream_connected = false;
                     self.state.world_authoritative = false;
                     self.state.world_transfer_held = false;
+                    self.clear_manual_airborne();
+                    self.state.observed_character = None;
                     self.world_generation = self.world_generation.wrapping_add(1).max(1);
                     self.publish_session_state().await;
                     if self.state.worker_running && !self.state.player.operator_manual_off {
@@ -285,20 +320,36 @@ impl ConfiguredSessionActor {
             input @ (SessionMessage::PlayerMovement { .. }
             | SessionMessage::PlayerCast { .. }
             | SessionMessage::PlayerTalentInput { .. }) => {
-                let (at, committed, event, talent_input) = match input {
-                    SessionMessage::PlayerMovement { at, committed } => {
-                        (at, committed, "player_movement_takeover", false)
-                    }
+                let (at, committed, event, talent_input, airborne) = match input {
+                    SessionMessage::PlayerMovement {
+                        at,
+                        committed,
+                        airborne,
+                    } => (at, committed, "player_movement_takeover", false, airborne),
                     SessionMessage::PlayerCast { at, committed } => {
-                        (at, committed, "player_cast_takeover", false)
+                        (at, committed, "player_cast_takeover", false, None)
                     }
                     SessionMessage::PlayerTalentInput { at, committed } => {
-                        (at, committed, "player_talent_takeover", true)
+                        (at, committed, "player_talent_takeover", true, None)
                     }
                     _ => unreachable!(),
                 };
                 let movement_guard = self.lock_movement_gate().await;
                 let changed = self.state.take_manual_movement(at);
+                if let Some(sample) =
+                    airborne.filter(|sample| sample.world == self.world_generation)
+                {
+                    let owner = self.state.ownership.snapshot();
+                    if owner.permits(ClientKind::Player) {
+                        self.state.manual_airborne_intent = Some(ManualAirborneHold {
+                            sample,
+                            owner: owner.generation,
+                            epoch: owner.movement_epoch,
+                            started: at,
+                            diagnosed: false,
+                        });
+                    }
+                }
                 // These inputs have already passed the bridge's validation. Fence
                 // local bot output before releasing the human input, regardless
                 // of backpressure in the worker or supervisor queues.
@@ -328,6 +379,16 @@ impl ConfiguredSessionActor {
                     self.send_worker(ProxyToWorker::OwnershipChanged(owner))
                         .await;
                     let _ = self.update_player_pause(true).await;
+                }
+                false
+            }
+            SessionMessage::PlayerAirborneWriteAbandoned(sample) => {
+                if self
+                    .state
+                    .manual_airborne_intent
+                    .is_some_and(|pending| pending.sample == sample)
+                {
+                    self.state.manual_airborne_intent = None;
                 }
                 false
             }
@@ -368,6 +429,13 @@ impl ConfiguredSessionActor {
                 let _ = self.update_player_pause(true).await;
                 let committed = self.state.ownership.commit(ticket);
                 let owner = self.state.ownership.snapshot();
+                if committed {
+                    if let Some(airborne) = self.state.manual_airborne.as_mut() {
+                        airborne.owner = owner.generation;
+                        airborne.epoch = owner.movement_epoch;
+                    }
+                    self.state.manual_airborne_intent = None;
+                }
                 let movement_stopped = committed && self.send_movement_stop();
                 tracing::info!(lane=?self.state.lane, committed, generation=?owner.generation, movement_epoch=?owner.movement_epoch, "bot ownership command applied: OFF");
                 if !movement_stopped {
@@ -382,7 +450,10 @@ impl ConfiguredSessionActor {
                 false
             }
             SessionMessage::Tick(now) => {
-                if self.state.player.should_resume(now) && self.state.upstream_connected {
+                if self.state.player.should_resume(now)
+                    && self.state.upstream_connected
+                    && !self.manual_airborne_blocks(now)
+                {
                     let _movement_guard = self.lock_movement_gate().await;
                     let ticket = self.state.ownership.begin(ControlMode::Bot);
                     match self.finish_bot_handoff(ticket, now).await {
@@ -418,6 +489,8 @@ impl ConfiguredSessionActor {
                 if !value {
                     self.state.world_authoritative = false;
                     self.state.world_transfer_held = false;
+                    self.clear_manual_airborne();
+                    self.state.observed_character = None;
                 }
                 if !value && changed {
                     self.state.ownership.fence_movement();
@@ -455,8 +528,8 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            SessionMessage::WorldTransferReady => {
-                if self.state.world_transfer_held {
+            SessionMessage::WorldTransferReady { world } => {
+                if self.state.world_transfer_held && world == self.world_generation {
                     self.state.world_transfer_held = false;
                     self.publish_ownership().await;
                 }
@@ -488,6 +561,7 @@ impl ConfiguredSessionActor {
                 committed,
             } => {
                 self.state.world_transfer_held |= hold_for_server;
+                self.clear_manual_airborne();
                 let _movement_guard = self.lock_movement_gate().await;
                 self.state.ownership.fence_movement();
                 self.world_generation = self.world_generation.wrapping_add(1).max(1);
@@ -496,7 +570,11 @@ impl ConfiguredSessionActor {
                 let _ = committed.send((epoch, self.world_generation));
                 false
             }
-            SessionMessage::MovementPrediction { world, prediction } => {
+            SessionMessage::MovementPrediction {
+                world,
+                prediction,
+                fall_land,
+            } => {
                 let current = self.state.ownership.snapshot();
                 let permitted = match prediction.source {
                     MovementProvenance::BotPrediction => current.permits(ClientKind::Bot),
@@ -511,6 +589,7 @@ impl ConfiguredSessionActor {
                     && !self.state.world_transfer_held
                     && prediction.position().is_some()
                 {
+                    self.observe_manual_airborne_prediction(world, &prediction, fall_land);
                     self.send_worker(ProxyToWorker::observation(
                         ProtocolObservation::MovementPrediction(Box::new(prediction)),
                     ))
@@ -519,6 +598,7 @@ impl ConfiguredSessionActor {
                 false
             }
             SessionMessage::Observation(observation) => {
+                self.observe_manual_airborne_server(&observation);
                 self.send_worker(ProxyToWorker::observation(observation))
                     .await;
                 false
@@ -550,8 +630,183 @@ impl ConfiguredSessionActor {
         }
     }
 
+    fn clear_manual_airborne(&mut self) {
+        self.state.manual_airborne = None;
+        self.state.manual_airborne_intent = None;
+    }
+
+    fn manual_airborne_blocks(&mut self, now: Instant) -> bool {
+        let owner = self.state.ownership.snapshot();
+        for hold in [
+            &mut self.state.manual_airborne,
+            &mut self.state.manual_airborne_intent,
+        ] {
+            if hold.is_some_and(|hold| {
+                hold.sample.world != self.world_generation
+                    || hold.owner != owner.generation
+                    || hold.epoch != owner.movement_epoch
+            }) {
+                *hold = None;
+            }
+            if let Some(hold) = hold.as_mut()
+                && !hold.diagnosed
+                && now.saturating_duration_since(hold.started) >= std::time::Duration::from_secs(10)
+            {
+                hold.diagnosed = true;
+                tracing::warn!(lane=?self.state.lane, mover=?hold.sample.mover, map=hold.sample.map, world=hold.sample.world, "manual airborne handoff remains blocked; awaiting actual landing or current write outcome");
+            }
+        }
+        self.state.manual_airborne.is_some() || self.state.manual_airborne_intent.is_some()
+    }
+
+    fn observe_manual_airborne_prediction(
+        &mut self,
+        world: u64,
+        prediction: &LocalMovementPrediction,
+        fall_land: bool,
+    ) {
+        use wow_state::position::{has_ground_falling_flag, movement_time_is_newer};
+        if prediction.source != MovementProvenance::PlayerPrediction
+            || self
+                .state
+                .observed_character
+                .is_some_and(|character| character != prediction.mover)
+        {
+            return;
+        }
+        let ProtocolObservation::PlayerPosition {
+            position,
+            flags,
+            client_time,
+            ..
+        } = &prediction.observation
+        else {
+            return;
+        };
+        let sample = ManualAirborneSample {
+            mover: prediction.mover,
+            map: position.map,
+            client_time: *client_time,
+            world,
+        };
+        if self.state.manual_airborne_intent.is_some_and(|pending| {
+            pending.sample == sample
+                && pending.owner == prediction.owner
+                && pending.epoch == prediction.epoch
+        }) {
+            self.state.manual_airborne_intent = None;
+        }
+        let same_scope = |hold: ManualAirborneHold| {
+            hold.sample.world == world
+                && hold.sample.mover == prediction.mover
+                && hold.sample.map == position.map
+                && hold.owner == prediction.owner
+                && hold.epoch == prediction.epoch
+        };
+        if has_ground_falling_flag(*flags) {
+            if self
+                .state
+                .manual_airborne
+                .is_some_and(|hold| !same_scope(hold))
+            {
+                return;
+            }
+            let old = self.state.manual_airborne.filter(|hold| same_scope(*hold));
+            if old.is_none_or(|hold| movement_time_is_newer(*client_time, hold.sample.client_time))
+            {
+                self.state.manual_airborne = Some(ManualAirborneHold {
+                    sample,
+                    owner: prediction.owner,
+                    epoch: prediction.epoch,
+                    started: old.map_or_else(Instant::now, |hold| hold.started),
+                    diagnosed: old.is_some_and(|hold| hold.diagnosed),
+                });
+            }
+        } else if fall_land
+            && self.state.manual_airborne.is_some_and(|hold| {
+                same_scope(hold) && movement_time_is_newer(*client_time, hold.sample.client_time)
+            })
+        {
+            self.state.manual_airborne = None;
+            // Landing is passive; it cannot take control or arm a manual-off window.
+            if self.state.player.idle_resume_armed
+                && self.state.ownership.snapshot().permits(ClientKind::Player)
+            {
+                self.state.player.moved(Instant::now());
+            }
+        } else if !fall_land
+            && let Some(hold) = self.state.manual_airborne.as_mut()
+            && same_scope(*hold)
+            && movement_time_is_newer(*client_time, hold.sample.client_time)
+        {
+            // An ordinary accepted ground prediction raises the timestamp
+            // fence, but is not evidence of an actual FallLand.
+            hold.sample.client_time = *client_time;
+        }
+    }
+
+    fn observe_manual_airborne_server(&mut self, observation: &ProtocolObservation) {
+        use wow_state::position::{has_ground_falling_flag, movement_time_is_newer};
+        match observation {
+            ProtocolObservation::EnteredWorld { character_guid, .. }
+            | ProtocolObservation::WorldChanged { character_guid, .. } => {
+                self.clear_manual_airborne();
+                self.state.observed_character = Some(wow_domain::EntityId(*character_guid));
+            }
+            ProtocolObservation::LeftWorld => {
+                self.clear_manual_airborne();
+                self.state.observed_character = None;
+            }
+            ProtocolObservation::PlayerPosition {
+                position,
+                flags,
+                client_time,
+                ..
+            } => {
+                let owner = self.state.ownership.snapshot();
+                let matches = |hold: ManualAirborneHold| {
+                    hold.sample.world == self.world_generation
+                        && Some(hold.sample.mover) == self.state.observed_character
+                        && hold.sample.map == position.map
+                        && hold.owner == owner.generation
+                        && hold.epoch == owner.movement_epoch
+                        && movement_time_is_newer(*client_time, hold.sample.client_time)
+                };
+                if !has_ground_falling_flag(*flags) {
+                    if self.state.manual_airborne.is_some_and(matches) {
+                        self.state.manual_airborne = None;
+                    }
+                    if self.state.manual_airborne_intent.is_some_and(matches) {
+                        self.state.manual_airborne_intent = None;
+                    }
+                } else if owner.permits(ClientKind::Player)
+                    && let Some(mover) = self.state.observed_character
+                    && self.state.manual_airborne.is_none_or(matches)
+                {
+                    let old = self.state.manual_airborne;
+                    self.state.manual_airborne = Some(ManualAirborneHold {
+                        sample: ManualAirborneSample {
+                            mover,
+                            map: position.map,
+                            client_time: *client_time,
+                            world: self.world_generation,
+                        },
+                        owner: owner.generation,
+                        epoch: owner.movement_epoch,
+                        started: old.map_or_else(Instant::now, |hold| hold.started),
+                        diagnosed: old.is_some_and(|hold| hold.diagnosed),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn enable_bot_control(&mut self, explicit: bool) -> bool {
-        if !self.state.worker_running || (!explicit && self.state.player.operator_manual_off) {
+        if !self.state.worker_running
+            || (!explicit && self.state.player.operator_manual_off)
+            || self.manual_airborne_blocks(Instant::now())
+        {
             return false;
         }
         let _movement_guard = self.lock_movement_gate().await;
@@ -677,6 +932,7 @@ impl ConfiguredSessionActor {
                         let movement_epoch = action.stamp().movement;
                         let sequence = self.next_movement_sequence();
                         let dispatch = GameplayDispatch::BotAction {
+                            owned_stop_scope: action.owned_stop_scope(),
                             command: action.into_command(),
                             action_id: Some(id),
                             generation: owner.generation,
@@ -750,6 +1006,7 @@ impl ConfiguredSessionActor {
                     self.try_enqueue_dispatch(GameplayDispatch::BotAction {
                         command: GameplayCommand::MoveTo(destination),
                         action_id: None,
+                        owned_stop_scope: None,
                         generation: owner.generation,
                         movement_epoch: owner.movement_epoch,
                         sequence,
@@ -797,6 +1054,7 @@ impl ConfiguredSessionActor {
                     self.try_enqueue_dispatch(GameplayDispatch::BotAction {
                         command: GameplayCommand::StopMovement,
                         action_id: None,
+                        owned_stop_scope: None,
                         generation: owner.generation,
                         movement_epoch: owner.movement_epoch,
                         sequence,
@@ -978,12 +1236,14 @@ mod tests {
         };
         actor
             .handle(SessionMessage::MovementPrediction {
+                fall_land: false,
                 world: 6,
                 prediction: prediction.clone(),
             })
             .await;
         actor
             .handle(SessionMessage::MovementPrediction {
+                fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
                     epoch: owner.movement_epoch.next(),
@@ -993,6 +1253,7 @@ mod tests {
             .await;
         actor
             .handle(SessionMessage::MovementPrediction {
+                fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
                     source: MovementProvenance::BotPrediction,
@@ -1003,6 +1264,7 @@ mod tests {
         assert!(worker_rx.try_recv().is_err());
         actor
             .handle(SessionMessage::MovementPrediction {
+                fall_land: false,
                 world: 7,
                 prediction,
             })
@@ -1241,6 +1503,286 @@ mod tests {
             worker_rx.recv().await,
             Some(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
         ));
+    }
+
+    async fn airborne_manual_actor_fixture(
+        case: &str,
+    ) -> (
+        ConfiguredSessionActor,
+        mpsc::Receiver<ProxyToWorker>,
+        mpsc::Receiver<SupervisorCommand>,
+        Instant,
+        wow_domain::WorldPosition,
+    ) {
+        use wow_domain::{EntityId, WorldPosition};
+        let (_, rx) = mpsc::channel(8);
+        let (worker_tx, mut worker_rx) = mpsc::channel(16);
+        let (upstream_tx, _upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, supervisor_rx) = mpsc::channel(8);
+        let mut state =
+            ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(WorkerGeneration::ZERO));
+        let at = Instant::now();
+        state.upstream_connected = true;
+        state.player.bot_on();
+        state.player.moved(at);
+        state.ownership.player_attached_bot_on();
+        state.ownership.player_movement_takeover();
+        let owner = state.ownership.snapshot();
+        let mut actor = ConfiguredSessionActor {
+            state,
+            rx,
+            worker_tx: Some(worker_tx),
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed: tokio::sync::watch::channel(true).0,
+            ownership_state: tokio::sync::watch::channel(owner).0,
+            movement_gate: Default::default(),
+            world_generation: 7,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        let position = WorldPosition {
+            map: 1,
+            point: Vec3::new(3., 4., 20.),
+            orientation: 0.,
+        };
+        actor
+            .handle(SessionMessage::Observation(
+                ProtocolObservation::EnteredWorld {
+                    character_guid: 1,
+                    position: Some(position),
+                },
+            ))
+            .await;
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(ProxyToWorker::Observation(_))
+        ));
+        if case != "unwritten" {
+            let prediction = LocalMovementPrediction {
+                source: MovementProvenance::PlayerPrediction,
+                owner: owner.generation,
+                epoch: owner.movement_epoch,
+                mover: EntityId(1),
+                client_time: 41,
+                observation: ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0x1000,
+                    client_time: 41,
+                },
+            };
+            actor
+                .handle(SessionMessage::MovementPrediction {
+                    fall_land: false,
+                    world: if case == "stale" { 6 } else { 7 },
+                    prediction,
+                })
+                .await;
+            if case == "accepted" {
+                assert!(
+                    matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value)) if matches!(*value, ProtocolObservation::MovementPrediction(_)))
+                );
+            } else {
+                assert!(worker_rx.try_recv().is_err());
+            }
+        }
+        (actor, worker_rx, supervisor_rx, at, position)
+    }
+
+    #[tokio::test]
+    async fn manual_airborne_accepted_prediction_holds_idle_reclaim_until_newer_landing() {
+        let (mut actor, mut worker_rx, mut supervisor_rx, at, position) =
+            airborne_manual_actor_fixture("accepted").await;
+        let idle = at + actor.state.player.idle_window + std::time::Duration::from_secs(1);
+        actor.handle(SessionMessage::Tick(idle)).await;
+        assert!(
+            !actor.state.ownership.snapshot().bot_allowed(),
+            "accepted falling player motion must preserve manual owner beyond idle window"
+        );
+        assert!(supervisor_rx.try_recv().is_err());
+        // A stale authoritative pose cannot clear the unresolved fall.
+        actor
+            .handle(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0,
+                    client_time: 40,
+                },
+            ))
+            .await;
+        assert!(worker_rx.try_recv().is_ok());
+        actor
+            .handle(SessionMessage::Tick(
+                idle + std::time::Duration::from_secs(1),
+            ))
+            .await;
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+        // Only newer same-mover/world landing evidence permits idle reclaim.
+        actor
+            .handle(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0,
+                    client_time: 42,
+                },
+            ))
+            .await;
+        assert!(worker_rx.try_recv().is_ok());
+        actor
+            .handle(SessionMessage::Tick(
+                idle + std::time::Duration::from_secs(2),
+            ))
+            .await;
+        assert!(actor.state.ownership.snapshot().bot_allowed());
+    }
+
+    #[tokio::test]
+    async fn manual_airborne_only_exact_fall_land_write_releases_manual_hold() {
+        use wow_domain::EntityId;
+        let (mut actor, mut worker_rx, _supervisor_rx, at, position) =
+            airborne_manual_actor_fixture("accepted").await;
+        let owner = actor.state.ownership.snapshot();
+        let prediction = |mover, client_time, flags| LocalMovementPrediction {
+            source: MovementProvenance::PlayerPrediction,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+            mover,
+            client_time,
+            observation: ProtocolObservation::PlayerPosition {
+                position,
+                moving: false,
+                flags,
+                client_time,
+            },
+        };
+        for (world, mover, time, flags, fall_land) in [
+            (7, EntityId(1), 42, 0, false),
+            (6, EntityId(1), 43, 0, true),
+            (7, EntityId(2), 43, 0, true),
+            (7, EntityId(1), 40, 0, true),
+            (7, EntityId(1), 44, 0x1000, true),
+        ] {
+            actor
+                .handle(SessionMessage::MovementPrediction {
+                    world,
+                    fall_land,
+                    prediction: prediction(mover, time, flags),
+                })
+                .await;
+            while worker_rx.try_recv().is_ok() {}
+            assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(11)));
+        }
+        actor
+            .handle(SessionMessage::MovementPrediction {
+                world: 7,
+                fall_land: true,
+                prediction: prediction(EntityId(1), 45, 0),
+            })
+            .await;
+        assert!(!actor.manual_airborne_blocks(Instant::now()));
+        assert!(
+            !actor.state.ownership.snapshot().bot_allowed(),
+            "passive landing does not take ownership"
+        );
+        actor
+            .handle(SessionMessage::Tick(
+                Instant::now() + actor.state.player.idle_window + std::time::Duration::from_secs(1),
+            ))
+            .await;
+        assert!(actor.state.ownership.snapshot().bot_allowed());
+    }
+
+    #[tokio::test]
+    async fn manual_airborne_provisional_abandonment_and_explicit_off_preserve_scope() {
+        use wow_domain::EntityId;
+        let (mut actor, mut worker_rx, _supervisor_rx, at, position) =
+            airborne_manual_actor_fixture("unwritten").await;
+        let sample = ManualAirborneSample {
+            mover: EntityId(1),
+            map: position.map,
+            client_time: 41,
+            world: 7,
+        };
+        let (committed, receiver) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::PlayerMovement {
+                at,
+                airborne: Some(sample),
+                committed,
+            })
+            .await;
+        receiver.await.unwrap();
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        actor
+            .handle(SessionMessage::PlayerAirborneWriteAbandoned(
+                ManualAirborneSample {
+                    client_time: 42,
+                    ..sample
+                },
+            ))
+            .await;
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        actor
+            .handle(SessionMessage::PlayerAirborneWriteAbandoned(sample))
+            .await;
+        assert!(
+            !actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)),
+            "unwritten intent is not durable falling evidence"
+        );
+        while worker_rx.try_recv().is_ok() {}
+        actor
+            .handle(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0x1000,
+                    client_time: 43,
+                },
+            ))
+            .await;
+        assert!(
+            actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)),
+            "actual server falling also holds"
+        );
+        actor
+            .handle(SessionMessage::BotOff { committed: None })
+            .await;
+        actor
+            .handle(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0,
+                    client_time: 44,
+                },
+            ))
+            .await;
+        actor
+            .handle(SessionMessage::Tick(
+                at + std::time::Duration::from_secs(20),
+            ))
+            .await;
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+        assert!(actor.state.player.operator_manual_off);
+    }
+
+    #[tokio::test]
+    async fn manual_airborne_stale_or_unwritten_prediction_does_not_create_hold() {
+        for case in ["stale", "unwritten"] {
+            let (mut actor, _worker_rx, mut supervisor_rx, at, _) =
+                airborne_manual_actor_fixture(case).await;
+            actor
+                .handle(SessionMessage::Tick(
+                    at + actor.state.player.idle_window + std::time::Duration::from_secs(1),
+                ))
+                .await;
+            assert!(actor.state.ownership.snapshot().bot_allowed(), "{case}");
+            assert!(supervisor_rx.try_recv().is_ok(), "{case}");
+        }
     }
 
     #[tokio::test]
@@ -1498,6 +2040,7 @@ mod tests {
         let stale_world_dispatch = GameplayDispatch::BotAction {
             command: GameplayCommand::StopMovement,
             action_id: None,
+            owned_stop_scope: None,
             generation: current_owner.generation,
             movement_epoch: current_owner.movement_epoch,
             sequence: 3,
@@ -1589,7 +2132,16 @@ mod tests {
             }))
             .await;
         assert!(upstream_rx.try_recv().is_err());
-        actor.handle(SessionMessage::WorldTransferReady).await;
+        actor
+            .handle(SessionMessage::WorldTransferReady {
+                world: generation.wrapping_sub(1),
+            })
+            .await;
+        assert!(actor.state.world_transfer_held);
+        assert!(worker_rx.try_recv().is_err());
+        actor
+            .handle(SessionMessage::WorldTransferReady { world: generation })
+            .await;
         assert!(matches!(
             worker_rx.try_recv(),
             Ok(ProxyToWorker::OwnershipChanged(owner)) if owner.bot_allowed && !owner.world_transfer_held
@@ -1663,7 +2215,11 @@ mod tests {
         let (committed, ack) = tokio::sync::oneshot::channel();
         let handoff = tokio::spawn(async move {
             let input = match input {
-                HandoffInput::Movement => SessionMessage::PlayerMovement { at, committed },
+                HandoffInput::Movement => SessionMessage::PlayerMovement {
+                    at,
+                    committed,
+                    airborne: None,
+                },
                 HandoffInput::Cast => SessionMessage::PlayerCast { at, committed },
                 HandoffInput::Talent => SessionMessage::PlayerTalentInput { at, committed },
             };
@@ -1803,6 +2359,7 @@ mod tests {
                 let (committed, ack) = tokio::sync::oneshot::channel();
                 session_tx
                     .send(SessionMessage::PlayerMovement {
+                        airborne: None,
                         at: Instant::now(),
                         committed,
                     })
@@ -1881,7 +2438,11 @@ mod tests {
         let handoff = tokio::spawn(async move {
             let at = Instant::now();
             let input = match input {
-                HandoffInput::Movement => SessionMessage::PlayerMovement { at, committed },
+                HandoffInput::Movement => SessionMessage::PlayerMovement {
+                    at,
+                    committed,
+                    airborne: None,
+                },
                 HandoffInput::Cast => SessionMessage::PlayerCast { at, committed },
                 HandoffInput::Talent => SessionMessage::PlayerTalentInput { at, committed },
             };
