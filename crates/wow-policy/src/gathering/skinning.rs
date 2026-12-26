@@ -1,8 +1,23 @@
-use super::resource::{has_observed_tool_category, safe_to_gather};
+use super::resource::{gather_candidate_safe, has_observed_tool_category};
 use wow_domain::{EntityId, distance::Yards, gathering::*};
 use wow_state::{Snapshot, entities::EntityKind};
 
+/// The server-owned skinning readiness bit; absent flags remain unknown.
+pub fn observed_skinnable_flag(corpse: &wow_state::entities::EntityState) -> Option<bool> {
+    const SKINNABLE: u32 = 0x0400_0000;
+    corpse.unit_flags.map(|flags| flags & SKINNABLE != 0)
+}
+
 pub fn ready_skinning_spell(snapshot: &Snapshot, target: EntityId) -> Option<(u32, f32)> {
+    skinning_candidate(snapshot, target, false)
+}
+
+/// Candidate selection only; actual actions still use strict on-foot readiness.
+pub fn skinning_candidate(
+    snapshot: &Snapshot,
+    target: EntityId,
+    cleanup: bool,
+) -> Option<(u32, f32)> {
     let state = &snapshot.state;
     let corpse = state.entities.0.get(&target)?;
     let from = state.position.player?;
@@ -17,19 +32,16 @@ pub fn ready_skinning_spell(snapshot: &Snapshot, target: EntityId) -> Option<(u3
     };
     // Creature::AllLootRemovedFromCorpse publishes this bit after stock
     // corpse loot was taken. Other professions share it on special corpses.
-    const SKINNABLE: u32 = 0x0400_0000;
     if target.0 == 0
         || corpse.kind != EntityKind::Unit
         || !corpse.is_dead()
-        || !corpse
-            .unit_flags
-            .is_some_and(|flags| flags & SKINNABLE != 0)
+        || observed_skinnable_flag(corpse) != Some(true)
         || !wow_infra::world_knowledge::is_normal_skinning_entry(corpse.entry)
         || !state.professions.known
         || skill <= 0
         || skill < required_skill
         || !has_observed_tool_category(snapshot, SKINNING_TOOL_CATEGORY)
-        || !safe_to_gather(snapshot)
+        || !gather_candidate_safe(snapshot, cleanup)
     {
         return None;
     }

@@ -462,18 +462,10 @@ pub fn decide_next_with_vendor_context(
         .iter()
         .filter(|policy| policy.class_id == class_id)
     {
-        if family.family == HUNTER_RANGED_ASPECT_FAMILY
-            && !hunter_ranged_aspect_can_fill_empty_slot(snapshot, player)
-        {
-            continue;
-        }
-        let Some(desired) = highest_known(snapshot, family) else {
+        let Some(desired) = eligible_buff_family(snapshot, player, family) else {
             continue;
         };
         let spell = desired.spell;
-        if family.confirmed_self && !confirmed_self_buff_context(snapshot, player, family) {
-            continue;
-        }
         if !has_same_or_better(snapshot, player, family, desired.strength) {
             let Some(decision) =
                 cast_decision(snapshot, &family.family, spell, player, retry_after, now)
@@ -1930,7 +1922,8 @@ pub fn empty_bag_slot_upgrade(
     None
 }
 
-fn gear_upgrade(
+/// Select an eligible owned upgrade without starting a vendor transaction.
+pub fn gear_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -2842,6 +2835,100 @@ fn highest_known<'a>(snapshot: &Snapshot, family: &'a BuffFamilyPolicy) -> Optio
         .iter()
         .filter(|ranked| snapshot.state.capabilities.spells.contains(&ranked.spell))
         .max_by_key(|ranked| (ranked.strength, ranked.level, ranked.rank, ranked.spell))
+}
+
+fn eligible_buff_family<'a>(
+    snapshot: &Snapshot,
+    player: EntityId,
+    family: &'a BuffFamilyPolicy,
+) -> Option<&'a RankedSpell> {
+    if (family.family == HUNTER_RANGED_ASPECT_FAMILY
+        && !hunter_ranged_aspect_can_fill_empty_slot(snapshot, player))
+        || (family.confirmed_self && !confirmed_self_buff_context(snapshot, player, family))
+    {
+        return None;
+    }
+    highest_known(snapshot, family)
+}
+
+/// Membership in the shared routine buff catalog, not a pet/supply/manual action.
+pub fn routine_self_family_spell(snapshot: &Snapshot, spell: u32) -> bool {
+    catalog().policies.iter().any(|family| {
+        Some(family.class_id) == snapshot.state.capabilities.class_id
+            && family.spells.iter().any(|rank| rank.spell == spell)
+    })
+}
+
+/// Current actual aura evidence, including mutually exclusive manual alternatives.
+pub fn routine_self_family_satisfied(snapshot: &Snapshot, player: EntityId, spell: u32) -> bool {
+    catalog().policies.iter().any(|family| {
+        Some(family.class_id) == snapshot.state.capabilities.class_id
+            && family.spells.iter().any(|rank| {
+                rank.spell == spell && has_same_or_better(snapshot, player, family, rank.strength)
+            })
+    })
+}
+
+/// Select only self-family work during an already started stationary maintenance
+/// window. A finite observed transient wait is useful only if the candidate is
+/// otherwise ready at its existing end time. Never authorize a send early.
+pub fn self_family_continuation(
+    snapshot: &Snapshot,
+    player: EntityId,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    observed_ready_at_ms: Option<u64>,
+) -> Option<MaintenanceDecision> {
+    let state = &snapshot.state;
+    let class = state.capabilities.class_id?;
+    if !state.auras.full_snapshot_revision.contains_key(&player)
+        || !state.auras.by_entity.contains_key(&player)
+    {
+        return None;
+    }
+    let mut waiting = None;
+    for family in catalog()
+        .policies
+        .iter()
+        .filter(|family| family.class_id == class)
+    {
+        let Some(desired) = eligible_buff_family(snapshot, player, family) else {
+            continue;
+        };
+        if has_same_or_better(snapshot, player, family, desired.strength) {
+            continue;
+        }
+        let Some(decision) = cast_decision(
+            snapshot,
+            &family.family,
+            desired.spell,
+            player,
+            retry_after,
+            now,
+        ) else {
+            continue;
+        };
+        match decision {
+            MaintenanceDecision::Cast { .. } => return Some(decision),
+            MaintenanceDecision::Deferred {
+                reason: "global_cooldown" | "cast_in_progress",
+                ..
+            } if observed_ready_at_ms.is_some_and(|at| {
+                crate::combat::readiness::check_spell_readiness(
+                    snapshot,
+                    desired.spell,
+                    Some(player),
+                    at,
+                )
+                .is_ok()
+            }) =>
+            {
+                waiting.get_or_insert(decision);
+            }
+            _ => {}
+        }
+    }
+    waiting
 }
 
 fn has_same_or_better(

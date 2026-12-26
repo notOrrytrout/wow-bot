@@ -54,6 +54,20 @@ pub fn ready_to_gather(snapshot: &Snapshot, target: EntityId, spell: u32) -> boo
     safe_to_gather(snapshot) && observed_resource_spell(snapshot, target) == Some(spell)
 }
 
+/// Candidate selection only: the lane must admit an exact supported travel cleanup.
+pub fn gather_candidate(snapshot: &Snapshot, target: EntityId, spell: u32, cleanup: bool) -> bool {
+    gather_candidate_safe(snapshot, cleanup)
+        && observed_resource_spell(snapshot, target) == Some(spell)
+}
+
+pub(super) fn gather_candidate_safe(snapshot: &Snapshot, cleanup: bool) -> bool {
+    if cleanup {
+        stationary_gather_safety(snapshot)
+    } else {
+        safe_to_gather(snapshot)
+    }
+}
+
 pub(super) fn has_observed_tool(snapshot: &Snapshot, tool: u32) -> bool {
     has_observed_tool_where(snapshot, |item| item == tool)
 }
@@ -78,6 +92,19 @@ pub(super) fn has_observed_tool_where(snapshot: &Snapshot, matches: impl Fn(u32)
 }
 
 pub(super) fn safe_to_gather(snapshot: &Snapshot) -> bool {
+    stationary_gather_safety(snapshot)
+        && snapshot
+            .state
+            .session
+            .character_guid
+            .map(EntityId)
+            .and_then(|id| snapshot.state.entities.0.get(&id))
+            .is_some_and(|entity| {
+                entity.mounted() == Some(false) && entity.shapeshift_form == Some(0)
+            })
+}
+
+fn stationary_gather_safety(snapshot: &Snapshot) -> bool {
     let state = &snapshot.state;
     let Some(player) = state
         .session
@@ -100,8 +127,6 @@ pub(super) fn safe_to_gather(snapshot: &Snapshot) -> bool {
         && state.inventory.current_loot.is_none()
         && entity.health.is_some_and(|(health, _)| health > 0)
         && entity.in_combat() == Some(false)
-        && entity.mounted() == Some(false)
-        && entity.shapeshift_form == Some(0)
         && !state
             .auras
             .has_any(player, &[wow_state::life::GHOST_AURA_SPELL_ID])
