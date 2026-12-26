@@ -62,8 +62,9 @@ use wow_state::{LocalMovementPrediction, ProtocolObservation, position::Movement
 use wow_tentacli_adapter::runtime::{ObjectObservationRuntime, login_verify_world, new_world};
 use wow_world_messages::Message as _;
 use wow_world_messages::wrath::{
-    CMSG_AUTH_SESSION, CMSG_WARDEN_DATA, ClientMessage as _, SMSG_AUTH_CHALLENGE, SMSG_WARDEN_DATA,
-    ServerMessage as _, tokio_expect_client_message as world_expect_client_message,
+    CMSG_AUTH_SESSION, CMSG_WARDEN_DATA, ClientMessage as _, SMSG_AUTH_CHALLENGE,
+    SMSG_LOOT_CLEAR_MONEY, SMSG_WARDEN_DATA, ServerMessage as _,
+    tokio_expect_client_message as world_expect_client_message,
     tokio_expect_server_message as world_expect_server_message,
 };
 
@@ -271,7 +272,7 @@ impl BotLootLease {
                     self.item_collection_confirmed = true;
                 }
             }
-            (0x0163, []) => self.pending_money = false,
+            (SMSG_LOOT_CLEAR_MONEY::OPCODE, []) => self.pending_money = false,
             _ => {}
         }
     }
@@ -856,7 +857,7 @@ async fn observe_bot_loot(
             }
             true
         }
-        0x0162 | 0x0163 if lease.opened => {
+        0x0162 | 0x0163 | SMSG_LOOT_CLEAR_MONEY::OPCODE if lease.opened => {
             lease.collection_observed(opcode, body);
             true
         }
@@ -1175,7 +1176,8 @@ fn encode_body_hex(body: &[u8]) -> String {
 }
 
 fn log_loot_wire_packet(account: &str, direction: &str, opcode: u32, body: &[u8]) {
-    if !matches!(opcode, 0x0108 | 0x015D..=0x015F | 0x0160..=0x0163) {
+    if !matches!(opcode, 0x0108 | 0x015D..=0x015F | 0x0160..=0x0163 | SMSG_LOOT_CLEAR_MONEY::OPCODE)
+    {
         return;
     }
     let packet_guid = body
@@ -5370,7 +5372,7 @@ mod bot_loot_target_tests {
         let money = lease.take_due(due).unwrap();
         assert_eq!(money.opcode, 0x015E);
         lease.collection_written(&money);
-        lease.collection_observed(0x0163, &[]);
+        lease.collection_observed(0x0165, &[]);
         let item = lease.take_due(due).unwrap();
         assert_eq!(item.opcode, 0x0108);
         lease.collection_written(&item);
@@ -6456,6 +6458,15 @@ mod bot_loot_target_tests {
 
     #[tokio::test]
     async fn loot_exact_semantic_proxy_actual_primary_open_close_no_dual_legacy() {
+        assert_direct_loot_close(false).await;
+    }
+
+    #[tokio::test]
+    async fn money_only_loot_requires_clear_money_before_confirmed_release() {
+        assert_direct_loot_close(true).await;
+    }
+
+    async fn assert_direct_loot_close(with_money: bool) {
         let (account, mut rx, lease, key) =
             exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
         let writer = account.writer_sessions.current().unwrap();
@@ -6473,16 +6484,34 @@ mod bot_loot_target_tests {
         else {
             panic!("expected written phase");
         };
-        let mut opened = 42_u64.to_le_bytes().to_vec();
-        opened.push(1);
-        opened.extend(0_u32.to_le_bytes());
-        opened.push(0);
+        let mut opened = physical_loot_open_body();
+        if !with_money {
+            opened[9..13].fill(0);
+        }
         assert!(observe_bot_loot(&account, 8, &mut current, 0x0160, &opened).await);
         let open = exact_semantic_proxy_message(&mut rx);
         assert_eq!(open.key, key);
         assert!(
             matches!(open.phase,wow_control_proto::LootSemanticPhase::OpenObserved {physical_revision:r,loot_type:1} if r>physical_revision)
         );
+        if with_money {
+            let lease = current.as_mut().unwrap();
+            let money = lease.take_due(lease.deadline.unwrap()).unwrap();
+            assert_eq!(money.opcode, 0x015E);
+            lease.collection_written(&money);
+            // The chat notification and malformed packets cannot settle collection.
+            for (opcode, body) in [
+                (0x0163, &[7, 0, 0, 0, 1][..]),
+                (0x0163, &[]),
+                (0x0165, &[1]),
+            ] {
+                observe_bot_loot(&account, 8, &mut current, opcode, body).await;
+                assert!(current.as_ref().unwrap().pending_money);
+            }
+            assert!(observe_bot_loot(&account, 8, &mut current, 0x0165, &[]).await);
+            assert!(current.as_ref().unwrap().collection_complete());
+            assert!(rx.try_recv().is_err());
+        }
         let lease = current.as_mut().unwrap();
         let due = lease.deadline.unwrap();
         assert_eq!(lease.take_due(due).unwrap().opcode, 0x015F);
