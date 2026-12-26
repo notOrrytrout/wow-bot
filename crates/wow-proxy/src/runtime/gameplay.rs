@@ -425,6 +425,7 @@ pub(super) struct LootResponse {
     pub error: Option<u8>,
     pub gold: u32,
     pub slots: Vec<u8>,
+    pub unavailable_slots: bool,
 }
 
 pub(super) fn parse_loot_response(body: &[u8]) -> Option<LootResponse> {
@@ -434,26 +435,43 @@ pub(super) fn parse_loot_response(body: &[u8]) -> Option<LootResponse> {
     let loot_type = *body.get(8)?;
     if loot_type == 0 {
         // Rejections use the short form: guid:u64, loot_type:u8, error:u8.
+        if body.len() != 10 {
+            return None;
+        }
         return Some(LootResponse {
             guid,
             loot_type,
-            error: body.get(9).copied(),
+            error: Some(body[9]),
             gold: 0,
             slots: Vec::new(),
+            unavailable_slots: false,
         });
+    }
+    // These are the configured realm's client-normalized stock open types.
+    if !matches!(loot_type, 1 | 2 | 3 | 4 | 6 | 7 | 8) {
+        return None;
     }
     let gold = u32::from_le_bytes(body.get(9..13)?.try_into().ok()?);
     let count = usize::from(*body.get(13)?);
     if count > 18 {
         return None;
     }
-    let mut cursor = 14usize;
+    if body.len() != 14 + count * 22 {
+        return None;
+    }
     let mut slots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let slot = *body.get(cursor)?;
-        body.get(cursor..cursor + 22)?;
-        slots.push(slot);
-        cursor += 22;
+    let mut seen = [false; 18];
+    let mut unavailable_slots = false;
+    for record in body[14..].chunks_exact(22) {
+        let slot = record[0];
+        if std::mem::replace(seen.get_mut(usize::from(slot))?, true) {
+            return None;
+        }
+        match record[21] {
+            0 | 4 => slots.push(slot),
+            1..=3 => unavailable_slots = true,
+            _ => return None,
+        }
     }
     Some(LootResponse {
         guid,
@@ -461,6 +479,7 @@ pub(super) fn parse_loot_response(body: &[u8]) -> Option<LootResponse> {
         error: None,
         gold,
         slots,
+        unavailable_slots,
     })
 }
 
@@ -502,9 +521,75 @@ pub(super) fn is_player_cast_request(opcode: u32, body: &[u8]) -> bool {
 /// A complete manual targeted action signals player control. The realm still
 /// validates the action and target; this observation grants no gameplay authority.
 pub(super) fn is_player_targeted_action_request(opcode: u32, body: &[u8]) -> bool {
-    matches!(opcode, 0x0141 | 0x015D | 0x00B1 | 0x0481)
+    (matches!(opcode, 0x0141 | 0x015D | 0x00B1 | 0x0481)
         && body.len() == 8
-        && wow_domain::binary::u64_le_at(body, 0).is_some_and(|guid| guid != 0)
+        && wow_domain::binary::u64_le_at(body, 0).is_some_and(|guid| guid != 0))
+        || is_player_item_or_quest_mutation(opcode, body)
+}
+
+/// Stock item casts with a supported complete target layout, and explicit
+/// quest mutations. Classification is player intent, never server success.
+/// Unknown item cast extensions are not interpreted as validated input.
+pub(super) fn is_player_item_or_quest_mutation(opcode: u32, body: &[u8]) -> bool {
+    use wow_domain::binary::{u32_le_at, u64_le_at};
+    match opcode {
+        0x00AB => complete_player_item_use(body).is_some(),
+        0x0189 | 0x018A | 0x018C | 0x018E => {
+            let length = if matches!(opcode, 0x0189 | 0x018E) {
+                16
+            } else {
+                12
+            };
+            body.len() == length
+                && u64_le_at(body, 0).is_some_and(|giver| giver != 0)
+                && u32_le_at(body, 8).is_some_and(|quest| quest != 0)
+                && (opcode != 0x018E || u32_le_at(body, 12).is_some_and(|reward| reward < 6))
+        }
+        _ => false,
+    }
+}
+
+fn complete_player_item_use(body: &[u8]) -> Option<()> {
+    use wow_domain::binary::{u32_le_at, u64_le_at};
+    if u32_le_at(body, 3)? == 0
+        || u64_le_at(body, 7)? == 0
+        || u32_le_at(body, 15)? >= 6
+        || *body.get(19)? != 0
+    {
+        return None;
+    }
+    // SpellCastTargets::Read: support complete no-target, object/item GUID,
+    // finite source/destination location, and terminated string forms. Cast
+    // flag extensions (trajectory/embedded movement) are not inferred.
+    const OBJECT: u32 = 0x0001_8A02;
+    const ITEM: u32 = 0x0000_1010;
+    const SOURCE: u32 = 0x20;
+    const DESTINATION: u32 = 0x40;
+    const STRING: u32 = 0x2000;
+    let mut cursor = 20;
+    let targets = read_u32(body, &mut cursor)?;
+    if targets & !(OBJECT | ITEM | SOURCE | DESTINATION | STRING) != 0 {
+        return None;
+    }
+    for mask in [OBJECT, ITEM] {
+        if targets & mask != 0 && read_packed_guid(body, &mut cursor)? == 0 {
+            return None;
+        }
+    }
+    for mask in [SOURCE, DESTINATION] {
+        if targets & mask != 0 {
+            read_packed_guid(body, &mut cursor)?;
+            for _ in 0..3 {
+                if !read_f32(body, &mut cursor)?.is_finite() {
+                    return None;
+                }
+            }
+        }
+    }
+    if targets & STRING != 0 {
+        cursor += body.get(cursor..)?.iter().position(|byte| *byte == 0)? + 1;
+    }
+    (cursor == body.len()).then_some(())
 }
 
 const WOTLK_CMSG_LEARN_TALENT: u32 = 0x0251;
@@ -1378,6 +1463,141 @@ fn player_targeted_activity_requires_complete_nonzero_target() {
         assert!(!is_player_targeted_action_request(opcode, &[0; 8]));
     }
     assert!(!is_player_targeted_action_request(0, &target));
+}
+
+#[cfg(test)]
+fn encoded_manual_action(command: GameplayCommand) -> ClientFrame {
+    encode_gameplay_command(
+        command,
+        Some(EntityId(1)),
+        None,
+        0,
+        &mut MovementClock::default(),
+    )
+    .unwrap()
+    .unwrap()
+    .0
+}
+
+#[cfg(test)]
+#[test]
+fn player_item_use_activity_requires_complete_current_request() {
+    for command in [
+        GameplayCommand::UseItemInstance {
+            item: 6948,
+            item_guid: EntityId(0x4000_0000_0000_0009),
+            backpack_slot: 3,
+            spell: 8690,
+            target: None,
+            cast_count: 0,
+        },
+        GameplayCommand::UseItemInstance {
+            item: 16114,
+            item_guid: EntityId(9),
+            backpack_slot: 3,
+            spell: 19938,
+            target: Some(EntityId(4)),
+            cast_count: 0,
+        },
+        GameplayCommand::UseItemOnItem {
+            item: 1,
+            item_guid: EntityId(9),
+            backpack_slot: 3,
+            spell: 19938,
+            target_item_guid: EntityId(8),
+        },
+    ] {
+        let frame = encoded_manual_action(command);
+        assert_eq!(frame.opcode, 0x00AB);
+        for len in 0..frame.body.len() {
+            assert!(!is_player_targeted_action_request(
+                frame.opcode,
+                &frame.body[..len]
+            ));
+        }
+        let mut extra = frame.body.clone();
+        extra.push(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &extra));
+        let mut no_item = frame.body.clone();
+        no_item[7..15].fill(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &no_item));
+        let mut no_spell = frame.body.clone();
+        no_spell[3..7].fill(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &no_spell));
+        assert!(is_player_targeted_action_request(frame.opcode, &frame.body));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn player_quest_mutation_activity_requires_complete_current_request() {
+    for command in [
+        GameplayCommand::AcceptQuest {
+            quest: 42,
+            giver: EntityId(77),
+        },
+        GameplayCommand::TurnInQuest {
+            quest: 42,
+            giver: EntityId(77),
+        },
+        GameplayCommand::RequestQuestReward {
+            quest: 42,
+            giver: EntityId(77),
+        },
+        GameplayCommand::ChooseQuestReward {
+            quest: 42,
+            giver: EntityId(77),
+            reward: 5,
+        },
+    ] {
+        let frame = encoded_manual_action(command);
+        assert!(matches!(frame.opcode, 0x0189 | 0x018A | 0x018C | 0x018E));
+        for len in 0..frame.body.len() {
+            assert!(!is_player_targeted_action_request(
+                frame.opcode,
+                &frame.body[..len]
+            ));
+        }
+        let mut extra = frame.body.clone();
+        extra.push(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &extra));
+        let mut no_giver = frame.body.clone();
+        no_giver[..8].fill(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &no_giver));
+        let mut no_quest = frame.body.clone();
+        no_quest[8..12].fill(0);
+        assert!(!is_player_targeted_action_request(frame.opcode, &no_quest));
+        if frame.opcode == 0x018E {
+            let mut wrong_reward = frame.body.clone();
+            wrong_reward[12..16].copy_from_slice(&6_u32.to_le_bytes());
+            assert!(!is_player_targeted_action_request(
+                frame.opcode,
+                &wrong_reward
+            ));
+        }
+        assert!(is_player_targeted_action_request(frame.opcode, &frame.body));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn player_read_only_quest_and_passive_activity_do_not_signal_takeover() {
+    for command in [
+        GameplayCommand::Interact(EntityId(77)),
+        GameplayCommand::QueryQuestGivers,
+    ] {
+        let frame = encoded_manual_action(command);
+        assert!(!is_player_targeted_action_request(
+            frame.opcode,
+            &frame.body
+        ));
+    }
+    for opcode in [0x005C, 0x0182, 0x00EE, 0x00C9] {
+        assert!(!is_player_targeted_action_request(
+            opcode,
+            &77_u64.to_le_bytes()
+        ));
+    }
 }
 
 #[cfg(test)]

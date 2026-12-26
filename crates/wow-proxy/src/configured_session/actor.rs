@@ -1,3 +1,5 @@
+pub use super::admission_receipts::AdmissionIdentity;
+use super::admission_receipts::{AdmissionRecord, AdmissionScope, ReceiptAdmissionLedger};
 use super::state::{ConfiguredSessionState, ManualAirborneHold, ManualAirborneSample};
 use crate::{
     ownership::{ClientKind, ControlMode},
@@ -6,14 +8,233 @@ use crate::{
 use std::time::Instant;
 use tokio::sync::mpsc;
 use wow_control_proto::{
-    ActionTransportResult, OwnershipSnapshot as WireOwnership, ProxyToWorker, SupervisorCommand,
-    WorkerToProxy,
+    ActionTransportResult, LootPhysicalSnapshot, OwnershipSnapshot as WireOwnership,
+    PhysicalLootLease, ProxyToWorker, SupervisorCommand, WorkerToProxy,
 };
 use wow_domain::{ActionId, GameplayCommand, MovementEpoch, OwnershipGeneration, PauseReasons};
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
 use wow_state::{LocalMovementPrediction, ProtocolObservation, position::MovementProvenance};
 
+/// Proxy-local input revision shared by the actor and actual upstream
+/// writer. Ownership publications do not replace this counter.
+#[derive(Clone, Debug, Default)]
+pub struct ManualInputRevision(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl ManualInputRevision {
+    pub fn stamp(
+        &self,
+        mut owner: crate::ownership::OwnershipSnapshot,
+    ) -> crate::ownership::OwnershipSnapshot {
+        owner.manual_input_revision = self.0.load(std::sync::atomic::Ordering::Acquire);
+        owner
+    }
+    fn record(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    /// Under the movement gate, use the actual write result and validated
+    /// current manual continuation context, not a later actor observation.
+    pub fn record_written_continuation(
+        &self,
+        written: bool,
+        current_continuation: bool,
+        previous: Option<wow_domain::WorldPosition>,
+        accepted: Option<wow_domain::WorldPosition>,
+    ) -> bool {
+        if written
+            && current_continuation
+            && previous.zip(accepted).is_some_and(|(before, after)| {
+                before.map == after.map
+                    && before.point.is_finite()
+                    && after.point.is_finite()
+                    && before.point.distance(after.point) > 0.01
+            })
+        {
+            self.record();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotOffOutcome {
+    pub manual_committed: bool,
+    pub stop_queued: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerLifecycle {
+    Unavailable,
+    Starting(wow_domain::WorkerGeneration),
+    Ready(wow_domain::WorkerGeneration),
+    Retired(wow_domain::WorkerGeneration),
+}
+impl WorkerLifecycle {
+    pub fn live_for(self, expected: Option<wow_domain::WorkerGeneration>) -> bool {
+        matches!(self, Self::Starting(generation) | Self::Ready(generation) if Some(generation) == expected)
+    }
+    pub fn ready_for(self, expected: Option<wow_domain::WorkerGeneration>) -> bool {
+        matches!(self, Self::Ready(generation) if Some(generation) == expected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriterSessionId(pub u64);
+
+#[derive(Debug, Default)]
+struct WriterSessionState {
+    issued: u64,
+    registered: u64,
+    active: Option<(WriterSessionId, Option<u64>)>,
+    physical_revision: u64,
+    physical_queued_revision: u64,
+    physical_lease: Option<PhysicalLootLease>,
+}
+
+/// Per-lane upstream socket incarnation, unchanged by a world transfer.
+#[derive(Debug, Clone, Default)]
+pub struct WriterSessions(std::sync::Arc<std::sync::Mutex<WriterSessionState>>);
+impl WriterSessions {
+    pub fn allocate(&self) -> Option<WriterSessionId> {
+        let mut state = self.0.lock().unwrap();
+        state.issued = state.issued.checked_add(1)?;
+        Some(WriterSessionId(state.issued))
+    }
+    fn register(&self, writer: WriterSessionId, attended: Option<u64>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if writer.0 <= state.registered || writer.0 > state.issued {
+            return false;
+        }
+        let Some(revision) = state.physical_revision.checked_add(1) else {
+            return false;
+        };
+        state.registered = writer.0;
+        state.active = Some((writer, attended));
+        state.physical_revision = revision;
+        state.physical_lease = None;
+        true
+    }
+    pub(crate) fn update_physical_loot(
+        &self,
+        writer: WriterSessionId,
+        lease: Option<PhysicalLootLease>,
+    ) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if !state.active.is_some_and(|(current, _)| current == writer) {
+            return false;
+        }
+        if state.physical_lease == lease {
+            return true;
+        }
+        let Some(revision) = state.physical_revision.checked_add(1) else {
+            return false;
+        };
+        state.physical_revision = revision;
+        state.physical_lease = lease;
+        true
+    }
+
+    fn pending_physical_loot(
+        &self,
+        account: wow_domain::AccountId,
+        lane: wow_domain::LaneId,
+        worker: wow_domain::WorkerGeneration,
+    ) -> Option<LootPhysicalSnapshot> {
+        let state = self.0.lock().unwrap();
+        (state.physical_revision > state.physical_queued_revision).then_some(LootPhysicalSnapshot {
+            account,
+            lane,
+            worker,
+            revision: state.physical_revision,
+            writer: state.registered,
+            active: state.active.is_some(),
+            lease: state.physical_lease,
+        })
+    }
+
+    fn mark_physical_queued(&self, revision: u64) {
+        let mut state = self.0.lock().unwrap();
+        if revision <= state.physical_revision {
+            state.physical_queued_revision = state.physical_queued_revision.max(revision);
+        }
+    }
+
+    fn publish_physical_loot(
+        &self,
+        account: wow_domain::AccountId,
+        lane: wow_domain::LaneId,
+        worker: wow_domain::WorkerGeneration,
+        output: &mpsc::Sender<ProxyToWorker>,
+    ) -> bool {
+        let Some(snapshot) = self.pending_physical_loot(account, lane, worker) else {
+            return false;
+        };
+        if output
+            .try_send(ProxyToWorker::LootPhysicalState(snapshot))
+            .is_ok()
+        {
+            self.mark_physical_queued(snapshot.revision);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn physical_revision(&self, writer: WriterSessionId) -> Option<u64> {
+        let state = self.0.lock().unwrap();
+        state
+            .active
+            .is_some_and(|(current, _)| current == writer)
+            .then_some(state.physical_revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_writer(&self, writer: WriterSessionId) -> bool {
+        self.register(writer, None)
+    }
+
+    pub fn current(&self) -> Option<WriterSessionId> {
+        self.0.lock().unwrap().active.map(|(writer, _)| writer)
+    }
+    fn matches(&self, writer: WriterSessionId, attended: Option<u64>) -> bool {
+        self.0.lock().unwrap().active == Some((writer, attended))
+    }
+    fn revoke(&self, writer: WriterSessionId) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.active.is_some_and(|(existing, _)| existing == writer) {
+            state.active = None;
+            state.physical_lease = None;
+            state.physical_revision = state.physical_revision.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+    fn revoke_attended(&self, connection: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .active
+            .is_some_and(|(_, attended)| attended == Some(connection))
+        {
+            state.active = None;
+            state.physical_lease = None;
+            state.physical_revision = state.physical_revision.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub enum SessionMessage {
+    RegisterWriter {
+        writer: WriterSessionId,
+        committed: tokio::sync::oneshot::Sender<(MovementEpoch, u64)>,
+    },
+    Writer {
+        writer: WriterSessionId,
+        event: Box<SessionMessage>,
+    },
     Attended {
         connection: u64,
         event: Box<SessionMessage>,
@@ -55,7 +276,7 @@ pub enum SessionMessage {
         committed: Option<tokio::sync::oneshot::Sender<bool>>,
     },
     BotOff {
-        committed: Option<tokio::sync::oneshot::Sender<bool>>,
+        committed: Option<tokio::sync::oneshot::Sender<BotOffOutcome>>,
     },
     Tick(Instant),
     UpstreamConnected(bool),
@@ -73,6 +294,7 @@ pub enum SessionMessage {
         committed: tokio::sync::oneshot::Sender<(MovementEpoch, u64)>,
     },
     Observation(ProtocolObservation),
+    LootSemantic(wow_control_proto::LootSemanticEvent),
     MovementPrediction {
         world: u64,
         fall_land: bool,
@@ -84,10 +306,33 @@ pub enum SessionMessage {
     Shutdown,
 }
 
+impl SessionMessage {
+    fn requires_writer(&self) -> bool {
+        matches!(
+            self,
+            Self::UpstreamConnected(_)
+                | Self::WorldAuthoritative(_)
+                | Self::WorldTransferReady { .. }
+                | Self::WorldTransition { .. }
+                | Self::HeadlessReady { .. }
+                | Self::MovementPrediction { .. }
+                | Self::Observation(_)
+                | Self::LootSemantic(_)
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum GameplayDispatch {
     Unfenced(GameplayCommand),
+    ProxyHandoffStop {
+        owner: crate::ownership::OwnershipSnapshot,
+        world: u64,
+        scope: wow_domain::OwnedStopScope,
+    },
     BotAction {
+        writer: WriterSessionId,
+        admission: Option<Box<AdmissionIdentity>>,
         command: GameplayCommand,
         action_id: Option<ActionId>,
         owned_stop_scope: Option<wow_domain::OwnedStopScope>,
@@ -102,13 +347,36 @@ impl GameplayDispatch {
     pub fn command(&self) -> &GameplayCommand {
         match self {
             Self::Unfenced(command) | Self::BotAction { command, .. } => command,
+            Self::ProxyHandoffStop { .. } => &GameplayCommand::StopMovement,
         }
     }
 
     pub fn into_command(self) -> GameplayCommand {
         match self {
             Self::Unfenced(command) | Self::BotAction { command, .. } => command,
+            Self::ProxyHandoffStop { .. } => GameplayCommand::StopMovement,
         }
+    }
+
+    pub fn proxy_handoff_stop(
+        owner: crate::ownership::OwnershipSnapshot,
+        world: u64,
+        player: wow_domain::EntityId,
+        map: u32,
+    ) -> Option<Self> {
+        (owner.permits(ClientKind::Player) && player.0 != 0).then_some(Self::ProxyHandoffStop {
+            owner,
+            world,
+            scope: wow_domain::OwnedStopScope { player, map },
+        })
+    }
+
+    pub fn is_proxy_handoff_stop(&self) -> bool {
+        matches!(self, Self::ProxyHandoffStop { .. })
+    }
+
+    pub fn requires_write_fence(&self) -> bool {
+        self.bot_stamp().is_some() || self.is_proxy_handoff_stop()
     }
 
     pub fn owned_stop_matches(
@@ -123,7 +391,8 @@ impl GameplayDispatch {
                 owned_stop_scope: Some(scope),
                 command: GameplayCommand::StopMovement,
                 ..
-            } => {
+            }
+            | Self::ProxyHandoffStop { scope, .. } => {
                 controlled.is_none()
                     && flags & 0x0000_0200 == 0
                     && !wow_state::position::has_ground_falling_flag(flags)
@@ -147,7 +416,7 @@ impl GameplayDispatch {
                 world_generation,
                 ..
             } => Some((*generation, *movement_epoch, *sequence, *world_generation)),
-            Self::Unfenced(_) => None,
+            Self::Unfenced(_) | Self::ProxyHandoffStop { .. } => None,
         }
     }
 
@@ -158,6 +427,15 @@ impl GameplayDispatch {
     ) -> bool {
         match self {
             Self::Unfenced(command) => !is_explicit_debug_command(command),
+            Self::ProxyHandoffStop {
+                owner: captured,
+                world,
+                ..
+            } => {
+                owner == *captured
+                    && owner.permits(ClientKind::Player)
+                    && *world == world_generation
+            }
             Self::BotAction {
                 generation,
                 movement_epoch,
@@ -170,6 +448,41 @@ impl GameplayDispatch {
                     && *stamped_world_generation == world_generation
             }
         }
+    }
+
+    /// Actual relay admission gate: the configured worker is still Ready at
+    /// the current generation, in addition to the existing owner/world fence.
+    /// Proxy-local and human control do not depend on autonomous readiness.
+    pub fn is_current_for_worker(
+        &self,
+        owner: crate::ownership::OwnershipSnapshot,
+        world: u64,
+        lifecycle: WorkerLifecycle,
+        expected: Option<wow_domain::WorkerGeneration>,
+    ) -> bool {
+        (!matches!(self, Self::BotAction { .. }) || lifecycle.ready_for(expected))
+            && self.is_current(owner, world)
+    }
+
+    pub fn admission_identity(&self) -> Option<AdmissionIdentity> {
+        match self {
+            Self::BotAction { admission, .. } => admission.as_deref().copied(),
+            _ => None,
+        }
+    }
+
+    pub fn is_current_for_writer(
+        &self,
+        owner: crate::ownership::OwnershipSnapshot,
+        world: u64,
+        lifecycle: WorkerLifecycle,
+        expected: Option<wow_domain::WorkerGeneration>,
+        writer: WriterSessionId,
+        current_writer: Option<WriterSessionId>,
+    ) -> bool {
+        current_writer == Some(writer)
+            && !matches!(self, Self::BotAction { writer: captured, .. } if *captured != writer)
+            && self.is_current_for_worker(owner, world, lifecycle, expected)
     }
 
     pub fn is_new_sequence(&self, last: &mut Option<(u64, u64, u64)>) -> bool {
@@ -223,6 +536,10 @@ pub struct ConfiguredSessionActor {
     pub assistance_armed: tokio::sync::watch::Sender<bool>,
     pub ownership_state: tokio::sync::watch::Sender<crate::ownership::OwnershipSnapshot>,
     pub movement_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub manual_input_revision: ManualInputRevision,
+    pub worker_lifecycle: tokio::sync::watch::Receiver<WorkerLifecycle>,
+    pub writer_sessions: WriterSessions,
+    pub(crate) admission_receipts: ReceiptAdmissionLedger,
     pub world_generation: u64,
     pub movement_sequence: u64,
     pub last_worker_movement_sequence: Option<(wow_domain::WorkerGeneration, u64)>,
@@ -231,6 +548,31 @@ pub struct ConfiguredSessionActor {
 impl ConfiguredSessionActor {
     async fn lock_movement_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.movement_gate.clone().lock_owned().await
+    }
+
+    fn worker_ready(&self) -> bool {
+        self.state.worker_running && self.worker_lifecycle.borrow().ready_for(self.state.worker)
+    }
+
+    fn admission_scope(&self) -> Option<AdmissionScope> {
+        let owner = self.state.ownership.snapshot();
+        if !self.worker_ready() || !owner.permits(ClientKind::Bot) || self.state.world_transfer_held
+        {
+            return None;
+        }
+        Some(AdmissionScope {
+            account: self.state.account,
+            lane: self.state.lane,
+            worker: self.state.worker?,
+            writer: self.writer_sessions.current()?,
+            world: self.world_generation,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+        })
+    }
+
+    fn record_admission_changes(&self, changes: Vec<AdmissionRecord>) {
+        super::admission_receipts::record_admission_changes(&self.diagnostics, changes);
     }
 
     fn next_movement_sequence(&mut self) -> u64 {
@@ -244,6 +586,9 @@ impl ConfiguredSessionActor {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    if let (Some(worker), Some(output)) = (self.state.worker, self.worker_tx.as_ref()) {
+                        self.writer_sessions.publish_physical_loot(self.state.account, self.state.lane, worker, output);
+                    }
                     if self.handle(SessionMessage::Tick(Instant::now())).await { break; }
                 }
                 msg = self.rx.recv() => {
@@ -255,17 +600,53 @@ impl ConfiguredSessionActor {
     }
 
     async fn handle(&mut self, msg: SessionMessage) -> bool {
-        let msg = match msg {
+        let (attended, msg) = match msg {
             SessionMessage::Attended { connection, event } => {
                 if !self.state.player.is_current(connection) {
                     return false;
                 }
-                *event
+                (Some(connection), *event)
             }
-            other => other,
+            other => (None, other),
         };
-        match msg {
-            SessionMessage::Attended { .. } => false,
+        let (writer, msg) = match msg {
+            SessionMessage::Writer { writer, event } => {
+                if !self.writer_sessions.matches(writer, attended) {
+                    return false;
+                }
+                (Some(writer), *event)
+            }
+            other => (None, other),
+        };
+        if msg.requires_writer() && writer.is_none() {
+            return false;
+        }
+        let finished = match msg {
+            SessionMessage::Attended { .. } | SessionMessage::Writer { .. } => false,
+            SessionMessage::RegisterWriter { writer, committed } => {
+                let _movement_guard = self.lock_movement_gate().await;
+                // A canceled startup that has not registered cannot replace
+                // a healthy writer. An attached player owns this login gate.
+                if committed.is_closed() || (attended.is_none() && self.state.player.count() != 0) {
+                    return false;
+                }
+                if !self.writer_sessions.register(writer, attended) {
+                    return false;
+                }
+                self.state.upstream_connected = true;
+                self.state.world_authoritative = false;
+                self.state.world_transfer_held = false;
+                self.state.observed_character = None;
+                self.state.observed_player_map = None;
+                self.clear_manual_airborne();
+                self.state.ownership.fence_movement();
+                self.world_generation = self.world_generation.wrapping_add(1).max(1);
+                let epoch = self.state.ownership.snapshot().movement_epoch;
+                self.publish_ownership().await;
+                self.publish_session_state().await;
+                let _ = committed.send((epoch, self.world_generation));
+                false
+            }
             SessionMessage::WorkerUnavailable => {
                 let _movement_guard = self.lock_movement_gate().await;
                 self.state.worker_running = false;
@@ -291,6 +672,7 @@ impl ConfiguredSessionActor {
             SessionMessage::PlayerDetached { connection } => {
                 let _movement_guard = self.lock_movement_gate().await;
                 let final_connection = self.state.player.detach(connection);
+                let revoked = self.writer_sessions.revoke_attended(connection);
                 self.diagnostics.record(
                     DiagnosticStream::ProxySession,
                     self.state.lane,
@@ -299,19 +681,24 @@ impl ConfiguredSessionActor {
                         "final_connection": final_connection,
                     }),
                 );
-                if final_connection {
+                if revoked || (final_connection && self.writer_sessions.current().is_none()) {
                     self.state.upstream_connected = false;
                     self.state.world_authoritative = false;
                     self.state.world_transfer_held = false;
                     self.clear_manual_airborne();
                     self.state.observed_character = None;
+                    self.state.observed_player_map = None;
                     self.world_generation = self.world_generation.wrapping_add(1).max(1);
                     self.publish_session_state().await;
-                    if self.state.worker_running && !self.state.player.operator_manual_off {
-                        self.state.ownership.player_logout_reclaiming(true);
-                        self.state.ownership.reconnect();
+                    if final_connection {
+                        if self.worker_ready() && !self.state.player.operator_manual_off {
+                            self.state.ownership.player_logout_reclaiming(true);
+                            self.state.ownership.reconnect();
+                        } else {
+                            self.state.ownership.player_logout_no_bot();
+                        }
                     } else {
-                        self.state.ownership.player_logout_no_bot();
+                        self.state.ownership.fence_movement();
                     }
                     self.publish_ownership().await;
                 }
@@ -335,6 +722,7 @@ impl ConfiguredSessionActor {
                     _ => unreachable!(),
                 };
                 let movement_guard = self.lock_movement_gate().await;
+                self.manual_input_revision.record();
                 let changed = self.state.take_manual_movement(at);
                 if let Some(sample) =
                     airborne.filter(|sample| sample.world == self.world_generation)
@@ -353,7 +741,17 @@ impl ConfiguredSessionActor {
                 // These inputs have already passed the bridge's validation. Fence
                 // local bot output before releasing the human input, regardless
                 // of backpressure in the worker or supervisor queues.
-                let notification = changed.then(|| self.publish_local_ownership());
+                let notification = if changed {
+                    Some(self.publish_local_ownership())
+                } else {
+                    // Same owner is still new explicit input for proxy-local
+                    // queued handoff stops. Publish before input ACK.
+                    self.ownership_state.send_replace(
+                        self.manual_input_revision
+                            .stamp(self.state.ownership.snapshot()),
+                    );
+                    None
+                };
                 let _ = committed.send(());
                 drop(movement_guard);
                 // Preserve talent invalidation even if control was already manual.
@@ -436,6 +834,9 @@ impl ConfiguredSessionActor {
                     }
                     self.state.manual_airborne_intent = None;
                 }
+                if committed {
+                    self.publish_local_ownership();
+                }
                 let movement_stopped = committed && self.send_movement_stop();
                 tracing::info!(lane=?self.state.lane, committed, generation=?owner.generation, movement_epoch=?owner.movement_epoch, "bot ownership command applied: OFF");
                 if !movement_stopped {
@@ -445,12 +846,16 @@ impl ConfiguredSessionActor {
                     self.publish_ownership().await;
                 }
                 if let Some(reply) = reply {
-                    let _ = reply.send(committed && movement_stopped);
+                    let _ = reply.send(BotOffOutcome {
+                        manual_committed: committed,
+                        stop_queued: movement_stopped,
+                    });
                 }
                 false
             }
             SessionMessage::Tick(now) => {
-                if self.state.player.should_resume(now)
+                if self.worker_ready()
+                    && self.state.player.should_resume(now)
                     && self.state.upstream_connected
                     && !self.manual_airborne_blocks(now)
                 {
@@ -484,6 +889,9 @@ impl ConfiguredSessionActor {
             }
             SessionMessage::UpstreamConnected(value) => {
                 let _movement_guard = self.lock_movement_gate().await;
+                if !value && writer.is_none_or(|writer| !self.writer_sessions.revoke(writer)) {
+                    return false;
+                }
                 let changed = self.state.upstream_connected != value;
                 self.state.upstream_connected = value;
                 if !value {
@@ -491,6 +899,7 @@ impl ConfiguredSessionActor {
                     self.state.world_transfer_held = false;
                     self.clear_manual_airborne();
                     self.state.observed_character = None;
+                    self.state.observed_player_map = None;
                 }
                 if !value && changed {
                     self.state.ownership.fence_movement();
@@ -542,7 +951,8 @@ impl ConfiguredSessionActor {
             } => {
                 // This is automatic recovery, never a replacement for the explicit
                 // .bot on command. A successful headless handoff needs no player.
-                let allowed = self.state.player.count() == 0
+                let allowed = self.worker_ready()
+                    && self.state.player.count() == 0
                     && self.state.upstream_connected
                     && self.state.world_authoritative;
                 if allowed {
@@ -561,6 +971,7 @@ impl ConfiguredSessionActor {
                 committed,
             } => {
                 self.state.world_transfer_held |= hold_for_server;
+                self.state.observed_player_map = None;
                 self.clear_manual_airborne();
                 let _movement_guard = self.lock_movement_gate().await;
                 self.state.ownership.fence_movement();
@@ -597,6 +1008,18 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
+            SessionMessage::LootSemantic(event) => {
+                if writer.is_some_and(|writer| writer.0 == event.key.writer)
+                    && event.key.account == self.state.account
+                    && event.key.lane == self.state.lane
+                    && Some(event.key.worker) == self.state.worker
+                    && let Some(output) = &self.worker_tx
+                    && output.try_send(ProxyToWorker::LootSemantic(event)).is_err()
+                {
+                    tracing::warn!(lane=?self.state.lane, action=?event.key.action, "exact loot semantic event could not be queued");
+                }
+                false
+            }
             SessionMessage::Observation(observation) => {
                 self.observe_manual_airborne_server(&observation);
                 self.send_worker(ProxyToWorker::observation(observation))
@@ -627,7 +1050,11 @@ impl ConfiguredSessionActor {
                 false
             }
             SessionMessage::Shutdown => true,
-        }
+        };
+        let scope = self.admission_scope();
+        let changes = self.admission_receipts.reap(scope, Instant::now());
+        self.record_admission_changes(changes);
+        finished
     }
 
     fn clear_manual_airborne(&mut self) {
@@ -748,14 +1175,26 @@ impl ConfiguredSessionActor {
     fn observe_manual_airborne_server(&mut self, observation: &ProtocolObservation) {
         use wow_state::position::{has_ground_falling_flag, movement_time_is_newer};
         match observation {
-            ProtocolObservation::EnteredWorld { character_guid, .. }
-            | ProtocolObservation::WorldChanged { character_guid, .. } => {
+            ProtocolObservation::EnteredWorld {
+                character_guid,
+                position,
+            } => {
                 self.clear_manual_airborne();
                 self.state.observed_character = Some(wow_domain::EntityId(*character_guid));
+                self.state.observed_player_map = position.map(|pose| pose.map);
+            }
+            ProtocolObservation::WorldChanged {
+                character_guid,
+                position,
+            } => {
+                self.clear_manual_airborne();
+                self.state.observed_character = Some(wow_domain::EntityId(*character_guid));
+                self.state.observed_player_map = Some(position.map);
             }
             ProtocolObservation::LeftWorld => {
                 self.clear_manual_airborne();
                 self.state.observed_character = None;
+                self.state.observed_player_map = None;
             }
             ProtocolObservation::PlayerPosition {
                 position,
@@ -763,6 +1202,9 @@ impl ConfiguredSessionActor {
                 client_time,
                 ..
             } => {
+                if self.state.observed_character.is_some() {
+                    self.state.observed_player_map = Some(position.map);
+                }
                 let owner = self.state.ownership.snapshot();
                 let matches = |hold: ManualAirborneHold| {
                     hold.sample.world == self.world_generation
@@ -803,13 +1245,16 @@ impl ConfiguredSessionActor {
     }
 
     async fn enable_bot_control(&mut self, explicit: bool) -> bool {
-        if !self.state.worker_running
+        if !self.worker_ready()
             || (!explicit && self.state.player.operator_manual_off)
             || self.manual_airborne_blocks(Instant::now())
         {
             return false;
         }
         let _movement_guard = self.lock_movement_gate().await;
+        if !self.worker_ready() {
+            return false;
+        }
         if explicit {
             self.state.player.bot_on();
         }
@@ -840,18 +1285,24 @@ impl ConfiguredSessionActor {
         if ticket.target != ControlMode::Bot || !self.state.ownership.is_current(ticket) {
             return Ok(false);
         }
-        let result = if self.state.upstream_connected {
+        let result = if self.worker_ready() && self.state.upstream_connected {
             self.update_player_pause(false).await
         } else {
             Err("upstream unavailable".into())
         };
         match result {
-            Ok(()) => {
+            Ok(()) if self.worker_ready() => {
                 let committed = self.state.ownership.commit(ticket);
                 if committed {
                     self.state.player.resumed();
                 }
                 Ok(committed)
+            }
+            Ok(()) => {
+                if self.state.ownership.fail(ticket) {
+                    self.state.player.resume_failed(now);
+                }
+                Ok(false)
             }
             Err(error) => {
                 if self.state.ownership.fail(ticket) {
@@ -892,7 +1343,7 @@ impl ConfiguredSessionActor {
         if paused && !movement_stopped {
             tracing::warn!(lane=?self.state.lane, "player login disabled the bot, but the movement stop could not be queued");
         }
-        paused && movement_stopped
+        paused
     }
 
     fn try_enqueue_dispatch(&self, dispatch: GameplayDispatch) -> Result<(), &'static str> {
@@ -908,8 +1359,26 @@ impl ConfiguredSessionActor {
     }
 
     fn send_movement_stop(&self) -> bool {
-        self.try_enqueue_dispatch(GameplayDispatch::Unfenced(GameplayCommand::StopMovement))
-            .is_ok()
+        if !self.state.world_authoritative || self.state.world_transfer_held {
+            return false;
+        }
+        let Some(dispatch) = self
+            .state
+            .observed_character
+            .zip(self.state.observed_player_map)
+            .and_then(|(player, map)| {
+                GameplayDispatch::proxy_handoff_stop(
+                    self.manual_input_revision
+                        .stamp(self.state.ownership.snapshot()),
+                    self.world_generation,
+                    player,
+                    map,
+                )
+            })
+        else {
+            return false;
+        };
+        self.try_enqueue_dispatch(dispatch).is_ok()
     }
 
     async fn handle_worker(&mut self, msg: WorkerToProxy) -> bool {
@@ -917,7 +1386,12 @@ impl ConfiguredSessionActor {
             WorkerToProxy::Action(action) => {
                 let id = action.id();
                 let owner = self.state.ownership.snapshot();
-                let allowed = if self.state.world_transfer_held {
+                let writer = self.writer_sessions.current();
+                let allowed = if writer.is_none() {
+                    Err("upstream writer is unavailable".into())
+                } else if !self.worker_ready() {
+                    Err("worker generation is not ready".into())
+                } else if self.state.world_transfer_held {
                     Err("waiting for authoritative server transfer".into())
                 } else {
                     self.state.worker.map_or_else(
@@ -927,11 +1401,33 @@ impl ConfiguredSessionActor {
                         },
                     )
                 };
+                let mut loot_admission = None;
                 let result = match allowed {
                     Ok(()) => {
-                        let movement_epoch = action.stamp().movement;
+                        let submitted_stamp = action.stamp();
+                        let loot_request =
+                            wow_control_proto::physical_loot_request(action.command());
+                        let movement_epoch = submitted_stamp.movement;
                         let sequence = self.next_movement_sequence();
+                        let writer = writer.expect("writer checked before admission");
+                        let identity = AdmissionIdentity {
+                            scope: AdmissionScope {
+                                account: self.state.account,
+                                lane: self.state.lane,
+                                worker: action.stamp().worker,
+                                writer,
+                                world: self.world_generation,
+                                owner: owner.generation,
+                                epoch: movement_epoch,
+                            },
+                            action: id,
+                            sequence,
+                        };
+                        let changes = self.admission_receipts.prepare(identity, Instant::now());
+                        self.record_admission_changes(changes);
                         let dispatch = GameplayDispatch::BotAction {
+                            writer,
+                            admission: Some(Box::new(identity)),
                             owned_stop_scope: action.owned_stop_scope(),
                             command: action.into_command(),
                             action_id: Some(id),
@@ -940,12 +1436,28 @@ impl ConfiguredSessionActor {
                             sequence,
                             world_generation: self.world_generation,
                         };
-                        match self.try_enqueue_dispatch(dispatch) {
-                            Ok(()) => ActionTransportResult::Accepted,
+                        let result = match self.try_enqueue_dispatch(dispatch) {
+                            Ok(()) => {
+                                // The exact immutable admission identity comes from
+                                // the actor's real dispatch, never a local worker
+                                // prediction or the later relay's current scope.
+                                loot_admission = loot_request.map(|(target, kind)| {
+                                    wow_control_proto::LootQueueBinding {
+                                        key: identity.loot_key(target, kind),
+                                        submitted_stamp,
+                                    }
+                                });
+                                ActionTransportResult::Accepted
+                            }
                             Err(reason) => ActionTransportResult::Rejected {
                                 reason: reason.into(),
                             },
-                        }
+                        };
+                        let changes =
+                            self.admission_receipts
+                                .record_queue(identity, &result, Instant::now());
+                        self.record_admission_changes(changes);
+                        result
                     }
                     Err(error) => ActionTransportResult::Rejected { reason: error },
                 };
@@ -958,8 +1470,12 @@ impl ConfiguredSessionActor {
                         "accepted": matches!(result, ActionTransportResult::Accepted),
                     }),
                 );
-                self.send_worker(ProxyToWorker::ActionResult { action: id, result })
-                    .await;
+                self.send_worker(ProxyToWorker::ActionResult {
+                    action: id,
+                    result,
+                    loot_admission,
+                })
+                .await;
                 false
             }
             WorkerToProxy::QuerySession => {
@@ -1003,7 +1519,12 @@ impl ConfiguredSessionActor {
                         self.last_worker_movement_sequence = Some((worker, movement.get()));
                     }
                     let sequence = self.next_movement_sequence();
+                    let Some(writer) = self.writer_sessions.current() else {
+                        return Some("upstream writer is unavailable");
+                    };
                     self.try_enqueue_dispatch(GameplayDispatch::BotAction {
+                        writer,
+                        admission: None,
                         command: GameplayCommand::MoveTo(destination),
                         action_id: None,
                         owned_stop_scope: None,
@@ -1051,7 +1572,12 @@ impl ConfiguredSessionActor {
                         self.last_worker_movement_sequence = Some((worker, movement.get()));
                     }
                     let sequence = self.next_movement_sequence();
+                    let Some(writer) = self.writer_sessions.current() else {
+                        return Some("upstream writer is unavailable");
+                    };
                     self.try_enqueue_dispatch(GameplayDispatch::BotAction {
+                        writer,
+                        admission: None,
                         command: GameplayCommand::StopMovement,
                         action_id: None,
                         owned_stop_scope: None,
@@ -1088,7 +1614,11 @@ impl ConfiguredSessionActor {
         epoch: MovementEpoch,
         destination_is_finite: bool,
     ) -> Option<&'static str> {
-        if self.state.world_transfer_held {
+        if self.writer_sessions.current().is_none() {
+            Some("upstream writer is unavailable")
+        } else if !self.worker_ready() {
+            Some("worker generation is not ready")
+        } else if self.state.world_transfer_held {
             Some("waiting for authoritative server transfer")
         } else {
             bot_movement_rejection_reason(owner, epoch, destination_is_finite)
@@ -1139,7 +1669,8 @@ impl ConfiguredSessionActor {
         // The wire reports committed permission, not the requested owner
         // while a handoff ticket is still in progress.
         let bot_allowed = owner.permits(ClientKind::Bot) && !self.state.world_transfer_held;
-        self.ownership_state.send_replace(owner);
+        self.ownership_state
+            .send_replace(self.manual_input_revision.stamp(owner));
         self.assistance_armed
             .send_replace(owner.bot_assistance_armed());
         self.diagnostics.record(
@@ -1182,6 +1713,164 @@ mod tests {
     use std::time::Duration;
     use wow_domain::{AccountId, LaneId, MovementId, Vec3, WorkerGeneration};
 
+    fn physical_loot_registry_lease() -> PhysicalLootLease {
+        PhysicalLootLease {
+            target: wow_domain::EntityId(42),
+            kind: wow_control_proto::PhysicalLootKind::Direct,
+            action: Some(ActionId(91)),
+            sequence: Some(1),
+            action_worker: Some(wow_domain::WorkerGeneration(1)),
+            owner: OwnershipGeneration(2),
+            epoch: MovementEpoch(3),
+            world: 8,
+            response_seen: false,
+            opened: false,
+            release_written: false,
+            release_ambiguous: false,
+            quarantined: false,
+            authority_retired: false,
+            manual_ambiguous: false,
+        }
+    }
+
+    #[test]
+    fn physical_loot_registry_exact_current_writer_and_end_are_monotonic() {
+        let registry = WriterSessions::default();
+        let a = registry.allocate().unwrap();
+        let b = registry.allocate().unwrap();
+        let account = wow_domain::AccountId(1);
+        let lane = wow_domain::LaneId(1);
+        let worker = wow_domain::WorkerGeneration(1);
+        assert!(registry.register(a, None));
+        let registered = registry
+            .pending_physical_loot(account, lane, worker)
+            .expect("actual active writer empty snapshot");
+        assert!(registered.active && registered.lease.is_none() && registered.writer == a.0);
+        let mut lease = physical_loot_registry_lease();
+        assert!(registry.update_physical_loot(a, Some(lease)));
+        let written = registry
+            .pending_physical_loot(account, lane, worker)
+            .unwrap();
+        assert!(written.revision > registered.revision && written.lease == Some(lease));
+        lease.authority_retired = true;
+        assert!(registry.update_physical_loot(a, Some(lease)));
+        let retired = registry
+            .pending_physical_loot(account, lane, worker)
+            .unwrap();
+        assert!(retired.revision > written.revision && retired.lease == Some(lease));
+        assert!(registry.register(b, None));
+        let replacement = registry
+            .pending_physical_loot(account, lane, worker)
+            .unwrap();
+        assert!(replacement.active && replacement.writer == b.0 && replacement.lease.is_none());
+        assert!(replacement.revision > retired.revision);
+        assert!(!registry.update_physical_loot(a, Some(lease)));
+        assert!(!registry.revoke(a));
+        assert_eq!(
+            registry.pending_physical_loot(account, lane, worker),
+            Some(replacement)
+        );
+        assert!(registry.revoke(b));
+        let ended = registry
+            .pending_physical_loot(account, lane, worker)
+            .unwrap();
+        assert!(
+            !ended.active
+                && ended.writer == b.0
+                && ended.lease.is_none()
+                && ended.revision > replacement.revision
+        );
+    }
+
+    #[test]
+    fn physical_loot_registry_full_output_retries_only_latest_and_isolates_lanes() {
+        let registry = WriterSessions::default();
+        let other = WriterSessions::default();
+        let writer = registry.allocate().unwrap();
+        let other_writer = other.allocate().unwrap();
+        assert!(registry.register(writer, None));
+        assert!(other.register(other_writer, None));
+        let account = wow_domain::AccountId(1);
+        let lane = wow_domain::LaneId(1);
+        let worker = wow_domain::WorkerGeneration(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (other_tx, mut other_rx) = mpsc::channel(1);
+        tx.try_send(ProxyToWorker::Shutdown).unwrap();
+        let lease = physical_loot_registry_lease();
+        assert!(registry.update_physical_loot(writer, Some(lease)));
+        assert!(!registry.publish_physical_loot(account, lane, worker, &tx));
+        let latest = PhysicalLootLease {
+            opened: true,
+            response_seen: true,
+            ..lease
+        };
+        assert!(registry.update_physical_loot(writer, Some(latest)));
+        assert!(other.publish_physical_loot(
+            wow_domain::AccountId(2),
+            wow_domain::LaneId(2),
+            worker,
+            &other_tx
+        ));
+        assert!(
+            matches!(other_rx.try_recv(),Ok(ProxyToWorker::LootPhysicalState(value)) if value.lane==wow_domain::LaneId(2) && value.lease.is_none())
+        );
+        assert!(matches!(rx.try_recv(), Ok(ProxyToWorker::Shutdown)));
+        assert!(registry.publish_physical_loot(account, lane, worker, &tx));
+        assert!(
+            matches!(rx.try_recv(),Ok(ProxyToWorker::LootPhysicalState(value)) if value.lease==Some(latest))
+        );
+        assert!(!registry.publish_physical_loot(account, lane, worker, &tx));
+        assert!(!other.publish_physical_loot(
+            wow_domain::AccountId(2),
+            wow_domain::LaneId(2),
+            worker,
+            &other_tx
+        ));
+    }
+
+    fn test_writer_sessions() -> WriterSessions {
+        let sessions = WriterSessions::default();
+        let writer = sessions.allocate().unwrap();
+        assert!(sessions.register(writer, None));
+        sessions
+    }
+
+    impl ConfiguredSessionActor {
+        async fn handle_fixture(&mut self, msg: SessionMessage) -> bool {
+            if msg.requires_writer() {
+                if self.writer_sessions.current().is_none()
+                    && matches!(msg, SessionMessage::UpstreamConnected(true))
+                {
+                    let writer = self.writer_sessions.allocate().unwrap();
+                    let (committed, ack) = tokio::sync::oneshot::channel();
+                    self.handle(SessionMessage::RegisterWriter { writer, committed })
+                        .await;
+                    ack.await.unwrap();
+                }
+                let writer = self
+                    .writer_sessions
+                    .current()
+                    .expect("explicit test writer");
+                self.handle(SessionMessage::Writer {
+                    writer,
+                    event: Box::new(msg),
+                })
+                .await
+            } else {
+                self.handle(msg).await
+            }
+        }
+    }
+
+    fn test_worker_lifecycle(
+        worker: Option<WorkerGeneration>,
+    ) -> tokio::sync::watch::Receiver<WorkerLifecycle> {
+        tokio::sync::watch::channel(
+            worker.map_or(WorkerLifecycle::Unavailable, WorkerLifecycle::Ready),
+        )
+        .1
+    }
+
     fn test_diagnostics() -> DiagnosticLogger {
         DiagnosticLogger::new("test", Vec::new())
     }
@@ -1201,6 +1890,7 @@ mod tests {
         let (ownership_state, _) = tokio::sync::watch::channel(state.ownership.snapshot());
         let owner = state.ownership.snapshot();
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -1210,6 +1900,9 @@ mod tests {
             assistance_armed,
             ownership_state,
             movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 7,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1235,14 +1928,14 @@ mod tests {
             observation: observation.clone(),
         };
         actor
-            .handle(SessionMessage::MovementPrediction {
+            .handle_fixture(SessionMessage::MovementPrediction {
                 fall_land: false,
                 world: 6,
                 prediction: prediction.clone(),
             })
             .await;
         actor
-            .handle(SessionMessage::MovementPrediction {
+            .handle_fixture(SessionMessage::MovementPrediction {
                 fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
@@ -1252,7 +1945,7 @@ mod tests {
             })
             .await;
         actor
-            .handle(SessionMessage::MovementPrediction {
+            .handle_fixture(SessionMessage::MovementPrediction {
                 fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
@@ -1263,13 +1956,15 @@ mod tests {
             .await;
         assert!(worker_rx.try_recv().is_err());
         actor
-            .handle(SessionMessage::MovementPrediction {
+            .handle_fixture(SessionMessage::MovementPrediction {
                 fall_land: false,
                 world: 7,
                 prediction,
             })
             .await;
-        actor.handle(SessionMessage::Observation(observation)).await;
+        actor
+            .handle_fixture(SessionMessage::Observation(observation))
+            .await;
         assert!(
             matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value)) if matches!(&*value, ProtocolObservation::MovementPrediction(pred) if pred.source == MovementProvenance::PlayerPrediction && pred.mover == mover && pred.client_time == 10))
         );
@@ -1289,6 +1984,7 @@ mod tests {
         let (assistance_armed, _) = tokio::sync::watch::channel(false);
         let (ownership_state, _) = tokio::sync::watch::channel(state.ownership.snapshot());
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -1298,13 +1994,16 @@ mod tests {
             assistance_armed,
             ownership_state,
             movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
         };
         let (committed, mut result) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::ForgetReconnectMemory { committed })
+            .handle_fixture(SessionMessage::ForgetReconnectMemory { committed })
             .await;
         let ProxyToWorker::ForgetReconnectMemory(request) = worker_rx.try_recv().unwrap() else {
             panic!("expected a typed worker-only forget request");
@@ -1339,6 +2038,7 @@ mod tests {
         let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
         let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(Some(WorkerGeneration::ZERO)),
             state: ConfiguredSessionState::new(
                 AccountId(1),
                 LaneId(1),
@@ -1355,29 +2055,31 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
         };
         actor
-            .handle(SessionMessage::PlayerAttached { connection: 1 })
+            .handle_fixture(SessionMessage::PlayerAttached { connection: 1 })
             .await;
-        assert!(matches!(
-            upstream_rx.recv().await,
-            Some(GameplayDispatch::Unfenced(GameplayCommand::StopMovement))
-        ));
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "unknown player scope must not queue a stop"
+        );
         actor
-            .handle(SessionMessage::PlayerAttached { connection: 2 })
+            .handle_fixture(SessionMessage::PlayerAttached { connection: 2 })
             .await;
-        assert!(matches!(
-            upstream_rx.recv().await,
-            Some(GameplayDispatch::Unfenced(GameplayCommand::StopMovement))
-        ));
-        actor.handle(SessionMessage::UpstreamConnected(true)).await;
-        actor.handle(SessionMessage::WorldAuthoritative(true)).await;
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "unknown player scope must not queue a stop"
+        );
+        establish_fixture_upstream_writer(&mut actor, Some(2)).await;
 
         actor
-            .handle(SessionMessage::Attended {
+            .handle_fixture(SessionMessage::Attended {
                 connection: 1,
                 event: Box::new(SessionMessage::WorldAuthoritative(false)),
             })
@@ -1388,7 +2090,7 @@ mod tests {
         );
 
         actor
-            .handle(SessionMessage::PlayerDetached { connection: 1 })
+            .handle_fixture(SessionMessage::PlayerDetached { connection: 1 })
             .await;
         assert_eq!(actor.state.player.count(), 1);
         assert!(actor.state.upstream_connected);
@@ -1396,7 +2098,7 @@ mod tests {
 
         let (bot_on_tx, bot_on_rx) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::BotOn {
+            .handle_fixture(SessionMessage::BotOn {
                 committed: Some(bot_on_tx),
             })
             .await;
@@ -1404,34 +2106,44 @@ mod tests {
         assert!(actor.state.ownership.snapshot().bot_allowed());
         let (bot_off_tx, bot_off_rx) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::BotOff {
+            .handle_fixture(SessionMessage::BotOff {
                 committed: Some(bot_off_tx),
             })
             .await;
-        assert_eq!(bot_off_rx.await, Ok(true));
-        assert!(matches!(
-            upstream_rx.recv().await,
-            Some(GameplayDispatch::Unfenced(GameplayCommand::StopMovement))
-        ));
+        assert_eq!(
+            bot_off_rx.await,
+            Ok(BotOffOutcome {
+                manual_committed: true,
+                stop_queued: false
+            })
+        );
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "unknown player scope must not queue a stop"
+        );
         assert!(!actor.state.ownership.snapshot().bot_allowed());
 
         actor
-            .handle(SessionMessage::PlayerDetached { connection: 2 })
+            .handle_fixture(SessionMessage::PlayerDetached { connection: 2 })
             .await;
         assert_eq!(actor.state.player.count(), 0);
         assert!(!actor.state.upstream_connected);
         assert!(!actor.state.world_authoritative);
 
         // A delayed duplicate detach cannot tear down the next session.
-        actor.handle(SessionMessage::UpstreamConnected(true)).await;
-        actor.handle(SessionMessage::WorldAuthoritative(true)).await;
         actor
-            .handle(SessionMessage::PlayerDetached { connection: 2 })
+            .handle_fixture(SessionMessage::UpstreamConnected(true))
+            .await;
+        actor
+            .handle_fixture(SessionMessage::WorldAuthoritative(true))
+            .await;
+        actor
+            .handle_fixture(SessionMessage::PlayerDetached { connection: 2 })
             .await;
         assert!(actor.state.world_authoritative);
         let (committed, enabled) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::HeadlessReady {
+            .handle_fixture(SessionMessage::HeadlessReady {
                 character_guid: 42,
                 default_mission: wow_domain::MissionId(2),
                 committed,
@@ -1443,7 +2155,7 @@ mod tests {
 
         let (committed, enabled) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::BotOn {
+            .handle_fixture(SessionMessage::BotOn {
                 committed: Some(committed),
             })
             .await;
@@ -1453,7 +2165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn player_login_starts_manual_off_and_queues_a_movement_stop() {
+    async fn player_login_starts_manual_off_without_an_unscoped_movement_stop() {
         let (_, rx) = mpsc::channel(8);
         let (worker_tx, mut worker_rx) = mpsc::channel(8);
         let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
@@ -1463,6 +2175,7 @@ mod tests {
         state.upstream_connected = true;
         state.ownership = crate::ownership::AccountOwnership::new(ControlMode::Bot);
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -1475,6 +2188,9 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1482,7 +2198,7 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
         actor
-            .handle(SessionMessage::PreparePlayerLogin {
+            .handle_fixture(SessionMessage::PreparePlayerLogin {
                 connection: 10,
                 ready: ready_tx,
             })
@@ -1493,10 +2209,10 @@ mod tests {
             supervisor_rx.recv().await,
             Some(SupervisorCommand::UpdatePause { set, .. }) if set.contains(PauseReasons::PLAYER_CONTROL)
         ));
-        assert!(matches!(
-            upstream_rx.recv().await,
-            Some(GameplayDispatch::Unfenced(GameplayCommand::StopMovement))
-        ));
+        assert!(
+            upstream_rx.try_recv().is_err(),
+            "unknown player scope must not queue a stop"
+        );
         assert_eq!(actor.state.ownership.snapshot().mode, ControlMode::Manual);
         assert!(!actor.state.ownership.snapshot().bot_allowed());
         assert!(matches!(
@@ -1529,6 +2245,7 @@ mod tests {
         state.ownership.player_movement_takeover();
         let owner = state.ownership.snapshot();
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -1538,6 +2255,9 @@ mod tests {
             assistance_armed: tokio::sync::watch::channel(true).0,
             ownership_state: tokio::sync::watch::channel(owner).0,
             movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 7,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1548,7 +2268,7 @@ mod tests {
             orientation: 0.,
         };
         actor
-            .handle(SessionMessage::Observation(
+            .handle_fixture(SessionMessage::Observation(
                 ProtocolObservation::EnteredWorld {
                     character_guid: 1,
                     position: Some(position),
@@ -1574,7 +2294,7 @@ mod tests {
                 },
             };
             actor
-                .handle(SessionMessage::MovementPrediction {
+                .handle_fixture(SessionMessage::MovementPrediction {
                     fall_land: false,
                     world: if case == "stale" { 6 } else { 7 },
                     prediction,
@@ -1596,7 +2316,7 @@ mod tests {
         let (mut actor, mut worker_rx, mut supervisor_rx, at, position) =
             airborne_manual_actor_fixture("accepted").await;
         let idle = at + actor.state.player.idle_window + std::time::Duration::from_secs(1);
-        actor.handle(SessionMessage::Tick(idle)).await;
+        actor.handle_fixture(SessionMessage::Tick(idle)).await;
         assert!(
             !actor.state.ownership.snapshot().bot_allowed(),
             "accepted falling player motion must preserve manual owner beyond idle window"
@@ -1604,7 +2324,7 @@ mod tests {
         assert!(supervisor_rx.try_recv().is_err());
         // A stale authoritative pose cannot clear the unresolved fall.
         actor
-            .handle(SessionMessage::Observation(
+            .handle_fixture(SessionMessage::Observation(
                 ProtocolObservation::PlayerPosition {
                     position,
                     moving: false,
@@ -1615,14 +2335,14 @@ mod tests {
             .await;
         assert!(worker_rx.try_recv().is_ok());
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 idle + std::time::Duration::from_secs(1),
             ))
             .await;
         assert!(!actor.state.ownership.snapshot().bot_allowed());
         // Only newer same-mover/world landing evidence permits idle reclaim.
         actor
-            .handle(SessionMessage::Observation(
+            .handle_fixture(SessionMessage::Observation(
                 ProtocolObservation::PlayerPosition {
                     position,
                     moving: false,
@@ -1633,7 +2353,7 @@ mod tests {
             .await;
         assert!(worker_rx.try_recv().is_ok());
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 idle + std::time::Duration::from_secs(2),
             ))
             .await;
@@ -1667,7 +2387,7 @@ mod tests {
             (7, EntityId(1), 44, 0x1000, true),
         ] {
             actor
-                .handle(SessionMessage::MovementPrediction {
+                .handle_fixture(SessionMessage::MovementPrediction {
                     world,
                     fall_land,
                     prediction: prediction(mover, time, flags),
@@ -1677,7 +2397,7 @@ mod tests {
             assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(11)));
         }
         actor
-            .handle(SessionMessage::MovementPrediction {
+            .handle_fixture(SessionMessage::MovementPrediction {
                 world: 7,
                 fall_land: true,
                 prediction: prediction(EntityId(1), 45, 0),
@@ -1689,7 +2409,7 @@ mod tests {
             "passive landing does not take ownership"
         );
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 Instant::now() + actor.state.player.idle_window + std::time::Duration::from_secs(1),
             ))
             .await;
@@ -1709,7 +2429,7 @@ mod tests {
         };
         let (committed, receiver) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::PlayerMovement {
+            .handle_fixture(SessionMessage::PlayerMovement {
                 at,
                 airborne: Some(sample),
                 committed,
@@ -1718,7 +2438,7 @@ mod tests {
         receiver.await.unwrap();
         assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
         actor
-            .handle(SessionMessage::PlayerAirborneWriteAbandoned(
+            .handle_fixture(SessionMessage::PlayerAirborneWriteAbandoned(
                 ManualAirborneSample {
                     client_time: 42,
                     ..sample
@@ -1727,7 +2447,7 @@ mod tests {
             .await;
         assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
         actor
-            .handle(SessionMessage::PlayerAirborneWriteAbandoned(sample))
+            .handle_fixture(SessionMessage::PlayerAirborneWriteAbandoned(sample))
             .await;
         assert!(
             !actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)),
@@ -1735,7 +2455,7 @@ mod tests {
         );
         while worker_rx.try_recv().is_ok() {}
         actor
-            .handle(SessionMessage::Observation(
+            .handle_fixture(SessionMessage::Observation(
                 ProtocolObservation::PlayerPosition {
                     position,
                     moving: false,
@@ -1749,10 +2469,10 @@ mod tests {
             "actual server falling also holds"
         );
         actor
-            .handle(SessionMessage::BotOff { committed: None })
+            .handle_fixture(SessionMessage::BotOff { committed: None })
             .await;
         actor
-            .handle(SessionMessage::Observation(
+            .handle_fixture(SessionMessage::Observation(
                 ProtocolObservation::PlayerPosition {
                     position,
                     moving: false,
@@ -1762,7 +2482,7 @@ mod tests {
             ))
             .await;
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 at + std::time::Duration::from_secs(20),
             ))
             .await;
@@ -1776,7 +2496,7 @@ mod tests {
             let (mut actor, _worker_rx, mut supervisor_rx, at, _) =
                 airborne_manual_actor_fixture(case).await;
             actor
-                .handle(SessionMessage::Tick(
+                .handle_fixture(SessionMessage::Tick(
                     at + actor.state.player.idle_window + std::time::Duration::from_secs(1),
                 ))
                 .await;
@@ -1793,6 +2513,7 @@ mod tests {
         let (supervisor_tx, mut supervisor_rx) = mpsc::channel(8);
         let (assistance_armed, assistance_rx) = tokio::sync::watch::channel(false);
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(Some(WorkerGeneration::ZERO)),
             state: ConfiguredSessionState::new(
                 AccountId(1),
                 LaneId(1),
@@ -1809,6 +2530,9 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1829,7 +2553,7 @@ mod tests {
         let owner = actor.state.ownership.snapshot();
         let activity_at = moved_at + actor.state.player.idle_window / 2;
         actor
-            .handle(SessionMessage::PlayerMovementContinued {
+            .handle_fixture(SessionMessage::PlayerMovementContinued {
                 at: activity_at,
                 generation: OwnershipGeneration(owner.generation.get().saturating_add(1)),
             })
@@ -1840,7 +2564,7 @@ mod tests {
             "stale ownership cannot refresh control"
         );
         actor
-            .handle(SessionMessage::PlayerMovementContinued {
+            .handle_fixture(SessionMessage::PlayerMovementContinued {
                 at: activity_at,
                 generation: owner.generation,
             })
@@ -1851,7 +2575,7 @@ mod tests {
             "continuing movement does not transfer ownership"
         );
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 moved_at + actor.state.player.idle_window,
             ))
             .await;
@@ -1863,14 +2587,14 @@ mod tests {
         let cast_at = activity_at + actor.state.player.idle_window / 2;
         let (committed, result) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::PlayerCast {
+            .handle_fixture(SessionMessage::PlayerCast {
                 at: cast_at,
                 committed,
             })
             .await;
         result.await.expect("player cast priority must commit");
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 activity_at + actor.state.player.idle_window,
             ))
             .await;
@@ -1879,7 +2603,7 @@ mod tests {
             "cast must restart the same idle delay"
         );
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 cast_at + actor.state.player.idle_window,
             ))
             .await;
@@ -1911,6 +2635,7 @@ mod tests {
         let (supervisor_tx, supervisor_rx) = mpsc::channel(8);
         drop(supervisor_rx);
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(Some(WorkerGeneration::ZERO)),
             state: ConfiguredSessionState::new(
                 AccountId(1),
                 LaneId(1),
@@ -1927,6 +2652,9 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1939,7 +2667,9 @@ mod tests {
         actor.state.ownership.player_movement_takeover();
 
         let idle_deadline = moved_at + actor.state.player.idle_window;
-        actor.handle(SessionMessage::Tick(idle_deadline)).await;
+        actor
+            .handle_fixture(SessionMessage::Tick(idle_deadline))
+            .await;
 
         assert!(actor.state.player.idle_resume_armed);
         assert!(!actor.state.ownership.snapshot().bot_allowed());
@@ -1948,11 +2678,1054 @@ mod tests {
             Some(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
         ));
         actor
-            .handle(SessionMessage::Tick(
+            .handle_fixture(SessionMessage::Tick(
                 idle_deadline + Duration::from_millis(250),
             ))
             .await;
         assert!(worker_rx.try_recv().is_err());
+    }
+
+    async fn queued_manual_handoff_stop_fixture() -> (ConfiguredSessionActor, GameplayDispatch) {
+        let (_, rx) = mpsc::channel(8);
+        let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+        let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), None);
+        state.upstream_connected = true;
+        state.world_authoritative = true;
+        state.player.enter_attended_manual();
+        state.ownership.player_attached_manual_off();
+        let owner = state.ownership.snapshot();
+        let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
+            state,
+            rx,
+            worker_tx: None,
+            upstream_tx,
+            supervisor_tx,
+            diagnostics: test_diagnostics(),
+            assistance_armed: tokio::sync::watch::channel(false).0,
+            ownership_state: tokio::sync::watch::channel(owner).0,
+            movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
+            world_generation: 7,
+            movement_sequence: 0,
+            last_worker_movement_sequence: None,
+        };
+        actor
+            .handle_fixture(SessionMessage::Observation(
+                ProtocolObservation::EnteredWorld {
+                    character_guid: 1,
+                    position: Some(wow_domain::WorldPosition {
+                        map: 1,
+                        point: Vec3::new(3., 4., 20.),
+                        orientation: 0.,
+                    }),
+                },
+            ))
+            .await;
+        assert!(actor.send_movement_stop());
+        let queued = upstream_rx.try_recv().expect("actual queued handoff stop");
+        assert!(matches!(queued.command(), GameplayCommand::StopMovement));
+        assert!(queued.is_current(*actor.ownership_state.borrow(), actor.world_generation));
+        let position = wow_domain::WorldPosition {
+            map: 1,
+            point: Vec3::new(3., 4., 20.),
+            orientation: 0.,
+        };
+        assert!(queued.owned_stop_matches(Some(wow_domain::EntityId(1)), None, Some(position), 0));
+        assert!(!queued.owned_stop_matches(Some(wow_domain::EntityId(2)), None, Some(position), 0));
+        assert!(!queued.owned_stop_matches(
+            Some(wow_domain::EntityId(1)),
+            Some(wow_domain::EntityId(2)),
+            Some(position),
+            0
+        ));
+        assert!(!queued.owned_stop_matches(
+            Some(wow_domain::EntityId(1)),
+            None,
+            Some(wow_domain::WorldPosition { map: 2, ..position }),
+            0
+        ));
+        assert!(!queued.owned_stop_matches(
+            Some(wow_domain::EntityId(1)),
+            None,
+            Some(position),
+            0x0200
+        ));
+        assert!(!queued.owned_stop_matches(
+            Some(wow_domain::EntityId(1)),
+            None,
+            Some(position),
+            0x1000
+        ));
+        assert!(queued.requires_write_fence());
+        (actor, queued)
+    }
+
+    #[tokio::test]
+    async fn queued_manual_handoff_stop_is_stale_after_same_owner_explicit_input() {
+        let (mut actor, queued) = queued_manual_handoff_stop_fixture().await;
+        let original = *actor.ownership_state.borrow();
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        actor
+            .handle_fixture(SessionMessage::PlayerCast {
+                at: Instant::now(),
+                committed,
+            })
+            .await;
+        assert_eq!(ack.await, Ok(()));
+        let current = *actor.ownership_state.borrow();
+        assert!(current.permits(ClientKind::Player));
+        assert_eq!(current.generation, original.generation);
+        assert_eq!(current.movement_epoch, original.movement_epoch);
+        assert!(
+            !queued.is_current(current, actor.world_generation),
+            "an older queued stop cannot interrupt newer explicit player input"
+        );
+    }
+
+    fn written_manual_continuation_fixture(
+        owner: crate::ownership::OwnershipSnapshot,
+        source: MovementProvenance,
+        displaced: bool,
+    ) -> LocalMovementPrediction {
+        let position = wow_domain::WorldPosition {
+            map: 1,
+            point: Vec3::new(if displaced { 4. } else { 3. }, 4., 20.),
+            orientation: 0.,
+        };
+        LocalMovementPrediction {
+            source,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+            mover: wow_domain::EntityId(1),
+            client_time: 44,
+            observation: ProtocolObservation::PlayerPosition {
+                position,
+                moving: displaced,
+                flags: u32::from(displaced),
+                client_time: 44,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_manual_handoff_stop_is_stale_after_written_displaced_continuation() {
+        let (mut actor, queued) = queued_manual_handoff_stop_fixture().await;
+        let owner = *actor.ownership_state.borrow();
+        let prediction =
+            written_manual_continuation_fixture(owner, MovementProvenance::PlayerPrediction, true);
+        let before = wow_domain::WorldPosition {
+            map: 1,
+            point: Vec3::new(3., 4., 20.),
+            orientation: 0.,
+        };
+        // Same shared helper as the successful fenced relay write, before
+        // the actor consumes its subsequent local movement observation.
+        assert!(actor.manual_input_revision.record_written_continuation(
+            true,
+            true,
+            Some(before),
+            prediction.position()
+        ));
+        let current = actor
+            .manual_input_revision
+            .stamp(*actor.ownership_state.borrow());
+        assert!(!queued.is_current(current, actor.world_generation));
+        actor
+            .handle_fixture(SessionMessage::MovementPrediction {
+                world: actor.world_generation,
+                prediction,
+                fall_land: false,
+            })
+            .await;
+        assert_eq!(
+            actor
+                .manual_input_revision
+                .stamp(*actor.ownership_state.borrow()),
+            current
+        );
+        assert_eq!(current.generation, owner.generation);
+        assert_eq!(current.movement_epoch, owner.movement_epoch);
+        assert!(current.permits(ClientKind::Player));
+        assert!(!actor.state.player.idle_resume_armed);
+        assert!(!queued.is_current(current, actor.world_generation));
+    }
+
+    #[tokio::test]
+    async fn stationary_or_stale_manual_feedback_does_not_invalidate_queued_handoff_stop() {
+        let (mut actor, queued) = queued_manual_handoff_stop_fixture().await;
+        let owner = *actor.ownership_state.borrow();
+        let before = wow_domain::WorldPosition {
+            map: 1,
+            point: Vec3::new(3., 4., 20.),
+            orientation: 0.,
+        };
+        let displaced =
+            written_manual_continuation_fixture(owner, MovementProvenance::PlayerPrediction, true)
+                .position();
+        for (written, eligible, accepted) in [
+            (false, true, displaced),
+            (true, false, displaced),
+            (true, true, Some(before)),
+            (true, true, None),
+            (
+                true,
+                true,
+                Some(wow_domain::WorldPosition { map: 2, ..before }),
+            ),
+        ] {
+            assert!(!actor.manual_input_revision.record_written_continuation(
+                written,
+                eligible,
+                Some(before),
+                accepted
+            ));
+            assert!(
+                queued.is_current(
+                    actor
+                        .manual_input_revision
+                        .stamp(*actor.ownership_state.borrow()),
+                    actor.world_generation
+                )
+            );
+        }
+        for (world, source, displaced) in [
+            (7, MovementProvenance::PlayerPrediction, false),
+            (6, MovementProvenance::PlayerPrediction, true),
+            (7, MovementProvenance::BotPrediction, true),
+        ] {
+            actor
+                .handle_fixture(SessionMessage::MovementPrediction {
+                    world,
+                    prediction: written_manual_continuation_fixture(owner, source, displaced),
+                    fall_land: false,
+                })
+                .await;
+            assert!(queued.is_current(*actor.ownership_state.borrow(), actor.world_generation));
+        }
+        assert!(!actor.state.player.idle_resume_armed);
+    }
+
+    #[tokio::test]
+    async fn queued_manual_handoff_stop_is_stale_after_world_change() {
+        let (actor, queued) = queued_manual_handoff_stop_fixture().await;
+        assert!(
+            !queued.is_current(*actor.ownership_state.borrow(), actor.world_generation + 1),
+            "an old-world queued stop cannot be rebound to the current mover"
+        );
+    }
+
+    fn retired_worker_dispatch_fixture() -> (
+        ConfiguredSessionActor,
+        mpsc::Receiver<GameplayDispatch>,
+        tokio::sync::watch::Sender<WorkerLifecycle>,
+    ) {
+        let (_, rx) = mpsc::channel(8);
+        let (upstream_tx, upstream_rx) = mpsc::channel(8);
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
+        let worker = WorkerGeneration(1);
+        let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(worker));
+        state.ownership = crate::ownership::AccountOwnership::new(ControlMode::Bot);
+        let owner = state.ownership.snapshot();
+        let (lifecycle, worker_lifecycle) =
+            tokio::sync::watch::channel(WorkerLifecycle::Ready(worker));
+        (
+            ConfiguredSessionActor {
+                state,
+                rx,
+                worker_tx: None,
+                upstream_tx,
+                supervisor_tx,
+                diagnostics: test_diagnostics(),
+                assistance_armed: tokio::sync::watch::channel(false).0,
+                ownership_state: tokio::sync::watch::channel(owner).0,
+                movement_gate: Default::default(),
+                manual_input_revision: ManualInputRevision::default(),
+                writer_sessions: test_writer_sessions(),
+                admission_receipts: ReceiptAdmissionLedger::default(),
+                worker_lifecycle,
+                world_generation: 7,
+                movement_sequence: 0,
+                last_worker_movement_sequence: None,
+            },
+            upstream_rx,
+            lifecycle,
+        )
+    }
+
+    fn receipt_fixture_action(id: u64, scope: AdmissionScope) -> WorkerToProxy {
+        use wow_domain::{PlanOrigin, SendableAction, TaskId, ValidatedAction, ValidityStamp};
+        WorkerToProxy::Action(SendableAction::from_validated(ValidatedAction {
+            id: ActionId(id),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: ValidityStamp {
+                worker: scope.worker,
+                ownership: scope.owner,
+                movement: scope.epoch,
+                ..Default::default()
+            },
+            command: GameplayCommand::StopMovement,
+        }))
+    }
+
+    fn loot_queue_bind_actor_action(
+        id: u64,
+        scope: AdmissionScope,
+        command: GameplayCommand,
+    ) -> WorkerToProxy {
+        use wow_domain::{PlanOrigin, SendableAction, TaskId, ValidatedAction, ValidityStamp};
+        WorkerToProxy::Action(SendableAction::from_validated(ValidatedAction {
+            id: ActionId(id),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: ValidityStamp {
+                worker: scope.worker,
+                ownership: scope.owner,
+                movement: scope.epoch,
+                ..Default::default()
+            },
+            command,
+        }))
+    }
+
+    #[tokio::test]
+    async fn loot_queue_bind_actor_actual_admission_carries_exact_identity() {
+        let (mut actor, mut queued, _) = retired_worker_dispatch_fixture();
+        let (tx, mut results) = mpsc::channel(8);
+        actor.worker_tx = Some(tx);
+        let scope = actor.admission_scope().unwrap();
+        actor
+            .handle(SessionMessage::Worker(loot_queue_bind_actor_action(
+                91,
+                scope,
+                GameplayCommand::Loot(wow_domain::EntityId(42)),
+            )))
+            .await;
+        let dispatch = queued.try_recv().unwrap();
+        let key = dispatch.admission_identity().unwrap();
+        let result = results.try_recv().unwrap();
+        assert!(matches!(result,ProxyToWorker::ActionResult {
+            action:ActionId(91),result:ActionTransportResult::Accepted,loot_admission:Some(binding)
+        } if binding.key.account==scope.account && binding.key.lane==scope.lane
+            && binding.key.worker==scope.worker && binding.key.writer==scope.writer.0
+            && binding.key.world==scope.world && binding.key.owner==scope.owner
+            && binding.key.epoch==scope.epoch && binding.key.action==key.action
+            && binding.key.sequence==key.sequence && binding.key.target==wow_domain::EntityId(42)
+            && binding.key.kind==wow_control_proto::PhysicalLootKind::Direct
+            && binding.submitted_stamp.worker==scope.worker));
+        assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn loot_queue_bind_actor_no_binding_for_full_closed_or_nonloot() {
+        let (mut actor, mut queued, _) = retired_worker_dispatch_fixture();
+        let (tx, mut results) = mpsc::channel(8);
+        actor.worker_tx = Some(tx);
+        let scope = actor.admission_scope().unwrap();
+        actor
+            .handle(SessionMessage::Worker(loot_queue_bind_actor_action(
+                90,
+                scope,
+                GameplayCommand::QueryQuestGivers,
+            )))
+            .await;
+        assert!(matches!(
+            results.try_recv(),
+            Ok(ProxyToWorker::ActionResult {
+                result: ActionTransportResult::Accepted,
+                loot_admission: None,
+                ..
+            })
+        ));
+        queued.try_recv().unwrap();
+        for movement in 1..=8 {
+            actor
+                .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+                    movement: MovementId(movement),
+                    epoch: scope.epoch,
+                    destination: Vec3::new(1., 2., 3.),
+                }))
+                .await;
+        }
+        actor
+            .handle(SessionMessage::Worker(loot_queue_bind_actor_action(
+                91,
+                scope,
+                GameplayCommand::Loot(wow_domain::EntityId(42)),
+            )))
+            .await;
+        assert!(matches!(
+            results.try_recv(),
+            Ok(ProxyToWorker::ActionResult {
+                result: ActionTransportResult::Rejected { .. },
+                loot_admission: None,
+                ..
+            })
+        ));
+        drop(queued);
+        actor
+            .handle(SessionMessage::Worker(loot_queue_bind_actor_action(
+                92,
+                scope,
+                GameplayCommand::UseGameObject(wow_domain::EntityId(42)),
+            )))
+            .await;
+        assert!(matches!(
+            results.try_recv(),
+            Ok(ProxyToWorker::ActionResult {
+                result: ActionTransportResult::Rejected { .. },
+                loot_admission: None,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn actor_admission_ledger_records_exact_queued_identity_without_write() {
+        use super::super::admission_receipts::AdmissionState;
+        let (mut actor, mut queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        actor
+            .handle(SessionMessage::Worker(receipt_fixture_action(50, scope)))
+            .await;
+        let dispatch = queued.try_recv().expect("actual admitted action");
+        let (_, _, sequence, _) = dispatch.bot_stamp().unwrap();
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(50),
+            sequence,
+        };
+        assert_eq!(dispatch.admission_identity(), Some(identity));
+        assert!(
+            matches!(dispatch, GameplayDispatch::BotAction { writer, action_id: Some(ActionId(50)), .. } if writer == scope.writer)
+        );
+        assert_eq!(
+            actor
+                .admission_receipts
+                .get(identity)
+                .map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_admission_ledger_records_exact_queue_full_and_closed_rejection() {
+        use super::super::admission_receipts::AdmissionState;
+        let (mut actor, queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        for movement in 1..=8 {
+            actor
+                .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+                    movement: MovementId(movement),
+                    epoch: scope.epoch,
+                    destination: Vec3::new(1., 2., 3.),
+                }))
+                .await;
+        }
+        assert_eq!(queued.len(), 8);
+        actor
+            .handle(SessionMessage::Worker(receipt_fixture_action(51, scope)))
+            .await;
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(51),
+            sequence: actor.movement_sequence,
+        };
+        assert_eq!(queued.len(), 8);
+        assert_eq!(
+            actor
+                .admission_receipts
+                .get(identity)
+                .map(|record| record.state),
+            Some(AdmissionState::RejectedBeforeQueue(
+                "upstream dispatch queue full".into()
+            ))
+        );
+        drop(queued);
+        actor
+            .handle(SessionMessage::Worker(receipt_fixture_action(52, scope)))
+            .await;
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(52),
+            sequence: actor.movement_sequence,
+        };
+        assert_eq!(
+            actor
+                .admission_receipts
+                .get(identity)
+                .map(|record| record.state),
+            Some(AdmissionState::RejectedBeforeQueue(
+                "upstream closed".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn late_queue_result_cannot_recreate_evicted_actual_admission_identity() {
+        use super::super::admission_receipts::AdmissionState;
+        let (mut actor, mut queued, _lifecycle) = retired_worker_dispatch_fixture();
+        actor.admission_receipts = ReceiptAdmissionLedger::new(1, 1, Duration::from_secs(10));
+        let shared = actor.admission_receipts.clone();
+        let scope = actor.admission_scope().unwrap();
+        let mut identities = Vec::new();
+        // Real actor prepare/try_enqueue/result path with intentionally
+        // small diagnostic retention, never a gameplay admission cap.
+        for action in 61..=63 {
+            actor
+                .handle(SessionMessage::Worker(receipt_fixture_action(
+                    action, scope,
+                )))
+                .await;
+            identities.push(
+                queued
+                    .try_recv()
+                    .expect("actual admitted action")
+                    .admission_identity()
+                    .unwrap(),
+            );
+        }
+        let old = identities[0];
+        let current = identities[2];
+        assert!(
+            shared.get(old).is_none(),
+            "old terminal history was already evicted"
+        );
+        assert_eq!(
+            shared.get(current).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+        let now = Instant::now();
+        assert!(
+            shared
+                .record_queue(old, &ActionTransportResult::Accepted, now)
+                .is_empty()
+        );
+        assert!(
+            shared
+                .record_queue(
+                    old,
+                    &ActionTransportResult::Rejected {
+                        reason: "late contradictory reply".into()
+                    },
+                    now
+                )
+                .is_empty()
+        );
+        assert!(
+            shared.get(old).is_none(),
+            "a late result cannot re-adopt an evicted exact key"
+        );
+        assert_eq!(
+            shared.get(current).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+    }
+
+    #[test]
+    fn queue_result_without_exact_preparation_does_not_create_admission() {
+        let (actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(64),
+            sequence: 1,
+        };
+        let ledger = actor.admission_receipts.clone();
+        let now = Instant::now();
+        assert!(
+            ledger
+                .record_queue(
+                    identity,
+                    &ActionTransportResult::Rejected {
+                        reason: "unbound reply".into()
+                    },
+                    now
+                )
+                .is_empty()
+        );
+        assert!(ledger.get(identity).is_none());
+        assert!(
+            ledger
+                .record_queue(identity, &ActionTransportResult::Accepted, now)
+                .is_empty()
+        );
+        assert!(ledger.get(identity).is_none());
+    }
+
+    #[test]
+    fn exact_admission_preparation_is_visible_to_shared_writer_before_queue_result() {
+        use super::super::admission_receipts::AdmissionState;
+        let (actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(71),
+            sequence: 1,
+        };
+        let now = Instant::now();
+        let ledger = actor.admission_receipts.clone();
+        let writer_ledger = ledger.clone();
+        // Same actor prepare-before-try_send boundary as the actual command.
+        ledger.prepare(identity, now);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(GameplayDispatch::BotAction {
+            writer: scope.writer,
+            admission: Some(Box::new(identity)),
+            command: GameplayCommand::StopMovement,
+            action_id: Some(identity.action),
+            owned_stop_scope: None,
+            generation: scope.owner,
+            movement_epoch: scope.epoch,
+            sequence: identity.sequence,
+            world_generation: scope.world,
+        })
+        .unwrap();
+        let received = rx.try_recv().unwrap();
+        assert_eq!(received.admission_identity(), Some(identity));
+        assert_eq!(
+            writer_ledger.get(identity).map(|record| record.state),
+            Some(AdmissionState::Prepared)
+        );
+        ledger.record_queue(identity, &ActionTransportResult::Accepted, now);
+        assert_eq!(
+            writer_ledger.get(identity).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+        ledger.prepare(identity, now);
+        assert_eq!(
+            writer_ledger.get(identity).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+    }
+
+    #[test]
+    fn admission_ledger_pending_bounds_expiry_and_immutable_terminal_history() {
+        use super::super::admission_receipts::{AdmissionState, AdmissionUnknown};
+        let (actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        let now = Instant::now();
+        let ledger = ReceiptAdmissionLedger::new(2, 2, Duration::from_secs(10));
+        let key = |sequence| AdmissionIdentity {
+            scope,
+            action: ActionId(sequence),
+            sequence,
+        };
+        for sequence in 1..=3 {
+            ledger.prepare(key(sequence), now);
+            ledger.record_queue(key(sequence), &ActionTransportResult::Accepted, now);
+        }
+        assert_eq!(
+            ledger.get(key(1)).map(|record| record.state),
+            Some(AdmissionState::Unknown(AdmissionUnknown::PendingCapacity))
+        );
+        assert_eq!(
+            ledger.get(key(2)).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+        ledger.record_queue(key(1), &ActionTransportResult::Accepted, now);
+        assert_eq!(
+            ledger.get(key(1)).map(|record| record.state),
+            Some(AdmissionState::Unknown(AdmissionUnknown::PendingCapacity))
+        );
+        ledger.reap(Some(scope), now + Duration::from_secs(10));
+        assert!(
+            ledger.get(key(1)).is_none(),
+            "only already-terminal history may be evicted"
+        );
+        for sequence in 2..=3 {
+            assert_eq!(
+                ledger.get(key(sequence)).map(|record| record.state),
+                Some(AdmissionState::Unknown(AdmissionUnknown::RetentionElapsed))
+            );
+        }
+        ledger.record_queue(
+            key(3),
+            &ActionTransportResult::Rejected {
+                reason: "late contradictory result".into(),
+            },
+            now,
+        );
+        assert_eq!(
+            ledger.get(key(3)).map(|record| record.state),
+            Some(AdmissionState::Unknown(AdmissionUnknown::RetentionElapsed))
+        );
+    }
+
+    #[test]
+    fn admission_ledger_current_scope_retirement_is_unknown_not_rejection() {
+        use super::super::admission_receipts::{AdmissionState, AdmissionUnknown};
+        let (actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let scope = actor.admission_scope().unwrap();
+        let now = Instant::now();
+        let identity = AdmissionIdentity {
+            scope,
+            action: ActionId(50),
+            sequence: 1,
+        };
+        let ledger = ReceiptAdmissionLedger::default();
+        ledger.prepare(identity, now);
+        ledger.record_queue(identity, &ActionTransportResult::Accepted, now);
+        ledger.reap(Some(scope), now);
+        assert_eq!(
+            ledger.get(identity).map(|record| record.state),
+            Some(AdmissionState::Queued)
+        );
+        ledger.reap(
+            Some(AdmissionScope {
+                writer: WriterSessionId(scope.writer.0 + 1),
+                ..scope
+            }),
+            now,
+        );
+        assert_eq!(
+            ledger.get(identity).map(|record| record.state),
+            Some(AdmissionState::Unknown(AdmissionUnknown::ScopeRetired))
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_bot_actions_cannot_survive_retired_worker_before_actor_notice() {
+        use wow_domain::{
+            ActionId, PlanOrigin, SendableAction, TaskId, ValidatedAction, ValidityStamp,
+        };
+        let (mut actor, mut queued, lifecycle) = retired_worker_dispatch_fixture();
+        let owner = *actor.ownership_state.borrow();
+        let action = SendableAction::from_validated(ValidatedAction {
+            id: ActionId(8),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: ValidityStamp {
+                worker: WorkerGeneration(1),
+                ownership: owner.generation,
+                movement: owner.movement_epoch,
+                ..Default::default()
+            },
+            command: GameplayCommand::StopMovement,
+        });
+        actor
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Action(action)))
+            .await;
+        actor
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
+                movement: MovementId(1),
+                epoch: owner.movement_epoch,
+                destination: Vec3::new(1., 2., 3.),
+            }))
+            .await;
+        actor
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::StopMovement {
+                movement: MovementId(2),
+                epoch: owner.movement_epoch,
+            }))
+            .await;
+        let queued = [
+            queued.try_recv().unwrap(),
+            queued.try_recv().unwrap(),
+            queued.try_recv().unwrap(),
+        ];
+        let expected = Some(WorkerGeneration(1));
+        assert!(queued.iter().all(|dispatch| dispatch.is_current_for_worker(
+            owner,
+            actor.world_generation,
+            *lifecycle.borrow(),
+            expected
+        )));
+        for status in [
+            WorkerLifecycle::Starting(WorkerGeneration(1)),
+            WorkerLifecycle::Ready(WorkerGeneration(2)),
+        ] {
+            assert!(
+                queued
+                    .iter()
+                    .all(|dispatch| !dispatch.is_current_for_worker(
+                        owner,
+                        actor.world_generation,
+                        status,
+                        expected
+                    ))
+            );
+        }
+        lifecycle.send_replace(WorkerLifecycle::Retired(WorkerGeneration(1)));
+        // No WorkerUnavailable message has reached the actor. The old owner
+        // and world remain exact, so only current worker lifecycle can fence.
+        assert_eq!(*actor.ownership_state.borrow(), owner);
+        assert!(actor.state.worker_running);
+        assert!(
+            queued
+                .iter()
+                .all(|dispatch| !dispatch.is_current_for_worker(
+                    owner,
+                    actor.world_generation,
+                    *lifecycle.borrow(),
+                    expected
+                )),
+            "retired worker dispatch must not reach either relay write gate"
+        );
+        let manual = crate::ownership::AccountOwnership::new(ControlMode::Manual).snapshot();
+        let handoff = GameplayDispatch::proxy_handoff_stop(
+            manual,
+            actor.world_generation,
+            wow_domain::EntityId(1),
+            1,
+        )
+        .expect("exact manual scope");
+        assert!(
+            handoff.is_current_for_worker(
+                manual,
+                actor.world_generation,
+                *lifecycle.borrow(),
+                expected
+            ),
+            "retired worker must not block exact proxy-local manual cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_worker_rejects_new_legacy_movement_and_stop_before_actor_notice() {
+        let (mut actor, mut queued, lifecycle) = retired_worker_dispatch_fixture();
+        let owner = *actor.ownership_state.borrow();
+        lifecycle.send_replace(WorkerLifecycle::Retired(WorkerGeneration(1)));
+        actor
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
+                movement: MovementId(1),
+                epoch: owner.movement_epoch,
+                destination: Vec3::new(1., 2., 3.),
+            }))
+            .await;
+        actor
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::StopMovement {
+                movement: MovementId(2),
+                epoch: owner.movement_epoch,
+            }))
+            .await;
+        assert_eq!(*actor.ownership_state.borrow(), owner);
+        assert!(actor.state.worker_running);
+        assert!(
+            queued.try_recv().is_err(),
+            "retired legacy worker commands cannot be admitted"
+        );
+    }
+
+    async fn establish_fixture_upstream_writer(
+        actor: &mut ConfiguredSessionActor,
+        attended: Option<u64>,
+    ) -> (WriterSessionId, u64) {
+        let writer = actor.writer_sessions.allocate().unwrap();
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        let registration = SessionMessage::RegisterWriter { writer, committed };
+        let registration = if let Some(connection) = attended {
+            SessionMessage::Attended {
+                connection,
+                event: Box::new(registration),
+            }
+        } else {
+            registration
+        };
+        actor.handle(registration).await;
+        let (_, world) = ack.await.expect("actual initial writer fence");
+        let ready = SessionMessage::Writer {
+            writer,
+            event: Box::new(SessionMessage::WorldAuthoritative(true)),
+        };
+        let ready = if let Some(connection) = attended {
+            SessionMessage::Attended {
+                connection,
+                event: Box::new(ready),
+            }
+        } else {
+            ready
+        };
+        actor.handle(ready).await;
+        assert!(actor.state.upstream_connected && actor.state.world_authoritative);
+        (writer, world)
+    }
+
+    #[tokio::test]
+    async fn abandoned_writer_registration_cannot_replace_current_writer() {
+        let (mut actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let (current, world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        let owner = *actor.ownership_state.borrow();
+        let abandoned = actor.writer_sessions.allocate().unwrap();
+        let (committed, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        actor
+            .handle(SessionMessage::RegisterWriter {
+                writer: abandoned,
+                committed,
+            })
+            .await;
+        assert_eq!(actor.writer_sessions.current(), Some(current));
+        assert_eq!(actor.world_generation, world);
+        assert_eq!(*actor.ownership_state.borrow(), owner);
+        assert!(actor.state.upstream_connected && actor.state.world_authoritative);
+        let (replacement, replacement_world) =
+            establish_fixture_upstream_writer(&mut actor, None).await;
+        assert_ne!(replacement, current);
+        assert_ne!(replacement_world, world);
+    }
+
+    #[tokio::test]
+    async fn unattended_writer_registration_cannot_replace_attached_player_writer() {
+        let (mut actor, _queued) = queued_manual_handoff_stop_fixture().await;
+        actor
+            .handle(SessionMessage::PlayerAttached { connection: 11 })
+            .await;
+        assert!(actor.state.player.is_current(11));
+        let (current, world) = establish_fixture_upstream_writer(&mut actor, Some(11)).await;
+        let owner = *actor.ownership_state.borrow();
+        let unattended = actor.writer_sessions.allocate().unwrap();
+        let (committed, receiver) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::RegisterWriter {
+                writer: unattended,
+                committed,
+            })
+            .await;
+        assert!(
+            receiver.await.is_err(),
+            "unattended writer cannot register while actual player attached"
+        );
+        assert_eq!(actor.writer_sessions.current(), Some(current));
+        assert_eq!(actor.world_generation, world);
+        assert_eq!(*actor.ownership_state.borrow(), owner);
+        assert!(actor.state.upstream_connected && actor.state.world_authoritative);
+        let (replacement, replacement_world) =
+            establish_fixture_upstream_writer(&mut actor, Some(11)).await;
+        assert_ne!(replacement, current);
+        assert_ne!(replacement_world, world);
+    }
+
+    #[tokio::test]
+    async fn delayed_old_writer_teardown_cannot_clear_replacement_world() {
+        let (mut actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let (old, old_world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        let old_teardown = SessionMessage::Writer {
+            writer: old,
+            event: Box::new(SessionMessage::UpstreamConnected(false)),
+        };
+        let (current, current_world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        assert_ne!(current_world, old_world);
+        assert_ne!(current, old);
+        let current_owner = *actor.ownership_state.borrow();
+        actor.handle(old_teardown).await;
+        assert!(actor.state.upstream_connected && actor.state.world_authoritative);
+        assert_eq!(actor.world_generation, current_world);
+        assert_eq!(*actor.ownership_state.borrow(), current_owner);
+        assert_eq!(actor.writer_sessions.current(), Some(current));
+        actor
+            .handle(SessionMessage::Writer {
+                writer: current,
+                event: Box::new(SessionMessage::UpstreamConnected(false)),
+            })
+            .await;
+        assert!(!actor.state.upstream_connected);
+        assert_eq!(actor.writer_sessions.current(), None);
+    }
+
+    #[tokio::test]
+    async fn delayed_old_writer_transfer_cannot_fence_replacement_world() {
+        let (mut actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let (old, old_world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        let old_transfer = SessionMessage::Writer {
+            writer: old,
+            event: Box::new(SessionMessage::WorldTransition {
+                hold_for_server: true,
+                committed,
+            }),
+        };
+        let (current, new_world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        assert_ne!(new_world, old_world);
+        let owner = *actor.ownership_state.borrow();
+        actor.handle(old_transfer).await;
+        assert!(ack.await.is_err());
+        assert!(!actor.state.world_transfer_held);
+        assert_eq!(actor.world_generation, new_world);
+        assert_eq!(*actor.ownership_state.borrow(), owner);
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::RegisterWriter {
+                writer: old,
+                committed,
+            })
+            .await;
+        assert!(
+            ack.await.is_err(),
+            "stale registration cannot replace current writer"
+        );
+        let (committed, ack) = tokio::sync::oneshot::channel();
+        actor
+            .handle(SessionMessage::Writer {
+                writer: current,
+                event: Box::new(SessionMessage::WorldTransition {
+                    hold_for_server: true,
+                    committed,
+                }),
+            })
+            .await;
+        assert_ne!(ack.await.unwrap().1, new_world);
+        assert_eq!(actor.writer_sessions.current(), Some(current));
+    }
+
+    #[tokio::test]
+    async fn old_queued_movement_cannot_be_rebound_after_replacement_world() {
+        let (mut actor, mut queued, _lifecycle) = retired_worker_dispatch_fixture();
+        let (old, first_world) = establish_fixture_upstream_writer(&mut actor, None).await;
+        let owner = *actor.ownership_state.borrow();
+        let worker = Some(WorkerGeneration(1));
+        let lifecycle = WorkerLifecycle::Ready(WorkerGeneration(1));
+        actor
+            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+                movement: MovementId(1),
+                epoch: owner.movement_epoch,
+                destination: Vec3::new(1., 2., 3.),
+            }))
+            .await;
+        let first = queued.try_recv().expect("actual old queued action");
+        assert!(first.is_current_for_writer(owner, first_world, lifecycle, worker, old, Some(old)));
+        let (replacement, replacement_world) =
+            establish_fixture_upstream_writer(&mut actor, None).await;
+        let current = *actor.ownership_state.borrow();
+        assert!(!first.is_current_for_writer(
+            current,
+            replacement_world,
+            lifecycle,
+            worker,
+            replacement,
+            Some(replacement)
+        ));
+        assert!(
+            !first.is_current_for_writer(
+                owner,
+                first_world,
+                lifecycle,
+                worker,
+                old,
+                Some(replacement)
+            ),
+            "same owner/world cannot bypass explicit writer identity"
+        );
+        actor
+            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+                movement: MovementId(2),
+                epoch: current.movement_epoch,
+                destination: Vec3::new(4., 5., 6.),
+            }))
+            .await;
+        let second = queued.try_recv().expect("actual current queued action");
+        assert!(second.is_current_for_writer(
+            current,
+            replacement_world,
+            lifecycle,
+            worker,
+            replacement,
+            Some(replacement)
+        ));
     }
 
     #[tokio::test]
@@ -1962,6 +3735,7 @@ mod tests {
         let (upstream_tx, mut upstream_rx) = mpsc::channel(8);
         let (supervisor_tx, _supervisor_rx) = mpsc::channel(8);
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(Some(WorkerGeneration::ZERO)),
             state: ConfiguredSessionState::new(
                 AccountId(1),
                 LaneId(1),
@@ -1978,6 +3752,9 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -1985,7 +3762,7 @@ mod tests {
         actor.state.ownership.player_attached_bot_on();
         let first_epoch = actor.state.ownership.snapshot().movement_epoch;
         actor
-            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
                 movement: MovementId(1),
                 epoch: first_epoch,
                 destination: Vec3::new(1.0, 2.0, 3.0),
@@ -1997,7 +3774,7 @@ mod tests {
         assert!(queued.is_new_sequence(&mut last_sequence));
         assert!(!queued.is_new_sequence(&mut last_sequence));
         actor
-            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
                 movement: MovementId(1),
                 epoch: first_epoch,
                 destination: Vec3::new(1.5, 2.0, 3.0),
@@ -2012,7 +3789,7 @@ mod tests {
         assert!(actor.state.ownership.commit(ticket));
         let current_epoch = actor.state.ownership.snapshot().movement_epoch;
         actor
-            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
                 movement: MovementId(2),
                 epoch: current_epoch,
                 destination: Vec3::new(4.0, 5.0, 6.0),
@@ -2024,7 +3801,7 @@ mod tests {
             .expect("second bot movement should queue");
         let (committed, receiver) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::WorldTransition {
+            .handle_fixture(SessionMessage::WorldTransition {
                 hold_for_server: false,
                 committed,
             })
@@ -2038,6 +3815,8 @@ mod tests {
         );
         let current_owner = actor.state.ownership.snapshot();
         let stale_world_dispatch = GameplayDispatch::BotAction {
+            writer: actor.writer_sessions.current().unwrap(),
+            admission: None,
             command: GameplayCommand::StopMovement,
             action_id: None,
             owned_stop_scope: None,
@@ -2062,6 +3841,7 @@ mod tests {
         let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(worker));
         state.ownership.player_attached_bot_on();
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -2074,6 +3854,9 @@ mod tests {
             )
             .0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -2098,13 +3881,13 @@ mod tests {
             )))
         };
         let before = actor.state.ownership.snapshot();
-        actor.handle(action(1, before)).await;
+        actor.handle_fixture(action(1, before)).await;
         let queued = upstream_rx.try_recv().expect("an ordinary cast was queued");
         let _ = worker_rx.try_recv();
 
         let (committed, receiver) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::WorldTransition {
+            .handle_fixture(SessionMessage::WorldTransition {
                 hold_for_server: true,
                 committed,
             })
@@ -2116,7 +3899,7 @@ mod tests {
             worker_rx.try_recv(),
             Ok(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed && owner.world_transfer_held
         ));
-        actor.handle(action(2, after)).await;
+        actor.handle_fixture(action(2, after)).await;
         assert!(matches!(
             worker_rx.try_recv(),
             Ok(ProxyToWorker::ActionResult {
@@ -2125,7 +3908,7 @@ mod tests {
             })
         ));
         actor
-            .handle(SessionMessage::Worker(WorkerToProxy::Movement {
+            .handle_fixture(SessionMessage::Worker(WorkerToProxy::Movement {
                 movement: MovementId(1),
                 epoch: after.movement_epoch,
                 destination: Vec3::new(1.0, 2.0, 3.0),
@@ -2133,25 +3916,25 @@ mod tests {
             .await;
         assert!(upstream_rx.try_recv().is_err());
         actor
-            .handle(SessionMessage::WorldTransferReady {
+            .handle_fixture(SessionMessage::WorldTransferReady {
                 world: generation.wrapping_sub(1),
             })
             .await;
         assert!(actor.state.world_transfer_held);
         assert!(worker_rx.try_recv().is_err());
         actor
-            .handle(SessionMessage::WorldTransferReady { world: generation })
+            .handle_fixture(SessionMessage::WorldTransferReady { world: generation })
             .await;
         assert!(matches!(
             worker_rx.try_recv(),
             Ok(ProxyToWorker::OwnershipChanged(owner)) if owner.bot_allowed && !owner.world_transfer_held
         ));
-        actor.handle(action(3, before)).await;
+        actor.handle_fixture(action(3, before)).await;
         assert!(
             upstream_rx.try_recv().is_err(),
             "old worker action after arrival"
         );
-        actor.handle(action(4, after)).await;
+        actor.handle_fixture(action(4, after)).await;
         assert!(
             upstream_rx
                 .try_recv()
@@ -2198,6 +3981,7 @@ mod tests {
             })
             .unwrap();
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -2207,6 +3991,9 @@ mod tests {
             assistance_armed,
             ownership_state,
             movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -2223,7 +4010,7 @@ mod tests {
                 HandoffInput::Cast => SessionMessage::PlayerCast { at, committed },
                 HandoffInput::Talent => SessionMessage::PlayerTalentInput { at, committed },
             };
-            actor.handle(input).await;
+            actor.handle_fixture(input).await;
             actor
         });
         tokio::time::timeout(Duration::from_secs(1), ack)
@@ -2255,18 +4042,18 @@ mod tests {
         let generation = actor.state.ownership.snapshot().generation;
         let held_at = at + Duration::from_millis(1750);
         actor
-            .handle(SessionMessage::PlayerMovementContinued {
+            .handle_fixture(SessionMessage::PlayerMovementContinued {
                 at: held_at,
                 generation,
             })
             .await;
         actor
-            .handle(SessionMessage::Tick(at + Duration::from_secs(2)))
+            .handle_fixture(SessionMessage::Tick(at + Duration::from_secs(2)))
             .await;
         assert!(!actor.state.ownership.snapshot().bot_allowed());
         assert!(supervisor_rx.try_recv().is_err());
         actor
-            .handle(SessionMessage::Tick(held_at + Duration::from_secs(2)))
+            .handle_fixture(SessionMessage::Tick(held_at + Duration::from_secs(2)))
             .await;
         assert!(actor.state.ownership.snapshot().bot_allowed());
         assert!(
@@ -2286,11 +4073,15 @@ mod tests {
             let (supervisor_tx, mut supervisor_rx) = mpsc::channel(8);
             let worker = WorkerGeneration::ZERO;
             let mut state = ConfiguredSessionState::new(AccountId(1), LaneId(1), Some(worker));
+            state.world_authoritative = true;
+            state.observed_character = Some(wow_domain::EntityId(1));
+            state.observed_player_map = Some(1);
             state.player.bot_on();
             state.ownership.player_attached_bot_on();
             let owner = state.ownership.snapshot();
             let (ownership_state, ownership_rx) = tokio::sync::watch::channel(owner);
             let actor = ConfiguredSessionActor {
+                worker_lifecycle: test_worker_lifecycle(state.worker),
                 state,
                 rx,
                 worker_tx: Some(worker_tx),
@@ -2300,6 +4091,9 @@ mod tests {
                 assistance_armed: tokio::sync::watch::channel(true).0,
                 ownership_state,
                 movement_gate: Default::default(),
+                manual_input_revision: ManualInputRevision::default(),
+                writer_sessions: test_writer_sessions(),
+                admission_receipts: ReceiptAdmissionLedger::default(),
                 world_generation: 1,
                 movement_sequence: 0,
                 last_worker_movement_sequence: None,
@@ -2348,13 +4142,17 @@ mod tests {
                     })
                     .await
                     .unwrap();
+                let outcome = tokio::time::timeout(Duration::from_secs(1), ack)
+                    .await
+                    .expect("explicit pause must not wait for queue capacity")
+                    .unwrap();
+                assert!(outcome.manual_committed);
                 assert!(
-                    !tokio::time::timeout(Duration::from_secs(1), ack)
-                        .await
-                        .expect("explicit pause must not wait for queue capacity")
-                        .unwrap(),
-                    "stop could not be queued, so do not claim it was"
+                    !outcome.stop_queued,
+                    "full queue does not prove a stop admission"
                 );
+                // Below, the original queued movement is still the only
+                // entry; no new handoff stop or physical completion is proved.
             } else {
                 let (committed, ack) = tokio::sync::oneshot::channel();
                 session_tx
@@ -2384,6 +4182,7 @@ mod tests {
                 Ok(ProxyToWorker::ActionResult {
                     action: ActionId(9),
                     result: ActionTransportResult::Rejected { .. },
+                    ..
                 })
             ));
             assert!(matches!(
@@ -2417,6 +4216,7 @@ mod tests {
         state.ownership.player_attached_bot_on();
         let movement_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -2429,6 +4229,9 @@ mod tests {
             )
             .0,
             movement_gate: movement_gate.clone(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -2446,7 +4249,7 @@ mod tests {
                 HandoffInput::Cast => SessionMessage::PlayerCast { at, committed },
                 HandoffInput::Talent => SessionMessage::PlayerTalentInput { at, committed },
             };
-            actor.handle(input).await;
+            actor.handle_fixture(input).await;
             actor.state.ownership.snapshot()
         });
 
@@ -2486,6 +4289,7 @@ mod tests {
             let idle_deadline = now + state.player.idle_window;
             let current = state.ownership.snapshot();
             let mut actor = ConfiguredSessionActor {
+                worker_lifecycle: test_worker_lifecycle(state.worker),
                 state,
                 rx,
                 worker_tx: None,
@@ -2495,6 +4299,9 @@ mod tests {
                 assistance_armed: tokio::sync::watch::channel(false).0,
                 ownership_state: tokio::sync::watch::channel(current).0,
                 movement_gate: Default::default(),
+                manual_input_revision: ManualInputRevision::default(),
+                writer_sessions: test_writer_sessions(),
+                admission_receipts: ReceiptAdmissionLedger::default(),
                 world_generation: 1,
                 movement_sequence: 0,
                 last_worker_movement_sequence: None,
@@ -2547,6 +4354,7 @@ mod tests {
         let (ownership_state, ownership_rx) =
             tokio::sync::watch::channel(state.ownership.snapshot());
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(state.worker),
             state,
             rx,
             worker_tx: Some(worker_tx),
@@ -2556,6 +4364,9 @@ mod tests {
             assistance_armed: tokio::sync::watch::channel(false).0,
             ownership_state,
             movement_gate: Default::default(),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
@@ -2563,7 +4374,7 @@ mod tests {
         let prior = *ownership_rx.borrow();
         let (committed, reply) = tokio::sync::oneshot::channel();
         actor
-            .handle(SessionMessage::BotOn {
+            .handle_fixture(SessionMessage::BotOn {
                 committed: Some(committed),
             })
             .await;
@@ -2609,6 +4420,7 @@ mod tests {
         let (committed, result) = tokio::sync::oneshot::channel();
         let initial_owner = crate::ownership::AccountOwnership::default().snapshot();
         let mut actor = ConfiguredSessionActor {
+            worker_lifecycle: test_worker_lifecycle(None),
             state: ConfiguredSessionState::new(AccountId(1), LaneId(1), None),
             rx,
             worker_tx: None,
@@ -2618,12 +4430,15 @@ mod tests {
             assistance_armed: tokio::sync::watch::channel(false).0,
             ownership_state: tokio::sync::watch::channel(initial_owner).0,
             movement_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: test_writer_sessions(),
+            admission_receipts: ReceiptAdmissionLedger::default(),
             world_generation: 1,
             movement_sequence: 0,
             last_worker_movement_sequence: None,
         };
         actor
-            .handle(SessionMessage::BotOn {
+            .handle_fixture(SessionMessage::BotOn {
                 committed: Some(committed),
             })
             .await;

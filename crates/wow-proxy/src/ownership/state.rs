@@ -60,6 +60,7 @@ pub struct OwnershipSnapshot {
     pub attended_control: AttendedControlState,
     pub generation: OwnershipGeneration,
     pub movement_epoch: MovementEpoch,
+    pub manual_input_revision: u64,
 }
 
 impl OwnershipSnapshot {
@@ -126,6 +127,7 @@ impl AccountOwnership {
                 attended_control: AttendedControlState::Unattended,
                 generation: OwnershipGeneration::ZERO,
                 movement_epoch: MovementEpoch(1),
+                manual_input_revision: 0,
             },
         }
     }

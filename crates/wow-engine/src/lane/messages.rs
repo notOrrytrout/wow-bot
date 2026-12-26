@@ -5,6 +5,9 @@ use wow_domain::{
 use wow_state::ProtocolObservation;
 pub enum LaneMessage {
     Observation(ProtocolObservation),
+    LootPhysicalState(wow_control_proto::LootPhysicalSnapshot),
+    LootQueueBinding(wow_control_proto::LootQueueBinding),
+    LootSemantic(wow_control_proto::LootSemanticEvent),
     Propose(ProposedAction),
     DebugAction(DebugGameplayRequest),
     DebugTransportResult {

@@ -20,6 +20,7 @@ const TRADE_COMPLETE: u32 = 8;
 const CLOSE_WINDOW: u32 = 12;
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENING_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSING_TIMEOUT: Duration = Duration::from_secs(3);
 const OFFERS_PER_SIDE: usize = 7;
 const SIDE_HEADER: usize = 21;
 const SLOT_LEN: usize = 73;
@@ -31,7 +32,8 @@ enum Phase {
     Pending(Instant),
     Opening(Instant),
     Open,
-    Closing,
+    Closing(Instant),
+    Quarantined,
     Unowned,
 }
 
@@ -51,8 +53,39 @@ struct Side {
     unsupported: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TradeScope {
+    pub player: EntityId,
+    pub world: u64,
+    pub owner: wow_domain::OwnershipGeneration,
+    pub epoch: wow_domain::MovementEpoch,
+}
+
+impl TradeScope {
+    pub(super) fn current(
+        owner: crate::ownership::OwnershipSnapshot,
+        world: u64,
+        player: Option<EntityId>,
+        ready: bool,
+    ) -> Option<Self> {
+        (ready
+            && owner.attended_control == crate::ownership::AttendedControlState::Unattended
+            && owner.permits(crate::ownership::ClientKind::Bot))
+        .then(|| {
+            Some(Self {
+                player: player?,
+                world,
+                owner: owner.generation,
+                epoch: owner.movement_epoch,
+            })
+        })
+        .flatten()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HeadlessTrade {
+    scope: Option<TradeScope>,
     phase: Phase,
     state: TradeState,
     partner_index: Option<u32>,
@@ -64,17 +97,40 @@ pub(super) struct HeadlessTrade {
 }
 
 impl HeadlessTrade {
+    /// Retire only local ownership. Never publish a server-close claim on a
+    /// world/owner fence, nor authorize an old generation in the new scope.
+    pub(super) fn sync_scope(&mut self, scope: Option<TradeScope>) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.reset(Phase::Idle);
+        }
+    }
+
+    pub(super) fn expire_closing(&mut self, now: Instant) -> bool {
+        if matches!(self.phase, Phase::Closing(deadline) if now >= deadline) {
+            self.phase = Phase::Quarantined;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self.phase {
-            Phase::Pending(deadline) | Phase::Opening(deadline) => Some(deadline),
+            Phase::Pending(deadline) | Phase::Opening(deadline) | Phase::Closing(deadline) => {
+                Some(deadline)
+            }
             _ => None,
         }
     }
 
     pub(super) fn decline_on_timeout(&self) -> Option<ClientFrame> {
-        self.deadline()
-            .filter(|deadline| Instant::now() >= *deadline)?;
-        Some(frame(CMSG_CANCEL_TRADE, Vec::new()))
+        if matches!(self.phase, Phase::Pending(deadline) | Phase::Opening(deadline) if Instant::now() >= deadline)
+        {
+            Some(frame(CMSG_CANCEL_TRADE, Vec::new()))
+        } else {
+            None
+        }
     }
 
     fn touch(&mut self) -> TradeState {
@@ -103,6 +159,10 @@ impl HeadlessTrade {
         body: &[u8],
         in_world_player: Option<EntityId>,
     ) -> Option<TradeState> {
+        let player = in_world_player?;
+        if self.scope.is_some_and(|scope| scope.player != player) {
+            return None;
+        }
         if opcode == SMSG_TRADE_STATUS_EXTENDED && self.phase == Phase::Open {
             return match decode_side(body) {
                 Some(side) => self.apply_side(side),
@@ -122,22 +182,31 @@ impl HeadlessTrade {
         }
         let (status, payload) = body.split_first_chunk::<4>()?;
         match (u32::from_le_bytes(*status), payload.len()) {
-            (BEGIN_TRADE, 8) if self.phase == Phase::Idle => {
-                let player = in_world_player?;
+            (BEGIN_TRADE, 8)
+                if matches!(
+                    self.phase,
+                    Phase::Idle | Phase::Closing(_) | Phase::Quarantined
+                ) =>
+            {
                 let partner = EntityId(u64::from_le_bytes(payload.try_into().ok()?));
                 if partner.0 as u32 == 0 || partner.0 >> 48 != 0 || partner == player {
                     return None;
                 }
-                self.phase = Phase::Pending(Instant::now() + PROPOSAL_TIMEOUT);
+                // Ordered server replacement is new proposal evidence, not
+                // evidence that the old gift or cancel completed.
+                self.reset(Phase::Pending(Instant::now() + PROPOSAL_TIMEOUT));
                 self.state.partner = Some(partner);
-                Some(self.touch())
+                Some(self.state.clone())
             }
             (OPEN_WINDOW, 4) if payload == [0; 4] => {
                 if matches!(self.phase, Phase::Opening(_)) {
                     self.phase = Phase::Open;
                     self.state.open = true;
                     Some(self.touch())
-                } else if !matches!(self.phase, Phase::Open | Phase::Closing) {
+                } else if !matches!(
+                    self.phase,
+                    Phase::Open | Phase::Closing(_) | Phase::Quarantined
+                ) {
                     // Never take over a window we didn't explicitly open.
                     Some(self.reset(Phase::Unowned))
                 } else {
@@ -263,7 +332,7 @@ impl HeadlessTrade {
     pub(super) fn sent(&mut self, response: Response) {
         match response {
             Response::Open => self.phase = Phase::Opening(Instant::now() + OPENING_TIMEOUT),
-            Response::Decline => self.phase = Phase::Closing,
+            Response::Decline => self.phase = Phase::Closing(Instant::now() + CLOSING_TIMEOUT),
             Response::Accept => self.accept_sent = true,
         }
     }
@@ -520,6 +589,144 @@ mod tests {
                 .is_none()
         );
         assert!(receive(&mut trade, BEGIN_TRADE, &9_u64.to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn closing_trade_accepts_ordered_replacement_without_claiming_old_completion() {
+        let mut trade = opened();
+        update(&mut trade, &side(1, 22, 14, 0, &[(0, 100, 1)]));
+        receive(&mut trade, TRADE_ACCEPT, &[]).unwrap();
+        let generation = trade.state.generation;
+        let (_, response) = trade
+            .prepare(&GameplayCommand::TradeRespond {
+                generation,
+                open: false,
+            })
+            .unwrap();
+        assert_eq!(response, Response::Decline);
+        trade.sent(response);
+        assert!(
+            trade
+                .prepare(&GameplayCommand::TradeRespond {
+                    generation,
+                    open: false
+                })
+                .is_none()
+        );
+        assert!(
+            trade
+                .prepare(&GameplayCommand::TradeAccept {
+                    generation,
+                    gift_only: true
+                })
+                .is_none()
+        );
+        assert!(
+            trade.decline_on_timeout().is_none(),
+            "no duplicate uncertain cancel"
+        );
+        assert!(
+            receive(&mut trade, BEGIN_TRADE, &7_u64.to_le_bytes()).is_none(),
+            "self invite is invalid"
+        );
+        assert!(
+            receive(&mut trade, BEGIN_TRADE, &[0; 8]).is_none(),
+            "invalid partner"
+        );
+        let deadline = trade.deadline().expect("bounded closing");
+        assert!(trade.expire_closing(deadline));
+        assert!(trade.deadline().is_none());
+        assert_eq!(trade.state.generation, generation);
+        assert!(trade.state.open, "timeout is not server close evidence");
+        assert!(!trade.expire_closing(deadline));
+        let replacement = receive(&mut trade, BEGIN_TRADE, &11_u64.to_le_bytes())
+            .expect("ordered valid new server proposal supersedes unresolved closing");
+        assert!(replacement.generation > generation);
+        assert_eq!(replacement.partner, Some(EntityId(11)));
+        assert!(!replacement.open);
+        assert!(!replacement.offer_authoritative);
+        assert!(!replacement.partner_accepted);
+        assert!(replacement.their_items.is_empty() && replacement.our_items.is_empty());
+        assert!(
+            trade
+                .prepare(&GameplayCommand::TradeRespond {
+                    generation,
+                    open: true
+                })
+                .is_none()
+        );
+        assert!(
+            trade
+                .prepare(&GameplayCommand::TradeRespond {
+                    generation: replacement.generation,
+                    open: true
+                })
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trade_packets_without_current_world_player_cannot_advance_owned_window() {
+        let mut trade = HeadlessTrade::default();
+        let pending = receive(&mut trade, BEGIN_TRADE, &9_u64.to_le_bytes()).unwrap();
+        let (_, response) = trade
+            .prepare(&GameplayCommand::TradeRespond {
+                generation: pending.generation,
+                open: true,
+            })
+            .unwrap();
+        trade.sent(response);
+        assert!(
+            trade
+                .observe(SMSG_TRADE_STATUS, &status(OPEN_WINDOW, &[0; 4]), None)
+                .is_none(),
+            "unscoped packet cannot open prior world trade"
+        );
+        assert!(!trade.state.open);
+        assert!(!trade.state.offer_authoritative);
+        assert_eq!(trade.state.generation, pending.generation);
+    }
+
+    #[test]
+    fn world_or_owner_fence_invalidates_local_trade_generation_without_cancel() {
+        let mut trade = HeadlessTrade::default();
+        let scope = TradeScope {
+            player: EntityId(7),
+            world: 1,
+            owner: wow_domain::OwnershipGeneration(2),
+            epoch: wow_domain::MovementEpoch(3),
+        };
+        trade.sync_scope(Some(scope));
+        let initial = receive(&mut trade, BEGIN_TRADE, &9_u64.to_le_bytes()).unwrap();
+        let stale = GameplayCommand::TradeRespond {
+            generation: initial.generation,
+            open: false,
+        };
+        assert!(trade.prepare(&stale).is_some());
+        trade.sync_scope(None);
+        assert!(trade.deadline().is_none());
+        assert!(trade.prepare(&stale).is_none());
+        trade.sync_scope(Some(TradeScope { world: 2, ..scope }));
+        assert!(trade.prepare(&stale).is_none());
+        let current = receive(&mut trade, BEGIN_TRADE, &11_u64.to_le_bytes()).unwrap();
+        assert!(current.generation > initial.generation);
+        assert!(trade.prepare(&stale).is_none());
+        // Untagged terminal is ordered server evidence only; it can retire
+        // current local proposal, never claim a gift or dispatch a cancel.
+        assert!(
+            receive(&mut trade, TRADE_CANCELED, &[])
+                .unwrap()
+                .partner
+                .is_none()
+        );
+        assert!(
+            trade
+                .prepare(&GameplayCommand::TradeRespond {
+                    generation: current.generation,
+                    open: true
+                })
+                .is_none()
+        );
     }
 
     #[test]

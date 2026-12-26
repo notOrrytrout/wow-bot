@@ -46,6 +46,7 @@ use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
 use wow_infra::memory::durable::{self, MemoryNamespace, MemoryStartup, WorkerMemoryConfig};
 use wow_proxy::{
     commands::bot::{self, TerminalBotInput},
+    configured_session::WorkerLifecycle,
     runtime::{ManagedLane, ProxyAccountConfig, ProxyRuntimeConfig, TerminalBotCommand},
 };
 
@@ -125,44 +126,58 @@ struct WorkerDisconnect {
 struct LaneIo {
     receipts: Arc<receipts::Receipts>,
     worker_to_proxy: mpsc::Sender<WorkerToProxy>,
-    worker_available: watch::Sender<bool>,
+    worker_lifecycle: watch::Sender<WorkerLifecycle>,
     proxy_to_worker: Mutex<Option<mpsc::Receiver<ProxyToWorker>>>,
     commands: Mutex<Option<mpsc::Receiver<SupervisorCommand>>>,
     command_tx: mpsc::Sender<SupervisorCommand>,
     connection: std::sync::Mutex<connection::Session>,
-    ready: AtomicBool,
     last_heartbeat: std::sync::Mutex<Option<std::time::Instant>>,
     generation: WorkerGeneration,
 }
 
 impl LaneIo {
     fn record_worker_event(&self, event: &WorkerEvent, lane: LaneId, now: std::time::Instant) {
+        let mut heartbeat = self.last_heartbeat.lock().unwrap();
+        let lifecycle = *self.worker_lifecycle.borrow();
+        if !lifecycle.live_for(Some(self.generation)) {
+            return;
+        }
         match event {
             WorkerEvent::Ready {
                 lane: id,
                 generation,
             } if *id == lane && *generation == self.generation => {
-                self.ready.store(true, Ordering::Release);
-                *self.last_heartbeat.lock().unwrap() = Some(now);
+                self.worker_lifecycle
+                    .send_replace(WorkerLifecycle::Ready(self.generation));
+                *heartbeat = Some(now);
             }
             WorkerEvent::Heartbeat {
                 lane: id,
                 generation,
-            } if *id == lane && *generation == self.generation => {
-                *self.last_heartbeat.lock().unwrap() = Some(now);
+            } if *id == lane
+                && *generation == self.generation
+                && lifecycle.ready_for(Some(self.generation)) =>
+            {
+                *heartbeat = Some(now);
             }
             _ => {}
         }
     }
 
     fn transport_ready(&self, now: std::time::Instant) -> bool {
-        self.ready.load(Ordering::Acquire)
-            && *self.worker_available.borrow()
-            && self
-                .last_heartbeat
-                .lock()
-                .unwrap()
+        let heartbeat = self.last_heartbeat.lock().unwrap();
+        self.worker_lifecycle
+            .borrow()
+            .ready_for(Some(self.generation))
+            && heartbeat
                 .is_some_and(|last| now.saturating_duration_since(last) <= Duration::from_secs(15))
+    }
+
+    fn retire(&self) {
+        let mut heartbeat = self.last_heartbeat.lock().unwrap();
+        self.worker_lifecycle
+            .send_replace(WorkerLifecycle::Retired(self.generation));
+        *heartbeat = None;
     }
 }
 
@@ -346,7 +361,11 @@ async fn main() -> Result<()> {
     let mut terminal_routes = HashMap::<String, Vec<TerminalRoute>>::new();
     for account in &config.accounts {
         let generation = WorkerGeneration(1);
-        let (worker_available, worker_available_rx) = watch::channel(account.enabled);
+        let (worker_lifecycle, worker_lifecycle_rx) = watch::channel(if account.enabled {
+            WorkerLifecycle::Starting(generation)
+        } else {
+            WorkerLifecycle::Unavailable
+        });
         let worker_channels = account.enabled.then(|| {
             let (w2p_tx, w2p_rx) = mpsc::channel(config.runtime.worker_queue);
             let (p2w_tx, p2w_rx) = mpsc::channel(config.runtime.worker_queue);
@@ -371,12 +390,11 @@ async fn main() -> Result<()> {
                     Arc::new(LaneIo {
                         receipts: receipts.clone(),
                         worker_to_proxy: w2p_tx,
-                        worker_available,
+                        worker_lifecycle,
                         proxy_to_worker: Mutex::new(Some(p2w_rx)),
                         commands: Mutex::new(Some(cmd_rx)),
                         command_tx: cmd_tx.clone(),
                         connection: Default::default(),
-                        ready: AtomicBool::new(false),
                         last_heartbeat: Default::default(),
                         generation,
                     }),
@@ -401,7 +419,7 @@ async fn main() -> Result<()> {
             },
             worker_rx,
             worker_tx,
-            worker_available: worker_available_rx,
+            worker_lifecycle: worker_lifecycle_rx,
             supervisor_tx,
             terminal_commands: terminal_rx,
         });
@@ -1566,9 +1584,7 @@ async fn retire_worker_lane(
     };
     let (_, mut child) = children.swap_remove(index);
     if let Some(route) = routes.get(&lane) {
-        route.worker_available.send_replace(false);
-        route.ready.store(false, Ordering::Release);
-        *route.last_heartbeat.lock().unwrap() = None;
+        route.retire();
         route.receipts.lost(lane, route.generation);
         // If the worker never attached, close the receiver halves held in
         // the route. A finished transport has already dropped its halves.
@@ -2095,9 +2111,8 @@ mod tests {
                 commands: Mutex::new(Some(commands)),
                 command_tx,
                 connection: Default::default(),
-                ready: AtomicBool::new(true),
                 last_heartbeat: std::sync::Mutex::new(Some(std::time::Instant::now())),
-                worker_available: watch::channel(true).0,
+                worker_lifecycle: watch::channel(WorkerLifecycle::Ready(WorkerGeneration(1))).0,
                 generation: WorkerGeneration(1),
             })
         }
@@ -2116,12 +2131,52 @@ mod tests {
 
         assert!(retire_worker_lane(a, &routes, &mut children, &mut failed).await);
         assert!(!retire_worker_lane(a, &routes, &mut children, &mut failed).await);
-        assert!(!*routes[&a].worker_available.borrow());
-        assert!(!routes[&a].ready.load(Ordering::Acquire));
+        assert_eq!(
+            *routes[&a].worker_lifecycle.borrow(),
+            WorkerLifecycle::Retired(WorkerGeneration(1))
+        );
+        assert!(
+            !routes[&a]
+                .worker_lifecycle
+                .borrow()
+                .ready_for(Some(WorkerGeneration(1)))
+        );
         assert!(!routes[&a].transport_ready(std::time::Instant::now()));
+        let late = std::time::Instant::now();
+        // The retired exact generation can still have messages in flight.
+        routes[&a].record_worker_event(
+            &WorkerEvent::Ready {
+                lane: a,
+                generation: WorkerGeneration(1),
+            },
+            a,
+            late,
+        );
+        routes[&a].record_worker_event(
+            &WorkerEvent::Heartbeat {
+                lane: a,
+                generation: WorkerGeneration(1),
+            },
+            a,
+            late,
+        );
+        assert!(
+            !routes[&a]
+                .worker_lifecycle
+                .borrow()
+                .ready_for(Some(WorkerGeneration(1))),
+            "retirement is terminal"
+        );
+        assert!(routes[&a].last_heartbeat.lock().unwrap().is_none());
+        assert!(!routes[&a].transport_ready(late));
         assert!(routes[&b].transport_ready(std::time::Instant::now()));
         assert!(routes[&a].command_tx.is_closed());
-        assert!(*routes[&b].worker_available.borrow());
+        assert!(
+            routes[&b]
+                .worker_lifecycle
+                .borrow()
+                .ready_for(Some(WorkerGeneration(1)))
+        );
         assert!(!routes[&b].command_tx.is_closed());
         assert_eq!(children[0].0, b);
         assert!(children[0].1.try_wait().unwrap().is_none());
@@ -2197,13 +2252,12 @@ mod tests {
             .unwrap();
         let route = Arc::new(LaneIo {
             receipts: Default::default(),
-            worker_available: watch::channel(true).0,
+            worker_lifecycle: watch::channel(WorkerLifecycle::Starting(generation)).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
             connection: Default::default(),
-            ready: AtomicBool::new(false),
             last_heartbeat: Default::default(),
             generation,
         });
@@ -2286,13 +2340,12 @@ mod tests {
         let (command_tx, commands) = mpsc::channel(1);
         let route = Arc::new(LaneIo {
             receipts: Default::default(),
-            worker_available: watch::channel(true).0,
+            worker_lifecycle: watch::channel(WorkerLifecycle::Starting(generation)).0,
             worker_to_proxy: worker_tx,
             proxy_to_worker: Mutex::new(Some(proxy_rx)),
             commands: Mutex::new(Some(commands)),
             command_tx,
             connection: Default::default(),
-            ready: AtomicBool::new(false),
             last_heartbeat: Default::default(),
             generation,
         });
@@ -2477,13 +2530,12 @@ mod portable_lifecycle_tests {
         let (command_tx, commands) = mpsc::channel(1);
         let route = LaneIo {
             receipts: Default::default(),
-            worker_available: watch::channel(true).0,
+            worker_lifecycle: watch::channel(WorkerLifecycle::Starting(generation)).0,
             worker_to_proxy,
             proxy_to_worker: Mutex::new(Some(proxy_to_worker)),
             commands: Mutex::new(Some(commands)),
             command_tx,
             connection: Default::default(),
-            ready: AtomicBool::new(false),
             last_heartbeat: Default::default(),
             generation,
         };
@@ -2504,7 +2556,7 @@ mod portable_lifecycle_tests {
         assert!(!route.transport_ready(later));
         route.record_worker_event(&WorkerEvent::Heartbeat { lane, generation }, lane, later);
         assert!(route.transport_ready(later));
-        route.worker_available.send_replace(false);
+        route.retire();
         assert!(!route.transport_ready(later));
     }
 }

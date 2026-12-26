@@ -69,38 +69,25 @@ use wow_world_messages::wrath::{
 
 /// Track loot responses only for targets that the bot explicitly activated for looting.
 /// Game-object use can open a loot window just like a corpse loot request.
+#[cfg(test)]
 fn bot_loot_target_for_command(command: &GameplayCommand) -> Option<EntityId> {
-    match command {
-        GameplayCommand::ProcessProfessionItem { selection, .. } => Some(selection.item_guid),
-        GameplayCommand::Loot(target)
-        | GameplayCommand::UseGameObject(target)
-        | GameplayCommand::UseFishingBobber(target)
-        | GameplayCommand::GatherResource { target, .. }
-        | GameplayCommand::SkinCorpse { target, .. } => Some(*target),
-        GameplayCommand::CastGameObject {
-            spell,
-            target,
-            report_use: true,
-        } if *spell == QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID => Some(*target),
-        _ => None,
-    }
+    wow_control_proto::physical_loot_request(command).map(|(target, _)| target)
 }
 
 fn processing_loot_type(command: &GameplayCommand) -> Option<u8> {
-    match command {
-        GameplayCommand::ProcessProfessionItem { operation, .. } => Some(operation.loot_type()),
+    match wow_control_proto::physical_loot_request(command)?.1 {
+        wow_control_proto::PhysicalLootKind::Processing { loot_type } => Some(loot_type),
         _ => None,
     }
 }
 
 fn expected_bot_loot(
     target: Option<EntityId>,
-    process: Option<u8>,
+    kind: wow_control_proto::PhysicalLootKind,
     guid: u64,
     loot_type: u8,
 ) -> bool {
-    target == Some(EntityId(guid))
-        && process.is_none_or(|expected| loot_type == 0 || expected == loot_type)
+    target == Some(EntityId(guid)) && (loot_type == 0 || kind.supports_open_type(loot_type))
 }
 
 fn expected_bot_release(target: Option<EntityId>, body: &[u8]) -> bool {
@@ -126,6 +113,7 @@ fn gameobject_report_use_for_command(command: &GameplayCommand) -> Option<(Entit
     }
 }
 
+#[cfg(test)]
 fn rejected_loot_target_without_response(
     target: Option<EntityId>,
     response_seen: bool,
@@ -133,20 +121,39 @@ fn rejected_loot_target_without_response(
     if response_seen { None } else { target }
 }
 
+const BOT_LOOT_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+const BOT_LOOT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct BotLootLease {
+    kind: wow_control_proto::PhysicalLootKind,
+    admission: Option<crate::configured_session::AdmissionIdentity>,
     direct_loot_action: Option<wow_domain::ActionId>,
+    potential_nonloot: bool,
+    quarantined: bool,
+    // The lease belongs to this actual socket. Semantic retirement never
+    // proves that the old physical request/window closed.
+    authority_retired: bool,
+    manual_ambiguous: bool,
+    // A matching nonzero response with unsupported kind or malformed shape
+    // may represent an occupied server window. No exact terminal lineage.
+    unclassified_response: bool,
     target: EntityId,
     processing_type: Option<u8>,
     owner: wow_domain::OwnershipGeneration,
     movement: wow_domain::MovementEpoch,
     world: u64,
+    request_written: bool,
     response_seen: bool,
     opened: bool,
     interrupted: bool,
     collection_interrupted: bool,
     release_sent: bool,
+    release_ambiguous: bool,
     deadline: Option<tokio::time::Instant>,
     collect: VecDeque<ClientFrame>,
+    pending_slots: Vec<u8>,
+    pending_money: bool,
+    item_collection_confirmed: bool,
 }
 
 impl BotLootLease {
@@ -154,7 +161,7 @@ impl BotLootLease {
         command: &GameplayCommand,
         dispatch: &crate::configured_session::GameplayDispatch,
     ) -> Option<Self> {
-        let target = bot_loot_target_for_command(command)?;
+        let (target, kind) = wow_control_proto::physical_loot_request(command)?;
         let (owner, movement, _, world) = dispatch.bot_stamp()?;
         let direct_loot_action = match (command, dispatch) {
             (
@@ -164,33 +171,256 @@ impl BotLootLease {
             _ => None,
         };
         Some(Self {
+            kind,
+            admission: dispatch.admission_identity(),
             direct_loot_action,
+            potential_nonloot: matches!(command, GameplayCommand::UseGameObject(_)),
+            quarantined: false,
+            authority_retired: false,
+            manual_ambiguous: false,
+            unclassified_response: false,
             target,
             processing_type: processing_loot_type(command),
             owner,
             movement,
             world,
+            request_written: false,
             response_seen: false,
             opened: false,
             interrupted: false,
             collection_interrupted: false,
             release_sent: false,
+            release_ambiguous: false,
             deadline: None,
             collect: VecDeque::new(),
+            pending_slots: Vec::new(),
+            pending_money: false,
+            item_collection_confirmed: false,
         })
     }
 
+    fn semantic_key(&self) -> Option<wow_control_proto::LootAdmissionKey> {
+        self.admission
+            .map(|identity| identity.loot_key(self.target, self.kind))
+    }
+
+    fn semantic_initial_eligible(&self) -> bool {
+        self.request_written
+            && !self.response_seen
+            && !self.opened
+            && !self.interrupted
+            && !self.quarantined
+            && !self.authority_retired
+            && !self.manual_ambiguous
+    }
+
+    fn physical_snapshot(&self) -> Option<wow_control_proto::PhysicalLootLease> {
+        self.request_written
+            .then_some(wow_control_proto::PhysicalLootLease {
+                target: self.target,
+                kind: self.kind,
+                action: self.admission.map(|key| key.action),
+                sequence: self.admission.map(|key| key.sequence),
+                action_worker: self.admission.map(|key| key.scope.worker),
+                owner: self.owner,
+                epoch: self.movement,
+                world: self.world,
+                response_seen: self.response_seen,
+                opened: self.opened,
+                release_written: self.release_sent,
+                release_ambiguous: self.release_ambiguous,
+                quarantined: self.quarantined,
+                authority_retired: self.authority_retired,
+                manual_ambiguous: self.manual_ambiguous,
+            })
+    }
+
+    fn request_written(&mut self, now: tokio::time::Instant) {
+        if !self.request_written {
+            self.request_written = true;
+            self.deadline = Some(now + BOT_LOOT_OPEN_TIMEOUT);
+        }
+    }
+
+    fn release_written(&mut self, now: tokio::time::Instant) {
+        self.release_sent = true;
+        // A previously written slot/money request without terminal evidence
+        // may still produce an untagged release indication. Preserve this
+        // uncertainty even if later collection observations arrive.
+        self.release_ambiguous |= !self.pending_slots.is_empty() || self.pending_money;
+        self.deadline = Some(now + BOT_LOOT_RELEASE_TIMEOUT);
+    }
+
+    fn collection_written(&mut self, frame: &ClientFrame) {
+        match (frame.opcode, frame.body.as_slice()) {
+            (0x015E, []) => self.pending_money = true,
+            (0x0108, [slot]) => self.pending_slots.push(*slot),
+            _ => {}
+        }
+    }
+
+    fn collection_observed(&mut self, opcode: u32, body: &[u8]) {
+        match (opcode, body) {
+            (0x0162, [slot]) => {
+                if let Some(index) = self
+                    .pending_slots
+                    .iter()
+                    .position(|pending| pending == slot)
+                {
+                    self.pending_slots.swap_remove(index);
+                    self.item_collection_confirmed = true;
+                }
+            }
+            (0x0163, []) => self.pending_money = false,
+            _ => {}
+        }
+    }
+
+    fn collection_complete(&self) -> bool {
+        self.collect.is_empty()
+            && self.pending_slots.is_empty()
+            && !self.pending_money
+            && !self.collection_interrupted
+    }
+
+    fn expire_reconciliation(&mut self, now: tokio::time::Instant) {
+        if self.deadline.is_some_and(|deadline| now >= deadline)
+            && (!self.response_seen || self.release_sent)
+        {
+            self.quarantined = true;
+            self.interrupted = true;
+            self.collection_interrupted = true;
+            self.collect.clear();
+            self.deadline = None;
+        }
+    }
+
+    fn release_indication_is_terminal(&mut self, now: tokio::time::Instant) -> bool {
+        self.expire_reconciliation(now);
+        if self.opened && self.release_sent && self.release_ambiguous {
+            // Same GUID does not identify the earlier request versus cleanup.
+            // Keep the physical fence; never emit confirmed closure or another
+            // cleanup write on this ambiguous observation.
+            self.quarantined = true;
+            self.interrupted = true;
+            self.collection_interrupted = true;
+            return false;
+        }
+        if !self.opened
+            || self.release_sent
+            || (self.processing_type.is_some()
+                && self.item_collection_confirmed
+                && self.collection_complete())
+        {
+            return true;
+        }
+        // A release indication may report a failed slot request without closing
+        // the actual server window. Stop collection and send exact cleanup.
+        self.collection_interrupted = true;
+        self.interrupt(now);
+        false
+    }
+
+    fn blocks_taxi(&self) -> bool {
+        self.manual_ambiguous
+            || !(self.potential_nonloot && self.quarantined && !self.response_seen)
+    }
+
+    // Irreversible semantic retirement. Retain socket-local physical evidence
+    // and the original bounded unanswered/release clock, without sending any
+    // further collection or cleanup under an obsolete authority.
+    fn retire_authority(&mut self, now: tokio::time::Instant) -> bool {
+        self.expire_reconciliation(now);
+        if self.authority_retired {
+            return false;
+        }
+        self.authority_retired = true;
+        self.interrupted = true;
+        self.collection_interrupted = true;
+        self.collect.clear();
+        if self.opened && !self.release_sent {
+            self.deadline = None;
+        }
+        self.opened
+    }
+
+    fn matching_supported_response(&mut self, body: &[u8]) -> Option<LootResponse> {
+        let response = parse_loot_response(body);
+        if response.as_ref().is_some_and(|response| {
+            expected_bot_loot(
+                Some(self.target),
+                self.kind,
+                response.guid,
+                response.loot_type,
+            )
+        }) {
+            return response;
+        }
+        if body.get(..8) == Some(self.target.0.to_le_bytes().as_slice())
+            && body.get(8).is_some_and(|kind| *kind != 0)
+        {
+            self.unclassified_response = true;
+            self.response_seen = true;
+            // Only a fully parsed stock-shaped nonzero response can establish
+            // an actual open observation; a malformed header means uncertainty.
+            self.opened |= response.is_some_and(|response| response.loot_type != 0);
+            self.quarantined = true;
+            self.interrupted = true;
+            self.collection_interrupted = true;
+            self.collect.clear();
+            self.deadline = None;
+        }
+        None
+    }
+
+    fn observe_retired(&mut self, opcode: u32, body: &[u8], now: tokio::time::Instant) -> bool {
+        self.expire_reconciliation(now);
+        if self.unclassified_response {
+            return false;
+        }
+        match opcode {
+            0x0160 => {
+                let Some(response) = self.matching_supported_response(body) else {
+                    return false;
+                };
+                if response.loot_type != 0 {
+                    self.opened = true;
+                    self.response_seen = true;
+                    self.deadline = None;
+                    return false;
+                }
+                // Only an unambiguous initial negative can settle a retired
+                // unanswered request. Do not interpret later errors as closure.
+                !self.manual_ambiguous && !self.opened && !self.response_seen
+            }
+            0x0161 if expected_bot_release(Some(self.target), body) => {
+                // A manual write may have opened the same GUID, or introduced
+                // untagged collection/release evidence. Do not guess lineage.
+                !self.manual_ambiguous
+                    && (!self.opened || (self.release_sent && !self.release_ambiguous))
+            }
+            _ => false,
+        }
+    }
+
     fn is_current(&self, owner: crate::ownership::OwnershipSnapshot, world: u64) -> bool {
-        owner.permits(crate::ownership::ClientKind::Bot)
+        !self.authority_retired
+            && owner.permits(crate::ownership::ClientKind::Bot)
             && self.owner == owner.generation
             && self.movement == owner.movement_epoch
             && self.world == world
     }
 
     fn open(&mut self, response: &LootResponse, now: tokio::time::Instant) {
+        self.expire_reconciliation(now);
         self.response_seen = true;
         self.opened = response.loot_type != 0;
-        if !self.opened || self.interrupted {
+        if !self.opened {
+            self.deadline = None;
+            return;
+        }
+        self.collection_interrupted |= response.unavailable_slots;
+        if self.interrupted {
             self.deadline = Some(now);
             return;
         }
@@ -210,13 +440,14 @@ impl BotLootLease {
     }
 
     fn interrupt(&mut self, now: tokio::time::Instant) {
+        self.expire_reconciliation(now);
         if self.interrupted {
             return;
         }
         self.interrupted = true;
-        self.collection_interrupted = !self.response_seen || !self.collect.is_empty();
+        self.collection_interrupted |= !self.response_seen || !self.collection_complete();
         self.collect.clear();
-        if self.response_seen && !self.release_sent {
+        if self.opened && !self.release_sent {
             self.deadline = Some(now);
         }
     }
@@ -225,21 +456,36 @@ impl BotLootLease {
         self.opened && !self.interrupted
     }
 
-    fn failed_open_observation(&self) -> Option<ProtocolObservation> {
-        let target = rejected_loot_target_without_response(Some(self.target), self.response_seen)?;
-        if let Some(action) = self.direct_loot_action.filter(|_| !self.interrupted) {
-            Some(ProtocolObservation::LootReleasedWithoutWindow { target, action })
-        } else {
-            Some(ProtocolObservation::LootRejected {
-                target,
-                loot_type: 0,
-                error: None,
-            })
+    #[cfg(test)]
+    fn initial_failure_action(&self) -> Option<wow_domain::ActionId> {
+        rejected_loot_target_without_response(Some(self.target), self.response_seen)?;
+        if !self.request_written
+            || self.opened
+            || self.quarantined
+            || self.interrupted
+            || self.authority_retired
+            || self.manual_ambiguous
+        {
+            return None;
         }
+        self.direct_loot_action
     }
 
-    fn close_observation(&self) -> ProtocolObservation {
-        if self.collection_interrupted {
+    #[cfg(test)]
+    fn failed_open_observation(&self) -> Option<ProtocolObservation> {
+        self.initial_failure_action()
+            .map(|action| ProtocolObservation::LootReleasedWithoutWindow {
+                target: self.target,
+                action,
+            })
+    }
+
+    #[cfg(test)]
+    fn close_observation(&self) -> Option<ProtocolObservation> {
+        if !self.opened {
+            return None;
+        }
+        Some(if !self.collection_complete() {
             ProtocolObservation::LootInterrupted {
                 target: self.target,
                 server_confirmed: true,
@@ -248,11 +494,17 @@ impl BotLootLease {
             ProtocolObservation::LootClosed {
                 ownership: wow_state::observation::LootOwnership::Bot,
             }
-        }
+        })
     }
 
     fn take_due(&mut self, now: tokio::time::Instant) -> Option<ClientFrame> {
-        if self.deadline.is_none_or(|deadline| now < deadline) {
+        self.expire_reconciliation(now);
+        if self.authority_retired
+            || self.unclassified_response
+            || self.deadline.is_none_or(|deadline| now < deadline)
+            || !self.opened
+            || self.release_sent
+        {
             return None;
         }
         if let Some(frame) = self.collect.pop_front() {
@@ -262,7 +514,7 @@ impl BotLootLease {
             return Some(frame);
         }
         self.deadline = None;
-        self.release_sent = true;
+        self.collection_interrupted |= !self.collection_complete();
         Some(ClientFrame {
             opcode: 0x015F,
             body: self.target.0.to_le_bytes().to_vec(),
@@ -297,17 +549,130 @@ fn interrupt_bot_loot(
     lease.take_due(now)
 }
 
+// Both relays share physical admission. The physical lease is socket-local,
+// so changing semantic owner/world cannot permit a replacement or taxi.
+fn bot_loot_blocks_admission(
+    current: Option<&BotLootLease>,
+    loot_capable: bool,
+    taxi: bool,
+) -> bool {
+    current.is_some_and(|lease| loot_capable || (taxi && lease.blocks_taxi()))
+}
+
+// Stock targeted spell forms emitted by the existing skinning, gathering,
+// quest-object, profession processing and fishing encoders. This detects
+// potential competing loot intent, not successful cast or a server window.
+// Unsupported flag/target extensions are not guessed.
+fn known_manual_loot_cast(body: &[u8]) -> bool {
+    use wow_domain::binary::u32_le_at;
+    use wow_domain::gathering::{SKINNING_SPELLS, is_processing_spell, is_resource_spell};
+    let Some(spell) = u32_le_at(body, 1) else {
+        return false;
+    };
+    if body.get(5) != Some(&0) {
+        return false;
+    }
+    let expected_mask =
+        if SKINNING_SPELLS.contains(&spell) || spell == wow_domain::fishing::SPELL_ID {
+            0x0000_0002
+        } else if is_resource_spell(spell) || spell == QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID {
+            0x0000_0800
+        } else if is_processing_spell(spell) {
+            0x0000_0010
+        } else {
+            return false;
+        };
+    if u32_le_at(body, 6) != Some(expected_mask) {
+        return false;
+    }
+    let mut cursor = 10;
+    packet::read_packed_guid(body, &mut cursor).is_some_and(|guid| guid != 0)
+        && cursor == body.len()
+}
+
+fn manual_loot_mutation(frame: &ClientFrame) -> bool {
+    matches!(
+        frame.opcode,
+        0x015D | 0x015F | 0x00B1 | 0x012F | 0x00AB | 0x0481 | 0x015E | 0x0108
+    ) || (frame.opcode == 0x012E && known_manual_loot_cast(&frame.body))
+}
+
+fn record_manual_loot_write(current: &mut Option<BotLootLease>, frame: &ClientFrame) {
+    if let Some(lease) = current.as_mut().filter(|_| manual_loot_mutation(frame)) {
+        lease.retire_authority(tokio::time::Instant::now());
+        lease.manual_ambiguous = true;
+    }
+}
+
+fn emit_loot_semantic(session: &SessionSender, event: wow_control_proto::LootSemanticEvent) {
+    if session
+        .writer
+        .is_none_or(|writer| writer.0 != event.key.writer)
+    {
+        return;
+    }
+    if session
+        .try_send(SessionMessage::LootSemantic(event))
+        .is_err()
+    {
+        tracing::warn!(action=?event.key.action, writer=event.key.writer, phase=?event.phase,
+            "exact loot semantic event unavailable; worker must retain uncertainty");
+    }
+}
+
+fn emit_lease_semantic(
+    account: &AccountRuntime,
+    lease: &BotLootLease,
+    phase: wow_control_proto::LootSemanticPhase,
+) {
+    if let Some(key) = lease.semantic_key() {
+        emit_loot_semantic(
+            &account.session_tx,
+            wow_control_proto::LootSemanticEvent { key, phase },
+        );
+    }
+}
+
+fn install_written_bot_loot(
+    account: &AccountRuntime,
+    current: &mut Option<BotLootLease>,
+    mut lease: BotLootLease,
+    writer: crate::configured_session::WriterSessionId,
+) {
+    lease.request_written(tokio::time::Instant::now());
+    account
+        .writer_sessions
+        .update_physical_loot(writer, lease.physical_snapshot());
+    if let Some(physical_revision) = account.writer_sessions.physical_revision(writer) {
+        emit_lease_semantic(
+            account,
+            &lease,
+            wow_control_proto::LootSemanticPhase::PrimaryWritten { physical_revision },
+        );
+    }
+    *current = Some(lease);
+}
+
+fn retire_bot_loot_authority(account: &AccountRuntime, lease: &mut BotLootLease) {
+    let already_retired = lease.authority_retired;
+    lease.retire_authority(tokio::time::Instant::now());
+    if let Some(writer) = account.session_tx.writer {
+        account
+            .writer_sessions
+            .update_physical_loot(writer, lease.physical_snapshot());
+    }
+    if !already_retired && lease.request_written {
+        emit_lease_semantic(
+            account,
+            lease,
+            wow_control_proto::LootSemanticPhase::AuthorityRevoked,
+        );
+    }
+}
+
 async fn abandon_bot_loot(account: &AccountRuntime, current: &mut Option<BotLootLease>) {
-    if let Some(lease) = current.take().filter(|lease| lease.opened) {
-        let _ = account
-            .session_tx
-            .send(SessionMessage::Observation(
-                ProtocolObservation::LootInterrupted {
-                    target: lease.target,
-                    server_confirmed: false,
-                },
-            ))
-            .await;
+    if let Some(lease) = current.as_mut() {
+        retire_bot_loot_authority(account, lease);
     }
 }
 
@@ -351,67 +716,150 @@ async fn observe_bot_loot(
     opcode: u32,
     body: &[u8],
 ) -> bool {
-    let Some(lease) = current.as_mut() else {
+    let Some(lease) = current.as_mut().filter(|lease| lease.request_written) else {
         return false;
     };
     if !lease.is_current(*account.ownership_state.borrow(), world) {
-        abandon_bot_loot(account, current).await;
+        // No stale semantic observation, automation, or human packet
+        // suppression. Only independently correlated physical evidence can
+        // retire the socket-local barrier.
+        retire_bot_loot_authority(account, lease);
+        if lease.observe_retired(opcode, body, tokio::time::Instant::now()) {
+            *current = None;
+        }
+        if let Some(writer) = account.session_tx.writer {
+            account.writer_sessions.update_physical_loot(
+                writer,
+                current.as_ref().and_then(BotLootLease::physical_snapshot),
+            );
+        }
         return false;
     }
-    let observe = |observation| {
-        account
-            .session_tx
-            .send(SessionMessage::Observation(observation))
-    };
+    let now = tokio::time::Instant::now();
+    lease.expire_reconciliation(now);
+    if lease.unclassified_response {
+        return false;
+    }
     match opcode {
         0x0160 => {
-            let Some(response) = parse_loot_response(body) else {
+            let Some(response) = lease.matching_supported_response(body) else {
+                if lease.unclassified_response
+                    && let Some(writer) = account.session_tx.writer
+                {
+                    account
+                        .writer_sessions
+                        .update_physical_loot(writer, lease.physical_snapshot());
+                }
                 return false;
             };
-            if !expected_bot_loot(
-                Some(lease.target),
-                lease.processing_type,
-                response.guid,
-                response.loot_type,
-            ) {
-                return false;
-            }
             if !lease.response_seen {
-                lease.open(&response, tokio::time::Instant::now());
-                let observation = if response.loot_type == 0 {
-                    ProtocolObservation::LootRejected {
-                        target: lease.target,
-                        loot_type: 0,
-                        error: response.error,
+                if response.loot_type == 0 {
+                    // Exact physical settlement and actual error. Only an
+                    // eligible modern key may carry a semantic rejection.
+                    tracing::info!(
+                        account=%account.config.account_name,
+                        writer=?account.session_tx.writer,
+                        world=lease.world, owner=?lease.owner, epoch=?lease.movement,
+                        target=?lease.target, action=?lease.direct_loot_action,
+                        error=?response.error, interrupted=lease.interrupted,
+                        quarantined=lease.quarantined,
+                        "initial loot type-zero rejection settled local physical request only"
+                    );
+                    // Exact initial negative: a physical request is settled,
+                    // not an opened or completed worker inventory window.
+                    let semantic_key = lease
+                        .semantic_key()
+                        .filter(|_| lease.semantic_initial_eligible());
+                    *current = None;
+                    if let Some(writer) = account.session_tx.writer {
+                        account.writer_sessions.update_physical_loot(writer, None);
+                        if let Some((key, physical_revision)) =
+                            semantic_key.zip(account.writer_sessions.physical_revision(writer))
+                        {
+                            emit_loot_semantic(
+                                &account.session_tx,
+                                wow_control_proto::LootSemanticEvent {
+                                    key,
+                                    phase: wow_control_proto::LootSemanticPhase::InitialRejected {
+                                        physical_revision,
+                                        form: wow_control_proto::LootInitialRejection::TypeZero {
+                                            error: response.error,
+                                        },
+                                    },
+                                },
+                            );
+                        }
                     }
-                } else {
-                    ProtocolObservation::LootOpened {
-                        target: lease.target,
-                        ownership: wow_state::observation::LootOwnership::Bot,
-                    }
-                };
-                let _ = observe(observation).await;
+                    return true;
+                }
+                lease.open(&response, now);
+                if let Some(writer) = account.session_tx.writer {
+                    account
+                        .writer_sessions
+                        .update_physical_loot(writer, lease.physical_snapshot());
+                }
+                if !lease.interrupted
+                    && let Some(physical_revision) = account
+                        .session_tx
+                        .writer
+                        .and_then(|writer| account.writer_sessions.physical_revision(writer))
+                {
+                    emit_lease_semantic(
+                        account,
+                        lease,
+                        wow_control_proto::LootSemanticPhase::OpenObserved {
+                            physical_revision,
+                            loot_type: response.loot_type,
+                        },
+                    );
+                }
+            } else if response.loot_type == 0 && lease.opened {
+                lease.collection_interrupted = true;
+                lease.interrupt(now);
             }
             true
         }
         0x0161 if expected_bot_release(Some(lease.target), body) => {
-            let mut no_window = false;
-            if let Some(observation) = lease.failed_open_observation() {
-                no_window = matches!(
-                    observation,
-                    ProtocolObservation::LootReleasedWithoutWindow { .. }
-                );
-                let _ = observe(observation).await;
+            if !lease.release_indication_is_terminal(now) {
+                return true;
             }
-            // No window opened: an unscoped close is not needed and must not
-            // accidentally close a newer worker-side window.
-            if !no_window {
-                let _ = observe(lease.close_observation()).await;
-            }
+            // Initial release-form rejection and actual opened-window
+            // cleanup are disjoint. A physical-only initial terminal never
+            // fabricates a semantic interruption/close.
+            let semantic_key = lease
+                .semantic_key()
+                .filter(|_| lease.opened || lease.semantic_initial_eligible());
+            let opened = lease.opened;
+            let collection_complete = lease.collection_complete();
             *current = None;
+            if let Some(writer) = account.session_tx.writer {
+                account.writer_sessions.update_physical_loot(writer, None);
+                if let Some((key, physical_revision)) =
+                    semantic_key.zip(account.writer_sessions.physical_revision(writer))
+                {
+                    let phase = if opened {
+                        wow_control_proto::LootSemanticPhase::Closed {
+                            physical_revision,
+                            collection_complete,
+                        }
+                    } else {
+                        wow_control_proto::LootSemanticPhase::InitialRejected {
+                            physical_revision,
+                            form: wow_control_proto::LootInitialRejection::ReleaseForm,
+                        }
+                    };
+                    emit_loot_semantic(
+                        &account.session_tx,
+                        wow_control_proto::LootSemanticEvent { key, phase },
+                    );
+                }
+            }
             true
         }
-        0x0162 | 0x0163 => lease.opened,
+        0x0162 | 0x0163 if lease.opened => {
+            lease.collection_observed(opcode, body);
+            true
+        }
         _ => false,
     }
 }
@@ -431,6 +879,105 @@ async fn write_bot_loot_frame<W: tokio::io::AsyncWrite + Unpin>(
     write_client_frame(writer, encoder, frame).await
 }
 
+// Shared primary write boundary after an optional awaited loot cleanup.
+// Claim the immutable identity after the actual relay's current writer and
+// unique sequence checks. Receipt availability never gates gameplay.
+fn begin_admission_delivery(
+    account: &AccountRuntime,
+    dispatch: &crate::configured_session::GameplayDispatch,
+    writer_session: crate::configured_session::WriterSessionId,
+) -> Option<crate::configured_session::admission_receipts::AdmissionDelivery> {
+    let identity = dispatch.admission_identity()?;
+    let crate::configured_session::GameplayDispatch::BotAction {
+        writer,
+        action_id: Some(action),
+        generation,
+        movement_epoch,
+        sequence,
+        world_generation,
+        ..
+    } = dispatch
+    else {
+        return None;
+    };
+    let scope = identity.scope;
+    if scope.account != account.config.account
+        || scope.lane != account.config.lane
+        || Some(scope.worker) != account.config.worker
+        || scope.writer != writer_session
+        || *writer != writer_session
+        || scope.world != *world_generation
+        || scope.owner != *generation
+        || scope.epoch != *movement_epoch
+        || identity.action != *action
+        || identity.sequence != *sequence
+    {
+        return None;
+    }
+    let delivery = crate::configured_session::admission_receipts::AdmissionDelivery::new(
+        account.admission_receipts.clone(),
+        identity,
+        account.admission_diagnostics.clone(),
+    );
+    Some(
+        if let Some((target, kind)) = wow_control_proto::physical_loot_request(dispatch.command()) {
+            let key = identity.loot_key(target, kind);
+            let session = account.session_tx.clone();
+            delivery.with_loot_terminal_sink(move |phase| {
+                emit_loot_semantic(
+                    &session,
+                    wow_control_proto::LootSemanticEvent { key, phase },
+                )
+            })
+        } else {
+            delivery
+        },
+    )
+}
+
+// Shared primary write boundary after any independent optional cleanup.
+// Current scope is revalidated before the writer future can be polled.
+async fn write_primary_after_cleanup(
+    current: impl FnOnce() -> bool,
+    write: impl std::future::Future<Output = Result<()>>,
+    mut delivery: Option<&mut crate::configured_session::admission_receipts::AdmissionDelivery>,
+    auxiliary_required: bool,
+) -> Result<bool> {
+    if !current() {
+        return Ok(false);
+    }
+    if let Some(delivery) = delivery.as_mut() {
+        delivery.primary_started();
+    }
+    let result = write.await;
+    if let Some(delivery) = delivery.as_mut() {
+        delivery.primary_result(result.is_ok(), auxiliary_required);
+    }
+    result?;
+    Ok(true)
+}
+
+// Revalidate before the required auxiliary write. A skipped auxiliary
+// cannot undo the primary write or establish a complete transport receipt.
+async fn write_required_auxiliary(
+    current: impl FnOnce() -> bool,
+    write: impl std::future::Future<Output = Result<()>>,
+    mut delivery: Option<&mut crate::configured_session::admission_receipts::AdmissionDelivery>,
+) -> Result<bool> {
+    if !current() {
+        if let Some(delivery) = delivery.as_mut() {
+            delivery.auxiliary_result(false);
+        }
+        return Ok(false);
+    }
+    let result = write.await;
+    if let Some(delivery) = delivery.as_mut() {
+        delivery.auxiliary_result(result.is_ok());
+    }
+    result?;
+    Ok(true)
+}
+
 macro_rules! write_due_bot_loot {
     ($lease:expr, $account:expr, $shared:expr, $world:expr, $writer:expr, $encoder:expr) => {{
         if let Some(lease) = $lease.as_mut() {
@@ -441,7 +988,15 @@ macro_rules! write_due_bot_loot {
                 Ok(())
             } else if let Some(frame) = lease.take_due(tokio::time::Instant::now()) {
                 let name = &$account.config.account_name;
-                write_bot_loot_frame(&$shared, name, $writer, $encoder, &frame).await
+                let result = write_bot_loot_frame(&$shared, name, $writer, $encoder, &frame).await;
+                if result.is_ok() {
+                    if frame.opcode == 0x015F {
+                        lease.release_written(tokio::time::Instant::now());
+                    } else {
+                        lease.collection_written(&frame);
+                    }
+                }
+                result
             } else {
                 Ok(())
             }
@@ -740,7 +1295,7 @@ pub struct ManagedLane {
     pub worker_tx: Option<mpsc::Sender<ProxyToWorker>>,
     pub supervisor_tx: mpsc::Sender<SupervisorCommand>,
     pub terminal_commands: mpsc::Receiver<TerminalBotCommand>,
-    pub worker_available: watch::Receiver<bool>,
+    pub worker_lifecycle: watch::Receiver<crate::configured_session::WorkerLifecycle>,
 }
 
 pub struct TerminalBotCommand {
@@ -847,6 +1402,24 @@ fn is_movement_observation(observation: &ProtocolObservation) -> bool {
     )
 }
 
+async fn register_upstream_writer(
+    account: &mut AccountRuntime,
+    writer: crate::configured_session::WriterSessionId,
+) -> Option<(wow_domain::MovementEpoch, u64)> {
+    let (committed, receiver) = oneshot::channel();
+    if account
+        .session_tx
+        .send(SessionMessage::RegisterWriter { writer, committed })
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let fence = receiver.await.ok()?;
+    account.session_tx.writer = Some(writer);
+    Some(fence)
+}
+
 async fn fence_actor_movement(
     account: &AccountRuntime,
     hold_for_server: bool,
@@ -916,22 +1489,43 @@ impl Drop for AbortOnDrop {
 struct SessionSender {
     inner: mpsc::Sender<SessionMessage>,
     attended: Option<u64>,
+    writer: Option<crate::configured_session::WriterSessionId>,
 }
 
 impl SessionSender {
-    async fn send(
-        &self,
-        event: SessionMessage,
-    ) -> Result<(), mpsc::error::SendError<SessionMessage>> {
-        let message = if let Some(connection) = self.attended {
+    fn scoped_message(&self, event: SessionMessage) -> SessionMessage {
+        let event = if let Some(writer) = self.writer {
+            SessionMessage::Writer {
+                writer,
+                event: Box::new(event),
+            }
+        } else {
+            event
+        };
+        if let Some(connection) = self.attended {
             SessionMessage::Attended {
                 connection,
                 event: Box::new(event),
             }
         } else {
             event
-        };
-        self.inner.send(message).await
+        }
+    }
+
+    async fn send(
+        &self,
+        event: SessionMessage,
+    ) -> Result<(), mpsc::error::SendError<SessionMessage>> {
+        self.inner.send(self.scoped_message(event)).await
+    }
+
+    fn try_send(
+        &self,
+        event: SessionMessage,
+    ) -> Result<(), Box<mpsc::error::TrySendError<SessionMessage>>> {
+        self.inner
+            .try_send(self.scoped_message(event))
+            .map_err(Box::new)
     }
 }
 
@@ -943,11 +1537,16 @@ struct AccountRuntime {
     supervisor_tx: mpsc::Sender<SupervisorCommand>,
     mission_counter: Arc<AtomicU64>,
     headless_enabled: watch::Sender<bool>,
+    worker_lifecycle: watch::Receiver<crate::configured_session::WorkerLifecycle>,
     headless_active: Arc<std::sync::atomic::AtomicBool>,
     assistance_armed: watch::Sender<bool>,
     ownership_state: watch::Sender<crate::ownership::OwnershipSnapshot>,
     visual_fence: broadcast::Sender<()>,
     movement_gate: Arc<tokio::sync::Mutex<()>>,
+    manual_input_revision: crate::configured_session::ManualInputRevision,
+    writer_sessions: crate::configured_session::WriterSessions,
+    admission_receipts: crate::configured_session::admission_receipts::ReceiptAdmissionLedger,
+    admission_diagnostics: DiagnosticLogger,
     player_worlds: Arc<Mutex<PlayerWorlds>>,
     #[cfg(debug_assertions)]
     debug_say_tx: broadcast::Sender<DebugSayRequest>,
@@ -1515,9 +2114,14 @@ pub async fn run_with_readiness(
             ConfiguredSessionState::new(lane.config.account, lane.config.lane, lane.config.worker);
         let (ownership_state, _) = watch::channel(state.ownership.snapshot());
         let movement_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let manual_input_revision = crate::configured_session::ManualInputRevision::default();
+        let writer_sessions = crate::configured_session::WriterSessions::default();
+        let admission_receipts =
+            crate::configured_session::admission_receipts::ReceiptAdmissionLedger::default();
         let supervisor_for_runtime = lane.supervisor_tx.clone();
         session_actors.push(tokio::spawn(
             ConfiguredSessionActor {
+                worker_lifecycle: lane.worker_lifecycle.clone(),
                 state,
                 rx: session_rx,
                 worker_tx: lane.worker_tx.clone(),
@@ -1527,6 +2131,9 @@ pub async fn run_with_readiness(
                 assistance_armed: assistance_armed.clone(),
                 ownership_state: ownership_state.clone(),
                 movement_gate: movement_gate.clone(),
+                manual_input_revision: manual_input_revision.clone(),
+                writer_sessions: writer_sessions.clone(),
+                admission_receipts: admission_receipts.clone(),
                 world_generation: 1,
                 movement_sequence: 0,
                 last_worker_movement_sequence: None,
@@ -1535,12 +2142,13 @@ pub async fn run_with_readiness(
         ));
         if let Some(mut worker_rx) = lane.worker_rx {
             let session = session_tx.clone();
-            let mut available = lane.worker_available;
+            let mut lifecycle = lane.worker_lifecycle.clone();
+            let expected = lane.config.worker;
             tokio::spawn(async move {
                 loop {
                     let message = tokio::select! {
                         biased;
-                        _ = available.wait_for(|running| !*running) => break,
+                        _ = lifecycle.wait_for(|status| !status.live_for(expected)) => break,
                         message = worker_rx.recv() => match message {
                             Some(message) => message,
                             None => break,
@@ -1567,16 +2175,22 @@ pub async fn run_with_readiness(
                 session_tx: SessionSender {
                     inner: session_tx,
                     attended: None,
+                    writer: None,
                 },
                 command_bus,
                 supervisor_tx: supervisor_for_runtime,
                 mission_counter: Arc::new(AtomicU64::new(1)),
                 headless_enabled,
+                worker_lifecycle: lane.worker_lifecycle,
                 headless_active,
                 assistance_armed,
                 ownership_state,
                 visual_fence,
                 movement_gate,
+                manual_input_revision,
+                writer_sessions,
+                admission_receipts,
+                admission_diagnostics: diagnostics.clone(),
                 player_worlds: Arc::new(Mutex::new(PlayerWorlds::default())),
                 #[cfg(debug_assertions)]
                 debug_say_tx,
@@ -2201,11 +2815,13 @@ async fn configured_world(
     let assistance_armed = account.assistance_armed.subscribe();
     let ownership_state = account.ownership_state.subscribe();
     let mut visual_fence = account.visual_fence.subscribe();
-    account
-        .session_tx
-        .send(SessionMessage::UpstreamConnected(true))
+    let writer_session = account
+        .writer_sessions
+        .allocate()
+        .context("upstream writer incarnation exhausted")?;
+    let (_, registered_world) = register_upstream_writer(&mut account, writer_session)
         .await
-        .ok();
+        .context("could not register configured upstream writer")?;
     tracing::info!(account=%account_name, upstream=%addr, "configured player world bridge attached");
 
     let mut object_observer =
@@ -2219,9 +2835,8 @@ async fn configured_world(
     let mut movement_clock = MovementClock::default();
     let mut server_motion = ServerMotionProjection::default();
     let mut projected_mover: Option<EntityId> = None;
-    static NEXT_WORLD_SESSION: AtomicU64 = AtomicU64::new(1);
-    let movement_session_id = NEXT_WORLD_SESSION.fetch_add(1, Ordering::Relaxed).max(1);
-    let mut movement_world_generation = 1_u64;
+    let movement_session_id = writer_session.0;
+    let mut movement_world_generation = registered_world;
     let mut last_bot_visual: Option<(WorldPosition, EntityId, u32, std::time::Instant)> = None;
     let mut last_bot_movement_at: Option<std::time::Instant> = None;
     let mut last_bot_command_sequence: Option<(u64, u64, u64)> = None;
@@ -2241,21 +2856,14 @@ async fn configured_world(
     let mut last_bot_cast: Option<(u32, Option<EntityId>, std::time::Instant)> = None;
     let (mut dr, mut dw) = downstream.into_split();
     let (mut ur, mut uw) = upstream.into_split();
-    if !fence_world_movement(
-        &account,
-        &mut movement_world_generation,
-        &mut movement_mirror_epoch,
-        &movement_mirror_tx,
-        false,
-    )
-    .await
-    {
-        bail!("could not commit initial configured-world movement fence");
-    }
     let (client_reader, mut client_frames) =
         frame_reader!(read_client_frame(&mut dr, &mut down_dec));
     let (server_reader, mut server_frames) = frame_reader!(read_server_frame(&mut ur, &mut up_dec));
     let result: Result<()> = loop {
+        account.writer_sessions.update_physical_loot(
+            writer_session,
+            bot_loot.as_ref().and_then(BotLootLease::physical_snapshot),
+        );
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         let near_deadline = pending_near_teleport.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
@@ -2315,6 +2923,7 @@ async fn configured_world(
                 let mut suppress_client_movement_upstream = false;
                 let mut player_movement_stamp = None;
                 let mut player_movement_prediction = None;
+                let mut manual_continuation = false;
                 let mut airborne_intent = None;
                 let mut proxy_handoff_stamp = None;
                 let mut near_transfer_arrival = None;
@@ -2433,7 +3042,7 @@ async fn configured_world(
                     }
 
                     if !suppress_client_movement_upstream && !explicit_player_intent
-                        && let Some((_, flags, _, point, _)) = decoded
+                        && let Some((mover, flags, _, point, _)) = decoded
                     {
                         const MSG_MOVE_HEARTBEAT: u32 = 0x00EE;
                         let owner = *ownership_state.borrow();
@@ -2441,6 +3050,9 @@ async fn configured_world(
                             == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving;
                         let displaced = canonical_position
                             .is_some_and(|position| position.point.distance(point) > 0.01);
+                        manual_continuation = !matching_bot_echo
+                            && owner.permits(crate::ownership::ClientKind::Player)
+                            && player_guid == Some(mover) && controlled_mover.is_none();
                         if crate::configured_session::player::refresh_player_movement_grace(
                             user_moving, displaced, frame.opcode == MSG_MOVE_HEARTBEAT, flags,
                         ) {
@@ -2579,6 +3191,13 @@ async fn configured_world(
                     continue;
                 }
                 let manual_talent = is_player_talent_request(frame.opcode, &frame.body);
+                let manual_mutation = is_player_item_or_quest_mutation(frame.opcode, &frame.body);
+                if manual_mutation && (player_guid.is_none() || canonical_position.is_none()
+                    || controlled_mover.is_some() || transfer != AttendedTransfer::None)
+                {
+                    tracing::warn!(account=%account_name, opcode=frame.opcode, "dropped validated manual action without current player scope");
+                    continue;
+                }
                 let manual_interact = player_guid.is_some()
                     && canonical_position.is_some()
                     && is_player_targeted_action_request(frame.opcode, &frame.body);
@@ -2591,15 +3210,31 @@ async fn configured_world(
                     } else {
                         SessionMessage::PlayerCast { at, committed }
                     };
-                    if account.session_tx.send(input).await.is_ok() && receiver.await.is_ok()
-                        && ownership_state.borrow().generation != original_owner
-                    {
+                    let committed = account.session_tx.send(input).await.is_ok() && receiver.await.is_ok();
+                    if committed && ownership_state.borrow().generation != original_owner {
                         last_bot_visual = None;
                         invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
                     }
+                    if manual_mutation {
+                        let owner = *ownership_state.borrow();
+                        if !committed || !owner.permits(crate::ownership::ClientKind::Player) {
+                            tracing::warn!(account=%account_name, opcode=frame.opcode, "dropped manual action because ownership handoff did not commit");
+                            continue;
+                        }
+                        // Reuse the current player write fence, not a movement
+                        // prediction. This action carries no position evidence.
+                        player_movement_stamp = Some(MovementStamp::new(
+                            MovementVisualSource::Player,
+                            movement_session_id,
+                            next_movement_sequence(&mut movement_mirror_sequence),
+                            owner,
+                            movement_mirror_epoch,
+                            movement_world_generation,
+                        ));
+                    }
                 }
                 log_loot_wire_packet(&account_name, "client_to_server", frame.opcode, &frame.body);
-                if matches!(frame.opcode, 0x015D | 0x015F | 0x00B1 | 0x012F | 0x00AB | 0x0481) {
+                if manual_loot_mutation(&frame) {
                     abandon_bot_loot(&account, &mut bot_loot).await;
                     if let Err(error) = sync_bot_loot_visual_kneel(
                         false,
@@ -2628,7 +3263,8 @@ async fn configured_world(
                         MovementVisualSource::ProxyHandoff => !owner.transitioning(),
                         MovementVisualSource::Bot | MovementVisualSource::Server => false,
                     };
-                    if !source_is_permitted
+                    if account.writer_sessions.current() != Some(writer_session)
+                        || !source_is_permitted
                         || !movement_visual_is_current(stamp,
                             MovementStamp::new(stamp.source, movement_session_id, last_player_sequence, owner, movement_mirror_epoch, movement_world_generation),
                         )
@@ -2644,6 +3280,11 @@ async fn configured_world(
                         last_player_sequence = stamp.sequence;
                     }
                     let write_result = write_client_frame(&mut uw, &mut up_enc, &frame).await;
+                    account.manual_input_revision.record_written_continuation(
+                        write_result.is_ok(), manual_continuation && stamp.source == MovementVisualSource::Player
+                            && owner.permits(crate::ownership::ClientKind::Player),
+                        canonical_position, player_movement_prediction.as_ref().map(|(_, pose, _, _)| *pose),
+                    );
                     drop(movement_guard);
                     if let Err(error) = write_result {
                         if let Some(sample) = airborne_intent {
@@ -2667,6 +3308,9 @@ async fn configured_world(
                         let _ = account.session_tx.send(SessionMessage::PlayerAirborneWriteAbandoned(sample)).await;
                     }
                 } else if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
+                // Reached only after the original client frame was written.
+                // A same-GUID manual mutation makes old/new responses ambiguous.
+                record_manual_loot_write(&mut bot_loot, &frame);
                 if frame.opcode == 0x00C7
                     && let Some((pending, client_time)) = validated_near_teleport_pose
                 {
@@ -2710,24 +3354,33 @@ async fn configured_world(
                             continue;
                         }
                         let owner = *ownership_state.borrow();
-                        if !dispatch.is_current(owner, movement_world_generation)
-                            || !dispatch.is_new_sequence(&mut last_bot_command_sequence)
+                        if !dispatch.is_current_for_writer(
+                            account.manual_input_revision.stamp(owner), movement_world_generation,
+                            *account.worker_lifecycle.borrow(), account.config.worker,
+                            writer_session, account.writer_sessions.current(),
+                        ) || !dispatch.is_new_sequence(&mut last_bot_command_sequence)
                         {
                             let (generation, movement_epoch, sequence, world_generation) = match &dispatch {
                                 crate::configured_session::GameplayDispatch::BotAction { generation, movement_epoch, sequence, world_generation, .. } =>
                                     (Some(generation.get()), Some(movement_epoch.get()), Some(*sequence), Some(*world_generation)),
-                                crate::configured_session::GameplayDispatch::Unfenced(_) => (None, None, None, None),
+                                crate::configured_session::GameplayDispatch::Unfenced(_) | crate::configured_session::GameplayDispatch::ProxyHandoffStop { .. } => (None, None, None, None),
                             };
                             tracing::warn!(account=%account_name, source="bot", sequence, session=movement_session_id, ownership_generation=generation, current_generation=owner.generation.get(), movement_epoch, current_epoch=owner.movement_epoch.get(), world_generation, current_world_generation=movement_world_generation, owner=?owner.mode, attended_control=?owner.attended_control, reason="stale stamp or sequence", "dropped stale bot gameplay command before upstream routing");
                             continue;
                         }
-                        if !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                        let mut delivery = begin_admission_delivery(&account, &dispatch, writer_session);
+                        if (dispatch.is_proxy_handoff_stop() && transfer != AttendedTransfer::None)
+                            || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                             tracing::warn!("dropped scoped owned stop before encoding because mover or map changed");
                             continue;
+                        }
+                        if let Some(lease) = bot_loot.as_mut() {
+                            lease.expire_reconciliation(tokio::time::Instant::now());
                         }
                         let command = dispatch.command().clone();
                         if taxi_guard.blocks_commands() || taxi_request_until.is_some_and(|until| std::time::Instant::now()<until) {continue;}
                         let taxi_activation=matches!(&command,GameplayCommand::TaxiActivate{..});
+                        if bot_loot_blocks_admission(bot_loot.as_ref(), false, matches!(&command, GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. })) { continue; }
                         {
                         let loot_candidate = BotLootLease::for_command(&command, &dispatch);
                         let bot_cast = bot_targeted_cast(&command);
@@ -2771,23 +3424,53 @@ async fn configured_world(
                                     &frame.body,
                                 ).await;
                                 log_loot_wire_packet(&account_name, "bot_to_server", frame.opcode, &frame.body);
-                                let movement_guard = if dispatch.bot_stamp().is_some() {
+                                let movement_guard = if dispatch.requires_write_fence() {
                                     Some(account.movement_gate.clone().lock_owned().await)
                                 } else {
                                     None
                                 };
-                                if !dispatch.is_current(*ownership_state.borrow(), movement_world_generation)
-                                    || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                                if !dispatch.is_current_for_writer(
+                                    account.manual_input_revision.stamp(*ownership_state.borrow()), movement_world_generation,
+                                    *account.worker_lifecycle.borrow(), account.config.worker,
+                                    writer_session, account.writer_sessions.current(),
+                                ) || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                                     tracing::warn!(account=%account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during encoding");
+                                    continue;
+                                }
+                                if let Some(lease) = bot_loot.as_mut() {
+                                    lease.expire_reconciliation(tokio::time::Instant::now());
+                                }
+                                if bot_loot_blocks_admission(bot_loot.as_ref(), loot_candidate.is_some(), false) {
+                                    tracing::debug!("deferred loot-capable command while current loot reconciliation remains unresolved");
                                     continue;
                                 }
                                 if interrupts_loot && dispatch.bot_stamp().is_some() {
                                     let loot_owner = *ownership_state.borrow();
-                                    if let Some(release) = interrupt_bot_loot(&mut bot_loot, loot_owner, movement_world_generation, tokio::time::Instant::now())
-                                        && let Err(error) = write_bot_loot_frame(&shared, &account_name, &mut uw, &mut up_enc, &release).await
-                                    { break Err(error); }
+                                    if let Some(release) = interrupt_bot_loot(&mut bot_loot, loot_owner, movement_world_generation, tokio::time::Instant::now()) {
+                                        if let Err(error) = write_bot_loot_frame(&shared, &account_name, &mut uw, &mut up_enc, &release).await {
+                                            break Err(error);
+                                        }
+                                        if let Some(lease) = bot_loot.as_mut() {
+                                            lease.release_written(tokio::time::Instant::now());
+                                        }
+                                    }
                                 }
-                                if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &frame).await { break Err(e); }
+                                match write_primary_after_cleanup(
+                                    || dispatch.is_current_for_writer(
+                                        account.manual_input_revision.stamp(*ownership_state.borrow()), movement_world_generation,
+                                        *account.worker_lifecycle.borrow(), account.config.worker,
+                                        writer_session, account.writer_sessions.current(),
+                                    ) && dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags),
+                                    write_client_frame(&mut uw, &mut up_enc, &frame),
+                                    delivery.as_mut(), gameobject_report_use.is_some(),
+                                ).await {
+                                    Ok(true) => {}
+                                    Ok(false) => continue,
+                                    Err(error) => break Err(error),
+                                }
+                                if let Some(lease) = loot_candidate {
+                                    install_written_bot_loot(&account,&mut bot_loot,lease,writer_session);
+                                }
                                 if interrupts_loot && dispatch.bot_stamp().is_some()
                                     && bot_loot.as_ref().is_some_and(|lease| lease.interrupted)
                                     && let Err(error) = sync_bot_loot_visual_kneel(false, &mut bot_loot_visual_kneel, &mut dw, &mut down_enc).await
@@ -2795,16 +3478,12 @@ async fn configured_world(
                                     break Err(error);
                                 }
                                 if taxi_activation { taxi_request_until=Some(std::time::Instant::now()+Duration::from_secs(5)); }
-                                if let Some(lease) = loot_candidate {
-                                    bot_loot = Some(lease);
-                                }
                                 if command_is_move { last_bot_movement_at = Some(std::time::Instant::now()); }
                                 if let Some((spell, target)) = bot_cast {
                                     last_bot_cast = Some((spell, target, std::time::Instant::now()));
                                     tracing::info!(account=%account_name, opcode=frame.opcode, spell, ?target, "bot cast request transmitted");
                                 }
                                 if let Some((target, report)) = gameobject_report_use {
-                                    tracing::info!(account=%account_name, opcode=report.opcode, ?target, "bot game-object report-use packet transmitted");
                                     shared.action_logs.packet(
                                         &account_name,
                                         "bot",
@@ -2812,7 +3491,17 @@ async fn configured_world(
                                         report.opcode,
                                         &report.body,
                                     ).await;
-                                    if let Err(e)=write_client_frame(&mut uw, &mut up_enc, &report).await { break Err(e); }
+                                    match write_required_auxiliary(
+                                        || dispatch.is_current_for_writer(
+                                            account.manual_input_revision.stamp(*ownership_state.borrow()), movement_world_generation,
+                                            *account.worker_lifecycle.borrow(), account.config.worker, writer_session, account.writer_sessions.current(),
+                                        ),
+                                        write_client_frame(&mut uw, &mut up_enc, &report), delivery.as_mut(),
+                                    ).await {
+                                        Ok(true) => tracing::info!(account=%account_name, opcode=report.opcode, ?target, "bot game-object report-use packet transmitted"),
+                                        Ok(false) => {}
+                                        Err(e) => break Err(e),
+                                    }
                                 }
                                 let written_owner = *account.ownership_state.borrow();
                                 drop(movement_guard);
@@ -3114,7 +3803,11 @@ async fn configured_world(
                                     server_motion.reset_to(guid, *position, movement_clock.current_timestamp());
                                     projected_mover = Some(guid);
                                     canonical_flags = 0;
-                                    let _ = account.command_bus.send(crate::configured_session::GameplayDispatch::Unfenced(GameplayCommand::StopMovement));
+                                    if let Some(stop) = crate::configured_session::GameplayDispatch::proxy_handoff_stop(
+                                        account.manual_input_revision.stamp(*ownership_state.borrow()), movement_world_generation, guid, position.map,
+                                    ) {
+                                        let _ = account.command_bus.send(stop);
+                                    }
                                 }
                                 tracing::info!(account=%account_name, ?guid, "authoritative world-entry observation received");
                                 let _ = account.session_tx.send(SessionMessage::Observation(observation)).await;
@@ -3253,21 +3946,54 @@ async fn wait_for_headless_state(
     }
 }
 
+async fn wait_for_headless_permission(
+    enabled: &mut watch::Receiver<bool>,
+    lifecycle: &mut watch::Receiver<crate::configured_session::WorkerLifecycle>,
+    expected: Option<WorkerGeneration>,
+) -> bool {
+    loop {
+        let status = *lifecycle.borrow_and_update();
+        if !status.live_for(expected) || lifecycle.has_changed().is_err() {
+            return false;
+        }
+        if *enabled.borrow_and_update() && status.ready_for(expected) {
+            return true;
+        }
+        tokio::select! {
+            changed = lifecycle.changed() => if changed.is_err() { return false; },
+            changed = enabled.changed() => if changed.is_err() { return false; },
+        }
+    }
+}
+
 async fn while_headless_enabled<T>(
     enabled: &mut watch::Receiver<bool>,
+    lifecycle: &mut watch::Receiver<crate::configured_session::WorkerLifecycle>,
+    expected: Option<WorkerGeneration>,
     session: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     tokio::pin!(session);
     loop {
-        if !*enabled.borrow_and_update() {
+        let status = *lifecycle.borrow_and_update();
+        if !*enabled.borrow_and_update()
+            || !status.live_for(expected)
+            || lifecycle.has_changed().is_err()
+        {
             return None;
         }
+        if !status.ready_for(expected) {
+            tokio::select! {
+                changed = lifecycle.changed() => if changed.is_err() { return None; },
+                changed = enabled.changed() => if changed.is_err() { return None; },
+            }
+            continue;
+        }
         tokio::select! {
-            result = &mut session => return Some(result),
-            changed = enabled.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
+            biased;
+            changed = lifecycle.changed() => if changed.is_err() { return None; },
+            changed = enabled.changed() => if changed.is_err() { return None; },
+            result = &mut session => {
+                return (*enabled.borrow() && lifecycle.borrow().ready_for(expected)).then_some(result);
             }
         }
     }
@@ -3285,18 +4011,23 @@ fn headless_retry_delay(entered_world: bool, retry: Duration) -> Duration {
 
 async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime) {
     let mut enabled = account.headless_enabled.subscribe();
+    let mut lifecycle = account.worker_lifecycle.clone();
+    let expected = account.config.worker;
     let mut retry = Duration::from_secs(1);
     let mut retry_not_before = None;
     loop {
-        while !*enabled.borrow_and_update() {
-            if enabled.changed().await.is_err() {
-                return;
-            }
+        if !wait_for_headless_permission(&mut enabled, &mut lifecycle, expected).await {
+            return;
         }
         if let Some(deadline) = retry_not_before {
-            if while_headless_enabled(&mut enabled, tokio::time::sleep_until(deadline))
-                .await
-                .is_none()
+            if while_headless_enabled(
+                &mut enabled,
+                &mut lifecycle,
+                expected,
+                tokio::time::sleep_until(deadline),
+            )
+            .await
+            .is_none()
             {
                 // An operator handoff may interrupt our wait, but must not
                 // shorten the floor on the next automatic login.
@@ -3305,13 +4036,24 @@ async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime
             retry_not_before = None;
         }
         tracing::info!(account=%account.config.account_name, ?account.config.character, "headless autonomous session requested");
+        let Some(writer_session) = account.writer_sessions.allocate() else {
+            tracing::error!(account=%account.config.account_name, "upstream writer incarnation exhausted");
+            return;
+        };
         account.headless_active.store(true, Ordering::Release);
         let session_started = tokio::time::Instant::now();
         // Cancel startup as well as the established session on player handoff.
         let mut entered_world = false;
         let result = while_headless_enabled(
             &mut enabled,
-            run_headless_world_session(shared.clone(), account.clone(), &mut entered_world),
+            &mut lifecycle,
+            expected,
+            run_headless_world_session(
+                shared.clone(),
+                account.clone(),
+                writer_session,
+                &mut entered_world,
+            ),
         )
         .await;
         let connected_for = session_started.elapsed();
@@ -3325,9 +4067,15 @@ async fn headless_session_manager(shared: SharedRuntime, account: AccountRuntime
         // connected/world events. The single actor mailbox preserves that order.
         let _ = account
             .session_tx
-            .send(SessionMessage::UpstreamConnected(false))
+            .send(SessionMessage::Writer {
+                writer: writer_session,
+                event: Box::new(SessionMessage::UpstreamConnected(false)),
+            })
             .await;
         account.headless_active.store(false, Ordering::Release);
+        if !lifecycle.borrow().live_for(expected) || lifecycle.has_changed().is_err() {
+            return;
+        }
         let result = match result {
             Some(result) if *enabled.borrow() => result,
             _ => {
@@ -3372,7 +4120,8 @@ fn is_missing_warden_client_image(error: &anyhow::Error) -> bool {
 
 async fn run_headless_world_session(
     shared: SharedRuntime,
-    account: AccountRuntime,
+    mut account: AccountRuntime,
+    writer_session: crate::configured_session::WriterSessionId,
     entered_world: &mut bool,
 ) -> Result<()> {
     let upstream_login = upstream_login(
@@ -3439,12 +4188,11 @@ async fn run_headless_world_session(
     let mut char_enum_requested = false;
     let mut player_login_requested = false;
     let mut world_transfer_pending = false;
-    let mut movement_world_generation = fence_actor_movement(&account, false)
+    let mut movement_world_generation = register_upstream_writer(&mut account, writer_session)
         .await
-        .context("could not commit initial headless movement fence")?
+        .context("could not register headless upstream writer")?
         .1;
-    // This socket's initial actor world fence is its unique local session scope.
-    let headless_session = movement_world_generation;
+    let headless_session = writer_session.0;
     let mut headless_near_pending: Option<PendingNearTeleport> = None;
     let mut last_bot_command_sequence: Option<(u64, u64, u64)> = None;
     let (_server_reader, mut server_rx) = frame_reader!(read_server_frame(&mut reader, &mut dec));
@@ -3454,22 +4202,24 @@ async fn run_headless_world_session(
     let mut ping_sequence = 1_u32;
     let mut pending_ping: Option<(u32, tokio::time::Instant)> = None;
 
-    account
-        .session_tx
-        .send(SessionMessage::UpstreamConnected(true))
-        .await
-        .ok();
     tracing::info!(account=%account.config.account_name, upstream=%addr, "headless upstream world authenticated socket established");
 
     loop {
+        account.writer_sessions.update_physical_loot(
+            writer_session,
+            bot_loot.as_ref().and_then(BotLootLease::physical_snapshot),
+        );
         let loot_deadline = bot_loot.as_ref().and_then(|lease| lease.deadline);
         let taxi_deadline = taxi.deadline();
         let pong_deadline = pending_ping.map(|(_, sent)| sent + pong_timeout);
-        let trade_deadline = headless_trade.deadline().filter(|_| {
-            account.ownership_state.borrow().attended_control
-                == crate::ownership::AttendedControlState::Unattended
-                && !world_transfer_pending
-        });
+        let trade_scope = headless_trade::TradeScope::current(
+            *account.ownership_state.borrow(),
+            movement_world_generation,
+            player_guid,
+            canonical_position.is_some() && controlled_mover.is_none() && !world_transfer_pending,
+        );
+        headless_trade.sync_scope(trade_scope);
+        let trade_deadline = headless_trade.deadline();
         let near_deadline = headless_near_pending.and_then(PendingNearTeleport::wait_deadline);
         tokio::select! {
             _ = wait_optional_deadline(near_deadline) => {
@@ -3497,13 +4247,16 @@ async fn run_headless_world_session(
                 let _ = debug_say;
             }
             _ = wait_optional_deadline(trade_deadline) => {
-                // The invite was never serviced, or the requested window
-                // did not open. Never use this timeout on an open window.
+                // Recheck exact scope under the same gate as explicit writes.
                 let _guard = account.movement_gate.clone().lock_owned().await;
-                if account.ownership_state.borrow().attended_control
-                    == crate::ownership::AttendedControlState::Unattended
-                    && let Some(decline) = headless_trade.decline_on_timeout()
-                {
+                let scope = headless_trade::TradeScope::current(
+                    *account.ownership_state.borrow(), movement_world_generation, player_guid,
+                    canonical_position.is_some() && controlled_mover.is_none() && !world_transfer_pending,
+                );
+                headless_trade.sync_scope(scope);
+                if scope.is_some() && headless_trade.expire_closing(tokio::time::Instant::now()) {
+                    tracing::warn!(account=%account.config.account_name, "headless trade close unconfirmed; waiting for ordered new server proposal or terminal status");
+                } else if scope.is_some() && let Some(decline) = headless_trade.decline_on_timeout() {
                     write_client_frame(&mut writer, &mut enc, &decline).await?;
                     headless_trade.sent(headless_trade::Response::Decline);
                     tracing::info!(account=%account.config.account_name, "declined unserviced headless trade proposal");
@@ -3532,25 +4285,33 @@ async fn run_headless_world_session(
                 match command {
                     Ok(dispatch) => {
                         let owner = *account.ownership_state.borrow();
-                        if !dispatch.is_current(owner, movement_world_generation)
-                            || !dispatch.is_new_sequence(&mut last_bot_command_sequence)
+                        if !dispatch.is_current_for_writer(
+                            account.manual_input_revision.stamp(owner), movement_world_generation,
+                            *account.worker_lifecycle.borrow(), account.config.worker,
+                            writer_session, account.writer_sessions.current(),
+                        ) || !dispatch.is_new_sequence(&mut last_bot_command_sequence)
                         {
                             let (generation, movement_epoch, sequence, world_generation) = match &dispatch {
                                 crate::configured_session::GameplayDispatch::BotAction { generation, movement_epoch, sequence, world_generation, .. } =>
                                     (Some(generation.get()), Some(movement_epoch.get()), Some(*sequence), Some(*world_generation)),
-                                crate::configured_session::GameplayDispatch::Unfenced(_) => (None, None, None, None),
+                                crate::configured_session::GameplayDispatch::Unfenced(_) | crate::configured_session::GameplayDispatch::ProxyHandoffStop { .. } => (None, None, None, None),
                             };
                             tracing::warn!(account=%account.config.account_name, source="bot", sequence, session="headless", ownership_generation=generation, current_generation=owner.generation.get(), movement_epoch, current_epoch=owner.movement_epoch.get(), world_generation, current_world_generation=movement_world_generation, owner=?owner.mode, attended_control=?owner.attended_control, reason="stale stamp or sequence", "dropped stale bot gameplay command before headless routing");
                             continue;
                         }
-                        if !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                        let mut delivery = begin_admission_delivery(&account, &dispatch, writer_session);
+                        if (dispatch.is_proxy_handoff_stop() && world_transfer_pending)
+                            || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                             tracing::warn!("dropped scoped owned stop before headless encoding because mover or map changed");
                             continue;
+                        }
+                        if let Some(lease) = bot_loot.as_mut() {
+                            lease.expire_reconciliation(tokio::time::Instant::now());
                         }
                         let mut command = dispatch.command().clone();
                         if taxi.blocks_commands() { continue; }
                         if matches!(command, GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. })
-                            && (!taxi.can_dispatch(&dispatch, player_guid, canonical_position, owner, movement_world_generation) || controlled_mover.is_some() || bot_loot.is_some() || headless_trade.deadline().is_some())
+                            && (!taxi.can_dispatch(&dispatch, player_guid, canonical_position, owner, movement_world_generation) || controlled_mover.is_some() || bot_loot_blocks_admission(bot_loot.as_ref(), false, true) || headless_trade.deadline().is_some())
                         { continue; }
                         if world_transfer_pending {
                             tracing::debug!(account=%account.config.account_name, "discarded bot action during world transfer");
@@ -3559,17 +4320,28 @@ async fn run_headless_world_session(
                         if matches!(&command, GameplayCommand::TradeRespond { .. } | GameplayCommand::TradeAccept { .. }) {
                             let _guard = account.movement_gate.clone().lock_owned().await;
                             let owner = *account.ownership_state.borrow();
+                            let scope = headless_trade::TradeScope::current(owner, movement_world_generation, player_guid,
+                                canonical_position.is_some() && controlled_mover.is_none() && !world_transfer_pending);
+                            headless_trade.sync_scope(scope);
                             if dispatch.bot_stamp().is_some()
-                                && owner.attended_control == crate::ownership::AttendedControlState::Unattended
-                                && dispatch.is_current(owner, movement_world_generation)
-                                && player_guid.is_some()
-                                && canonical_position.is_some()
-                                && controlled_mover.is_none()
+                                && scope.is_some()
+                                && dispatch.is_current_for_writer(
+                                    owner, movement_world_generation,
+                                    *account.worker_lifecycle.borrow(), account.config.worker,
+                                    writer_session, account.writer_sessions.current(),
+                                )
                                 && let Some((trade_frame, response)) = headless_trade.prepare(&command)
                             {
                                 // Revalidation and write share the headless world's
                                 // same reader/actor; the server verifies partner index.
-                                write_client_frame(&mut writer, &mut enc, &trade_frame).await?;
+                                if !write_primary_after_cleanup(
+                                    || dispatch.is_current_for_writer(
+                                        account.manual_input_revision.stamp(*account.ownership_state.borrow()), movement_world_generation,
+                                        *account.worker_lifecycle.borrow(), account.config.worker,
+                                        writer_session, account.writer_sessions.current(),
+                                    ),
+                                    write_client_frame(&mut writer, &mut enc, &trade_frame), delivery.as_mut(), false,
+                                ).await? { continue; }
                                 headless_trade.sent(response);
                                 tracing::debug!(account=%account.config.account_name, ?response, "sent a verified headless trade response");
                             }
@@ -3631,27 +4403,48 @@ async fn run_headless_world_session(
                                     &frame.body,
                                 ).await;
                                 log_loot_wire_packet(&account.config.account_name, "bot_to_server", frame.opcode, &frame.body);
-                                let movement_guard = if dispatch.bot_stamp().is_some() {
+                                let movement_guard = if dispatch.requires_write_fence() {
                                     Some(account.movement_gate.clone().lock_owned().await)
                                 } else {
                                     None
                                 };
-                                if !dispatch.is_current(*account.ownership_state.borrow(), movement_world_generation)
-                                    || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
+                                if !dispatch.is_current_for_writer(
+                                    account.manual_input_revision.stamp(*account.ownership_state.borrow()), movement_world_generation,
+                                    *account.worker_lifecycle.borrow(), account.config.worker,
+                                    writer_session, account.writer_sessions.current(),
+                                ) || !dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags) {
                                     tracing::warn!(account=%account.config.account_name, opcode=frame.opcode, "dropped bot gameplay command after ownership changed during headless encoding");
                                     continue;
                                 }
                                 let loot_owner = *account.ownership_state.borrow();
+                                if let Some(lease) = bot_loot.as_mut() {
+                                    lease.expire_reconciliation(tokio::time::Instant::now());
+                                }
+                                if bot_loot_blocks_admission(bot_loot.as_ref(), loot_candidate.is_some(), false) {
+                                    tracing::debug!("deferred loot-capable command while current loot reconciliation remains unresolved");
+                                    continue;
+                                }
                                 if command_interrupts_bot_loot(&command) && dispatch.bot_stamp().is_some()
                                     && let Some(release) = interrupt_bot_loot(&mut bot_loot, loot_owner, movement_world_generation, tokio::time::Instant::now())
                                 {
                                     let name = &account.config.account_name;
                                     write_bot_loot_frame(&shared, name, &mut writer, &mut enc, &release).await?;
+                                    if let Some(lease) = bot_loot.as_mut() {
+                                        lease.release_written(tokio::time::Instant::now());
+                                    }
                                 }
-                                write_client_frame(&mut writer, &mut enc, &frame).await?;
+                                if !write_primary_after_cleanup(
+                                    || dispatch.is_current_for_writer(
+                                        account.manual_input_revision.stamp(*account.ownership_state.borrow()), movement_world_generation,
+                                        *account.worker_lifecycle.borrow(), account.config.worker,
+                                        writer_session, account.writer_sessions.current(),
+                                    ) && dispatch.owned_stop_matches(player_guid, controlled_mover, canonical_position, canonical_flags),
+                                    write_client_frame(&mut writer, &mut enc, &frame),
+                                    delivery.as_mut(), gameobject_report_use.is_some(),
+                                ).await? { continue; }
                                 taxi.dispatched(&dispatch, player_guid, canonical_position, tokio::time::Instant::now());
                                 if let Some(lease) = loot_candidate {
-                                    bot_loot = Some(lease);
+                                    install_written_bot_loot(&account,&mut bot_loot,lease,writer_session);
                                 }
                                 tracing::info!(account=%account.config.account_name, opcode=frame.opcode, "headless bot gameplay packet transmitted");
                                 if movement.is_some() && controlled_mover.is_none() {
@@ -3675,8 +4468,15 @@ async fn run_headless_world_session(
                                         report.opcode,
                                         &report.body,
                                     );
-                                    write_client_frame(&mut writer, &mut enc, &report).await?;
-                                    tracing::info!(account=%account.config.account_name, opcode=report.opcode, ?target, "headless bot game-object report-use packet transmitted");
+                                    if write_required_auxiliary(
+                                        || dispatch.is_current_for_writer(
+                                            account.manual_input_revision.stamp(*account.ownership_state.borrow()), movement_world_generation,
+                                            *account.worker_lifecycle.borrow(), account.config.worker, writer_session, account.writer_sessions.current(),
+                                        ),
+                                        write_client_frame(&mut writer, &mut enc, &report), delivery.as_mut(),
+                                    ).await? {
+                                        tracing::info!(account=%account.config.account_name, opcode=report.opcode, ?target, "headless bot game-object report-use packet transmitted");
+                                    }
                                 }
                                 let written_owner = *account.ownership_state.borrow();
                                 drop(movement_guard);
@@ -3782,8 +4582,12 @@ async fn run_headless_world_session(
                         },
                     )).await;
                 }
-                if account.ownership_state.borrow().attended_control
-                    == crate::ownership::AttendedControlState::Unattended
+                let trade_scope = headless_trade::TradeScope::current(
+                    *account.ownership_state.borrow(), movement_world_generation, in_world_player,
+                    canonical_position.is_some() && controlled_mover.is_none() && !world_transfer_pending,
+                );
+                headless_trade.sync_scope(trade_scope);
+                if trade_scope.is_some()
                     && let Some(trade) = headless_trade.observe(opcode, &frame.body, in_world_player)
                 {
                     let _ = account.session_tx.send(SessionMessage::Observation(
@@ -4444,6 +5248,8 @@ mod bot_loot_target_tests {
         let original = ownership.snapshot();
         let command = GameplayCommand::Loot(EntityId(22));
         let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command: command.clone(),
             action_id: None,
             owned_stop_scope: None,
@@ -4461,6 +5267,7 @@ mod bot_loot_target_tests {
                 error: None,
                 gold: 1,
                 slots: vec![3],
+                unavailable_slots: false,
             },
             now,
         );
@@ -4493,6 +5300,8 @@ mod bot_loot_target_tests {
         let target = EntityId(22);
         let command = GameplayCommand::Loot(target);
         let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command: command.clone(),
             action_id: None,
             owned_stop_scope: None,
@@ -4508,6 +5317,7 @@ mod bot_loot_target_tests {
             error: None,
             gold: 1,
             slots: vec![3],
+            unavailable_slots: false,
         };
         let new_lease = || BotLootLease::for_command(&command, &dispatch).unwrap();
         let mut current = Some(new_lease());
@@ -4531,7 +5341,7 @@ mod bot_loot_target_tests {
         let lease = current.as_ref().unwrap();
         assert!(!lease.visibly_looting());
         assert!(
-            matches!(lease.close_observation(), ProtocolObservation::LootInterrupted { target: closed, server_confirmed: true } if closed == target)
+            matches!(lease.close_observation(), Some(ProtocolObservation::LootInterrupted { target: closed, server_confirmed: true }) if closed == target)
         );
         assert!(interrupt_bot_loot(&mut current, original, 8, now).is_none());
         assert!(
@@ -4556,14 +5366,15 @@ mod bot_loot_target_tests {
         current = Some(new_lease());
         current.as_mut().unwrap().open(&response, now);
         let due = now + Duration::from_millis(250);
-        assert_eq!(
-            current.as_mut().unwrap().take_due(due).unwrap().opcode,
-            0x015E
-        );
-        assert_eq!(
-            current.as_mut().unwrap().take_due(due).unwrap().opcode,
-            0x0108
-        );
+        let lease = current.as_mut().unwrap();
+        let money = lease.take_due(due).unwrap();
+        assert_eq!(money.opcode, 0x015E);
+        lease.collection_written(&money);
+        lease.collection_observed(0x0163, &[]);
+        let item = lease.take_due(due).unwrap();
+        assert_eq!(item.opcode, 0x0108);
+        lease.collection_written(&item);
+        lease.collection_observed(0x0162, &[3]);
         assert_eq!(
             interrupt_bot_loot(&mut current, original, 8, due)
                 .unwrap()
@@ -4572,7 +5383,7 @@ mod bot_loot_target_tests {
         );
         assert!(matches!(
             current.as_ref().unwrap().close_observation(),
-            ProtocolObservation::LootClosed { .. }
+            Some(ProtocolObservation::LootClosed { .. })
         ));
         // No lease or stale owner/world cannot issue a release against the user's window.
         assert!(interrupt_bot_loot(&mut None, original, 8, now).is_none());
@@ -4660,6 +5471,8 @@ mod bot_loot_target_tests {
         let action = wow_domain::ActionId(91);
         let command = GameplayCommand::Loot(target);
         let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command: command.clone(),
             action_id: Some(action),
             owned_stop_scope: None,
@@ -4675,6 +5488,8 @@ mod bot_loot_target_tests {
             Some(target),
             &EntityId(43).0.to_le_bytes()
         ));
+        assert!(lease.failed_open_observation().is_none());
+        lease.request_written(tokio::time::Instant::now());
         assert!(
             matches!(lease.failed_open_observation(), Some(ProtocolObservation::LootReleasedWithoutWindow {target: id, action: sent}) if id == target && sent == action)
         );
@@ -4687,6 +5502,7 @@ mod bot_loot_target_tests {
                 error: None,
                 gold: 0,
                 slots: vec![],
+                unavailable_slots: false,
             },
             tokio::time::Instant::now(),
         );
@@ -4699,16 +5515,2001 @@ mod bot_loot_target_tests {
                 error: None,
                 gold: 0,
                 slots: vec![],
+                unavailable_slots: false,
             },
             tokio::time::Instant::now(),
         );
         assert!(lease.failed_open_observation().is_none());
         let mut lease = BotLootLease::for_command(&command, &dispatch).unwrap();
-        lease.interrupt(tokio::time::Instant::now());
-        assert!(matches!(
-            lease.failed_open_observation(),
-            Some(ProtocolObservation::LootRejected { error: None, .. })
+        let now = tokio::time::Instant::now();
+        lease.request_written(now);
+        lease.interrupt(now);
+        assert!(lease.failed_open_observation().is_none());
+    }
+
+    #[test]
+    fn unanswered_owned_loot_request_and_interruption_have_bounded_reconciliation() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let mut authority = AccountOwnership::new(ControlMode::Bot);
+        let owner = authority.snapshot();
+        let target = EntityId(42);
+        let action = wow_domain::ActionId(91);
+        let command = GameplayCommand::Loot(target);
+        let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
+            command: command.clone(),
+            action_id: Some(action),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        // Current relay constructs before write and installs only after the
+        // successful upstream write. Model that exact installed lease here.
+        let mut current = Some(BotLootLease::for_command(&command, &dispatch).unwrap());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        assert!(current.as_ref().unwrap().is_current(owner, 8));
+        assert_eq!(current.as_ref().unwrap().direct_loot_action, Some(action));
+        assert_eq!(current.as_ref().unwrap().target, target);
+        assert!(
+            interrupt_bot_loot(&mut current, owner, 8, now).is_none(),
+            "no known window to release"
+        );
+        let lease = current.as_mut().unwrap();
+        let deadline = lease
+            .deadline
+            .expect("actual request/interruption needs finite reconciliation");
+        assert!(deadline > now);
+        assert!(!lease.response_seen && !lease.opened && lease.interrupted);
+        assert!(lease.collect.is_empty());
+        lease.interrupt(now + Duration::from_millis(100));
+        assert_eq!(
+            lease.deadline,
+            Some(deadline),
+            "duplicate interruption cannot renew wait"
+        );
+        assert!(
+            lease.take_due(deadline).is_none(),
+            "no speculative release on unanswered expiry"
+        );
+        assert!(lease.quarantined && lease.deadline.is_none());
+        assert!(
+            lease.failed_open_observation().is_none(),
+            "timeout cannot become special release proof"
+        );
+        lease.open(
+            &LootResponse {
+                guid: target.0,
+                loot_type: 1,
+                error: None,
+                gold: 1,
+                slots: vec![3],
+                unavailable_slots: false,
+            },
+            deadline,
+        );
+        assert!(
+            lease.collect.is_empty() && !lease.visibly_looting(),
+            "late matching window never auto-collects"
+        );
+        let release = lease
+            .take_due(deadline)
+            .expect("real late matching window permits exact release");
+        assert_eq!(release.body, target.0.to_le_bytes());
+        lease.release_written(deadline);
+        assert!(lease.take_due(deadline).is_none());
+        assert!(!expected_bot_loot(
+            Some(target),
+            wow_control_proto::PhysicalLootKind::Direct,
+            43,
+            1
         ));
+        assert!(!expected_bot_release(Some(target), &43_u64.to_le_bytes()));
+        assert!(!lease.is_current(owner, 9));
+        authority.player_attached_manual_off();
+        assert!(!lease.is_current(authority.snapshot(), 8));
+    }
+
+    #[test]
+    fn actual_loot_release_write_keeps_bounded_unconfirmed_close_without_duplicate() {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let target = EntityId(42);
+        let command = GameplayCommand::Loot(target);
+        let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
+            command: command.clone(),
+            action_id: Some(wow_domain::ActionId(91)),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        let mut lease = BotLootLease::for_command(&command, &dispatch).unwrap();
+        let now = tokio::time::Instant::now();
+        lease.open(
+            &LootResponse {
+                guid: target.0,
+                loot_type: 1,
+                error: None,
+                gold: 0,
+                slots: vec![],
+                unavailable_slots: false,
+            },
+            now,
+        );
+        let due = lease.deadline.unwrap();
+        let release = lease.take_due(due).expect("actual release frame due");
+        assert_eq!(release.opcode, 0x015F);
+        assert_eq!(release.body, target.0.to_le_bytes());
+        assert!(!lease.release_sent);
+        lease.release_written(due);
+        assert!(lease.release_sent);
+        let deadline = lease
+            .deadline
+            .expect("written release has bounded wait for actual matching ACK");
+        assert!(deadline > due);
+        assert!(lease.take_due(due).is_none());
+        assert!(lease.take_due(deadline).is_none());
+        assert!(lease.quarantined && lease.deadline.is_none());
+        assert!(
+            matches!(lease.close_observation(), Some(ProtocolObservation::LootInterrupted { target: id, server_confirmed: true }) if id == target),
+            "only real matching terminal uses this non-success receipt"
+        );
+        assert!(
+            lease.failed_open_observation().is_none(),
+            "actual prior window cannot become release-without-window proof"
+        );
+        assert!(lease.is_current(owner, 8));
+        assert!(!lease.is_current(owner, 9));
+    }
+
+    fn exact_loot_fixture() -> BotLootLease {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let command = GameplayCommand::Loot(EntityId(42));
+        let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
+            command: command.clone(),
+            action_id: Some(wow_domain::ActionId(91)),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        BotLootLease::for_command(&command, &dispatch).unwrap()
+    }
+
+    // In-memory relay account fixture. Call the existing production
+    // abandon/observe paths directly without a network connection.
+    fn physical_loot_account_fixture() -> (
+        AccountRuntime,
+        crate::ownership::AccountOwnership,
+        mpsc::Receiver<SessionMessage>,
+    ) {
+        use crate::{
+            configured_session::{
+                ManualInputRevision, WorkerLifecycle, WriterSessionId, WriterSessions,
+            },
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let authority = AccountOwnership::new(ControlMode::Bot);
+        let (session_tx, session_rx) = mpsc::channel(8);
+        let account = AccountRuntime {
+            config: ProxyAccountConfig {
+                account: AccountId(1),
+                lane: LaneId(1),
+                worker: Some(WorkerGeneration(1)),
+                account_name: "fixture".into(),
+                bot_id: "fixture".into(),
+                password: String::new(),
+                character: None,
+                memory_database_url_env: String::new(),
+                debug_enabled: false,
+            },
+            session_tx: SessionSender {
+                inner: session_tx,
+                attended: None,
+                writer: Some(WriterSessionId(1)),
+            },
+            command_bus: broadcast::channel(8).0,
+            supervisor_tx: mpsc::channel(8).0,
+            mission_counter: Arc::new(AtomicU64::new(1)),
+            headless_enabled: watch::channel(false).0,
+            worker_lifecycle: watch::channel(WorkerLifecycle::Ready(WorkerGeneration(1))).1,
+            headless_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            assistance_armed: watch::channel(false).0,
+            ownership_state: watch::channel(authority.snapshot()).0,
+            visual_fence: broadcast::channel(8).0,
+            movement_gate: Arc::new(tokio::sync::Mutex::new(())),
+            manual_input_revision: ManualInputRevision::default(),
+            writer_sessions: WriterSessions::default(),
+            admission_receipts: Default::default(),
+            admission_diagnostics: DiagnosticLogger::new("test-physical-loot", Vec::new()),
+            player_worlds: Arc::new(Mutex::new(PlayerWorlds::default())),
+            #[cfg(debug_assertions)]
+            debug_say_tx: broadcast::channel(8).0,
+        };
+        (account, authority, session_rx)
+    }
+
+    fn physical_loot_open_body() -> Vec<u8> {
+        let mut body = 42_u64.to_le_bytes().to_vec();
+        body.push(1);
+        body.extend_from_slice(&7_u32.to_le_bytes());
+        body.push(0);
+        body
+    }
+
+    #[tokio::test]
+    async fn physical_loot_unanswered_request_survives_authority_abandonment() {
+        let (account, mut authority, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        authority.player_attached_manual_off();
+        account.ownership_state.send_replace(authority.snapshot());
+        abandon_bot_loot(&account, &mut current).await;
+        let old = current
+            .as_ref()
+            .expect("same-writer request may still open");
+        assert_eq!(old.target, EntityId(42));
+        assert_eq!(old.direct_loot_action, Some(wow_domain::ActionId(91)));
+        assert!(!old.is_current(authority.snapshot(), 8));
+        assert!(
+            old.deadline
+                .is_none_or(|deadline| deadline <= now + BOT_LOOT_OPEN_TIMEOUT)
+        );
+        assert!(observations.try_recv().is_err());
+        assert!(interrupt_bot_loot(&mut current, authority.snapshot(), 8, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn physical_loot_open_survives_abandonment_without_old_cleanup() {
+        let (account, mut authority, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        current
+            .as_mut()
+            .unwrap()
+            .request_written(tokio::time::Instant::now());
+        assert!(
+            observe_bot_loot(
+                &account,
+                8,
+                &mut current,
+                0x0160,
+                &physical_loot_open_body()
+            )
+            .await
+        );
+        assert!(
+            observations.try_recv().is_err(),
+            "unkeyed request has physical evidence only"
+        );
+        authority.player_attached_manual_off();
+        account.ownership_state.send_replace(authority.snapshot());
+        abandon_bot_loot(&account, &mut current).await;
+        assert!(
+            observations.try_recv().is_err(),
+            "unkeyed retirement is not a semantic close"
+        );
+        let old = current
+            .as_mut()
+            .expect("known physical window remains unresolved");
+        assert!(old.opened && old.interrupted && old.collect.is_empty() && !old.visibly_looting());
+        assert!(
+            old.take_due(tokio::time::Instant::now() + Duration::from_secs(10))
+                .is_none()
+        );
+        assert!(old.blocks_taxi());
+        abandon_bot_loot(&account, &mut current).await;
+        assert!(current.is_some());
+        assert!(
+            observations.try_recv().is_err(),
+            "semantic retirement is one-shot"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_loot_delayed_old_open_not_adopted_by_new_authority_on_same_writer() {
+        let (account, mut authority, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        authority.player_attached_manual_off();
+        account.ownership_state.send_replace(authority.snapshot());
+        // A matching delayed response while the player owns the same writer
+        // must not be suppressed or collected by the retired bot request.
+        assert!(
+            !observe_bot_loot(
+                &account,
+                8,
+                &mut current,
+                0x0160,
+                &physical_loot_open_body()
+            )
+            .await
+        );
+        let old = current
+            .as_mut()
+            .expect("retain unresolved physical evidence");
+        assert!(old.opened && old.interrupted && old.collect.is_empty());
+        assert!(old.blocks_taxi());
+        assert!(old.take_due(now + BOT_LOOT_OPEN_TIMEOUT).is_none());
+        assert!(
+            observations.try_recv().is_err(),
+            "no old bot open or completion"
+        );
+        authority.player_attached_bot_on();
+        account.ownership_state.send_replace(authority.snapshot());
+        // A new semantic epoch/world on the same socket is not physical proof
+        // that the old request/window closed.
+        assert!(
+            !observe_bot_loot(
+                &account,
+                9,
+                &mut current,
+                0x0160,
+                &physical_loot_open_body()
+            )
+            .await
+        );
+        let old = current
+            .as_ref()
+            .expect("retain same-writer barrier across semantic fence");
+        assert!(old.opened && old.blocks_taxi());
+        assert!(!old.is_current(authority.snapshot(), 9));
+        let same_target_command = GameplayCommand::Loot(EntityId(42));
+        assert!(bot_loot_blocks_admission(
+            current.as_ref(),
+            bot_loot_target_for_command(&same_target_command).is_some(),
+            false
+        ));
+        assert!(bot_loot_blocks_admission(current.as_ref(), false, true));
+        assert!(!bot_loot_blocks_admission(current.as_ref(), false, false));
+        assert!(observations.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn physical_loot_retired_unambiguous_terminal_and_manual_write_ambiguity() {
+        let (account, mut authority, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        authority.player_attached_manual_off();
+        account.ownership_state.send_replace(authority.snapshot());
+        abandon_bot_loot(&account, &mut current).await;
+        let mut rejection = 42_u64.to_le_bytes().to_vec();
+        rejection.extend([0, 6]);
+        assert!(!observe_bot_loot(&account, 8, &mut current, 0x0160, &rejection).await);
+        assert!(
+            current.is_none(),
+            "unambiguous old initial rejection settles physical uncertainty only"
+        );
+        assert!(observations.try_recv().is_err());
+
+        let mut current = Some(exact_loot_fixture());
+        current.as_mut().unwrap().request_written(now);
+        abandon_bot_loot(&account, &mut current).await;
+        // The production relay calls this only after an actual client write.
+        record_manual_loot_write(
+            &mut current,
+            &ClientFrame {
+                opcode: 0x015D,
+                body: 42_u64.to_le_bytes().to_vec(),
+            },
+        );
+        assert!(!observe_bot_loot(&account, 8, &mut current, 0x0160, &rejection).await);
+        assert!(current.as_ref().unwrap().manual_ambiguous);
+        assert!(
+            !observe_bot_loot(
+                &account,
+                8,
+                &mut current,
+                0x0160,
+                &physical_loot_open_body()
+            )
+            .await
+        );
+        let mut release = 42_u64.to_le_bytes().to_vec();
+        release.push(1);
+        assert!(!observe_bot_loot(&account, 8, &mut current, 0x0161, &release).await);
+        let old = current
+            .as_mut()
+            .expect("untagged old/manual response is not definitive");
+        assert!(old.opened && old.take_due(now + Duration::from_secs(10)).is_none());
+        assert!(bot_loot_blocks_admission(current.as_ref(), true, false));
+        assert!(bot_loot_blocks_admission(current.as_ref(), false, true));
+        assert!(!bot_loot_blocks_admission(current.as_ref(), false, false));
+        assert!(observations.try_recv().is_err());
+        // A genuinely new writer begins with no old local lease.
+        assert!(!bot_loot_blocks_admission(None, true, true));
+    }
+
+    async fn physical_loot_manual_cast_response_fixture(
+        command: GameplayCommand,
+        expected_taint: bool,
+    ) {
+        let (account, mut authority, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        current
+            .as_mut()
+            .unwrap()
+            .request_written(tokio::time::Instant::now());
+        authority.player_attached_manual_off();
+        account.ownership_state.send_replace(authority.snapshot());
+        abandon_bot_loot(&account, &mut current).await;
+        let (frame, movement) = encode_gameplay_command(
+            command,
+            Some(EntityId(9)),
+            None,
+            0,
+            &mut MovementClock::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.opcode, 0x012E);
+        assert!(movement.is_none());
+        // Invoke the same post-successful-write helper as the attended relay.
+        // This fixture supplies the real encoded command, without a socket.
+        record_manual_loot_write(&mut current, &frame);
+        let mut rejection = 42_u64.to_le_bytes().to_vec();
+        rejection.extend([0, 6]);
+        assert!(!observe_bot_loot(&account, 8, &mut current, 0x0160, &rejection).await);
+        if expected_taint {
+            let old = current
+                .as_mut()
+                .expect("manual loot-capable cast may still open after old rejection");
+            assert!(old.manual_ambiguous && old.authority_retired);
+            assert!(
+                old.take_due(tokio::time::Instant::now() + BOT_LOOT_OPEN_TIMEOUT)
+                    .is_none()
+            );
+            let mut release = 42_u64.to_le_bytes().to_vec();
+            release.push(1);
+            assert!(!observe_bot_loot(&account, 8, &mut current, 0x0161, &release).await);
+            assert!(bot_loot_blocks_admission(current.as_ref(), true, false));
+        } else {
+            assert!(
+                current.is_none(),
+                "ordinary cast did not introduce a competing loot request"
+            );
+        }
+        assert!(observations.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_skinning_cast_taints_same_target() {
+        physical_loot_manual_cast_response_fixture(
+            GameplayCommand::SkinCorpse {
+                spell: 8613,
+                target: EntityId(42),
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_gathering_cast_taints_same_target() {
+        physical_loot_manual_cast_response_fixture(
+            GameplayCommand::GatherResource {
+                spell: 2575,
+                target: EntityId(42),
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_quest_object_cast_taints_same_target() {
+        physical_loot_manual_cast_response_fixture(
+            GameplayCommand::CastGameObject {
+                spell: QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID,
+                target: EntityId(42),
+                report_use: true,
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_processing_cast_taints_same_target() {
+        use wow_domain::gathering::{ProfessionItemSelection, ProfessionProcess};
+        physical_loot_manual_cast_response_fixture(
+            GameplayCommand::ProcessProfessionItem {
+                operation: ProfessionProcess::Disenchant,
+                selection: ProfessionItemSelection {
+                    item: 2447,
+                    item_guid: EntityId(42),
+                    backpack_slot: 23,
+                    stack_count: 1,
+                },
+            },
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_fishing_cast_taints_existing_uncertainty() {
+        physical_loot_manual_cast_response_fixture(GameplayCommand::Fish, true).await;
+    }
+
+    #[tokio::test]
+    async fn physical_loot_manual_ordinary_damage_cast_does_not_taint() {
+        physical_loot_manual_cast_response_fixture(
+            GameplayCommand::Cast {
+                spell: 133,
+                target: Some(EntityId(42)),
+            },
+            false,
+        )
+        .await;
+    }
+
+    #[test]
+    fn physical_loot_manual_truncated_cast_and_read_only_do_not_taint() {
+        let mut current = Some(exact_loot_fixture());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        current.as_mut().unwrap().retire_authority(now);
+        let (mut frame, _) = encode_gameplay_command(
+            GameplayCommand::SkinCorpse {
+                spell: 8613,
+                target: EntityId(42),
+            },
+            Some(EntityId(9)),
+            None,
+            0,
+            &mut MovementClock::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(known_manual_loot_cast(&frame.body));
+        // A valid frame that was never written does not taint the lease.
+        assert!(!current.as_ref().unwrap().manual_ambiguous);
+        let original = frame.body.clone();
+        for invalid in [
+            original[..9].to_vec(),
+            original[..original.len() - 1].to_vec(),
+            {
+                let mut body = original.clone();
+                body.push(1);
+                body
+            },
+            {
+                let mut body = original.clone();
+                body[5] = 1;
+                body
+            },
+            {
+                let mut body = original.clone();
+                body[6] = 0;
+                body
+            },
+            {
+                let mut body = original[..10].to_vec();
+                body.push(0);
+                body
+            },
+        ] {
+            frame.body = invalid;
+            assert!(!known_manual_loot_cast(&frame.body));
+            record_manual_loot_write(&mut current, &frame);
+            assert!(!current.as_ref().unwrap().manual_ambiguous);
+        }
+        record_manual_loot_write(
+            &mut current,
+            &ClientFrame {
+                opcode: 0x0186,
+                body: vec![],
+            },
+        ); // read-only query
+        assert!(!current.as_ref().unwrap().manual_ambiguous);
+    }
+
+    #[test]
+    fn physical_loot_shared_taxi_gate_allows_expired_potential_nonloot_only() {
+        let mut lease = exact_loot_fixture();
+        lease.potential_nonloot = true;
+        let now = tokio::time::Instant::now();
+        lease.request_written(now);
+        lease.retire_authority(now);
+        assert!(bot_loot_blocks_admission(Some(&lease), false, true));
+        assert!(lease.take_due(now + BOT_LOOT_OPEN_TIMEOUT).is_none());
+        assert!(!bot_loot_blocks_admission(Some(&lease), false, true));
+        assert!(bot_loot_blocks_admission(Some(&lease), true, false));
+        assert!(!bot_loot_blocks_admission(Some(&lease), false, false));
+        assert!(!lease.observe_retired(
+            0x0160,
+            &physical_loot_open_body(),
+            now + BOT_LOOT_OPEN_TIMEOUT
+        ));
+        assert!(bot_loot_blocks_admission(Some(&lease), false, true));
+    }
+
+    fn exact_semantic_proxy_fixture(
+        kind: wow_control_proto::PhysicalLootKind,
+    ) -> (
+        AccountRuntime,
+        mpsc::Receiver<SessionMessage>,
+        BotLootLease,
+        wow_control_proto::LootAdmissionKey,
+    ) {
+        let (account, authority, rx) = physical_loot_account_fixture();
+        let writer = account.writer_sessions.allocate().unwrap();
+        assert!(account.writer_sessions.register_test_writer(writer));
+        let owner = authority.snapshot();
+        let command = match kind {
+            wow_control_proto::PhysicalLootKind::Direct => GameplayCommand::Loot(EntityId(42)),
+            wow_control_proto::PhysicalLootKind::ObjectUse => {
+                GameplayCommand::UseGameObject(EntityId(42))
+            }
+            wow_control_proto::PhysicalLootKind::QuestObject => GameplayCommand::CastGameObject {
+                spell: QUEST_ITEM_GAMEOBJECT_OPEN_SPELL_ID,
+                target: EntityId(42),
+                report_use: true,
+            },
+            wow_control_proto::PhysicalLootKind::FishingBobber => {
+                GameplayCommand::UseFishingBobber(EntityId(42))
+            }
+            wow_control_proto::PhysicalLootKind::Resource => GameplayCommand::GatherResource {
+                spell: 2366,
+                target: EntityId(42),
+            },
+            wow_control_proto::PhysicalLootKind::Skin => GameplayCommand::SkinCorpse {
+                spell: 8613,
+                target: EntityId(42),
+            },
+            wow_control_proto::PhysicalLootKind::Processing { loot_type } => {
+                use wow_domain::gathering::{ProfessionItemSelection, ProfessionProcess};
+                let operation = match loot_type {
+                    4 => ProfessionProcess::Disenchant,
+                    7 => ProfessionProcess::Prospecting,
+                    8 => ProfessionProcess::Milling,
+                    _ => panic!("fixture processing kind"),
+                };
+                GameplayCommand::ProcessProfessionItem {
+                    operation,
+                    selection: ProfessionItemSelection {
+                        item: 2447,
+                        item_guid: EntityId(42),
+                        backpack_slot: 23,
+                        stack_count: operation.input_count(),
+                    },
+                }
+            }
+        };
+        let identity = crate::configured_session::AdmissionIdentity {
+            scope: crate::configured_session::admission_receipts::AdmissionScope {
+                account: account.config.account,
+                lane: account.config.lane,
+                worker: account.config.worker.unwrap(),
+                writer,
+                world: 8,
+                owner: owner.generation,
+                epoch: owner.movement_epoch,
+            },
+            action: wow_domain::ActionId(91),
+            sequence: 1,
+        };
+        let dispatch = crate::configured_session::GameplayDispatch::BotAction {
+            writer,
+            admission: Some(Box::new(identity)),
+            command: command.clone(),
+            action_id: Some(identity.action),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: identity.sequence,
+            world_generation: 8,
+        };
+        let lease = BotLootLease::for_command(&command, &dispatch).unwrap();
+        let key = lease.semantic_key().unwrap();
+        (account, rx, lease, key)
+    }
+
+    fn exact_semantic_proxy_message(
+        rx: &mut mpsc::Receiver<SessionMessage>,
+    ) -> wow_control_proto::LootSemanticEvent {
+        let SessionMessage::Writer { event, .. } =
+            rx.try_recv().expect("ordered exact typed event")
+        else {
+            panic!("unscoped event");
+        };
+        let SessionMessage::LootSemantic(event) = *event else {
+            panic!("legacy or wrong semantic event");
+        };
+        event
+    }
+
+    fn loot_type_test_packet(guid: u64, loot_type: u8, slots: &[(u8, u8)]) -> Vec<u8> {
+        let mut body = guid.to_le_bytes().to_vec();
+        body.push(loot_type);
+        body.extend_from_slice(&7_u32.to_le_bytes());
+        body.push(slots.len().try_into().unwrap());
+        for &(slot, slot_type) in slots {
+            let mut record = [0_u8; 22];
+            record[0] = slot;
+            record[1..5].copy_from_slice(&100_u32.to_le_bytes());
+            record[5..9].copy_from_slice(&1_u32.to_le_bytes());
+            record[21] = slot_type;
+            body.extend_from_slice(&record);
+        }
+        body
+    }
+
+    #[test]
+    fn loot_type_parser_sparse_visible_slot_bound() {
+        let valid = loot_type_test_packet(42, 1, &[(17, 0), (4, 4), (2, 1), (5, 2), (8, 3)]);
+        let parsed = parse_loot_response(&valid).expect("sparse slot 17 and existing eligibility");
+        assert_eq!(parsed.slots, vec![17, 4]);
+        assert!(parsed.unavailable_slots);
+        assert!(parse_loot_response(&valid[..valid.len() - 1]).is_none());
+        for slot in [18, 255] {
+            assert!(
+                parse_loot_response(&loot_type_test_packet(42, 1, &[(slot, 0)])).is_none(),
+                "invalid visible slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn loot_type_parser_only_normalized_stock_nonzero_types() {
+        for loot_type in [1, 2, 3, 4, 6, 7, 8] {
+            assert_eq!(
+                parse_loot_response(&loot_type_test_packet(42, loot_type, &[]))
+                    .unwrap()
+                    .loot_type,
+                loot_type
+            );
+        }
+        for loot_type in [5, 9, 20, 21, 22, 255] {
+            assert!(
+                parse_loot_response(&loot_type_test_packet(42, loot_type, &[])).is_none(),
+                "unrecognized or server-normalized type {loot_type}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_supported_kind_mapping() {
+        use wow_control_proto::{LootSemanticPhase as P, PhysicalLootKind as K};
+        for (kind, loot_type) in [
+            (K::Direct, 1),
+            (K::ObjectUse, 1),
+            (K::ObjectUse, 3),
+            (K::FishingBobber, 3),
+            (K::Resource, 6),
+            (K::Skin, 6),
+            (K::QuestObject, 6),
+            (K::Processing { loot_type: 4 }, 4),
+            (K::Processing { loot_type: 7 }, 7),
+            (K::Processing { loot_type: 8 }, 8),
+        ] {
+            let (account, mut rx, lease, key) = exact_semantic_proxy_fixture(kind);
+            let mut current = None;
+            install_written_bot_loot(
+                &account,
+                &mut current,
+                lease,
+                account.writer_sessions.current().unwrap(),
+            );
+            assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+            assert!(
+                observe_bot_loot(
+                    &account,
+                    8,
+                    &mut current,
+                    0x0160,
+                    &loot_type_test_packet(42, loot_type, &[(17, 4)])
+                )
+                .await
+            );
+            assert!(
+                matches!(exact_semantic_proxy_message(&mut rx),wow_control_proto::LootSemanticEvent {
+                key: received, phase: P::OpenObserved {loot_type: actual,..}
+            } if received==key && actual==loot_type),
+                "{kind:?}/{loot_type}"
+            );
+            let lease = current.as_mut().unwrap();
+            assert!(lease.opened && lease.response_seen);
+            assert_eq!(
+                lease.take_due(lease.deadline.unwrap()).unwrap().opcode,
+                0x015E
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    async fn loot_type_proxy_unclassified_response_retains_fence(
+        kind: wow_control_proto::PhysicalLootKind,
+        body: Vec<u8>,
+    ) {
+        let (account, mut rx, lease, key) = exact_semantic_proxy_fixture(kind);
+        let mut current = None;
+        install_written_bot_loot(
+            &account,
+            &mut current,
+            lease,
+            account.writer_sessions.current().unwrap(),
+        );
+        assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+        observe_bot_loot(&account, 8, &mut current, 0x0160, &body).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported response cannot publish typed open"
+        );
+        let lease = current.as_mut().expect("possible physical window retained");
+        assert!(
+            lease
+                .take_due(
+                    tokio::time::Instant::now() + BOT_LOOT_OPEN_TIMEOUT + BOT_LOOT_RELEASE_TIMEOUT
+                )
+                .is_none(),
+            "no auto collection or speculative release for unsupported response"
+        );
+        assert!(bot_loot_blocks_admission(current.as_ref(), true, false));
+        assert!(bot_loot_blocks_admission(current.as_ref(), false, true));
+        let (opcode, release) = initial_rejection_packet(false);
+        observe_bot_loot(&account, 8, &mut current, opcode, &release).await;
+        assert!(
+            current.is_some(),
+            "untagged release cannot prove unsupported window cleared"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported response cannot convert to typed terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_direct_skin_remnant_is_not_supported_without_context() {
+        loot_type_proxy_unclassified_response_retains_fence(
+            wow_control_proto::PhysicalLootKind::Direct,
+            loot_type_test_packet(42, 6, &[(0, 0)]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_mismatched_processing_keeps_physical_uncertainty() {
+        loot_type_proxy_unclassified_response_retains_fence(
+            wow_control_proto::PhysicalLootKind::Processing { loot_type: 8 },
+            loot_type_test_packet(42, 4, &[]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_unknown_object_response_keeps_physical_uncertainty() {
+        loot_type_proxy_unclassified_response_retains_fence(
+            wow_control_proto::PhysicalLootKind::ObjectUse,
+            loot_type_test_packet(42, 255, &[]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_malformed_matching_response_keeps_physical_uncertainty() {
+        loot_type_proxy_unclassified_response_retains_fence(
+            wow_control_proto::PhysicalLootKind::ObjectUse,
+            loot_type_test_packet(42, 1, &[(18, 0)]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn loot_type_proxy_wrong_guid_remains_unassociated_then_exact_type_zero() {
+        let (account, mut rx, lease, key) =
+            exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::FishingBobber);
+        let mut current = None;
+        install_written_bot_loot(
+            &account,
+            &mut current,
+            lease,
+            account.writer_sessions.current().unwrap(),
+        );
+        assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+        assert!(
+            !observe_bot_loot(
+                &account,
+                8,
+                &mut current,
+                0x0160,
+                &loot_type_test_packet(43, 3, &[])
+            )
+            .await
+        );
+        assert!(!current.as_ref().unwrap().response_seen);
+        assert!(rx.try_recv().is_err());
+        let (opcode, body) = initial_rejection_packet(true);
+        assert!(observe_bot_loot(&account, 8, &mut current, opcode, &body).await);
+        assert!(matches!(
+            exact_semantic_proxy_message(&mut rx).phase,
+            wow_control_proto::LootSemanticPhase::InitialRejected {
+                form: wow_control_proto::LootInitialRejection::TypeZero { .. },
+                ..
+            }
+        ));
+        assert!(current.is_none());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_actual_primary_open_close_no_dual_legacy() {
+        let (account, mut rx, lease, key) =
+            exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
+        let writer = account.writer_sessions.current().unwrap();
+        let mut current = None;
+        assert!(
+            write_primary_after_cleanup(|| true, async { Ok(()) }, None, false)
+                .await
+                .unwrap()
+        );
+        install_written_bot_loot(&account, &mut current, lease, writer);
+        let written = exact_semantic_proxy_message(&mut rx);
+        assert_eq!(written.key, key);
+        let wow_control_proto::LootSemanticPhase::PrimaryWritten { physical_revision } =
+            written.phase
+        else {
+            panic!("expected written phase");
+        };
+        let mut opened = 42_u64.to_le_bytes().to_vec();
+        opened.push(1);
+        opened.extend(0_u32.to_le_bytes());
+        opened.push(0);
+        assert!(observe_bot_loot(&account, 8, &mut current, 0x0160, &opened).await);
+        let open = exact_semantic_proxy_message(&mut rx);
+        assert_eq!(open.key, key);
+        assert!(
+            matches!(open.phase,wow_control_proto::LootSemanticPhase::OpenObserved {physical_revision:r,loot_type:1} if r>physical_revision)
+        );
+        let lease = current.as_mut().unwrap();
+        let due = lease.deadline.unwrap();
+        assert_eq!(lease.take_due(due).unwrap().opcode, 0x015F);
+        lease.release_written(due);
+        let (opcode, body) = initial_rejection_packet(false);
+        assert!(observe_bot_loot(&account, 8, &mut current, opcode, &body).await);
+        let close = exact_semantic_proxy_message(&mut rx);
+        assert_eq!(close.key, key);
+        assert!(matches!(
+            close.phase,
+            wow_control_proto::LootSemanticPhase::Closed {
+                collection_complete: true,
+                ..
+            }
+        ));
+        assert!(current.is_none() && rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_primary_before_required_auxiliary_skip() {
+        let (account, mut rx, lease, key) =
+            exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::QuestObject);
+        let writer = account.writer_sessions.current().unwrap();
+        let mut current = None;
+        assert!(
+            write_primary_after_cleanup(|| true, async { Ok(()) }, None, true)
+                .await
+                .unwrap()
+        );
+        install_written_bot_loot(&account, &mut current, lease, writer);
+        assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+        assert!(
+            !write_required_auxiliary(|| false, async { panic!("must not poll auxiliary") }, None)
+                .await
+                .unwrap()
+        );
+        assert!(current.as_ref().unwrap().request_written);
+        assert!(
+            rx.try_recv().is_err(),
+            "auxiliary skip cannot fabricate a terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_initial_release_and_type_zero_exact_not_dual() {
+        for type_zero in [false, true] {
+            let (account, mut rx, lease, key) =
+                exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
+            let mut current = None;
+            install_written_bot_loot(
+                &account,
+                &mut current,
+                lease,
+                account.writer_sessions.current().unwrap(),
+            );
+            assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+            let (opcode, body) = initial_rejection_packet(type_zero);
+            assert!(observe_bot_loot(&account, 8, &mut current, opcode, &body).await);
+            let terminal = exact_semantic_proxy_message(&mut rx);
+            assert_eq!(terminal.key, key);
+            assert!(matches!(
+                (type_zero, terminal.phase),
+                (
+                    false,
+                    wow_control_proto::LootSemanticPhase::InitialRejected {
+                        form: wow_control_proto::LootInitialRejection::ReleaseForm,
+                        ..
+                    }
+                ) | (
+                    true,
+                    wow_control_proto::LootSemanticPhase::InitialRejected {
+                        form: wow_control_proto::LootInitialRejection::TypeZero { error: Some(6) },
+                        ..
+                    }
+                )
+            ));
+            assert!(current.is_none() && rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_unique_no_primary_and_started_unknown_are_distinct() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionDelivery, ReceiptAdmissionLedger,
+        };
+        for started in [false, true] {
+            let (account, mut rx, lease, key) =
+                exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
+            let identity = lease.admission.unwrap();
+            let ledger = ReceiptAdmissionLedger::default();
+            let now = std::time::Instant::now();
+            ledger.prepare(identity, now);
+            ledger.record_queue(
+                identity,
+                &wow_control_proto::ActionTransportResult::Accepted,
+                now,
+            );
+            let session = account.session_tx.clone();
+            let mut delivery = AdmissionDelivery::new(
+                ledger,
+                identity,
+                DiagnosticLogger::new("exact-test", Vec::new()),
+            )
+            .with_loot_terminal_sink(move |phase| {
+                emit_loot_semantic(
+                    &session,
+                    wow_control_proto::LootSemanticEvent { key, phase },
+                )
+            });
+            if started {
+                assert!(
+                    write_primary_after_cleanup(
+                        || true,
+                        async { Err(anyhow::anyhow!("write uncertain")) },
+                        Some(&mut delivery),
+                        false
+                    )
+                    .await
+                    .is_err()
+                );
+            } else {
+                assert!(
+                    !write_primary_after_cleanup(
+                        || false,
+                        async { panic!("must not poll") },
+                        Some(&mut delivery),
+                        false
+                    )
+                    .await
+                    .unwrap()
+                );
+            }
+            drop(delivery);
+            let event = exact_semantic_proxy_message(&mut rx);
+            assert_eq!(event.key, key);
+            assert_eq!(
+                event.phase,
+                if started {
+                    wow_control_proto::LootSemanticPhase::PrimaryUnknown
+                } else {
+                    wow_control_proto::LootSemanticPhase::RejectedBeforeWrite
+                }
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_unopened_authority_revocation_once_no_close() {
+        let (account, mut rx, lease, key) =
+            exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
+        let mut current = None;
+        install_written_bot_loot(
+            &account,
+            &mut current,
+            lease,
+            account.writer_sessions.current().unwrap(),
+        );
+        assert_eq!(exact_semantic_proxy_message(&mut rx).key, key);
+        abandon_bot_loot(&account, &mut current).await;
+        let event = exact_semantic_proxy_message(&mut rx);
+        assert_eq!(event.key, key);
+        assert_eq!(
+            event.phase,
+            wow_control_proto::LootSemanticPhase::AuthorityRevoked
+        );
+        assert!(current.as_ref().unwrap().authority_retired);
+        abandon_bot_loot(&account, &mut current).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_proxy_no_immutable_key_has_only_physical_effect() {
+        let (account, mut rx, lease, _) =
+            exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::ObjectUse);
+        let mut lease = lease;
+        lease.admission = None;
+        let mut current = None;
+        install_written_bot_loot(
+            &account,
+            &mut current,
+            lease,
+            account.writer_sessions.current().unwrap(),
+        );
+        assert!(
+            observe_bot_loot(
+                &account,
+                8,
+                &mut current,
+                0x0160,
+                &physical_loot_open_body()
+            )
+            .await
+        );
+        assert!(current.as_ref().unwrap().opened);
+        assert!(
+            rx.try_recv().is_err(),
+            "no generic Bot open without immutable key"
+        );
+    }
+
+    fn initial_rejection_fixture(
+        indirect: bool,
+        action: Option<wow_domain::ActionId>,
+    ) -> BotLootLease {
+        use crate::{
+            configured_session::GameplayDispatch,
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let command = if indirect {
+            GameplayCommand::UseGameObject(EntityId(42))
+        } else {
+            GameplayCommand::Loot(EntityId(42))
+        };
+        let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
+            command: command.clone(),
+            action_id: action,
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 1,
+            world_generation: 8,
+        };
+        BotLootLease::for_command(&command, &dispatch).unwrap()
+    }
+
+    fn initial_rejection_packet(type_zero: bool) -> (u32, Vec<u8>) {
+        let mut body = 42_u64.to_le_bytes().to_vec();
+        if type_zero {
+            body.extend([0, 6]);
+            (0x0160, body)
+        } else {
+            body.push(1);
+            (0x0161, body)
+        }
+    }
+
+    fn initial_rejection_messages(
+        receiver: &mut mpsc::Receiver<SessionMessage>,
+    ) -> Vec<ProtocolObservation> {
+        let mut messages = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            let SessionMessage::Writer { event, .. } = message else {
+                panic!("unexpected unscoped observation");
+            };
+            let SessionMessage::Observation(observation) = *event else {
+                panic!("unexpected session event");
+            };
+            messages.push(observation);
+        }
+        messages
+    }
+
+    async fn initial_rejection_case(
+        type_zero: bool,
+        indirect: bool,
+        legacy: bool,
+        interrupted: bool,
+        expired: bool,
+        written: bool,
+    ) -> Vec<ProtocolObservation> {
+        let (account, _, mut observations) = physical_loot_account_fixture();
+        let action = (!legacy).then_some(wow_domain::ActionId(91));
+        let mut lease = initial_rejection_fixture(indirect, action);
+        let now = tokio::time::Instant::now();
+        if written {
+            lease.request_written(if expired {
+                now - BOT_LOOT_OPEN_TIMEOUT
+            } else {
+                now
+            });
+        }
+        if interrupted {
+            lease.interrupt(now);
+        }
+        let (opcode, body) = initial_rejection_packet(type_zero);
+        let mut current = Some(lease);
+        observe_bot_loot(&account, 8, &mut current, opcode, &body).await;
+        if written {
+            assert!(
+                current.is_none(),
+                "exact unambiguous initial negative settles local physical evidence"
+            );
+        }
+        initial_rejection_messages(&mut observations)
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_action_without_immutable_key_is_physical_only() {
+        let events = initial_rejection_case(false, false, false, false, false, true).await;
+        assert!(events.is_empty());
+        // The modern keyed equivalent is tested by
+        // loot_exact_semantic_proxy_initial_release_and_type_zero_exact_not_dual.
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_direct_type_zero_cannot_reject_newer_same_target_intent() {
+        let (account, _, mut observations) = physical_loot_account_fixture();
+        let mut old = initial_rejection_fixture(false, Some(wow_domain::ActionId(91)));
+        old.request_written(tokio::time::Instant::now());
+        let mut current = Some(old);
+        // Model distinct newer worker semantic intent B for the same target.
+        // Local admission is not a wire write. The real shared physical gate
+        // prevents replacement of A, but the target-only legacy event could
+        // still retire B in the worker. This is not a worker integration test.
+        let newer = initial_rejection_fixture(false, Some(wow_domain::ActionId(92)));
+        assert_eq!(newer.target, current.as_ref().unwrap().target);
+        assert_ne!(
+            newer.direct_loot_action,
+            current.as_ref().unwrap().direct_loot_action
+        );
+        assert!(!newer.request_written);
+        assert!(bot_loot_blocks_admission(current.as_ref(), true, false));
+        let (opcode, body) = initial_rejection_packet(true);
+        assert!(observe_bot_loot(&account, 8, &mut current, opcode, &body).await);
+        assert!(
+            current.is_none(),
+            "actual exact rejection settles A's physical request"
+        );
+        assert!(
+            initial_rejection_messages(&mut observations).is_empty(),
+            "the legacy target-only rejection cannot identify A versus B"
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_indirect_release_form_has_no_semantic_consumer() {
+        assert!(
+            initial_rejection_case(false, true, false, false, false, true)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_indirect_type_zero_has_no_exact_semantic_consumer() {
+        assert!(
+            initial_rejection_case(true, true, false, false, false, true)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_legacy_actionless_direct_does_not_claim_semantic_failure() {
+        for type_zero in [false, true] {
+            assert!(
+                initial_rejection_case(type_zero, false, true, false, false, true)
+                    .await
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_interrupted_release_form_does_not_confirm_closed_window() {
+        assert!(
+            initial_rejection_case(false, false, false, true, false, true)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_expired_release_form_does_not_confirm_closed_window() {
+        assert!(
+            initial_rejection_case(false, false, false, false, true, true)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_type_zero_after_interrupt_or_expiry_does_not_claim_failure() {
+        assert!(
+            initial_rejection_case(true, false, false, true, false, true)
+                .await
+                .is_empty()
+        );
+        assert!(
+            initial_rejection_case(true, false, false, false, true, true)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_unwritten_request_has_no_semantic_failure() {
+        for type_zero in [false, true] {
+            assert!(
+                initial_rejection_case(type_zero, false, false, false, false, false)
+                    .await
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_wrong_guid_shape_and_flag_does_not_settle() {
+        let (account, _, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        current
+            .as_mut()
+            .unwrap()
+            .request_written(tokio::time::Instant::now());
+        for type_zero in [false, true] {
+            let (opcode, body) = initial_rejection_packet(type_zero);
+            let mut wrong = body.clone();
+            wrong[0] ^= 1;
+            assert!(!observe_bot_loot(&account, 8, &mut current, opcode, &wrong).await);
+            assert!(
+                !observe_bot_loot(&account, 8, &mut current, opcode, &body[..body.len() - 1]).await
+            );
+            let mut trailing = body.clone();
+            trailing.push(1);
+            assert!(!observe_bot_loot(&account, 8, &mut current, opcode, &trailing).await);
+            if !type_zero {
+                let mut failed = body;
+                failed[8] = 0;
+                assert!(!observe_bot_loot(&account, 8, &mut current, opcode, &failed).await);
+            }
+            assert!(current.is_some());
+            assert!(initial_rejection_messages(&mut observations).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_rejection_actual_open_and_written_cleanup_retains_terminal_behavior() {
+        let (account, _, mut observations) = physical_loot_account_fixture();
+        let mut current = Some(exact_loot_fixture());
+        let now = tokio::time::Instant::now();
+        current.as_mut().unwrap().request_written(now);
+        let mut opened = 42_u64.to_le_bytes().to_vec();
+        opened.push(1);
+        opened.extend(0_u32.to_le_bytes());
+        opened.push(0);
+        assert!(observe_bot_loot(&account, 8, &mut current, 0x0160, &opened).await);
+        assert!(current.as_ref().unwrap().opened);
+        assert!(initial_rejection_messages(&mut observations).is_empty());
+        let lease = current.as_mut().unwrap();
+        let due = lease.deadline.unwrap();
+        assert_eq!(lease.take_due(due).unwrap().opcode, 0x015F);
+        lease.release_written(due);
+        let (opcode, body) = initial_rejection_packet(false);
+        assert!(observe_bot_loot(&account, 8, &mut current, opcode, &body).await);
+        assert!(current.is_none());
+        assert!(initial_rejection_messages(&mut observations).is_empty());
+    }
+
+    async fn delayed_cleanup_primary_fixture(retire: bool) -> (bool, bool, usize) {
+        use crate::{
+            configured_session::{GameplayDispatch, WorkerLifecycle},
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let worker = WorkerGeneration(1);
+        let (lifecycle, status) = watch::channel(WorkerLifecycle::Ready(worker));
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: Some(Box::new(key)),
+            command: GameplayCommand::Attack(EntityId(77)),
+            action_id: Some(key.action),
+            owned_stop_scope: None,
+            generation: owner.generation,
+            movement_epoch: owner.movement_epoch,
+            sequence: 2,
+            world_generation: 8,
+        };
+        let (started_tx, started) = oneshot::channel();
+        let (complete, complete_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            assert!(dispatch.is_current_for_worker(owner, 8, *status.borrow(), Some(worker)));
+            let mut lease = exact_loot_fixture();
+            let now = tokio::time::Instant::now();
+            lease.request_written(now);
+            lease.open(
+                &LootResponse {
+                    guid: 42,
+                    loot_type: 1,
+                    error: None,
+                    gold: 0,
+                    slots: vec![3],
+                    unavailable_slots: false,
+                },
+                now,
+            );
+            lease.interrupt(now);
+            let release = lease.take_due(now).expect("actual exact cleanup frame");
+            assert_eq!(release.opcode, 0x015F);
+            assert_eq!(release.body, 42_u64.to_le_bytes());
+            // Mock the awaited upstream cleanup write: no primary write can
+            // begin until this one completes successfully.
+            started_tx.send(()).unwrap();
+            complete_rx.await.unwrap();
+            lease.release_written(tokio::time::Instant::now());
+            let mut primary_writes = 0;
+            let written = write_primary_after_cleanup(
+                || dispatch.is_current_for_worker(owner, 8, *status.borrow(), Some(worker)),
+                async {
+                    primary_writes += 1;
+                    Ok(())
+                },
+                Some(&mut delivery),
+                false,
+            )
+            .await
+            .unwrap();
+            drop(delivery);
+            let record = ledger.get(key).unwrap();
+            use crate::configured_session::admission_receipts::{AdmissionState, WriteProgress};
+            if written {
+                assert_eq!(record.state, AdmissionState::Written);
+                assert_eq!(record.progress, WriteProgress::CompleteWritten);
+            } else {
+                assert_eq!(record.state, AdmissionState::RejectedBeforeWrite);
+                assert_eq!(record.progress, WriteProgress::NotObserved);
+            }
+            (written, lease.release_sent, primary_writes)
+        });
+        started.await.unwrap();
+        if retire {
+            lifecycle.send_replace(WorkerLifecycle::Retired(worker));
+        }
+        complete.send(()).unwrap();
+        task.await.unwrap()
+    }
+
+    fn writer_outcome_fixture() -> (
+        crate::configured_session::admission_receipts::ReceiptAdmissionLedger,
+        crate::configured_session::AdmissionIdentity,
+        crate::configured_session::admission_receipts::AdmissionDelivery,
+    ) {
+        use crate::configured_session::{
+            WriterSessionId,
+            admission_receipts::{AdmissionDelivery, AdmissionScope, ReceiptAdmissionLedger},
+        };
+        use crate::ownership::{AccountOwnership, ControlMode};
+        let owner = AccountOwnership::new(ControlMode::Bot).snapshot();
+        let key = crate::configured_session::AdmissionIdentity {
+            scope: AdmissionScope {
+                account: wow_domain::AccountId(1),
+                lane: wow_domain::LaneId(1),
+                worker: WorkerGeneration(1),
+                writer: WriterSessionId(1),
+                world: 8,
+                owner: owner.generation,
+                epoch: owner.movement_epoch,
+            },
+            action: wow_domain::ActionId(91),
+            sequence: 2,
+        };
+        let ledger = ReceiptAdmissionLedger::default();
+        ledger.prepare(key, tokio::time::Instant::now().into_std());
+        ledger.record_queue(
+            key,
+            &wow_control_proto::ActionTransportResult::Accepted,
+            tokio::time::Instant::now().into_std(),
+        );
+        let delivery = AdmissionDelivery::new(
+            ledger.clone(),
+            key,
+            DiagnosticLogger::new("test-writer", Vec::new()),
+        );
+        (ledger, key, delivery)
+    }
+
+    #[tokio::test]
+    async fn exact_writer_zero_poll_rejection_is_not_a_write() {
+        use crate::configured_session::admission_receipts::{AdmissionState, WriteProgress};
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        let mut writes = 0;
+        assert!(
+            !write_primary_after_cleanup(
+                || false,
+                async {
+                    writes += 1;
+                    Ok(())
+                },
+                Some(&mut delivery),
+                false
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(writes, 0);
+        drop(delivery);
+        let record = ledger.get(key).unwrap();
+        assert_eq!(record.state, AdmissionState::RejectedBeforeWrite);
+        assert_eq!(record.progress, WriteProgress::NotObserved);
+    }
+
+    #[tokio::test]
+    async fn actual_primary_write_error_after_partial_bytes_is_unknown() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionState, AdmissionUnknown, WriteProgress,
+        };
+        struct PartialWriter {
+            bytes: usize,
+        }
+        impl tokio::io::AsyncWrite for PartialWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.bytes == 0 {
+                    self.bytes = 1;
+                    std::task::Poll::Ready(Ok(1))
+                } else {
+                    std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::BrokenPipe,
+                    )))
+                }
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        let mut writer = PartialWriter { bytes: 0 };
+        assert!(
+            write_primary_after_cleanup(
+                || true,
+                async {
+                    writer.write_all(&[1, 2, 3]).await?;
+                    Ok(())
+                },
+                Some(&mut delivery),
+                false
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(writer.bytes, 1);
+        drop(delivery);
+        let record = ledger.get(key).unwrap();
+        assert_eq!(
+            record.state,
+            AdmissionState::Unknown(AdmissionUnknown::PrimaryWriteUnknown)
+        );
+        assert_eq!(record.progress, WriteProgress::PrimaryStarted);
+    }
+
+    #[tokio::test]
+    async fn canceled_started_primary_write_is_unknown() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionState, AdmissionUnknown, WriteProgress,
+        };
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        let (started, observed) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            write_primary_after_cleanup(
+                || true,
+                async {
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<()>>().await
+                },
+                Some(&mut delivery),
+                false,
+            )
+            .await
+        });
+        observed.await.unwrap();
+        task.abort();
+        let _ = task.await;
+        let record = ledger.get(key).unwrap();
+        assert_eq!(
+            record.state,
+            AdmissionState::Unknown(AdmissionUnknown::PrimaryWriteUnknown)
+        );
+        assert_eq!(record.progress, WriteProgress::PrimaryStarted);
+    }
+
+    #[tokio::test]
+    async fn successful_primary_and_complete_compound_are_written_transport_only() {
+        use crate::configured_session::admission_receipts::{AdmissionState, WriteProgress};
+        for compound in [false, true] {
+            let (ledger, key, mut delivery) = writer_outcome_fixture();
+            assert!(
+                write_primary_after_cleanup(
+                    || true,
+                    async { Ok(()) },
+                    Some(&mut delivery),
+                    compound
+                )
+                .await
+                .unwrap()
+            );
+            if compound {
+                assert_eq!(
+                    ledger.get(key).unwrap().state,
+                    AdmissionState::PrimaryWritten
+                );
+                assert!(
+                    write_required_auxiliary(|| true, async { Ok(()) }, Some(&mut delivery))
+                        .await
+                        .unwrap()
+                );
+            }
+            let record = ledger.get(key).unwrap();
+            assert_eq!(record.state, AdmissionState::Written);
+            assert_eq!(record.progress, WriteProgress::CompleteWritten);
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_compound_preserves_primary_written_and_unknown_auxiliary() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionState, AdmissionUnknown, WriteProgress,
+        };
+        for failed in [false, true] {
+            let (ledger, key, mut delivery) = writer_outcome_fixture();
+            assert!(
+                write_primary_after_cleanup(|| true, async { Ok(()) }, Some(&mut delivery), true)
+                    .await
+                    .unwrap()
+            );
+            if failed {
+                assert!(
+                    write_required_auxiliary(
+                        || true,
+                        async { Err(anyhow::anyhow!("aux write failed")) },
+                        Some(&mut delivery)
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+            drop(delivery);
+            let record = ledger.get(key).unwrap();
+            assert_eq!(
+                record.state,
+                AdmissionState::Unknown(AdmissionUnknown::AuxiliaryWriteUnknown)
+            );
+            assert_eq!(record.progress, WriteProgress::PrimaryWritten);
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_compound_auxiliary_is_not_polled_after_primary() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionState, AdmissionUnknown, WriteProgress,
+        };
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        assert!(
+            write_primary_after_cleanup(|| true, async { Ok(()) }, Some(&mut delivery), true)
+                .await
+                .unwrap()
+        );
+        let mut writes = 0;
+        assert!(
+            !write_required_auxiliary(
+                || false,
+                async {
+                    writes += 1;
+                    Ok(())
+                },
+                Some(&mut delivery)
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(writes, 0);
+        drop(delivery);
+        let record = ledger.get(key).unwrap();
+        assert_eq!(
+            record.state,
+            AdmissionState::Unknown(AdmissionUnknown::AuxiliaryWriteUnknown)
+        );
+        assert_eq!(record.progress, WriteProgress::PrimaryWritten);
+    }
+
+    #[test]
+    fn duplicate_or_missing_delivery_claim_cannot_re_adopt_exact_identity() {
+        use crate::configured_session::admission_receipts::{AdmissionDelivery, AdmissionState};
+        let (ledger, key, first) = writer_outcome_fixture();
+        let duplicate = AdmissionDelivery::new(
+            ledger.clone(),
+            key,
+            DiagnosticLogger::new("duplicate", Vec::new()),
+        );
+        assert!(first.claimed());
+        assert!(!duplicate.claimed(), "only one exact delivery may claim");
+        drop(duplicate);
+        assert_eq!(ledger.get(key).unwrap().state, AdmissionState::Claimed);
+        let missing = crate::configured_session::AdmissionIdentity {
+            sequence: key.sequence + 1,
+            ..key
+        };
+        let absent = AdmissionDelivery::new(
+            ledger.clone(),
+            missing,
+            DiagnosticLogger::new("missing", Vec::new()),
+        );
+        assert!(!absent.claimed());
+        drop(absent);
+        assert!(ledger.get(missing).is_none());
+    }
+
+    #[tokio::test]
+    async fn retired_admission_keeps_actual_primary_progress_without_re_adoption() {
+        use crate::configured_session::admission_receipts::{
+            AdmissionState, AdmissionUnknown, WriteProgress,
+        };
+        let (ledger, key, mut delivery) = writer_outcome_fixture();
+        assert!(
+            write_primary_after_cleanup(|| true, async { Ok(()) }, Some(&mut delivery), true)
+                .await
+                .unwrap()
+        );
+        ledger.reap(None, std::time::Instant::now());
+        drop(delivery);
+        let record = ledger.get(key).unwrap();
+        assert_eq!(
+            record.state,
+            AdmissionState::Unknown(AdmissionUnknown::ScopeRetired)
+        );
+        assert_eq!(record.progress, WriteProgress::PrimaryWritten);
+    }
+
+    #[tokio::test]
+    async fn retired_worker_during_awaited_cleanup_cannot_start_primary_write() {
+        assert_eq!(
+            delayed_cleanup_primary_fixture(true).await,
+            (false, true, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn current_worker_after_awaited_cleanup_can_start_primary_write() {
+        assert_eq!(
+            delayed_cleanup_primary_fixture(false).await,
+            (true, true, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_manual_primary_write_does_not_depend_on_retired_worker() {
+        use crate::{
+            configured_session::{GameplayDispatch, WorkerLifecycle},
+            ownership::{AccountOwnership, ControlMode},
+        };
+        let owner = AccountOwnership::new(ControlMode::Manual).snapshot();
+        let stop = GameplayDispatch::proxy_handoff_stop(owner, 8, EntityId(1), 1).unwrap();
+        let mut writes = 0;
+        assert!(
+            write_primary_after_cleanup(
+                || stop.is_current_for_worker(
+                    owner,
+                    8,
+                    WorkerLifecycle::Retired(WorkerGeneration(1)),
+                    Some(WorkerGeneration(1))
+                ),
+                async {
+                    writes += 1;
+                    Ok(())
+                },
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn initial_exact_type_zero_rejection_never_schedules_a_speculative_release() {
+        let mut lease = exact_loot_fixture();
+        let now = tokio::time::Instant::now();
+        lease.request_written(now);
+        lease.open(
+            &LootResponse {
+                guid: 42,
+                loot_type: 0,
+                error: Some(6),
+                gold: 0,
+                slots: vec![],
+                unavailable_slots: false,
+            },
+            now,
+        );
+        assert!(lease.response_seen && !lease.opened && lease.collect.is_empty());
+        assert!(
+            lease.deadline.is_none(),
+            "initial authoritative rejection is not an opened window"
+        );
+        assert!(lease.take_due(now).is_none());
+        assert!(!lease.release_sent);
+    }
+
+    #[test]
+    fn matching_open_at_or_after_deadline_cannot_collect_regardless_of_timer_order() {
+        let now = tokio::time::Instant::now();
+        let response = LootResponse {
+            guid: 42,
+            loot_type: 1,
+            error: None,
+            gold: 7,
+            slots: vec![3],
+            unavailable_slots: false,
+        };
+        for offset in [Duration::ZERO, Duration::from_millis(1)] {
+            for timer_first in [false, true] {
+                let mut lease = exact_loot_fixture();
+                lease.request_written(now);
+                let at = lease.deadline.unwrap() + offset;
+                if timer_first {
+                    assert!(lease.take_due(at).is_none());
+                }
+                lease.open(&response, at);
+                assert!(lease.quarantined && lease.interrupted && lease.opened);
+                assert!(
+                    lease.collect.is_empty() && !lease.visibly_looting(),
+                    "overdue matching packet must never queue money or items"
+                );
+                let release = lease
+                    .take_due(at)
+                    .expect("actual late window allows exact cleanup");
+                assert_eq!(release.opcode, 0x015F);
+                assert_eq!(release.body, 42_u64.to_le_bytes());
+            }
+        }
+        let mut early = exact_loot_fixture();
+        early.request_written(now);
+        early.open(
+            &response,
+            early.deadline.unwrap() - Duration::from_millis(1),
+        );
+        assert!(early.visibly_looting());
+        assert_eq!(early.collect.len(), 2);
+    }
+
+    #[test]
+    fn premature_release_indication_with_uncollected_slots_cannot_confirm_collection() {
+        let mut lease = exact_loot_fixture();
+        let now = tokio::time::Instant::now();
+        lease.request_written(now);
+        lease.open(
+            &LootResponse {
+                guid: 42,
+                loot_type: 1,
+                error: None,
+                gold: 0,
+                slots: vec![3],
+                unavailable_slots: false,
+            },
+            now,
+        );
+        assert!(!lease.release_sent && !lease.collect.is_empty());
+        assert!(!lease.release_indication_is_terminal(now));
+        assert!(lease.opened && lease.interrupted && lease.collect.is_empty());
+        let release = lease.take_due(now).expect("exact cleanup remains due");
+        assert_eq!(release.body, 42_u64.to_le_bytes());
+        lease.release_written(now);
+        assert!(lease.release_indication_is_terminal(now + Duration::from_millis(1)));
+        assert!(
+            !matches!(
+                lease.close_observation(),
+                Some(ProtocolObservation::LootClosed { .. })
+            ),
+            "a matching release indication before actual collection/cleanup cannot prove completed loot"
+        );
+    }
+
+    #[test]
+    fn delayed_slot_failure_after_written_cleanup_is_not_physical_closure() {
+        let mut lease = exact_loot_fixture();
+        let now = tokio::time::Instant::now();
+        lease.request_written(now);
+        lease.open(
+            &LootResponse {
+                guid: 42,
+                loot_type: 1,
+                error: None,
+                gold: 0,
+                slots: vec![3],
+                unavailable_slots: false,
+            },
+            now,
+        );
+        let due = lease.deadline.unwrap();
+        let item = lease.take_due(due).expect("actual slot request due");
+        assert_eq!(item.opcode, 0x0108);
+        assert_eq!(item.body, [3]);
+        lease.collection_written(&item);
+        assert_eq!(lease.pending_slots, [3]);
+
+        // The request was written but no slot-removal evidence has arrived.
+        // An exact cleanup write cannot identify a later untagged release
+        // indication as its ACK rather than the prior slot failure.
+        lease.interrupt(due);
+        let release = lease.take_due(due).expect("one exact cleanup write");
+        assert_eq!(release.opcode, 0x015F);
+        assert_eq!(release.body, 42_u64.to_le_bytes());
+        lease.release_written(due);
+        let at = due + Duration::from_millis(1);
+        assert!(
+            !lease.release_indication_is_terminal(at),
+            "ambiguous same-GUID indication cannot prove physical closure"
+        );
+        assert!(lease.opened && lease.interrupted);
+        assert!(lease.blocks_taxi());
+        assert!(lease.take_due(at).is_none());
+        // A later exact slot-removal observation does not retroactively
+        // identify the earlier untagged release indication.
+        lease.collection_observed(0x0162, &[3]);
+        assert!(lease.pending_slots.is_empty());
+        assert!(!lease.release_indication_is_terminal(at + Duration::from_millis(1)));
+        let deadline = due + BOT_LOOT_RELEASE_TIMEOUT;
+        assert!(lease.take_due(deadline).is_none());
+        assert!(lease.quarantined);
+        assert!(!lease.release_indication_is_terminal(deadline));
+        assert!(lease.take_due(deadline).is_none());
     }
 
     #[test]
@@ -4783,6 +7584,8 @@ mod gameplay_movement_context_tests {
         let action = wow_domain::ActionId(536);
         let pose = WorldPosition::default();
         let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command: GameplayCommand::StopMovement,
             action_id: Some(action),
             owned_stop_scope: Some(wow_domain::OwnedStopScope {
@@ -4856,6 +7659,8 @@ mod gameplay_movement_context_tests {
             orientation: 2.417,
         };
         let dispatch = GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command: GameplayCommand::FaceDirection {
                 orientation: position.orientation,
             },
@@ -5225,14 +8030,18 @@ async fn execute_bot_command(
                 })
                 .await
                 .map_err(|error| format!("could not disable bot control: {error}"))?;
-            if !receiver
+            let outcome = receiver
                 .await
-                .map_err(|error| format!("bot control result was lost: {error}"))?
-            {
+                .map_err(|error| format!("bot control result was lost: {error}"))?;
+            if !outcome.manual_committed {
                 return Err("bot control did not stop".into());
             }
             tracing::info!(account=%account.config.account_name, command=".bot off", "bot automation disabled");
-            Ok(vec!["automation disabled".into()])
+            Ok(vec![if outcome.stop_queued {
+                "automation disabled; movement stop queued (not confirmed)".into()
+            } else {
+                "automation disabled; movement stop not queued".into()
+            }])
         }
         BotCommand::Mission(mission) => {
             let _ = account.visual_fence.send(());
@@ -5285,13 +8094,18 @@ async fn execute_bot_command(
                 .map_err(|error| {
                     format!("mission was cleared, but bot control could not stop: {error}")
                 })?;
-            if !receiver.await.map_err(|error| {
+            let outcome = receiver.await.map_err(|error| {
                 format!("mission was cleared, but bot control result was lost: {error}")
-            })? {
+            })?;
+            if !outcome.manual_committed {
                 return Err("mission was cleared, but bot control did not stop".into());
             }
             tracing::info!(account=%account.config.account_name, command=".bot clear", "bot mission cleared and automation disabled");
-            Ok(vec!["mission cleared; automation disabled".into()])
+            Ok(vec![if outcome.stop_queued {
+                "mission cleared; automation disabled; movement stop queued (not confirmed)".into()
+            } else {
+                "mission cleared; automation disabled; movement stop not queued".into()
+            }])
         }
         BotCommand::Forget => {
             validate_forget_authorization(
@@ -6251,12 +9065,20 @@ mod player_world_handoff_tests {
     #[tokio::test]
     async fn player_handoff_cancels_a_headless_startup_that_never_completes() {
         let (tx, mut enabled) = watch::channel(true);
+        let (_worker, mut lifecycle) = watch::channel(
+            crate::configured_session::WorkerLifecycle::Ready(WorkerGeneration(1)),
+        );
         let (started, observed_start) = oneshot::channel();
         let task = tokio::spawn(async move {
-            while_headless_enabled(&mut enabled, async {
-                let _ = started.send(());
-                std::future::pending::<()>().await
-            })
+            while_headless_enabled(
+                &mut enabled,
+                &mut lifecycle,
+                Some(WorkerGeneration(1)),
+                async {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await
+                },
+            )
             .await
         });
         observed_start.await.unwrap();
@@ -6268,6 +9090,100 @@ mod player_world_handoff_tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn headless_startup_waits_for_exact_worker_ready() {
+        let (_player_gate, mut enabled) = watch::channel(true);
+        let (worker_ready, mut lifecycle) = watch::channel(
+            crate::configured_session::WorkerLifecycle::Starting(WorkerGeneration(1)),
+        );
+        let (started, mut observed_start) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            while_headless_enabled(
+                &mut enabled,
+                &mut lifecycle,
+                Some(WorkerGeneration(1)),
+                async {
+                    let _ = started.send(());
+                },
+            )
+            .await
+        });
+        assert!(!worker_ready.borrow().ready_for(Some(WorkerGeneration(1))));
+        // The player gate is open, but startup must wait for worker Ready.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut observed_start)
+                .await
+                .is_err()
+        );
+        worker_ready.send_replace(crate::configured_session::WorkerLifecycle::Ready(
+            WorkerGeneration(1),
+        ));
+        observed_start.await.unwrap();
+        assert_eq!(task.await.unwrap(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn retired_worker_cancels_headless_operation_without_player_handoff() {
+        let (_player_gate, mut enabled) = watch::channel(true);
+        let (worker, mut lifecycle) = watch::channel(
+            crate::configured_session::WorkerLifecycle::Ready(WorkerGeneration(1)),
+        );
+        let (started, observed_start) = oneshot::channel();
+        let mut task = tokio::spawn(async move {
+            while_headless_enabled(
+                &mut enabled,
+                &mut lifecycle,
+                Some(WorkerGeneration(1)),
+                async {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await
+                },
+            )
+            .await
+        });
+        observed_start.await.unwrap();
+        worker.send_replace(crate::configured_session::WorkerLifecycle::Retired(
+            WorkerGeneration(1),
+        ));
+        assert!(!worker.borrow().live_for(Some(WorkerGeneration(1))));
+        match tokio::time::timeout(Duration::from_millis(100), &mut task).await {
+            Ok(result) => assert_eq!(result.unwrap(), None),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                panic!(
+                    "retired worker cannot leave a headless startup/backoff/active operation pending"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn player_detach_cannot_restart_headless_for_retired_worker() {
+        let worlds = Arc::new(Mutex::new(PlayerWorlds::default()));
+        let (enabled, mut receiver) = watch::channel(true);
+        let (worker, mut lifecycle) = watch::channel(
+            crate::configured_session::WorkerLifecycle::Ready(WorkerGeneration(1)),
+        );
+        let handoff = PlayerWorldHandoff::begin(worlds, enabled);
+        assert!(!*receiver.borrow());
+        worker.send_replace(crate::configured_session::WorkerLifecycle::Retired(
+            WorkerGeneration(1),
+        ));
+        drop(handoff);
+        assert!(!worker.borrow().live_for(Some(WorkerGeneration(1))));
+        // Player presence is no longer a blocker, but retired worker
+        // availability is terminal; no new operation may start.
+        let started = while_headless_enabled(
+            &mut receiver,
+            &mut lifecycle,
+            Some(WorkerGeneration(1)),
+            async {},
+        )
+        .await;
+        assert_eq!(started, None);
     }
 
     #[tokio::test]
@@ -6565,9 +9481,12 @@ mod quest_protocol_tests {
             let target = bot_loot_target_for_command(&typed);
             let expected = processing_loot_type(&typed);
             assert_eq!(target, Some(guid));
-            assert!(expected_bot_loot(target, expected, guid.0, loot));
-            assert!(!expected_bot_loot(target, expected, 42, loot));
-            assert!(!expected_bot_loot(target, expected, guid.0, 1));
+            let kind = wow_control_proto::PhysicalLootKind::Processing {
+                loot_type: expected.unwrap(),
+            };
+            assert!(expected_bot_loot(target, kind, guid.0, loot));
+            assert!(!expected_bot_loot(target, kind, 42, loot));
+            assert!(!expected_bot_loot(target, kind, guid.0, 1));
             let mut packet = guid.0.to_le_bytes().to_vec();
             packet.push(1);
             assert!(expected_bot_release(target, &packet));
@@ -7173,6 +10092,40 @@ mod quest_protocol_tests {
     }
 
     #[test]
+    fn loot_response_requires_exact_shape_and_only_directly_lootable_slot_types() {
+        let mut body = 42_u64.to_le_bytes().to_vec();
+        body.push(1);
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.push(5);
+        for slot_type in 0_u8..=4 {
+            let mut record = [0_u8; 22];
+            record[0] = slot_type;
+            record[1..5].copy_from_slice(&100_u32.to_le_bytes());
+            record[5..9].copy_from_slice(&1_u32.to_le_bytes());
+            record[21] = slot_type;
+            body.extend_from_slice(&record);
+        }
+        assert_eq!(parse_loot_response(&body).unwrap().slots, vec![0, 4]);
+        assert!(parse_loot_response(&body[..body.len() - 1]).is_none());
+        let mut extra = body.clone();
+        extra.push(0);
+        assert!(parse_loot_response(&extra).is_none());
+        let mut unknown = body.clone();
+        *unknown.last_mut().unwrap() = 5;
+        assert!(parse_loot_response(&unknown).is_none());
+        let mut duplicate = body;
+        duplicate[14 + 22] = 0;
+        assert!(parse_loot_response(&duplicate).is_none());
+        let mut rejection = 42_u64.to_le_bytes().to_vec();
+        rejection.push(0);
+        assert!(parse_loot_response(&rejection).is_none());
+        rejection.push(6);
+        assert_eq!(parse_loot_response(&rejection).unwrap().error, Some(6));
+        rejection.push(0);
+        assert!(parse_loot_response(&rejection).is_none());
+    }
+
+    #[test]
     fn parses_rejected_wrath_loot_response_type() {
         let guid = 0x1122_3344_5566_7788_u64;
         let mut body = Vec::new();
@@ -7188,6 +10141,7 @@ mod quest_protocol_tests {
                 error: Some(12),
                 gold: 0,
                 slots: Vec::new(),
+                unavailable_slots: false,
             })
         );
     }

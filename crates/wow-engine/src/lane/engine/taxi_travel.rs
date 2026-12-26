@@ -89,6 +89,7 @@ impl LaneEngine {
         work: QuestWorkId,
     ) -> bool {
         if !self.runtime_tuning.maintenance.auto_taxi_enabled
+            || self.physical_loot_blocks_taxi()
             || self.pending_movement.is_some()
             || self.pending_travel_preparation.is_some()
             || self.pending_facing.is_some()

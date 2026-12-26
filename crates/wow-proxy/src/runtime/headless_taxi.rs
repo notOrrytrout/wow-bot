@@ -458,11 +458,14 @@ mod tests {
             attended_control: AttendedControlState::Unattended,
             generation: OwnershipGeneration(1),
             movement_epoch: MovementEpoch(2),
+            manual_input_revision: 0,
         }
     }
     fn dispatch(command: GameplayCommand) -> GameplayDispatch {
         let owner = owner();
         GameplayDispatch::BotAction {
+            writer: crate::configured_session::WriterSessionId(1),
+            admission: None,
             command,
             action_id: None,
             owned_stop_scope: None,

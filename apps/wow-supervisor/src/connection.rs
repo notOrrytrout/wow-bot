@@ -301,7 +301,7 @@ impl Monitor {
                 }
             }
             let mut report = json!({"lane":id.get(),"status":status,"listeners_ready":listeners,"worker_ready":worker,
-                "worker_startup_ready":route.ready.load(Ordering::Acquire),"worker_transport_ready":transport_ready,
+                "worker_startup_ready":route.worker_lifecycle.borrow().ready_for(Some(route.generation)),"worker_transport_ready":transport_ready,
                 "engine_snapshot_fresh":engine_fresh,"engine_snapshot_unix_ms":lane.engine_evidence.observed_unix_ms,
                 "process_auth_count":auth_count,"process_last_auth_unix_ms":last_auth,
                 "player_bridge":session.player,"session_connected":session.connected,"in_world":session.world,"bot_allowed":session.allowed,

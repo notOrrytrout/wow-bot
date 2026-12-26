@@ -137,6 +137,14 @@ impl LaneEngine {
         }
     }
 
+    pub(super) fn debug_loot_action_matches(&self, action: ActionId) -> bool {
+        self.pending_debug.as_ref().is_some_and(|pending| {
+            pending.action_id == action
+                && pending.awaiting_stop.is_none()
+                && matches!(pending.evidence, DebugEvidence::Processing(_))
+        })
+    }
+
     pub(super) fn finish_debug_action(&mut self, status: &str, reason: &str) {
         if let Some(pending) = self.pending_debug.take() {
             self.debug_status(pending.id, status, reason, true);
@@ -191,6 +199,12 @@ impl LaneEngine {
         task: TaskId,
         command: GameplayCommand,
     ) -> Result<SendableAction, String> {
+        // Both immediate and reserved post-stop commands pass this same
+        // validator before the actual send. A physical hold is independent of
+        // the legacy semantic window, and does not block unrelated debug work.
+        if self.physical_loot_blocks_command(&command) {
+            return Err("physical_loot_request_unresolved".to_owned());
+        }
         if matches!(&command, GameplayCommand::ProcessProfessionItem { .. })
             && self.loot_lifecycle.blocks_open(&snapshot.state.inventory)
         {
@@ -574,7 +588,9 @@ impl LaneEngine {
                 "awaiting_stop_transport_result",
             )
         } else {
+            let loot_intent = self.capture_local_loot_intent(&validated);
             permit.send(WorkerToProxy::Action(validated));
+            self.record_local_loot_sent(loot_intent);
             (
                 None,
                 Instant::now() + receipt_timeout,
@@ -950,7 +966,11 @@ impl LaneEngine {
                 pending.task,
                 prepared.command,
             ) {
-                Ok(command) => stop.permit.send(WorkerToProxy::Action(command)),
+                Ok(command) => {
+                    let loot_intent = self.capture_local_loot_intent(&command);
+                    stop.permit.send(WorkerToProxy::Action(command));
+                    self.record_local_loot_sent(loot_intent);
+                }
                 Err(reason) => {
                     self.debug_status(pending.id, "rejected", &reason, true);
                     return;
@@ -1307,6 +1327,7 @@ mod tests {
             input,
             transport,
         );
+        engine.seed_test_empty_physical_loot();
         if moving {
             engine.queue_movement(
                 position(1, 20.0).point,
@@ -2018,6 +2039,234 @@ mod tests {
         observe_vendor_result(&mut engine, ProtocolObservation::Money { copper: 1_510 });
         assert!(engine.pending_debug.is_none());
         assert!(output.try_recv().is_err(), "one command only");
+    }
+
+    fn debug_processing_send_fixture(
+        moving: bool,
+    ) -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        DebugGameplayRequest,
+    ) {
+        use wow_domain::gathering::ProfessionProcess;
+        let (mut engine, out) = fixture(4, moving);
+        let state = &mut engine.state.authoritative;
+        state.position.moving = false;
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.unit_flags = Some(0);
+        player.mount_display_id = Some(0);
+        player.shapeshift_form = Some(0);
+        state.professions.known = true;
+        state.professions.skills.insert(773, (75, 75));
+        state.capabilities.spells.insert(51005);
+        state.inventory.instances_authoritative = true;
+        state.inventory.items.insert(2447, 7);
+        let guid = EntityId(21);
+        state.inventory.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 2447,
+                guid,
+                backpack_slot: 23,
+                count: 7,
+            },
+        );
+        let command = request(
+            1,
+            DebugGameplayAction::ProcessProfessionItem {
+                operation: ProfessionProcess::Milling,
+                item: 2447,
+                item_guid: guid,
+                backpack_slot: 23,
+                stack_count: 7,
+            },
+        );
+        (engine, out, command)
+    }
+
+    fn loot_queue_bind_debug_fixture(moving: bool) {
+        let (mut engine, mut out, command) = debug_processing_send_fixture(moving);
+        let guid = EntityId(21);
+        engine.start_debug_action(command);
+        let WorkerToProxy::Action(mut action) = out.try_recv().expect("debug actual queue") else {
+            panic!("expected action");
+        };
+        if moving {
+            assert_eq!(action.command(), &GameplayCommand::StopMovement);
+            assert!(
+                engine.loot_admission_intents.is_empty(),
+                "stop is not a loot intent"
+            );
+            engine.debug_transport_result(action.id(), true);
+            let WorkerToProxy::Action(next) =
+                out.try_recv().expect("reserved actual debug loot command")
+            else {
+                panic!("expected action");
+            };
+            action = next;
+        }
+        assert!(matches!(
+            action.command(),
+            GameplayCommand::ProcessProfessionItem { .. }
+        ));
+        let intent = engine
+            .loot_admission_intents
+            .back()
+            .expect("actual debug Sent must register loot intent");
+        assert_eq!(intent.action, action.id());
+        assert_eq!(intent.target, guid);
+        assert_eq!(
+            intent.kind,
+            wow_control_proto::PhysicalLootKind::Processing { loot_type: 8 }
+        );
+        assert_eq!(intent.stamp, action.stamp());
+        assert!(intent.binding.is_none());
+    }
+
+    #[test]
+    fn loot_queue_bind_worker_debug_immediate_actual_send() {
+        loot_queue_bind_debug_fixture(false);
+    }
+
+    #[test]
+    fn loot_queue_bind_worker_debug_reserved_send_after_stop_only_records_actual_command() {
+        loot_queue_bind_debug_fixture(true);
+    }
+
+    fn debug_physical_occupied(revision: u64) -> wow_control_proto::LootPhysicalSnapshot {
+        wow_control_proto::LootPhysicalSnapshot {
+            account: wow_domain::AccountId(1),
+            lane: LaneId(1),
+            worker: WorkerGeneration(3),
+            revision,
+            writer: 1,
+            active: true,
+            lease: Some(wow_control_proto::PhysicalLootLease {
+                target: EntityId(42),
+                kind: wow_control_proto::PhysicalLootKind::Direct,
+                action: Some(ActionId(91)),
+                sequence: Some(1),
+                action_worker: Some(WorkerGeneration(3)),
+                owner: OwnershipGeneration::ZERO,
+                epoch: MovementEpoch::ZERO,
+                world: 8,
+                response_seen: true,
+                opened: true,
+                release_written: false,
+                release_ambiguous: false,
+                quarantined: true,
+                authority_retired: false,
+                manual_ambiguous: false,
+            }),
+        }
+    }
+
+    fn assert_initial_debug_processing_physically_blocked(
+        snapshot: Option<wow_control_proto::LootPhysicalSnapshot>,
+        moving: bool,
+    ) {
+        let (mut engine, mut out, command) = debug_processing_send_fixture(moving);
+        if let Some(snapshot) = snapshot {
+            engine.observe_physical_loot(snapshot);
+        } else {
+            engine.physical_loot_snapshot = None;
+        }
+        let prior_route = engine
+            .pending_movement
+            .as_ref()
+            .map(|route| route.runtime.id);
+        let next_action = engine.next_action;
+        engine.start_debug_action(command);
+        assert!(
+            out.try_recv().is_err(),
+            "blocked processing cannot queue a primary or stop"
+        );
+        assert!(engine.pending_debug.is_none() && engine.loot_admission_intents.is_empty());
+        assert_eq!(
+            engine
+                .pending_movement
+                .as_ref()
+                .map(|route| route.runtime.id),
+            prior_route
+        );
+        assert_eq!(engine.next_action, next_action);
+        assert!(engine.loot_retry_after.is_empty());
+    }
+
+    #[test]
+    fn debug_physical_gate_occupied_direct_prevents_actual_processing_send() {
+        assert_initial_debug_processing_physically_blocked(Some(debug_physical_occupied(2)), false);
+    }
+
+    #[test]
+    fn debug_physical_gate_unknown_prevents_actual_processing_send() {
+        assert_initial_debug_processing_physically_blocked(None, false);
+    }
+
+    #[test]
+    fn debug_physical_gate_ended_writer_prevents_actual_processing_send() {
+        assert_initial_debug_processing_physically_blocked(
+            Some(wow_control_proto::LootPhysicalSnapshot {
+                active: false,
+                lease: None,
+                ..debug_physical_occupied(2)
+            }),
+            false,
+        );
+    }
+
+    #[test]
+    fn debug_physical_gate_initial_block_preserves_owned_route_without_stop() {
+        assert_initial_debug_processing_physically_blocked(Some(debug_physical_occupied(2)), true);
+    }
+
+    #[test]
+    fn debug_physical_gate_new_block_after_queued_stop_drops_reserved_primary() {
+        let (mut engine, mut out, command) = debug_processing_send_fixture(true);
+        assert!(engine.pending_movement.is_some());
+        engine.start_debug_action(command);
+        let WorkerToProxy::Action(stop) = out
+            .try_recv()
+            .expect("initial allowed debug request queues existing stop")
+        else {
+            panic!("expected stop");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(engine.pending_debug.is_some());
+        assert!(engine.loot_admission_intents.is_empty());
+        let reserved_capacity = engine.proxy.capacity();
+        engine.observe_physical_loot(debug_physical_occupied(2));
+        // Exercise existing correlated callback only; this is not new stop
+        // confirmation or authoritative movement evidence.
+        engine.debug_transport_result(stop.id(), true);
+        assert!(
+            out.try_recv().is_err(),
+            "latest physical state must reject reserved processing"
+        );
+        assert!(engine.pending_debug.is_none() && engine.loot_admission_intents.is_empty());
+        assert_eq!(
+            engine.proxy.capacity(),
+            reserved_capacity + 1,
+            "terminal revalidation returns the reserved primary permit"
+        );
+        assert!(engine.loot_retry_after.is_empty());
+        engine.debug_transport_result(stop.id(), true);
+        assert!(
+            out.try_recv().is_err(),
+            "duplicate old stop result cannot replay processing"
+        );
+    }
+
+    #[test]
+    fn debug_physical_gate_unrelated_cast_remains_available() {
+        let (mut engine, mut out) = fixture(4, false);
+        engine.observe_physical_loot(debug_physical_occupied(2));
+        engine.start_debug_action(request(1, DebugGameplayAction::CastSelf { spell: 7 }));
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if matches!(action.command(),GameplayCommand::Cast {spell:7,..}))
+        );
+        assert!(engine.pending_debug.is_some());
+        assert!(engine.loot_admission_intents.is_empty());
     }
 
     #[test]

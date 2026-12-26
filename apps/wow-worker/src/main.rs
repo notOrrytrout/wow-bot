@@ -384,10 +384,49 @@ async fn read_control(
         };
         match message {
             SupervisorWire::Proxy(ProxyToWorker::Observation(observation)) => {
+                if matches!(
+                    &*observation,
+                    wow_state::ProtocolObservation::LootOpened {
+                        ownership: wow_state::LootOwnership::Bot,
+                        ..
+                    } | wow_state::ProtocolObservation::LootClosed {
+                        ownership: wow_state::LootOwnership::Bot
+                    } | wow_state::ProtocolObservation::LootInterrupted { .. }
+                        | wow_state::ProtocolObservation::LootRejected { .. }
+                        | wow_state::ProtocolObservation::LootReleasedWithoutWindow { .. }
+                ) {
+                    tracing::warn!(
+                        ?lane,
+                        "ignored unbound legacy Bot loot semantic observation on v13"
+                    );
+                    continue;
+                }
                 if lane_tx
                     .send(LaneMessage::Observation(*observation))
                     .await
                     .is_err()
+                {
+                    break;
+                }
+            }
+            SupervisorWire::Proxy(ProxyToWorker::LootPhysicalState(snapshot)) => {
+                if snapshot.lane == lane
+                    && snapshot.worker == generation
+                    && lane_tx
+                        .send(LaneMessage::LootPhysicalState(snapshot))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            SupervisorWire::Proxy(ProxyToWorker::LootSemantic(event)) => {
+                if event.key.lane == lane
+                    && event.key.worker == generation
+                    && lane_tx
+                        .send(LaneMessage::LootSemantic(event))
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -446,7 +485,11 @@ async fn read_control(
                     break;
                 }
             }
-            SupervisorWire::Proxy(ProxyToWorker::ActionResult { action, result }) => {
+            SupervisorWire::Proxy(ProxyToWorker::ActionResult {
+                action,
+                result,
+                loot_admission,
+            }) => {
                 tracing::info!(?action, ?result, "gameplay action transport result");
                 let accepted = matches!(result, ActionTransportResult::Accepted);
                 diagnostics.record(
@@ -458,6 +501,18 @@ async fn read_control(
                         "accepted": accepted,
                     }),
                 );
+                if accepted
+                    && let Some(binding) = loot_admission
+                    && binding.key.action == action
+                    && binding.key.lane == lane
+                    && binding.key.worker == generation
+                    && lane_tx
+                        .send(LaneMessage::LootQueueBinding(binding))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
                 if lane_tx
                     .send(LaneMessage::DebugTransportResult { action, accepted })
                     .await

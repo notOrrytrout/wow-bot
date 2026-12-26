@@ -75,6 +75,7 @@ impl LaneEngine {
                     && ready_owned_bobber(entity, player, position)
             });
             if !self.solo_item_collection_blocked()
+                && !self.physical_loot_blocks_new()
                 && let Some(bobber) = ready.next().filter(|_| ready.next().is_none())
             {
                 let running = self

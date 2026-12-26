@@ -1660,6 +1660,10 @@ pub struct LaneEngine {
     diagnostics: Option<DiagnosticLogger>,
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
     loot_lifecycle: loot_lifecycle::LootLifecycle,
+    physical_loot_snapshot: Option<wow_control_proto::LootPhysicalSnapshot>,
+    loot_admission_intents: VecDeque<loot_lifecycle::LocalLootIntent>,
+    loot_queue_highwater: Option<(u64, u64)>,
+    latest_loot_semantic_action: Option<ActionId>,
     loot_retry_after: BTreeMap<EntityId, (u8, Option<Instant>)>,
     chest_loot_retry_after: BTreeMap<EntityId, Instant>,
     recent_deaths: std::collections::VecDeque<Instant>,
@@ -1864,6 +1868,10 @@ impl LaneEngine {
             diagnostics: None,
             credited_quest_targets: BTreeSet::new(),
             loot_lifecycle: Default::default(),
+            physical_loot_snapshot: None,
+            loot_admission_intents: VecDeque::new(),
+            loot_queue_highwater: None,
+            latest_loot_semantic_action: None,
             loot_retry_after: BTreeMap::new(),
             chest_loot_retry_after: BTreeMap::new(),
             recent_deaths: std::collections::VecDeque::new(),
@@ -2538,10 +2546,79 @@ impl LaneEngine {
         self.durable_memory.finish().await;
     }
 
+    fn observe_physical_loot(&mut self, snapshot: wow_control_proto::LootPhysicalSnapshot) {
+        if snapshot.lane != self.state.lane
+            || snapshot.worker != self.state.worker
+            || snapshot.account.get() == 0
+            || snapshot.writer == 0
+            || snapshot.revision == 0
+            || (!snapshot.active && snapshot.lease.is_some())
+            || self.physical_loot_snapshot.is_some_and(|previous| {
+                previous.account != snapshot.account
+                    || snapshot.revision <= previous.revision
+                    || snapshot.writer < previous.writer
+                    || (snapshot.writer == previous.writer && !previous.active && snapshot.active)
+            })
+        {
+            return;
+        }
+        self.physical_loot_snapshot = Some(snapshot);
+    }
+
+    fn physical_loot_blocks_new(&self) -> bool {
+        self.physical_loot_snapshot
+            .is_none_or(|state| !state.active || state.lease.is_some())
+    }
+
+    fn physical_loot_blocks_taxi(&self) -> bool {
+        self.physical_loot_snapshot.is_none_or(|state| {
+            !state.active || state.lease.is_some_and(|lease| lease.blocks_taxi())
+        })
+    }
+
+    fn physical_loot_blocks_command(&self, command: &GameplayCommand) -> bool {
+        if matches!(
+            command,
+            GameplayCommand::TaxiMenu { .. } | GameplayCommand::TaxiActivate { .. }
+        ) {
+            return self.physical_loot_blocks_taxi();
+        }
+        (wow_control_proto::physical_loot_request(command).is_some()
+            || matches!(command, GameplayCommand::Gather(_)))
+            && self.physical_loot_blocks_new()
+    }
+
+    #[cfg(test)]
+    fn seed_test_empty_physical_loot(&mut self) {
+        self.observe_physical_loot(wow_control_proto::LootPhysicalSnapshot {
+            account: wow_domain::AccountId(1),
+            lane: self.state.lane,
+            worker: self.state.worker,
+            revision: 1,
+            writer: 1,
+            active: true,
+            lease: None,
+        });
+    }
+
     async fn handle(&mut self, msg: LaneMessage) -> bool {
         self.update_debug_action();
+        let (msg, exact_loot) = match msg {
+            LaneMessage::LootSemantic(event) => {
+                let Some(observation) = self.observe_exact_loot_semantic(event) else {
+                    return true;
+                };
+                (LaneMessage::Observation(observation), Some(event.key))
+            }
+            other => (other, None),
+        };
 
         match msg {
+            LaneMessage::LootPhysicalState(snapshot) => self.observe_physical_loot(snapshot),
+            LaneMessage::LootQueueBinding(binding) => self.bind_loot_queue(binding),
+            LaneMessage::LootSemantic(_) => {
+                unreachable!("exact loot events are validated before observation handling")
+            }
             LaneMessage::Observation(ProtocolObservation::SocialChat {
                 sender,
                 character_name,
@@ -2711,13 +2788,20 @@ impl LaneEngine {
                         self.finish_pending_facing("cancelled", reason);
                     }
                 }
-                self.loot_lifecycle.observe(
+                self.loot_lifecycle.observe_with_key(
                     &self.state.authoritative.inventory,
                     &o,
                     Instant::now(),
+                    exact_loot,
                 );
-                self.confirm_interrupted_corpse_loot(&o);
-                self.observe_debug_action(&o);
+                if exact_loot
+                    .is_none_or(|key| key.kind == wow_control_proto::PhysicalLootKind::Direct)
+                {
+                    self.confirm_interrupted_corpse_loot(&o);
+                }
+                if exact_loot.is_none_or(|key| self.debug_loot_action_matches(key.action)) {
+                    self.observe_debug_action(&o);
+                }
                 self.warrior_next_swing.observe(&o, Instant::now());
                 let correlated_cast_failure_target = self
                     .combat_evidence
@@ -2969,7 +3053,8 @@ impl LaneEngine {
                 }
                 match &o {
                     ProtocolObservation::LootInterrupted { target, .. } => {
-                        if matches!(self.pending_quest_action,
+                        if exact_loot.is_none_or(|key| self.exact_pending_quest_loot_matches(key))
+                            && matches!(self.pending_quest_action,
                             Some(PendingQuestAction::Loot { target: pending, .. }
                                 | PendingQuestAction::CorpseLoot { target: pending, .. }
                                 | PendingQuestAction::CorpseLootDelay { target: pending, .. })
@@ -2997,8 +3082,11 @@ impl LaneEngine {
                         target,
                         ownership: wow_state::LootOwnership::Bot,
                     } => {
-                        self.clear_generic_loot_request(*target);
-                        self.loot_retry_after.remove(target);
+                        if exact_loot.is_none_or(|key| self.exact_direct_loot_request_matches(key))
+                        {
+                            self.clear_generic_loot_request(*target);
+                            self.loot_retry_after.remove(target);
+                        }
                     }
                     ProtocolObservation::LootOpened {
                         target,
@@ -4185,6 +4273,12 @@ impl LaneEngine {
             }
             LaneMessage::DebugAction(request) => self.start_debug_action(request),
             LaneMessage::DebugTransportResult { action, accepted } => {
+                if !accepted {
+                    // A later contradictory result cannot undo an exact
+                    // already-bound actor admission.
+                    self.loot_admission_intents
+                        .retain(|intent| intent.action != action || intent.binding.is_some());
+                }
                 self.loot_request_transport_result(action, accepted);
                 self.owned_stop_transport_result(action, accepted);
                 self.group_loot_vote_transport_result(action, accepted);
@@ -5396,6 +5490,10 @@ impl LaneEngine {
         true
     }
 
+    fn quest_item_collection_allowed(&self) -> bool {
+        !self.solo_item_collection_blocked() && !self.physical_loot_blocks_new()
+    }
+
     fn resolve_quest_for_storage(
         &self,
         snapshot: &Snapshot,
@@ -5410,7 +5508,7 @@ impl LaneEngine {
             excluded,
             allow_poi,
             source,
-            !self.solo_item_collection_blocked(),
+            self.quest_item_collection_allowed(),
         )
     }
 
@@ -6325,6 +6423,10 @@ impl LaneEngine {
     }
 
     async fn tick_skinning(&mut self) -> bool {
+        if self.physical_loot_blocks_new() {
+            self.waiting("skinning deferred while physical loot remains unresolved".into());
+            return true;
+        }
         self.prune_skinning_attempts();
         if self.skinning_mission() && self.attempted_skinning.len() >= 256 {
             self.waiting(
@@ -6377,6 +6479,10 @@ impl LaneEngine {
     }
 
     async fn tick_gather(&mut self, resource: &str) -> bool {
+        if self.physical_loot_blocks_new() {
+            self.waiting("gathering deferred while physical loot remains unresolved".into());
+            return true;
+        }
         if !self
             .state
             .mission
@@ -14479,8 +14585,7 @@ impl LaneEngine {
                 .map(|_| *quest),
             _ => None,
         });
-        let storage_snapshot = self
-            .solo_item_collection_blocked()
+        let storage_snapshot = (!self.quest_item_collection_allowed())
             .then(|| Snapshot::from_state(&self.state.authoritative));
         let ready = |quest| {
             storage_snapshot.as_ref().is_none_or(|snapshot| {
@@ -16729,6 +16834,10 @@ impl LaneEngine {
                 return self.dispatch_combat_target(target, false).await;
             }
             ObjectiveResolution::GroundedGameObject { objective, target } => {
+                if self.physical_loot_blocks_new() {
+                    self.defer_quest_prerequisite(quest);
+                    return true;
+                }
                 self.set_work(QuestWorkKey::InteractObjective {
                     quest,
                     objective,
@@ -16907,6 +17016,10 @@ impl LaneEngine {
                         report_use: true,
                     })
                     .unwrap_or(GameplayCommand::UseGameObject(target));
+                if self.physical_loot_blocks_command(&command) {
+                    self.defer_quest_prerequisite(quest);
+                    return true;
+                }
                 let pending = PendingQuestAction::ControlActivation {
                     target,
                     started: Instant::now(),
@@ -16941,7 +17054,7 @@ impl LaneEngine {
             ObjectiveResolution::GroundedItemCreature { item, target, dead } => {
                 self.set_work(QuestWorkKey::CollectItem { quest, item });
                 if dead {
-                    if self.loot_lifecycle.closure_uncertain() {
+                    if self.loot_lifecycle.closure_uncertain() || self.physical_loot_blocks_new() {
                         self.defer_quest_prerequisite(quest);
                         self.waiting("quest loot deferred while a previous bot loot close remains unconfirmed".into());
                         return true;
@@ -16969,6 +17082,10 @@ impl LaneEngine {
                 return self.dispatch_combat_target(target, false).await;
             }
             ObjectiveResolution::GroundedItemGameObject { item, target } => {
+                if self.physical_loot_blocks_new() {
+                    self.defer_quest_prerequisite(quest);
+                    return true;
+                }
                 self.set_work(QuestWorkKey::CollectItem { quest, item });
                 if !self.interaction_ready(quest, target) {
                     return true;
@@ -17162,6 +17279,26 @@ impl LaneEngine {
                 true
             }
             ObjectiveResolution::NoSupportedObjective => {
+                // A previously selected item objective may no longer be
+                // admissible while the physical loot fence is held. Compare
+                // the same current resolver with only that restriction removed
+                // before classifying it as an unsupported prerequisite.
+                // Do not impose a cooldown on this valid objective: the exact
+                // physical clear snapshot can make it runnable immediately.
+                if self.physical_loot_blocks_new()
+                    && !self.solo_item_collection_blocked()
+                    && matches!(
+                        wow_policy::questing::objectives::resolve_for_source_with_storage(
+                            &snapshot, quest, &excluded, true, source, true,
+                        ),
+                        ObjectiveResolution::GroundedItemCreature { .. }
+                            | ObjectiveResolution::GroundedItemGameObject { .. }
+                            | ObjectiveResolution::ItemCollection { .. }
+                    )
+                {
+                    self.waiting(format!("quest {quest} item objective deferred while physical loot remains unresolved"));
+                    return true;
+                }
                 // Let another actionable quest run while this one waits for
                 // journal progress or evidence about an unsupported objective.
                 self.defer_quest_prerequisite(quest);
@@ -18378,6 +18515,13 @@ impl LaneEngine {
                     self.remove_queued_corpse(target);
                     return false;
                 }
+                if self.physical_loot_blocks_new() {
+                    // This is only an unsent arrival delay. Retain corpse
+                    // eligibility and the actual stop obligation, not a new
+                    // semantic loot attempt or retry charge.
+                    self.pending_quest_action = None;
+                    return false;
+                }
                 self.refresh_owned_stop();
                 if self.pending_owned_stop.is_some() {
                     self.waiting(format!(
@@ -18423,7 +18567,7 @@ impl LaneEngine {
                     self.remove_queued_corpse(target);
                     return false;
                 }
-                if self.loot_lifecycle.completed(target, baseline_generation) {
+                if self.pending_loot_completed(target, baseline_generation) {
                     self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Confirmed);
                     tracing::info!(lane=?self.state.lane, ?target, baseline_generation, generation, "authoritative bot-owned post-combat loot transaction completed");
                     self.looted_corpses.insert(target);
@@ -18450,15 +18594,20 @@ impl LaneEngine {
                 } else {
                     Duration::from_secs(6)
                 };
-                if self
-                    .loot_lifecycle
-                    .awaits_close(target, baseline_generation)
+                if self.pending_loot_awaits_close(target, baseline_generation)
                     || started.elapsed() < wait
                 {
                     self.waiting(format!(
                         "post-combat loot on {target} is awaiting authoritative loot transaction"
                     ));
                     return true;
+                }
+                if self.pending_loot_superseded(target, baseline_generation) {
+                    self.pending_quest_action = None;
+                    self.waiting(format!(
+                        "corpse {target} old loot intent retired without retry charge"
+                    ));
+                    return false;
                 }
                 self.record_scheduler_deadline(
                     "corpse_loot_open",
@@ -18500,7 +18649,7 @@ impl LaneEngine {
                     return false;
                 }
                 let transaction_completed =
-                    self.loot_lifecycle.completed(target, baseline_generation);
+                    self.pending_loot_completed(target, baseline_generation);
                 if current > baseline_count {
                     tracing::info!(lane=?self.state.lane, item, ?target, baseline_count, current, baseline_generation, generation, "authoritative quest item count increased after looting");
                     self.watch_progress(ProgressActivity::Loot, target, ProgressOutcome::Confirmed);
@@ -18521,13 +18670,18 @@ impl LaneEngine {
                     self.pending_quest_action = None;
                     return false;
                 }
-                if self
-                    .loot_lifecycle
-                    .awaits_close(target, baseline_generation)
+                if self.pending_loot_awaits_close(target, baseline_generation)
                     || started.elapsed() < Duration::from_secs(6)
                 {
                     self.waiting(format!("loot action for item {item} on {target} is in progress; waiting for inventory/despawn evidence"));
                     return true;
+                }
+                if self.pending_loot_superseded(target, baseline_generation) {
+                    self.pending_quest_action = None;
+                    self.waiting(format!(
+                        "quest loot on {target} old intent retired without retry charge"
+                    ));
+                    return false;
                 }
                 let wait = Duration::from_secs(6);
                 self.record_scheduler_deadline(
@@ -19475,6 +19629,9 @@ impl LaneEngine {
     }
 
     async fn try_opportunistic_chest_loot(&mut self) -> bool {
+        if self.physical_loot_blocks_new() {
+            return false;
+        }
         let Some(player) = self
             .state
             .authoritative
@@ -19525,6 +19682,13 @@ impl LaneEngine {
         command: GameplayCommand,
         pending: PendingQuestAction,
     ) -> bool {
+        if self.physical_loot_blocks_command(&command) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting(
+                "quest loot deferred while previous physical loot remains unresolved".into(),
+            );
+            return true;
+        }
         if self.solo_item_collection_blocked()
             && matches!(
                 pending,
@@ -19796,6 +19960,7 @@ impl LaneEngine {
         self.last_dispatch = DispatchOutcome::Rejected;
         let ordinary_cast = matches!(pending, PendingQuestAction::Combat { .. })
             && Self::ordinary_combat_cast(&command).is_some();
+        let primary_action_id = ActionId(self.next_action);
         if !self.propose_command(command.clone(), !ordinary_cast).await {
             return false;
         }
@@ -19803,6 +19968,7 @@ impl LaneEngine {
         match self.last_dispatch {
             DispatchOutcome::Sent => {
                 Self::mark_combat_pending_sent(&command, &mut pending);
+                self.mark_quest_loot_owner(primary_action_id, &command, &pending);
                 self.pending_quest_action = Some(pending);
             }
             DispatchOutcome::DeferredMovement => {
@@ -20273,6 +20439,11 @@ impl LaneEngine {
     }
 
     async fn submit_inner(&mut self, action: ProposedAction) -> bool {
+        if self.physical_loot_blocks_command(&action.command) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("physical loot request remains unresolved".into());
+            return true;
+        }
         if action.origin == PlanOrigin::SystemPolicy
             && let GameplayCommand::ChooseQuestReward {
                 quest,
@@ -21367,6 +21538,11 @@ impl LaneEngine {
         urgent_cast: bool,
     ) -> bool {
         self.refresh_owned_stop();
+        if self.physical_loot_blocks_command(action.command()) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("physical loot request remains unresolved".into());
+            return true;
+        }
         if !self.owned_stop_allows_action(action.origin(), action.command(), urgent_cast) {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
@@ -21593,12 +21769,16 @@ impl LaneEngine {
             )),
             _ => None,
         };
+        let local_loot_intent = self.capture_local_loot_intent(&action);
         let queued = self.queue_validated_proxy_action(action).await;
         if queued == ProxyQueueResult::Backpressure {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
         }
         let sent = queued == ProxyQueueResult::Sent;
+        if sent {
+            self.record_local_loot_sent(local_loot_intent);
+        }
         if sent && let Some((target, stamp, system_policy)) = loot_send {
             self.note_corpse_loot_sent(action_id, stamp, target, system_policy);
         }
@@ -21880,6 +22060,8 @@ impl LaneEngine {
     }
 
     fn reset_session_work(&mut self) {
+        self.loot_admission_intents.clear();
+        self.latest_loot_semantic_action = None;
         self.pending_owned_stop = None;
         self.lane_airborne_hold = None;
         self.clear_environmental_escape();
@@ -28031,7 +28213,9 @@ mod tests {
             authoritative,
             activity: ActivityArbiter::default(),
         };
-        (LaneEngine::new(state, lane_rx, proxy_tx), proxy_rx)
+        let mut engine = LaneEngine::new(state, lane_rx, proxy_tx);
+        engine.seed_test_empty_physical_loot();
+        (engine, proxy_rx)
     }
 
     #[tokio::test]
@@ -35169,6 +35353,1077 @@ mod tests {
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         assert!(!engine.try_caster_reposition(&snapshot, target, &selected));
+    }
+
+    fn loot_queue_test_binding(
+        intent: loot_lifecycle::LocalLootIntent,
+        sequence: u64,
+    ) -> wow_control_proto::LootQueueBinding {
+        wow_control_proto::LootQueueBinding {
+            key: wow_control_proto::LootAdmissionKey {
+                account: wow_domain::AccountId(1),
+                lane: LaneId(1),
+                worker: intent.stamp.worker,
+                writer: 1,
+                world: 8,
+                owner: intent.stamp.ownership,
+                epoch: intent.stamp.movement,
+                action: intent.action,
+                sequence,
+                target: intent.target,
+                kind: intent.kind,
+            },
+            submitted_stamp: intent.stamp,
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_queue_bind_worker_actual_sent_intent_has_no_inferred_writer_or_completion() {
+        let (mut engine, mut out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let target = EntityId(77);
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::CreatureKilled {
+                    killer: EntityId(1),
+                    victim: target,
+                },
+            ))
+            .await;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Loot(target), false)
+                .await
+        );
+        let WorkerToProxy::Action(action) = out.try_recv().unwrap() else {
+            panic!("expected actual local loot action");
+        };
+        assert_eq!(action.command(), &GameplayCommand::Loot(target));
+        let intent = *engine
+            .loot_admission_intents
+            .back()
+            .expect("actual Sent registers exact local intent");
+        assert_eq!(intent.action, action.id());
+        assert_eq!(intent.stamp, action.stamp());
+        assert_eq!(intent.target, target);
+        assert_eq!(intent.character, EntityId(1));
+        assert_eq!(intent.map, 0);
+        assert!(intent.binding.is_none());
+        let binding = loot_queue_test_binding(intent, 4);
+        assert!(engine.handle(LaneMessage::LootQueueBinding(binding)).await);
+        assert_eq!(
+            engine.loot_admission_intents.back().unwrap().binding,
+            Some(binding.key)
+        );
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert_eq!(engine.state.authoritative.inventory.bot_loot_generation, 0);
+    }
+
+    #[tokio::test]
+    async fn loot_queue_bind_worker_exact_match_once_and_stale_or_wrong_scope_cannot_adopt() {
+        let (mut engine, _) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let stamp = engine.state.stamp();
+        let a = SendableAction::from_validated(ValidatedAction {
+            id: ActionId(91),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp,
+            command: GameplayCommand::Loot(EntityId(77)),
+        });
+        let b = SendableAction::from_validated(ValidatedAction {
+            id: ActionId(92),
+            task: TaskId(2),
+            origin: PlanOrigin::SystemPolicy,
+            stamp,
+            command: GameplayCommand::Loot(EntityId(77)),
+        });
+        let old = engine.capture_local_loot_intent(&a).unwrap();
+        let newer = engine.capture_local_loot_intent(&b).unwrap();
+        // Explicitly seed actual captured shapes to exercise binding separately
+        // from the preceding actual Sent regression.
+        engine.loot_admission_intents.extend([old, newer]);
+        let exact = loot_queue_test_binding(old, 4);
+        engine.handle(LaneMessage::LootQueueBinding(exact)).await;
+        assert_eq!(engine.loot_admission_intents[0].binding, Some(exact.key));
+        assert!(engine.loot_admission_intents[1].binding.is_none());
+        for wrong in [
+            wow_control_proto::LootAdmissionKey {
+                sequence: 5,
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                target: EntityId(78),
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                kind: wow_control_proto::PhysicalLootKind::ObjectUse,
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                owner: OwnershipGeneration(9),
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                epoch: MovementEpoch(9),
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                lane: LaneId(2),
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                account: wow_domain::AccountId(2),
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                writer: 2,
+                ..exact.key
+            },
+            wow_control_proto::LootAdmissionKey {
+                action: ActionId(92),
+                worker: WorkerGeneration(9),
+                ..exact.key
+            },
+        ] {
+            engine
+                .handle(LaneMessage::LootQueueBinding(
+                    wow_control_proto::LootQueueBinding {
+                        key: wrong,
+                        ..exact
+                    },
+                ))
+                .await;
+        }
+        assert_eq!(engine.loot_admission_intents[0].binding, Some(exact.key));
+        assert!(engine.loot_admission_intents[1].binding.is_none());
+        engine.loot_admission_intents[1].sent_at = Instant::now() - Duration::from_secs(31);
+        engine
+            .handle(LaneMessage::LootQueueBinding(loot_queue_test_binding(
+                newer, 6,
+            )))
+            .await;
+        assert!(
+            !engine
+                .loot_admission_intents
+                .iter()
+                .any(|intent| intent.action == ActionId(92) && intent.binding.is_some())
+        );
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+    }
+
+    #[tokio::test]
+    async fn loot_queue_bind_worker_bounded_history_no_recreation_and_exact_rejection() {
+        let (mut engine, _) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let stamp = engine.state.stamp();
+        let action = |id| {
+            SendableAction::from_validated(ValidatedAction {
+                id: ActionId(id),
+                task: TaskId(1),
+                origin: PlanOrigin::SystemPolicy,
+                stamp,
+                command: GameplayCommand::Loot(EntityId(77)),
+            })
+        };
+        let oldest = engine.capture_local_loot_intent(&action(1)).unwrap();
+        for id in 1..=33 {
+            let intent = engine.capture_local_loot_intent(&action(id));
+            engine.record_local_loot_sent(intent);
+        }
+        assert_eq!(engine.loot_admission_intents.len(), 32);
+        engine
+            .handle(LaneMessage::LootQueueBinding(loot_queue_test_binding(
+                oldest, 1,
+            )))
+            .await;
+        assert!(
+            !engine
+                .loot_admission_intents
+                .iter()
+                .any(|intent| intent.action == ActionId(1))
+        );
+        let newest = *engine.loot_admission_intents.back().unwrap();
+        let bound = loot_queue_test_binding(newest, 33);
+        engine.handle(LaneMessage::LootQueueBinding(bound)).await;
+        assert_eq!(
+            engine.loot_admission_intents.back().unwrap().binding,
+            Some(bound.key)
+        );
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: ActionId(32),
+                accepted: false,
+            })
+            .await;
+        assert!(
+            !engine
+                .loot_admission_intents
+                .iter()
+                .any(|intent| intent.action == ActionId(32))
+        );
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: ActionId(33),
+                accepted: false,
+            })
+            .await;
+        assert_eq!(
+            engine.loot_admission_intents.back().unwrap().binding,
+            Some(bound.key)
+        );
+    }
+
+    fn loot_exact_semantic_event(
+        key: wow_control_proto::LootAdmissionKey,
+        phase: wow_control_proto::LootSemanticPhase,
+    ) -> LaneMessage {
+        LaneMessage::LootSemantic(wow_control_proto::LootSemanticEvent { key, phase })
+    }
+
+    async fn loot_exact_semantic_worker_bound_fixture() -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        wow_control_proto::LootAdmissionKey,
+    ) {
+        let (mut engine, out, _) = corpse_sent_fixture(2.07, false).await;
+        let intent = *engine.loot_admission_intents.back().unwrap();
+        let binding = loot_queue_test_binding(intent, 4);
+        engine.handle(LaneMessage::LootQueueBinding(binding)).await;
+        assert_eq!(
+            engine.loot_admission_intents.back().unwrap().binding,
+            Some(binding.key)
+        );
+        (engine, out, binding.key)
+    }
+
+    #[tokio::test]
+    async fn loot_type_worker_direct_skinned_or_unknown_open_cannot_adopt() {
+        use wow_control_proto::LootSemanticPhase as P;
+        for invalid in [6, 255] {
+            let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+            let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+            engine
+                .handle(loot_exact_semantic_event(
+                    key,
+                    P::PrimaryWritten {
+                        physical_revision: 2,
+                    },
+                ))
+                .await;
+            engine
+                .handle(loot_exact_semantic_event(
+                    key,
+                    P::OpenObserved {
+                        physical_revision: 3,
+                        loot_type: invalid,
+                    },
+                ))
+                .await;
+            assert!(engine.state.authoritative.inventory.current_loot.is_none());
+            assert_eq!(
+                engine.state.authoritative.inventory.bot_loot_generation,
+                baseline
+            );
+            engine
+                .handle(loot_exact_semantic_event(
+                    key,
+                    P::Closed {
+                        physical_revision: 4,
+                        collection_complete: true,
+                    },
+                ))
+                .await;
+            assert!(!engine.loot_lifecycle.completed(key.target, baseline));
+            assert!(engine.pending_quest_action_blocks());
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_type_worker_actual_object_use_only_supported_response() {
+        use wow_control_proto::LootSemanticPhase as P;
+        for (loot_type, valid) in [(1, true), (3, true), (6, false), (255, false)] {
+            let (mut engine, _old, key) = loot_inverse_same_target_actual_b_send(true, false).await;
+            let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+            engine
+                .handle(loot_exact_semantic_event(
+                    key,
+                    P::PrimaryWritten {
+                        physical_revision: 2,
+                    },
+                ))
+                .await;
+            engine
+                .handle(loot_exact_semantic_event(
+                    key,
+                    P::OpenObserved {
+                        physical_revision: 3,
+                        loot_type,
+                    },
+                ))
+                .await;
+            assert_eq!(
+                engine.state.authoritative.inventory.current_loot,
+                valid.then_some(key.target)
+            );
+            assert_eq!(
+                engine.state.authoritative.inventory.bot_loot_generation > baseline,
+                valid
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_worker_open_complete_only_matching_ordered_action() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            baseline
+        );
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.inventory.current_loot,
+            Some(key.target)
+        );
+        let opened = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            opened
+        );
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert!(engine.loot_lifecycle.completed(key.target, baseline));
+        let closed = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            closed
+        );
+    }
+
+    async fn loot_inverse_same_target_actual_b_send(
+        indirect: bool,
+        age_old: bool,
+    ) -> (
+        LaneEngine,
+        wow_control_proto::LootAdmissionKey,
+        wow_control_proto::LootAdmissionKey,
+    ) {
+        let (mut engine, mut out, old) = loot_exact_semantic_worker_bound_fixture().await;
+        assert!(
+            matches!(engine.pending_quest_action,Some(PendingQuestAction::CorpseLoot {target,..}) if target==old.target)
+        );
+        assert!(engine.exact_pending_quest_loot_matches(old));
+        if age_old {
+            age_exact_test_corpse_pending(&mut engine, old);
+        }
+        let old_pending = engine.pending_quest_action.clone().unwrap();
+        let command = if indirect {
+            // Explicitly model a stale direct pending intent for this GUID
+            // alongside a current observed interactive game object. The
+            // actual new B action must still pass the real validator/send.
+            let position = engine.state.authoritative.entities.0[&old.target]
+                .position
+                .unwrap();
+            engine.state.authoritative.entities.0.insert(
+                old.target,
+                wow_state::entities::EntityState {
+                    id: old.target,
+                    kind: wow_state::entities::EntityKind::GameObject,
+                    interactable: true,
+                    position: Some(position),
+                    ..Default::default()
+                },
+            );
+            GameplayCommand::UseGameObject(old.target)
+        } else {
+            GameplayCommand::Loot(old.target)
+        };
+        assert!(engine.propose_command(command.clone(), false).await);
+        let WorkerToProxy::Action(action) = out
+            .try_recv()
+            .expect("actual independently validated B send")
+        else {
+            panic!("expected B action");
+        };
+        assert_eq!(action.command(), &command);
+        let intent = *engine.loot_admission_intents.back().unwrap();
+        assert_eq!(intent.action, action.id());
+        assert_ne!(intent.action, old.action);
+        let binding = loot_queue_test_binding(intent, 5);
+        engine.handle(LaneMessage::LootQueueBinding(binding)).await;
+        assert_eq!(
+            engine.loot_admission_intents.back().unwrap().binding,
+            Some(binding.key)
+        );
+        assert!(!engine.exact_pending_quest_loot_matches(old));
+        assert!(!engine.exact_pending_quest_loot_matches(binding.key));
+        assert!(matches!(
+            (&engine.pending_quest_action, &old_pending),
+            (Some(PendingQuestAction::CorpseLoot { target, started, .. }),
+             PendingQuestAction::CorpseLoot { target: original, started: original_started, .. })
+            if target == original && started == original_started
+        ));
+        (engine, old, binding.key)
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_same_target_latest_direct_close_cannot_complete_stale_pending() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, old, newer) = loot_inverse_same_target_actual_b_send(false, false).await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        assert_eq!(
+            engine.state.authoritative.inventory.current_loot,
+            Some(old.target)
+        );
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert!(
+            engine.pending_quest_action_blocks(),
+            "B's valid close must not complete A's pending request"
+        );
+        assert!(!engine.exact_pending_quest_loot_matches(old));
+        assert!(!engine.exact_pending_quest_loot_matches(newer));
+        assert!(matches!(engine.pending_quest_action,
+            Some(PendingQuestAction::CorpseLoot { target, .. }) if target == old.target));
+        assert!(!engine.looted_corpses.contains(&old.target));
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_same_target_latest_indirect_close_cannot_credit_direct_corpse() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, old, newer) = loot_inverse_same_target_actual_b_send(true, false).await;
+        assert_eq!(newer.kind, wow_control_proto::PhysicalLootKind::ObjectUse);
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert!(
+            engine.pending_quest_action_blocks(),
+            "indirect B must not complete direct A"
+        );
+        assert!(!engine.exact_pending_quest_loot_matches(old));
+        assert!(!engine.exact_pending_quest_loot_matches(newer));
+        assert!(matches!(engine.pending_quest_action,
+            Some(PendingQuestAction::CorpseLoot { target, .. }) if target == old.target));
+        assert!(!engine.looted_corpses.contains(&old.target));
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_same_target_b_open_cannot_extend_stale_a_timeout() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, old, newer) = loot_inverse_same_target_actual_b_send(false, false).await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        let Some(PendingQuestAction::CorpseLoot { started, .. }) =
+            engine.pending_quest_action.as_mut()
+        else {
+            panic!("stale A")
+        };
+        *started = Instant::now() - Duration::from_secs(7);
+        assert!(
+            !engine.pending_quest_action_blocks(),
+            "B's open window cannot extend A's expired semantic timeout"
+        );
+        assert!(!engine.looted_corpses.contains(&old.target));
+        assert!(!engine.loot_retry_after.contains_key(&old.target));
+        assert_eq!(
+            engine.state.authoritative.inventory.current_loot,
+            Some(newer.target)
+        );
+    }
+
+    // Age the existing actual Sent owner's test clock together with its pending
+    // token, before any successor is sent; no synthetic new action is recorded.
+    fn age_exact_test_corpse_pending(
+        engine: &mut LaneEngine,
+        key: wow_control_proto::LootAdmissionKey,
+    ) {
+        assert!(engine.exact_pending_quest_loot_matches(key));
+        let Some(PendingQuestAction::CorpseLoot { started, .. }) =
+            engine.pending_quest_action.as_mut()
+        else {
+            panic!("actual pending corpse loot");
+        };
+        *started = Instant::now() - Duration::from_secs(7);
+        let pending = engine.pending_quest_action.clone().unwrap();
+        engine.mark_quest_loot_owner(key.action, &GameplayCommand::Loot(key.target), &pending);
+        assert!(engine.exact_pending_quest_loot_matches(key));
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_lost_b_close_cannot_charge_stale_a_timeout() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, old, newer) = loot_inverse_same_target_actual_b_send(false, true).await;
+        let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                newer,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        let opened = engine.state.authoritative.inventory.bot_loot_generation;
+        assert!(opened > baseline);
+        engine.expire_bot_loot(Instant::now() + Duration::from_secs(6));
+        assert!(engine.loot_lifecycle.closure_uncertain());
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(4, 1, true),
+            ))
+            .await;
+        engine.expire_bot_loot(Instant::now() + Duration::from_secs(6));
+        assert!(!engine.loot_lifecycle.closure_uncertain());
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            opened
+        );
+        assert!(!engine.loot_lifecycle.completed(old.target, baseline));
+        assert!(!engine.pending_quest_action_blocks());
+        assert!(engine.pending_quest_action.is_none());
+        assert!(!engine.looted_corpses.contains(&old.target));
+        assert!(
+            !engine.loot_retry_after.contains_key(&old.target),
+            "old A must not charge a newer actual B's target after loss of B's close event"
+        );
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_exact_current_unconfirmed_timeout_charges_retry() {
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        age_exact_test_corpse_pending(&mut engine, key);
+        assert!(!engine.pending_quest_action_blocks());
+        assert!(engine.pending_quest_action.is_none());
+        assert!(!engine.looted_corpses.contains(&key.target));
+        assert!(engine.loot_retry_after.contains_key(&key.target));
+    }
+
+    #[tokio::test]
+    async fn loot_inverse_exact_current_pending_still_completes_after_valid_window() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        assert!(engine.exact_pending_quest_loot_matches(key));
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        assert!(engine.pending_quest_action_blocks());
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert!(!engine.pending_quest_action_blocks());
+        assert!(engine.looted_corpses.contains(&key.target));
+        assert!(engine.pending_quest_action.is_none());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_worker_type_zero_exact_error_not_release_retry() {
+        use wow_control_proto::{LootInitialRejection as R, LootSemanticPhase as P};
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::InitialRejected {
+                    physical_revision: 3,
+                    form: R::TypeZero {
+                        error: Some(LOOT_ERROR_MASTER_INV_FULL),
+                    },
+                },
+            ))
+            .await;
+        assert!(engine.bag_full_loot_targets.contains(&key.target));
+        assert!(engine.tight_corpse_retry_range(key.target).is_none());
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_worker_direct_release_preserves_exact_tighter_path() {
+        use wow_control_proto::{LootInitialRejection as R, LootSemanticPhase as P};
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::InitialRejected {
+                    physical_revision: 3,
+                    form: R::ReleaseForm,
+                },
+            ))
+            .await;
+        assert!(engine.tight_corpse_retry_range(key.target).is_some());
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_worker_timeout_then_newer_physical_clear_is_scheduling_only() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::PrimaryWritten {
+                    physical_revision: 2,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        let opened = engine.state.authoritative.inventory.bot_loot_generation;
+        assert!(opened > baseline);
+        engine.expire_bot_loot(Instant::now() + Duration::from_secs(6));
+        assert!(engine.loot_lifecycle.closure_uncertain());
+        assert!(!engine.loot_lifecycle.completed(key.target, baseline));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(3, 1, true),
+            ))
+            .await;
+        engine.expire_bot_loot(Instant::now() + Duration::from_secs(6));
+        assert!(
+            engine.loot_lifecycle.closure_uncertain(),
+            "same revision is not post-open evidence"
+        );
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(4, 1, true),
+            ))
+            .await;
+        engine.expire_bot_loot(Instant::now() + Duration::from_secs(6));
+        assert!(!engine.loot_lifecycle.closure_uncertain());
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            opened
+        );
+        assert!(!engine.loot_lifecycle.completed(key.target, baseline));
+        assert!(!engine.looted_corpses.contains(&key.target));
+    }
+
+    #[tokio::test]
+    async fn loot_exact_semantic_worker_missing_phase_and_older_same_target_do_not_adopt() {
+        use wow_control_proto::LootSemanticPhase as P;
+        let (mut engine, _out, key) = loot_exact_semantic_worker_bound_fixture().await;
+        let baseline = engine.state.authoritative.inventory.bot_loot_generation;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::OpenObserved {
+                    physical_revision: 3,
+                    loot_type: 1,
+                },
+            ))
+            .await;
+        engine
+            .handle(loot_exact_semantic_event(
+                key,
+                P::Closed {
+                    physical_revision: 4,
+                    collection_complete: true,
+                },
+            ))
+            .await;
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        let stamp = engine.state.stamp();
+        let newer = SendableAction::from_validated(ValidatedAction {
+            id: ActionId(key.action.get() + 1),
+            task: TaskId(50),
+            origin: PlanOrigin::SystemPolicy,
+            stamp,
+            command: GameplayCommand::Loot(key.target),
+        });
+        let intent = engine.capture_local_loot_intent(&newer).unwrap();
+        engine.record_local_loot_sent(Some(intent));
+        let binding = loot_queue_test_binding(intent, 5);
+        engine.handle(LaneMessage::LootQueueBinding(binding)).await;
+        for phase in [
+            P::PrimaryWritten {
+                physical_revision: 2,
+            },
+            P::OpenObserved {
+                physical_revision: 3,
+                loot_type: 1,
+            },
+            P::Closed {
+                physical_revision: 4,
+                collection_complete: true,
+            },
+        ] {
+            engine.handle(loot_exact_semantic_event(key, phase)).await;
+        }
+        assert_eq!(
+            engine.state.authoritative.inventory.bot_loot_generation,
+            baseline
+        );
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+        assert!(!engine.looted_corpses.contains(&key.target));
+    }
+
+    fn physical_loot_worker_snapshot(
+        revision: u64,
+        writer: u64,
+        active: bool,
+    ) -> wow_control_proto::LootPhysicalSnapshot {
+        wow_control_proto::LootPhysicalSnapshot {
+            account: wow_domain::AccountId(1),
+            lane: LaneId(1),
+            worker: WorkerGeneration(1),
+            revision,
+            writer,
+            active,
+            lease: None,
+        }
+    }
+
+    fn physical_loot_worker_lease() -> wow_control_proto::PhysicalLootLease {
+        wow_control_proto::PhysicalLootLease {
+            target: EntityId(77),
+            kind: wow_control_proto::PhysicalLootKind::ObjectUse,
+            action: Some(ActionId(91)),
+            sequence: Some(5),
+            action_worker: Some(WorkerGeneration(1)),
+            owner: OwnershipGeneration::ZERO,
+            epoch: MovementEpoch::ZERO,
+            world: 8,
+            response_seen: true,
+            opened: true,
+            release_written: false,
+            release_ambiguous: false,
+            quarantined: false,
+            authority_retired: false,
+            manual_ambiguous: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn physical_loot_worker_rejects_stale_writer_revision_and_survives_semantic_world_reset()
+    {
+        let (mut engine, mut _out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let written = wow_control_proto::LootPhysicalSnapshot {
+            lease: Some(physical_loot_worker_lease()),
+            ..physical_loot_worker_snapshot(2, 1, true)
+        };
+        assert!(engine.handle(LaneMessage::LootPhysicalState(written)).await);
+        assert_eq!(engine.physical_loot_snapshot, Some(written));
+        engine.reset_session_work();
+        assert_eq!(engine.physical_loot_snapshot, Some(written));
+        engine
+            .handle(LaneMessage::Ownership {
+                generation: OwnershipGeneration(9),
+                movement: MovementEpoch(9),
+                bot_allowed: false,
+                world_transfer_held: false,
+            })
+            .await;
+        assert_eq!(engine.physical_loot_snapshot, Some(written));
+        let stale = physical_loot_worker_snapshot(1, 1, true);
+        engine.handle(LaneMessage::LootPhysicalState(stale)).await;
+        let wrong_lane = wow_control_proto::LootPhysicalSnapshot {
+            lane: LaneId(2),
+            ..physical_loot_worker_snapshot(3, 1, true)
+        };
+        engine
+            .handle(LaneMessage::LootPhysicalState(wrong_lane))
+            .await;
+        let wrong_worker = wow_control_proto::LootPhysicalSnapshot {
+            worker: WorkerGeneration(2),
+            ..physical_loot_worker_snapshot(3, 1, true)
+        };
+        engine
+            .handle(LaneMessage::LootPhysicalState(wrong_worker))
+            .await;
+        assert_eq!(engine.physical_loot_snapshot, Some(written));
+        let ended = physical_loot_worker_snapshot(4, 1, false);
+        engine.handle(LaneMessage::LootPhysicalState(ended)).await;
+        assert_eq!(engine.physical_loot_snapshot, Some(ended));
+        let replacement = physical_loot_worker_snapshot(5, 2, true);
+        engine
+            .handle(LaneMessage::LootPhysicalState(replacement))
+            .await;
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(6, 1, false),
+            ))
+            .await;
+        assert_eq!(engine.physical_loot_snapshot, Some(replacement));
+        assert!(engine.state.authoritative.inventory.current_loot.is_none());
+    }
+
+    #[tokio::test]
+    async fn physical_loot_worker_unknown_ended_and_pending_only_gate_loot_and_taxi() {
+        let (mut engine, _out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        engine.physical_loot_snapshot = None;
+        let loot = GameplayCommand::Loot(EntityId(77));
+        let taxi = GameplayCommand::TaxiMenu {
+            flightmaster: EntityId(77),
+        };
+        let unrelated = GameplayCommand::QueryQuestGivers;
+        assert!(engine.physical_loot_blocks_command(&loot));
+        assert!(engine.physical_loot_blocks_command(&taxi));
+        assert!(!engine.physical_loot_blocks_command(&unrelated));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(1, 1, true),
+            ))
+            .await;
+        assert!(!engine.physical_loot_blocks_command(&loot));
+        let lease = wow_control_proto::PhysicalLootLease {
+            opened: false,
+            response_seen: false,
+            quarantined: true,
+            authority_retired: true,
+            ..physical_loot_worker_lease()
+        };
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(lease),
+                    ..physical_loot_worker_snapshot(2, 1, true)
+                },
+            ))
+            .await;
+        assert!(engine.physical_loot_blocks_command(&loot));
+        assert!(!engine.physical_loot_blocks_command(&taxi));
+        assert!(!engine.physical_loot_blocks_command(&unrelated));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(physical_loot_worker_lease()),
+                    ..physical_loot_worker_snapshot(3, 1, true)
+                },
+            ))
+            .await;
+        assert!(engine.physical_loot_blocks_command(&taxi));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(4, 1, false),
+            ))
+            .await;
+        assert!(engine.physical_loot_blocks_command(&loot));
+        assert!(engine.physical_loot_blocks_command(&taxi));
+        assert!(!engine.physical_loot_blocks_command(&unrelated));
+    }
+
+    #[tokio::test]
+    async fn physical_loot_worker_blocks_new_corpse_sender_and_selector_without_consuming_retry() {
+        let (mut engine, mut out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let target = EntityId(77);
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CreatureKilled {
+                        killer: EntityId(1),
+                        victim: target
+                    }
+                ))
+                .await
+        );
+        assert!(!engine.post_combat_loot.is_empty());
+        let physical = wow_control_proto::LootPhysicalSnapshot {
+            lease: Some(physical_loot_worker_lease()),
+            ..physical_loot_worker_snapshot(2, 1, true)
+        };
+        engine
+            .handle(LaneMessage::LootPhysicalState(physical))
+            .await;
+        assert_eq!(engine.tick_global_corpse_loot().await, None);
+        assert!(
+            engine
+                .post_combat_loot
+                .iter()
+                .any(|corpse| corpse.target == target)
+        );
+        assert!(!engine.loot_retry_after.contains_key(&target));
+        let action = ProposedAction {
+            id: ActionId(99),
+            task: TaskId(99),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: engine.state.stamp(),
+            command: GameplayCommand::Loot(target),
+        };
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let ValidationOutcome::Sendable(action) =
+            finalize(&snapshot, engine.validation_context(), action)
+        else {
+            panic!("fixture establishes valid direct loot");
+        };
+        assert!(engine.send_validated_action(action).await);
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        assert!(out.try_recv().is_err());
+        assert!(!engine.loot_retry_after.contains_key(&target));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(3, 1, true),
+            ))
+            .await;
+        assert!(
+            engine
+                .propose_command(GameplayCommand::Loot(target), false)
+                .await
+        );
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::Loot(target))
+        );
     }
 
     fn global_loot_fixture(mission: Mission) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
@@ -44333,6 +45588,202 @@ mod tests {
         assert!(
             proxy.try_recv().is_err(),
             "unsafe nearby candidate does not dispatch"
+        );
+    }
+
+    fn physical_loot_item_quest_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        use wow_state::quests::{
+            QuestDefinition, QuestItemObjective, QuestTargetKind, QuestTargetObjective,
+        };
+        let (mut engine, out) = voluntary_pull_fixture();
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(1);
+        state.capabilities.specialization_tree = None;
+        state.quests.journal_authoritative = true;
+        state.entities.0.remove(&EntityId(10));
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.power = None;
+        player.power_type = Some(1);
+        player.level = Some(1);
+        let source = state.entities.0.get_mut(&EntityId(9)).unwrap();
+        source.entry = 705;
+        source.level = Some(1);
+        state.quests.active.insert(179, Default::default());
+        state.quests.definitions.insert(
+            179,
+            QuestDefinition {
+                quest: 179,
+                title: "Dwarven Outfitters".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![],
+                items: vec![QuestItemObjective {
+                    item: 750,
+                    required: 8,
+                }],
+            },
+        );
+        state.quests.active.insert(180, Default::default());
+        state.quests.definitions.insert(
+            180,
+            QuestDefinition {
+                quest: 180,
+                title: "Independent kill fixture".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![QuestTargetObjective {
+                    slot: 0,
+                    kind: QuestTargetKind::Creature,
+                    entry: 705,
+                    required: 2,
+                    item_drop: 0,
+                    text: String::new(),
+                }],
+                items: vec![],
+            },
+        );
+        (engine, out)
+    }
+
+    #[tokio::test]
+    async fn physical_loot_item_quest_selector_chooses_compatible_kill_and_clear_restores_item() {
+        let (mut engine, mut out) = physical_loot_item_quest_fixture();
+        let target = EntityId(9);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            matches!(engine.resolve_quest_for_storage(&snapshot,179,&BTreeSet::new(),true,None),
+            ObjectiveResolution::GroundedItemCreature {target:id, dead:false,..} if id==target)
+        );
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(physical_loot_worker_lease()),
+                    ..physical_loot_worker_snapshot(2, 1, true)
+                },
+            ))
+            .await;
+        assert_eq!(engine.select_incomplete_quest(), Some((180, None)));
+        assert!(engine.tick_selected_quest(180, None).await);
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::Attack(target))
+        );
+        assert!(!engine.state.authoritative.quests.active[&179].complete);
+        assert!(!engine.loot_retry_after.contains_key(&target));
+        engine.pending_quest_action = None;
+        engine.current_work = None;
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(3, 1, true),
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            matches!(engine.resolve_quest_for_storage(&snapshot,179,&BTreeSet::new(),true,None),
+            ObjectiveResolution::GroundedItemCreature {target:id,dead:false,..} if id==target)
+        );
+        assert_eq!(
+            engine.select_incomplete_quest().map(|(quest, _)| quest),
+            Some(179)
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_loot_item_quest_stale_selected_item_work_does_not_pull_or_spend_retry() {
+        let (mut engine, mut out) = physical_loot_item_quest_fixture();
+        let target = EntityId(9);
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(physical_loot_worker_lease()),
+                    ..physical_loot_worker_snapshot(2, 1, true)
+                },
+            ))
+            .await;
+        assert!(engine.tick_selected_quest(179, None).await);
+        assert!(out.try_recv().is_err(), "no voluntary item-only pull");
+        assert!(engine.pending_movement.is_none() && engine.pending_quest_action.is_none());
+        assert!(!engine.loot_retry_after.contains_key(&target));
+        assert_eq!(engine.state.authoritative.inventory.count(750), 0);
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(3, 1, true),
+            ))
+            .await;
+        assert_eq!(
+            engine.select_incomplete_quest().map(|(quest, _)| quest),
+            Some(179)
+        );
+        assert!(engine.tick_selected_quest(179, None).await);
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::Attack(target))
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_loot_item_quest_search_does_not_allocate_route_or_cost_and_clear_restores_search()
+     {
+        let (mut engine, mut out) = physical_loot_item_quest_fixture();
+        engine.state.authoritative.entities.0.remove(&EntityId(9));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(matches!(
+            engine.resolve_quest_for_storage(&snapshot, 179, &BTreeSet::new(), true, None),
+            ObjectiveResolution::ItemCollection { item: 750, .. }
+        ));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(physical_loot_worker_lease()),
+                    ..physical_loot_worker_snapshot(2, 1, true)
+                },
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(matches!(
+            engine.resolve_quest_for_storage(&snapshot, 179, &BTreeSet::new(), true, None),
+            ObjectiveResolution::NoSupportedObjective
+        ));
+        assert!(engine.tick_selected_quest(179, None).await);
+        assert!(engine.pending_movement.is_none() && engine.pending_quest_action.is_none());
+        assert!(out.try_recv().is_err());
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                physical_loot_worker_snapshot(3, 1, true),
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(matches!(
+            engine.resolve_quest_for_storage(&snapshot, 179, &BTreeSet::new(), true, None),
+            ObjectiveResolution::ItemCollection { item: 750, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn physical_loot_item_quest_actual_defense_remains_available() {
+        let (mut engine, mut out) = physical_loot_item_quest_fixture();
+        let target = EntityId(9);
+        let entity = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&target)
+            .unwrap();
+        entity.target = Some(EntityId(1));
+        engine
+            .handle(LaneMessage::LootPhysicalState(
+                wow_control_proto::LootPhysicalSnapshot {
+                    lease: Some(physical_loot_worker_lease()),
+                    ..physical_loot_worker_snapshot(2, 1, true)
+                },
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(wow_policy::combat::engagement::is_attacking_player_or_group(&snapshot, target));
+        assert!(engine.dispatch_combat_target(target, false).await);
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(action)) if action.command()==&GameplayCommand::Attack(target))
         );
     }
 

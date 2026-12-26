@@ -34,6 +34,7 @@ pub struct ConfiguredSessionState {
     pub(super) manual_airborne: Option<ManualAirborneHold>,
     pub(super) manual_airborne_intent: Option<ManualAirborneHold>,
     pub(super) observed_character: Option<wow_domain::EntityId>,
+    pub(super) observed_player_map: Option<u32>,
     pub worker_running: bool,
     pub(super) forget_sequence: u64,
     pub(super) pending_forget: Option<(
@@ -79,6 +80,7 @@ impl ConfiguredSessionState {
             manual_airborne: None,
             manual_airborne_intent: None,
             observed_character: None,
+            observed_player_map: None,
             worker_running: worker.is_some(),
             forget_sequence: 0,
             pending_forget: None,
@@ -111,7 +113,10 @@ mod tests {
         );
         assert!(!state.player.operator_manual_off);
         assert!(!state.take_manual_movement(now + Duration::from_secs(1)));
-        assert_eq!(state.ownership.snapshot(), manual);
+        let repeated = state.ownership.snapshot();
+        assert_eq!(repeated.generation, manual.generation);
+        assert_eq!(repeated.movement_epoch, manual.movement_epoch);
+        assert_eq!(repeated, manual);
         assert!(!state.player.should_resume(now + Duration::from_secs(2)));
         assert!(state.player.should_resume(now + Duration::from_secs(3)));
         let ticket = state.ownership.begin(ControlMode::Bot);

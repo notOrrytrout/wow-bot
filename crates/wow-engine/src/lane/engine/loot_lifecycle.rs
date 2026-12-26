@@ -83,21 +83,47 @@ struct CorpseMovementHandoff {
 // not a window identity, inventory receipt, or close acknowledgement.
 const CORPSE_LOOTING_POSE: u32 = 0x0000_0400;
 
+#[derive(Clone, Copy, Debug)]
+struct TypedLootWindow {
+    key: wow_control_proto::LootAdmissionKey,
+    generation: u64,
+    physical_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LootCompletionWitness {
+    target: EntityId,
+    generation: u64,
+    key: Option<wow_control_proto::LootAdmissionKey>,
+}
+
 #[derive(Default)]
 pub(super) struct LootLifecycle {
+    typed_window: Option<TypedLootWindow>,
     open: Option<(EntityId, u64, Instant)>,
-    completed: Option<(EntityId, u64)>,
+    completed: Option<LootCompletionWitness>,
     uncertain: Option<EntityId>,
     movement_handoff: Option<CorpseMovementHandoff>,
     request: Option<CorpseLootRequest>,
 }
 
 impl LootLifecycle {
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         inventory: &wow_state::inventory::InventoryState,
         observation: &ProtocolObservation,
         now: Instant,
+    ) {
+        self.observe_with_key(inventory, observation, now, None);
+    }
+
+    pub(super) fn observe_with_key(
+        &mut self,
+        inventory: &wow_state::inventory::InventoryState,
+        observation: &ProtocolObservation,
+        now: Instant,
+        key: Option<wow_control_proto::LootAdmissionKey>,
     ) {
         match observation {
             ProtocolObservation::LootOpened {
@@ -128,6 +154,7 @@ impl LootLifecycle {
                 ownership: LootOwnership::Player,
                 ..
             } => {
+                self.typed_window = None;
                 self.open = None;
                 self.completed = None;
                 self.uncertain = None;
@@ -143,7 +170,11 @@ impl LootLifecycle {
                     && inventory.current_loot_owner == Some(LootOwnership::Bot)
                     && inventory.bot_loot_generation == generation
                 {
-                    self.completed = Some((target, generation));
+                    self.completed = Some(LootCompletionWitness {
+                        target,
+                        generation,
+                        key,
+                    });
                 }
                 self.uncertain = None;
             }
@@ -160,6 +191,12 @@ impl LootLifecycle {
                 }
             }
             ProtocolObservation::EntityRemoved { entity } => {
+                if self
+                    .typed_window
+                    .is_some_and(|window| window.key.target == *entity)
+                {
+                    self.typed_window = None;
+                }
                 if self.open.is_some_and(|(target, _, _)| target == *entity) {
                     self.open = None;
                 }
@@ -174,11 +211,13 @@ impl LootLifecycle {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn completed(&self, target: EntityId, baseline: u64) -> bool {
         self.completed
-            .is_some_and(|(id, generation)| id == target && generation > baseline)
+            .is_some_and(|witness| witness.target == target && witness.generation > baseline)
     }
 
+    #[cfg(test)]
     pub(super) fn awaits_close(&self, target: EntityId, baseline: u64) -> bool {
         self.open
             .is_some_and(|(id, generation, _)| id == target && generation > baseline)
@@ -215,7 +254,509 @@ impl LootLifecycle {
     }
 }
 
+const LOOT_LOCAL_INTENT_CAP: usize = 32;
+const LOOT_LOCAL_INTENT_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestLootPendingKind {
+    Corpse,
+    Item,
+    QuestObject,
+    Control,
+    Interact,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuestLootOwner {
+    target: EntityId,
+    started: Instant,
+    kind: QuestLootPendingKind,
+}
+impl QuestLootOwner {
+    fn from_pending(pending: &PendingQuestAction) -> Option<Self> {
+        use QuestLootPendingKind as K;
+        let (target, started, kind) = match pending {
+            PendingQuestAction::CorpseLoot {
+                target, started, ..
+            } => (*target, *started, K::Corpse),
+            PendingQuestAction::Loot {
+                target, started, ..
+            } => (*target, *started, K::Item),
+            PendingQuestAction::QuestObjectUse {
+                target, started, ..
+            } => (*target, *started, K::QuestObject),
+            PendingQuestAction::ControlActivation { target, started } => {
+                (*target, *started, K::Control)
+            }
+            PendingQuestAction::Interact { target, started } => (*target, *started, K::Interact),
+            _ => return None,
+        };
+        Some(Self {
+            target,
+            started,
+            kind,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalLootIntent {
+    pub(super) action: ActionId,
+    pub(super) stamp: ValidityStamp,
+    pub(super) target: EntityId,
+    pub(super) kind: wow_control_proto::PhysicalLootKind,
+    pub(super) character: EntityId,
+    pub(super) map: u32,
+    pub(super) sent_at: Instant,
+    pub(super) binding: Option<wow_control_proto::LootAdmissionKey>,
+    phase: Option<wow_control_proto::LootSemanticPhase>,
+    quest_owner: Option<QuestLootOwner>,
+}
+
+impl LocalLootIntent {
+    fn context_matches(&self, state: &LaneState, now: Instant) -> bool {
+        let stamp = state.stamp();
+        now.saturating_duration_since(self.sent_at) < LOOT_LOCAL_INTENT_TTL
+            && self.stamp.worker == stamp.worker
+            && self.stamp.ownership == stamp.ownership
+            && self.stamp.movement == stamp.movement
+            && self.stamp.mission == stamp.mission
+            && self.stamp.permission == stamp.permission
+            && state.authoritative.session.in_world
+            && state.authoritative.session.character_guid == Some(self.character.0)
+            && state
+                .authoritative
+                .position
+                .player
+                .is_some_and(|position| position.map == self.map)
+    }
+}
+
 impl LaneEngine {
+    pub(super) fn capture_local_loot_intent(
+        &self,
+        action: &SendableAction,
+    ) -> Option<LocalLootIntent> {
+        let (target, kind) = wow_control_proto::physical_loot_request(action.command())?;
+        Some(LocalLootIntent {
+            action: action.id(),
+            stamp: action.stamp(),
+            target,
+            kind,
+            character: EntityId(
+                self.state
+                    .authoritative
+                    .session
+                    .character_guid
+                    .filter(|guid| *guid != 0)?,
+            ),
+            map: self.state.authoritative.position.player?.map,
+            sent_at: Instant::now(),
+            binding: None,
+            phase: None,
+            quest_owner: None,
+        })
+    }
+
+    fn prune_local_loot_intents(&mut self, now: Instant) {
+        let state = &self.state;
+        self.loot_admission_intents
+            .retain(|intent| intent.context_matches(state, now));
+    }
+
+    pub(super) fn record_local_loot_sent(&mut self, intent: Option<LocalLootIntent>) {
+        let Some(mut intent) = intent else {
+            return;
+        };
+        let now = Instant::now();
+        self.prune_local_loot_intents(now);
+        if self
+            .loot_admission_intents
+            .iter()
+            .any(|record| record.action == intent.action)
+        {
+            return;
+        }
+        // Record only the actual local Sent boundary, not a reservation or
+        // time spent waiting for the bounded worker output permit.
+        intent.sent_at = now;
+        while self.loot_admission_intents.len() >= LOOT_LOCAL_INTENT_CAP {
+            self.loot_admission_intents.pop_front();
+        }
+        self.latest_loot_semantic_action = Some(intent.action);
+        self.loot_admission_intents.push_back(intent);
+    }
+
+    pub(super) fn mark_quest_loot_owner(
+        &mut self,
+        action: ActionId,
+        command: &GameplayCommand,
+        pending: &PendingQuestAction,
+    ) {
+        let Some((target, kind)) = wow_control_proto::physical_loot_request(command) else {
+            return;
+        };
+        let Some(owner) =
+            QuestLootOwner::from_pending(pending).filter(|owner| owner.target == target)
+        else {
+            return;
+        };
+        if let Some(intent) = self.loot_admission_intents.iter_mut().find(|intent| {
+            intent.action == action
+                && Some(action) == self.latest_loot_semantic_action
+                && intent.target == target
+                && intent.kind == kind
+        }) {
+            intent.quest_owner = Some(owner);
+        }
+    }
+
+    pub(super) fn exact_pending_quest_loot_matches(
+        &self,
+        key: wow_control_proto::LootAdmissionKey,
+    ) -> bool {
+        let owner = self
+            .loot_admission_intents
+            .iter()
+            .find(|intent| {
+                intent.binding == Some(key)
+                    && Some(intent.action) == self.latest_loot_semantic_action
+                    && intent.context_matches(&self.state, Instant::now())
+            })
+            .and_then(|intent| intent.quest_owner);
+        owner.is_some_and(|owner| {
+            self.pending_quest_action
+                .as_ref()
+                .and_then(QuestLootOwner::from_pending)
+                == Some(owner)
+        })
+    }
+
+    fn pending_accepts_loot_key(&self, key: wow_control_proto::LootAdmissionKey) -> bool {
+        if !self.exact_pending_quest_loot_matches(key) {
+            return false;
+        }
+        match key.kind {
+            wow_control_proto::PhysicalLootKind::Direct => matches!(
+                self.pending_quest_action,
+                Some(PendingQuestAction::CorpseLoot { .. } | PendingQuestAction::Loot { .. })
+            ),
+            wow_control_proto::PhysicalLootKind::QuestObject => matches!(
+                self.pending_quest_action,
+                Some(PendingQuestAction::CorpseLoot { .. })
+            ),
+            _ => false,
+        }
+    }
+
+    pub(super) fn pending_loot_completed(&self, target: EntityId, baseline: u64) -> bool {
+        self.loot_lifecycle.completed.is_some_and(|witness| {
+            witness.target == target
+                && witness.generation > baseline
+                && witness
+                    .key
+                    .is_none_or(|key| self.pending_accepts_loot_key(key))
+        })
+    }
+
+    pub(super) fn pending_loot_awaits_close(&self, target: EntityId, baseline: u64) -> bool {
+        self.loot_lifecycle.open.is_some_and(|(id, generation, _)| {
+            id == target
+                && generation > baseline
+                && self.loot_lifecycle.typed_window.is_none_or(|window| {
+                    window.generation == generation && self.pending_accepts_loot_key(window.key)
+                })
+        })
+    }
+
+    pub(super) fn pending_loot_superseded(&self, target: EntityId, baseline: u64) -> bool {
+        // A newer actual local Sent on this target supersedes the exact old
+        // pending owner's retry authority, even if the newer window's close
+        // event is lost or its transient witness is replaced. This is not
+        // evidence that either action reached the realm or completed.
+        let now = Instant::now();
+        let same_target_newer_sent = self
+            .pending_quest_action
+            .as_ref()
+            .and_then(QuestLootOwner::from_pending)
+            .filter(|owner| owner.target == target)
+            .and_then(|owner| {
+                self.loot_admission_intents.iter().position(|intent| {
+                    intent.quest_owner == Some(owner)
+                        && intent.target == target
+                        && intent.context_matches(&self.state, now)
+                })
+            })
+            .is_some_and(|old_index| {
+                self.loot_admission_intents
+                    .iter()
+                    .skip(old_index + 1)
+                    .any(|intent| {
+                        intent.target == target && intent.context_matches(&self.state, now)
+                    })
+            });
+        same_target_newer_sent
+            || self.loot_lifecycle.typed_window.is_some_and(|window| {
+                window.key.target == target
+                    && window.generation > baseline
+                    && !self.pending_accepts_loot_key(window.key)
+            })
+            || self.loot_lifecycle.completed.is_some_and(|witness| {
+                witness.target == target
+                    && witness.generation > baseline
+                    && witness
+                        .key
+                        .is_some_and(|key| !self.pending_accepts_loot_key(key))
+            })
+    }
+
+    pub(super) fn exact_direct_loot_request_matches(
+        &self,
+        key: wow_control_proto::LootAdmissionKey,
+    ) -> bool {
+        key.kind == wow_control_proto::PhysicalLootKind::Direct
+            && self.loot_lifecycle.request.is_some_and(|request| {
+                request.action == key.action
+                    && request.target == key.target
+                    && request.authority_matches(&self.state)
+            })
+    }
+
+    pub(super) fn bind_loot_queue(&mut self, binding: wow_control_proto::LootQueueBinding) {
+        self.prune_local_loot_intents(Instant::now());
+        let key = binding.key;
+        let current_writer = self.physical_loot_snapshot.is_some_and(|physical| {
+            physical.active
+                && physical.account == key.account
+                && physical.writer == key.writer
+                && physical.lane == key.lane
+                && physical.worker == key.worker
+        });
+        let admissible = current_writer
+            && key.lane == self.state.lane
+            && key.worker == self.state.worker
+            && key.writer != 0
+            && key.world != 0
+            && key.sequence != 0
+            && key.action.get() != 0
+            && key.worker == binding.submitted_stamp.worker
+            && key.owner == binding.submitted_stamp.ownership
+            && key.epoch == binding.submitted_stamp.movement
+            && self.loot_queue_highwater.is_none_or(|(writer, sequence)| {
+                writer < key.writer || (writer == key.writer && sequence < key.sequence)
+            });
+        let matched = admissible
+            && self
+                .loot_admission_intents
+                .iter_mut()
+                .find(|intent| {
+                    intent.action == key.action
+                        && intent.stamp == binding.submitted_stamp
+                        && intent.target == key.target
+                        && intent.kind == key.kind
+                        && intent.binding.is_none()
+                })
+                .is_some_and(|intent| {
+                    intent.binding = Some(key);
+                    true
+                });
+        if matched {
+            self.loot_queue_highwater = Some((key.writer, key.sequence));
+        }
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "loot_queue_binding",
+            serde_json::json!({
+                "action_id":key.action.get(),"target":key.target.get(),
+                "kind":format!("{:?}",key.kind),"writer_session":key.writer,
+                "world_generation":key.world,"actor_sequence":key.sequence,
+                "ownership_generation":key.owner.get(),"movement_epoch":key.epoch.get(),
+                "matched":matched,"upstream_write_confirmed":false,
+            }),
+        );
+    }
+
+    // Translate only independently validated ordered exact phases into the
+    // existing observation/reducer path. The latest actor-bound local Sent
+    // intent owns semantic effects; never re-adopt an older retained intent.
+    pub(super) fn observe_exact_loot_semantic(
+        &mut self,
+        event: wow_control_proto::LootSemanticEvent,
+    ) -> Option<ProtocolObservation> {
+        use wow_control_proto::{
+            LootInitialRejection as R, LootSemanticPhase as P, PhysicalLootKind as K,
+        };
+        self.prune_local_loot_intents(Instant::now());
+        let key = event.key;
+        if Some(key.action) != self.latest_loot_semantic_action
+            || !self.physical_loot_snapshot.is_some_and(|physical| {
+                physical.active
+                    && physical.account == key.account
+                    && physical.lane == key.lane
+                    && physical.worker == key.worker
+                    && physical.writer == key.writer
+            })
+        {
+            return None;
+        }
+        let index = self
+            .loot_admission_intents
+            .iter()
+            .position(|intent| intent.binding == Some(key))?;
+        let previous = self.loot_admission_intents[index].phase;
+        let ordered = match (previous, event.phase) {
+            (None, P::PrimaryWritten { physical_revision }) => physical_revision != 0,
+            (None, P::RejectedBeforeWrite | P::PrimaryUnknown | P::AuthorityRevoked) => true,
+            (
+                Some(P::PrimaryWritten {
+                    physical_revision: old,
+                }),
+                P::OpenObserved {
+                    physical_revision: new,
+                    loot_type,
+                },
+            ) => new > old && key.kind.supports_open_type(loot_type),
+            (
+                Some(P::PrimaryWritten {
+                    physical_revision: old,
+                }),
+                P::InitialRejected {
+                    physical_revision: new,
+                    ..
+                },
+            ) => new > old,
+            (
+                Some(P::OpenObserved {
+                    physical_revision: old,
+                    ..
+                }),
+                P::Closed {
+                    physical_revision: new,
+                    ..
+                },
+            ) => new > old,
+            (Some(P::PrimaryWritten { .. } | P::OpenObserved { .. }), P::AuthorityRevoked) => true,
+            _ => false,
+        };
+        if !ordered {
+            return None;
+        }
+        match event.phase {
+            P::OpenObserved {
+                physical_revision, ..
+            } => {
+                let inventory = &self.state.authoritative.inventory;
+                if inventory.current_loot.is_some()
+                    || self.loot_lifecycle.open.is_some()
+                    || self.loot_lifecycle.uncertain.is_some()
+                {
+                    return None;
+                }
+                self.loot_lifecycle.typed_window = Some(TypedLootWindow {
+                    key,
+                    generation: inventory.bot_loot_generation.wrapping_add(1),
+                    physical_revision,
+                });
+            }
+            P::Closed { .. } => {
+                let inventory = &self.state.authoritative.inventory;
+                if !self.loot_lifecycle.typed_window.is_some_and(|window| {
+                    window.key == key
+                        && inventory.current_loot == Some(key.target)
+                        && inventory.current_loot_owner == Some(LootOwnership::Bot)
+                        && inventory.bot_loot_generation == window.generation
+                        && self
+                            .loot_lifecycle
+                            .open
+                            .is_some_and(|(target, generation, _)| {
+                                target == key.target && generation == window.generation
+                            })
+                }) {
+                    return None;
+                }
+                self.loot_lifecycle.typed_window = None;
+            }
+            _ => {}
+        }
+        self.loot_admission_intents[index].phase = Some(event.phase);
+        match event.phase {
+            P::PrimaryWritten { .. } | P::PrimaryUnknown | P::AuthorityRevoked => None,
+            P::RejectedBeforeWrite => {
+                if self.exact_pending_quest_loot_matches(key) {
+                    self.pending_quest_action = None;
+                }
+                if self.exact_direct_loot_request_matches(key) {
+                    self.loot_request_transport_result(key.action, false);
+                }
+                if self.debug_loot_action_matches(key.action) {
+                    self.finish_debug_action(
+                        "transport_rejected",
+                        "exact_loot_rejected_before_write",
+                    );
+                }
+                if key.kind == K::Skin
+                    && self
+                        .attempted_skinning
+                        .get(&key.target)
+                        .is_some_and(|attempt| {
+                            attempt.action == key.action && attempt.context.matches(&self.state)
+                        })
+                {
+                    self.attempted_skinning.remove(&key.target);
+                }
+                None
+            }
+            P::OpenObserved { .. } => Some(ProtocolObservation::LootOpened {
+                target: key.target,
+                ownership: LootOwnership::Bot,
+            }),
+            P::Closed {
+                collection_complete: true,
+                ..
+            } => Some(ProtocolObservation::LootClosed {
+                ownership: LootOwnership::Bot,
+            }),
+            P::Closed {
+                collection_complete: false,
+                ..
+            } => Some(ProtocolObservation::LootInterrupted {
+                target: key.target,
+                server_confirmed: true,
+            }),
+            P::InitialRejected { form, .. } => {
+                if self.exact_direct_loot_request_matches(key)
+                    && self.loot_lifecycle.request.is_some_and(|request| {
+                        !request.system_policy || self.exact_pending_quest_loot_matches(key)
+                    })
+                {
+                    return Some(match form {
+                        R::ReleaseForm => ProtocolObservation::LootReleasedWithoutWindow {
+                            target: key.target,
+                            action: key.action,
+                        },
+                        R::TypeZero { error } => ProtocolObservation::LootRejected {
+                            target: key.target,
+                            loot_type: 0,
+                            error,
+                        },
+                    });
+                }
+                if self.debug_loot_action_matches(key.action) && key.kind != K::Direct {
+                    self.observe_debug_action(&ProtocolObservation::LootRejected {
+                        target: key.target,
+                        loot_type: 0,
+                        error: match form {
+                            R::TypeZero { error } => error,
+                            R::ReleaseForm => None,
+                        },
+                    });
+                }
+                // No generic target-only failure for indirect quest/gather/
+                // skin/fishing. Existing actual evidence or timeout settles it.
+                None
+            }
+        }
+    }
+
     pub(super) fn note_corpse_loot_sent(
         &mut self,
         action: ActionId,
@@ -461,7 +1002,18 @@ impl LaneEngine {
             return;
         };
         if inventory.current_loot_owner != Some(LootOwnership::Bot)
-            || self.loot_lifecycle.completed != Some((target, inventory.bot_loot_generation))
+            || !self.loot_lifecycle.completed.is_some_and(|witness| {
+                witness.target == target
+                    && witness.generation == inventory.bot_loot_generation
+                    && witness.key.is_none_or(|key| {
+                        key.kind == wow_control_proto::PhysicalLootKind::Direct
+                            && Some(key.action) == self.latest_loot_semantic_action
+                            && self.loot_admission_intents.iter().any(|intent| {
+                                intent.binding == Some(key)
+                                    && intent.context_matches(&self.state, Instant::now())
+                            })
+                    })
+            })
             || !self
                 .post_combat_loot
                 .iter()
@@ -660,6 +1212,7 @@ impl LaneEngine {
             && self.pending_dismount.is_none()
             && self.loot_lifecycle.movement_handoff.is_none()
             && !self.loot_lifecycle.blocks_open(&snapshot.state.inventory)
+            && !self.physical_loot_blocks_new()
             && self.pending_en_route_giver.is_none()
             && self.pending_en_route_grind.is_none()
             && self.pending_en_route_vendor.is_none()
@@ -819,6 +1372,9 @@ impl LaneEngine {
         {
             return None;
         }
+        if self.physical_loot_blocks_new() {
+            self.loot_lifecycle.movement_handoff = None;
+        }
         // Local movement ownership was released, but a queued stop is not
         // the server's stop acknowledgement. Do not start another approach
         // until the operational pose is stationary, or defer the corpse on
@@ -856,7 +1412,8 @@ impl LaneEngine {
         {
             return Some(true);
         }
-        if self.pending_quest_action.is_some()
+        if self.physical_loot_blocks_new()
+            || self.pending_quest_action.is_some()
             || self.pending_accept.is_some()
             || self.pending_turn_in.is_some()
             || self.pending_giver_interaction.is_some()
@@ -959,13 +1516,46 @@ impl LaneEngine {
         );
     }
 
+    fn release_typed_loot_uncertainty_if_proven(&mut self) {
+        if self.loot_lifecycle.open.is_some() {
+            return;
+        }
+        let Some(window) = self.loot_lifecycle.typed_window else {
+            return;
+        };
+        if self.loot_lifecycle.uncertain != Some(window.key.target) {
+            return;
+        }
+        if self.physical_loot_snapshot.is_some_and(|physical| {
+            physical.revision > window.physical_revision
+                && (physical.writer > window.key.writer
+                    || (physical.writer == window.key.writer && physical.lease.is_none()))
+        }) {
+            self.loot_lifecycle.uncertain = None;
+            self.loot_lifecycle.typed_window = None;
+            self.diagnostic(DiagnosticStream::Transition,"loot_physical_clear_after_semantic_timeout",serde_json::json!({"action_id":window.key.action.get(),"target":window.key.target.get(),"completion_confirmed":false}));
+        }
+    }
+
     pub(super) fn expire_bot_loot(&mut self, now: Instant) {
+        self.release_typed_loot_uncertainty_if_proven();
         let Some(target) = self
             .loot_lifecycle
             .expire(&mut self.state.authoritative.inventory, now)
         else {
             return;
         };
+        if self
+            .loot_lifecycle
+            .typed_window
+            .is_some_and(|window| window.key.target == target)
+        {
+            // Missing typed close is uncertainty, not a target-only rejection
+            // of a newer action. Existing exact semantic timers own their
+            // pending work; only scheduling quarantine may be released.
+            self.release_typed_loot_uncertainty_if_proven();
+            return;
+        }
         if matches!(self.pending_quest_action, Some(PendingQuestAction::Loot { target: id, .. } | PendingQuestAction::CorpseLoot { target: id, .. }) if id == target)
         {
             self.pending_quest_action = None;
