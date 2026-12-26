@@ -513,15 +513,16 @@ impl ObjectObservationRuntime {
         position: WorldPosition,
         player_guid: Option<EntityId>,
     ) -> Result<()> {
-        let character_changed =
-            self.player_guid.is_some() && player_guid.is_some() && self.player_guid != player_guid;
+        // Login already set the GUID. The worker clears its observations on every
+        // new world entry, even for the same class at the same location.
+        let repeat_login = self.world_initialized && player_guid.is_some();
         let area_changed = self.world_initialized
             && (self.map_id != position.map
                 || self.last_player_position.is_some_and(|previous| {
                     previous.map != position.map || previous.point.distance(position.point) > 100.0
                 }));
-        if area_changed || character_changed {
-            self.reset_world_objects()?;
+        if repeat_login || area_changed {
+            return self.change_world(position, player_guid);
         }
         self.apply_world_position(position, player_guid);
         Ok(())
@@ -3673,6 +3674,44 @@ mod tests {
         let mut body = [0u8; 20];
         body[16..].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(parse_world_position(&body).is_none());
+    }
+
+    #[tokio::test]
+    async fn same_map_relogin_republishes_class_only_from_fresh_self_fields() {
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        let mut state = wow_state::AuthoritativeState::default();
+        let position = WorldPosition::default();
+        for guid in [42_u8, 43, 43] {
+            // CMSG_PLAYER_LOGIN precedes SMSG_LOGIN_VERIFY_WORLD on the same connection.
+            let player = EntityId(u64::from(guid));
+            adapter.set_player_guid(player);
+            adapter.set_world(position, Some(player)).unwrap();
+            wow_state::reduce(
+                &mut state,
+                ProtocolObservation::EnteredWorld {
+                    character_guid: player.0,
+                    position: Some(position),
+                },
+            );
+            assert_eq!(state.capabilities.class_id, None);
+            let fields = [(0, u32::from(guid)), (2, 25), (24, 52), (32, 52)];
+            health_fixture_observe(
+                &mut adapter,
+                &mut state,
+                vec![health_fixture_create(guid, 4, true, &fields)],
+            )
+            .await;
+            assert_eq!(state.capabilities.class_id, None);
+            let class = health_fixture_values(guid, &[(23, 1 | (8 << 8))]);
+            health_fixture_observe(&mut adapter, &mut state, vec![class.clone()]).await;
+            assert_eq!(state.capabilities.class_id, Some(8));
+            assert!(
+                !object_fixture_observations(&mut adapter, vec![class])
+                    .await
+                    .iter()
+                    .any(|o| matches!(o, ProtocolObservation::PlayerClass { .. }))
+            );
+        }
     }
 
     #[test]
