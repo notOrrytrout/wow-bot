@@ -313,6 +313,7 @@ struct PendingMovement {
     vision_repair_attempted: bool,
     abbey_ingress: Option<abbey_ingress::AbbeyIngress>,
     short_recovery: Option<ShortRecovery>,
+    static_route_join: survival::StaticRouteJoin,
     travel_preparation_attempts: [Option<u32>; 2],
     travel_preparation_done: bool,
     vision_blocked_since: Option<Instant>,
@@ -481,7 +482,31 @@ struct RoutePlanJob {
     cancellation: crate::runtime::CancellationToken,
     started_at: Instant,
     deadline_exceeded: bool,
-    task: JoinHandle<RouteJobResult>,
+    task: RoutePlanTask,
+}
+
+enum RoutePlanTask {
+    Ordinary(JoinHandle<RouteJobResult>),
+    StaticRouteJoin(Box<survival::StaticJoinJob>),
+}
+impl RoutePlanTask {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Ordinary(task) => task.is_finished(),
+            Self::StaticRouteJoin(job) => job.task.is_finished(),
+        }
+    }
+    async fn ordinary(self) -> Result<RouteJobResult, tokio::task::JoinError> {
+        match self {
+            Self::Ordinary(task) => task.await,
+            Self::StaticRouteJoin(job) => {
+                let _ = job.task.await?;
+                Ok(Err(
+                    wow_navigation::NavigationError::RoutePlanningCancelled.into()
+                ))
+            }
+        }
+    }
 }
 
 type RouteJobResult = Result<
@@ -4180,6 +4205,9 @@ impl LaneEngine {
                     self.suspend_transport_for_world_change();
                 }
                 self.world_transfer_held = world_transfer_held;
+                if world_transfer_held {
+                    self.retire_static_join_for_transfer();
+                }
                 if self.state.ownership != generation
                     || self.state.movement_epoch != movement
                     || !bot_allowed
@@ -4382,6 +4410,9 @@ impl LaneEngine {
                     .and_then(|movement| movement.abbey_ingress.as_mut())
                 {
                     ingress.transport_result(action, accepted);
+                }
+                if let Some(active) = self.pending_movement.as_mut() {
+                    active.static_route_join.transport_result(action, accepted);
                 }
                 let receipt = self.pending_movement.as_mut().and_then(|movement| {
                     if movement.lifecycle.dispatched.map(|(id, _)| id) != Some(action)
@@ -7893,12 +7924,20 @@ impl LaneEngine {
     }
 
     fn refresh_owned_stop(&mut self) {
-        if self
-            .pending_owned_stop
-            .as_ref()
-            .is_some_and(|stop| !stop.same_physical_scope(&self.state) || stop.settled(&self.state))
-        {
-            self.pending_owned_stop = None;
+        if let Some(stop) = self.pending_owned_stop.as_ref() {
+            let same = stop.same_physical_scope(&self.state);
+            let settled = same && stop.settled(&self.state);
+            if settled
+                && let Some(active) = self.pending_movement.as_mut()
+                && active.static_route_join.note_stop_settled(stop)
+            {
+                // Exact settled physical scope retires its old awaiting
+                // step, independently of the semantic join deadline.
+                active.awaiting_progress = false;
+            }
+            if !same || settled {
+                self.pending_owned_stop = None;
+            }
         }
     }
 
@@ -10949,6 +10988,7 @@ impl LaneEngine {
             vision_repair_attempted: false,
             abbey_ingress: None,
             short_recovery: None,
+            static_route_join: Default::default(),
             travel_preparation_attempts: [None; 2],
             travel_preparation_done: false,
             vision_blocked_since: None,
@@ -11374,6 +11414,19 @@ impl LaneEngine {
             // movement, non-ground travel and work without an installed route.
             along_route_progress = displacement;
         }
+        if source == "player"
+            && provenance.is_server()
+            && let Some(controller) = self.movement_controller.as_ref()
+        {
+            movement.observe_static_join_progress(
+                &self.state,
+                controller,
+                position,
+                client_time,
+                revision,
+                correction_outcome.is_some(),
+            );
+        }
         if along_route_progress {
             movement.last_progress_at = Instant::now();
         }
@@ -11578,7 +11631,12 @@ impl LaneEngine {
 
     async fn tick_movement(&mut self) -> bool {
         self.prune_travel_preparation();
-        if self.world_transfer_held || self.hold_taxi_travel() {
+        if self.world_transfer_held {
+            self.retire_static_join_for_transfer();
+            self.local_vision.clear();
+            return true;
+        }
+        if self.hold_taxi_travel() {
             self.local_vision.clear();
             return true;
         }
@@ -11600,6 +11658,9 @@ impl LaneEngine {
         {
             self.local_vision.clear();
             return true;
+        }
+        if let Some(running) = self.retire_stale_planned_static_join().await {
+            return running;
         }
         // A riding leg is not a ground quest approach. Do not apply ground-only
         // mission prerequisites to an attached/uncertain passenger, especially
@@ -11803,6 +11864,7 @@ impl LaneEngine {
             return true;
         }
         if let Some(running) = self.service_owned_stop().await {
+            self.expire_static_join_stop();
             return running;
         }
         if !self.post_combat_loot.is_empty()
@@ -12093,6 +12155,17 @@ impl LaneEngine {
             || (movement.purpose == MovementPurpose::SearchArea
                 && quest_search_key(&movement.work.key).is_some())
             || matches!(movement.resume.as_ref(), Some(GameplayCommand::Loot(_)));
+        if movement.static_route_join.pending.is_some() {
+            return self
+                .service_static_route_join(
+                    movement,
+                    player,
+                    locomotion,
+                    &ground_risk,
+                    use_3d_arrival,
+                )
+                .await;
+        }
         if let Some(recovery) = movement.short_recovery {
             // One checked recovery step may use the normal fenced operational
             // pose. A turn, a receipt alone, or a synthetic client mirror is
@@ -12578,7 +12651,7 @@ impl LaneEngine {
                 .is_some_and(|job| job.task.is_finished())
             {
                 let job = self.route_job.take().expect("finished route job exists");
-                let result = job.task.await;
+                let result = job.task.ordinary().await;
                 let current_stamp = self.state.stamp();
                 let stamp = job.stamped.stamp;
                 let token_matches = job.token.movement == movement.runtime.id
@@ -13596,7 +13669,7 @@ impl LaneEngine {
                 cancellation,
                 started_at: planning_started_at,
                 deadline_exceeded: false,
-                task,
+                task: RoutePlanTask::Ordinary(task),
             });
             self.pending_movement = Some(movement);
             return true;
@@ -13623,19 +13696,38 @@ impl LaneEngine {
         if let Some(context) = self.ground_prefix_context(&movement, locomotion)
             && let Some(controller) = self.movement_controller.clone()
         {
-            let preview = controller.preview_current_ground_prefix(
-                player,
-                movement.route_target(),
-                movement_step_distance(run_speed, None, step_started_at, locomotion),
-                if movement.abbey_ingress.is_some() {
-                    abbey_ingress::CONTACT_RANGE
-                } else if movement.route_target() != movement.destination.point {
-                    DETOUR_RANGE
-                } else {
-                    movement.acceptable_range
-                },
-                use_3d_arrival,
-            );
+            let preview_step = movement_step_distance(run_speed, None, step_started_at, locomotion);
+            let preview_range = if movement.abbey_ingress.is_some() {
+                abbey_ingress::CONTACT_RANGE
+            } else if movement.route_target() != movement.destination.point {
+                DETOUR_RANGE
+            } else {
+                movement.acceptable_range
+            };
+            let static_join = self.static_join_context(&movement, locomotion).is_some();
+            let (preview, join_evidence) = if static_join {
+                controller.preview_current_ground_prefix_for_static_join(
+                    wow_navigation::GroundStaticJoinRequest {
+                        context,
+                        current: player,
+                        destination: movement.route_target(),
+                        maximum_step: preview_step,
+                        acceptable_range: preview_range,
+                        use_3d_arrival,
+                    },
+                )
+            } else {
+                (
+                    controller.preview_current_ground_prefix(
+                        player,
+                        movement.route_target(),
+                        preview_step,
+                        preview_range,
+                        use_3d_arrival,
+                    ),
+                    None,
+                )
+            };
             tracing::trace!(
                 ?preview,
                 movement_id = movement.runtime.id.0,
@@ -13644,22 +13736,19 @@ impl LaneEngine {
             if let Err(failure) = preview
                 && failure.static_obstruction
             {
-                let witness = controller.remember_ground_obstruction(context, player, &failure);
                 self.diagnostic(DiagnosticStream::Navigation, "movement_prefix_static_blocked", serde_json::json!({"movement_id": movement.runtime.id.0, "from": player, "destination": movement.destination, "preview": failure.measurement}));
-                if movement.purpose == MovementPurpose::CorpseRun {
-                    if let Some(witness) = witness {
-                        self.record_failed_corpse_approach(
-                            context,
+                if static_join {
+                    return self
+                        .begin_static_route_join(
+                            movement,
                             player,
-                            movement.destination,
-                            witness,
-                        );
-                    }
-                    self.stop_owned_movement(&movement, "corpse_route_prefix_static_blocked")
+                            context,
+                            failure,
+                            join_evidence.is_some(),
+                        )
                         .await;
-                    self.release_failed_route(&movement);
-                    return true;
                 }
+                controller.remember_ground_obstruction(context, player, &failure);
                 if movement.abbey_ingress.is_some() {
                     return self
                         .fail_abbey_ingress(&movement, "abbey_ingress_prefix_blocked")
@@ -13972,6 +14061,12 @@ impl LaneEngine {
         let dispatch_stamp = self.state.stamp();
         let dispatch_action = ActionId(self.next_action);
         let dispatch_mover = self.authoritative_player_id();
+        let dispatch_time = self.state.authoritative.position.client_time;
+        let join_positive_step = movement.static_route_join.needs_progress()
+            && self
+                .movement_controller
+                .as_ref()
+                .is_some_and(|controller| controller.positively_checked_ground_step(player, next));
         self.pending_movement = Some(movement);
         let running = if survival {
             self.propose_recovery(GameplayCommand::MoveTo(next)).await
@@ -13988,6 +14083,24 @@ impl LaneEngine {
             active.last_progress_at = Instant::now();
         }
         if running && self.last_dispatch == DispatchOutcome::Sent {
+            if join_positive_step
+                && let Some(active) = self.pending_movement.as_mut()
+                && let Some(controller) = self.movement_controller.as_ref()
+            {
+                active.record_static_join_step(
+                    controller,
+                    player,
+                    dispatch_time,
+                    ShortRecoveryDispatch {
+                        action: dispatch_action,
+                        stamp: dispatch_stamp,
+                        mover: dispatch_mover.unwrap_or(EntityId(0)),
+                        requested: next,
+                        transport: None,
+                        server_conflict: false,
+                    },
+                );
+            }
             if let Some(active) = self.pending_movement.as_mut()
                 && let Some(recovery) = active.short_recovery.as_mut()
             {
@@ -14091,6 +14204,9 @@ impl LaneEngine {
     // A cache-matched older endpoint can still report no next step. Do not
     // equate that with arrival or wait out the whole operation without moving.
     async fn handle_step_free_movement(&mut self, mut movement: PendingMovement) -> bool {
+        if let Some(running) = self.finish_step_free_static_quest_join(&movement).await {
+            return running;
+        }
         let attack_target = match (
             movement.purpose,
             movement.resume_origin,
@@ -33080,10 +33196,10 @@ mod tests {
                 cancellation: cancellation.clone(),
                 started_at: Instant::now(),
                 deadline_exceeded: false,
-                task: tokio::spawn(async move {
+                task: RoutePlanTask::Ordinary(tokio::spawn(async move {
                     wait_for_cancel.cancelled().await;
                     Err(wow_navigation::NavigationError::RoutePlanningCancelled.into())
-                }),
+                })),
             });
             let event = match source {
                 "set_pause" => LaneMessage::SetPause(PauseReasons::PLAYER_CONTROL),
@@ -33112,7 +33228,7 @@ mod tests {
             assert!(output.try_recv().is_err(), "no bot movement after {source}");
             let cancelled = engine.route_job.take().unwrap();
             assert!(matches!(
-                cancelled.task.await.unwrap(),
+                cancelled.task.ordinary().await.unwrap(),
                 Err(RoutePlanError::Navigation(
                     wow_navigation::NavigationError::RoutePlanningCancelled
                 ))
@@ -46028,7 +46144,7 @@ mod tests {
                 cancellation,
                 started_at: Instant::now(),
                 deadline_exceeded: lane_deadline,
-                task,
+                task: RoutePlanTask::Ordinary(task),
             });
 
             assert!(engine.tick_movement().await);
@@ -47394,6 +47510,1064 @@ mod tests {
             player.point = step.next;
         }
         panic!("did not reach original quest search area");
+    }
+
+    // Offline journal fixture uses the configured source SQL quest380
+    // creature slots 1504/8 and 1505/5, not live server quest credit.
+    // Replay an actual checked raw route to its current blocking cursor,
+    // then attach that existing cursor to actual owned engine work.
+    fn quest380_join_engine_fixture(
+        maximum_step: f32,
+        modeled_planned: bool,
+    ) -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        wow_navigation::MovementController,
+        wow_navigation::GroundRoutePreviewFailure,
+    ) {
+        use wow_navigation::{LocomotionMode, MovementController, TerrainSampler};
+        let assets = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(assets.join("maps")).unwrap(),
+            assets.join("mmaps"),
+            assets.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(maximum_step);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(1900.2659, 1687.8843, 87.950_65),
+            orientation: 0.959_870_4,
+        };
+        let center = WorldPosition {
+            point: Vec3::new(2045.1, 1831.24, 107.879),
+            ..origin
+        };
+        // This is a distinct modeled selected endpoint fixture for the
+        // externally measured +Y route. The ordinary detour admission test
+        // below never forces this endpoint into the actual worker result.
+        let target = if modeled_planned {
+            let projected = controller
+                .project_grounded_waypoint(WorldPosition {
+                    point: search_detour_candidates(center.point)[2],
+                    ..center
+                })
+                .unwrap();
+            assert!(
+                projected.point.distance(center.point) + DETOUR_RANGE <= QUEST_SEARCH_ARRIVAL_RANGE
+            );
+            eprintln!("modeled selected +Y projected detour={:?}", projected.point);
+            projected.point
+        } else {
+            center.point
+        };
+        let range = if modeled_planned {
+            DETOUR_RANGE
+        } else {
+            QUEST_SEARCH_ARRIVAL_RANGE
+        };
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let plan = controller
+            .plan_route_cancellable(origin, target, &|| Instant::now() >= deadline)
+            .unwrap();
+        controller.install_route(plan.clone(), origin.point);
+        let mut current = origin;
+        let mut witness = None;
+        for _ in 0..1500 {
+            assert!(Instant::now() < deadline);
+            if let Err(failure) =
+                controller.preview_current_ground_prefix(current, target, maximum_step, range, true)
+                && (failure.static_obstruction
+                    || failure
+                        .measurement
+                        .is_some_and(|measure| measure.checked_steps == 0))
+            {
+                witness = Some(failure);
+                break;
+            }
+            let step = controller
+                .next_step_with_3d_arrival(current, target, range, LocomotionMode::Ground, true)
+                .unwrap()
+                .expect("blocking cursor before route arrival");
+            current.orientation =
+                (step.next.y - current.point.y).atan2(step.next.x - current.point.x);
+            current.point = step.next;
+        }
+        let witness = witness.expect("actual current blocking preview cursor");
+        eprintln!(
+            "Quest380 engine fixture modeled_planned={modeled_planned} max_step={maximum_step} current={current:?} target={target:?} failure={witness:?}"
+        );
+        let player = EntityId(3177);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(current);
+        state.position.provenance = MovementProvenance::Server;
+        state.position.client_time = 10;
+        state.position.moving = true;
+        state.position.flags = 1;
+        state.position.run_speed_yards_per_second = Some(maximum_step * 10.);
+        state.transport.attached = Some(false);
+        state.entities.0.insert(
+            player,
+            wow_state::entities::EntityState {
+                id: player,
+                kind: wow_state::entities::EntityKind::Player,
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                shapeshift_form: Some(0),
+                position: Some(current),
+                ..Default::default()
+            },
+        );
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            380,
+            wow_state::quests::QuestProgress {
+                complete: false,
+                objectives: vec![8, 2],
+            },
+        );
+        state.quests.definitions.insert(
+            380,
+            wow_state::quests::QuestDefinition {
+                quest: 380,
+                title: "Night Web's Hollow".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: [(0, 1504, 8), (1, 1505, 5)]
+                    .into_iter()
+                    .map(
+                        |(slot, entry, required)| wow_state::quests::QuestTargetObjective {
+                            slot,
+                            kind: wow_state::quests::QuestTargetKind::Creature,
+                            entry,
+                            required,
+                            item_drop: 0,
+                            text: String::new(),
+                        },
+                    )
+                    .collect(),
+                items: vec![],
+            },
+        );
+        let (mut engine, out) = test_engine(Mission::quest(MissionId(1)), state);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 380,
+            objective: 1,
+            destination: center,
+        });
+        engine.queue_world_movement(
+            center,
+            QUEST_SEARCH_ARRIVAL_RANGE,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let points = plan.points().to_vec();
+        let cost = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+        let movement = engine.pending_movement.as_mut().unwrap();
+        if modeled_planned {
+            movement.search_detour = SearchDetour::Planned(target);
+        }
+        assert!(movement.runtime.replace_route(
+            wow_navigation::Route { points, cost },
+            engine.state.movement_epoch,
+        ));
+        movement.installed_route_evidence = Some(InstalledRouteEvidence {
+            revision: controller.installed_route_revision().unwrap(),
+            stamp: engine.state.stamp(),
+            character: Some(player.0),
+            mover: None,
+        });
+        movement.awaiting_progress = true;
+        engine.movement_controller = Some(controller.clone());
+        (engine, out, controller, witness)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_direct_block_uses_existing_planned_detour_admission() {
+        let mut failures = Vec::new();
+        for maximum_step in [0.7, 1., 1.05] {
+            let (mut engine, mut out, controller, witness) =
+                quest380_join_engine_fixture(maximum_step, false);
+            let movement = engine.pending_movement.as_ref().unwrap();
+            let id = movement.runtime.id;
+            let work = movement.work.id;
+            let center = movement.destination;
+            assert!(matches!(movement.search_detour, SearchDetour::Direct));
+            assert!(engine.tick_movement().await);
+            let requested = engine.pending_movement.as_ref().is_some_and(|movement| {
+                movement.runtime.id == id
+                    && movement.work.id == work
+                    && movement.destination == center
+                    && matches!(movement.search_detour, SearchDetour::Requested)
+            });
+            eprintln!(
+                "Quest380 Direct block max_step={maximum_step} static={} requested={requested}",
+                witness.static_obstruction
+            );
+            if !requested {
+                failures.push((maximum_step, "Direct did not request existing detour"));
+                continue;
+            }
+            if let Ok(WorkerToProxy::Action(stop)) = out.try_recv() {
+                assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+                settle_test_owned_stop(&mut engine, &stop).await;
+            }
+            engine.pending_movement.as_mut().unwrap().last_step = None;
+            assert!(engine.tick_movement().await);
+            if engine.route_job.is_none() {
+                failures.push((maximum_step, "Requested did not admit worker"));
+                continue;
+            }
+            corpse_join_test_wait_worker(&engine).await;
+            engine.pending_movement.as_mut().unwrap().last_step = None;
+            assert!(engine.tick_movement().await);
+            let Some(movement) = engine.pending_movement.as_ref() else {
+                failures.push((maximum_step, "worker did not retain detour"));
+                continue;
+            };
+            let target = movement.route_target();
+            let planned = matches!(movement.search_detour, SearchDetour::Planned(_))
+                && target != center.point
+                && target.distance(center.point) + DETOUR_RANGE <= QUEST_SEARCH_ARRIVAL_RANGE
+                && movement.runtime.id == id
+                && movement.work.id == work
+                && movement.destination == center
+                && movement.runtime.destination == center;
+            eprintln!(
+                "Quest380 actual engine selected max_step={maximum_step} target={target:?} planned_noncenter={planned} route_revision={:?}",
+                controller.installed_route_revision()
+            );
+            if !planned {
+                failures.push((
+                    maximum_step,
+                    "worker did not select a valid noncenter detour",
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Quest380 direct admission: {failures:?}"
+        );
+    }
+
+    async fn quest380_join_test_tick(engine: &mut LaneEngine) -> bool {
+        Box::pin(engine.tick_movement()).await
+    }
+
+    type InstalledQuest380JoinFixture = (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        wow_navigation::MovementController,
+    );
+
+    async fn quest380_install_join_fixture(maximum_step: f32) -> InstalledQuest380JoinFixture {
+        let (mut engine, mut out, controller, witness) =
+            quest380_join_engine_fixture(maximum_step, true);
+        assert!(
+            witness.static_obstruction,
+            "only actual positive static evidence admits a join"
+        );
+        let active = engine.pending_movement.as_ref().unwrap();
+        let id = active.runtime.id;
+        let work = active.work.id;
+        let center = active.destination;
+        let target = active.route_target();
+        let start = active.started_at;
+        let budget = active.operation_budget;
+        let retry = active.route_failures;
+        assert_ne!(target, center.point);
+        let cursor = controller.route_snapshot();
+        let revision = controller.installed_route_revision().unwrap();
+        assert!(quest380_join_test_tick(&mut engine).await);
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("actual blocked owned Stop") else {
+            panic!("expected Stop")
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        let retained = engine.pending_movement.as_ref().is_some_and(|movement| {
+            movement.runtime.id == id
+                && movement.work.id == work
+                && movement.destination == center
+                && movement.route_target() == target
+                && movement.route_failures == retry
+                && movement.started_at == start
+                && movement.operation_budget == budget
+        }) && controller.route_snapshot() == cursor;
+        eprintln!(
+            "Quest380 modeled selected Planned static join max_step={maximum_step} retained={retained}"
+        );
+        assert!(
+            retained,
+            "exact Planned owner and cursor must remain while stopped"
+        );
+        assert!(engine.route_job.is_none() && out.try_recv().is_err());
+        assert!(
+            Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                action: stop.id(),
+                accepted: true
+            }))
+            .await
+        );
+        let pose = engine.state.authoritative.position.player.unwrap();
+        assert!(
+            Box::pin(engine.handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(3177),
+                11,
+                ProtocolObservation::PlayerPosition {
+                    position: pose,
+                    moving: false,
+                    flags: 0,
+                    client_time: 11
+                }
+            )))
+            .await
+        );
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(quest380_join_test_tick(&mut engine).await);
+        assert!(engine.pending_owned_stop.is_some());
+        assert!(engine.route_job.is_none() && out.try_recv().is_err());
+        settle_test_owned_stop(&mut engine, &stop).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(quest380_join_test_tick(&mut engine).await);
+        assert!(
+            engine.route_job.is_some(),
+            "exact stop must admit actual shared route worker"
+        );
+        assert_eq!(controller.installed_route_revision(), Some(revision));
+        assert!(out.try_recv().is_err());
+        corpse_join_test_wait_worker(&engine).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(quest380_join_test_tick(&mut engine).await);
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert_ne!(controller.installed_route_revision(), Some(revision));
+        assert_eq!(movement.runtime.id, id);
+        assert_eq!(movement.work.id, work);
+        assert_eq!(movement.destination, center);
+        assert_eq!(movement.runtime.destination, center);
+        assert_eq!(movement.route_target(), target);
+        assert_eq!(movement.acceptable_range, QUEST_SEARCH_ARRIVAL_RANGE);
+        assert_eq!(movement.started_at, start);
+        assert_eq!(movement.operation_budget, budget);
+        assert_eq!(movement.route_failures, retry);
+        assert_eq!(
+            engine.state.authoritative.quests.active[&380].objectives,
+            [8, 2]
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(pose));
+        (engine, out, controller)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_retains_owned_work_until_exact_stop() {
+        for maximum_step in [0.7, 1., 1.05] {
+            let _ = Box::pin(quest380_install_join_fixture(maximum_step)).await;
+        }
+    }
+
+    async fn quest380_drive_joined_search_to_center(
+        engine: &mut LaneEngine,
+        out: &mut mpsc::Receiver<WorkerToProxy>,
+        controller: &wow_navigation::MovementController,
+        maximum_step: f32,
+    ) {
+        let active = engine.pending_movement.as_ref().unwrap();
+        let center = active.destination;
+        let target = active.route_target();
+        let work = active.work.id;
+        let joined_revision = controller.installed_route_revision().unwrap();
+        let mut saw_forward = false;
+        let mut steps = 0usize;
+        // Actual engine dispatches, with only explicitly synthetic
+        // fixture observations at the exact checked Sent endpoints.
+        for _ in 0..180 {
+            if engine.pending_movement.is_none() {
+                break;
+            }
+            let action = match out.try_recv() {
+                Ok(WorkerToProxy::Action(action)) => action,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    engine.pending_movement.as_mut().unwrap().last_step = None;
+                    assert!(quest380_join_test_tick(engine).await);
+                    match out.try_recv() {
+                        Ok(WorkerToProxy::Action(action)) => action,
+                        Err(mpsc::error::TryRecvError::Empty) => continue,
+                        other => panic!("unexpected joined route output {other:?}"),
+                    }
+                }
+                other => panic!("unexpected joined route output {other:?}"),
+            };
+            let current = engine.state.authoritative.position.player.unwrap();
+            let time = engine
+                .state
+                .authoritative
+                .position
+                .client_time
+                .wrapping_add(1);
+            match *action.command() {
+                GameplayCommand::FaceDirection { orientation } => {
+                    let position = WorldPosition {
+                        orientation,
+                        ..current
+                    };
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(3177),
+                            time,
+                            ProtocolObservation::FacingWritten {
+                                action: action.id(),
+                                mover: EntityId(3177),
+                                position
+                            }
+                        )))
+                        .await
+                    );
+                }
+                GameplayCommand::MoveTo(point) => {
+                    assert!(point.distance(current.point) > 0.);
+                    assert!(point.distance(current.point) <= maximum_step + 0.01);
+                    let position = WorldPosition { point, ..current };
+                    let awaiting = engine
+                        .pending_movement
+                        .as_ref()
+                        .unwrap()
+                        .static_route_join
+                        .needs_progress();
+                    assert!(
+                        Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                            action: action.id(),
+                            accepted: true
+                        }))
+                        .await
+                    );
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(3177),
+                            time,
+                            ProtocolObservation::PlayerPosition {
+                                position,
+                                moving: true,
+                                flags: 1,
+                                client_time: time
+                            }
+                        )))
+                        .await
+                    );
+                    if awaiting {
+                        let active = engine.pending_movement.as_ref().unwrap();
+                        assert!(active.static_route_join.needs_progress());
+                        assert!(
+                            !active
+                                .static_route_join
+                                .allows_another(position, joined_revision)
+                        );
+                    }
+                    assert!(
+                        Box::pin(engine.handle(LaneMessage::Observation(
+                            ProtocolObservation::PlayerPosition {
+                                position,
+                                moving: true,
+                                flags: 1,
+                                client_time: time.wrapping_add(1)
+                            }
+                        )))
+                        .await
+                    );
+                    let active = engine.pending_movement.as_ref().unwrap();
+                    if awaiting && !active.static_route_join.needs_progress() {
+                        assert!(
+                            active
+                                .static_route_join
+                                .allows_another(position, joined_revision),
+                            "newer exact Server forward movement, not predicted highwater, permits a distinct later origin"
+                        );
+                        saw_forward = true;
+                    }
+                    assert_eq!(active.work.id, work);
+                    assert_eq!(active.destination, center);
+                    assert_eq!(active.route_target(), target);
+                    steps += 1;
+                }
+                GameplayCommand::StopMovement => {
+                    assert!(
+                        quest_search_arrived(current.point, center.point),
+                        "only original semantic center arrival may stop this resumed fixture"
+                    );
+                    settle_test_owned_stop(engine, &action).await;
+                    if let Some(active) = engine.pending_movement.as_mut() {
+                        active.last_step = None;
+                    }
+                    assert!(quest380_join_test_tick(engine).await);
+                }
+                ref unexpected => panic!("unexpected quest join command {unexpected:?}"),
+            }
+        }
+        let arrived = engine.state.authoritative.position.player.unwrap();
+        eprintln!(
+            "Quest380 shared engine join max_step={maximum_step} actual_sent_steps={steps} synthetic_server_forward={saw_forward} center_distance={} selected_detour_distance={}",
+            arrived.point.distance(center.point),
+            arrived.point.distance(target)
+        );
+        assert!(steps > 0 && saw_forward);
+        assert!(quest_search_arrived(arrived.point, center.point));
+        assert!(engine.pending_movement.is_none() && engine.pending_owned_stop.is_none());
+        assert!(
+            engine
+                .current_work
+                .as_ref()
+                .is_some_and(|active| active.id == work)
+        );
+        assert!(
+            engine
+                .quest_search_visited
+                .get(&(380, 1, 0))
+                .is_some_and(|points| points
+                    .contains(&quest_start_search_point_key(center.map, center.point)))
+        );
+        assert_eq!(
+            engine.state.authoritative.quests.active[&380].objectives,
+            [8, 2]
+        );
+        assert!(!engine.state.authoritative.quests.active[&380].complete);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_resumes_exact_server_progress_to_center() {
+        for maximum_step in [0.7, 1., 1.05] {
+            let (mut engine, mut out, controller) =
+                Box::pin(quest380_install_join_fixture(maximum_step)).await;
+            Box::pin(quest380_drive_joined_search_to_center(
+                &mut engine,
+                &mut out,
+                &controller,
+                maximum_step,
+            ))
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_stale_semantic_owner_preserves_physical_stop() {
+        for scenario in [
+            "credit",
+            "removed",
+            "complete",
+            "definition",
+            "competing_work",
+            "target",
+            "center",
+            "range",
+            "storage_or_group",
+        ] {
+            let (mut engine, mut out, _, witness) = quest380_join_engine_fixture(0.7, true);
+            assert!(witness.static_obstruction);
+            // A scheduler WorkKey can own the original hint while selecting
+            // another search center. Keep both exact instead of equating them.
+            let movement = engine.pending_movement.as_mut().unwrap();
+            let original_center = movement.destination;
+            let hint = WorldPosition {
+                point: Vec3::new(
+                    original_center.point.x - 10.,
+                    original_center.point.y,
+                    original_center.point.z,
+                ),
+                ..original_center
+            };
+            movement.work.key = QuestWorkKey::TravelToObjective {
+                quest: 380,
+                objective: 1,
+                destination: hint,
+            };
+            engine.current_work = Some(movement.work.clone());
+            let old_work = movement.work.id;
+            assert!(engine.tick_movement().await);
+            let WorkerToProxy::Action(stop) = out.try_recv().expect("actual owned stop") else {
+                panic!("expected Stop")
+            };
+            assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+            assert!(
+                engine
+                    .pending_movement
+                    .as_ref()
+                    .unwrap()
+                    .static_route_join
+                    .pending
+                    .is_some(),
+                "distinct original WorkKey hint must not prevent current selected center join"
+            );
+            let mut competing = None;
+            match scenario {
+                "credit" | "complete" => {
+                    assert!(
+                        engine
+                            .handle(LaneMessage::Observation(
+                                ProtocolObservation::QuestProgress {
+                                    quest: 380,
+                                    complete: scenario == "complete",
+                                    objectives: if scenario == "complete" {
+                                        vec![8, 5]
+                                    } else {
+                                        vec![8, 3]
+                                    },
+                                }
+                            ))
+                            .await
+                    );
+                }
+                "removed" => assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::QuestRemoved { quest: 380 }
+                        ))
+                        .await
+                ),
+                "definition" => {
+                    let mut definition =
+                        engine.state.authoritative.quests.definitions[&380].clone();
+                    definition.targets[1].required += 1;
+                    assert!(
+                        engine
+                            .handle(LaneMessage::Observation(
+                                ProtocolObservation::QuestDefinition { definition }
+                            ))
+                            .await
+                    );
+                }
+                "competing_work" => {
+                    competing = Some(engine.set_work(QuestWorkKey::TurnIn { quest: 17 }).id);
+                }
+                "target" => {
+                    engine.pending_movement.as_mut().unwrap().search_detour = SearchDetour::Direct
+                }
+                "center" => {
+                    engine
+                        .pending_movement
+                        .as_mut()
+                        .unwrap()
+                        .destination
+                        .point
+                        .x += 1.
+                }
+                "range" => engine.pending_movement.as_mut().unwrap().acceptable_range = 17.,
+                "storage_or_group" => engine
+                    .state
+                    .mission
+                    .permissions
+                    .remove(PermissionSet::QUEST),
+                _ => unreachable!(),
+            }
+            assert!(engine.tick_movement().await);
+            assert!(
+                engine.pending_movement.is_none() && engine.route_job.is_none(),
+                "{scenario}"
+            );
+            assert!(
+                engine
+                    .pending_owned_stop
+                    .as_ref()
+                    .is_some_and(|pending| pending.action == Some(stop.id())),
+                "{scenario}: physical stop independent"
+            );
+            assert!(!engine.search_retry_after.contains_key(&(380, 1, 0)));
+            assert!(!engine.quest_waypoint_retry_after.contains_key(&(
+                (380, 1, 0),
+                quest_start_search_point_key(original_center.map, original_center.point)
+            )));
+            assert!(
+                engine
+                    .current_work
+                    .as_ref()
+                    .is_none_or(|work| work.id != old_work)
+            );
+            if let Some(competing) = competing {
+                assert_eq!(
+                    engine.current_work.as_ref().map(|work| work.id),
+                    Some(competing)
+                );
+            }
+            assert!(out.try_recv().is_err());
+            settle_test_owned_stop(&mut engine, &stop).await;
+            assert!(engine.pending_owned_stop.is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_stale_worker_owner_and_speed_controls() {
+        for scenario in ["credit", "changed_speed", "changed_pose"] {
+            let (mut engine, mut out, controller, witness) =
+                quest380_join_engine_fixture(0.7, true);
+            assert!(witness.static_obstruction);
+            assert!(engine.tick_movement().await);
+            let WorkerToProxy::Action(stop) = out.try_recv().expect("actual Stop") else {
+                panic!("expected Stop")
+            };
+            settle_test_owned_stop(&mut engine, &stop).await;
+            engine.pending_movement.as_mut().unwrap().last_step = None;
+            assert!(engine.tick_movement().await);
+            assert!(engine.route_job.is_some());
+            corpse_join_test_wait_worker(&engine).await;
+            let revision = controller.installed_route_revision();
+            match scenario {
+                "credit" => assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::QuestProgress {
+                                quest: 380,
+                                complete: false,
+                                objectives: vec![8, 3]
+                            }
+                        ))
+                        .await
+                ),
+                "changed_speed" => assert!(
+                    engine
+                        .handle(LaneMessage::Observation(
+                            ProtocolObservation::RunSpeedChanged {
+                                yards_per_second: 10.5
+                            }
+                        ))
+                        .await
+                ),
+                "changed_pose" => {
+                    let mut position = engine.state.authoritative.position.player.unwrap();
+                    position.point.x += 0.5;
+                    let time = engine
+                        .state
+                        .authoritative
+                        .position
+                        .client_time
+                        .wrapping_add(1);
+                    assert!(
+                        engine
+                            .handle(LaneMessage::Observation(
+                                ProtocolObservation::PlayerPosition {
+                                    position,
+                                    moving: false,
+                                    flags: 0,
+                                    client_time: time
+                                }
+                            ))
+                            .await
+                    );
+                }
+                _ => unreachable!(),
+            }
+            if let Some(active) = engine.pending_movement.as_mut() {
+                active.last_step = None;
+            }
+            assert!(engine.tick_movement().await);
+            assert!(
+                controller.installed_route_revision().is_none()
+                    || controller.installed_route_revision() == revision,
+                "{scenario}: stale candidate cannot install"
+            );
+            assert!(engine.pending_movement.is_none(), "{scenario}");
+            assert!(!engine.search_retry_after.contains_key(&(380, 1, 0)));
+            assert!(out.try_recv().is_err(), "{scenario}: no stale successor");
+        }
+    }
+
+    // Current exact semantic deadlines must defer the original search
+    // center, not start a new operation budget. Stale owner is not failure.
+    fn assert_quest380_center_retry(engine: &LaneEngine, center: WorldPosition, expected: bool) {
+        let key = (380, 1, 0);
+        let waypoint = quest_start_search_point_key(center.map, center.point);
+        let now = Instant::now();
+        assert_eq!(
+            engine
+                .quest_waypoint_retry_after
+                .get(&(key, waypoint))
+                .is_some_and(|retry| retry.until > now),
+            expected,
+            "exact original center waypoint deferral"
+        );
+        assert_eq!(
+            engine
+                .search_retry_after
+                .get(&key)
+                .is_some_and(|until| *until > now),
+            expected,
+            "current search retry deferral"
+        );
+        assert!(
+            engine
+                .quest_search_visited
+                .get(&key)
+                .is_none_or(|points| !points.contains(&waypoint))
+        );
+    }
+
+    async fn quest380_join_test_stop(
+        engine: &mut LaneEngine,
+        out: &mut mpsc::Receiver<WorkerToProxy>,
+    ) -> SendableAction {
+        assert!(quest380_join_test_tick(engine).await);
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("actual owned Stop") else {
+            panic!("expected Stop")
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .static_route_join
+                .pending
+                .is_some()
+        );
+        assert!(
+            engine
+                .pending_owned_stop
+                .as_ref()
+                .is_some_and(|pending| pending.action == Some(stop.id()))
+        );
+        stop
+    }
+
+    async fn quest380_join_test_launch_worker(engine: &mut LaneEngine, stop: &SendableAction) {
+        settle_test_owned_stop(engine, stop).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(quest380_join_test_tick(engine).await);
+        assert!(
+            engine
+                .route_job
+                .as_ref()
+                .is_some_and(|job| matches!(&job.task, RoutePlanTask::StaticRouteJoin(_)))
+        );
+    }
+
+    async fn quest380_join_test_advance_credit(engine: &mut LaneEngine) {
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Observation(
+                ProtocolObservation::QuestProgress {
+                    quest: 380,
+                    complete: false,
+                    objectives: vec![8, 3]
+                }
+            )))
+            .await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_current_operation_timeout_defers_original_center()
+     {
+        for stale in [true, false] {
+            let (mut engine, mut out, _, witness) = quest380_join_engine_fixture(0.7, true);
+            assert!(witness.static_obstruction);
+            let center = engine.pending_movement.as_ref().unwrap().destination;
+            let stop = quest380_join_test_stop(&mut engine, &mut out).await;
+            settle_test_owned_stop(&mut engine, &stop).await;
+            let active = engine.pending_movement.as_mut().unwrap();
+            active.started_at = Instant::now() - active.operation_budget;
+            active.last_step = None;
+            if stale {
+                quest380_join_test_advance_credit(&mut engine).await;
+            }
+            assert!(quest380_join_test_tick(&mut engine).await);
+            assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+            assert!(
+                engine.pending_owned_stop.is_none() || stale,
+                "exact settled physical stop must not be rearmed"
+            );
+            assert_quest380_center_retry(&engine, center, !stale);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_current_worker_timeout_defers_original_center() {
+        for stale in [true, false] {
+            let (mut engine, mut out, controller, witness) =
+                quest380_join_engine_fixture(0.7, true);
+            assert!(witness.static_obstruction);
+            let center = engine.pending_movement.as_ref().unwrap().destination;
+            let revision = controller.installed_route_revision();
+            let stop = quest380_join_test_stop(&mut engine, &mut out).await;
+            quest380_join_test_launch_worker(&mut engine, &stop).await;
+            corpse_join_test_wait_worker(&engine).await;
+            let job = engine.route_job.as_mut().unwrap();
+            job.started_at = Instant::now() - ROUTE_PLAN_DEADLINE;
+            let cancellation = job.cancellation.clone();
+            if stale {
+                quest380_join_test_advance_credit(&mut engine).await;
+            }
+            if let Some(active) = engine.pending_movement.as_mut() {
+                active.last_step = None;
+            }
+            assert!(quest380_join_test_tick(&mut engine).await);
+            assert!(cancellation.is_cancelled());
+            assert!(engine.pending_movement.is_none());
+            assert!(
+                controller.installed_route_revision().is_none()
+                    || controller.installed_route_revision() == revision
+            );
+            assert_quest380_center_retry(&engine, center, !stale);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_current_stop_timeout_defers_original_center() {
+        for stale in [true, false] {
+            let (mut engine, mut out, _, witness) = quest380_join_engine_fixture(0.7, true);
+            assert!(witness.static_obstruction);
+            let center = engine.pending_movement.as_ref().unwrap().destination;
+            let stop = quest380_join_test_stop(&mut engine, &mut out).await;
+            let deadline = engine.pending_owned_stop.as_ref().unwrap().deadline;
+            if stale {
+                quest380_join_test_advance_credit(&mut engine).await;
+            }
+            tokio::time::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+            )
+            .await;
+            assert!(quest380_join_test_tick(&mut engine).await);
+            assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+            assert!(
+                engine
+                    .pending_owned_stop
+                    .as_ref()
+                    .is_some_and(|pending| pending.action == Some(stop.id()))
+            );
+            let deferred = engine.quest_waypoint_retry_after.contains_key(&(
+                (380, 1, 0),
+                quest_start_search_point_key(center.map, center.point),
+            ));
+            // The late exact physical receipt is still legitimate; it may
+            // not revive expired semantic work or generate a new route.
+            settle_test_owned_stop(&mut engine, &stop).await;
+            assert!(engine.pending_owned_stop.is_none());
+            assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+            assert_eq!(deferred, !stale);
+            assert_quest380_center_retry(&engine, center, !stale);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_step_free_terminal_defers_original_center() {
+        let (mut engine, mut out, _) = Box::pin(quest380_install_join_fixture(0.7)).await;
+        let movement = engine.pending_movement.take().unwrap();
+        let center = movement.destination;
+        assert!(matches!(movement.search_detour, SearchDetour::Planned(_)));
+        assert!(!quest_search_arrived(
+            engine.state.authoritative.position.player.unwrap().point,
+            center.point
+        ));
+        // Exercise the existing step-free handler with a real joined owner
+        // outside its semantic envelope. This is an explicit contradictory
+        // step-free result fixture, not an observed raw route exhaustion.
+        assert!(Box::pin(engine.handle_step_free_movement(movement)).await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "joined Planned exhaustion must not reset to Direct"
+        );
+        if let Ok(WorkerToProxy::Action(stop)) = out.try_recv() {
+            assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+            settle_test_owned_stop(&mut engine, &stop).await;
+        }
+        assert_quest380_center_retry(&engine, center, true);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_quest380_planned_static_join_center_arrival_cancels_matching_worker() {
+        let (mut engine, mut out, controller, witness) = quest380_join_engine_fixture(0.7, true);
+        assert!(witness.static_obstruction);
+        let active = engine.pending_movement.as_ref().unwrap();
+        let center = active.destination;
+        let work = active.work.id;
+        let target = active.route_target();
+        let revision = controller.installed_route_revision();
+        let stop = quest380_join_test_stop(&mut engine, &mut out).await;
+        quest380_join_test_launch_worker(&mut engine, &stop).await;
+        let cancellation = engine.route_job.as_ref().unwrap().cancellation.clone();
+        // Synthetic newer authoritative relocation to the actual grounded
+        // selected endpoint. This is not a claim of walked distance.
+        let position = WorldPosition {
+            point: target,
+            ..center
+        };
+        assert!(quest_search_arrived(position.point, center.point));
+        let time = engine
+            .state
+            .authoritative
+            .position
+            .client_time
+            .wrapping_add(1);
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0,
+                    client_time: time,
+                }
+            )))
+            .await
+        );
+        for _ in 0..4 {
+            if let Some(active) = engine.pending_movement.as_mut() {
+                active.last_step = None;
+            }
+            assert!(quest380_join_test_tick(&mut engine).await);
+            if let Ok(WorkerToProxy::Action(action)) = out.try_recv() {
+                assert_eq!(action.command(), &GameplayCommand::StopMovement);
+                settle_test_owned_stop(&mut engine, &action).await;
+            }
+            if engine.pending_movement.is_none() {
+                break;
+            }
+        }
+        assert!(
+            cancellation.is_cancelled(),
+            "matching worker must not survive actual center arrival"
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(
+            controller.installed_route_revision().is_none()
+                || controller.installed_route_revision() == revision
+        );
+        assert_eq!(
+            engine.current_work.as_ref().map(|active| active.id),
+            Some(work)
+        );
+        let key = (380, 1, 0);
+        let waypoint = quest_start_search_point_key(center.map, center.point);
+        assert!(
+            engine
+                .quest_search_visited
+                .get(&key)
+                .is_some_and(|points| points.contains(&waypoint))
+        );
+        assert!(
+            !engine
+                .quest_waypoint_retry_after
+                .contains_key(&(key, waypoint))
+        );
+        assert!(!engine.search_retry_after.contains_key(&key));
+        assert_eq!(
+            engine.state.authoritative.quests.active[&380].objectives,
+            [8, 2]
+        );
+        assert!(!engine.state.authoritative.quests.active[&380].complete);
     }
 
     #[tokio::test]
@@ -49752,7 +50926,7 @@ mod tests {
         assert_eq!(action.command(), &GameplayCommand::StopMovement);
     }
 
-    fn graveyard_corpse_fixture() -> (LaneEngine, WorldPosition, WorldPosition) {
+    pub(super) fn graveyard_corpse_fixture() -> (LaneEngine, WorldPosition, WorldPosition) {
         let origin = WorldPosition {
             map: 0,
             point: Vec3::new(-6163.5254, 348.916_56, 399.892_58),
@@ -49863,6 +51037,695 @@ mod tests {
                 "{scenario}"
             );
         }
+    }
+
+    // An actual admitted ghost recovery with the already verified selected
+    // alternate. Install a fresh real raw plan for that same endpoint (not
+    // a fabricated historical cursor); it has the measured departure block.
+    fn graveyard_static_join_engine_fixture() -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        wow_navigation::MovementController,
+        WorldPosition,
+        WorldPosition,
+    ) {
+        use wow_navigation::{MovementController, TerrainSampler};
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let (mut engine, origin, corpse) = graveyard_corpse_fixture();
+        let (proxy, out) = mpsc::channel(4);
+        engine.proxy = proxy;
+        engine.movement_controller = Some(controller.clone());
+        engine
+            .state
+            .authoritative
+            .position
+            .run_speed_yards_per_second = Some(10.5);
+        engine.state.authoritative.position.client_time = 10;
+        engine.route_to_corpse(EntityId(3177), origin, corpse);
+        assert_eq!(engine.death_status()["route_attempts"], 1);
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("actual admitted corpse movement");
+        let expected = Vec3::new(-6448.7827, 515.212, 386.416_87);
+        let point = std::iter::once(movement.destination.point)
+            .chain(movement.alternate_destinations.iter().copied())
+            .find(|point| point.distance(expected) <= 0.05)
+            .expect("existing measured reclaim alternate");
+        let selected = WorldPosition {
+            point,
+            ..movement.destination
+        };
+        assert!(engine.safe_reclaim_position(EntityId(3177), selected, corpse));
+        let plan = controller
+            .plan_route_cancellable(origin, selected.point, &|| false)
+            .unwrap();
+        assert!(plan.integrity_issue().is_none());
+        let points = plan.points().to_vec();
+        let cost = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+        let movement = engine.pending_movement.as_mut().unwrap();
+        // Model the selected approach from the existing initial candidate job.
+        // Keep its original work and attempt; only the installed path is fresh.
+        movement.destination = selected;
+        movement.runtime.destination = selected;
+        movement.alternate_destinations.clear();
+        assert!(movement.runtime.replace_route(
+            wow_navigation::Route { points, cost },
+            engine.state.movement_epoch
+        ));
+        controller.install_route(plan, origin.point);
+        movement.installed_route_evidence = Some(InstalledRouteEvidence {
+            revision: controller.installed_route_revision().unwrap(),
+            stamp: engine.state.stamp(),
+            character: Some(3177),
+            mover: None,
+        });
+        let failure = controller
+            .preview_current_ground_prefix(origin, selected.point, 1.05, 3., false)
+            .unwrap_err();
+        assert!(failure.static_obstruction);
+        (engine, out, controller, origin, corpse)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_retains_owned_route_until_exact_stop_and_worker() {
+        let (mut engine, mut out, controller, origin, corpse) =
+            graveyard_static_join_engine_fixture();
+        let active = engine.pending_movement.as_ref().unwrap();
+        let id = active.runtime.id;
+        let work = active.work.id;
+        let goal = active.destination;
+        let started = active.started_at;
+        let budget = active.operation_budget;
+        let attempts = engine.death_status()["route_attempts"].clone();
+        let generation = engine.state.authoritative.life.recovery_generation;
+        let revision = controller.installed_route_revision().unwrap();
+        let snapshot = controller.route_snapshot();
+        assert!(engine.tick_movement().await);
+        let WorkerToProxy::Action(stop) =
+            out.try_recv().expect("actual shared owned stop dispatch")
+        else {
+            panic!("expected Stop");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(
+            engine
+                .pending_owned_stop
+                .as_ref()
+                .is_some_and(|pending| pending.action == Some(stop.id()))
+        );
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .is_some_and(|m| m.runtime.id == id && m.work.id == work && m.destination == goal),
+            "positive static obstruction must retain the exact corpse work for a bounded joined attempt"
+        );
+        assert_eq!(
+            controller.route_snapshot(),
+            snapshot,
+            "retain exact installed cursor before actual stop proof"
+        );
+        assert!(engine.route_job.is_none() && out.try_recv().is_err());
+
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: stop.id(),
+                    accepted: true
+                })
+                .await
+        );
+        assert!(
+            engine
+                .handle(local_prediction_message(
+                    &engine,
+                    MovementProvenance::BotPrediction,
+                    EntityId(3177),
+                    11,
+                    ProtocolObservation::PlayerPosition {
+                        position: origin,
+                        moving: false,
+                        flags: 0,
+                        client_time: 11
+                    }
+                ))
+                .await
+        );
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_owned_stop.is_some(),
+            "actor acceptance and generic stationary prediction are not an exact stop"
+        );
+        assert!(engine.route_job.is_none() && out.try_recv().is_err());
+        assert_eq!(controller.installed_route_revision(), Some(revision));
+
+        settle_test_owned_stop(&mut engine, &stop).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.route_job.is_some(),
+            "actual settled stop must admit the existing route worker"
+        );
+        assert!(out.try_recv().is_err(), "no MoveTo before worker result");
+        assert_eq!(controller.installed_route_revision(), Some(revision));
+        let deadline = Instant::now() + ROUTE_PLAN_DEADLINE + Duration::from_secs(1);
+        while engine
+            .route_job
+            .as_ref()
+            .is_some_and(|job| !job.task.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "joined route worker must be bounded"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        let installed = controller
+            .installed_route_revision()
+            .expect("actual joined route installed");
+        assert_ne!(installed, revision);
+        let active = engine
+            .pending_movement
+            .as_ref()
+            .expect("same movement retained");
+        assert_eq!(active.runtime.id, id);
+        assert_eq!(active.work.id, work);
+        assert_eq!(active.destination, goal);
+        assert_eq!(active.started_at, started);
+        assert_eq!(active.operation_budget, budget);
+        assert_eq!(engine.death_status()["route_attempts"], attempts);
+        assert_eq!(
+            engine.state.authoritative.life.recovery_generation,
+            generation
+        );
+        assert_eq!(engine.state.authoritative.life.corpse, Some(corpse));
+        assert!(engine.route_job.is_none() && engine.pending_owned_stop.is_none());
+        // Verify next actual checked movement dispatch; no predicted teleport
+        // is credited as actual movement or realm-side reclaim.
+        let resumed = match out.try_recv() {
+            Ok(WorkerToProxy::Action(action)) => action,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                engine.pending_movement.as_mut().unwrap().last_step = None;
+                assert!(engine.tick_movement().await);
+                let WorkerToProxy::Action(action) =
+                    out.try_recv().expect("actual checked resumed step")
+                else {
+                    panic!("expected MoveTo");
+                };
+                action
+            }
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert!(
+            matches!(resumed.command(),GameplayCommand::MoveTo(next) if next.distance(origin.point)>0.)
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(origin));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_manual_fence_retires_old_stop_without_worker() {
+        let (mut engine, mut out, controller, origin, _) = graveyard_static_join_engine_fixture();
+        assert!(engine.tick_movement().await);
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("actual old stop") else {
+            panic!("expected Stop");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        let epoch = engine.state.movement_epoch.next();
+        assert!(engine.handle(LaneMessage::MovementFence(epoch)).await);
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        let old = LaneMessage::Observation(ProtocolObservation::MovementPrediction(Box::new(
+            LocalMovementPrediction {
+                source: MovementProvenance::BotPrediction,
+                owner: stop.stamp().ownership,
+                epoch: stop.stamp().movement,
+                mover: EntityId(3177),
+                client_time: 11,
+                observation: ProtocolObservation::StopWritten {
+                    action: stop.id(),
+                    mover: EntityId(3177),
+                    position: origin,
+                    flags: 0,
+                    client_time: 11,
+                },
+            },
+        )));
+        assert!(engine.handle(old).await);
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none()
+                && engine.pending_owned_stop.is_none()
+                && engine.route_job.is_none()
+        );
+        assert!(
+            out.try_recv().is_err(),
+            "no stale movement or cleanup under manual authority"
+        );
+        assert_eq!(engine.state.movement_epoch, epoch);
+        // Local cursor may be retained by an earlier fence, but it is not
+        // active movement ownership or new route installation.
+        eprintln!(
+            "manual fence old controller cursor {:?}",
+            controller.installed_route_revision()
+        );
+    }
+
+    async fn corpse_join_test_actual_stop(
+        engine: &mut LaneEngine,
+        out: &mut mpsc::Receiver<WorkerToProxy>,
+    ) -> SendableAction {
+        assert!(engine.tick_movement().await);
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("actual current Stop") else {
+            panic!("expected Stop")
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(engine.pending_movement.is_some() && engine.pending_owned_stop.is_some());
+        stop
+    }
+
+    async fn corpse_join_test_start_worker(
+        engine: &mut LaneEngine,
+        out: &mut mpsc::Receiver<WorkerToProxy>,
+    ) {
+        let stop = corpse_join_test_actual_stop(engine, out).await;
+        settle_test_owned_stop(engine, &stop).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(engine.route_job.is_some() && out.try_recv().is_err());
+    }
+
+    async fn corpse_join_test_wait_worker(engine: &LaneEngine) {
+        let deadline = Instant::now() + ROUTE_PLAN_DEADLINE + Duration::from_secs(1);
+        while engine
+            .route_job
+            .as_ref()
+            .is_some_and(|job| !job.task.is_finished())
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_dropped_stop_scope_is_not_proof() {
+        let (mut engine, mut out, _, _, _) = graveyard_static_join_engine_fixture();
+        let _stop = corpse_join_test_actual_stop(&mut engine, &mut out).await;
+        engine.state.authoritative.control.mover = Some(EntityId(999));
+        engine.refresh_owned_stop();
+        assert!(
+            engine.pending_owned_stop.is_none(),
+            "old physical scope retired"
+        );
+        engine.state.authoritative.control.mover = None;
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+        assert!(
+            out.try_recv().is_err(),
+            "retirement alone is not stationary or permission to join"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_stop_expiry_retains_physical_obligation() {
+        let (mut engine, mut out, _, _, _) = graveyard_static_join_engine_fixture();
+        let stop = corpse_join_test_actual_stop(&mut engine, &mut out).await;
+        let deadline = engine.pending_owned_stop.as_ref().unwrap().deadline;
+        tokio::time::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+        )
+        .await;
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+        assert!(
+            engine
+                .pending_owned_stop
+                .as_ref()
+                .is_some_and(|pending| pending.action == Some(stop.id())),
+            "semantic timeout must not release a queued uncertain physical stop"
+        );
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_late_exact_stop_settles_only_physical_scope() {
+        let (mut engine, mut out, controller, _, _) = graveyard_static_join_engine_fixture();
+        let original_revision = controller.installed_route_revision();
+        let attempts = engine.death_status()["route_attempts"].clone();
+        let stop = corpse_join_test_actual_stop(&mut engine, &mut out).await;
+        let deadline = engine.pending_owned_stop.as_ref().unwrap().deadline;
+        // No movement wake at expiry. Deliver the actual matching typed
+        // stationary write first, as can occur on a delayed control event.
+        tokio::time::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+        )
+        .await;
+        assert!(engine.pending_movement.is_some() && engine.pending_owned_stop.is_some());
+        settle_test_owned_stop(&mut engine, &stop).await;
+        assert!(
+            engine.pending_owned_stop.is_none(),
+            "late exact physical proof remains valid"
+        );
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine.pending_movement.is_none() && engine.route_job.is_none(),
+            "late physical settlement must not revive expired semantic join"
+        );
+        assert!(
+            controller.installed_route_revision().is_none()
+                || controller.installed_route_revision() == original_revision
+        );
+        assert_eq!(engine.death_status()["route_attempts"], attempts);
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_independent_lane_and_unknown_pose_control() {
+        let (mut first, mut first_out, _, _, _) = graveyard_static_join_engine_fixture();
+        let (mut second, mut second_out, second_controller, _, _) =
+            graveyard_static_join_engine_fixture();
+        second.state.lane = LaneId(2);
+        let original = second_controller.route_snapshot();
+        let _stop = corpse_join_test_actual_stop(&mut first, &mut first_out).await;
+        assert!(second.pending_owned_stop.is_none() && second.route_job.is_none());
+        assert_eq!(second_controller.route_snapshot(), original);
+        assert!(second_out.try_recv().is_err());
+        second.state.authoritative.position.provenance = MovementProvenance::Unknown;
+        assert!(
+            second
+                .corpse_ground_prefix_context(
+                    second.pending_movement.as_ref().unwrap(),
+                    wow_navigation::LocomotionMode::Ground
+                )
+                .is_none()
+        );
+        assert!(second.tick_movement().await);
+        assert!(
+            !second
+                .route_job
+                .as_ref()
+                .is_some_and(|job| matches!(&job.task, RoutePlanTask::StaticRouteJoin(_)))
+        );
+        assert!(
+            second
+                .pending_movement
+                .as_ref()
+                .is_none_or(|m| m.static_route_join.pending.is_none())
+        );
+        while let Ok(WorkerToProxy::Action(action)) = second_out.try_recv() {
+            assert!(!matches!(action.command(), GameplayCommand::MoveTo(_)));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_stale_worker_pose_rejected() {
+        let (mut engine, mut out, controller, origin, _) = graveyard_static_join_engine_fixture();
+        let revision = controller.installed_route_revision();
+        corpse_join_test_start_worker(&mut engine, &mut out).await;
+        corpse_join_test_wait_worker(&engine).await;
+        let corrected = WorldPosition {
+            point: Vec3::new(origin.point.x + 0.5, origin.point.y, origin.point.z),
+            ..origin
+        };
+        let time = engine
+            .state
+            .authoritative
+            .position
+            .client_time
+            .wrapping_add(1);
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::PlayerPosition {
+                        position: corrected,
+                        moving: false,
+                        flags: 0,
+                        client_time: time
+                    }
+                ))
+                .await
+        );
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(engine.pending_movement.is_none() && engine.route_job.is_none());
+        assert!(
+            controller.installed_route_revision().is_none()
+                || controller.installed_route_revision() == revision
+        );
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_stale_worker_step_budget_rejected() {
+        let (mut engine, mut out, controller, origin, _) = graveyard_static_join_engine_fixture();
+        let revision = controller.installed_route_revision();
+        corpse_join_test_start_worker(&mut engine, &mut out).await;
+        corpse_join_test_wait_worker(&engine).await;
+        // Actual authoritative speed observation changes the checked step
+        // budget but not pose, death, worker ownership or movement scope.
+        let scope = engine.state.stamp();
+        let previous = engine
+            .state
+            .authoritative
+            .position
+            .run_speed_yards_per_second
+            .unwrap();
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::RunSpeedChanged {
+                        yards_per_second: 7.
+                    }
+                ))
+                .await
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(origin));
+        assert_eq!(
+            engine
+                .state
+                .authoritative
+                .position
+                .run_speed_yards_per_second,
+            Some(7.)
+        );
+        assert_eq!(
+            ValidityStamp {
+                state: engine.state.stamp().state,
+                ..scope
+            },
+            engine.state.stamp()
+        );
+        assert_ne!(
+            movement_step_distance(
+                previous,
+                None,
+                Instant::now(),
+                wow_navigation::LocomotionMode::Ground
+            ),
+            movement_step_distance(
+                7.,
+                None,
+                Instant::now(),
+                wow_navigation::LocomotionMode::Ground
+            ),
+        );
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(
+            controller.installed_route_revision().is_none()
+                || controller.installed_route_revision() == revision,
+            "proof from a stale step budget cannot be installed"
+        );
+        assert!(
+            out.try_recv().is_err(),
+            "no step using the stale joined proof"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_current_death_transfer_and_reclaim_risk_controls() {
+        for scenario in [
+            "death_generation",
+            "corpse",
+            "world_transfer",
+            "reclaim_risk",
+        ] {
+            let (mut engine, mut out, _, _, corpse) = graveyard_static_join_engine_fixture();
+            let stop = corpse_join_test_actual_stop(&mut engine, &mut out).await;
+            settle_test_owned_stop(&mut engine, &stop).await;
+            let selected = engine.pending_movement.as_ref().unwrap().destination;
+            match scenario {
+                "death_generation" => engine.state.authoritative.life.recovery_generation += 1,
+                "corpse" => {
+                    engine.state.authoritative.life.corpse = Some(WorldPosition {
+                        point: Vec3::new(corpse.point.x + 1., corpse.point.y, corpse.point.z),
+                        ..corpse
+                    })
+                }
+                "world_transfer" => {
+                    assert!(
+                        engine
+                            .handle(LaneMessage::Ownership {
+                                generation: engine.state.ownership,
+                                movement: engine.state.movement_epoch,
+                                bot_allowed: false,
+                                world_transfer_held: true
+                            })
+                            .await
+                    );
+                }
+                "reclaim_risk" => {
+                    engine.state.authoritative.entities.0.insert(
+                        EntityId(99),
+                        wow_state::entities::EntityState {
+                            id: EntityId(99),
+                            kind: wow_state::entities::EntityKind::Unit,
+                            hostile: true,
+                            health: Some((100, 100)),
+                            target: Some(EntityId(3177)),
+                            position: Some(selected),
+                            ..Default::default()
+                        },
+                    );
+                    assert!(!engine.safe_reclaim_position(EntityId(3177), selected, corpse));
+                }
+                _ => unreachable!(),
+            }
+            assert!(engine.tick_movement().await);
+            assert!(engine.route_job.is_none(), "{scenario}");
+            while let Ok(WorkerToProxy::Action(action)) = out.try_recv() {
+                assert!(
+                    !matches!(action.command(), GameplayCommand::MoveTo(_)),
+                    "{scenario}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    async fn recorded_corpse_static_join_progress_requires_new_server_forward_step() {
+        let (mut engine, mut out, _, _, _) = graveyard_static_join_engine_fixture();
+        corpse_join_test_start_worker(&mut engine, &mut out).await;
+        corpse_join_test_wait_worker(&engine).await;
+        engine.pending_movement.as_mut().unwrap().last_step = None;
+        assert!(engine.tick_movement().await);
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .static_route_join
+                .needs_progress()
+        );
+        // Accepting a queue result or a fenced prediction is not the server
+        // observation required for permission to make another joined route.
+        let mut server_progress = false;
+        for _ in 0..8 {
+            let action = match out.try_recv() {
+                Ok(WorkerToProxy::Action(action)) => action,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    engine.pending_movement.as_mut().unwrap().last_step = None;
+                    assert!(engine.tick_movement().await);
+                    let WorkerToProxy::Action(action) =
+                        out.try_recv().expect("actual checked joined step")
+                    else {
+                        panic!("expected MoveTo")
+                    };
+                    action
+                }
+                other => panic!("unexpected movement output {other:?}"),
+            };
+            let GameplayCommand::MoveTo(point) = *action.command() else {
+                panic!("expected joined MoveTo")
+            };
+            let current = engine.state.authoritative.position.player.unwrap();
+            let position = WorldPosition { point, ..current };
+            let time = engine
+                .state
+                .authoritative
+                .position
+                .client_time
+                .wrapping_add(1);
+            assert!(
+                engine
+                    .handle(LaneMessage::DebugTransportResult {
+                        action: action.id(),
+                        accepted: true
+                    })
+                    .await
+            );
+            assert!(
+                engine
+                    .handle(local_prediction_message(
+                        &engine,
+                        MovementProvenance::BotPrediction,
+                        EntityId(3177),
+                        time,
+                        ProtocolObservation::PlayerPosition {
+                            position,
+                            moving: true,
+                            flags: 1,
+                            client_time: time
+                        }
+                    ))
+                    .await
+            );
+            assert!(
+                engine
+                    .pending_movement
+                    .as_ref()
+                    .unwrap()
+                    .static_route_join
+                    .needs_progress(),
+                "accepted exact prediction is not server-observed movement"
+            );
+            // Synthetic server observation is supplied by this offline
+            // fixture only, at the exact actual checked Sent endpoint.
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::PlayerPosition {
+                            position,
+                            moving: true,
+                            flags: 1,
+                            client_time: time.wrapping_add(1)
+                        }
+                    ))
+                    .await
+            );
+            if !engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .static_route_join
+                .needs_progress()
+            {
+                server_progress = true;
+                break;
+            }
+        }
+        assert!(
+            server_progress,
+            "actual newer server observation must establish forward highwater"
+        );
     }
 
     #[tokio::test]
@@ -50000,12 +51863,14 @@ mod tests {
             .route_job
             .take()
             .expect("actual corpse route worker submitted");
-        let (selected, plan, _, _) =
-            tokio::time::timeout(ROUTE_PLAN_DEADLINE + Duration::from_secs(1), job.task)
-                .await
-                .expect("bounded worker")
-                .expect("worker completion")
-                .expect("eligible candidate");
+        let (selected, plan, _, _) = tokio::time::timeout(
+            ROUTE_PLAN_DEADLINE + Duration::from_secs(1),
+            job.task.ordinary(),
+        )
+        .await
+        .expect("bounded worker")
+        .expect("worker completion")
+        .expect("eligible candidate");
         assert!(
             selected.distance(Vec3::new(-6448.7827, 515.212, 386.416_87)) <= 0.05,
             "actual selected approach {selected:?}"
@@ -50028,7 +51893,7 @@ mod tests {
         let blocked_job = engine.route_job.take().expect("actual all-blocked worker");
         let blocked_result = tokio::time::timeout(
             ROUTE_PLAN_DEADLINE + Duration::from_secs(1),
-            blocked_job.task,
+            blocked_job.task.ordinary(),
         )
         .await
         .expect("bounded blocked worker")
@@ -51928,9 +53793,9 @@ mod tests {
             cancellation: crate::runtime::CancellationToken::new(),
             started_at: Instant::now(),
             deadline_exceeded: false,
-            task: tokio::spawn(async {
+            task: RoutePlanTask::Ordinary(tokio::spawn(async {
                 Err(wow_navigation::NavigationError::RoutePlanningCancelled.into())
-            }),
+            })),
         });
         assert!(engine.tick_movement().await);
         assert!(engine.pending_movement.is_none());

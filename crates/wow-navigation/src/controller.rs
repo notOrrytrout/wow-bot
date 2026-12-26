@@ -10,7 +10,7 @@ use crate::{
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -120,10 +120,36 @@ impl GroundRoomEvidence {
         Some(sites)
     }
 }
-#[derive(Clone, Copy, Default)]
-struct GroundPreviewOptions {
+#[derive(Default)]
+struct GroundPreviewOptions<'a> {
     budget: Option<Duration>,
     measure_room: bool,
+    join_trace: Option<&'a mut GroundJoinTrace>,
+}
+
+struct GroundJoinTrace {
+    last: [WorldPosition; 4],
+    count: usize,
+    all_positive: bool,
+}
+impl GroundJoinTrace {
+    fn new(origin: WorldPosition) -> Self {
+        Self {
+            last: [origin; 4],
+            count: 0,
+            all_positive: true,
+        }
+    }
+    fn record(&mut self, pose: WorldPosition, positive: bool) {
+        self.count += 1;
+        self.last[self.count % self.last.len()] = pose;
+        self.all_positive &= positive;
+    }
+    fn anchor(&self) -> Option<(WorldPosition, usize)> {
+        let ahead = self.count.saturating_sub(3);
+        self.all_positive
+            .then_some((self.last[ahead % self.last.len()], ahead))
+    }
 }
 #[derive(Clone, Copy)]
 struct GroundPreviewRequest {
@@ -188,6 +214,81 @@ impl GroundPreviewContext {
                 state: other.stamp.state,
                 ..self.stamp
             } == other.stamp
+    }
+}
+
+/// Exact current route request for optional static-obstruction joining.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundStaticJoinRequest {
+    pub context: GroundPreviewContext,
+    pub current: WorldPosition,
+    pub destination: Vec3,
+    pub maximum_step: f32,
+    pub acceptable_range: f32,
+    pub use_3d_arrival: bool,
+}
+
+/// Opaque proof of a positively blocked segment on the exact installed cursor.
+/// The weak route identity prevents an independent lane from adopting it.
+#[derive(Clone)]
+pub struct GroundStaticJoinEvidence {
+    scope: Weak<Mutex<Option<RouteCursor>>>,
+    request: GroundStaticJoinRequest,
+    revision: u64,
+    index: usize,
+    last_position: Vec3,
+    anchor: WorldPosition,
+    ahead: usize,
+    segment: (WorldPosition, Vec3),
+}
+
+/// Contiguous positive steps, final checked pose, and actual arrival.
+type StaticJoinPrefixProof = (Vec<(WorldPosition, Vec3)>, WorldPosition, bool);
+
+const STATIC_JOIN_PREFERRED_STEPS: usize = 36;
+// Optional comparison starts at the first mandatory proof, within the
+// original hard deadline. Keep the existing ordinary comparison end margin.
+const STATIC_JOIN_OPTIONAL_BUDGET: Duration = Duration::from_millis(350);
+const STATIC_JOIN_FINAL_MARGIN: Duration = Duration::from_millis(350);
+
+struct StaticJoinProofLimits<'a> {
+    required: usize,
+    preferred: usize,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+    optional_cutoff: &'a dyn Fn(usize) -> bool,
+}
+
+/// A checked discretionary joined plan, not an installed route or motion.
+pub struct CheckedGroundStaticJoin {
+    plan: PlannedRoute,
+    via: Vec3,
+    checked_steps: usize,
+    checked_end: WorldPosition,
+    arrived: bool,
+    checked_segments: Vec<(WorldPosition, Vec3)>,
+}
+impl CheckedGroundStaticJoin {
+    pub fn plan(&self) -> &PlannedRoute {
+        &self.plan
+    }
+    pub fn into_plan(self) -> PlannedRoute {
+        self.plan
+    }
+    pub fn via(&self) -> Vec3 {
+        self.via
+    }
+    pub fn checked_steps(&self) -> usize {
+        self.checked_steps
+    }
+    pub fn checked_end(&self) -> WorldPosition {
+        self.checked_end
+    }
+    pub fn arrived(&self) -> bool {
+        self.arrived
+    }
+    /// Actual bounded proof segments for the caller's current risk recheck.
+    pub fn checked_segments(&self) -> &[(WorldPosition, Vec3)] {
+        &self.checked_segments
     }
 }
 
@@ -498,6 +599,12 @@ fn exact_route_reversal(a: Vec3, b: Vec3, c: Vec3) -> bool {
         && uy * vz == uz * vy
         && uz * vx == ux * vz
         && ux * vy == uy * vx
+}
+
+fn static_join_step_repeats(checked: &[Vec3], next: Vec3) -> bool {
+    checked.contains(&next)
+        || checked.len() >= 2
+            && exact_route_reversal(checked[checked.len() - 2], checked[checked.len() - 1], next)
 }
 
 #[derive(Clone)]
@@ -994,24 +1101,374 @@ impl MovementController {
         acceptable_range: f32,
         use_3d_arrival: bool,
     ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
-        let route = lock_recover(&self.route)
-            .as_ref()
-            .filter(|route| route.matches(current, destination))
-            .cloned()
-            .ok_or(NavigationError::RouteCursorMissing)?;
-        let probe = self.isolated_probe(maximum_step);
-        *lock_recover(&probe.route) = Some(route);
-        probe.preview_installed_prefix(
-            current,
+        self.preview_current_prefix_with_join_trace(
+            GroundPreviewRequest {
+                current,
+                maximum_step,
+                acceptable_range,
+                use_3d_arrival,
+            },
             destination,
-            acceptable_range,
-            use_3d_arrival,
+            None,
+        )
+        .0
+    }
+
+    /// Same rolling preview and limits, with optional exact static join evidence.
+    pub fn preview_current_ground_prefix_for_static_join(
+        &self,
+        request: GroundStaticJoinRequest,
+    ) -> (
+        Result<GroundPreviewMeasurement, GroundRoutePreviewFailure>,
+        Option<GroundStaticJoinEvidence>,
+    ) {
+        self.preview_current_prefix_with_join_trace(
+            GroundPreviewRequest {
+                current: request.current,
+                maximum_step: request.maximum_step,
+                acceptable_range: request.acceptable_range,
+                use_3d_arrival: request.use_3d_arrival,
+            },
+            request.destination,
+            Some(request),
+        )
+    }
+
+    fn preview_current_prefix_with_join_trace(
+        &self,
+        request: GroundPreviewRequest,
+        destination: Vec3,
+        join: Option<GroundStaticJoinRequest>,
+    ) -> (
+        Result<GroundPreviewMeasurement, GroundRoutePreviewFailure>,
+        Option<GroundStaticJoinEvidence>,
+    ) {
+        let Some(route) = lock_recover(&self.route)
+            .as_ref()
+            .filter(|route| route.matches(request.current, destination))
+            .cloned()
+        else {
+            return (Err(NavigationError::RouteCursorMissing.into()), None);
+        };
+        let (revision, index, last_position) = (route.revision, route.index, route.last_position);
+        let exact_destination = route.destination == destination;
+        let probe = self.isolated_probe(request.maximum_step);
+        *lock_recover(&probe.route) = Some(route);
+        let mut trace = GroundJoinTrace::new(request.current);
+        let measured = probe.preview_installed_prefix(
+            request.current,
+            destination,
+            request.acceptable_range,
+            request.use_3d_arrival,
             GroundPreviewOptions {
                 budget: Some(GROUND_ROLLING_PREVIEW_BUDGET),
                 measure_room: false,
+                join_trace: join.as_ref().map(|_| &mut trace),
             },
             &|| false,
-        )
+        );
+        let evidence = join.and_then(|request| {
+            let failure = measured.as_ref().err()?;
+            let segment = failure.segment.filter(|_| {
+                failure.static_obstruction && failure.error == NavigationError::LocalGeometryBlocked
+            })?;
+            let (anchor, ahead) = trace.anchor()?;
+            if !exact_destination
+                || !request.maximum_step.is_finite()
+                || request.maximum_step <= 0.
+                || !request.acceptable_range.is_finite()
+                || request.acceptable_range < 0.
+                || !failure
+                    .measurement
+                    .is_some_and(|m| m.checked_steps == trace.count)
+            {
+                return None;
+            }
+            let evidence = GroundStaticJoinEvidence {
+                scope: Arc::downgrade(&self.route),
+                request,
+                revision,
+                index,
+                last_position,
+                anchor,
+                ahead,
+                segment,
+            };
+            self.static_join_scope_matches(&evidence, request)
+                .then_some(evidence)
+        });
+        (measured, evidence)
+    }
+
+    fn static_join_scope_matches(
+        &self,
+        evidence: &GroundStaticJoinEvidence,
+        request: GroundStaticJoinRequest,
+    ) -> bool {
+        let original = evidence.request;
+        original.context.matches(request.context)
+            && GroundStaticJoinRequest {
+                context: request.context,
+                ..original
+            } == request
+            && evidence
+                .scope
+                .upgrade()
+                .is_some_and(|scope| Arc::ptr_eq(&scope, &self.route))
+            && evidence.anchor.map == request.current.map
+            && evidence.ahead <= GROUND_PREVIEW_MAX_STEPS
+            && evidence.segment.0.map == request.current.map
+            && evidence.segment.1.is_finite()
+            && lock_recover(&self.route).as_ref().is_some_and(|route| {
+                route.revision == evidence.revision
+                    && route.index == evidence.index
+                    && route.last_position == evidence.last_position
+                    && route.map == request.current.map
+                    && route.destination == request.destination
+            })
+    }
+
+    /// Check that an off-lane candidate's source obstruction and installed
+    /// cursor are still exact. This does not install or advance a route.
+    pub fn static_join_evidence_is_current(
+        &self,
+        request: GroundStaticJoinRequest,
+        evidence: &GroundStaticJoinEvidence,
+    ) -> bool {
+        self.static_join_scope_matches(evidence, request)
+            && self.static_segment_still_blocked(evidence.segment, request.maximum_step)
+            && self.static_join_scope_matches(evidence, request)
+    }
+
+    /// Check at most sixteen local via candidates from the actual current
+    /// origin. One full-route planning budget and caller cancellation fence
+    /// cover the complete batch. The original route remains installed.
+    /// The caller checks the proposed plan (None) and each exact checked
+    /// segment (Some), including any mission-specific risk constraints.
+    pub fn plan_static_obstruction_join(
+        &self,
+        request: GroundStaticJoinRequest,
+        evidence: &GroundStaticJoinEvidence,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(&PlannedRoute, Option<(WorldPosition, Vec3)>) -> bool,
+    ) -> Result<Option<CheckedGroundStaticJoin>, NavigationError> {
+        self.plan_static_join_with_optional_cutoff(request, evidence, cancelled, &|| false, allowed)
+    }
+
+    fn plan_static_join_with_optional_cutoff(
+        &self,
+        request: GroundStaticJoinRequest,
+        evidence: &GroundStaticJoinEvidence,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        additional_optional_cutoff: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(&PlannedRoute, Option<(WorldPosition, Vec3)>) -> bool,
+    ) -> Result<Option<CheckedGroundStaticJoin>, NavigationError> {
+        if cancelled() {
+            return Err(NavigationError::RoutePlanningCancelled);
+        }
+        if !self.static_join_scope_matches(evidence, request) {
+            return Ok(None);
+        }
+        let batch_started = Instant::now();
+        within_route_planning_budget(cancelled, batch_started, |batch_cancelled| {
+            if !self.static_segment_still_blocked(evidence.segment, request.maximum_step) {
+                return Ok(None);
+            }
+            let required = evidence.ahead + 18;
+            let preferred = required.max(STATIC_JOIN_PREFERRED_STEPS);
+            let optional_started = OnceLock::<Instant>::new();
+            let optional_expired = || {
+                additional_optional_cutoff()
+                    || batch_started.elapsed()
+                        >= ROUTE_PLANNING_DEADLINE.saturating_sub(STATIC_JOIN_FINAL_MARGIN)
+                    || optional_started
+                        .get()
+                        .is_some_and(|start| start.elapsed() >= STATIC_JOIN_OPTIONAL_BUDGET)
+            };
+            let mut selected: Option<CheckedGroundStaticJoin> = None;
+            for index in 0..16 {
+                if batch_cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if !self.static_join_scope_matches(evidence, request) {
+                    return Ok(None);
+                }
+                let comparing = selected.is_some();
+                if comparing && optional_expired() {
+                    break;
+                }
+                let candidate_cancelled = || batch_cancelled() || (comparing && optional_expired());
+                let angle = index as f32 * std::f32::consts::TAU / 16.;
+                let anchor = evidence.anchor;
+                let requested = Vec3::new(
+                    anchor.point.x + 3. * angle.cos(),
+                    anchor.point.y + 3. * angle.sin(),
+                    anchor.point.z,
+                );
+                let Ok(projected) = self.project_grounded_waypoint_until(
+                    WorldPosition {
+                        point: requested,
+                        ..anchor
+                    },
+                    &candidate_cancelled,
+                ) else {
+                    continue;
+                };
+                let via = projected.point;
+                if (via.x - requested.x).hypot(via.y - requested.y) > 0.25
+                    || (via.z - anchor.point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS
+                {
+                    continue;
+                }
+                let Ok(plan) = self.plan_ground_route_via(
+                    request.current,
+                    via,
+                    request.destination,
+                    &candidate_cancelled,
+                ) else {
+                    continue;
+                };
+                if candidate_cancelled()
+                    || plan.destination != request.destination
+                    || plan.integrity_issue().is_some()
+                    || !allowed(&plan, None)
+                {
+                    continue;
+                }
+                let optional_cutoff = |checked: usize| {
+                    if checked >= required {
+                        optional_started.get_or_init(Instant::now);
+                        optional_expired()
+                    } else {
+                        comparing && optional_expired()
+                    }
+                };
+                let Some((checked_segments, checked_end, arrived)) = self.prove_static_join_prefix(
+                    &plan,
+                    request,
+                    StaticJoinProofLimits {
+                        required,
+                        preferred,
+                        cancelled: batch_cancelled,
+                        optional_cutoff: &optional_cutoff,
+                    },
+                    &allowed,
+                ) else {
+                    continue;
+                };
+                if batch_cancelled() {
+                    return Err(NavigationError::RoutePlanningCancelled);
+                }
+                if !self.static_join_scope_matches(evidence, request) {
+                    return Ok(None);
+                }
+                let checked_steps = checked_segments.len();
+                // Preserve the first mandatory proof if optional evidence
+                // is unavailable. Equal counts retain deterministic ring order.
+                if arrived
+                    || selected
+                        .as_ref()
+                        .is_none_or(|prior| checked_steps > prior.checked_steps)
+                {
+                    selected = Some(CheckedGroundStaticJoin {
+                        plan,
+                        via,
+                        checked_steps,
+                        checked_end,
+                        arrived,
+                        checked_segments,
+                    });
+                }
+                if arrived || checked_steps >= preferred {
+                    break;
+                }
+            }
+            if batch_cancelled() {
+                return Err(NavigationError::RoutePlanningCancelled);
+            }
+            let Some(selected) = selected else {
+                return Ok(None);
+            };
+            // Recheck the final incumbent's exact current risk and original
+            // static witness even when optional comparison was incomplete.
+            // The outer hard budget still rejects a late result.
+            if !allowed(&selected.plan, None)
+                || selected.checked_segments.iter().any(|&(from, next)| {
+                    batch_cancelled() || !allowed(&selected.plan, Some((from, next)))
+                })
+                || !self.static_join_evidence_is_current(request, evidence)
+            {
+                return Ok(None);
+            }
+            Ok(Some(selected))
+        })
+    }
+
+    fn prove_static_join_prefix(
+        &self,
+        plan: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        limits: StaticJoinProofLimits<'_>,
+        allowed: &impl Fn(&PlannedRoute, Option<(WorldPosition, Vec3)>) -> bool,
+    ) -> Option<StaticJoinPrefixProof> {
+        let probe = self.isolated_probe(request.maximum_step);
+        probe.install_route(plan.clone(), request.current.point);
+        let mut pose = request.current;
+        let mut points = Vec::with_capacity(limits.preferred + 1);
+        let mut segments = Vec::with_capacity(limits.preferred);
+        points.push(pose.point);
+        for _ in 0..limits.preferred {
+            if (limits.cancelled)() {
+                return None;
+            }
+            if (limits.optional_cutoff)(segments.len()) {
+                break;
+            }
+            let result = probe.next_step_with_3d_arrival(
+                pose,
+                request.destination,
+                request.acceptable_range,
+                LocomotionMode::Ground,
+                request.use_3d_arrival,
+            );
+            if (limits.cancelled)() {
+                return None;
+            }
+            if (limits.optional_cutoff)(segments.len()) {
+                break;
+            }
+            let Ok(result) = result else {
+                // Unavailable optional geometry is not positive evidence,
+                // but does not erase an already checked mandatory prefix.
+                break;
+            };
+            let Some(step) = result else {
+                let distance = if request.use_3d_arrival {
+                    pose.point.distance(request.destination)
+                } else {
+                    (pose.point.x - request.destination.x)
+                        .hypot(pose.point.y - request.destination.y)
+                };
+                return (!segments.is_empty() && distance <= request.acceptable_range)
+                    .then_some((segments, pose, true));
+            };
+            if static_join_step_repeats(&points, step.next) {
+                return None;
+            }
+            if !probe.positively_checked_ground_step(pose, step.next) {
+                break;
+            }
+            // Unlike unavailable geometry, explicit risk denial invalidates
+            // the candidate even beyond its mandatory prefix.
+            if !allowed(plan, Some((pose, step.next))) {
+                return None;
+            }
+            points.push(step.next);
+            segments.push((pose, step.next));
+            pose.point = step.next;
+        }
+        (!(limits.cancelled)() && segments.len() >= limits.required)
+            .then_some((segments, pose, false))
     }
 
     fn preview_installed_prefix(
@@ -1020,7 +1477,7 @@ impl MovementController {
         destination: Vec3,
         acceptable_range: f32,
         use_3d_arrival: bool,
-        options: GroundPreviewOptions,
+        mut options: GroundPreviewOptions<'_>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<GroundPreviewMeasurement, GroundRoutePreviewFailure> {
         let started = Instant::now();
@@ -1131,6 +1588,15 @@ impl MovementController {
                 step.next.y - pose.point.y,
                 step.next.z - pose.point.z,
             );
+            if let Some(trace) = options.join_trace.as_mut() {
+                trace.record(
+                    WorldPosition {
+                        point: step.next,
+                        ..pose
+                    },
+                    self.positively_checked_ground_step(pose, step.next),
+                );
+            }
             pose.point = step.next;
             if let Some(room) = room.as_mut()
                 && let Some(&bin) = ROOM_ARC_BINS.get(next_room_bin)
@@ -1315,28 +1781,37 @@ impl MovementController {
         origin: WorldPosition,
     ) -> bool {
         let memo = *lock_recover(&self.recent_obstruction);
-        memo.is_some_and(|memo| self.revalidate_ground_obstruction(memo, context, origin))
+        memo.is_some_and(|memo| {
+            memo.recorded_at.elapsed() <= Duration::from_secs(30)
+                && self.revalidate_ground_obstruction(memo, context, origin)
+        })
     }
 
     /// Revalidate the particular segment associated with a failed candidate,
-    /// independent of a later write to the shared latest-advisory memo.
+    /// independent of its recording age or a later write to the latest-advisory
+    /// memo. Only a new positive static check can affect a scoped retry.
     pub fn revalidate_ground_obstruction(
         &self,
         memo: GroundObstructionWitness,
         context: GroundPreviewContext,
         origin: WorldPosition,
     ) -> bool {
-        if !memo.context.matches(context)
-            || memo.origin != origin
-            || memo.recorded_at.elapsed() > Duration::from_secs(30)
-        {
+        if !memo.context.matches(context) || memo.origin != origin {
             return false;
         }
+        self.static_segment_still_blocked(memo.segment, self.maximum_step)
+    }
+
+    fn static_segment_still_blocked(
+        &self,
+        segment: (WorldPosition, Vec3),
+        maximum_step: f32,
+    ) -> bool {
         let Some(nav) = self.navigation.as_ref() else {
             return false;
         };
-        let probe = self.isolated_probe(self.maximum_step);
-        let (from, to) = memo.segment;
+        let probe = self.isolated_probe(maximum_step);
+        let (from, to) = segment;
         probe
             .validate_local_geometry(
                 nav,
@@ -4902,6 +5377,7 @@ mod tests {
                 GroundPreviewOptions {
                     budget: Some(Duration::ZERO),
                     measure_room: false,
+                    ..Default::default()
                 },
                 &|| false,
             )
@@ -5046,6 +5522,1539 @@ mod tests {
         );
     }
 
+    // Test-only, independent actual checked-cursor experiment. Positive
+    // endpoints are retained only after the existing exact static/ground
+    // validator succeeds; no route points or nominal via count as movement.
+    #[derive(Debug)]
+    struct JoinedReplayPrefix {
+        poses: Vec<WorldPosition>,
+        outcome: &'static str,
+        error: Option<NavigationError>,
+        failure: Option<LocalGeometryFailureKind>,
+        geometry: Option<serde_json::Value>,
+    }
+
+    fn joined_replay_advance_pose(pose: &mut WorldPosition, next: Vec3) {
+        let dx = next.x - pose.point.x;
+        let dy = next.y - pose.point.y;
+        if dx.hypot(dy) > 0.01 {
+            pose.orientation = dy.atan2(dx);
+        }
+        pose.point = next;
+    }
+
+    fn joined_replay_at_goal(pose: WorldPosition, destination: Vec3, arrival: (f32, bool)) -> bool {
+        let distance = if arrival.1 {
+            pose.point.distance(destination)
+        } else {
+            (pose.point.x - destination.x).hypot(pose.point.y - destination.y)
+        };
+        distance <= arrival.0
+    }
+
+    fn joined_replay_prefix(
+        controller: &MovementController,
+        request: GroundPreviewRequest,
+        destination: Vec3,
+        step_limit: usize,
+        horizon: Option<f32>,
+        deadline: Instant,
+    ) -> JoinedReplayPrefix {
+        let arrival = (request.acceptable_range, request.use_3d_arrival);
+        let probe = controller.isolated_probe(request.maximum_step);
+        *lock_recover(&probe.route) = lock_recover(&controller.route).clone();
+        let mut pose = request.current;
+        let mut result = JoinedReplayPrefix {
+            poses: vec![pose],
+            outcome: "step_limit",
+            error: None,
+            failure: None,
+            geometry: None,
+        };
+        let mut arc = 0.;
+        for _ in 0..step_limit {
+            if Instant::now() >= deadline {
+                result.outcome = "budget_partial";
+                break;
+            }
+            let step = probe.next_step_with_3d_arrival(
+                pose,
+                destination,
+                arrival.0,
+                LocomotionMode::Ground,
+                arrival.1,
+            );
+            if Instant::now() >= deadline {
+                result.outcome = "budget_partial";
+                break;
+            }
+            match step {
+                Ok(Some(step)) if probe.positively_checked_ground_step(pose, step.next) => {
+                    arc += pose.point.distance(step.next);
+                    joined_replay_advance_pose(&mut pose, step.next);
+                    result.poses.push(pose);
+                    if horizon.is_some_and(|horizon| arc >= horizon) {
+                        result.outcome = "horizon";
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {
+                    result.outcome = "not_positive";
+                    result.geometry = probe.geometry_snapshot();
+                    break;
+                }
+                Ok(None) => {
+                    result.outcome = if joined_replay_at_goal(pose, destination, arrival) {
+                        "arrival"
+                    } else {
+                        "not_original_goal_arrival"
+                    };
+                    break;
+                }
+                Err(error) => {
+                    result.outcome = "checked_failure";
+                    result.error = Some(error);
+                    result.failure = probe.local_geometry_failure(pose);
+                    result.geometry = probe.geometry_snapshot();
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    fn joined_replay_positive_prefix(result: &JoinedReplayPrefix, required: usize) -> bool {
+        result.outcome == "arrival"
+            || (result.outcome == "step_limit" && result.poses.len().saturating_sub(1) >= required)
+    }
+
+    fn joined_replay_local_failure(result: &JoinedReplayPrefix) -> bool {
+        result.outcome == "checked_failure"
+            && (matches!(
+                result.failure,
+                Some(
+                    LocalGeometryFailureKind::StaticObstruction
+                        | LocalGeometryFailureKind::GroundSupport
+                        | LocalGeometryFailureKind::UnsafeGrade
+                )
+            ) || result
+                .geometry
+                .as_ref()
+                .is_some_and(|e| e["assessment"] == "floor_discontinuity"))
+    }
+
+    struct JoinedReplayCandidate {
+        plan: PlannedRoute,
+        via: Vec3,
+        positive_steps: usize,
+        actual_checked_end: WorldPosition,
+    }
+
+    fn joined_replay_candidate(
+        controller: &MovementController,
+        current: WorldPosition,
+        destination: Vec3,
+        arrival: (f32, bool),
+        maximum_step: f32,
+        preview: &JoinedReplayPrefix,
+        limits: (Instant, Duration),
+    ) -> Option<JoinedReplayCandidate> {
+        // Anchor selects a waypoint only. Every candidate begins at current,
+        // not at the future pose, and keeps exactly the original destination.
+        let ahead = preview.poses.len().saturating_sub(1).saturating_sub(3);
+        let anchor = preview.poses[ahead];
+        let required = ahead + 18;
+        let started = Instant::now();
+        // One shared deadline for the entire candidate batch, intersected
+        // with the case fence. Each real planner receives this same cancel.
+        let deadline = limits
+            .0
+            .min(started + limits.1.min(ROUTE_PLANNING_DEADLINE));
+        let cancel = || Instant::now() >= deadline;
+        let original_route = controller.route_snapshot();
+        let mut selected = None;
+        let mut probes = 0;
+        for index in 0..16 {
+            if cancel() {
+                break;
+            }
+            let angle = index as f32 * std::f32::consts::TAU / 16.;
+            let requested = Vec3::new(
+                anchor.point.x + 3. * angle.cos(),
+                anchor.point.y + 3. * angle.sin(),
+                anchor.point.z,
+            );
+            let projected = match controller.project_grounded_waypoint_until(
+                WorldPosition {
+                    point: requested,
+                    ..anchor
+                },
+                &cancel,
+            ) {
+                Ok(projected) => projected,
+                Err(error) => {
+                    eprintln!(
+                        "ring index={index} requested={requested:?} projection_error={error:?} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    continue;
+                }
+            };
+            let via = projected.point;
+            if (via.x - requested.x).hypot(via.y - requested.y) > 0.25
+                || (via.z - anchor.point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS
+            {
+                eprintln!(
+                    "ring index={index} requested={requested:?} projected={via:?} projection_out_of_scope elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                continue;
+            }
+            probes += 1;
+            let plan = match controller.plan_ground_route_via(current, via, destination, &cancel) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    eprintln!(
+                        "ring index={index} requested={requested:?} projected={via:?} plan_error={error:?} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    continue;
+                }
+            };
+            if cancel() || plan.destination != destination || plan.integrity_issue().is_some() {
+                eprintln!(
+                    "ring index={index} requested={requested:?} projected={via:?} plan_rejected destination={:?} integrity={:?} cancelled={} elapsed_ms={}",
+                    plan.destination,
+                    plan.integrity_issue(),
+                    cancel(),
+                    started.elapsed().as_millis()
+                );
+                continue;
+            }
+            let probe = controller.isolated_probe(maximum_step);
+            probe.install_route(plan.clone(), current.point);
+            let proof = joined_replay_prefix(
+                &probe,
+                GroundPreviewRequest {
+                    current,
+                    maximum_step,
+                    acceptable_range: arrival.0,
+                    use_3d_arrival: arrival.1,
+                },
+                destination,
+                required,
+                None,
+                deadline,
+            );
+            let accepted = !cancel() && joined_replay_positive_prefix(&proof, required);
+            let positive_steps = proof.poses.len() - 1;
+            let actual_checked_end = *proof.poses.last().unwrap();
+            eprintln!(
+                "ring index={index} requested={requested:?} projected={via:?} planned=true required={required} positive_steps={positive_steps} actual_checked_end={actual_checked_end:?} proof_outcome={} error={:?} failure={:?} blocker={:?} accepted={accepted} elapsed_ms={}",
+                proof.outcome,
+                proof.error,
+                proof.failure,
+                proof
+                    .geometry
+                    .as_ref()
+                    .and_then(|e| e.get("static_blocker")),
+                started.elapsed().as_millis()
+            );
+            if accepted {
+                selected = Some(JoinedReplayCandidate {
+                    plan,
+                    via,
+                    positive_steps,
+                    actual_checked_end,
+                });
+                break;
+            }
+        }
+        assert_eq!(
+            controller.route_snapshot(),
+            original_route,
+            "probe may not change actual cursor"
+        );
+        eprintln!(
+            "joined candidate: current={current:?} anchor={anchor:?} ahead={ahead} required={required} probes={probes} elapsed_ms={} budget_expired={} accepted={}",
+            started.elapsed().as_millis(),
+            cancel(),
+            selected.is_some()
+        );
+        selected
+    }
+
+    #[derive(Debug)]
+    struct ExtendedReplayResult {
+        pose: WorldPosition,
+        steps: usize,
+        recoveries: usize,
+        outcome: &'static str,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum JoinedReplayMode {
+        Diagnostic,
+        StrictDiagnostic,
+        ControllerApi,
+        ControllerApiStrongerFirstProof,
+    }
+
+    fn extended_replay_walk(
+        controller: &MovementController,
+        origin: WorldPosition,
+        destination: Vec3,
+        arrival: (f32, bool),
+        maximum_step: f32,
+        join_budget: Option<Duration>,
+        replay_mode: JoinedReplayMode,
+    ) -> ExtendedReplayResult {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(45);
+        let probe = controller.isolated_probe(maximum_step);
+        let mut result = ExtendedReplayResult {
+            pose: origin,
+            steps: 0,
+            recoveries: 0,
+            outcome: "step_cap",
+        };
+        let Ok(plan) =
+            probe.plan_route_cancellable(origin, destination, &|| Instant::now() >= deadline)
+        else {
+            result.outcome = "initial_plan_unavailable";
+            return result;
+        };
+        assert_eq!(plan.destination, destination);
+        probe.install_route(plan, origin.point);
+        for _ in 0..1500 {
+            if Instant::now() >= deadline {
+                result.outcome = "case_budget_partial";
+                break;
+            }
+            if matches!(
+                replay_mode,
+                JoinedReplayMode::ControllerApi | JoinedReplayMode::ControllerApiStrongerFirstProof
+            ) {
+                let request = GroundStaticJoinRequest {
+                    context: GroundPreviewContext {
+                        stamp: ValidityStamp::default(),
+                        character: 1,
+                    },
+                    current: result.pose,
+                    destination,
+                    maximum_step,
+                    acceptable_range: arrival.0,
+                    use_3d_arrival: arrival.1,
+                };
+                let (preview, evidence) =
+                    probe.preview_current_ground_prefix_for_static_join(request);
+                if let Err(failure) = preview {
+                    if !failure.static_obstruction {
+                        assert!(
+                            evidence.is_none(),
+                            "nonstatic may not produce join evidence"
+                        );
+                        result.outcome = "nonstatic_checked_failure";
+                        break;
+                    }
+                    let Some(evidence) = evidence else {
+                        result.outcome = "static_witness_unavailable";
+                        break;
+                    };
+                    if result.recoveries >= 24 {
+                        result.outcome = "recovery_cap";
+                        break;
+                    }
+                    eprintln!(
+                        "actual API static evidence: current={:?}, anchor={:?}, ahead={}, segment={:?}",
+                        request.current, evidence.anchor, evidence.ahead, evidence.segment
+                    );
+                    // The earlier Quest comparison is test-only: require
+                    // additional positive onward steps at the first actual
+                    // static witness, never at a later floor/unknown failure.
+                    // Both the real planner and diagnostic share one absolute
+                    // batch fence, intersected with the whole-case fence.
+                    let stronger_first = replay_mode
+                        == JoinedReplayMode::ControllerApiStrongerFirstProof
+                        && result.recoveries == 0;
+                    let batch_started = Instant::now();
+                    let batch_deadline = deadline.min(batch_started + ROUTE_PLANNING_DEADLINE);
+                    let candidate_count = std::cell::Cell::new(0);
+                    let candidate = probe.plan_static_obstruction_join(
+                        request,
+                        &evidence,
+                        &|| Instant::now() >= if stronger_first { batch_deadline } else { deadline },
+                        |plan, step| {
+                            if !stronger_first || step.is_some() {
+                                return true;
+                            }
+                            let ordinal = candidate_count.get() + 1;
+                            candidate_count.set(ordinal);
+                            let candidate_probe = probe.isolated_probe(maximum_step);
+                            candidate_probe.install_route(plan.clone(), request.current.point);
+                            let required = 36.max(evidence.ahead + 18);
+                            let proof = joined_replay_prefix(
+                                &candidate_probe,
+                                GroundPreviewRequest {
+                                    current: request.current,
+                                    maximum_step,
+                                    acceptable_range: arrival.0,
+                                    use_3d_arrival: arrival.1,
+                                },
+                                destination,
+                                required,
+                                None,
+                                batch_deadline,
+                            );
+                            let mut points = vec![request.current.point];
+                            let repeated = proof.poses.iter().skip(1).any(|pose| {
+                                let repeats = static_join_step_repeats(&points, pose.point);
+                                points.push(pose.point);
+                                repeats
+                            });
+                            let accepted = Instant::now() < batch_deadline
+                                && !repeated
+                                && proof.poses.len() > 1
+                                && joined_replay_positive_prefix(&proof, required);
+                            // Ordinal denotes an actual successfully planned
+                            // candidate; failed ring projections/plans do not
+                            // reach the production risk callback.
+                            eprintln!(
+                                "stronger first static planned_candidate={ordinal} route_points={} required={required} positive_steps={} checked_end={:?} outcome={} error={:?} failure={:?} repeated={repeated} accepted={accepted} elapsed_ms={}",
+                                plan.points().len(),
+                                proof.poses.len() - 1,
+                                proof.poses.last(),
+                                proof.outcome,
+                                proof.error,
+                                proof.failure,
+                                batch_started.elapsed().as_millis()
+                            );
+                            accepted
+                        },
+                    );
+                    if stronger_first {
+                        eprintln!(
+                            "stronger first static batch planned_candidates={} elapsed_ms={} budget_expired={}",
+                            candidate_count.get(),
+                            batch_started.elapsed().as_millis(),
+                            Instant::now() >= batch_deadline
+                        );
+                    }
+                    let Ok(Some(candidate)) = candidate else {
+                        result.outcome = "controller_join_candidate_unavailable";
+                        break;
+                    };
+                    assert_eq!(candidate.plan().destination, destination);
+                    assert!(
+                        candidate.arrived() || candidate.checked_steps() >= evidence.ahead + 18
+                    );
+                    eprintln!(
+                        "controller join accepted via={:?} actual_checked_end={:?} positive_steps={}",
+                        candidate.via(),
+                        candidate.checked_end(),
+                        candidate.checked_steps()
+                    );
+                    probe.install_route(candidate.into_plan(), result.pose.point);
+                    result.recoveries += 1;
+                }
+            } else if let Some(join_budget) = join_budget {
+                let static_only = replay_mode == JoinedReplayMode::StrictDiagnostic;
+                let preview = joined_replay_prefix(
+                    &probe,
+                    GroundPreviewRequest {
+                        current: result.pose,
+                        maximum_step,
+                        acceptable_range: arrival.0,
+                        use_3d_arrival: arrival.1,
+                    },
+                    destination,
+                    GROUND_PREVIEW_MAX_STEPS,
+                    Some(GROUND_PREVIEW_HORIZON_YARDS),
+                    deadline.min(Instant::now() + GROUND_ROLLING_PREVIEW_BUDGET),
+                );
+                if static_only && preview.outcome == "checked_failure" {
+                    let exact_static = preview.failure
+                        == Some(LocalGeometryFailureKind::StaticObstruction)
+                        && preview.error == Some(NavigationError::LocalGeometryBlocked);
+                    if !exact_static {
+                        eprintln!(
+                            "strict static-only unresolved: failure={:?} error={:?} geometry={:?}",
+                            preview.failure, preview.error, preview.geometry
+                        );
+                        result.outcome = "nonstatic_checked_failure";
+                        break;
+                    }
+                    // Independently call the actual rolling preview at the
+                    // same installed cursor and actual pose. Compare its
+                    // positive static segment and count to the stricter
+                    // diagnostic trace of contiguous positively checked steps.
+                    let actual = probe.preview_current_ground_prefix(
+                        result.pose,
+                        destination,
+                        maximum_step,
+                        arrival.0,
+                        arrival.1,
+                    );
+                    let exact_witness = actual.err().is_some_and(|failure| {
+                        failure.static_obstruction
+                            && failure.error == NavigationError::LocalGeometryBlocked
+                            && failure
+                                .measurement
+                                .is_some_and(|m| m.checked_steps == preview.poses.len() - 1)
+                            && failure.segment.is_some_and(|(from, to)| {
+                                preview.poses.last().is_some_and(|pose| {
+                                    pose.map == from.map && pose.point == from.point
+                                }) && preview.geometry.as_ref().is_some_and(|geometry| {
+                                    geometry["static_clearance"] == "blocked"
+                                        && geometry["static_blocker"].is_string()
+                                        && geometry["probes"]
+                                            .as_array()
+                                            .and_then(|points| points.last())
+                                            == Some(&serde_json::json!([to.x, to.y, to.z]))
+                                })
+                            })
+                    });
+                    if !exact_witness {
+                        eprintln!(
+                            "strict static-only actual rolling witness missing or not identical: current={:?} positive={}",
+                            result.pose,
+                            preview.poses.len() - 1
+                        );
+                        result.outcome = "static_witness_unavailable";
+                        break;
+                    }
+                    eprintln!(
+                        "strict static-only actual rolling witness: current={:?} contiguous_positive={} blocker={:?}",
+                        result.pose,
+                        preview.poses.len() - 1,
+                        preview
+                            .geometry
+                            .as_ref()
+                            .and_then(|g| g.get("static_blocker"))
+                    );
+                }
+                if static_only
+                    && preview.outcome == "not_positive"
+                    && !preview
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g["static_clearance"] == "separating")
+                {
+                    eprintln!(
+                        "strict static-only nonpositive unresolved: {:?}",
+                        preview.geometry
+                    );
+                    result.outcome = "nonpositive_checked_prefix";
+                    break;
+                }
+                if joined_replay_local_failure(&preview) {
+                    eprintln!(
+                        "rolling checked failure: current={:?} positive={} failure={:?} error={:?} geometry={:?}",
+                        result.pose,
+                        preview.poses.len() - 1,
+                        preview.failure,
+                        preview.error,
+                        preview.geometry
+                    );
+                    if result.recoveries >= 24 {
+                        result.outcome = "recovery_cap";
+                        break;
+                    }
+                    let Some(candidate) = joined_replay_candidate(
+                        &probe,
+                        result.pose,
+                        destination,
+                        arrival,
+                        maximum_step,
+                        &preview,
+                        (deadline, join_budget),
+                    ) else {
+                        result.outcome = "joined_candidate_unavailable_or_partial";
+                        break;
+                    };
+                    eprintln!(
+                        "joined accepted via={:?} actual_checked_end={:?} positive_steps={}",
+                        candidate.via, candidate.actual_checked_end, candidate.positive_steps
+                    );
+                    probe.install_route(candidate.plan, result.pose.point);
+                    result.recoveries += 1;
+                }
+            }
+            match probe.next_step_with_3d_arrival(
+                result.pose,
+                destination,
+                arrival.0,
+                LocomotionMode::Ground,
+                arrival.1,
+            ) {
+                Ok(Some(step)) => {
+                    joined_replay_advance_pose(&mut result.pose, step.next);
+                    result.steps += 1;
+                }
+                Ok(None) => {
+                    result.outcome = if joined_replay_at_goal(result.pose, destination, arrival) {
+                        "arrival"
+                    } else {
+                        "not_original_goal_arrival"
+                    };
+                    break;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "actual checked step failure: pose={:?} step={} error={error:?} failure={:?} geometry={:?}",
+                        result.pose,
+                        result.steps,
+                        probe.local_geometry_failure(result.pose),
+                        probe.geometry_snapshot()
+                    );
+                    result.outcome = "actual_checked_failure";
+                    break;
+                }
+            }
+        }
+        eprintln!(
+            "whole offline walk result={result:?} joined_batch_budget={join_budget:?} maximum_step={maximum_step} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        result
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_joined_connector_proof_by_step_budget() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        // Original exact captured graveyard departure validated separately by
+        // recorded_graveyard_fence_replays_exact_blocked_corpse_departure.
+        // Here fresh current plans, not reconstructed old cursor revisions.
+        // Additional endpoints are supplied external replay evidence.
+        let corpse = Vec3::new(-6474.6514, 504.4968, 385.9988);
+        let original_approach = Vec3::new(-6449.0825, 493.63168, 386.31256);
+        let alternate = Vec3::new(-6448.7827, 515.212, 386.41687);
+        let quest_center = Vec3::new(2045.1, 1831.24, 107.879);
+        let quest_detour = Vec3::new(2045.1, 1841.24, 107.0555);
+        let first = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.91656, 399.89258),
+            orientation: 2.1324124,
+        };
+        let second = WorldPosition {
+            point: Vec3::new(-6174.386, 349.0508, 400.1921),
+            ..first
+        };
+        let quest = WorldPosition {
+            point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+            orientation: 0.,
+            ..first
+        };
+        let crate_pose = WorldPosition {
+            point: Vec3::new(-6196.383, 383.1063, 391.3065),
+            ..first
+        };
+        eprintln!(
+            "immutable corpse={corpse:?}; selected reclaim={alternate:?}; quest center={quest_center:?}, detour={quest_detour:?}, radius=18"
+        );
+        assert!(quest_center.distance(quest_detour) < 18.);
+        eprintln!(
+            "original quest center projection: {:?}",
+            controller.project_grounded_waypoint(WorldPosition {
+                point: quest_center,
+                ..quest
+            })
+        );
+        assert_eq!(
+            controller.static_asset_roots().unwrap(),
+            [
+                root.join("maps").as_path(),
+                root.join("mmaps").as_path(),
+                root.join("vmaps").as_path()
+            ]
+        );
+        let mut failed = Vec::new();
+        let mut recoveries = 0usize;
+        for maximum_step in [0.7, 1., 1.05] {
+            let original = extended_replay_walk(
+                &controller,
+                first,
+                original_approach,
+                (3., false),
+                maximum_step,
+                None,
+                JoinedReplayMode::Diagnostic,
+            );
+            eprintln!("original blocked-approach baseline: {original:?}");
+            // Existing short recovery is a one-step local proof, not a proof
+            // of onward progress. Compare the actual first step at the
+            // externally observed crate site with actual onward checks.
+            let heading =
+                (alternate.y - crate_pose.point.y).atan2(alternate.x - crate_pose.point.x);
+            let old = controller.plan_short_obstruction_recovery(
+                crate_pose,
+                heading,
+                &|| false,
+                |_, _| true,
+            );
+            match old {
+                Ok(Some((goal, plan))) => {
+                    let short = controller.isolated_probe(0.7);
+                    short.install_route(plan, crate_pose.point);
+                    if let Ok(Some(step)) =
+                        short.next_step(crate_pose, goal, 0.05, LocomotionMode::Ground)
+                    {
+                        let mut contact = crate_pose;
+                        joined_replay_advance_pose(&mut contact, step.next);
+                        let onward = controller.isolated_probe(maximum_step);
+                        let deadline = Instant::now() + ROUTE_PLANNING_DEADLINE;
+                        match onward.plan_route_cancellable(contact, alternate, &|| {
+                            Instant::now() >= deadline
+                        }) {
+                            Ok(plan) => {
+                                onward.install_route(plan, contact.point);
+                                let proof = joined_replay_prefix(
+                                    &onward,
+                                    GroundPreviewRequest {
+                                        current: contact,
+                                        maximum_step,
+                                        acceptable_range: 3.,
+                                        use_3d_arrival: false,
+                                    },
+                                    alternate,
+                                    18,
+                                    None,
+                                    deadline,
+                                );
+                                eprintln!(
+                                    "old short actual contact={contact:?} onward_positive={} outcome={} failure={:?} sufficient={}",
+                                    proof.poses.len() - 1,
+                                    proof.outcome,
+                                    proof.failure,
+                                    joined_replay_positive_prefix(&proof, 18)
+                                );
+                            }
+                            Err(error) => eprintln!(
+                                "old short actual contact={contact:?} onward plan error={error:?}"
+                            ),
+                        }
+                    } else {
+                        eprintln!("old short candidate first contact did not reproduce");
+                    }
+                }
+                _ => eprintln!("old short candidate did not reproduce at supplied crate pose"),
+            }
+            for (label, origin, goal) in [
+                ("first graveyard", first, alternate),
+                ("second fence", second, alternate),
+                ("quest380", quest, quest_detour),
+            ] {
+                let baseline = extended_replay_walk(
+                    &controller,
+                    origin,
+                    goal,
+                    (3., false),
+                    maximum_step,
+                    None,
+                    JoinedReplayMode::Diagnostic,
+                );
+                let joined = extended_replay_walk(
+                    &controller,
+                    origin,
+                    goal,
+                    (3., false),
+                    maximum_step,
+                    Some(Duration::from_millis(350)),
+                    JoinedReplayMode::Diagnostic,
+                );
+                eprintln!(
+                    "{label} max_step={maximum_step} baseline={baseline:?} joined={joined:?}"
+                );
+                recoveries += joined.recoveries;
+                if joined.outcome != "arrival" {
+                    failed.push((label, maximum_step, joined.outcome, joined.pose));
+                } else if label == "quest380" {
+                    assert!(
+                        joined.pose.point.distance(quest_center) <= 18.,
+                        "detour controller arrival must not replace original search center"
+                    );
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "actual joined checked replay incomplete: {failed:?}"
+        );
+        assert!(
+            recoveries > 0,
+            "no positive joined recovery was required; historical improvement not reproduced"
+        );
+        // This is offline static/ground execution proof only; no hostile risk,
+        // server-authoritative mover, actual reclaim or quest completion claim.
+    }
+
+    // Separate diagnostic comparison of the four incomplete 350ms cases.
+    // This uses the existing full-route planning deadline, not a change to
+    // production short recovery or the rolling movement preview budget.
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_joined_planner_budget_failed_cases() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let first = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.91656, 399.89258),
+            orientation: 2.1324124,
+        };
+        let quest = WorldPosition {
+            point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+            orientation: 0.,
+            ..first
+        };
+        let alternate = Vec3::new(-6448.7827, 515.212, 386.41687);
+        let quest_center = Vec3::new(2045.1, 1831.24, 107.879);
+        let quest_detour = Vec3::new(2045.1, 1841.24, 107.0555);
+        let mut failed = Vec::new();
+        for (label, origin, goal, maximum_step) in [
+            ("first graveyard", first, alternate, 0.7),
+            ("first graveyard", first, alternate, 1.),
+            ("first graveyard", first, alternate, 1.05),
+            ("quest380", quest, quest_detour, 0.7),
+        ] {
+            let measured = extended_replay_walk(
+                &controller,
+                origin,
+                goal,
+                (3., false),
+                maximum_step,
+                Some(ROUTE_PLANNING_DEADLINE),
+                JoinedReplayMode::Diagnostic,
+            );
+            eprintln!("12s shared diagnostic {label} max_step={maximum_step} result={measured:?}");
+            if measured.outcome != "arrival"
+                || (label == "quest380" && measured.pose.point.distance(quest_center) > 18.)
+            {
+                failed.push((label, maximum_step, measured.outcome, measured.pose));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "existing full-route planner budget still incomplete: {failed:?}"
+        );
+    }
+
+    // Distinct metric-only comparison with the supplied external Quest380
+    // replay. Controller arrival is not quest completion, nor a replacement
+    // of the mission's immutable original search center/radius.
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_quest380_metric_matched_point_seven() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+            orientation: 0.,
+        };
+        let center = Vec3::new(2045.1, 1831.24, 107.879);
+        let detour = Vec3::new(2045.1, 1841.24, 107.0555);
+        let measured = extended_replay_walk(
+            &controller,
+            origin,
+            detour,
+            (2., true),
+            0.7,
+            Some(ROUTE_PLANNING_DEADLINE),
+            JoinedReplayMode::Diagnostic,
+        );
+        eprintln!(
+            "metric-matched Quest380 .70 2yd 3D diagnostic: result={measured:?} distance_to_detour={} distance_to_center={}",
+            measured.pose.point.distance(detour),
+            measured.pose.point.distance(center)
+        );
+        assert_eq!(
+            measured.outcome, "arrival",
+            "exact metric comparison did not establish valid full walk"
+        );
+        assert!(joined_replay_at_goal(measured.pose, detour, (2., true)));
+        assert!(measured.pose.point.distance(center) <= 18.);
+    }
+
+    // Compare a stronger test-only first static candidate proof at the
+    // previously blocked mine. The original diagnostic remains unchanged.
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_quest380_earlier_static_stronger_proof() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+            orientation: 0.,
+        };
+        let center = Vec3::new(2045.1, 1831.24, 107.879);
+        let detour = Vec3::new(2045.1, 1841.24, 107.0555);
+        let measured = extended_replay_walk(
+            &controller,
+            origin,
+            detour,
+            (2., true),
+            0.7,
+            Some(ROUTE_PLANNING_DEADLINE),
+            JoinedReplayMode::ControllerApiStrongerFirstProof,
+        );
+        eprintln!(
+            "Quest380 .70 earlier static stronger proof diagnostic: result={measured:?} distance_to_detour={} distance_to_center={}",
+            measured.pose.point.distance(detour),
+            measured.pose.point.distance(center)
+        );
+        assert_eq!(
+            measured.outcome, "arrival",
+            "earlier positive static comparison did not establish valid full walk"
+        );
+        assert!(joined_replay_at_goal(measured.pose, detour, (2., true)));
+        assert!(measured.pose.point.distance(center) <= 18.);
+    }
+
+    // Strict static-only diagnostic, prior to a production joined-controller
+    // API. No support/grade/floor/unknown failure can admit a candidate.
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_static_only_corpse_six_cases() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let first = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.91656, 399.89258),
+            orientation: 2.1324124,
+        };
+        let second = WorldPosition {
+            point: Vec3::new(-6174.386, 349.0508, 400.1921),
+            ..first
+        };
+        let alternate = Vec3::new(-6448.7827, 515.212, 386.41687);
+        let mut failed = Vec::new();
+        for maximum_step in [0.7, 1., 1.05] {
+            for (label, origin) in [("first graveyard", first), ("second fence", second)] {
+                let measured = extended_replay_walk(
+                    &controller,
+                    origin,
+                    alternate,
+                    (3., false),
+                    maximum_step,
+                    Some(ROUTE_PLANNING_DEADLINE),
+                    JoinedReplayMode::StrictDiagnostic,
+                );
+                eprintln!("strict static-only {label} max_step={maximum_step} result={measured:?}");
+                if measured.outcome != "arrival" || measured.recoveries == 0 {
+                    failed.push((label, maximum_step, measured.outcome, measured.pose));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "strict static-only replay not established: {failed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_extended_route_controller_static_join_six_cases() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let first = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.91656, 399.89258),
+            orientation: 2.1324124,
+        };
+        let second = WorldPosition {
+            point: Vec3::new(-6174.386, 349.0508, 400.1921),
+            ..first
+        };
+        let alternate = Vec3::new(-6448.7827, 515.212, 386.41687);
+        let mut failed = Vec::new();
+        for maximum_step in [0.7, 1., 1.05] {
+            for (label, origin) in [("first graveyard", first), ("second fence", second)] {
+                let measured = extended_replay_walk(
+                    &controller,
+                    origin,
+                    alternate,
+                    (3., false),
+                    maximum_step,
+                    Some(ROUTE_PLANNING_DEADLINE),
+                    JoinedReplayMode::ControllerApi,
+                );
+                eprintln!(
+                    "actual controller API {label} max_step={maximum_step} result={measured:?}"
+                );
+                if measured.outcome != "arrival" || measured.recoveries == 0 {
+                    failed.push((label, maximum_step, measured.outcome, measured.pose));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "controller static join not established: {failed:?}"
+        );
+    }
+
+    // Ordinary production selection, without the stronger diagnostic
+    // callback. All movement budgets must retain the original goal metric.
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_quest380_static_join_prefers_actual_onward_proof_all_budgets() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+            orientation: 0.,
+        };
+        let center = Vec3::new(2045.1, 1831.24, 107.879);
+        let detour = Vec3::new(2045.1, 1841.24, 107.0555);
+        let mut failed = Vec::new();
+        for maximum_step in [0.7, 1., 1.05] {
+            let measured = extended_replay_walk(
+                &controller,
+                origin,
+                detour,
+                (2., true),
+                maximum_step,
+                Some(ROUTE_PLANNING_DEADLINE),
+                JoinedReplayMode::ControllerApi,
+            );
+            let center_distance = measured.pose.point.distance(center);
+            eprintln!(
+                "Quest380 normal production choice max_step={maximum_step} result={measured:?} center_distance={center_distance}"
+            );
+            if measured.outcome != "arrival"
+                || !joined_replay_at_goal(measured.pose, detour, (2., true))
+                || center_distance > 18.
+                || measured.recoveries == 0
+            {
+                failed.push((
+                    maximum_step,
+                    measured.outcome,
+                    measured.pose,
+                    center_distance,
+                ));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "ordinary candidate selection did not establish checked Quest380 arrival: {failed:?}"
+        );
+    }
+
+    // Capture the actual first static obstruction on the .70 route rather
+    // than reconstructing a cursor at an externally reported coordinate.
+    fn quest380_first_static_join_fixture(
+        controller: &MovementController,
+        deadline: Instant,
+    ) -> (
+        MovementController,
+        GroundStaticJoinRequest,
+        GroundStaticJoinEvidence,
+    ) {
+        let probe = controller.isolated_probe(0.7);
+        let mut request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: WorldPosition {
+                map: 0,
+                point: Vec3::new(1900.2659, 1687.8843, 87.9507),
+                orientation: 0.,
+            },
+            destination: Vec3::new(2045.1, 1841.24, 107.0555),
+            maximum_step: 0.7,
+            acceptable_range: 2.,
+            use_3d_arrival: true,
+        };
+        let initial = probe
+            .plan_route_cancellable(request.current, request.destination, &|| {
+                Instant::now() >= deadline
+            })
+            .unwrap();
+        probe.install_route(initial, request.current.point);
+        for _ in 0..1500 {
+            assert!(Instant::now() < deadline);
+            let (preview, evidence) = probe.preview_current_ground_prefix_for_static_join(request);
+            if let Err(failure) = preview {
+                assert!(failure.static_obstruction);
+                let evidence = evidence.expect("current strict positive static witness");
+                eprintln!(
+                    "Quest380 first actual static witness current={:?} anchor={:?} ahead={} segment={:?}",
+                    request.current, evidence.anchor, evidence.ahead, evidence.segment
+                );
+                return (probe, request, evidence);
+            }
+            let step = probe
+                .next_step_with_3d_arrival(
+                    request.current,
+                    request.destination,
+                    request.acceptable_range,
+                    LocomotionMode::Ground,
+                    request.use_3d_arrival,
+                )
+                .unwrap()
+                .expect("first static obstruction before arrival");
+            joined_replay_advance_pose(&mut request.current, step.next);
+        }
+        panic!("first static witness not established within replay step cap");
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_quest380_static_join_mandatory_fallback_and_optional_risk_controls() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (probe, request, evidence) = quest380_first_static_join_fixture(&controller, deadline);
+        let original = probe.route_snapshot();
+        let required = evidence.ahead + 18;
+        assert_eq!(required, 30, "captured actual first witness");
+        let make_plan = |index: usize| {
+            let cancel = || Instant::now() >= deadline;
+            let angle = index as f32 * std::f32::consts::TAU / 16.;
+            let anchor = evidence.anchor;
+            let requested = Vec3::new(
+                anchor.point.x + 3. * angle.cos(),
+                anchor.point.y + 3. * angle.sin(),
+                anchor.point.z,
+            );
+            let projected = probe
+                .project_grounded_waypoint_until(
+                    WorldPosition {
+                        point: requested,
+                        ..anchor
+                    },
+                    &cancel,
+                )
+                .unwrap();
+            assert!(
+                (projected.point.x - requested.x).hypot(projected.point.y - requested.y) <= 0.25
+            );
+            assert!((projected.point.z - anchor.point.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS);
+            probe
+                .plan_ground_route_via(
+                    request.current,
+                    projected.point,
+                    request.destination,
+                    &cancel,
+                )
+                .unwrap()
+        };
+        // Actual ring1 has mandatory30 but then a floor discontinuity. If
+        // no other plan is risk-eligible, the mandatory proof remains valid.
+        let narrow = make_plan(1);
+        let narrow_probe = probe.isolated_probe(request.maximum_step);
+        narrow_probe.install_route(narrow.clone(), request.current.point);
+        let prefix = joined_replay_prefix(
+            &narrow_probe,
+            GroundPreviewRequest {
+                current: request.current,
+                maximum_step: request.maximum_step,
+                acceptable_range: request.acceptable_range,
+                use_3d_arrival: request.use_3d_arrival,
+            },
+            request.destination,
+            36,
+            None,
+            deadline,
+        );
+        assert_eq!(prefix.poses.len() - 1, required);
+        assert_eq!(prefix.error, Some(NavigationError::FloorDiscontinuity));
+        let only_narrow = |plan: &PlannedRoute, _: Option<(WorldPosition, Vec3)>| {
+            plan.points() == narrow.points()
+        };
+        let selected = probe
+            .plan_static_obstruction_join(
+                request,
+                &evidence,
+                &|| Instant::now() >= deadline,
+                only_narrow,
+            )
+            .unwrap()
+            .expect("valid mandatory-only incumbent must survive optional failure");
+        assert_eq!(selected.plan().points(), narrow.points());
+        assert_eq!(selected.checked_steps(), required);
+        assert!(!selected.arrived());
+        assert_eq!(probe.route_snapshot(), original);
+
+        // Actual ring7 (sixth successfully planned candidate) is the stronger
+        // candidate from the separate diagnostic. Risk denial after the mandatory prefix
+        // must not be mistaken for an optional unknown geometry outcome.
+        let stronger = make_plan(7);
+        let stronger_probe = probe.isolated_probe(request.maximum_step);
+        stronger_probe.install_route(stronger.clone(), request.current.point);
+        let prefix = joined_replay_prefix(
+            &stronger_probe,
+            GroundPreviewRequest {
+                current: request.current,
+                maximum_step: request.maximum_step,
+                acceptable_range: request.acceptable_range,
+                use_3d_arrival: request.use_3d_arrival,
+            },
+            request.destination,
+            36,
+            None,
+            deadline,
+        );
+        assert!(joined_replay_positive_prefix(&prefix, 36));
+        let soft_cutoff = probe
+            .plan_static_join_with_optional_cutoff(
+                request,
+                &evidence,
+                &|| Instant::now() >= deadline,
+                &|| true,
+                |plan, _| plan.points() == stronger.points(),
+            )
+            .unwrap()
+            .expect("soft optional cutoff must retain mandatory proof");
+        assert_eq!(soft_cutoff.plan().points(), stronger.points());
+        assert_eq!(soft_cutoff.checked_steps(), required);
+        assert!(!soft_cutoff.arrived());
+        assert_eq!(probe.route_snapshot(), original);
+        let seen = std::cell::Cell::new(0);
+        let allowed = |plan: &PlannedRoute, step: Option<(WorldPosition, Vec3)>| {
+            if plan.points() != stronger.points() {
+                return false;
+            }
+            if step.is_some() {
+                seen.set(seen.get() + 1);
+                return seen.get() <= required;
+            }
+            true
+        };
+        let rejected = probe
+            .plan_static_obstruction_join(
+                request,
+                &evidence,
+                &|| Instant::now() >= deadline,
+                allowed,
+            )
+            .unwrap();
+        // A hard caller cancellation must discard whatever was checked,
+        // including a mandatory incumbent, regardless of optional status.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let count = std::cell::Cell::new(0);
+        let cancelled = probe.plan_static_obstruction_join(
+            request,
+            &evidence,
+            &|| cancel.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline,
+            |plan, step| {
+                if plan.points() != stronger.points() {
+                    return false;
+                }
+                if step.is_some() {
+                    count.set(count.get() + 1);
+                    if count.get() == required {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                true
+            },
+        );
+        assert!(matches!(
+            cancelled,
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
+        assert_eq!(count.get(), required);
+        assert_eq!(probe.route_snapshot(), original);
+        assert!(
+            seen.get() > required,
+            "optional positive segment was not checked for risk"
+        );
+        assert!(
+            rejected.is_none(),
+            "explicit optional-segment risk denial invalidates the candidate"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_static_join_exact_scope_and_cancel_controls() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6163.5254, 348.91656, 399.89258),
+            orientation: 2.1324124,
+        };
+        let destination = Vec3::new(-6448.7827, 515.212, 386.41687);
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current,
+            destination,
+            maximum_step: 0.7,
+            acceptable_range: 3.,
+            use_3d_arrival: false,
+        };
+        let plan = controller
+            .plan_route_cancellable(current, destination, &|| false)
+            .unwrap();
+        controller.install_route(plan.clone(), current.point);
+        // Warm exact static geometry before testing the unchanged rolling limit.
+        let _ = controller.preview_current_ground_prefix(current, destination, 0.7, 3., false);
+        let (failure, evidence) = controller.preview_current_ground_prefix_for_static_join(request);
+        assert!(failure.unwrap_err().static_obstruction);
+        let evidence = evidence.expect("actual static current cursor evidence");
+        let original = controller.route_snapshot();
+        assert!(matches!(
+            controller.plan_static_obstruction_join(request, &evidence, &|| true, |_, _| panic!(
+                "cancelled"
+            )),
+            Err(NavigationError::RoutePlanningCancelled)
+        ));
+        let changed = [
+            GroundStaticJoinRequest {
+                current: WorldPosition {
+                    point: Vec3::new(current.point.x + 1., current.point.y, current.point.z),
+                    ..current
+                },
+                ..request
+            },
+            GroundStaticJoinRequest {
+                destination: Vec3::new(destination.x + 1., destination.y, destination.z),
+                ..request
+            },
+            GroundStaticJoinRequest {
+                context: GroundPreviewContext {
+                    character: 2,
+                    ..request.context
+                },
+                ..request
+            },
+            GroundStaticJoinRequest {
+                maximum_step: 1.,
+                ..request
+            },
+            GroundStaticJoinRequest {
+                acceptable_range: 2.,
+                use_3d_arrival: true,
+                ..request
+            },
+        ];
+        for changed in changed {
+            assert!(
+                controller
+                    .plan_static_obstruction_join(changed, &evidence, &|| false, |_, _| panic!(
+                        "stale scope"
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let foreign = controller.isolated_probe(0.7);
+        foreign.install_route(plan.clone(), current.point);
+        assert!(
+            foreign
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, _| panic!(
+                    "foreign lane"
+                ))
+                .unwrap()
+                .is_none()
+        );
+        let rejected_plans = std::cell::Cell::new(0);
+        assert!(
+            controller
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, step| {
+                    assert!(step.is_none());
+                    rejected_plans.set(rejected_plans.get() + 1);
+                    false
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(rejected_plans.get() > 0, "real planned risk rejection");
+        let rejected_segments = std::cell::Cell::new(0);
+        assert!(
+            controller
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, step| {
+                    if step.is_some() {
+                        rejected_segments.set(rejected_segments.get() + 1);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rejected_segments.get() > 0,
+            "real checked segment risk rejection"
+        );
+        let accepted_plans = std::cell::Cell::new(0);
+        let accepted_segments = std::cell::Cell::new(0);
+        let fresh_state = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp {
+                    state: wow_domain::StateRevision(1),
+                    ..request.context.stamp
+                },
+                ..request.context
+            },
+            ..request
+        };
+        let selected = controller
+            .plan_static_obstruction_join(fresh_state, &evidence, &|| false, |plan, step| {
+                assert_eq!(plan.destination, destination);
+                if let Some((from, to)) = step {
+                    assert!(from.point != to);
+                    accepted_segments.set(accepted_segments.get() + 1);
+                } else {
+                    accepted_plans.set(accepted_plans.get() + 1);
+                }
+                true
+            })
+            .unwrap()
+            .expect("exact current scope with harmless state revision");
+        assert!(accepted_plans.get() > 0 && accepted_segments.get() >= selected.checked_steps());
+        assert!(selected.checked_steps() >= evidence.ahead + 18 || selected.arrived());
+        assert_eq!(controller.route_snapshot(), original);
+        let stale_during_plan = std::cell::Cell::new(false);
+        assert!(
+            controller
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, step| {
+                    if step.is_none() && !stale_during_plan.replace(true) {
+                        lock_recover(&controller.route).as_mut().unwrap().index += 1;
+                    }
+                    true
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(stale_during_plan.get());
+        lock_recover(&controller.route).as_mut().unwrap().index = evidence.index;
+        assert_eq!(controller.route_snapshot(), original);
+        // Model an advanced cursor at the same route revision, then restore
+        // the original test cursor; the opaque witness may not follow it.
+        {
+            lock_recover(&controller.route).as_mut().unwrap().index += 1;
+        }
+        assert!(
+            controller
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, _| panic!(
+                    "advanced cursor"
+                ))
+                .unwrap()
+                .is_none()
+        );
+        controller.install_route(plan, current.point);
+        assert!(
+            controller
+                .plan_static_obstruction_join(request, &evidence, &|| false, |_, _| panic!(
+                    "retired revision"
+                ))
+                .unwrap()
+                .is_none()
+        );
+        controller.clear_route();
+        let (missing, evidence) = controller.preview_current_ground_prefix_for_static_join(request);
+        assert!(matches!(
+            missing,
+            Err(GroundRoutePreviewFailure {
+                error: NavigationError::RouteCursorMissing,
+                ..
+            })
+        ));
+        assert!(evidence.is_none());
+    }
+
+    #[test]
+    fn static_join_proof_rejects_repeated_or_exact_reversing_steps() {
+        let checked = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(2., 0., 0.),
+        ];
+        assert!(static_join_step_repeats(&checked, checked[0]));
+        assert!(static_join_step_repeats(&checked, checked[2]));
+        assert!(static_join_step_repeats(&checked, Vec3::new(1.5, 0., 0.)));
+        assert!(!static_join_step_repeats(&checked, Vec3::new(2., 1., 0.)));
+        assert!(!static_join_step_repeats(&checked, Vec3::new(3., 0., 0.)));
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn recorded_static_join_floor_and_missing_geometry_do_not_admit() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = lookahead_asset_controller(&root);
+        // Exact earlier independently checked Quest380 via and actual caller
+        // pose from the recorded .70 diagnostic. This is a fresh replay of
+        // that one route, not a fabricated floor flag or a live position.
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(2056.7065, 1802.1163, 99.494705),
+            orientation: 1.7620655,
+        };
+        let via = Vec3::new(2058.1343, 1810.2008, 104.64975);
+        let destination = Vec3::new(2045.1, 1841.24, 107.0555);
+        let plan = controller
+            .plan_ground_route_via(origin, via, destination, &|| false)
+            .unwrap();
+        controller.install_route(plan.clone(), origin.point);
+        let context = GroundPreviewContext {
+            stamp: ValidityStamp::default(),
+            character: 1,
+        };
+        let mut pose = origin;
+        let mut floor = false;
+        for _ in 0..64 {
+            let request = GroundStaticJoinRequest {
+                context,
+                current: pose,
+                destination,
+                maximum_step: 0.7,
+                acceptable_range: 2.,
+                use_3d_arrival: true,
+            };
+            let (preview, evidence) =
+                controller.preview_current_ground_prefix_for_static_join(request);
+            if let Err(error) = preview {
+                if error.error == NavigationError::FloorDiscontinuity {
+                    assert!(!error.static_obstruction && evidence.is_none());
+                    floor = true;
+                    eprintln!("actual nonstatic floor failure at {pose:?}");
+                    break;
+                }
+                if !error.static_obstruction {
+                    assert!(evidence.is_none());
+                }
+            }
+            let Ok(Some(step)) = controller.next_step_with_3d_arrival(
+                pose,
+                destination,
+                2.,
+                LocomotionMode::Ground,
+                true,
+            ) else {
+                break;
+            };
+            joined_replay_advance_pose(&mut pose, step.next);
+        }
+        assert!(
+            floor,
+            "actual prior floor discontinuity must reproduce, no guessed static proof"
+        );
+        // Actual missing navigation/static geometry, not a synthetic positive.
+        let unavailable = MovementController::new(TerrainSampler::new(root.join("maps")).unwrap());
+        unavailable.install_route(plan, origin.point);
+        let (_, evidence) =
+            unavailable.preview_current_ground_prefix_for_static_join(GroundStaticJoinRequest {
+                context,
+                current: origin,
+                destination,
+                maximum_step: 0.7,
+                acceptable_range: 2.,
+                use_3d_arrival: true,
+            });
+        assert!(evidence.is_none());
+    }
+
     #[test]
     #[ignore = "requires local extracted MMAP and VMAP assets"]
     fn recorded_graveyard_fence_replays_exact_blocked_corpse_departure() {
@@ -5180,6 +7189,27 @@ mod tests {
             .unwrap()
             .recorded_at -= Duration::from_secs(31);
         assert!(!c.recent_ground_obstruction(context, pose));
+        let retained = lock_recover(&c.recent_obstruction).expect("exact retained static witness");
+        assert!(
+            c.revalidate_ground_obstruction(retained, context, pose),
+            "a later scoped retry needs fresh checked evidence, not a stale ranking memo"
+        );
+        assert!(!c.revalidate_ground_obstruction(
+            retained,
+            GroundPreviewContext {
+                character: 2,
+                ..context
+            },
+            pose
+        ));
+        assert!(!c.revalidate_ground_obstruction(
+            retained,
+            context,
+            WorldPosition {
+                point: Vec3::new(pose.point.x + 1., pose.point.y, pose.point.z),
+                ..pose
+            }
+        ));
         assert_eq!(c.route_snapshot(), original_route);
         assert_eq!(c.geometry_snapshot(), original_geometry);
         assert_eq!(

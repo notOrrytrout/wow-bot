@@ -9,6 +9,1052 @@ const ESCAPE_FAILURE_TTL: Duration = Duration::from_secs(15);
 // The policy generates at most three 16-direction rings per attempt.
 const MAX_ESCAPE_FAILURES: usize = 48;
 const ESCAPE_FAILURE_RADIUS: f32 = 4.;
+// The reclaim policy proposes one 16-direction ring and its center.
+const MAX_CORPSE_APPROACH_FAILURES: usize = 17;
+// One approach remains bounded by its original operation deadline. This
+// separate small history closes repeat/oscillation without charging another
+// death route admission. The controlled static replay uses this same cap.
+const MAX_STATIC_ROUTE_JOINS: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StaticJoinOwner {
+    Corpse {
+        death_generation: u64,
+        corpse: WorldPosition,
+    },
+    PlannedQuest {
+        key: SearchKey,
+        work_hint: Option<WorldPosition>,
+        objective: StaticQuestObjective,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticQuestObjective {
+    Target {
+        kind: wow_state::quests::QuestTargetKind,
+        entry: u32,
+        required: u32,
+        item_drop: u32,
+        credit: u32,
+    },
+    Item {
+        required: u32,
+        credit: u32,
+    },
+}
+impl StaticJoinOwner {
+    fn is_quest(self) -> bool {
+        matches!(self, Self::PlannedQuest { .. })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StaticJoinScope {
+    context: wow_navigation::GroundPreviewContext,
+    movement: MovementId,
+    work: QuestWorkId,
+    owner: StaticJoinOwner,
+    destination: WorldPosition,
+    route_target: Vec3,
+    acceptable_range: f32,
+    route_revision: u64,
+    stop_deadline: Instant,
+}
+#[derive(Clone, Debug)]
+struct StaticJoinProgress {
+    scope: StaticJoinScope,
+    // Independent of the ordinary cursor/watchdog tracker, which may
+    // already have consumed an operational prediction of this same step.
+    arc_progress: MovementArcProgress,
+    forward_observed: bool,
+    sent: Option<(ShortRecoveryDispatch, u32)>,
+}
+#[derive(Clone, Debug, Default)]
+pub(super) struct StaticRouteJoin {
+    pub(super) pending: Option<StaticJoinScope>,
+    stop_confirmed: bool,
+    origins: Vec<WorldPosition>,
+    progress: Option<StaticJoinProgress>,
+}
+impl StaticRouteJoin {
+    pub(super) fn allows_another(&self, origin: WorldPosition, revision: u64) -> bool {
+        self.origins.len() < MAX_STATIC_ROUTE_JOINS
+            && !self
+                .origins
+                .iter()
+                .any(|old| old.map == origin.map && old.point.distance(origin.point) < 0.35)
+            && self.progress.as_ref().is_none_or(|progress| {
+                progress.scope.route_revision == revision && progress.forward_observed
+            })
+    }
+    /// The exact physical settlement retires the old step obligation;
+    /// only a timely matching settlement may admit the semantic join.
+    pub(super) fn note_stop_settled(&mut self, stop: &PendingOwnedStop) -> bool {
+        let matches = self.pending.is_some_and(|scope| {
+            scope.stop_deadline == stop.deadline
+                && scope.context.character == stop.handoff.character.unwrap_or(0)
+                && scope.destination.map == stop.handoff.map.unwrap_or(u32::MAX)
+                && ValidityStamp {
+                    state: stop.handoff.stamp.state,
+                    ..scope.context.stamp
+                } == stop.handoff.stamp
+        });
+        if matches
+            && self
+                .pending
+                .is_some_and(|scope| Instant::now() < scope.stop_deadline)
+        {
+            self.stop_confirmed = true;
+        }
+        matches
+    }
+    pub(super) fn needs_progress(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|progress| !progress.forward_observed)
+    }
+    pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool) {
+        if let Some((sent, _)) = self
+            .progress
+            .as_mut()
+            .and_then(|progress| progress.sent.as_mut())
+        {
+            sent.transport_result(action, accepted);
+        }
+    }
+}
+pub(super) struct StaticJoinJob {
+    pub(super) task: JoinHandle<
+        Result<Option<wow_navigation::CheckedGroundStaticJoin>, wow_navigation::NavigationError>,
+    >,
+    scope: StaticJoinScope,
+    request: wow_navigation::GroundStaticJoinRequest,
+    evidence: wow_navigation::GroundStaticJoinEvidence,
+    failure: wow_navigation::GroundRoutePreviewFailure,
+}
+
+impl PendingMovement {
+    pub(super) fn record_static_join_step(
+        &mut self,
+        controller: &wow_navigation::MovementController,
+        from: WorldPosition,
+        client_time: u32,
+        sent: ShortRecoveryDispatch,
+    ) {
+        let Some(progress) = self
+            .static_route_join
+            .progress
+            .as_mut()
+            .filter(|p| !p.forward_observed)
+        else {
+            return;
+        };
+        let Some(arc) = controller.route_arc_position(
+            from,
+            progress.scope.route_target,
+            progress.scope.route_revision,
+        ) else {
+            progress.sent = None;
+            return;
+        };
+        // A corrected origin is a new baseline only. It cannot count as
+        // actual forward travel; a genuinely observed sent step must follow.
+        progress
+            .arc_progress
+            .observe(arc, self.progress_provenance, false);
+        progress.sent = Some((sent, client_time));
+    }
+
+    pub(super) fn observe_static_join_progress(
+        &mut self,
+        state: &LaneState,
+        controller: &wow_navigation::MovementController,
+        position: WorldPosition,
+        client_time: Option<u32>,
+        revision: StateRevision,
+        corrected: bool,
+    ) {
+        let Some(progress) = self
+            .static_route_join
+            .progress
+            .as_mut()
+            .filter(|p| !p.forward_observed)
+        else {
+            return;
+        };
+        let Some((sent, baseline_time)) = progress.sent else {
+            return;
+        };
+        if !sent.authority_matches(
+            state.stamp(),
+            state.authoritative.session.character_guid.map(EntityId),
+        ) || sent.transport == Some(false)
+            || revision <= sent.stamp.state
+            || !client_time.is_some_and(|time| player_client_time_is_newer(time, baseline_time))
+            || state.authoritative.position.provenance != MovementProvenance::Server
+            || position.map != self.destination.map
+            || !self
+                .installed_route_evidence
+                .is_some_and(|e| e.revision == progress.scope.route_revision && e.matches(state))
+        {
+            return;
+        }
+        if corrected || position.point != sent.requested {
+            // A conflicting authoritative pose cannot later be promoted
+            // into forward proof for this old action. A new checked Sent
+            // step may establish its own conservative baseline.
+            progress.sent = None;
+            return;
+        }
+        let Some(arc) = controller.route_arc_position(
+            position,
+            progress.scope.route_target,
+            progress.scope.route_revision,
+        ) else {
+            return;
+        };
+        progress.forward_observed =
+            progress
+                .arc_progress
+                .observe(arc, MovementProvenance::Server, true);
+        progress.sent = None;
+    }
+}
+
+impl LaneEngine {
+    fn planned_quest_static_join_owner(
+        &self,
+        movement: &PendingMovement,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> Option<(wow_navigation::GroundPreviewContext, StaticJoinOwner)> {
+        let state = &self.state.authoritative;
+        let player = self.active_mover_position()?;
+        let SearchDetour::Planned(target) = movement.search_detour else {
+            return None;
+        };
+        let context = self.ordinary_ground_prefix_context(movement, locomotion)?;
+        if movement.purpose != MovementPurpose::SearchArea
+            || !matches!(self.state.mission.intent, MissionIntent::Quest)
+            || !self
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::QUEST | PermissionSet::MOVE)
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || !state.session.in_world
+            || state.transport.attached != Some(false)
+            || !matches!(
+                state.position.provenance,
+                MovementProvenance::Server | MovementProvenance::BotPrediction
+            )
+            || locomotion.blocks_ground_steps(self.active_movement_flags())
+            || self.lane_ground_airborne()
+            || movement.airborne_hold.is_some()
+            || movement.abbey_ingress.is_some()
+            || movement.resume.is_some()
+            || movement.resume_pending.is_some()
+            || !movement.destination_map_known
+            || player.map != movement.destination.map
+            || movement.runtime.destination != movement.destination
+            || movement.requested_goal.map != Some(movement.destination.map)
+            || movement.requested_goal.point != movement.destination.point
+            || movement.requested_goal.acceptable_range != QUEST_SEARCH_ARRIVAL_RANGE
+            || movement.acceptable_range != QUEST_SEARCH_ARRIVAL_RANGE
+            || !target.is_finite()
+            || target == movement.destination.point
+            || target.distance(movement.destination.point)
+                > QUEST_SEARCH_ARRIVAL_RANGE - DETOUR_RANGE
+            || !self
+                .current_work
+                .as_ref()
+                .is_some_and(|work| work.id == movement.work.id && work.key == movement.work.key)
+            || !state.quests.journal_authoritative
+        {
+            return None;
+        }
+        let key = quest_search_key(&movement.work.key)?;
+        let progress = state.quests.active.get(&key.0)?;
+        let definition = state.quests.definitions.get(&key.0)?;
+        if progress.complete || definition.quest != key.0 {
+            return None;
+        }
+        let (work_hint, objective) = match &movement.work.key {
+            QuestWorkKey::TravelToObjective {
+                objective,
+                destination,
+                ..
+            } => {
+                let target = definition.targets.iter().find(|t| t.slot == *objective)?;
+                let credit = *progress.objectives.get(*objective)?;
+                if target.entry == 0 || credit >= target.required {
+                    return None;
+                }
+                (
+                    Some(*destination),
+                    StaticQuestObjective::Target {
+                        kind: target.kind,
+                        entry: target.entry,
+                        required: target.required,
+                        item_drop: target.item_drop,
+                        credit,
+                    },
+                )
+            }
+            QuestWorkKey::CollectItem { item, .. } => {
+                if !self.quest_item_collection_allowed() {
+                    return None;
+                }
+                let required = definition
+                    .items
+                    .iter()
+                    .filter(|i| i.item == *item)
+                    .map(|i| i.required)
+                    .max()?;
+                let credit = state.inventory.carried_count(*item)?;
+                if credit >= required {
+                    return None;
+                }
+                (None, StaticQuestObjective::Item { required, credit })
+            }
+            _ => return None,
+        };
+        Some((
+            context,
+            StaticJoinOwner::PlannedQuest {
+                key,
+                work_hint,
+                objective,
+            },
+        ))
+    }
+
+    fn static_join_owner(
+        &self,
+        movement: &PendingMovement,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> Option<(wow_navigation::GroundPreviewContext, StaticJoinOwner)> {
+        if let Some(context) = self.corpse_ground_prefix_context(movement, locomotion) {
+            return Some((
+                context,
+                StaticJoinOwner::Corpse {
+                    death_generation: self.state.authoritative.life.recovery_generation,
+                    corpse: self.state.authoritative.life.corpse?,
+                },
+            ));
+        }
+        self.planned_quest_static_join_owner(movement, locomotion)
+    }
+
+    pub(super) fn static_join_context(
+        &self,
+        movement: &PendingMovement,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> Option<wow_navigation::GroundPreviewContext> {
+        self.static_join_owner(movement, locomotion)
+            .map(|(context, _)| context)
+    }
+
+    fn static_join_semantic_scope_current(
+        &self,
+        movement: &PendingMovement,
+        scope: StaticJoinScope,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> bool {
+        self.static_join_owner(movement, locomotion)
+            .is_some_and(|(context, owner)| {
+                owner == scope.owner
+                    && context.character == scope.context.character
+                    && ValidityStamp {
+                        state: context.stamp.state,
+                        ..scope.context.stamp
+                    } == context.stamp
+            })
+            && movement.runtime.id == scope.movement
+            && movement.work.id == scope.work
+            && movement.destination == scope.destination
+            && movement.runtime.destination == scope.destination
+            && movement.route_target() == scope.route_target
+            && movement.acceptable_range == scope.acceptable_range
+            && self
+                .current_work
+                .as_ref()
+                .is_some_and(|work| work.id == scope.work && work.key == movement.work.key)
+    }
+
+    fn static_join_scope_current(
+        &self,
+        movement: &PendingMovement,
+        scope: StaticJoinScope,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> bool {
+        self.static_join_semantic_scope_current(movement, scope, locomotion)
+            && movement
+                .installed_route_evidence
+                .is_some_and(|e| e.revision == scope.route_revision && e.matches(&self.state))
+            && self.movement_controller.as_ref().is_some_and(|controller| {
+                controller.installed_route_revision() == Some(scope.route_revision)
+            })
+    }
+
+    fn static_join_owner_risk_current(&self, scope: StaticJoinScope) -> bool {
+        match scope.owner {
+            StaticJoinOwner::Corpse { corpse, .. } => self.safe_reclaim_position(
+                EntityId(scope.context.character),
+                scope.destination,
+                corpse,
+            ),
+            StaticJoinOwner::PlannedQuest { .. } => true,
+        }
+    }
+
+    fn static_join_timeout_current(
+        &self,
+        movement: &PendingMovement,
+        scope: StaticJoinScope,
+        locomotion: wow_navigation::LocomotionMode,
+    ) -> bool {
+        if !self.static_join_scope_current(movement, scope, locomotion)
+            || !self.static_join_owner_risk_current(scope)
+        {
+            return false;
+        }
+        // A changed environmental risk is not a failed static search.
+        // Conservatively require the existing owned route to remain allowed.
+        self.active_mover_position().is_some_and(|player| {
+            movement.runtime.route.as_ref().is_some_and(|route| {
+                self.ground_route_risk(movement, locomotion)
+                    .allows_route(player, &route.points)
+            })
+        })
+    }
+
+    fn cancel_exact_static_join_job(&self, movement: &PendingMovement, scope: StaticJoinScope) {
+        if let Some(job) = self.route_job.as_ref()
+            && job.token.movement == movement.runtime.id
+            && job.token.epoch == movement.runtime.epoch
+            && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join) if join.scope == scope)
+        {
+            job.cancellation.cancel();
+        }
+    }
+
+    // A valid original center arrival takes precedence over the obsolete
+    // optional routed endpoint. The ordinary arrival path still services
+    // physical Stop and records the semantic visit, not quest credit.
+    fn hand_back_static_quest_arrival(
+        &self,
+        movement: &mut PendingMovement,
+        scope: StaticJoinScope,
+    ) {
+        self.cancel_exact_static_join_job(movement, scope);
+        movement.static_route_join = Default::default();
+        movement.last_step = None;
+    }
+
+    // A stale quest semantic owner is not an unsuccessful waypoint. Do not
+    // charge its retry, or clear a competing newly selected quest focus.
+    fn retire_stale_static_quest_route(&mut self, movement: &PendingMovement) {
+        if movement.runtime.epoch == self.state.movement_epoch
+            && let Some(position) = self.active_mover_position()
+            && let Some(controller) = self.movement_controller.as_ref()
+            && movement
+                .installed_route_evidence
+                .is_some_and(|e| controller.installed_route_revision() == Some(e.revision))
+        {
+            controller.invalidate_matching_route(position, movement.route_target());
+        }
+        if self.route_job.as_ref().is_some_and(|job| {
+            job.token.movement == movement.runtime.id && job.token.epoch == movement.runtime.epoch
+        }) {
+            self.cancel_route_job();
+        }
+        self.clear_quest_search_focus(movement.work.id);
+        self.local_vision.clear();
+    }
+
+    pub(super) async fn retire_stale_planned_static_join(&mut self) -> Option<bool> {
+        let movement = self.pending_movement.as_ref()?;
+        let scope = movement.static_route_join.pending.or_else(|| {
+            movement
+                .static_route_join
+                .progress
+                .as_ref()
+                .map(|p| p.scope)
+        })?;
+        if !scope.owner.is_quest() {
+            return None;
+        }
+        let locomotion = wow_navigation::LocomotionMode::from_server_flags(
+            self.state.authoritative.control.mover.is_some(),
+            self.active_movement_flags(),
+        );
+        if self.static_join_semantic_scope_current(movement, scope, locomotion)
+            && self
+                .active_mover_position()
+                .is_some_and(|player| quest_search_arrived(player.point, scope.destination.point))
+        {
+            // A genuine current center arrival is possible even when an
+            // authoritative correction invalidated the old route cursor.
+            let mut movement = self.pending_movement.take().expect("current quest arrival");
+            self.hand_back_static_quest_arrival(&mut movement, scope);
+            self.pending_movement = Some(movement);
+            return None;
+        }
+        if self.static_join_scope_current(movement, scope, locomotion) {
+            return None;
+        }
+        let movement = self.pending_movement.take().expect("stale quest route");
+        let mut running = true;
+        if self.pending_owned_stop.is_none()
+            && (movement.awaiting_progress || self.state.authoritative.position.moving)
+        {
+            self.stop_owned_movement(&movement, "static_quest_join_owner_changed")
+                .await;
+            running = self.last_dispatch != DispatchOutcome::TransportClosed;
+        }
+        self.retire_stale_static_quest_route(&movement);
+        self.waiting("static quest join owner changed".into());
+        Some(running)
+    }
+
+    pub(super) async fn begin_static_route_join(
+        &mut self,
+        mut movement: PendingMovement,
+        origin: WorldPosition,
+        context: wow_navigation::GroundPreviewContext,
+        failure: wow_navigation::GroundRoutePreviewFailure,
+        has_join_evidence: bool,
+    ) -> bool {
+        let scope = self
+            .static_join_owner(&movement, wow_navigation::LocomotionMode::Ground)
+            .zip(movement.installed_route_evidence)
+            .map(|((_, owner), route)| StaticJoinScope {
+                context,
+                movement: movement.runtime.id,
+                work: movement.work.id,
+                owner,
+                destination: movement.destination,
+                route_target: movement.route_target(),
+                acceptable_range: movement.acceptable_range,
+                route_revision: route.revision,
+                stop_deadline: Instant::now(),
+            });
+        let eligible = has_join_evidence
+            && scope.is_some_and(|scope| {
+                self.static_join_scope_current(
+                    &movement,
+                    scope,
+                    wow_navigation::LocomotionMode::Ground,
+                ) && movement
+                    .static_route_join
+                    .allows_another(origin, scope.route_revision)
+                    && self.static_join_owner_risk_current(scope)
+            });
+        self.stop_owned_movement(
+            &movement,
+            if eligible {
+                "static_route_join_stop"
+            } else {
+                "route_prefix_static_blocked"
+            },
+        )
+        .await;
+        let driver_alive = self.last_dispatch != DispatchOutcome::TransportClosed;
+        if eligible
+            && driver_alive
+            && let Some(stop) = self.pending_owned_stop.as_ref()
+        {
+            let mut scope = scope.expect("eligible current scope");
+            scope.stop_deadline = stop.deadline;
+            movement.static_route_join.pending = Some(scope);
+            movement.static_route_join.stop_confirmed = false;
+            self.pending_movement = Some(movement);
+            return true;
+        }
+        if movement.purpose == MovementPurpose::CorpseRun {
+            if let Some(witness) = self.movement_controller.as_ref().and_then(|controller| {
+                controller.remember_ground_obstruction(context, origin, &failure)
+            }) {
+                self.record_failed_corpse_approach(context, origin, movement.destination, witness);
+            }
+            self.release_failed_route(&movement);
+        } else if driver_alive
+            && scope.is_some_and(|scope| {
+                self.static_join_scope_current(
+                    &movement,
+                    scope,
+                    wow_navigation::LocomotionMode::Ground,
+                )
+            })
+        {
+            self.release_failed_route(&movement);
+        } else {
+            self.retire_stale_static_quest_route(&movement);
+        }
+        driver_alive
+    }
+
+    pub(super) fn expire_static_join_stop(&mut self) {
+        if self.pending_owned_stop.is_some()
+            && let Some(active) = self.pending_movement.as_ref()
+            && let Some(scope) = active.static_route_join.pending
+            && (Instant::now() >= scope.stop_deadline
+                || (scope.owner.is_quest()
+                    && active.started_at.elapsed() >= active.operation_budget))
+        {
+            let locomotion = wow_navigation::LocomotionMode::from_server_flags(
+                self.state.authoritative.control.mover.is_some(),
+                self.active_movement_flags(),
+            );
+            let current_timeout = scope.owner.is_quest()
+                && self.static_join_timeout_current(active, scope, locomotion);
+            let movement = self.pending_movement.take().expect("expired static join");
+            // Semantic attempt ends; the independent physical stop is not
+            // cleared or treated as stationary at its deadline.
+            self.fail_static_route_join(
+                &movement,
+                "static route join stop unconfirmed",
+                current_timeout,
+            );
+        }
+    }
+
+    pub(super) async fn finish_step_free_static_quest_join(
+        &mut self,
+        movement: &PendingMovement,
+    ) -> Option<bool> {
+        let scope = movement.static_route_join.progress.as_ref()?.scope;
+        if !scope.owner.is_quest() {
+            return None;
+        }
+        let locomotion = wow_navigation::LocomotionMode::from_server_flags(
+            self.state.authoritative.control.mover.is_some(),
+            self.active_movement_flags(),
+        );
+        let terminal = self.static_join_timeout_current(movement, scope, locomotion);
+        let mut running = true;
+        if self.pending_owned_stop.is_none()
+            && (movement.awaiting_progress || self.state.authoritative.position.moving)
+        {
+            self.stop_owned_movement(movement, "static_quest_join_step_free")
+                .await;
+            running = self.last_dispatch != DispatchOutcome::TransportClosed;
+        }
+        self.fail_static_route_join(movement, "static_quest_join_step_free", terminal);
+        Some(running)
+    }
+
+    pub(super) fn retire_static_join_for_transfer(&mut self) {
+        if self.pending_movement.as_ref().is_some_and(|movement| {
+            movement.static_route_join.pending.is_some()
+                || movement.static_route_join.progress.is_some()
+        }) && let Some(movement) = self.pending_movement.take()
+        {
+            self.fail_static_route_join(&movement, "static_route_join_transfer", false);
+        }
+    }
+
+    fn fail_static_route_join(&mut self, movement: &PendingMovement, reason: &str, terminal: bool) {
+        self.diagnostic(DiagnosticStream::Navigation,"static_route_join_failed",json!({"movement_id":movement.runtime.id.0,"reason":reason,"destination":movement.destination,"route_target":movement.route_target(),"purpose":format!("{:?}",movement.purpose)}));
+        if movement.purpose == MovementPurpose::CorpseRun || terminal {
+            self.release_failed_route(movement);
+        } else {
+            self.retire_stale_static_quest_route(movement);
+        }
+        self.waiting(reason.into());
+    }
+
+    pub(super) async fn service_static_route_join(
+        &mut self,
+        mut movement: PendingMovement,
+        player: WorldPosition,
+        locomotion: wow_navigation::LocomotionMode,
+        ground_risk: &ground_effect_route::GroundRouteRisk,
+        use_3d_arrival: bool,
+    ) -> bool {
+        let scope = movement
+            .static_route_join
+            .pending
+            .expect("pending static join");
+        let Some(controller) = self.movement_controller.clone() else {
+            self.fail_static_route_join(&movement, "static_route_join_no_controller", false);
+            return true;
+        };
+        if !self.static_join_scope_current(&movement, scope, locomotion)
+            || !self.static_join_owner_risk_current(scope)
+        {
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_scope_or_risk_changed",
+                false,
+            );
+            return true;
+        }
+        let matching_worker = self.route_job.as_ref().is_some_and(|job| {
+            job.token.movement == movement.runtime.id
+                && job.token.epoch == movement.runtime.epoch
+                && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join) if join.scope == scope)
+        });
+        if movement.started_at.elapsed() >= movement.operation_budget
+            || (scope.owner.is_quest() && !matching_worker && Instant::now() >= scope.stop_deadline)
+        {
+            let terminal = scope.owner.is_quest()
+                && self.static_join_timeout_current(&movement, scope, locomotion);
+            self.cancel_exact_static_join_job(&movement, scope);
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_semantic_deadline_elapsed",
+                terminal,
+            );
+            return true;
+        }
+        if self.pending_owned_stop.is_some()
+            || !movement.static_route_join.stop_confirmed
+            || self.state.authoritative.position.moving
+            || wow_state::position::has_movement_flags(self.state.authoritative.position.flags)
+        {
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_scope_or_risk_changed",
+                false,
+            );
+            return true;
+        }
+
+        if scope.owner.is_quest() && quest_search_arrived(player.point, scope.destination.point) {
+            // The semantic quest envelope may be reached before the selected
+            // detour endpoint. Let ordinary arrival handle focus/history.
+            self.hand_back_static_quest_arrival(&mut movement, scope);
+            self.pending_movement = Some(movement);
+            return true;
+        }
+
+        let maximum_step = movement_step_distance(
+            self.state
+                .authoritative
+                .position
+                .run_speed_yards_per_second
+                .filter(|speed| speed.is_finite() && (0.1..=100.).contains(speed))
+                .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND),
+            None,
+            Instant::now(),
+            locomotion,
+        );
+        let current_request = wow_navigation::GroundStaticJoinRequest {
+            context: wow_navigation::GroundPreviewContext {
+                stamp: self.state.stamp(),
+                character: scope.context.character,
+            },
+            current: player,
+            destination: scope.route_target,
+            maximum_step,
+            acceptable_range: if scope.owner.is_quest() {
+                DETOUR_RANGE
+            } else {
+                movement.acceptable_range
+            },
+            use_3d_arrival,
+        };
+
+        let current_worker_timeout = scope.owner.is_quest()
+            && self.route_job.as_ref().is_some_and(|job| {
+                job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE
+                    && job.token.movement == movement.runtime.id
+                    && job.token.epoch == movement.runtime.epoch
+                    && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join)
+                        if join.scope == scope
+                        && wow_navigation::GroundStaticJoinRequest {
+                            context: current_request.context, ..join.request
+                        } == current_request
+                        && controller.static_join_evidence_is_current(current_request, &join.evidence))
+            })
+            && self.static_join_timeout_current(&movement, scope, locomotion);
+        if current_worker_timeout {
+            self.cancel_exact_static_join_job(&movement, scope);
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_worker_deadline_elapsed",
+                true,
+            );
+            return true;
+        }
+        if let Some(job) = self.route_job.as_mut() {
+            let current = job.token.movement == movement.runtime.id
+                && job.token.epoch == movement.runtime.epoch
+                && matches!(&job.task,RoutePlanTask::StaticRouteJoin(join)
+                if join.scope==scope
+                && wow_navigation::GroundStaticJoinRequest {
+                    context: current_request.context,
+                    ..join.request
+                } == current_request);
+            if !current || job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE {
+                job.cancellation.cancel();
+            }
+            if !job.task.is_finished() {
+                self.pending_movement = Some(movement);
+                return true;
+            }
+            let job = self.route_job.take().unwrap();
+            match job.task {
+                RoutePlanTask::StaticRouteJoin(join) => {
+                    let StaticJoinJob {
+                        task,
+                        request,
+                        evidence,
+                        failure,
+                        ..
+                    } = *join;
+                    let result = task.await;
+                    let exact = current
+                        && !job.cancellation.is_cancelled()
+                        && player == request.current
+                        && self.static_join_scope_current(&movement, scope, locomotion)
+                        && controller.static_join_evidence_is_current(current_request, &evidence);
+                    if !exact {
+                        self.fail_static_route_join(
+                            &movement,
+                            "static_route_join_result_stale",
+                            false,
+                        );
+                        return true;
+                    }
+                    match result {
+                        Ok(Ok(Some(candidate))) => {
+                            if !self.static_join_owner_risk_current(scope)
+                                || candidate
+                                    .plan()
+                                    .measurements(player)
+                                    .is_none_or(|m| m.requested_route_target != scope.route_target)
+                                || validate_route_candidate(
+                                    candidate.plan(),
+                                    player,
+                                    ground_risk,
+                                    movement.purpose,
+                                    None,
+                                )
+                                .is_err()
+                                || candidate
+                                    .checked_segments()
+                                    .iter()
+                                    .any(|(from, next)| !ground_risk.allows_step(*from, *next))
+                            {
+                                self.fail_static_route_join(
+                                    &movement,
+                                    "static_route_join_latest_risk_rejected",
+                                    false,
+                                );
+                                return true;
+                            }
+                            let points = candidate.plan().points().to_vec();
+                            let cost = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+                            let checked_steps = candidate.checked_steps();
+                            let via = candidate.via();
+                            if !movement.runtime.replace_route(
+                                wow_navigation::Route { points, cost },
+                                self.state.movement_epoch,
+                            ) {
+                                self.fail_static_route_join(
+                                    &movement,
+                                    "static_route_join_install_rejected",
+                                    false,
+                                );
+                                return true;
+                            }
+                            controller.install_route(candidate.into_plan(), player.point);
+                            let revision = controller
+                                .installed_route_revision()
+                                .expect("installed checked joined route");
+                            movement.installed_route_evidence = Some(InstalledRouteEvidence {
+                                revision,
+                                stamp: self.state.stamp(),
+                                character: Some(scope.context.character),
+                                mover: None,
+                            });
+                            movement.arc_progress = Default::default();
+                            if let Some(arc) =
+                                controller.route_arc_position(player, scope.route_target, revision)
+                            {
+                                movement.arc_progress.observe(
+                                    arc,
+                                    self.state.authoritative.position.provenance,
+                                    false,
+                                );
+                            }
+                            movement.static_route_join.progress = Some(StaticJoinProgress {
+                                scope: StaticJoinScope {
+                                    route_revision: revision,
+                                    ..scope
+                                },
+                                arc_progress: movement.arc_progress.clone(),
+                                forward_observed: false,
+                                sent: None,
+                            });
+                            movement.static_route_join.pending = None;
+                            movement.static_route_join.stop_confirmed = false;
+                            movement.last_step = None;
+                            movement.awaiting_progress = false;
+                            movement.last_progress_at = Instant::now();
+                            self.local_vision.clear();
+                            self.diagnostic(DiagnosticStream::Navigation,"static_route_join_installed",json!({"movement_id":movement.runtime.id.0,"revision":revision,"via":via,"checked_steps":checked_steps,"destination":movement.destination,"route_target":scope.route_target,"purpose":format!("{:?}",movement.purpose)}));
+                            self.pending_movement = Some(movement);
+                            return true;
+                        }
+                        Ok(Ok(None)) => {
+                            if !scope.owner.is_quest()
+                                && let Some(witness) = controller.remember_ground_obstruction(
+                                    current_request.context,
+                                    player,
+                                    &failure,
+                                )
+                            {
+                                self.record_failed_corpse_approach(
+                                    current_request.context,
+                                    player,
+                                    scope.destination,
+                                    witness,
+                                );
+                            }
+                            self.fail_static_route_join(
+                                &movement,
+                                "static_route_join_candidates_exhausted",
+                                true,
+                            );
+                            return true;
+                        }
+                        _ => {
+                            self.fail_static_route_join(
+                                &movement,
+                                "static_route_join_planning_interrupted",
+                                false,
+                            );
+                            return true;
+                        }
+                    }
+                }
+                RoutePlanTask::Ordinary(task) => {
+                    let _ = task.await;
+                }
+            }
+        }
+
+        // The old cursor was kept solely for a fresh current post-stop check.
+        // A changed pose never inherits the pre-stop anchor.
+        if Instant::now() >= scope.stop_deadline {
+            let terminal = scope.owner.is_quest()
+                && self.static_join_timeout_current(&movement, scope, locomotion);
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_stop_deadline_elapsed",
+                terminal,
+            );
+            return true;
+        }
+        let request = current_request;
+        let (preview, evidence) = controller.preview_current_ground_prefix_for_static_join(request);
+        let failure = match preview {
+            Err(failure) if failure.static_obstruction => failure,
+            Ok(measurement)
+                if matches!(
+                    measurement.completion,
+                    wow_navigation::GroundPreviewCompletion::Horizon
+                        | wow_navigation::GroundPreviewCompletion::Arrival
+                ) =>
+            {
+                movement.static_route_join.pending = None;
+                movement.static_route_join.stop_confirmed = false;
+                movement.awaiting_progress = false;
+                movement.last_step = None;
+                self.pending_movement = Some(movement);
+                return true;
+            }
+            _ => {
+                self.fail_static_route_join(
+                    &movement,
+                    "static_route_join_no_current_static_witness",
+                    false,
+                );
+                return true;
+            }
+        };
+        let Some(evidence) = evidence else {
+            self.fail_static_route_join(&movement, "static_route_join_no_positive_anchor", false);
+            return true;
+        };
+        if !movement
+            .static_route_join
+            .allows_another(player, scope.route_revision)
+        {
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_repeat_without_observed_progress",
+                true,
+            );
+            return true;
+        }
+        if Instant::now() >= scope.stop_deadline {
+            let terminal = scope.owner.is_quest()
+                && self.static_join_timeout_current(&movement, scope, locomotion);
+            self.fail_static_route_join(
+                &movement,
+                "static_route_join_stop_deadline_elapsed",
+                terminal,
+            );
+            return true;
+        }
+        let Ok(permit) = controller.try_acquire_route_planning_slot() else {
+            self.pending_movement = Some(movement);
+            return true;
+        };
+        movement.static_route_join.origins.push(player);
+        let cancellation = crate::runtime::CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let worker_controller = controller.clone();
+        let worker_evidence = evidence.clone();
+        let risk = ground_risk.clone();
+        let purpose = movement.purpose;
+        let started_at = Instant::now();
+        let operation_remaining = movement
+            .operation_budget
+            .saturating_sub(movement.started_at.elapsed());
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            worker_controller.plan_static_obstruction_join(
+                request,
+                &worker_evidence,
+                &|| {
+                    worker_token.is_cancelled()
+                        || started_at.elapsed() >= ROUTE_PLAN_DEADLINE.min(operation_remaining)
+                },
+                |plan, step| match step {
+                    Some((from, next)) => risk.allows_step(from, next),
+                    None => validate_route_candidate(plan, request.current, &risk, purpose, None)
+                        .is_ok(),
+                },
+            )
+        });
+        self.route_job = Some(RoutePlanJob {
+            token: crate::movement::ReplanToken {
+                movement: scope.movement,
+                epoch: movement.runtime.epoch,
+            },
+            stamped: crate::runtime::Stamped {
+                stamp: self.state.stamp(),
+                value: player,
+            },
+            cancellation,
+            started_at,
+            deadline_exceeded: false,
+            task: RoutePlanTask::StaticRouteJoin(Box::new(StaticJoinJob {
+                task,
+                scope,
+                request,
+                evidence,
+                failure,
+            })),
+        });
+        self.pending_movement = Some(movement);
+        true
+    }
+}
 
 #[derive(Default)]
 struct EscapeFailures(Vec<(WorldPosition, Instant)>);
@@ -246,7 +1292,7 @@ impl EnvironmentalEscape {
 pub(super) struct Safety {
     pub(super) encounter: Encounter,
     pub(super) corpse_target: Option<WorldPosition>,
-    corpse_approach_failure: Option<(
+    corpse_approach_failures: Vec<(
         CorpseApproachFailure,
         wow_navigation::GroundObstructionWitness,
     )>,
@@ -277,7 +1323,6 @@ struct CorpseApproachFailure {
     corpse: WorldPosition,
     origin: WorldPosition,
     destination: WorldPosition,
-    expires: Instant,
 }
 
 impl CorpseApproachFailure {
@@ -287,7 +1332,6 @@ impl CorpseApproachFailure {
         generation: u64,
         corpse: WorldPosition,
         origin: WorldPosition,
-        now: Instant,
     ) -> bool {
         self.context.character == context.character
             && ValidityStamp {
@@ -297,7 +1341,6 @@ impl CorpseApproachFailure {
             && self.generation == generation
             && self.corpse == corpse
             && self.origin == origin
-            && now < self.expires
     }
 }
 
@@ -333,14 +1376,6 @@ impl Retry {
 
     fn record_sent(&mut self) {
         self.attempts += 1;
-    }
-
-    fn due(&mut self, now: Instant, seconds: &[u64]) -> bool {
-        if !self.reserve_due(now, seconds) {
-            return false;
-        }
-        self.record_sent();
-        true
     }
 }
 
@@ -495,7 +1530,7 @@ impl Safety {
     }
     pub(super) fn reset_route(&mut self) {
         self.corpse_target = None;
-        self.corpse_approach_failure = None;
+        self.corpse_approach_failures.clear();
         self.route = Retry::default();
         self.reclaim_stage = 0;
         self.reclaim_after = None;
@@ -847,6 +1882,8 @@ impl LaneEngine {
             return false;
         };
         let destination = self.local_world_position(point);
+        let previous_movement = self.pending_movement.as_ref().map(|m| m.runtime.id);
+        let previous_work = self.current_work.clone();
         let work = self.set_work(QuestWorkKey::TravelToObjective {
             quest: 0,
             objective: 0,
@@ -860,10 +1897,16 @@ impl LaneEngine {
             work,
             purpose,
         );
-        if let Some(m) = self.pending_movement.as_mut() {
+        if let Some(m) = self.pending_movement.as_mut()
+            && Some(m.runtime.id) != previous_movement
+            && m.purpose == purpose
+            && m.runtime.epoch == self.state.movement_epoch
+            && m.resume_origin == PlanOrigin::Recovery
+        {
             m.alternate_destinations = others.to_vec();
             true
         } else {
+            self.current_work = previous_work;
             false
         }
     }
@@ -907,25 +1950,24 @@ impl LaneEngine {
             return;
         };
         let generation = self.state.authoritative.life.recovery_generation;
-        let now = Instant::now();
-        if self
-            .safety
-            .corpse_approach_failure
-            .is_some_and(|(failed, _)| {
-                failed.matches(context, generation, corpse, origin, now)
-                    && failed.destination == destination
-            })
-        {
+        let failures = &mut self.safety.corpse_approach_failures;
+        failures.retain(|(failed, _)| failed.matches(context, generation, corpse, origin));
+        if failures.iter().any(|(failed, _)| {
+            failed.destination.map == destination.map
+                && failed.destination.point == destination.point
+        }) {
             return;
         }
-        self.safety.corpse_approach_failure = Some((
+        if failures.len() >= MAX_CORPSE_APPROACH_FAILURES {
+            return;
+        }
+        failures.push((
             CorpseApproachFailure {
                 context,
                 generation,
                 corpse,
                 origin,
                 destination,
-                expires: now + Duration::from_secs(30),
             },
             witness,
         ));
@@ -937,14 +1979,14 @@ impl LaneEngine {
         from: WorldPosition,
         corpse: WorldPosition,
     ) {
-        if !self
-            .safety
-            .route
-            .due(Instant::now(), &[15, 30, 60, 120, 300])
+        if self.pending_movement.is_some()
+            || !self
+                .safety
+                .route
+                .reserve_due(Instant::now(), &[15, 30, 60, 120, 300])
         {
             return;
         }
-        self.safety.corpse_target = Some(corpse);
         let Some(controller) = self.movement_controller.as_ref() else {
             return;
         };
@@ -952,19 +1994,17 @@ impl LaneEngine {
             stamp: self.state.stamp(),
             character: player.0,
         };
-        let failed = self
-            .safety
-            .corpse_approach_failure
-            .filter(|(failed, witness)| {
-                failed.matches(
-                    context,
-                    self.state.authoritative.life.recovery_generation,
-                    corpse,
-                    from,
-                    Instant::now(),
-                ) && controller.revalidate_ground_obstruction(*witness, context, from)
+        let generation = self.state.authoritative.life.recovery_generation;
+        let started = Instant::now();
+        self.safety
+            .corpse_approach_failures
+            .retain(|(failed, witness)| {
+                failed.matches(context, generation, corpse, from)
+                    && started.elapsed() < ROUTE_PLAN_DEADLINE
+                    && controller.revalidate_ground_obstruction(*witness, context, from)
+                    && started.elapsed() < ROUTE_PLAN_DEADLINE
             });
-        self.safety.corpse_approach_failure = failed;
+        let failed = &self.safety.corpse_approach_failures;
         let mut points: Vec<_> = ring(corpse.point, self.safety.reclaim_radius() - 4.)
             .chain(std::iter::once(corpse.point))
             .filter_map(|point| {
@@ -974,14 +2014,17 @@ impl LaneEngine {
             })
             .filter(|&p| self.safe_reclaim_position(player, p, corpse))
             .filter(|p| {
-                !failed.is_some_and(|(failed, _)| {
+                !failed.iter().any(|(failed, _)| {
                     failed.destination.map == p.map && failed.destination.point == p.point
                 })
             })
             .map(|p| p.point)
             .collect();
         points.sort_by(|a, b| from.point.distance(*a).total_cmp(&from.point.distance(*b)));
-        self.safety_route(MovementPurpose::CorpseRun, points, 3.);
+        if self.safety_route(MovementPurpose::CorpseRun, points, 3.) {
+            self.safety.corpse_target = Some(corpse);
+            self.safety.route.record_sent();
+        }
         self.diagnostic(
             DiagnosticStream::Transition,
             "death_route",
@@ -2082,8 +3125,194 @@ mod tests {
     }
 
     #[test]
-    fn corpse_approach_failure_is_exact_scoped_finite_and_does_not_cover_other_targets() {
-        let now = Instant::now();
+    fn corpse_route_unadmitted_attempts_keep_budget_and_pacing() {
+        let (mut engine, origin, corpse) = super::super::tests::graveyard_corpse_fixture();
+        let player = EntityId(3177);
+        for _ in 0..7 {
+            engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
+            engine.route_to_corpse(player, origin, corpse);
+            assert!(
+                engine.pending_movement.is_none(),
+                "no movement controller, no admission"
+            );
+            assert_eq!(
+                engine.safety.route.attempts, 0,
+                "pre-admission failure cannot consume route budget"
+            );
+            let deadline = engine.safety.route.next.expect("bounded retry pacing");
+            assert!(deadline > Instant::now());
+            engine.route_to_corpse(player, origin, corpse);
+            assert_eq!(
+                engine.safety.route.next,
+                Some(deadline),
+                "unchanged wake cannot renew pacing"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
+    fn corpse_route_keeps_distinct_current_failed_approach_witnesses_and_admitted_budget() {
+        use wow_navigation::{MovementController, TerrainSampler};
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let (mut engine, origin, corpse) = super::super::tests::graveyard_corpse_fixture();
+        let player = EntityId(3177);
+        engine.movement_controller = Some(controller.clone());
+        let context = wow_navigation::GroundPreviewContext {
+            stamp: engine.state.stamp(),
+            character: player.0,
+        };
+        let blocked = [
+            Vec3::new(-6449.0825, 493.631_68, 386.312_56),
+            Vec3::new(-6454.8525, 484.697_85, 386.0622),
+        ];
+        let started = Instant::now();
+        let cancelled = || started.elapsed() >= ROUTE_PLAN_DEADLINE;
+        for point in blocked {
+            let plan = controller
+                .plan_route_cancellable_with_straightness(origin, point, 0.7, &cancelled)
+                .unwrap();
+            let failure = controller
+                .preview_ground_route_prefix(&plan, origin, 1.05, 3., false, &cancelled)
+                .expect_err("actual captured candidate static blocked");
+            assert!(failure.static_obstruction);
+            let witness = controller
+                .remember_ground_obstruction(context, origin, &failure)
+                .expect("positive static witness");
+            engine.record_failed_corpse_approach(
+                context,
+                origin,
+                WorldPosition { point, ..origin },
+                witness,
+            );
+            let length = engine.safety.corpse_approach_failures.len();
+            engine.record_failed_corpse_approach(
+                context,
+                origin,
+                WorldPosition { point, ..origin },
+                witness,
+            );
+            assert_eq!(engine.safety.corpse_approach_failures.len(), length);
+        }
+        // A physical stop obligation without a queued command can settle only
+        // on newer authoritative stationary evidence, never on a route retry.
+        let handoff = MovementHandoff::capture(&engine.state, false);
+        engine.arm_owned_stop(handoff, PlanOrigin::Recovery);
+        assert!(engine.pending_owned_stop.is_some());
+        engine.route_to_corpse(player, origin, corpse);
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.safety.route.attempts, 0);
+        assert!(engine.pending_owned_stop.is_some());
+        engine.state.authoritative.position.client_time += 1;
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_none());
+        engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
+        engine.route_to_corpse(player, origin, corpse);
+        let admitted = engine
+            .pending_movement
+            .as_ref()
+            .expect("other existing approach remains eligible");
+        let candidates = std::iter::once(admitted.destination.point)
+            .chain(admitted.alternate_destinations.iter().copied())
+            .collect::<Vec<_>>();
+        for failed in blocked {
+            assert!(
+                !candidates
+                    .iter()
+                    .any(|candidate| candidate.distance(failed) <= 0.05),
+                "current exact distinct failed approach must remain deferred: {failed:?}"
+            );
+        }
+        assert!(candidates.iter().any(|candidate| {
+            candidate.distance(Vec3::new(-6448.7827, 515.212, 386.416_87)) <= 0.05
+        }));
+        assert_eq!(engine.safety.route.attempts, 1);
+        let original_id = admitted.runtime.id;
+        engine.route_to_corpse(player, origin, corpse);
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().runtime.id,
+            original_id
+        );
+        assert_eq!(engine.safety.route.attempts, 1);
+        for expected in 2..=5 {
+            // Force the next existing retry due without sleeping; the nav
+            // fixture separately ages the actual opaque witness past 30s.
+            // Retire test work without pretending physical movement or reclaim.
+            engine.pending_movement = None;
+            engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
+            engine.route_to_corpse(player, origin, corpse);
+            let next = engine
+                .pending_movement
+                .as_ref()
+                .expect("other approach after later retry");
+            let candidates = std::iter::once(next.destination.point)
+                .chain(next.alternate_destinations.iter().copied())
+                .collect::<Vec<_>>();
+            for failed in blocked {
+                assert!(
+                    !candidates
+                        .iter()
+                        .any(|candidate| candidate.distance(failed) <= 0.05),
+                    "later due retry must freshly revalidate retained exact obstruction: {failed:?}"
+                );
+            }
+            assert_eq!(engine.safety.route.attempts, expected);
+        }
+        engine.pending_movement = None;
+        engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
+        engine.route_to_corpse(player, origin, corpse);
+        assert!(engine.pending_movement.is_none());
+        assert_eq!(engine.safety.route.attempts, 5);
+
+        // Capacity management only: reuse one real opaque segment to exercise
+        // distinct metadata keys. These synthetic points are NOT route candidates
+        // and this assertion makes no claim about their physical reachability.
+        let (failed, witness) = engine.safety.corpse_approach_failures[0];
+        engine.safety.corpse_approach_failures.clear();
+        for index in 0..=MAX_CORPSE_APPROACH_FAILURES {
+            engine.record_failed_corpse_approach(
+                context,
+                origin,
+                WorldPosition {
+                    point: Vec3::new(index as f32, 0., 0.),
+                    ..failed.destination
+                },
+                witness,
+            );
+        }
+        assert_eq!(
+            engine.safety.corpse_approach_failures.len(),
+            MAX_CORPSE_APPROACH_FAILURES
+        );
+        let changed_origin = WorldPosition {
+            point: Vec3::new(origin.point.x + 1., origin.point.y, origin.point.z),
+            ..origin
+        };
+        engine.record_failed_corpse_approach(context, changed_origin, failed.destination, witness);
+        assert_eq!(engine.safety.corpse_approach_failures.len(), 1);
+        let foreign = wow_navigation::GroundPreviewContext {
+            character: context.character + 1,
+            ..context
+        };
+        engine.record_failed_corpse_approach(foreign, origin, failed.destination, witness);
+        assert_eq!(engine.safety.corpse_approach_failures.len(), 1);
+        assert_eq!(
+            engine.safety.corpse_approach_failures[0]
+                .0
+                .context
+                .character,
+            foreign.character
+        );
+    }
+
+    #[test]
+    fn corpse_approach_failure_is_exact_scoped_and_does_not_cover_other_targets() {
         let context = wow_navigation::GroundPreviewContext {
             stamp: ValidityStamp::default(),
             character: 3177,
@@ -2107,13 +3336,12 @@ mod tests {
             corpse,
             origin,
             destination,
-            expires: now + Duration::from_secs(30),
         };
         let mut refreshed = context;
         refreshed.stamp.state = refreshed.stamp.state.next();
-        assert!(failed.matches(refreshed, 7, corpse, origin, now));
-        assert!(!failed.matches(context, 8, corpse, origin, now));
-        assert!(!failed.matches(context, 7, WorldPosition { map: 1, ..corpse }, origin, now));
+        assert!(failed.matches(refreshed, 7, corpse, origin));
+        assert!(!failed.matches(context, 8, corpse, origin));
+        assert!(!failed.matches(context, 7, WorldPosition { map: 1, ..corpse }, origin));
         assert!(!failed.matches(
             context,
             7,
@@ -2122,11 +3350,9 @@ mod tests {
                 point: Vec3::new(2., 2., 3.),
                 ..origin
             },
-            now
         ));
-        assert!(!failed.matches(context, 7, corpse, origin, now + Duration::from_secs(30)));
         refreshed.stamp.ownership = refreshed.stamp.ownership.next();
-        assert!(!failed.matches(refreshed, 7, corpse, origin, now));
+        assert!(!failed.matches(refreshed, 7, corpse, origin));
         assert!(!failed.matches(
             wow_navigation::GroundPreviewContext {
                 character: 3178,
@@ -2135,7 +3361,6 @@ mod tests {
             7,
             corpse,
             origin,
-            now
         ));
         assert_eq!(failed.destination, destination);
         assert_ne!(failed.destination, corpse);
