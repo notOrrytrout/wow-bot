@@ -395,6 +395,37 @@ impl ObjectObservationRuntime {
         self.player_guid = Some(player_guid);
     }
 
+    /// Apply independent server death evidence to the same canonical unit
+    /// object that receives subsequent partial VALUES updates. Without this,
+    /// projecting a non-health update replays pre-credit cached alive health.
+    /// The next ordinary projection emits the change; explicit later health,
+    /// CREATE, removal and world reset retain their existing meanings.
+    pub async fn apply_server_observation(&mut self, observation: &ProtocolObservation) {
+        let ProtocolObservation::CreatureKilled { victim, .. } = observation else {
+            return;
+        };
+        if !self.world_initialized || victim.0 == 0 {
+            return;
+        }
+        {
+            let mut guard = self.context.write().await;
+            let Some(object) =
+                tentacli::plugins::wow::wotlk::realm::object::objects_mut(&mut guard)
+                    .and_then(|objects| objects.get_mut(&PackedGuid(victim.0)))
+            else {
+                return;
+            };
+            if object.guid().0 != victim.0 || object.object_type_id() != ObjectTypeId::Unit {
+                return;
+            }
+            object
+                .unit_fields
+                .insert(UnitField::Health, FieldValue::Integer(0));
+        }
+        // Ordinary projection freezes an existing matching victim model on death.
+        // A newer raw pose or reused live object still invalidates that model.
+    }
+
     pub async fn observe(&mut self, opcode: u16, body: &[u8]) -> Result<Vec<ProtocolObservation>> {
         let measure = self.performance.is_some();
         let mut refreshed = 0u64;
@@ -1785,6 +1816,59 @@ mod tests {
             observations.first(),
             Some(ProtocolObservation::PetControl { pet: None, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn server_kill_cache_sync_only_changes_existing_current_exact_unit() {
+        use tentacli::plugins::wow::wotlk::realm::object::objects_mut;
+        let mut adapter = ObjectObservationRuntime::new().unwrap();
+        adapter
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        {
+            let mut context = adapter.context.write().await;
+            let map = objects_mut(&mut context).unwrap();
+            for (guid, kind) in [
+                (42, ObjectTypeId::Unit),
+                (43, ObjectTypeId::Player),
+                (44, ObjectTypeId::GameObject),
+                (45, ObjectTypeId::Unit),
+            ] {
+                let mut object = inventory_object(guid, kind);
+                object
+                    .unit_fields
+                    .insert(UnitField::Health, FieldValue::Integer(7));
+                object
+                    .unit_fields
+                    .insert(UnitField::MaxHealth, FieldValue::Integer(100));
+                map.insert(object.guid, object);
+            }
+        }
+        for victim in [EntityId(42), EntityId(43), EntityId(44), EntityId(46)] {
+            adapter
+                .apply_server_observation(&ProtocolObservation::CreatureKilled {
+                    killer: EntityId(1),
+                    victim,
+                })
+                .await;
+        }
+        let context = adapter.context.read().await;
+        let map = objects(&context).unwrap();
+        for (guid, expected) in [(42, 0), (43, 7), (44, 7), (45, 7)] {
+            let object = &map[&PackedGuid(guid)];
+            assert_eq!(
+                object.unit_fields.get(&UnitField::Health),
+                Some(&FieldValue::Integer(expected))
+            );
+            assert_eq!(
+                object.unit_fields.get(&UnitField::MaxHealth),
+                Some(&FieldValue::Integer(100))
+            );
+        }
+        assert!(
+            !map.contains_key(&PackedGuid(46)),
+            "no absent object synthesized"
+        );
     }
 
     #[tokio::test]

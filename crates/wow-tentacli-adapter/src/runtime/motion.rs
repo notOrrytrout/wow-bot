@@ -386,6 +386,137 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn corpse_location_credited_death_freezes_existing_victim_model_until_fresh_pose() {
+        use std::collections::BTreeMap;
+        use tentacli::plugins::wow::wotlk::realm::object::{
+            Object, ObjectMap, ObjectTypeId,
+            types::{
+                movement::{
+                    Movement, MovementExtraFlags, MovementFlags, MovementInfo, OrientedPoint3D,
+                    Point3D,
+                },
+                packed_guid::PackedGuid,
+                update_data::ObjectTypeMask,
+                update_fields::{FieldValue, UnitField},
+            },
+        };
+        let mut runtime = super::super::ObjectObservationRuntime::new().unwrap();
+        runtime
+            .set_world(WorldPosition::default(), Some(EntityId(1)))
+            .unwrap();
+        let guid = PackedGuid(42);
+        let entity = EntityId(42);
+        let unit = Object {
+            guid,
+            object_type_id: ObjectTypeId::Unit,
+            object_type_mask: ObjectTypeMask::OBJECT | ObjectTypeMask::UNIT,
+            movement: None,
+            object_fields: BTreeMap::new(),
+            unit_fields: [
+                (UnitField::Health, FieldValue::Integer(1)),
+                (UnitField::MaxHealth, FieldValue::Integer(100)),
+            ]
+            .into_iter()
+            .collect(),
+            player_fields: BTreeMap::new(),
+            item_fields: BTreeMap::new(),
+            container_fields: BTreeMap::new(),
+            game_object_fields: BTreeMap::new(),
+            dynamic_object_fields: BTreeMap::new(),
+            corpse_fields: BTreeMap::new(),
+        };
+        runtime
+            .context
+            .write()
+            .await
+            .get_mut::<ObjectMap>()
+            .unwrap()
+            .insert(guid, unit);
+        runtime.observe(0, &[]).await.unwrap();
+        // Existing local decoded linear-turn packet fixture, no game action.
+        let mut fixture = vec![1, 42, 0];
+        fixture.extend([0; 17]);
+        fixture[15..19].copy_from_slice(&51_u32.to_le_bytes());
+        fixture.extend(0_u32.to_le_bytes());
+        fixture.extend(1000_u32.to_le_bytes());
+        fixture.extend(2_u32.to_le_bytes());
+        for coordinate in [10_f32, 20., 0.] {
+            fixture.extend(coordinate.to_le_bytes());
+        }
+        fixture.extend(((-20_i32 as u32 & 0x7ff) | (40_u32 << 11)).to_le_bytes());
+        runtime.observe(0x00dd, &fixture).await.unwrap();
+        runtime.motion.get_mut(&entity).unwrap().received =
+            Instant::now() - std::time::Duration::from_secs(2);
+        runtime.observe(0, &[]).await.unwrap();
+        let modeled = runtime.known[&entity].position.unwrap();
+        assert_eq!(modeled.point, Vec3::new(10., 20., 0.));
+        runtime
+            .apply_server_observation(&wow_state::ProtocolObservation::CreatureKilled {
+                killer: EntityId(1),
+                victim: entity,
+            })
+            .await;
+        runtime.observe(0, &[]).await.unwrap();
+        assert!(runtime.known[&entity].is_dead());
+        assert_eq!(
+            runtime.known[&entity].position,
+            Some(modeled),
+            "retain the existing validated victim model, not stale raw spawn or no position"
+        );
+        assert!(runtime.motion[&entity].frozen_for_death);
+        runtime.observe(0, &[]).await.unwrap();
+        assert_eq!(runtime.known[&entity].position, Some(modeled));
+        // A newer actual object position and movement timestamp must win.
+        let corrected = Point3D {
+            x: 12.,
+            y: 25.,
+            z: 1.,
+        };
+        {
+            let mut guard = runtime.context.write().await;
+            let object = guard
+                .get_mut::<ObjectMap>()
+                .unwrap()
+                .get_mut(&guid)
+                .unwrap();
+            object.movement = Some(Movement {
+                movement_info: Some(MovementInfo {
+                    movement_flags: MovementFlags::default(),
+                    movement_extra_flags: MovementExtraFlags::default(),
+                    time: 987,
+                    location: OrientedPoint3D {
+                        point: corrected,
+                        direction: 0.,
+                    },
+                    taxi_info: None,
+                    fall_time: 0,
+                    jump_info: None,
+                }),
+                ..Default::default()
+            });
+        }
+        runtime.observe(0, &[]).await.unwrap();
+        assert_eq!(
+            runtime.known[&entity].position.unwrap().point,
+            Vec3::new(12., 25., 1.)
+        );
+        assert!(!runtime.motion.contains_key(&entity));
+        {
+            let mut guard = runtime.context.write().await;
+            guard
+                .get_mut::<ObjectMap>()
+                .unwrap()
+                .get_mut(&guid)
+                .unwrap()
+                .unit_fields
+                .insert(UnitField::Health, FieldValue::Integer(1));
+        }
+        runtime.observe(0, &[]).await.unwrap();
+        assert!(!runtime.known[&entity].is_dead());
+        assert!(!runtime.motion.contains_key(&entity));
+    }
+
     #[test]
     fn unchanged_projection_with_new_movement_time_invalidates_the_overlay() {
         let mut body = vec![1, 42, 0];
