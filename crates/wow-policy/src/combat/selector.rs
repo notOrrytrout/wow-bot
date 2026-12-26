@@ -80,6 +80,9 @@ fn select_with_next_swing_guard(
     target: EntityId,
     next_swing_blocked: bool,
 ) -> CombatDecision {
+    if super::engagement::pve_target_explicitly_disqualified(&snapshot.state, target) {
+        return deferred("pve_target_disqualified");
+    }
     let (class_id, tree, priorities) = match rotation_profile(snapshot) {
         Ok(profile) => profile,
         // A warrior can start auto-attacking before the first rage sample.
@@ -704,6 +707,12 @@ pub fn select_action_with_combat_history(
         return Ok(cast_action(spell, utility_target, combat_cycle(snapshot)));
     }
 
+    // Heal, self-defense and allied dispel remain available against raw
+    // pressure; no offensive rotation or fallback may target an invalid NPC.
+    if super::engagement::pve_target_explicitly_disqualified(&snapshot.state, target) {
+        return Err("pve_target_disqualified");
+    }
+
     if allow_rogue_opener && rogue_cheap_shot_ready(snapshot, target, Millis::wall_clock_now().0) {
         return Ok(cast_action(
             ROGUE_CHEAP_SHOT,
@@ -1249,6 +1258,8 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
     let class_id = snapshot.state.capabilities.class_id?;
     let now_ms = Millis::wall_clock_now().0;
 
+    let offensive_allowed =
+        !super::engagement::pve_target_explicitly_disqualified(&snapshot.state, target);
     // Refresh only effects which this player applied to a valid hostile target.
     let cc = match class_id {
         2 => &[20066][..],                // Repentance
@@ -1260,7 +1271,7 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
         _ => &[],
     };
     for (entity, state) in &snapshot.state.entities.0 {
-        if *entity != target || !state.hostile || state.is_dead() {
+        if !offensive_allowed || *entity != target || !state.hostile || state.is_dead() {
             continue;
         }
         let Some(auras) = snapshot.state.auras.by_entity.get(entity) else {
@@ -1298,7 +1309,7 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
         .entities
         .0
         .get(&target)
-        .filter(|entity| entity.hostile && !entity.is_dead())
+        .filter(|entity| offensive_allowed && entity.hostile && !entity.is_dead())
     {
         let offensive = match class_id {
             3 => &[19801][..], // Tranquilizing Shot
@@ -1445,7 +1456,10 @@ fn fallback_cycle(cycle: std::time::Duration) -> std::time::Duration {
 
 pub fn select_interrupt(snapshot: &Snapshot, target: EntityId, now_ms: u64) -> Option<u32> {
     let target_state = snapshot.state.entities.0.get(&target)?;
-    if !target_state.hostile || target_state.is_dead() {
+    if super::engagement::pve_target_explicitly_disqualified(&snapshot.state, target)
+        || !target_state.hostile
+        || target_state.is_dead()
+    {
         return None;
     }
     let cast = snapshot.state.active_casts.get(&target)?;
@@ -1742,6 +1756,23 @@ mod tests {
                 spell: DIVINE_PROTECTION,
                 target: Some(tank),
             },
+        );
+    }
+
+    #[test]
+    fn pve_explicit_disqualifier_preserves_confirmed_self_defense() {
+        let (mut state, tank, enemy) = player_under_pressure(2, 1, 0, DIVINE_PROTECTION);
+        state.entities.0.get_mut(&enemy).unwrap().unit_flags = Some(0x0008_0002);
+        let snapshot = Snapshot::from_state(&state);
+        assert!(super::super::engagement::attackers(&snapshot).contains(&enemy));
+        assert_eq!(
+            select_action_without_interrupt(&snapshot, enemy)
+                .unwrap()
+                .command,
+            GameplayCommand::Cast {
+                spell: DIVINE_PROTECTION,
+                target: Some(tank)
+            }
         );
     }
 

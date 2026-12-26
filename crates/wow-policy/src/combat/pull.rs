@@ -32,6 +32,9 @@ fn voluntary_pull_rejection_with_level_rule(
     level_eligible: impl FnOnce(u32, u32) -> bool,
 ) -> Option<&'static str> {
     let state = &snapshot.state;
+    if super::engagement::pve_target_explicitly_disqualified(state, target) {
+        return Some("pve_target_disqualified");
+    }
     let Some(target) = state.entities.0.get(&target) else {
         return Some("target_missing");
     };

@@ -1,9 +1,61 @@
 use std::collections::BTreeSet;
-use wow_domain::EntityId;
+use wow_domain::{EntityId, GameplayCommand};
 use wow_state::{
-    Snapshot,
+    AuthoritativeState, Snapshot,
     entities::{EntityKind, FactionReaction},
 };
+
+// Stock Unit::_IsValidAttackTarget ordinary restrictions. Player-control
+// bits additionally exclude NPC bodies from automatic PvE offense; they
+// are not physical immunity, nor a new player-vs-player policy.
+const NON_ATTACKABLE_PVE_FLAGS: u32 =
+    0x0000_0002 | 0x0000_0080 | 0x0000_0100 | 0x0001_0000 | 0x0010_0000 | 0x0200_0000;
+const PLAYER_CONTROLLED_UNIT_FLAGS: u32 = 0x0000_0008 | 0x0100_0000;
+
+/// Positive, current NPC target disqualification. Missing flags/ownership
+/// are not negative evidence. Keep raw attackers separate: an observed
+/// source of pressure can remain dangerous without authorizing offense.
+pub fn pve_target_explicitly_disqualified(state: &AuthoritativeState, target: EntityId) -> bool {
+    let Some(entity) = state.entities.0.get(&target) else {
+        return false;
+    };
+    if entity.kind != EntityKind::Unit {
+        return false;
+    }
+    entity
+        .unit_flags
+        .is_some_and(|flags| flags & (NON_ATTACKABLE_PVE_FLAGS | PLAYER_CONTROLLED_UNIT_FLAGS) != 0)
+        || entity.summoned_by.is_some_and(|owner| {
+            owner.0 != 0
+                && (state.session.character_guid == Some(owner.0)
+                    || state.entities.0.get(&owner).is_some_and(|observed| {
+                        observed.id == owner && observed.kind == EntityKind::Player
+                    }))
+        })
+        || (state.pet.control_known && state.pet.guid == Some(target))
+        || state.control.mover == Some(target)
+}
+
+/// Only ordinary known damaging spells (including equipped-wand Shoot).
+/// Unclassified and beneficial spell behavior is unchanged.
+pub fn known_offensive_spell(spell: u32) -> bool {
+    spell == 5019 || super::spells::metadata(spell).is_some_and(|metadata| metadata.attack_spell)
+}
+
+pub fn pve_offensive_target_disqualified(
+    state: &AuthoritativeState,
+    command: &GameplayCommand,
+) -> bool {
+    let target = match command {
+        GameplayCommand::Attack(target) | GameplayCommand::PetAttack { target, .. } => *target,
+        GameplayCommand::Cast {
+            spell,
+            target: Some(target),
+        } if known_offensive_spell(*spell) => *target,
+        _ => return false,
+    };
+    pve_target_explicitly_disqualified(state, target)
+}
 
 /// Authoritative GUIDs whose attackers are part of the bot's active encounter.
 /// PvP players are intentionally excluded from automatic self-defense here;

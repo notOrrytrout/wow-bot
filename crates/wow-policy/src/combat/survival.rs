@@ -57,6 +57,11 @@ pub fn caster_reposition_context<'a>(
     let [threat] = encounter.attackers.as_slice() else {
         return None;
     };
+    // The raw threat remains survival pressure, but optional repositioning
+    // is only justified for a currently eligible offensive target.
+    if super::engagement::pve_target_explicitly_disqualified(state, threat.id) {
+        return None;
+    }
     let enemy = threat.position?;
     let directed_at_player =
         encounter.reason == "defend" && encounter.player == 1 && threat.target == player;

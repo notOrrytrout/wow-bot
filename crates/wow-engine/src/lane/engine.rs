@@ -4687,14 +4687,33 @@ impl LaneEngine {
             self.finish_pending_facing("cancelled", "survival_took_control");
             return running;
         }
-        if let Some(attacker) = self
-            .safety
-            .encounter
-            .attackers
-            .iter()
-            .find(|a| !self.observed_group_mission() || a.victim != "group")
-            .map(|a| a.id)
-        {
+        // Preserve raw encounter pressure, but choose the first eligible
+        // offensive target in the existing order. The raw fallback below
+        // can only request safe defensive utility, never invalid offense.
+        let attacker = {
+            let relevant = || {
+                self.safety
+                    .encounter
+                    .attackers
+                    .iter()
+                    .filter(|a| !self.observed_group_mission() || a.victim != "group")
+            };
+            relevant()
+                .find(|a| {
+                    !wow_policy::combat::engagement::pve_target_explicitly_disqualified(
+                        &snapshot.state,
+                        a.id,
+                    )
+                })
+                .or_else(|| relevant().next())
+                .map(|a| a.id)
+        };
+        if let Some(attacker) = attacker {
+            let offensive_target =
+                !wow_policy::combat::engagement::pve_target_explicitly_disqualified(
+                    &snapshot.state,
+                    attacker,
+                );
             self.clear_debug_hold();
             if self
                 .pending_dismount
@@ -4705,15 +4724,17 @@ impl LaneEngine {
                 return self.service_pending_dismount().await;
             }
             self.pending_dismount = None;
-            if let Some(command) = self.pending_movement.as_ref().and_then(|movement| {
-                (movement.purpose == MovementPurpose::SurvivalApproach)
-                    .then_some(movement.resume.as_ref())
-                    .flatten()
-                    .filter(|command| {
-                        crate::action::spatial::profile(command)
-                            .is_some_and(|profile| profile.target == attacker)
-                    })
-            }) {
+            if offensive_target
+                && let Some(command) = self.pending_movement.as_ref().and_then(|movement| {
+                    (movement.purpose == MovementPurpose::SurvivalApproach)
+                        .then_some(movement.resume.as_ref())
+                        .flatten()
+                        .filter(|command| {
+                            crate::action::spatial::profile(command)
+                                .is_some_and(|profile| profile.target == attacker)
+                        })
+                })
+            {
                 // An attacker can move into reach before our original
                 // approach endpoint. Keep the route only while the current
                 // spatial evidence still requires it. The normal recovery
@@ -4745,7 +4766,12 @@ impl LaneEngine {
             // Repeated survival ticks must not refresh the deadline for the
             // same recovery turn. A different target or voluntary work yields.
             self.pending_priority_quest = None;
-            self.preempt_facing_for_survival(attacker);
+            if offensive_target {
+                self.preempt_facing_for_survival(attacker);
+            } else {
+                self.finish_pending_facing("cancelled", "pve_target_disqualified");
+                self.assumed_facing = None;
+            }
             self.cancel_travel_recovery(Instant::now());
             self.pending_quest_action = None;
             return self.tick_survival(attacker).await;
@@ -11504,6 +11530,19 @@ impl LaneEngine {
             return true;
         }
         if self.pending_movement.as_ref().is_some_and(|movement| {
+            movement.resume.as_ref().is_some_and(|command| {
+                wow_policy::combat::engagement::pve_offensive_target_disqualified(
+                    &self.state.authoritative,
+                    command,
+                )
+            })
+        }) {
+            return self
+                .stop_active_movement_for_handoff("pve_target_disqualified")
+                .await
+                .driver_alive();
+        }
+        if self.pending_movement.as_ref().is_some_and(|movement| {
             movement.resume_origin != PlanOrigin::Recovery
                 && movement
                     .resume
@@ -11555,6 +11594,10 @@ impl LaneEngine {
             if let MovementPurpose::EmptyQuestField(target) = active.purpose
                 && (!self.quest_fallback_allowed(Instant::now())
                     || self.nearby_quest_discovery_giver(Instant::now()).is_some()
+                    || wow_policy::combat::engagement::pve_target_explicitly_disqualified(
+                        &self.state.authoritative,
+                        target,
+                    )
                     || !self
                         .state
                         .authoritative
@@ -16604,7 +16647,8 @@ impl LaneEngine {
             self.waiting(format!("quest combat against {target} is waiting for safe voluntary pull evidence: {reason}"));
             if !matches!(
                 reason,
-                "target_level_too_high"
+                "pve_target_disqualified"
+                    | "target_level_too_high"
                     | "rank_level_evidence_missing"
                     | "rank_pressure_exceeds_support"
                     | "ranked_or_pressure_cluster"
@@ -18831,6 +18875,7 @@ impl LaneEngine {
                         .position
                         .is_some_and(|position| position.point.is_finite())
             })
+            || wow_policy::combat::engagement::pve_target_explicitly_disqualified(state, target)
             || !wow_policy::combat::engagement::is_attacking_player_or_group(&snapshot, target)
             || !Self::can_interact_here(&snapshot, &command)
             || self.los_blocked.contains(&target)
@@ -18960,6 +19005,18 @@ impl LaneEngine {
         legacy_pull: bool,
     ) -> bool {
         let mut snapshot = self.combat_snapshot();
+        if !recovery
+            && wow_policy::combat::engagement::pve_target_explicitly_disqualified(
+                &snapshot.state,
+                target,
+            )
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting(format!(
+                "quest combat against {target} deferred: pve_target_disqualified"
+            ));
+            return true;
+        }
         // Existing server-failure retry windows suppress only the failed
         // spell on this target. Do not suppress casts that must enter the
         // shared spatial recovery path; that path owns its bounded retries.
@@ -20296,6 +20353,23 @@ impl LaneEngine {
             return true;
         }
         let original_command = action.command.clone();
+        // Revalidate before any dismount, facing, rear-arc approach or
+        // other deferred spatial work. Final validator still owns authority.
+        if wow_policy::combat::engagement::pve_offensive_target_disqualified(
+            &self.state.authoritative,
+            &original_command,
+        ) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            if self
+                .pending_facing
+                .as_ref()
+                .is_some_and(|pending| pending.blocked_command == original_command)
+            {
+                self.finish_pending_facing("cancelled", "pve_target_disqualified");
+            }
+            self.waiting("explicit current PvE target disqualification".into());
+            return true;
+        }
         if action.origin == PlanOrigin::SystemPolicy
             && self.solo_item_collection_blocked()
             && matches!(
@@ -21298,6 +21372,14 @@ impl LaneEngine {
             return true;
         }
         let state = &self.state.authoritative;
+        if wow_policy::combat::engagement::pve_offensive_target_disqualified(
+            state,
+            action.command(),
+        ) {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("explicit current PvE target disqualification".into());
+            return true;
+        }
         let stone_cost = match action.command() {
             GameplayCommand::MaintainBuff { spell, .. }
                 if action.origin() != PlanOrigin::Operator =>
@@ -33417,6 +33499,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pve_explicit_disqualifier_retires_owned_optional_field_approach() {
+        let (mut engine, mut out) = deferred_quest_fallback_fixture();
+        let now = Instant::now();
+        engine.last_quest_giver_fallback = Some(now - Duration::from_secs(11));
+        // A real controller admission ensures the ordinary next wake could
+        // allocate a planner rather than trivially fail for missing controller.
+        let directory = std::env::current_dir().unwrap();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        assert!(engine.quest_fallback_allowed(now));
+        assert!(Box::pin(engine.tick_quest()).await);
+        let active = engine
+            .pending_movement
+            .as_ref()
+            .expect("actual optional field route");
+        assert_eq!(
+            active.purpose,
+            MovementPurpose::EmptyQuestField(EntityId(9))
+        );
+        assert!(active.resume.is_none());
+        assert!(out.try_recv().is_err());
+        let owner = EntityId(42);
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert {
+                    entity: wow_state::entities::EntityState {
+                        id: owner,
+                        kind: wow_state::entities::EntityKind::Player,
+                        health: Some((100, 100)),
+                        ..Default::default()
+                    }
+                }
+            )))
+            .await
+        );
+        let mut target = engine.state.authoritative.entities.0[&EntityId(9)].clone();
+        target.summoned_by = Some(owner);
+        assert!(
+            target.hostile,
+            "known player owner is a distinct positive disqualifier"
+        );
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Observation(
+                ProtocolObservation::EntityUpsert { entity: target }
+            )))
+            .await
+        );
+        assert!(
+            engine.quest_fallback_allowed(now),
+            "journal/discovery eligibility is unchanged"
+        );
+        assert!(engine.state.authoritative.entities.0[&EntityId(9)].hostile);
+        assert!(Box::pin(engine.tick_movement()).await);
+        assert!(
+            engine.pending_movement.is_none(),
+            "new exact player owner must retire the existing optional no-resume field route"
+        );
+        assert!(engine.route_job.is_none());
+        let WorkerToProxy::Action(stop) =
+            out.try_recv().expect("actual optional route handoff Stop")
+        else {
+            panic!("expected Stop")
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        assert!(out.try_recv().is_err());
+        assert!(engine.state.authoritative.quests.active[&783].complete);
+    }
+
+    #[tokio::test]
     async fn deferred_quest_fallback_selects_safe_field_and_yields_to_primary_work() {
         let (mut engine, mut proxy) = deferred_quest_fallback_fixture();
         let now = Instant::now();
@@ -34869,6 +35021,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pve_explicit_disqualifier_retires_owned_tactical_reposition() {
+        for movement_wake in [false, true] {
+            let (mut engine, mut out) = combat_engine();
+            let player = EntityId(1);
+            let target = EntityId(9);
+            let state = &mut engine.state.authoritative;
+            state.capabilities.class_id = Some(9);
+            state.capabilities.spells.insert(686);
+            let me = state.entities.0.get_mut(&player).unwrap();
+            me.health = Some((100, 100));
+            me.power = Some((90, 100));
+            me.power_type = Some(0);
+            me.level = Some(10);
+            let attacker = state.entities.0.get_mut(&target).unwrap();
+            attacker.target = Some(player);
+            attacker.level = Some(10);
+            attacker.unit_flags = Some(0x0008_0000);
+            // This test exercises owned route admission/retirement only.
+            // Use the existing directory, no scratch assets or fake route.
+            let directory = std::env::current_dir().unwrap();
+            let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+            engine.movement_controller = Some(
+                wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap(),
+            );
+            let selected = GameplayCommand::Cast {
+                spell: 686,
+                target: Some(target),
+            };
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            assert!(Box::pin(engine.tick_safety(&snapshot)).await.is_none());
+            assert!(engine.try_caster_reposition(&snapshot, target, &selected));
+            let active = engine.pending_movement.as_ref().unwrap();
+            assert_eq!(active.purpose, MovementPurpose::TacticalReposition);
+            assert!(active.resume.is_none());
+            assert_eq!(Box::pin(engine.tick_safety(&snapshot)).await, Some(true));
+            assert!(out.try_recv().is_err());
+            let mut attacker = engine.state.authoritative.entities.0[&target].clone();
+            attacker.unit_flags = Some(0x0008_0002);
+            attacker.hostile = false;
+            attacker.faction_reaction = wow_state::entities::FactionReaction::Unknown;
+            assert!(
+                Box::pin(engine.handle(LaneMessage::Observation(
+                    ProtocolObservation::EntityUpsert { entity: attacker }
+                )))
+                .await
+            );
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            assert_eq!(
+                wow_policy::combat::engagement::attackers(&snapshot),
+                vec![target]
+            );
+            if movement_wake {
+                assert!(Box::pin(engine.tick_movement()).await);
+            } else {
+                assert!(
+                    Box::pin(engine.tick_safety(&snapshot)).await.is_none(),
+                    "raw invalid pressure returns to existing defense, not optional tactical motion"
+                );
+            }
+            assert!(
+                engine.pending_movement.is_none(),
+                "positive disqualification must retire existing no-resume tactical route; movement_wake={movement_wake}"
+            );
+            assert!(engine.route_job.is_none());
+            let WorkerToProxy::Action(stop) =
+                out.try_recv().expect("actual tactical route handoff Stop")
+            else {
+                panic!("expected Stop")
+            };
+            assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+            assert!(out.try_recv().is_err());
+            assert!(!engine.try_caster_reposition(&snapshot, target, &selected));
+            assert!(wow_policy::combat::engagement::attackers(&snapshot).contains(&target));
+        }
+    }
+
+    #[tokio::test]
     async fn tactical_caster_pet_reposition_yields_if_the_enemy_leaves_its_cast_envelope() {
         use wow_state::entities::{EntityKind, EntityState};
         let (mut engine, mut proxy) = combat_engine();
@@ -36214,6 +36443,194 @@ mod tests {
             assert_eq!(engine.tick_global_corpse_loot().await, None);
             assert!(engine.post_combat_loot.is_empty());
         }
+    }
+
+    fn pve_disqualifier_engine_fixture() -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let state = &mut engine.state.authoritative;
+        state.capabilities.class_id = Some(1);
+        state.capabilities.specialization_tree = Some(0);
+        let player = state.entities.0.get_mut(&EntityId(1)).unwrap();
+        player.level = Some(10);
+        player.power_type = Some(1);
+        player.power = Some((0, 100));
+        for id in [EntityId(77), EntityId(78), EntityId(79)] {
+            let enemy = state.entities.0.get_mut(&id).unwrap();
+            enemy.hostile = true;
+            enemy.level = Some(1);
+            enemy.target = Some(EntityId(1));
+            enemy.unit_flags = Some(0x0008_0000);
+        }
+        // Match actual adapter behavior: positive invalid flag downgrades
+        // static faction reaction, while combat targeting remains raw risk.
+        let invalid = state.entities.0.get_mut(&EntityId(77)).unwrap();
+        invalid.hostile = false;
+        invalid.faction_reaction = wow_state::entities::FactionReaction::Unknown;
+        invalid.unit_flags = Some(0x0008_0002);
+        (engine, out)
+    }
+
+    #[tokio::test]
+    async fn pve_explicit_disqualifier_defends_two_valid_attackers_before_invalid_raw_threat() {
+        let (mut engine, mut out) = pve_disqualifier_engine_fixture();
+        let invalid = EntityId(77);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            wow_policy::combat::engagement::attackers(&snapshot),
+            vec![invalid, EntityId(78), EntityId(79)]
+        );
+        for victim in [EntityId(78), EntityId(79)] {
+            assert!(engine.tick_mission().await);
+            let action = out.try_recv();
+            assert!(
+                matches!(&action, Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::Attack(victim)),
+                "nearest invalid target must not monopolize actual offensive selection: {action:?}"
+            );
+            assert!(
+                engine
+                    .safety
+                    .encounter
+                    .attackers
+                    .iter()
+                    .any(|a| a.id == invalid),
+                "explicit invalid target remains encounter risk"
+            );
+            assert!(out.try_recv().is_err());
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(
+                        ProtocolObservation::CreatureKilled {
+                            killer: EntityId(1),
+                            victim,
+                        }
+                    ))
+                    .await
+            );
+            assert!(
+                engine
+                    .post_combat_loot
+                    .iter()
+                    .any(|corpse| corpse.target == victim)
+            );
+            assert!(out.try_recv().is_err());
+        }
+        assert!(engine.tick_mission().await);
+        assert_eq!(
+            wow_policy::combat::engagement::attackers(&Snapshot::from_state(
+                &engine.state.authoritative
+            )),
+            vec![invalid]
+        );
+        assert!(
+            engine
+                .safety
+                .encounter
+                .attackers
+                .iter()
+                .any(|a| a.id == invalid)
+        );
+        assert!(
+            out.try_recv().is_err(),
+            "remaining invalid pressure must not permit offense or voluntary loot"
+        );
+        assert_eq!(engine.post_combat_loot.len(), 2);
+        assert!(engine.pending_movement.is_none());
+    }
+
+    #[tokio::test]
+    async fn pve_explicit_disqualifier_only_invalid_pressure_holds_voluntary_loot_and_pull() {
+        let (mut engine, mut out) = pve_disqualifier_engine_fixture();
+        for id in [EntityId(78), EntityId(79)] {
+            let enemy = engine.state.authoritative.entities.0.get_mut(&id).unwrap();
+            enemy.target = None;
+            enemy.unit_flags = Some(0);
+        }
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::CreatureKilled {
+                        killer: EntityId(1),
+                        victim: EntityId(78),
+                    }
+                ))
+                .await
+        );
+        assert!(out.try_recv().is_err());
+        assert!(engine.tick_mission().await);
+        assert!(
+            engine
+                .safety
+                .encounter
+                .attackers
+                .iter()
+                .any(|a| a.id == EntityId(77))
+        );
+        assert_ne!(engine.safety.encounter.reason, "no_attackers");
+        assert!(
+            engine
+                .post_combat_loot
+                .iter()
+                .any(|corpse| corpse.target == EntityId(78))
+        );
+        assert!(engine.pending_movement.is_none());
+        let action = out.try_recv();
+        assert!(
+            action.is_err(),
+            "raw invalid pressure must not authorize an offensive action, voluntary loot or pull: {action:?}"
+        );
+        // Manual scope remains dominant, even when raw pressure remains.
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.tick_mission().await);
+        assert!(out.try_recv().is_err());
+    }
+
+    #[test]
+    fn pve_explicit_disqualifier_offensive_selector_and_optional_pull_fail_closed() {
+        let (mut engine, _) = pve_disqualifier_engine_fixture();
+        let invalid = EntityId(77);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let rotation = wow_policy::combat::selector::select_action(&snapshot, invalid);
+        let direct = wow_policy::combat::selector::select(&snapshot, invalid);
+        let target = engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&invalid)
+            .unwrap();
+        target.target = None;
+        target.hostile = true;
+        target.unit_flags = Some(2);
+        for id in [EntityId(78), EntityId(79)] {
+            let other = engine.state.authoritative.entities.0.get_mut(&id).unwrap();
+            other.target = None;
+            other.hostile = false;
+            other.unit_flags = Some(0);
+        }
+        let optional = Snapshot::from_state(&engine.state.authoritative);
+        let pull = wow_policy::combat::pull::voluntary_pull_rejection(&optional, invalid);
+        assert!(
+            rotation.is_err()
+                && matches!(
+                    direct,
+                    wow_policy::combat::selector::CombatDecision::Deferred { .. }
+                )
+                && pull.is_some(),
+            "positive invalid target must fail closed: rotation={rotation:?} direct={direct:?} pull={pull:?}"
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&invalid)
+            .unwrap()
+            .unit_flags = None;
+        let unknown = Snapshot::from_state(&engine.state.authoritative);
+        assert!(wow_policy::combat::selector::select_action(&unknown, invalid).is_ok());
+        assert!(wow_policy::combat::pull::voluntary_pull_is_safe(
+            &unknown, invalid
+        ));
     }
 
     #[tokio::test]

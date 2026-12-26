@@ -209,6 +209,7 @@ impl LaneEngine {
         let enemy = state.entities.0.get(&target)?;
         let (from, to) = state.position.player.zip(enemy.position)?;
         if enemy.kind != EntityKind::Unit
+            || wow_policy::combat::engagement::pve_target_explicitly_disqualified(state, target)
             || !enemy.hostile
             || enemy.is_dead()
             || from.map != to.map

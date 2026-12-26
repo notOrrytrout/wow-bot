@@ -1860,6 +1860,9 @@ fn attack_authorized(
     battleground_pvp_authorized: bool,
     named_grind_creature: Option<&str>,
 ) -> bool {
+    if wow_policy::combat::engagement::pve_target_explicitly_disqualified(&snapshot.state, target) {
+        return false;
+    }
     snapshot
         .state
         .entities
@@ -1911,9 +1914,9 @@ fn validate_hostile_player_spell_target(
     Ok(())
 }
 
-/// Keep the existing hostile-player guard, and give known damaging spells the
-/// same ordinary NPC target authority as melee and pet attacks during an explicit
-/// named Grind mission. Non-Grind, beneficial, unclassified and vehicle casts
+/// Keep the existing hostile-player and named Grind guards. Explicit
+/// current NPC disqualification vetoes known ordinary damage in any mission;
+/// otherwise legacy non-Grind, beneficial, unclassified and vehicle casts
 /// retain their existing spell validation.
 fn validate_combat_spell_target(
     snapshot: &Snapshot,
@@ -1923,10 +1926,21 @@ fn validate_combat_spell_target(
     named_grind: NamedGrindAuthority<'_>,
 ) -> Result<(), ValidationOutcome> {
     validate_hostile_player_spell_target(snapshot, target, battleground_pvp_authorized)?;
+    let damage = wow_policy::combat::engagement::known_offensive_spell(spell);
+    if damage
+        && wow_policy::combat::engagement::pve_target_explicitly_disqualified(
+            &snapshot.state,
+            target,
+        )
+    {
+        return Err(reject(
+            "combat_authority",
+            "explicit current PvE target disqualification",
+            false,
+        ));
+    }
     if named_grind.active()
-        && (spell == 5019
-            || wow_policy::combat::spells::metadata(spell)
-                .is_some_and(|metadata| metadata.attack_spell))
+        && damage
         && snapshot
             .state
             .entities
@@ -3400,6 +3414,227 @@ mod tests {
             false,
             None
         ));
+    }
+
+    // All three legacy positive authority predicates deliberately agree:
+    // observed hostile, active exact quest creature, and raw engagement.
+    // Explicit negative target evidence must still veto ordinary offense.
+    fn pve_disqualifier_validation_state() -> AuthoritativeState {
+        let mut state = named_grind_validation_state();
+        let player = EntityId(1);
+        let position = state.position.player;
+        let pet = EntityId(2);
+        state.pet.guid = Some(pet);
+        state.pet.control_known = true;
+        state.entities.0.insert(
+            pet,
+            EntityState {
+                id: pet,
+                kind: EntityKind::Unit,
+                health: Some((100, 100)),
+                summoned_by: Some(player),
+                position,
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(3),
+            EntityState {
+                id: EntityId(3),
+                kind: EntityKind::Player,
+                health: Some((100, 100)),
+                position,
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(4),
+            EntityState {
+                id: EntityId(4),
+                kind: EntityKind::Unit,
+                health: Some((100, 100)),
+                position,
+                ..Default::default()
+            },
+        );
+        let target = state.entities.0.get_mut(&EntityId(44)).unwrap();
+        target.hostile = true;
+        target.faction_reaction = wow_state::entities::FactionReaction::Hostile;
+        target.target = Some(player);
+        target.unit_flags = Some(0x0008_0000);
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            98765,
+            wow_state::quests::QuestProgress {
+                complete: false,
+                objectives: vec![0],
+            },
+        );
+        state.quests.definitions.insert(
+            98765,
+            wow_state::quests::QuestDefinition {
+                quest: 98765,
+                title: "Explicit target authority fixture".into(),
+                poi_map: None,
+                poi_x: None,
+                poi_y: None,
+                targets: vec![wow_state::quests::QuestTargetObjective {
+                    slot: 0,
+                    kind: wow_state::quests::QuestTargetKind::Creature,
+                    entry: 113,
+                    required: 2,
+                    item_drop: 0,
+                    text: String::new(),
+                }],
+                items: vec![],
+            },
+        );
+        state.capabilities.spells.extend([5019, 17, 999999]);
+        state
+    }
+
+    fn pve_offensive_test_commands() -> [GameplayCommand; 4] {
+        [
+            GameplayCommand::Attack(EntityId(44)),
+            GameplayCommand::PetAttack {
+                pet: EntityId(2),
+                target: EntityId(44),
+            },
+            GameplayCommand::Cast {
+                spell: 116,
+                target: Some(EntityId(44)),
+            },
+            GameplayCommand::Cast {
+                spell: 5019,
+                target: Some(EntityId(44)),
+            },
+        ]
+    }
+
+    #[test]
+    fn pve_explicit_disqualifier_vetoes_final_offense_despite_existing_authority() {
+        let base = pve_disqualifier_validation_state();
+        assert!(active_quest_authorizes_attack(
+            &Snapshot::from_state(&base),
+            113
+        ));
+        assert!(
+            wow_policy::combat::engagement::is_attacking_player_or_group(
+                &Snapshot::from_state(&base),
+                EntityId(44)
+            )
+        );
+        let mut failures = Vec::new();
+        // Configured server ordinary attackability bits, followed by
+        // explicit player-controlled/possessed PvE policy exclusions.
+        for (flag, owner) in [
+            (0x00000002, None),
+            (0x00000080, None),
+            (0x00000100, None),
+            (0x00010000, None),
+            (0x00100000, None),
+            (0x02000000, None),
+            (0x00000008, None),
+            (0x01000000, None),
+            (0, Some(EntityId(3))),
+            (0, Some(EntityId(1))),
+        ] {
+            let mut state = base.clone();
+            let target = state.entities.0.get_mut(&EntityId(44)).unwrap();
+            target.unit_flags = Some(0x0008_0000 | flag);
+            target.summoned_by = owner;
+            assert!(
+                wow_policy::combat::engagement::attackers(&Snapshot::from_state(&state))
+                    .contains(&EntityId(44))
+            );
+            // Ordinary non-Grind and exact named-Grind authorization are
+            // both tested at the real final validator, not helper only.
+            for (creature, origin) in [
+                (None, PlanOrigin::Recovery),
+                (None, PlanOrigin::SystemPolicy),
+                (Some("Stonetusk Boar"), PlanOrigin::SystemPolicy),
+            ] {
+                for command in pve_offensive_test_commands() {
+                    let outcome =
+                        validate_named_grind_command(&state, creature, origin, command.clone());
+                    if origin == PlanOrigin::Recovery
+                        && matches!(command, GameplayCommand::PetAttack { .. })
+                    {
+                        // Recovery never authorizes PetAttack; the ordinary
+                        // and named SystemPolicy paths test its target veto.
+                        assert!(
+                            matches!(&outcome, ValidationOutcome::Rejected(failure) if failure.code == "origin_forbidden")
+                        );
+                        continue;
+                    }
+                    if !matches!(&outcome, ValidationOutcome::Rejected(failure) if failure.code == "combat_authority")
+                    {
+                        failures.push((flag, owner, creature, origin, command));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "explicit invalid PvE target accepted for offense: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn pve_explicit_disqualifier_preserves_unknown_and_nonoffensive_legacy_controls() {
+        let base = pve_disqualifier_validation_state();
+        for (flags, owner) in [
+            (None, None),
+            (Some(0x0008_0000), Some(EntityId(4))), // observed NPC owner
+            (Some(0x0008_0000), Some(EntityId(999))), // unknown owner
+            (Some(0x0008_0200), None),              // immune to NPC, not to PC
+            (Some(0x000a_0000), None),              // pacified affects attacker's behavior
+            (Some(0x0008_1000), None),              // PvP flag alone is not proven player control
+        ] {
+            let mut state = base.clone();
+            let target = state.entities.0.get_mut(&EntityId(44)).unwrap();
+            target.unit_flags = flags;
+            target.summoned_by = owner;
+            for command in pve_offensive_test_commands() {
+                assert!(
+                    matches!(
+                        validate_named_grind_command(
+                            &state,
+                            None,
+                            PlanOrigin::SystemPolicy,
+                            command.clone()
+                        ),
+                        ValidationOutcome::Sendable(_)
+                    ),
+                    "legacy control flags={flags:?} owner={owner:?} command={command:?}"
+                );
+            }
+        }
+        let mut state = base;
+        state.entities.0.get_mut(&EntityId(44)).unwrap().unit_flags = Some(0x0008_0002);
+        assert!(
+            !wow_policy::combat::spells::metadata(17)
+                .unwrap()
+                .attack_spell
+        );
+        assert!(wow_policy::combat::spells::metadata(999999).is_none());
+        for spell in [17, 999999] {
+            assert!(
+                matches!(
+                    validate_named_grind_command(
+                        &state,
+                        None,
+                        PlanOrigin::SystemPolicy,
+                        GameplayCommand::Cast {
+                            spell,
+                            target: Some(EntityId(44))
+                        }
+                    ),
+                    ValidationOutcome::Sendable(_)
+                ),
+                "beneficial or metadata-unclassified known cast remains legacy"
+            );
+        }
     }
 
     #[test]
