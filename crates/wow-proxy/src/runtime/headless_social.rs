@@ -99,6 +99,19 @@ fn encode_chat_frame(channel: u32, text: &str, race: u8) -> Option<ClientFrame> 
     })
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn matches_say_echo(opcode: u32, body: &[u8], player: EntityId, text: &str) -> bool {
+    let guid = player.0.to_le_bytes();
+    opcode == SMSG_MESSAGECHAT
+        && body.first() == Some(&(SAY as u8))
+        && body.get(5..13) == Some(guid.as_slice())
+        && body.get(17..25) == Some(guid.as_slice())
+        && body.get(25..29) == Some(((text.len() + 1) as u32).to_le_bytes().as_slice())
+        && body.len() == 31 + text.len()
+        && body[29..].starts_with(text.as_bytes())
+        && body[29 + text.len()] == 0
+}
+
 fn is_player(guid: u64) -> bool {
     guid >> 48 == 0 && guid as u32 != 0
 }

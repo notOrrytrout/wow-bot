@@ -843,3 +843,21 @@ pending states, not evidence of execution. `matching_swing_cast_observed`
 means the server reported the same local Warrior and spell rank; it does not
 prove the actual target, a hit, or damage. `confirmation_not_observed`
 does not authorize another automatic queue. Older snapshots return null.
+
+### Send one debug SAY message
+
+Use a debug build with `debug.enabled` set to true. Start the supervisor with
+`--enable-debug-actions` for CLI requests. Check which character owns the
+lane before sending. For example, if Twarrior is on lane 5, run
+
+```sh
+wowctl debug chat-say 5 'hi' --dry-run
+wowctl debug chat-say 5 'hi'
+```
+
+The first command checks the text locally. The second sends one SAY request.
+For an attached game client, type `.test-say hi` in Say instead. Each
+invocation requests a separate message. Both commands are debug only.
+A successful write confirms transmission. Check nearby chat for the message
+before requesting another send. The headless debug log reports a matching
+self echo when observed within ten seconds and omits the message text.
