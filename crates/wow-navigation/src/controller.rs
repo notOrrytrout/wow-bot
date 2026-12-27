@@ -2798,7 +2798,9 @@ impl MovementController {
         let original = lock_recover(&self.geometry).clone();
         let started = Instant::now();
         let old_distance = (waypoint.x - current.point.x).hypot(waypoint.y - current.point.y);
-        for fraction in [0.6, 0.4, 0.25] {
+        // Keep the usual first retry. A slightly longer stride can land
+        // on a verified incline when a shorter one stops below its lip.
+        for fraction in [0.6, 0.7, 0.4, 0.25] {
             let maximum = self.maximum_step * fraction;
             if maximum < 0.10 || started.elapsed() >= Duration::from_millis(35) {
                 break;
@@ -3083,6 +3085,26 @@ impl MovementController {
             }
         };
         if let Some(floor) = floor {
+            // When VMAP, terrain, and MMAP all exist near the player, pick the
+            // surface closest to the player's current elevation within
+            // FLOOR_MATCH_YARDS so underground VMAP facets cannot drop a player
+            // through solid ground. Caves/tunnels (terrain far above) and
+            // bridges (floor closer than terrain) preserve the VMAP floor.
+            if let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y)
+                && (terrain - current.point.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+                && (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
+                && (terrain - current.point.z).abs() < (floor - current.point.z).abs()
+                // Do not bury the feet in a rising walkable model when the
+                // route agrees with its height. The sweep still checks every face.
+                && !agent.is_some_and(|agent| {
+                    floor > terrain
+                        && floor > current.point.z
+                        && (probe.z - floor).abs() < (probe.z - terrain).abs()
+                        && agent.supports_grade(current.point, Vec3 { z: floor, ..probe })
+                })
+            {
+                return terrain;
+            }
             return floor;
         }
         let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y) else {
@@ -5130,6 +5152,52 @@ mod tests {
             result.blocker,
             result.segment
         );
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    fn recorded_ice_cave_mouth() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let nav = lookahead_asset_controller(&root);
+        let goal = Vec3::new(-6508.82, 300.758, 370.446);
+        for point in [
+            Vec3::new(-6487.8584, 485.7239, 387.69492),
+            Vec3::new(-6487.8486, 485.73685, 387.69553),
+            Vec3::new(-6487.8174, 485.5364, 387.69287),
+            Vec3::new(-6487.9009, 485.70422, 387.69275),
+        ] {
+            let origin = WorldPosition {
+                map: 0,
+                point,
+                orientation: -2.8999238,
+            };
+            let base = nav.plan_route_cancellable(origin, goal, &|| false).unwrap();
+            for maximum in [0.7, 1., 1.05] {
+                let probe = nav.isolated_probe(maximum);
+                probe.install_route(base.clone(), point);
+                let mut pose = origin;
+                for _ in 0..50 {
+                    let step =
+                        probe.next_step_with_3d_arrival(pose, goal, 18., LocomotionMode::Ground, true);
+                    let step = step
+                        .unwrap_or_else(|e| {
+                            panic!("{point:?} budget {maximum} blocked at {pose:?}: {e:?}")
+                        })
+                        .expect("early arrival");
+                    assert!(
+                        probe.local_geometry_failure(pose).is_none(),
+                        "{point:?} budget {maximum} {pose:?} to {:?}",
+                        step.next
+                    );
+                    assert!(pose.point.distance(step.next) <= maximum + 0.001);
+                    pose.point = step.next;
+                    if pose.point.x < -6502. {
+                        break;
+                    }
+                }
+                assert!(pose.point.x < -6502., "failed to cross the cave mouth");
+            }
+        }
     }
 
     fn lookahead_asset_controller(root: &std::path::Path) -> MovementController {

@@ -302,15 +302,19 @@ impl FloorContact {
     }
 }
 
-/// A low downward transition with real supporting faces at every probe.
-/// This is supporting-contact evidence, not a permission to move through
-/// another model or a face that remains above the destination.
-struct FloorDeparture {
+/// A verified low descent or a landing on a rising WMO face. A landing
+/// requires the same triangle beneath both endpoints of the step.
+struct FloorTransition {
+    ascent: bool,
     contacts: Vec<FloorContact>,
     to: Vec3,
 }
 
-impl FloorDeparture {
+fn shares_edge(a: &[Point; 3], b: &[Point; 3]) -> bool {
+    a.iter().filter(|vertex| b.contains(vertex)).count() >= 2
+}
+
+impl FloorTransition {
     fn current(&self) -> bool {
         self.contacts.iter().all(FloorContact::current)
     }
@@ -336,6 +340,17 @@ impl FloorDeparture {
         let Some(first) = self.contacts.first() else {
             return false;
         };
+        if self.ascent {
+            // Only the landing itself and a low walkable continuation
+            // sharing its edge on the same placement can touch the feet.
+            return first.matches_placement(placement, tile, model_identity)
+                && (triangle == first.triangle
+                    || (shares_edge(&triangle, &first.triangle)
+                        && triangle
+                            .iter()
+                            .all(|v| v[2] <= f64::from(self.to.z + agent.low_riser()))
+                        && floor_height_at(triangle, self.to).is_none()));
+        }
         let from = first.position;
         let Some(start_plane) = plane_height(triangle, as_point(from)) else {
             return false;
@@ -355,11 +370,7 @@ impl FloorDeparture {
             support.position.z > self.to.z + CONTACT_EPSILON as f32
                 && support.matches_placement(placement, tile, model_identity)
                 && (triangle == support.triangle
-                    || (triangle
-                        .iter()
-                        .filter(|v| support.triangle.contains(v))
-                        .count()
-                        >= 2
+                    || (shares_edge(&triangle, &support.triangle)
                         && plane_height(triangle, as_point(support.position)).is_some_and(|h| {
                             (h - f64::from(support.position.z)).abs() <= SUPPORT_MATCH_YARDS
                         })))
@@ -679,7 +690,7 @@ impl FloorCache {
         })
     }
 
-    fn floor_departure(
+    fn floor_transition(
         &mut self,
         root: &Path,
         map: u32,
@@ -687,7 +698,27 @@ impl FloorCache {
         to: Vec3,
         agent: GroundAgent,
         started: Instant,
-    ) -> Option<FloorDeparture> {
+    ) -> Option<FloorTransition> {
+        if to.z > from.z && to.z - from.z <= agent.low_riser() && agent.supports_grade(from, to) {
+            // The outdoor terrain can start just above a rising model.
+            // Both XY positions must lie on that exact walkable face, with
+            // the landing height confirmed by a complete floor query.
+            let probe = self.floor_probe(root, map, to, Some(agent), started, true)?;
+            let contact = probe.best?;
+            if probe.complete
+                && !probe.ambiguous
+                && Self::contact_matches_pose(contact.position.z, to)
+                && let Some(z) = floor_height_at(contact.triangle, from)
+                && (0.0..=agent.low_riser()).contains(&(from.z - z))
+            {
+                return Some(FloorTransition {
+                    contacts: vec![contact],
+                    to,
+                    ascent: true,
+                });
+            }
+            return None;
+        }
         let proof = self.support_transition(root, map, from, to, agent, started, false)?;
         (proof.contacts.first()?.triangle != proof.contacts.last()?.triangle).then_some(proof)
     }
@@ -716,7 +747,7 @@ impl FloorCache {
         agent: GroundAgent,
         started: Instant,
         strict: bool,
-    ) -> Option<FloorDeparture> {
+    ) -> Option<FloorTransition> {
         let drop = from.z - to.z;
         if drop <= CONTACT_EPSILON as f32
             || drop > agent.low_riser()
@@ -763,7 +794,11 @@ impl FloorCache {
         {
             return None;
         }
-        Some(FloorDeparture { contacts, to })
+        Some(FloorTransition {
+            contacts,
+            to,
+            ascent: false,
+        })
     }
 
     /// Check the continuously swept upright body, not merely an endpoint or
@@ -836,8 +871,8 @@ impl FloorCache {
         let mut covered = true;
         let mut hit = None;
         let mut separating = false;
-        let mut departure = None::<Option<FloorDeparture>>;
-        let mut used_departure = false;
+        let mut transition = None::<Option<FloorTransition>>;
+        let mut used_transition = false;
         let mut used = BTreeMap::new();
         let mut used_tiles = BTreeMap::new();
         let mut examined = 0usize;
@@ -897,13 +932,11 @@ impl FloorCache {
                             .map(|body| triangle_distance_squared(*body, triangle))
                             .fold(f64::INFINITY, f64::min);
                         if distance <= radius * radius {
-                            // A verified low step down may touch the exact
-                            // upper support during the straight body sweep.
-                            // Reuse real floor contacts at dense probes;
-                            // never exempt arbitrary WMO or M2 geometry.
+                            // A verified low transition may touch the supporting
+                            // face or its edge during the upright body sweep.
                             if placement.wmo {
-                                let evidence = departure.get_or_insert_with(|| {
-                                    self.floor_departure(
+                                let evidence = transition.get_or_insert_with(|| {
+                                    self.floor_transition(
                                         root,
                                         map,
                                         Vec3::new(from[0] as f32, from[1] as f32, from[2] as f32),
@@ -921,7 +954,7 @@ impl FloorCache {
                                         agent,
                                     )
                                 }) {
-                                    used_departure = true;
+                                    used_transition = true;
                                     continue;
                                 }
                             }
@@ -954,11 +987,11 @@ impl FloorCache {
                 .iter()
                 .any(|(path, identity)| asset_identity(path) != Some(*identity))
             || !models_current(&used)
-            || (used_departure
-                && !departure
+            || (used_transition
+                && !transition
                     .as_ref()
                     .and_then(Option::as_ref)
-                    .is_some_and(FloorDeparture::current))
+                    .is_some_and(FloorTransition::current))
         {
             return (Unknown, None);
         }
@@ -1637,6 +1670,12 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap()).join("vmaps");
         let mut cache = FloorCache::default();
         for (model, from, to) in [
+            // The original terrain-height step still intersects the ramp.
+            (
+                "Md_Icecave.wmo.vmo",
+                Vec3::new(-6487.8584, 485.7239, 387.69492),
+                Vec3::new(-6488.516, 485.9586, 387.6723),
+            ),
             (
                 "Elwynnwoodfence01.m2.vmo",
                 Vec3::new(-9159.686, -99.639, 74.899),
