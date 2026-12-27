@@ -126,7 +126,9 @@ impl IndexedTile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SurfaceIdentity {
     pub map_id: u32,
     pub tile: [i32; 3],
@@ -155,6 +157,18 @@ pub struct RouteSurface {
     pub kind: SurfaceKind,
     pub flags: u16,
     pub area: u8,
+}
+
+impl RouteSurface {
+    /// Polygon identity is not meaningful across asset revisions.
+    pub fn same_ground_identity(self, other: Self) -> bool {
+        self.kind == SurfaceKind::Ground
+            && other.kind == SurfaceKind::Ground
+            && self.identity == other.identity
+            && self.asset_identity == other.asset_identity
+            && self.flags == other.flags
+            && self.area == other.area
+    }
 }
 
 impl SurfaceKind {

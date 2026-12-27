@@ -132,6 +132,29 @@ struct VisionJob {
     task: JoinHandle<VisionScan>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisionSampleStatus {
+    Available,
+    Pending,
+    NoSample,
+    InvalidatedSample,
+    UnavailableSample,
+    StaleSample,
+}
+
+impl VisionSampleStatus {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Pending => "pending",
+            Self::NoSample => "no_sample",
+            Self::InvalidatedSample => "invalidated_sample",
+            Self::UnavailableSample => "unavailable_sample",
+            Self::StaleSample => "stale_sample",
+        }
+    }
+}
+
 pub(super) struct LocalVisionHistory {
     context: Option<VisionContext>,
     frames: VecDeque<VisionRecord>,
@@ -255,6 +278,33 @@ impl LocalVisionHistory {
         self.begin_sample_with_environment(context, now, EnvironmentRequest::default())
     }
 
+    /// Deterministically hold an admitted advisory scan and complete it
+    /// without a frame. Tests still exercise the production update/poll
+    /// path, rather than sleeping or changing scan timing.
+    #[cfg(test)]
+    pub(super) fn hold_test_sample(
+        &mut self,
+        context: VisionContext,
+        now: Instant,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let request = self.begin_sample(context, now).expect("fresh test scan");
+        assert!(self.job.is_none());
+        let (release, held) = tokio::sync::oneshot::channel();
+        self.job = Some(VisionJob {
+            request,
+            task: tokio::spawn(async move {
+                let _ = held.await;
+                VisionScan::default()
+            }),
+        });
+        release
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_sample_finished(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.task.is_finished())
+    }
+
     fn begin_sample_with_environment(
         &mut self,
         context: VisionContext,
@@ -361,6 +411,40 @@ impl LocalVisionHistory {
     ) -> bool {
         self.begin_sample(context, requested_at)
             .is_some_and(|request| self.record(request, context, now, frame))
+    }
+
+    pub(super) fn sample_status(
+        &self,
+        current: VisionContext,
+        now: Instant,
+    ) -> (VisionSampleStatus, Option<u128>) {
+        let age_ms = self.job.as_ref().map(|job| {
+            now.saturating_duration_since(job.request.requested_at)
+                .as_millis()
+        });
+        let status = if self.latest_fresh(current, now).is_some() {
+            VisionSampleStatus::Available
+        } else if let Some(job) = &self.job {
+            if self
+                .pending
+                .is_some_and(|request| request.sequence == job.request.sequence)
+                && same_context(job.request.context, current)
+                && within_age(job.request.requested_at, now)
+            {
+                VisionSampleStatus::Pending
+            } else {
+                VisionSampleStatus::InvalidatedSample
+            }
+        } else if let Some(record) = self.frames.back() {
+            if record.frame.is_none() {
+                VisionSampleStatus::UnavailableSample
+            } else {
+                VisionSampleStatus::StaleSample
+            }
+        } else {
+            VisionSampleStatus::NoSample
+        };
+        (status, age_ms)
     }
 
     pub(super) fn latest(&self) -> Option<&LocalVisionFrame> {
@@ -677,6 +761,41 @@ mod tests {
             now,
             middle.map(|cell| frame(request, cell))
         ));
+    }
+
+    #[test]
+    fn diagnostic_status_distinguishes_unavailable_and_expired_samples() {
+        let now = Instant::now();
+        let pose = context(now);
+        let mut history = LocalVisionHistory::default();
+        assert_eq!(
+            history.sample_status(pose, now).0,
+            VisionSampleStatus::NoSample
+        );
+        sample(&mut history, pose, now, None);
+        assert_eq!(
+            history.sample_status(pose, now).0,
+            VisionSampleStatus::UnavailableSample
+        );
+        let next = now + SAMPLE_INTERVAL;
+        let pose = VisionContext {
+            position_observed_at: next,
+            ..pose
+        };
+        sample(&mut history, pose, next, Some(VisionCell::Clear));
+        assert_eq!(
+            history.sample_status(pose, next).0,
+            VisionSampleStatus::Available
+        );
+        let late = next + MAX_AGE + Duration::from_millis(1);
+        let pose = VisionContext {
+            position_observed_at: late,
+            ..pose
+        };
+        assert_eq!(
+            history.sample_status(pose, late).0,
+            VisionSampleStatus::StaleSample
+        );
     }
 
     #[test]

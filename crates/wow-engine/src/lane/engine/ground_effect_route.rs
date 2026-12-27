@@ -127,7 +127,7 @@ impl LaneEngine {
             self.waiting("hostile ground effect blocks this exit; reassessing safe escape".into());
         } else {
             movement.reset_route_progress();
-            movement.ground_effect_retry_at = Some(Instant::now() + EFFECT_ROUTE_RETRY);
+            movement.retry.ground_effect_retry_at = Some(Instant::now() + EFFECT_ROUTE_RETRY);
             self.pending_movement = Some(movement);
             self.waiting(
                 "temporary hostile ground effect blocks the route; waiting before replanning"
@@ -225,7 +225,7 @@ mod tests {
         assert!(risk.allows_step(pos(0.), pos(1.).point));
         assert!(!risk.allows_step(pos(0.), pos(4.).point));
         let original_goal = movement.destination;
-        let original_budget = movement.operation_budget;
+        let original_budget = movement.retry.operation_budget;
         movement.runtime.route = Some(wow_navigation::Route {
             points: vec![pos(0.).point, pos(10.).point],
             cost: 10.,
@@ -237,11 +237,11 @@ mod tests {
         );
         let retained = engine.pending_movement.as_ref().unwrap();
         assert_eq!(retained.destination, original_goal);
-        assert_eq!(retained.operation_budget, original_budget);
+        assert_eq!(retained.retry.operation_budget, original_budget);
         assert!(retained.runtime.route.is_none());
-        assert!(retained.ground_effect_retry_at.unwrap() > Instant::now());
+        assert!(retained.retry.ground_effect_retry_at.unwrap() > Instant::now());
         assert_eq!(
-            retained.route_failures, 0,
+            retained.retry.route_failures, 0,
             "transient hazard is not an unreachable target"
         );
         assert!(

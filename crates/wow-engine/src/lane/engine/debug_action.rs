@@ -415,7 +415,7 @@ impl LaneEngine {
             // and resume action. Only route-local evidence is invalidated.
             movement.reset_route_progress();
             movement.vision_via = None;
-            movement.vision_blocked_since = None;
+            movement.retry.vision_blocked_since = None;
             movement.lifecycle = Default::default();
         }
         Ok(())
@@ -1531,14 +1531,14 @@ mod tests {
             movement.destination.point,
         ));
         movement.runtime.waypoint = 1;
-        movement.route_failures = 1;
+        movement.retry.route_failures = 1;
         movement.lifecycle.dispatched = Some((ActionId(99), StateRevision(7)));
         let (id, work, destination, started, budget) = (
             movement.runtime.id,
             movement.work.id,
             movement.destination,
-            movement.started_at,
-            movement.operation_budget,
+            movement.retry.started_at,
+            movement.retry.operation_budget,
         );
         engine.start_debug_action(request(1, DebugGameplayAction::ReplanRoute {}));
         let updated = engine.pending_movement.as_ref().unwrap();
@@ -1547,12 +1547,12 @@ mod tests {
                 updated.runtime.id,
                 updated.work.id,
                 updated.destination,
-                updated.started_at,
-                updated.operation_budget
+                updated.retry.started_at,
+                updated.retry.operation_budget
             ),
             (id, work, destination, started, budget)
         );
-        assert_eq!(updated.route_failures, 1);
+        assert_eq!(updated.retry.route_failures, 1);
         assert!(updated.runtime.route.is_none());
         assert_eq!(updated.runtime.waypoint, 0);
         assert!(updated.lifecycle.dispatched.is_none());

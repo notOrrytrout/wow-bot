@@ -222,7 +222,7 @@ impl LaneEngine {
             MovementPurpose::GroupFollow(plan.key),
         );
         if let Some(movement) = self.pending_movement.as_mut() {
-            movement.operation_budget = FOLLOW_MOVE_BUDGET;
+            movement.retry.operation_budget = FOLLOW_MOVE_BUDGET;
         }
         true
     }
@@ -254,7 +254,7 @@ impl LaneEngine {
             Ok(plan)
                 if plan.key == key
                     && plan.position.map == active.destination.map
-                    && active.started_at.elapsed() < FOLLOW_MOVE_BUDGET
+                    && active.retry.started_at.elapsed() < FOLLOW_MOVE_BUDGET
                     && plan.position.point.distance(active.destination.point)
                         < FOLLOW_REPLAN_DISTANCE =>
             {
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(key.role, GroupRole::Melee);
         assert_eq!(pending.destination, pos(30.));
         assert_eq!(pending.acceptable_range, 5.);
-        assert_eq!(pending.operation_budget, FOLLOW_MOVE_BUDGET);
+        assert_eq!(pending.retry.operation_budget, FOLLOW_MOVE_BUDGET);
         assert!(pending.resume.is_none() && pending.resume_pending.is_none());
         assert!(
             proxy.try_recv().is_err(),

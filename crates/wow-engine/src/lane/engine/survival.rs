@@ -599,7 +599,7 @@ impl LaneEngine {
             && let Some(scope) = active.static_route_join.pending
             && (Instant::now() >= scope.stop_deadline
                 || (scope.owner.is_quest()
-                    && active.started_at.elapsed() >= active.operation_budget))
+                    && active.retry.started_at.elapsed() >= active.retry.operation_budget))
         {
             let locomotion = wow_navigation::LocomotionMode::from_server_flags(
                 self.state.authoritative.control.mover.is_some(),
@@ -694,7 +694,7 @@ impl LaneEngine {
                 && job.token.epoch == movement.runtime.epoch
                 && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join) if join.scope == scope)
         });
-        if movement.started_at.elapsed() >= movement.operation_budget
+        if movement.retry.started_at.elapsed() >= movement.retry.operation_budget
             || (scope.owner.is_quest() && !matching_worker && Instant::now() >= scope.stop_deadline)
         {
             let terminal = scope.owner.is_quest()
@@ -892,7 +892,7 @@ impl LaneEngine {
                             movement.static_route_join.stop_confirmed = false;
                             movement.last_step = None;
                             movement.awaiting_progress = false;
-                            movement.last_progress_at = Instant::now();
+                            movement.retry.last_progress_at = Instant::now();
                             self.local_vision.clear();
                             self.diagnostic(DiagnosticStream::Navigation,"static_route_join_installed",json!({"movement_id":movement.runtime.id.0,"revision":revision,"via":via,"checked_steps":checked_steps,"destination":movement.destination,"route_target":scope.route_target,"purpose":format!("{:?}",movement.purpose)}));
                             self.pending_movement = Some(movement);
@@ -931,6 +931,9 @@ impl LaneEngine {
                     }
                 }
                 RoutePlanTask::Ordinary(task) => {
+                    let _ = task.await;
+                }
+                RoutePlanTask::Horizon(task) => {
                     let _ = task.await;
                 }
             }
@@ -1013,8 +1016,9 @@ impl LaneEngine {
         let purpose = movement.purpose;
         let started_at = Instant::now();
         let operation_remaining = movement
+            .retry
             .operation_budget
-            .saturating_sub(movement.started_at.elapsed());
+            .saturating_sub(movement.retry.started_at.elapsed());
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             worker_controller.plan_static_obstruction_join(

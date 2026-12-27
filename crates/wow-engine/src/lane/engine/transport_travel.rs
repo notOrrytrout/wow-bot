@@ -150,15 +150,14 @@ impl LaneEngine {
         local_leg: Option<(u32, AuthoredTransportLeg)>,
     ) -> bool {
         let passenger = self.state.authoritative.transport.attached == Some(true);
-        if !passenger
-            && movement
-                .ground_effect_retry_at
-                .is_some_and(|until| Instant::now() < until)
-        {
+        if passenger {
+            // A riding leg is no longer a grounded hazard wait.
+            movement.retry.ground_effect_retry_at = None;
+        } else if movement.retry.hazard_waiting(Instant::now()) {
             self.pending_movement = Some(movement);
             return true;
         }
-        movement.ground_effect_retry_at = None;
+
         use crate::movement::transport::{
             TransportAction, TransportEvidence, TransportPhase, TransportProgress,
             TransportTraversal, advance_transport_with_evidence,
@@ -394,8 +393,8 @@ impl LaneEngine {
             ),
             TransportAction::Complete => {
                 movement.transport = None;
-                movement.started_at = Instant::now();
-                movement.last_progress_at = Instant::now();
+                movement.retry.started_at = Instant::now();
+                movement.retry.last_progress_at = Instant::now();
                 if player.map != movement.destination.map {
                     self.waiting("transport leg completed; selecting the next validated leg toward the travel goal".into());
                 }

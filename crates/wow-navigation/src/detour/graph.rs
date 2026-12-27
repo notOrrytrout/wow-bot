@@ -9,19 +9,29 @@ use super::route::*;
 #[allow(unused_imports)]
 use super::*;
 
+pub(super) const GOAL_REACHABILITY_NODE_LIMIT: usize = 8192;
+
 #[derive(Debug)]
 pub(super) struct RouteGraph {
     edges: HashMap<PolygonRef, Vec<GraphEdge>>,
     components: HashMap<PolygonRef, u32>,
+    incoming: HashMap<PolygonRef, Vec<PolygonRef>>,
     component_count: u32,
 }
 
 impl RouteGraph {
     fn new(edges: HashMap<PolygonRef, Vec<GraphEdge>>) -> Self {
         let (components, component_count) = graph_components(&edges);
+        let mut incoming = HashMap::<PolygonRef, Vec<PolygonRef>>::new();
+        for (&from, outgoing) in &edges {
+            for edge in outgoing {
+                incoming.entry(edge.to).or_default().push(from);
+            }
+        }
         Self {
             edges,
             components,
+            incoming,
             component_count,
         }
     }
@@ -39,6 +49,46 @@ impl RouteGraph {
             (self.components.get(&left), self.components.get(&right)),
             (Some(left), Some(right)) if left == right
         )
+    }
+
+    /// Reachability toward a fixed destination, not weak component membership.
+    /// Reuse incoming edges from this same cached graph, with a bounded work
+    /// budget. Visited nodes have a directed ground path; absence is unknown.
+    pub(super) fn reaching_goal(
+        &self,
+        goal: PolygonRef,
+        wanted: &HashSet<PolygonRef>,
+        ground: impl Fn(PolygonRef) -> bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> HashSet<PolygonRef> {
+        let mut visited = HashSet::from([goal]);
+        let mut pending = VecDeque::from([goal]);
+        let mut remaining = wanted.clone();
+        remaining.remove(&goal);
+        while let Some(node) = pending.pop_front() {
+            if stopped() || visited.len() >= GOAL_REACHABILITY_NODE_LIMIT || remaining.is_empty() {
+                break;
+            }
+            for &source in self.incoming.get(&node).into_iter().flatten() {
+                if ground(source) && visited.insert(source) {
+                    remaining.remove(&source);
+                    pending.push_back(source);
+                }
+            }
+        }
+        visited
+    }
+
+    pub(super) fn weak_neighbors(
+        &self,
+        polygon: PolygonRef,
+    ) -> impl Iterator<Item = PolygonRef> + '_ {
+        self.edges
+            .get(&polygon)
+            .into_iter()
+            .flatten()
+            .map(|edge| edge.to)
+            .chain(self.incoming.get(&polygon).into_iter().flatten().copied())
     }
 
     pub(super) fn edges(&self) -> &HashMap<PolygonRef, Vec<GraphEdge>> {

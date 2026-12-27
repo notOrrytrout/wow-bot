@@ -45,7 +45,7 @@ impl LaneEngine {
             return false;
         };
         let snapshot = Snapshot::from_state(&self.state.authoritative);
-        movement.started_at.elapsed() < ESCORT_MOVEMENT_BUDGET
+        movement.retry.started_at.elapsed() < ESCORT_MOVEMENT_BUDGET
             && attempted == carrier
             && wow_policy::battleground::combat::select_hostile_player_target(&snapshot).is_none()
             && self

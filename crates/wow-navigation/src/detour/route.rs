@@ -335,10 +335,33 @@ fn route_between_loaded_polygons(
                 if attempt == 3 {
                     break;
                 }
-                // If the steep detail is within a polygon, retry a different
-                // portal to that polygon; if it is a transition, exclude
-                // only that directed edge. A valid path may still use other
-                // parts of the same polygon on this or later requests.
+                // If the steep detail is within a polygon, first retry a
+                // different portal to that polygon. If a subsequent attempt
+                // still fails inside the same polygon, exclude all incoming
+                // edges to that polygon in this request-local search so A*
+                // routes around the bad internal seam without relaxing the
+                // baked grade limit.
+                if violation.from_polygon == violation.to_polygon
+                    && attempt >= 1
+                    && violation.to_polygon != start.0
+                    && violation.to_polygon != end.0
+                {
+                    let mut added = false;
+                    for (&from_poly, edges) in graph.edges() {
+                        if edges.iter().any(|e| e.to == violation.to_polygon) {
+                            added |= excluded.insert((from_poly, violation.to_polygon));
+                        }
+                    }
+                    if added {
+                        tracing::debug!(
+                            polygon = ?violation.to_polygon,
+                            attempt,
+                            "excluding polygon with repeated internal grade failure for alternate corridor"
+                        );
+                        continue;
+                    }
+                    break;
+                }
                 let edge = corridor
                     .windows(2)
                     .find(|pair| {
@@ -766,6 +789,27 @@ pub(super) fn corridor_surface_route(
             ) {
                 Ok(route) => Ok(route),
                 Err(error) => {
+                    if corridor.len() >= 8
+                        && let Ok(segmented) = segmented_funnel_corridor_surface_route(
+                            tiles,
+                            graph,
+                            corridor,
+                            start,
+                            end,
+                            sample_spacing,
+                            cancelled,
+                            0,
+                        )
+                        && validate_corridor_order(tiles, graph, corridor, &segmented).is_ok()
+                    {
+                        tracing::debug!(
+                            %error,
+                            corridor_polygons = corridor.len(),
+                            execution_points = segmented.len(),
+                            "funnel route failed at a local seam; kept straight funnel segments around midpoint fallback"
+                        );
+                        return Ok(segmented);
+                    }
                     let fallback = corridor_midpoint_surface_route(
                         tiles,
                         graph,
@@ -1030,6 +1074,129 @@ pub(super) fn push_distinct_point(points: &mut Vec<DetourPoint>, point: DetourPo
     }
 }
 
+fn shared_portal_midpoint(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    from: PolygonRef,
+    to: PolygonRef,
+) -> Result<DetourPoint> {
+    let edge = graph
+        .get(&from)
+        .and_then(|edges| edges.iter().find(|edge| edge.to == to))
+        .context("navigation corridor portal is missing")?;
+    let midpoint = DetourPoint {
+        x: (edge.portal[0].x + edge.portal[1].x) * 0.5,
+        y: (edge.portal[0].y + edge.portal[1].y) * 0.5,
+        z: (edge.portal[0].z + edge.portal[1].z) * 0.5,
+    };
+    surface_point_in_polygon(tiles, from, midpoint)
+}
+
+/// Divide a corridor that failed whole-corridor string-pulling so clean
+/// spans keep straight Detour funnel segments and only the small slice
+/// containing the bad seam drops to the portal-midpoint fallback.
+#[allow(clippy::too_many_arguments)]
+fn segmented_funnel_corridor_surface_route(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    corridor: &[PolygonRef],
+    start: DetourPoint,
+    end: DetourPoint,
+    sample_spacing: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    depth: u8,
+) -> Result<Vec<DetourPoint>> {
+    ensure_route_not_cancelled(cancelled)?;
+    if depth > 0
+        && let Ok(route) =
+            funnel_corridor_surface_route(tiles, graph, corridor, start, end, sample_spacing, false)
+    {
+        return Ok(route);
+    }
+    if corridor.len() < 8 || depth >= 4 {
+        return corridor_midpoint_surface_route(
+            tiles,
+            graph,
+            corridor,
+            start,
+            end,
+            sample_spacing,
+            cancelled,
+        );
+    }
+    let mid = corridor.len() / 2;
+    let seam_left = shared_portal_midpoint(tiles, graph, corridor[mid - 1], corridor[mid])?;
+    let seam_right = surface_point_in_polygon(tiles, corridor[mid], seam_left)?;
+    let mut left = segmented_funnel_corridor_surface_route(
+        tiles,
+        graph,
+        &corridor[..=mid],
+        start,
+        seam_right,
+        sample_spacing,
+        cancelled,
+        depth + 1,
+    )?;
+    let right = segmented_funnel_corridor_surface_route(
+        tiles,
+        graph,
+        &corridor[mid..],
+        seam_right,
+        end,
+        sample_spacing,
+        cancelled,
+        depth + 1,
+    )?;
+    left.extend(right.into_iter().skip(1));
+    collapse_exact_point_loops(&mut left, None);
+    Ok(left)
+}
+
+/// Remove exact closed loops (`P -> ... -> P`) emitted when adjacent portals
+/// clamp to the same vertex. Every retained edge is an original route segment.
+fn collapse_exact_point_loops(
+    route: &mut Vec<DetourPoint>,
+    mut sample_polygons: Option<&mut Vec<usize>>,
+) {
+    let key = |p: DetourPoint| [p.x, p.y, p.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+    let mut seen: HashMap<[u32; 3], usize> = HashMap::new();
+    let mut out_pts: Vec<DetourPoint> = Vec::with_capacity(route.len());
+    let mut out_polys: Vec<usize> = sample_polygons
+        .as_ref()
+        .map_or_else(Vec::new, |p| Vec::with_capacity(p.len()));
+    let polys = sample_polygons
+        .as_deref_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let mut poly_iter = polys.into_iter();
+    for point in route.drain(..) {
+        let poly = poly_iter.next();
+        if out_pts.last().copied() == Some(point) {
+            continue;
+        }
+        let k = key(point);
+        if let Some(&prev_idx) = seen.get(&k) {
+            for removed in out_pts.drain(prev_idx + 1..) {
+                seen.remove(&key(removed));
+            }
+            if let Some(poly) = poly {
+                out_polys.truncate(prev_idx + 1);
+                out_polys[prev_idx] = poly;
+            }
+            continue;
+        }
+        seen.insert(k, out_pts.len());
+        out_pts.push(point);
+        if let Some(poly) = poly {
+            out_polys.push(poly);
+        }
+    }
+    *route = out_pts;
+    if let Some(target) = sample_polygons {
+        *target = out_polys;
+    }
+}
+
 pub(super) fn corridor_midpoint_surface_route(
     tiles: &[DetourTile],
     graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
@@ -1083,16 +1250,7 @@ pub(super) fn corridor_midpoint_surface_route(
         }
 
         let target = if let Some(next) = corridor.get(index + 1).copied() {
-            let edge = graph
-                .get(&polygon)
-                .and_then(|edges| edges.iter().find(|edge| edge.to == next))
-                .context("navigation corridor portal is missing")?;
-            let midpoint = DetourPoint {
-                x: (edge.portal[0].x + edge.portal[1].x) * 0.5,
-                y: (edge.portal[0].y + edge.portal[1].y) * 0.5,
-                z: (edge.portal[0].z + edge.portal[1].z) * 0.5,
-            };
-            surface_point_in_polygon(tiles, polygon, midpoint)?
+            shared_portal_midpoint(tiles, graph, polygon, next)?
         } else {
             surface_point_in_polygon(tiles, polygon, end)?
         };
@@ -1113,6 +1271,7 @@ pub(super) fn corridor_midpoint_surface_route(
     if route.len() < 2 {
         route.push(surface_point_in_polygon(tiles, first, end)?);
     }
+    collapse_exact_point_loops(&mut route, Some(&mut sample_polygons));
 
     // The portal-midpoint route is our conservative fallback when the standard
     // funnel cannot fit the corridor. It is safe but can look mechanically
@@ -2199,5 +2358,37 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[test]
+    fn anvilmar_doorway_exit_and_entry_routes_succeed_with_deployed_assets() {
+        let dir = std::path::Path::new("/Volumes/SSD/WoWDev/azeroth-server/data/mmaps");
+        if !dir.exists() {
+            return;
+        }
+        let cache = super::super::NavigationData::new(dir).unwrap();
+        let inside = (-6063.0444, 387.1657, 392.7627);
+        let outside = (-6222.47, 688.973, 383.2498);
+        let exit = cache
+            .route(0, inside, outside, false)
+            .expect("Anvilmar exit route should find a valid corridor");
+        assert!(exit.len() >= 2);
+        let entry = cache
+            .route(0, outside, inside, false)
+            .expect("Anvilmar entry route should find a valid corridor");
+        assert!(entry.len() >= 2);
+    }
+
+    #[test]
+    fn route_grade_supported_still_rejects_steep_same_polygon_detail_step() {
+        let from = DetourPoint::from_wow(-6081.026, 396.05124, 393.8244).unwrap();
+        let to = DetourPoint::from_wow(-6081.0464, 396.29227, 394.41238).unwrap();
+        let agent = crate::vmap::GroundAgent {
+            radius: 0.6,
+            height: 2.0,
+            slope_degrees: 60.0,
+            climb: 1.6,
+        };
+        assert!(!route_grade_supported(from, to, agent, agent));
     }
 }

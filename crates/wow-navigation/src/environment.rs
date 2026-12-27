@@ -11,7 +11,7 @@ use std::{
 };
 use wow_domain::WorldPosition;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalEnvironment {
     Indoor,
@@ -46,7 +46,7 @@ impl EnvironmentTables {
             LocalEnvironment::Outdoor
         })
     }
-    fn wmo(&self, area: crate::vmap::WmoArea) -> LocalEnvironment {
+    pub(crate) fn wmo(&self, area: crate::vmap::WmoArea) -> LocalEnvironment {
         let key = [area.root_id, area.adt_id, area.group_id];
         let override_flags = self
             .wmo_overrides
@@ -65,6 +65,7 @@ impl EnvironmentTables {
 pub struct LocalEnvironmentEvidence {
     pub environment: LocalEnvironment,
     pub source: EnvironmentSource,
+    pub(crate) placement: Option<crate::vmap::WmoPlacementIdentity>,
     origin: WorldPosition,
     sampled_at: Instant,
     assets: Vec<(PathBuf, AssetIdentity)>,
@@ -92,12 +93,14 @@ impl LocalEnvironmentEvidence {
         let unknown = Self {
             environment: LocalEnvironment::Unknown,
             source: EnvironmentSource::Unknown,
+            placement: None,
             origin,
             sampled_at: at,
             assets: vec![],
         };
         let Some(wmo) = wmo else { return unknown };
         let mut assets = wmo.assets;
+        let placement = wmo.placement;
         if let Some((height, area)) = wmo.contact {
             // A positively identified interior floor is negative evidence even
             // if terrain under the structure is missing. An outdoor decision
@@ -107,6 +110,7 @@ impl LocalEnvironmentEvidence {
                 return Self {
                     environment,
                     source: EnvironmentSource::WmoGroup,
+                    placement,
                     origin,
                     sampled_at: at,
                     assets,
@@ -126,6 +130,7 @@ impl LocalEnvironmentEvidence {
             return Self {
                 environment,
                 source: EnvironmentSource::WmoGroup,
+                placement,
                 origin,
                 sampled_at: at,
                 assets,
@@ -144,6 +149,7 @@ impl LocalEnvironmentEvidence {
         Self {
             environment,
             source: EnvironmentSource::TerrainArea,
+            placement: None,
             origin,
             sampled_at: at,
             assets,
@@ -173,6 +179,7 @@ mod tests {
         let terrain = || Some((1, 42., path.clone(), identity));
         let probe = |contact| {
             Some(AreaFloorProbe {
+                placement: None,
                 contact,
                 assets: vec![(path.clone(), identity)],
             })

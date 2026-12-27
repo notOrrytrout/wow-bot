@@ -66,7 +66,7 @@ mod route;
 mod surface;
 mod vision;
 
-pub use cache::NavigationData;
+pub use cache::{GoalConnection, GoalOpeningTopology, NavigationData};
 pub use format::{
     DetailMesh, DetourPoint, DetourTile, DetourTileHeader, MmapTile, NavMeshParams, NavPolygon,
     OffMeshConnection, PolygonPoint,
@@ -77,13 +77,15 @@ pub use surface::{
 };
 pub use vision::{
     LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, MAX_VALIDATED_GROUND_STEP_YARDS,
-    RouteVisionEvidence, VISION_COLUMNS, VISION_FOV_DEGREES, VISION_MAX_AGE,
-    VISION_MAX_FACING_DELTA, VISION_MAX_ORIGIN_DELTA, VISION_RANGE_YARDS, VISION_ROWS,
-    VISION_UPDATE_INTERVAL, VisionCell, VisionOriginSupport,
+    RouteVisionEvidence, VISION_COLUMNS, VISION_FAR_COLUMNS, VISION_FAR_RADII, VISION_FOV_DEGREES,
+    VISION_MAX_AGE, VISION_MAX_FACING_DELTA, VISION_MAX_ORIGIN_DELTA, VISION_NEAR_RADII,
+    VISION_NEAR_RANGE_YARDS, VISION_NEAR_ROWS, VISION_RANGE_YARDS, VISION_ROWS,
+    VISION_UPDATE_INTERVAL, VisionCell, VisionCorridorHint, VisionDirectionalEvidence,
+    VisionDirectionalReason, VisionOriginSupport,
 };
 pub(crate) use vision::{
-    VISION_COLLISION_ROWS, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
-    local_vision_points, observed_ground_height,
+    VISION_COLLISION_PROBE_LIMIT, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
+    local_vision_points, observed_ground_height, vision_probe_index,
 };
 
 /// Semantic endpoint involved in a navigation projection failure.

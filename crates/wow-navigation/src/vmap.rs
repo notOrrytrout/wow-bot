@@ -238,7 +238,7 @@ impl CollisionModel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WmoArea {
     pub root_id: i32,
     pub adt_id: i32,
@@ -246,8 +246,27 @@ pub(crate) struct WmoArea {
     pub flags: u32,
 }
 
+/// Exact parsed WMO placement, not a guessed building or doorway label.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WmoPlacementIdentity {
+    pub root_id: i32,
+    pub adt_id: i32,
+    pub model: String,
+    pub origin: [u64; 3],
+    pub rotation: [[u64; 3]; 3],
+    pub scale: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WmoEntranceSeam {
+    pub boundary: [Vec3; 2],
+    pub sides: [Vec3; 2],
+    pub areas: [WmoArea; 2],
+    pub placement: WmoPlacementIdentity,
+}
 pub(crate) struct AreaFloorProbe {
     pub contact: Option<(f32, WmoArea)>,
+    pub placement: Option<WmoPlacementIdentity>,
     pub assets: Vec<(PathBuf, AssetIdentity)>,
 }
 
@@ -392,15 +411,181 @@ pub(crate) struct FloorCache {
     models: BTreeMap<PathBuf, ModelEntry>,
     model_order: VecDeque<PathBuf>,
     cached_faces: usize,
+    // Only an explicit offline catalog survey enables asset recording.
+    catalog_assets: Option<BTreeMap<PathBuf, AssetIdentity>>,
 }
 
 impl FloorCache {
+    pub(crate) fn begin_catalog_assets(&mut self) {
+        self.catalog_assets = Some(BTreeMap::new());
+    }
+    pub(crate) fn finish_catalog_assets(&mut self) -> BTreeMap<PathBuf, AssetIdentity> {
+        self.catalog_assets.take().unwrap_or_default()
+    }
+    fn record_catalog_asset(&mut self, path: &Path, identity: AssetIdentity) {
+        if let Some(assets) = self.catalog_assets.as_mut() {
+            assets.entry(path.to_owned()).or_insert(identity);
+        }
+    }
+
+    /// Explicit offline selected-placement survey. Find an exact shared
+    /// triangle boundary carrying opposing existing WMO group semantics.
+    /// Neither a seam nor its span is physical doorway clearance.
+    pub(crate) fn entrance_seams(
+        &mut self,
+        root: &Path,
+        map: u32,
+        grid: [u32; 2],
+        model_name: &str,
+        tables: &crate::environment::EnvironmentTables,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<WmoEntranceSeam> {
+        use crate::environment::LocalEnvironment;
+        let Some(_) = self.tiled_map(root, map) else {
+            return Vec::new();
+        };
+        if grid.iter().any(|&v| v >= 64) {
+            return Vec::new();
+        }
+        let [x, y] = grid;
+        let path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
+        let Some(placements) = self.tile(&path) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for placement in placements.iter().filter(|placement| {
+            placement.wmo
+                && placement
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(model_name)
+        }) {
+            if cancelled() {
+                break;
+            }
+            let Some(path) = placement.path.as_ref() else {
+                continue;
+            };
+            let (_, Some(model)) = self.model(path) else {
+                continue;
+            };
+            let identity = WmoPlacementIdentity {
+                root_id: model.root_id,
+                adt_id: placement.adt_id,
+                model: model_name.to_owned(),
+                origin: placement.origin.map(f64::to_bits),
+                rotation: placement.rotation.map(|row| row.map(f64::to_bits)),
+                scale: placement.scale.to_bits(),
+            };
+            type EdgeKey = ([i64; 3], [i64; 3]);
+            #[derive(Clone, Copy)]
+            struct SideFace {
+                area: WmoArea,
+                edge: [Point; 2],
+                other: Point,
+                label: LocalEnvironment,
+            }
+            let mut shared = BTreeMap::<EdgeKey, Vec<SideFace>>::new();
+            for group in &model.groups {
+                let area = WmoArea {
+                    root_id: model.root_id,
+                    adt_id: placement.adt_id,
+                    group_id: group.group_id,
+                    flags: group.flags,
+                };
+                let label = tables.wmo(area);
+                for face in &group.faces {
+                    if cancelled() {
+                        return result;
+                    }
+                    let [a, b, c] = face.points.map(|point| placement.world(point));
+                    // Broad floor-like discovery only; each actual accepted
+                    // leg later checks the specific baked agent grade.
+                    let normal = cross(sub(b, a), sub(c, a));
+                    let length = norm2(normal).sqrt();
+                    if length <= 1e-9 || normal[2].abs() / length < 0.5 {
+                        continue;
+                    }
+                    for (u, v, w) in [(a, b, c), (b, c, a), (c, a, b)] {
+                        if norm2(sub(u, v)).sqrt() < 0.35 {
+                            continue;
+                        }
+                        let key = |p: Point| p.map(|v| (v * 100.).round() as i64);
+                        let (u_key, v_key) = (key(u), key(v));
+                        let edge_key = if u_key <= v_key {
+                            (u_key, v_key)
+                        } else {
+                            (v_key, u_key)
+                        };
+                        shared.entry(edge_key).or_default().push(SideFace {
+                            area,
+                            edge: [u, v],
+                            other: w,
+                            label,
+                        });
+                    }
+                }
+            }
+            let vec = |p: Point| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+            for faces in shared.values() {
+                if cancelled() || result.len() >= 4096 {
+                    return result;
+                }
+                let Some(outside) = faces
+                    .iter()
+                    .find(|face| face.label == LocalEnvironment::Outdoor)
+                else {
+                    continue;
+                };
+                let Some(inside) = faces
+                    .iter()
+                    .find(|face| face.label == LocalEnvironment::Indoor)
+                else {
+                    continue;
+                };
+                let [u, v] = outside.edge;
+                let [r, s] = inside.edge;
+                let close = |a, b| norm2(sub(a, b)).sqrt() < 0.02;
+                if !(close(u, r) && close(v, s) || close(u, s) && close(v, r)) {
+                    continue;
+                }
+                let midpoint: Point = std::array::from_fn(|i| (u[i] + v[i]) * 0.5);
+                let side = |face: &SideFace| {
+                    let run = (face.other[0] - midpoint[0]).hypot(face.other[1] - midpoint[1]);
+                    if run < 0.0001 {
+                        return None;
+                    }
+                    let f = (0.8 / run).min(0.8);
+                    Some(vec(std::array::from_fn(|i| {
+                        midpoint[i] + f * (face.other[i] - midpoint[i])
+                    })))
+                };
+                let Some((a, b)) = side(outside).zip(side(inside)) else {
+                    continue;
+                };
+                if a.distance(b) < 0.1 {
+                    continue;
+                }
+                result.push(WmoEntranceSeam {
+                    boundary: [vec(u), vec(v)],
+                    sides: [a, b],
+                    areas: [outside.area, inside.area],
+                    placement: identity.clone(),
+                });
+            }
+        }
+        result
+    }
+
     // Global/non-tiled map models are not covered by the tile placement
     // reader. Do not interpret a tile list as complete static coverage on
     // such a map. The server stores the tiled flag immediately after magic.
     fn tiled_map(&mut self, root: &Path, map: u32) -> Option<(PathBuf, AssetIdentity)> {
         let path = root.join(format!("{map:03}.vmtree"));
         let identity = asset_identity(&path)?;
+        self.record_catalog_asset(&path, identity);
         let tiled = if let Some((_, tiled)) = self
             .tiled_maps
             .get(&path)
@@ -425,6 +610,7 @@ impl FloorCache {
 
     fn tile(&mut self, path: &Path) -> Option<Arc<Vec<Placement>>> {
         let identity = asset_identity(path)?;
+        self.record_catalog_asset(path, identity);
         if let Some((_, placements)) = self.tiles.get(path).filter(|(known, _)| *known == identity)
         {
             touch(&mut self.tile_order, path);
@@ -449,6 +635,9 @@ impl FloorCache {
 
     fn model(&mut self, path: &Path) -> ModelEntry {
         let identity = asset_identity(path);
+        if let Some(identity) = identity {
+            self.record_catalog_asset(path, identity);
+        }
         if let Some(entry) = self.models.get(path).filter(|entry| entry.0 == identity) {
             touch(&mut self.model_order, path);
             return entry.clone();
@@ -549,8 +738,19 @@ impl FloorCache {
         }
         let mut assets = result.assets;
         assets.push((tree, identity));
+        let placement = result.best.as_ref().and_then(|floor| {
+            Some(WmoPlacementIdentity {
+                root_id: floor.area.root_id,
+                adt_id: floor.area.adt_id,
+                model: floor.model.file_name()?.to_str()?.to_owned(),
+                origin: floor.placement_origin.map(f64::to_bits),
+                rotation: floor.rotation.map(|row| row.map(f64::to_bits)),
+                scale: floor.scale.to_bits(),
+            })
+        });
         Some(AreaFloorProbe {
             contact: result.best.map(|floor| (floor.position.z, floor.area)),
+            placement,
             assets,
         })
     }
@@ -1451,6 +1651,58 @@ mod tests {
         data.extend(name.as_bytes());
         data.extend([0; 4]);
         data
+    }
+
+    #[test]
+    fn separating_sweep_never_deepens_crosses_or_hits_another_face() {
+        let root = FixtureDirectory::new();
+        let tile = root.0.join("000_32_31.vmtile");
+        fs::write(root.0.join("000.vmtree"), b"VMAP_4.8\x01NODE").unwrap();
+        let wall = model_bytes([[0., -1., 0.], [0., 1., 0.], [0., 0., 2.]]);
+        fs::write(root.0.join("fixture.m2.vmo"), &wall).unwrap();
+        let first = tile_bytes(
+            "fixture.m2",
+            5,
+            [11., -10., 0.],
+            [11., -11., 0.],
+            [11., -9., 2.],
+        );
+        fs::write(&tile, &first).unwrap();
+        let mut cache = FloorCache::default();
+        let from = Vec3::new(10.6, -10., 0.);
+        let away = Vec3::new(10., -10., 0.);
+        assert_eq!(
+            cache.clearance(&root.0, 0, from, away, agent()),
+            StaticClearance::Separating
+        );
+        assert_eq!(
+            cache.clearance(&root.0, 0, from, Vec3::new(10.8, -10., 0.), agent()),
+            StaticClearance::Blocked
+        );
+        assert_eq!(
+            cache.clearance(&root.0, 0, from, Vec3::new(11.4, -10., 0.), agent()),
+            StaticClearance::Blocked
+        );
+        let second = tile_bytes(
+            "second.m2",
+            5,
+            [9.6, -10., 0.],
+            [9.6, -11., 0.],
+            [9.6, -9., 2.],
+        );
+        let mut both = first;
+        both[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        both.extend_from_slice(&second[12..]);
+        fs::write(&tile, &both).unwrap();
+        assert_eq!(
+            cache.clearance(&root.0, 0, from, away, agent()),
+            StaticClearance::Unknown
+        );
+        fs::write(root.0.join("second.m2.vmo"), &wall).unwrap();
+        assert_eq!(
+            cache.clearance(&root.0, 0, from, away, agent()),
+            StaticClearance::Blocked
+        );
     }
 
     #[test]

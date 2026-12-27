@@ -10,6 +10,8 @@ use wow_domain::{Vec3, WorldPosition};
 pub struct LocalGeometrySample {
     sampled_at: Instant,
     pub points: Vec<LocalSurfaceSample>,
+    // Identity of the very same selected support sample, not another floor query.
+    pub(crate) exact_surfaces: Vec<Option<super::surface::RouteSurface>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +25,11 @@ pub enum LocalRouteAssessment {
 
 impl LocalGeometrySample {
     pub(super) fn new(sampled_at: Instant, points: Vec<LocalSurfaceSample>) -> Self {
-        Self { sampled_at, points }
+        Self {
+            sampled_at,
+            points,
+            exact_surfaces: Vec::new(),
+        }
     }
 
     /// Only fresh, complete samples with bounded floor changes authorize a step.
@@ -76,16 +82,59 @@ impl LocalGeometrySample {
 
 /// Advisory polar fan. Like the compact segment sensor, this only observes
 /// static navmesh support; it is not a route search or a movement authority.
-// Keep the original 2-yard radial and 10-degree angular sampling.
-pub const VISION_COLUMNS: usize = 18;
-pub const VISION_ROWS: usize = 20;
+// One observation batch: dense exact-axis near rays, independent coarse far rays.
+pub const VISION_COLUMNS: usize = 19;
+pub const VISION_NEAR_RADII: [f32; 11] = [0.25, 0.5, 1., 1.5, 2., 3., 4., 6., 8., 10., 12.];
+pub const VISION_FAR_RADII: [f32; 8] = [15., 18., 21., 24., 28., 32., 36., 40.];
+pub const VISION_NEAR_ROWS: usize = VISION_NEAR_RADII.len();
+pub const VISION_FAR_COLUMNS: usize = 18;
+pub const VISION_ROWS: usize = VISION_NEAR_ROWS + VISION_FAR_RADII.len();
 pub const VISION_RANGE_YARDS: f32 = 40.0;
+pub const VISION_NEAR_RANGE_YARDS: f32 = 12.0;
 pub const VISION_FOV_DEGREES: f32 = 180.0;
-pub const VISION_PROBE_COUNT: usize = 1 + VISION_ROWS * VISION_COLUMNS;
-// Only the original ten-yard near field may affect local obstruction/drop
-// decisions. The farther cells are advisory preview and an opening tie-break.
-const NEAR_VISION_ROWS: usize = 5;
-pub(crate) const VISION_COLLISION_ROWS: usize = NEAR_VISION_ROWS;
+pub const VISION_PROBE_COUNT: usize =
+    1 + VISION_NEAR_ROWS * VISION_COLUMNS + VISION_FAR_RADII.len() * VISION_FAR_COLUMNS;
+pub(crate) const VISION_COLLISION_PROBE_LIMIT: usize = 90;
+const NEAR_VISION_ROWS: usize = VISION_NEAR_ROWS;
+
+// Storage is rectangular to keep one frame; the final column of each far
+// row is unused, never sampled, and must remain Unknown.
+pub(crate) const fn vision_row_columns(row: usize) -> usize {
+    if row < NEAR_VISION_ROWS {
+        VISION_COLUMNS
+    } else {
+        VISION_FAR_COLUMNS
+    }
+}
+
+pub(crate) const fn vision_probe_index(row: usize, column: usize) -> usize {
+    assert!(row < VISION_ROWS && column < vision_row_columns(row));
+    if row < NEAR_VISION_ROWS {
+        1 + row * VISION_COLUMNS + column
+    } else {
+        1 + NEAR_VISION_ROWS * VISION_COLUMNS
+            + (row - NEAR_VISION_ROWS) * VISION_FAR_COLUMNS
+            + column
+    }
+}
+
+fn radius(row: usize) -> f32 {
+    if row < NEAR_VISION_ROWS {
+        VISION_NEAR_RADII[row]
+    } else {
+        VISION_FAR_RADII[row - NEAR_VISION_ROWS]
+    }
+}
+
+fn angle_offset(row: usize, column: usize) -> f32 {
+    let degrees = if row < NEAR_VISION_ROWS {
+        column as f32 * 10. - 90.
+    } else {
+        column as f32 * 10. - 85.
+    };
+    degrees.to_radians()
+}
+
 pub const VISION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 pub const VISION_MAX_AGE: Duration = Duration::from_secs(1);
 pub const VISION_MAX_ORIGIN_DELTA: f32 = 3.0;
@@ -95,8 +144,10 @@ const SAME_FLOOR_TOLERANCE: f32 = 1.0;
 const AMBIGUOUS_SCORE_MARGIN: f32 = 0.75;
 const OPENING_ROWS: usize = 3;
 const ROUTE_ASSESSMENT_WAYPOINTS: usize = 128;
-const CELL_DEPTH: f32 = VISION_RANGE_YARDS / VISION_ROWS as f32;
-const CENTER_COLUMNS: std::ops::RangeInclusive<usize> = VISION_COLUMNS / 2 - 1..=VISION_COLUMNS / 2;
+const ROUTE_SAMPLE_RADII: [f32; 10] = [0.25, 0.5, 1., 1.5, 2., 3., 4., 6., 8., 10.];
+const CENTER_CHECK_ROWS: usize = 6;
+const CENTER_COLUMNS: std::ops::RangeInclusive<usize> =
+    VISION_COLUMNS / 2 - 1..=VISION_COLUMNS / 2 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,16 +227,46 @@ pub enum VisionOriginSupport {
     VerifiedContact,
 }
 
+/// Advisory near-field corridor bounded by adjacent continuous observed rays.
+/// The sampled chain is not an executable path: only the exact ground planner
+/// may prove the seams, intervening geometry, grade and body clearance.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct VisionCorridorHint {
+    pub left_angle: f32,
+    pub right_angle: f32,
+    pub depth_yards: f32,
+    pub min_height: f32,
+    pub max_height: f32,
+    pub samples: Vec<Vec3>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionDirectionalReason {
+    ClearToNearFieldLimit,
+    StaticObstruction,
+    UnsupportedGround,
+    UnsafeElevation,
+    Unknown,
+    Occluded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct VisionDirectionalEvidence {
+    pub heading: f32,
+    pub checked_depth_yards: f32,
+    pub reason: VisionDirectionalReason,
+}
+
 impl LocalVisionFrame {
     /// Missing or occluded samples limit indicated clearance, but do not
     /// count as confirmed obstacles. Only near-center evidence is actionable.
     pub fn verified_center_blocked(&self) -> bool {
         CENTER_COLUMNS.clone().any(|column| {
-            self.cells[0][column] == VisionCell::Blocked
-                || self.static_clearance[0][column] == StaticClearance::Blocked
-                || (self.cells[0][column] == VisionCell::Clear
-                    && (self.cells[1][column] == VisionCell::Blocked
-                        || self.static_clearance[1][column] == StaticClearance::Blocked))
+            (0..CENTER_CHECK_ROWS).any(|row| {
+                self.cells[row][column] == VisionCell::Blocked
+                    || self.static_clearance[row][column] == StaticClearance::Blocked
+            })
         })
     }
 
@@ -219,66 +300,65 @@ impl LocalVisionFrame {
         let Some(points) = local_vision_points(self.origin, self.facing) else {
             return Vec::new();
         };
-        let same_floor_through_opening = |column: usize| {
-            (0..OPENING_ROWS).all(|row| {
-                self.cells[row][column] == VisionCell::Clear
-                    && (if require_static {
-                        self.static_clearance[row][column] == StaticClearance::Clear
-                    } else {
-                        self.static_clearance[row][column] != StaticClearance::Blocked
-                    })
-                    && self.ground_heights[row][column].is_some_and(|height| {
-                        height.is_finite()
-                            && if self.origin_support == VisionOriginSupport::VerifiedContact {
-                                self.surface_anchor_z.is_some_and(|anchor| {
-                                    (height - anchor).abs() <= SAME_FLOOR_TOLERANCE
-                                })
-                            } else {
-                                (height - self.origin.point.z).abs() <= SAME_FLOOR_TOLERANCE
-                            }
-                    })
-            })
+        let depth = |column: usize| {
+            (0..NEAR_VISION_ROWS)
+                .take_while(|&row| {
+                    self.cells[row][column] == VisionCell::Clear
+                        && (if require_static {
+                            self.static_clearance[row][column] == StaticClearance::Clear
+                        } else {
+                            self.static_clearance[row][column] != StaticClearance::Blocked
+                        })
+                        && self.ground_heights[row][column].is_some_and(|height| {
+                            height.is_finite()
+                                && (height - self.surface_anchor_z.unwrap_or(self.origin.point.z))
+                                    .abs()
+                                    <= SAME_FLOOR_TOLERANCE
+                        })
+                })
+                .count()
         };
-        // Rank the guaranteed clear width/depth before the angle, with a
-        // deterministic tie. A side waypoint is at least 25 degrees off the
-        // center and at the third (five-yard) cell center.
         let center = VISION_COLUMNS / 2;
-        let mut candidates: Vec<_> = [center - 3, center + 2, center - 4, center + 3]
+        let mut candidates: Vec<_> = [center - 3, center + 3, center - 4, center + 4]
             .into_iter()
             .filter_map(|column| {
-                let left = column - 1;
-                let right = column + 1;
-                let clear_width = [left, column, right]
-                    .into_iter()
-                    .filter(|&adjacent| same_floor_through_opening(adjacent))
-                    .count();
-                if clear_width < 2 || !same_floor_through_opening(column) {
+                let own = depth(column);
+                let left = depth(column - 1);
+                let right = depth(column + 1);
+                let shared = own.min(left.max(right));
+                if shared < OPENING_ROWS {
                     return None;
                 }
-                let depth = self
-                    .cells
-                    .iter()
-                    .take_while(|row| row[column] == VisionCell::Clear)
-                    .count();
-                Some((column, clear_width, depth.min(NEAR_VISION_ROWS), depth))
+                let width = 1 + usize::from(left >= shared) + usize::from(right >= shared);
+                // A nearby verified turn may be short; ordinary opening
+                // waypoints remain modest (at most six yards).
+                let row = (shared - 1).min(7);
+                // Independent far support only breaks near-field ties.
+                let preview = [column - 1, column]
+                    .into_iter()
+                    .map(|ray| {
+                        (NEAR_VISION_ROWS..VISION_ROWS)
+                            .take_while(|&row| self.cells[row][ray] == VisionCell::Clear)
+                            .count()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                Some((column, width, shared, preview, row))
             })
             .collect();
-        candidates.sort_by_key(|&(column, width, near_depth, preview_depth)| {
-            // Preserve near-field width/depth first. Far preview can only
-            // break ties between equally supported near openings.
+        candidates.sort_by_key(|&(column, width, near_depth, preview_depth, _)| {
             std::cmp::Reverse((
                 width,
                 near_depth,
                 preview_depth,
-                usize::MAX - (column * 2 + 1).abs_diff(VISION_COLUMNS),
+                usize::MAX - column.abs_diff(center),
                 column,
             ))
         });
         candidates
             .into_iter()
-            .filter_map(|(column, _, _, _)| {
-                let row = OPENING_ROWS - 1;
-                let point = points[1 + row * VISION_COLUMNS + column];
+            .filter_map(|(column, _, _, _, row)| {
+                let point = points[vision_probe_index(row, column)];
                 Some(Vec3::new(
                     point[0],
                     point[1],
@@ -288,8 +368,119 @@ impl LocalVisionFrame {
             .collect()
     }
 
+    /// Report the first limiting evidence along each near-field direction.
+    /// Unknown static body clearance remains unknown; sampled mesh support
+    /// cannot identify a wall, furniture item, or observed NPC by itself.
+    pub fn directional_evidence(&self) -> Vec<VisionDirectionalEvidence> {
+        (0..VISION_COLUMNS)
+            .map(|column| {
+                let heading = self.facing + angle_offset(0, column);
+                let mut depth = 0.;
+                let mut reason = VisionDirectionalReason::ClearToNearFieldLimit;
+                for row in 0..NEAR_VISION_ROWS {
+                    reason = match (self.cells[row][column], self.static_clearance[row][column]) {
+                        (_, StaticClearance::Blocked) => VisionDirectionalReason::StaticObstruction,
+                        (VisionCell::Blocked, _) => VisionDirectionalReason::UnsupportedGround,
+                        (VisionCell::UnsafeDrop, _) => VisionDirectionalReason::UnsafeElevation,
+                        (VisionCell::Occluded, _) => VisionDirectionalReason::Occluded,
+                        (VisionCell::Clear, StaticClearance::Clear) => {
+                            depth = radius(row);
+                            continue;
+                        }
+                        _ => VisionDirectionalReason::Unknown,
+                    };
+                    break;
+                }
+                VisionDirectionalEvidence {
+                    heading,
+                    checked_depth_yards: depth,
+                    reason,
+                }
+            })
+            .collect()
+    }
+
+    /// Offer a bounded set of near-field continuous support gradients for the
+    /// existing route planner, including ascending or descending rays. Every
+    /// contributing cell has independent static Clear evidence; the sampler
+    /// already tested local grade on each radial leg. Adjacent rays establish
+    /// a surveyed angular bound, not a proven lateral crossing.
+    pub fn ranked_connected_corridors(&self) -> Vec<VisionCorridorHint> {
+        let Some(points) = local_vision_points(self.origin, self.facing) else {
+            return Vec::new();
+        };
+        if !matches!(
+            self.origin_support,
+            VisionOriginSupport::Navmesh | VisionOriginSupport::VerifiedContact
+        ) {
+            return Vec::new();
+        }
+        let depth = |column: usize| {
+            (0..NEAR_VISION_ROWS)
+                .take_while(|&row| {
+                    self.cells[row][column] == VisionCell::Clear
+                        && self.static_clearance[row][column] == StaticClearance::Clear
+                        && self.ground_heights[row][column].is_some_and(f32::is_finite)
+                })
+                .count()
+        };
+        let mut candidates = Vec::new();
+        for column in 1..VISION_COLUMNS - 1 {
+            let left = depth(column - 1);
+            let right = depth(column + 1);
+            let center = depth(column);
+            let shared_depth = center.min(left.max(right));
+            if shared_depth < OPENING_ROWS {
+                continue;
+            }
+            let low = column - usize::from(left >= shared_depth);
+            let high = column + usize::from(right >= shared_depth);
+            let mut min_height = self.origin.point.z;
+            let mut max_height = self.origin.point.z;
+            let mut samples = Vec::with_capacity(shared_depth);
+            for row in 0..shared_depth {
+                let height = self.ground_heights[row][column].expect("finite surveyed height");
+                let point = points[vision_probe_index(row, column)];
+                samples.push(Vec3::new(point[0], point[1], height));
+                for ray in low..=high {
+                    let height = self.ground_heights[row][ray].expect("finite surveyed height");
+                    min_height = min_height.min(height);
+                    max_height = max_height.max(height);
+                }
+            }
+            let left_angle = self.facing + angle_offset(0, low);
+            let right_angle = self.facing + angle_offset(0, high);
+            let hint = VisionCorridorHint {
+                left_angle,
+                right_angle,
+                depth_yards: radius(shared_depth - 1),
+                min_height,
+                max_height,
+                samples,
+            };
+            candidates.push((
+                shared_depth,
+                high - low,
+                column.abs_diff(VISION_COLUMNS / 2),
+                hint,
+            ));
+        }
+        candidates.sort_by_key(|(depth, width, center_offset, _)| {
+            (
+                std::cmp::Reverse(*depth),
+                std::cmp::Reverse(*width),
+                *center_offset,
+            )
+        });
+        candidates
+            .into_iter()
+            .take(4)
+            .map(|(_, _, _, hint)| hint)
+            .collect()
+    }
+
     /// Compare existing near-field observations with a bounded route prefix.
-    /// Inspect the original fan cells at five fixed distances along the path;
+    /// Inspect the original fan cells at bounded nonuniform distances along the path;
     /// there is no additional tile load or scan. Samples outside the fan,
     /// repeated cells and incompatible heights are unknown, not obstacles.
     /// Callers must still validate all candidate routes and executed steps.
@@ -303,10 +494,120 @@ impl LocalVisionFrame {
         if !self.is_fresh(now, current, facing) {
             return None;
         }
+        self.assess_world_route(current, points, NEAR_VISION_ROWS)
+    }
+
+    /// Query an advisory future anchor in the world-space fan without
+    /// pretending that the actor already occupies it. Freshness remains
+    /// anchored to the actual current pose. Far samples carry support only,
+    /// never static clearance, and an incompatible anchor floor is unknown.
+    pub fn assess_covered_route(
+        &self,
+        now: Instant,
+        actual: WorldPosition,
+        facing: f32,
+        anchor: WorldPosition,
+        points: &[Vec3],
+    ) -> Option<RouteVisionEvidence> {
+        if !self.is_fresh(now, actual, facing) || anchor.map != actual.map {
+            return None;
+        }
+        if anchor.point.distance(self.origin.point) > 0.05 {
+            let (row, column) = self.fan_cell(anchor.point, VISION_ROWS)?;
+            if self.cells[row][column] != VisionCell::Clear
+                || !self.ground_heights[row][column]
+                    .is_some_and(|height| (height - anchor.point.z).abs() <= SAME_FLOOR_TOLERANCE)
+            {
+                return None;
+            }
+        }
+        self.assess_world_route(anchor, points, VISION_ROWS)
+    }
+
+    /// Bound distinct surveyed opening endpoints before graph ranking.
+    pub fn verified_opening_candidates(&self) -> Vec<Vec3> {
+        let mut candidates = Vec::new();
+        for point in self.ranked_verified_openings().into_iter().chain(
+            self.ranked_connected_corridors()
+                .into_iter()
+                .filter_map(|hint| hint.samples.last().copied()),
+        ) {
+            if candidates
+                .iter()
+                .all(|prior: &Vec3| prior.distance(point) > 0.15)
+            {
+                candidates.push(point);
+                if candidates.len() == 4 {
+                    break;
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Surveyed alternatives with the old chord preference kept as advisory
+    /// metadata. Prefer forward Unknown openings, but retain away-facing Unknown.
+    pub fn covered_route_opening_candidates(
+        &self,
+        now: Instant,
+        actual: WorldPosition,
+        facing: f32,
+        anchor: WorldPosition,
+        points: &[Vec3],
+    ) -> Vec<(Vec3, bool)> {
+        if !self
+            .assess_covered_route(now, actual, facing, anchor, points)
+            .is_some_and(RouteVisionEvidence::has_adverse_support)
+        {
+            return Vec::new();
+        }
+        let Some(forward) = points
+            .iter()
+            .find(|point| point.distance(anchor.point) > 0.5)
+        else {
+            return Vec::new();
+        };
+        let origin = anchor.point;
+        let (dx, dy) = (forward.x - origin.x, forward.y - origin.y);
+        self.verified_opening_candidates()
+            .into_iter()
+            .filter_map(|via| {
+                (via.distance(origin) > 0.5
+                    && self
+                        .assess_covered_route(now, actual, facing, anchor, &[origin, via])
+                        .is_some_and(|evidence| {
+                            evidence.supported > 0 && !evidence.has_adverse_support()
+                        }))
+                .then_some((via, (via.x - origin.x) * dx + (via.y - origin.y) * dy > 0.))
+            })
+            .collect()
+    }
+
+    /// Legacy forward-only advisory choice; topology-aware planning uses the
+    /// candidate list and may accept an away-facing connected detour.
+    pub fn covered_route_opening(
+        &self,
+        now: Instant,
+        actual: WorldPosition,
+        facing: f32,
+        anchor: WorldPosition,
+        points: &[Vec3],
+    ) -> Option<Vec3> {
+        self.covered_route_opening_candidates(now, actual, facing, anchor, points)
+            .into_iter()
+            .find_map(|(point, forward)| forward.then_some(point))
+    }
+
+    fn assess_world_route(
+        &self,
+        current: WorldPosition,
+        points: &[Vec3],
+        rows: usize,
+    ) -> Option<RouteVisionEvidence> {
         let mut evidence = RouteVisionEvidence::default();
-        let mut visited = [[false; VISION_COLUMNS]; NEAR_VISION_ROWS];
+        let mut visited = [[false; VISION_COLUMNS]; VISION_ROWS];
         let mut start = current.point;
-        let mut offset = CELL_DEPTH / 2.0;
+        let mut offset = ROUTE_SAMPLE_RADII[0];
         // Do not walk arbitrarily long candidate point lists. If the prefix
         // ends before three comparable samples, it cannot change ranking.
         for &end in points.iter().take(ROUTE_ASSESSMENT_WAYPOINTS) {
@@ -317,13 +618,14 @@ impl LocalVisionFrame {
             if !remaining.is_finite() {
                 return None;
             }
-            while remaining >= offset && evidence.sample_count() < NEAR_VISION_ROWS {
+            while remaining >= offset && evidence.sample_count() < ROUTE_SAMPLE_RADII.len() {
                 let sample = start.step_towards(end, offset);
-                let cell = self.near_cell(sample).and_then(|(row, column)| {
+                let cell = self.fan_cell(sample, rows).and_then(|(row, column)| {
                     let already_seen = std::mem::replace(&mut visited[row][column], true);
                     (!already_seen).then_some((row, column))
                 });
                 if let Some((row, column)) = cell
+                    && row < NEAR_VISION_ROWS
                     && self.ground_heights[row][column]
                         .is_some_and(|height| (sample.z - height).abs() <= SAME_FLOOR_TOLERANCE)
                 {
@@ -358,9 +660,13 @@ impl LocalVisionFrame {
                 }
                 start = sample;
                 remaining = start.distance(end);
-                offset = CELL_DEPTH;
+                let index = evidence.sample_count();
+                if index == ROUTE_SAMPLE_RADII.len() {
+                    break;
+                }
+                offset = ROUTE_SAMPLE_RADII[index] - ROUTE_SAMPLE_RADII[index - 1];
             }
-            if evidence.sample_count() == NEAR_VISION_ROWS {
+            if evidence.sample_count() == ROUTE_SAMPLE_RADII.len() {
                 break;
             }
             offset -= remaining;
@@ -369,7 +675,7 @@ impl LocalVisionFrame {
         (evidence.sample_count() > 0).then_some(evidence)
     }
 
-    fn near_cell(&self, point: Vec3) -> Option<(usize, usize)> {
+    fn fan_cell(&self, point: Vec3, rows: usize) -> Option<(usize, usize)> {
         let dx = point.x - self.origin.point.x;
         let dy = point.y - self.origin.point.y;
         let distance = dx.hypot(dy);
@@ -378,31 +684,45 @@ impl LocalVisionFrame {
             .rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
         if !distance.is_finite()
-            || distance <= 0.05
-            || distance >= NEAR_VISION_ROWS as f32 * CELL_DEPTH
+            || !(0.125..=VISION_RANGE_YARDS).contains(&distance)
             || !bearing.is_finite()
-            || bearing < -half_fov
-            || bearing >= half_fov
+            || bearing.abs() > half_fov + 1e-5
         {
             return None;
         }
-        let row = (distance / CELL_DEPTH) as usize;
-        let column = ((bearing + half_fov) / (2.0 * half_fov) * VISION_COLUMNS as f32) as usize;
-        (row < NEAR_VISION_ROWS && column < VISION_COLUMNS).then_some((row, column))
+        // Nearest sampled cell within explicit radial and angular extents.
+        // The transition gap is unknown, not extrapolated near or far.
+        let (first, last, step_origin) = if distance <= VISION_NEAR_RANGE_YARDS {
+            (0, NEAR_VISION_ROWS, -90.)
+        } else if distance >= 13.5 && rows == VISION_ROWS {
+            (NEAR_VISION_ROWS, VISION_ROWS, -85.)
+        } else {
+            return None;
+        };
+        let row = (first..last).min_by(|&a, &b| {
+            (radius(a) - distance)
+                .abs()
+                .total_cmp(&(radius(b) - distance).abs())
+        })?;
+        let count = vision_row_columns(row);
+        let column = ((bearing.to_degrees() - step_origin) / 10.)
+            .round()
+            .clamp(0., (count - 1) as f32) as usize;
+        Some((row, column))
     }
 
     /// Ground support metrics remain separate from static body clearance.
     pub(crate) fn refresh_support_clearance(&mut self) {
         let clearance = |column: usize| {
-            self.cells
-                .iter()
-                .position(|row| row[column] != VisionCell::Clear)
-                .map_or(VISION_RANGE_YARDS, |row| row as f32 * CELL_DEPTH)
+            (0..NEAR_VISION_ROWS)
+                .take_while(|&row| self.cells[row][column] == VisionCell::Clear)
+                .last()
+                .map_or(0., radius)
         };
         self.center_clearance_yards = CENTER_COLUMNS
             .clone()
             .map(clearance)
-            .fold(VISION_RANGE_YARDS, f32::min);
+            .fold(VISION_NEAR_RANGE_YARDS, f32::min);
         self.left_clearance_yards = (0..*CENTER_COLUMNS.start())
             .map(clearance)
             .fold(0., f32::max);
@@ -426,7 +746,7 @@ impl LocalVisionFrame {
     }
 
     /// Input includes an origin grounding observation, then exactly
-    /// VISION_ROWS x VISION_COLUMNS fan points. An unverified origin (e.g. airborne, missing tile or
+    /// Near samples followed by independent far samples. An unverified origin (e.g. airborne, missing tile or
     /// moving transport) invalidates the entire local floor interpretation.
     pub(crate) fn from_observations(
         origin: WorldPosition,
@@ -464,43 +784,53 @@ impl LocalVisionFrame {
             Some(_) => (None, VisionOriginSupport::OffsetUnverified),
         };
         if let Some(origin_height) = origin_height {
+            // A sampled polygon and an unavailable/ambiguous observation are
+            // distinct. Share the same observation decoder across both layouts.
+            let support = |surface: &SurfaceObservation| {
+                if !surface.available {
+                    (VisionCell::Unknown, None)
+                } else if let Some(height) = observed_ground_height(surface) {
+                    (VisionCell::Clear, Some(height))
+                } else if surface.selected.is_some()
+                    || surface.truncated
+                    || surface.candidate_count > 0
+                {
+                    (VisionCell::Unknown, None)
+                } else {
+                    (VisionCell::Blocked, None)
+                }
+            };
             for column in 0..VISION_COLUMNS {
                 let mut previous = Some(origin_height);
-                for row in 0..VISION_ROWS {
-                    let surface = &surfaces[1 + row * VISION_COLUMNS + column];
+                for row in 0..NEAR_VISION_ROWS {
                     let Some(previous_height) = previous else {
                         cells[row][column] = VisionCell::Occluded;
                         continue;
                     };
-                    let (cell, next) = if !surface.available {
-                        (VisionCell::Unknown, None)
-                    } else if let Some(height) = observed_ground_height(surface) {
+                    let (mut cell, mut next) = support(&surfaces[vision_probe_index(row, column)]);
+                    if let Some(height) = next {
                         let delta = height - previous_height;
                         if delta.abs() > max_floor_delta {
-                            if row < NEAR_VISION_ROWS
-                                && CENTER_COLUMNS.contains(&column)
-                                && delta < -max_floor_delta
-                            {
+                            if CENTER_COLUMNS.contains(&column) && delta < -max_floor_delta {
                                 drop_ahead = true;
                             }
-                            (VisionCell::UnsafeDrop, None)
-                        } else {
-                            (VisionCell::Clear, Some(height))
+                            cell = VisionCell::UnsafeDrop;
+                            next = None;
                         }
-                    } else if surface.selected.is_some()
-                        || surface.truncated
-                        || surface.candidate_count > 0
-                    {
-                        // A corrupt or truncated result cannot prove absence.
-                        (VisionCell::Unknown, None)
-                    } else {
-                        // The tile was available, but has no local walkable
-                        // polygon here. This is static support evidence only.
-                        (VisionCell::Blocked, None)
-                    };
+                    }
                     cells[row][column] = cell;
                     ground_heights[row][column] = next;
                     previous = next;
+                }
+            }
+            // Far points provide independent support and height observations.
+            // No grade, ledge, connecting passage, or visibility is inferred
+            // across sparse unsampled spans, including the near/far transition.
+            for row in NEAR_VISION_ROWS..VISION_ROWS {
+                for column in 0..VISION_FAR_COLUMNS {
+                    let (cell, height) = support(&surfaces[vision_probe_index(row, column)]);
+                    cells[row][column] = cell;
+                    ground_heights[row][column] = height;
                 }
             }
         }
@@ -559,20 +889,19 @@ pub(crate) fn local_vision_points(
         return None;
     }
     let origin = [origin.point.x, origin.point.y, origin.point.z];
-    Some(std::array::from_fn(|index| {
-        if index == 0 {
-            return origin;
+    let mut points = [origin; VISION_PROBE_COUNT];
+    for row in 0..VISION_ROWS {
+        for column in 0..vision_row_columns(row) {
+            let distance = radius(row);
+            let angle = facing + angle_offset(row, column);
+            points[vision_probe_index(row, column)] = [
+                origin[0] + angle.cos() * distance,
+                origin[1] + angle.sin() * distance,
+                origin[2],
+            ];
         }
-        let (row, column) = ((index - 1) / VISION_COLUMNS, (index - 1) % VISION_COLUMNS);
-        let distance = (row as f32 + 0.5) * CELL_DEPTH;
-        let fov = VISION_FOV_DEGREES.to_radians();
-        let angle = facing - fov / 2.0 + (column as f32 + 0.5) * fov / VISION_COLUMNS as f32;
-        [
-            origin[0] + angle.cos() * distance,
-            origin[1] + angle.sin() * distance,
-            origin[2],
-        ]
-    }))
+    }
+    Some(points)
 }
 
 // Match the connected direct-route planner's local surface sample density.
@@ -698,7 +1027,132 @@ mod tests {
     }
 
     fn fan_index(row: usize, column: usize) -> usize {
-        1 + row * VISION_COLUMNS + column
+        vision_probe_index(row, column)
+    }
+
+    #[test]
+    fn covered_route_uses_actual_freshness_and_far_support_not_far_static_clearance() {
+        let survey = frame(&vec![observe(Some(5.), true); VISION_PROBE_COUNT]);
+        let mut survey = survey;
+        let actual = survey.origin;
+        let now = survey.sampled_at;
+        let anchor = WorldPosition {
+            point: Vec3::new(actual.point.x + 8., actual.point.y, 5.),
+            ..actual
+        };
+        let goal = Vec3::new(actual.point.x + 18., actual.point.y, 5.);
+        // Even a malformed far static value cannot become an action claim.
+        survey.static_clearance[NEAR_VISION_ROWS..]
+            .fill([StaticClearance::Blocked; VISION_COLUMNS]);
+        assert!(!survey.is_fresh(now, anchor, survey.facing));
+        let evidence = survey
+            .assess_covered_route(now, actual, survey.facing, anchor, &[anchor.point, goal])
+            .unwrap();
+        assert!(evidence.supported > 0);
+        assert_eq!(evidence.static_blocked, 0);
+        let stale = WorldPosition {
+            point: Vec3::new(actual.point.x + 4., actual.point.y, 5.),
+            ..actual
+        };
+        assert!(
+            survey
+                .assess_covered_route(now, stale, survey.facing, anchor, &[goal])
+                .is_none()
+        );
+        let wrong_floor = WorldPosition {
+            point: Vec3::new(anchor.point.x, anchor.point.y, 10.),
+            ..anchor
+        };
+        assert!(
+            survey
+                .assess_covered_route(now, actual, survey.facing, wrong_floor, &[goal])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn successive_covered_wall_observations_rank_distinct_positive_side_openings() {
+        let origin = origin();
+        for (start_x, side) in [(origin.point.x, -1.), (origin.point.x + 12., 1.)] {
+            let actual = WorldPosition {
+                point: Vec3::new(start_x, origin.point.y, 5.),
+                ..origin
+            };
+            let now = Instant::now();
+            let mut survey = LocalVisionFrame::from_observations(
+                actual,
+                0.,
+                now,
+                &vec![observe(Some(5.), true); VISION_PROBE_COUNT],
+                2.5,
+                None,
+            )
+            .unwrap();
+            let center = VISION_COLUMNS / 2;
+            for row in 0..NEAR_VISION_ROWS {
+                for col in 0..VISION_COLUMNS {
+                    let on_open_side = if side < 0. {
+                        col < center - 1
+                    } else {
+                        col > center
+                    };
+                    survey.static_clearance[row][col] = if on_open_side {
+                        StaticClearance::Clear
+                    } else {
+                        StaticClearance::Blocked
+                    };
+                }
+            }
+            let goal = Vec3::new(actual.point.x + 8., actual.point.y, 5.);
+            let via = survey
+                .covered_route_opening(now, actual, 0., actual, &[actual.point, goal])
+                .expect("distinct surveyed clear side rather than blocked direction");
+            assert!(side * (via.y - actual.point.y) > 0.);
+            assert!(
+                survey
+                    .assess_covered_route(now, actual, 0., actual, &[actual.point, goal])
+                    .unwrap()
+                    .has_adverse_support()
+            );
+        }
+    }
+
+    #[test]
+    fn connected_corridors_describe_bounded_ascending_and_descending_observations() {
+        for direction in [-1., 1.] {
+            let mut observations = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+            for row in 0..VISION_ROWS {
+                for column in 0..vision_row_columns(row) {
+                    observations[fan_index(row, column)] =
+                        observe(Some(5. + direction * radius(row) * 0.25), true);
+                }
+            }
+            let mut survey = frame(&observations);
+            assert!(survey.ranked_connected_corridors().is_empty());
+            // Simulate the sampler's independent positive per-ray clearance.
+            // This tests hint construction, not physical slope/VMAP proof.
+            for row in 0..NEAR_VISION_ROWS {
+                for column in [8, 9] {
+                    survey.static_clearance[row][column] = StaticClearance::Clear;
+                }
+            }
+            let hints = survey.ranked_connected_corridors();
+            assert!(!hints.is_empty());
+            assert!(hints.len() <= 4);
+            for hint in hints {
+                assert!(hint.depth_yards <= VISION_NEAR_RANGE_YARDS);
+                assert!(hint.left_angle < hint.right_angle);
+                assert!(hint.samples.len() >= OPENING_ROWS);
+                assert!(
+                    hint.samples
+                        .windows(2)
+                        .all(|pair| direction * (pair[1].z - pair[0].z) > 0.)
+                );
+                assert!(hint.max_height > hint.min_height);
+            }
+            survey.static_clearance[1][8] = StaticClearance::Unknown;
+            assert!(survey.ranked_connected_corridors().is_empty());
+        }
     }
 
     #[test]
@@ -810,36 +1264,118 @@ mod tests {
     fn polar_fan_is_bounded_forward_and_deterministic() {
         let position = origin();
         let fan = local_vision_points(position, 0.).unwrap();
-        assert_eq!(fan.len(), 361);
+        assert_eq!(fan.len(), 354);
         assert_eq!(fan.len(), VISION_PROBE_COUNT);
         assert_eq!(fan[0], [20., -10., 5.]);
         assert_eq!(local_vision_points(position, 0.).unwrap(), fan);
         for row in 0..VISION_ROWS {
-            for column in 0..VISION_COLUMNS {
+            for column in 0..vision_row_columns(row) {
                 let p = fan[fan_index(row, column)];
                 let (x, y) = (p[0] - position.point.x, p[1] - position.point.y);
-                assert!((x.hypot(y) - (row as f32 + 0.5) * CELL_DEPTH).abs() < 0.001);
-                assert!(x > 0. && y.atan2(x).to_degrees().abs() < 90.);
+                assert!((x.hypot(y) - radius(row)).abs() < 0.001);
+                assert!((y.atan2(x) - angle_offset(row, column)).abs() < 0.001);
                 assert_eq!(p[2], position.point.z);
             }
         }
+        assert_eq!(fan[fan_index(0, 9)], [20.25, -10., 5.]);
+        assert_eq!(fan[fan_index(0, 0)], [20., -10.25, 5.]);
+        assert_eq!(fan[fan_index(0, 18)], [20., -9.75, 5.]);
         assert_eq!(VISION_RANGE_YARDS, 40.);
-        assert_eq!(VISION_FOV_DEGREES, 180.);
-        assert_eq!(CELL_DEPTH, 2.);
-        assert_eq!(NEAR_VISION_ROWS as f32 * CELL_DEPTH, 10.);
-        // Cell centers retain the original near spacing; the outermost
-        // functional sample is 39 yards and ±85 degrees within the 40/180 fan.
+        assert_eq!(VISION_NEAR_RANGE_YARDS, 12.);
         let outer = fan[fan_index(VISION_ROWS - 1, 0)];
         let x = outer[0] - position.point.x;
         let y = outer[1] - position.point.y;
-        assert!((x.hypot(y) - 39.).abs() < 0.001);
+        assert!((x.hypot(y) - 40.).abs() < 0.001);
         assert!((y.atan2(x).to_degrees() + 85.).abs() < 0.001);
         let rotated = local_vision_points(position, std::f32::consts::FRAC_PI_2).unwrap();
         assert!(
-            rotated[1..].iter().all(|p| p[1] > position.point.y),
-            "rotation still samples exclusively the forward half-plane"
+            rotated[1..]
+                .iter()
+                .all(|p| p[1] >= position.point.y - 0.001)
         );
         assert!(local_vision_points(position, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn exact_subyard_front_and_side_evidence_and_short_corner() {
+        let mut survey = frame(&vec![observe(Some(5.), true); VISION_PROBE_COUNT]);
+        for column in [0, 9, 18] {
+            survey.static_clearance[0][column] = StaticClearance::Blocked;
+        }
+        let directions = survey.directional_evidence();
+        for column in [0, 9, 18] {
+            assert_eq!(
+                directions[column].reason,
+                VisionDirectionalReason::StaticObstruction
+            );
+            assert_eq!(directions[column].checked_depth_yards, 0.);
+            assert_eq!(directions[column].heading, angle_offset(0, column));
+        }
+        assert!(survey.verified_center_blocked());
+        // Two adjacent rays have a short, supported corner. Do not require
+        // five or ten yards, nor infer static proof beyond the last sample.
+        for row in 0..3 {
+            for column in [12, 13] {
+                survey.static_clearance[row][column] = StaticClearance::Clear;
+            }
+        }
+        let opening = survey.ranked_verified_openings().first().copied().unwrap();
+        assert!((opening.distance(survey.origin.point) - 1.).abs() < 0.001);
+        let corridor = survey
+            .ranked_connected_corridors()
+            .first()
+            .cloned()
+            .unwrap();
+        assert_eq!(corridor.depth_yards, 1.);
+        assert_eq!(corridor.samples.len(), 3);
+        let side = survey.directional_evidence()[12];
+        assert_eq!(side.checked_depth_yards, 1.);
+        assert_eq!(side.reason, VisionDirectionalReason::Unknown);
+        survey.cells[1][12] = VisionCell::UnsafeDrop;
+        assert!(survey.ranked_verified_openings().is_empty());
+        assert_eq!(
+            survey.directional_evidence()[12].reason,
+            VisionDirectionalReason::UnsafeElevation
+        );
+    }
+
+    #[test]
+    fn nonuniform_world_lookup_preserves_coverage_gap_and_unused_far_column() {
+        let survey = frame(&vec![observe(Some(5.), true); VISION_PROBE_COUNT]);
+        let world = |distance: f32, angle: f32| {
+            let angle = angle.to_radians();
+            Vec3::new(
+                survey.origin.point.x + distance * angle.cos(),
+                survey.origin.point.y + distance * angle.sin(),
+                survey.origin.point.z,
+            )
+        };
+        assert_eq!(survey.fan_cell(world(0.25, 0.), VISION_ROWS), Some((0, 9)));
+        assert_eq!(survey.fan_cell(world(0.5, -90.), VISION_ROWS), Some((1, 0)));
+        assert_eq!(survey.fan_cell(world(0.5, 90.), VISION_ROWS), Some((1, 18)));
+        assert_eq!(survey.fan_cell(world(8., 0.), VISION_ROWS), Some((8, 9)));
+        assert_eq!(survey.fan_cell(world(12.5, 0.), VISION_ROWS), None);
+        assert_eq!(
+            survey.fan_cell(world(15., -85.), VISION_ROWS),
+            Some((11, 0))
+        );
+        assert_eq!(
+            survey.fan_cell(world(15., 85.), VISION_ROWS),
+            Some((11, 17))
+        );
+        assert_eq!(survey.fan_cell(world(15., 85.), NEAR_VISION_ROWS), None);
+        assert_eq!(survey.fan_cell(world(41., 0.), VISION_ROWS), None);
+        assert_eq!(survey.fan_cell(world(0.05, 0.), VISION_ROWS), None);
+        assert_eq!(survey.fan_cell(world(1., 100.), VISION_ROWS), None);
+        for row in NEAR_VISION_ROWS..VISION_ROWS {
+            assert_eq!(survey.cells[row][VISION_FAR_COLUMNS], VisionCell::Unknown);
+            assert_eq!(survey.ground_heights[row][VISION_FAR_COLUMNS], None);
+            assert!(
+                survey.static_clearance[row]
+                    .iter()
+                    .all(|&c| c == StaticClearance::Unknown)
+            );
+        }
     }
 
     #[test]
@@ -850,13 +1386,14 @@ mod tests {
         surfaces[fan_index(row, center)] = observe(None, true);
         let far_block = frame(&surfaces);
         assert_eq!(far_block.cells[row][center], VisionCell::Blocked);
-        assert_eq!(far_block.cells[row + 1][center], VisionCell::Occluded);
-        assert_eq!(far_block.center_clearance_yards, row as f32 * CELL_DEPTH);
+        assert_eq!(far_block.cells[row + 1][center], VisionCell::Clear);
+        assert_eq!(far_block.center_clearance_yards, VISION_NEAR_RANGE_YARDS);
         assert!(!far_block.verified_center_blocked());
         assert!(far_block.preferred_opening().is_none());
         surfaces[fan_index(row, center)] = observe(Some(0.), true);
         let far_drop = frame(&surfaces);
-        assert_eq!(far_drop.cells[row][center], VisionCell::UnsafeDrop);
+        assert_eq!(far_drop.cells[row][center], VisionCell::Clear);
+        assert_eq!(far_drop.ground_heights[row][center], Some(0.));
         assert!(
             !far_drop.drop_ahead,
             "distant advisory drop cannot change the existing local action gate"
@@ -870,13 +1407,48 @@ mod tests {
     }
 
     #[test]
+    fn sparse_far_rise_and_fall_report_height_not_unsafe_grade() {
+        for direction in [-1., 1.] {
+            let mut observations = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+            let ray = 8;
+            for row in NEAR_VISION_ROWS..VISION_ROWS {
+                observations[fan_index(row, ray)] =
+                    observe(Some(5. + direction * radius(row)), true);
+            }
+            let survey = frame(&observations);
+            for row in NEAR_VISION_ROWS..VISION_ROWS {
+                assert_eq!(survey.cells[row][ray], VisionCell::Clear);
+                assert_eq!(
+                    survey.ground_heights[row][ray],
+                    Some(5. + direction * radius(row))
+                );
+                assert_eq!(survey.static_clearance[row][ray], StaticClearance::Unknown);
+            }
+            assert!(!survey.drop_ahead);
+            // A close actual sampled discontinuity remains adverse.
+            observations[fan_index(1, 9)] = observe(Some(5. - 3.), true);
+            let ledge = frame(&observations);
+            assert!(ledge.drop_ahead);
+            assert_eq!(ledge.cells[1][9], VisionCell::UnsafeDrop);
+            assert_eq!(ledge.cells[2][9], VisionCell::Occluded);
+            observations[fan_index(NEAR_VISION_ROWS + 1, ray)] = observe(None, false);
+            let missing = frame(&observations);
+            assert_eq!(
+                missing.cells[NEAR_VISION_ROWS + 1][ray],
+                VisionCell::Unknown
+            );
+            assert_eq!(missing.cells[NEAR_VISION_ROWS + 2][ray], VisionCell::Clear);
+        }
+    }
+
+    #[test]
     fn far_preview_only_breaks_ties_between_equally_supported_near_openings() {
         let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let center = VISION_COLUMNS / 2;
         for column in CENTER_COLUMNS.clone() {
             surfaces[fan_index(0, column)] = observe(None, true);
         }
-        for column in [center - 3, center - 4] {
+        for column in [center - 4, center - 3, center - 2] {
             surfaces[fan_index(NEAR_VISION_ROWS + 1, column)] = observe(None, true);
         }
         let preferred = frame(&surfaces).preferred_opening().unwrap();
@@ -884,9 +1456,9 @@ mod tests {
             preferred.y > origin().point.y,
             "equally supported near openings prefer the longer observed preview"
         );
-        assert!((preferred.distance(origin().point) - 5.).abs() < 0.001);
+        assert!((preferred.distance(origin().point) - 6.).abs() < 0.001);
 
-        for column in [center + 2, center + 3] {
+        for column in [center + 3, center + 4] {
             surfaces[fan_index(NEAR_VISION_ROWS - 1, column)] = observe(None, true);
         }
         let preferred = frame(&surfaces).preferred_opening().unwrap();
@@ -894,7 +1466,7 @@ mod tests {
             preferred.y < origin().point.y,
             "stronger near support wins before distant preview"
         );
-        assert!((preferred.distance(origin().point) - 5.).abs() < 0.001);
+        assert!((preferred.distance(origin().point) - 6.).abs() < 0.001);
     }
 
     #[test]
@@ -912,9 +1484,9 @@ mod tests {
             .unwrap();
         let alternative = f.assess_route(f.sampled_at, current, 0., &side).unwrap();
         assert_eq!(baseline.blocked, 1);
-        assert_eq!(baseline.unknown, 3);
+        assert_eq!(baseline.unknown, 8);
         assert!(baseline.has_adverse_support());
-        assert_eq!(alternative.supported, NEAR_VISION_ROWS);
+        assert_eq!(alternative.supported, ROUTE_SAMPLE_RADII.len());
         assert!(!alternative.has_adverse_support());
         assert!(alternative.preference_over(baseline));
         assert!(!baseline.preference_over(alternative));
@@ -929,7 +1501,7 @@ mod tests {
             .is_none()
         );
 
-        let stacked = [Vec3::new(35., -10., 12.)];
+        let stacked = [Vec3::new(20., -10., 12.), Vec3::new(35., -10., 12.)];
         let other_floor = f.assess_route(f.sampled_at, current, 0., &stacked).unwrap();
         assert_eq!(other_floor.blocked, 0);
         assert!(other_floor.unknown > 0);
@@ -978,7 +1550,7 @@ mod tests {
             ITERATIONS,
             start.elapsed().as_secs_f64() * 1000. / f64::from(ITERATIONS)
         );
-        assert_eq!(VISION_PROBE_COUNT, 361);
+        assert_eq!(VISION_PROBE_COUNT, 354);
     }
 
     #[test]
@@ -986,7 +1558,7 @@ mod tests {
         let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let open = frame(&surfaces);
         assert!(!open.verified_center_blocked());
-        assert_eq!(open.center_clearance_yards, VISION_RANGE_YARDS);
+        assert_eq!(open.center_clearance_yards, VISION_NEAR_RANGE_YARDS);
         assert!(open.preferred_opening().is_none());
 
         let center = *CENTER_COLUMNS.start();
@@ -1027,10 +1599,10 @@ mod tests {
 
         // Adjacent floor steps on a steady slope may add up to >2.5 yards.
         for row in 0..VISION_ROWS {
-            surfaces[fan_index(row, center)] = observe(Some(5. - row as f32), true);
+            surfaces[fan_index(row, center)] = observe(Some(5. - radius(row) * 0.5), true);
         }
         let slope = frame(&surfaces);
-        assert_eq!(slope.center_clearance_yards, VISION_RANGE_YARDS);
+        assert_eq!(slope.center_clearance_yards, VISION_NEAR_RANGE_YARDS);
         assert!(!slope.drop_ahead);
     }
 
@@ -1071,22 +1643,22 @@ mod tests {
         surfaces[0] = observe(Some(5.), true);
         surfaces[fan_index(0, *CENTER_COLUMNS.start())] = observe(None, true);
         for row in 0..OPENING_ROWS {
-            surfaces[fan_index(row, VISION_COLUMNS / 2 + 2)] = observe(Some(5.), true);
+            surfaces[fan_index(row, VISION_COLUMNS / 2 + 3)] = observe(Some(5.), true);
         }
         assert!(frame(&surfaces).preferred_opening().is_none());
 
         for row in 0..OPENING_ROWS {
-            surfaces[fan_index(row, VISION_COLUMNS / 2 + 3)] = observe(Some(5.), true);
+            surfaces[fan_index(row, VISION_COLUMNS / 2 + 4)] = observe(Some(5.), true);
         }
         let point = frame(&surfaces).preferred_opening().unwrap();
         assert!(point.y > origin().point.y);
-        assert!((point.distance(origin().point) - 5.).abs() < 0.001);
+        assert!((point.distance(origin().point) - 1.).abs() < 0.001);
         assert_eq!(point.z, origin().point.z);
 
-        surfaces[fan_index(1, VISION_COLUMNS / 2 + 3)] = observe(None, false);
+        surfaces[fan_index(1, VISION_COLUMNS / 2 + 4)] = observe(None, false);
         assert!(frame(&surfaces).preferred_opening().is_none());
 
-        surfaces[fan_index(1, VISION_COLUMNS / 2 + 3)] = observe(Some(7.), true);
+        surfaces[fan_index(1, VISION_COLUMNS / 2 + 4)] = observe(Some(7.), true);
         assert!(frame(&surfaces).preferred_opening().is_none());
     }
 

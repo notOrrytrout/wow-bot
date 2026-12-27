@@ -60,6 +60,73 @@ pub(super) struct ObservedVisionPose {
     provenance: MovementProvenance,
 }
 
+/// Snapshot of the unchanged, accepted stationary operational pose. This
+/// is not a fresh vision frame or a new server observation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SeparationPoseEvidence {
+    player: EntityId,
+    position: WorldPosition,
+    client_time: u32,
+    provenance: MovementProvenance,
+    authority: ValidityStamp,
+    settled_stop: Option<SeparationStopIdentity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeparationStopIdentity {
+    started: Instant,
+    client_time: u32,
+    authority: ValidityStamp,
+    character: Option<u64>,
+    map: Option<u32>,
+    mover: Option<EntityId>,
+}
+
+impl From<MovementHandoff> for SeparationStopIdentity {
+    fn from(handoff: MovementHandoff) -> Self {
+        Self {
+            started: handoff.started,
+            client_time: handoff.client_time,
+            authority: ValidityStamp {
+                state: Default::default(),
+                ..handoff.stamp
+            },
+            character: handoff.character,
+            map: handoff.map,
+            mover: handoff.controlled_mover,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SeparationOriginEvidence {
+    pose: SeparationPoseEvidence,
+    pending_stop: Option<SeparationStopIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisionContextUnavailable {
+    NoMovement,
+    NoPlayer,
+    IneligibleMovement,
+    StalePose,
+    NoController,
+    NoHeading,
+}
+
+impl VisionContextUnavailable {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMovement => "no_movement",
+            Self::NoPlayer => "no_player",
+            Self::IneligibleMovement => "ineligible_movement",
+            Self::StalePose => "stale_pose",
+            Self::NoController => "no_controller",
+            Self::NoHeading => "no_heading",
+        }
+    }
+}
+
 impl LaneEngine {
     /// Use the same canonical player movement observations and wrap-aware
     /// timestamp comparison as progression tracking. A stale local position
@@ -113,18 +180,178 @@ impl LaneEngine {
 
     /// Current accepted player evidence is independent of whether a forward
     /// route heading exists. An exact contact has no directional vision fan.
-    fn fresh_navigation_player_pose(&self, player: WorldPosition) -> Option<ObservedVisionPose> {
+    fn matching_navigation_player_pose(&self, player: WorldPosition) -> Option<ObservedVisionPose> {
         let pose = self.observed_vision_pose?;
         if !self.state.authoritative.session.in_world
             || Some(pose.player) != self.authoritative_player_id()
             || pose.position != player
             || pose.client_time != self.state.authoritative.position.client_time
-            || pose.observed_at.elapsed() > VISION_MAX_AGE
         {
             return None;
         }
         Some(pose)
     }
+
+    fn fresh_navigation_player_pose(&self, player: WorldPosition) -> Option<ObservedVisionPose> {
+        self.matching_navigation_player_pose(player)
+            .filter(|pose| pose.observed_at.elapsed() <= VISION_MAX_AGE)
+    }
+
+    /// Record only an existing, exact, settled owned stop. Do not refresh
+    /// the observation time or turn a local prediction into server evidence.
+    pub(super) fn note_separation_settled_owned_stop(&mut self, handoff: MovementHandoff) {
+        let state = &self.state.authoritative;
+        let Some(position) = state.position.player else {
+            return;
+        };
+        let Some(player) = self.authoritative_player_id() else {
+            return;
+        };
+        if matches!(
+            state.position.provenance,
+            MovementProvenance::Server | MovementProvenance::BotPrediction
+        ) && !state.position.moving
+            && !wow_state::position::has_movement_flags(state.position.flags)
+        {
+            self.settled_separation_pose = Some(Box::new(SeparationPoseEvidence {
+                player,
+                position,
+                client_time: state.position.client_time,
+                provenance: state.position.provenance,
+                authority: ValidityStamp {
+                    state: Default::default(),
+                    ..self.state.stamp()
+                },
+                settled_stop: Some(handoff.into()),
+            }));
+        }
+    }
+
+    fn separation_canonical_pose(&self, player: WorldPosition) -> Option<SeparationPoseEvidence> {
+        let state = &self.state.authoritative;
+        let player_id = self.authoritative_player_id()?;
+        if !state.session.in_world
+            || state.position.player != Some(player)
+            || self.pending_facing.is_some()
+            || state.control.mover.is_some()
+            || state.transport.attached == Some(true)
+            || self.world_transfer_held
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || self.short_recovery_combat_active()
+            || state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
+        {
+            return None;
+        }
+        Some(SeparationPoseEvidence {
+            player: player_id,
+            position: player,
+            client_time: state.position.client_time,
+            provenance: state.position.provenance,
+            authority: ValidityStamp {
+                state: Default::default(),
+                ..self.state.stamp()
+            },
+            settled_stop: None,
+        })
+    }
+
+    /// Exact stationary authority, not a fresh vision survey. A predictive
+    /// stop is only accepted if the existing owned-stop settlement recorded
+    /// the same canonical observation under the same authority.
+    pub(super) fn separation_pose_evidence(
+        &self,
+        player: WorldPosition,
+    ) -> Option<SeparationPoseEvidence> {
+        let evidence = self.separation_canonical_pose(player)?;
+        let state = &self.state.authoritative;
+        if state.position.moving
+            || wow_state::position::has_movement_flags(state.position.flags)
+            || self.pending_owned_stop.is_some()
+        {
+            return None;
+        }
+        if let Some(settled) = self.settled_separation_pose.as_deref()
+            && (SeparationPoseEvidence {
+                settled_stop: None,
+                ..*settled
+            }) == evidence
+        {
+            return Some(*settled);
+        }
+        if evidence.provenance.is_server() {
+            let pose = self.matching_navigation_player_pose(player)?;
+            if pose.provenance.is_server() {
+                return Some(evidence);
+            }
+        }
+        None
+    }
+
+    /// Planning may begin while the already requested owned stop is pending.
+    /// This is only an advisory origin identity, not stationary permission.
+    pub(super) fn capture_separation_origin(
+        &self,
+        player: WorldPosition,
+    ) -> Option<SeparationOriginEvidence> {
+        if let Some(pose) = self.separation_pose_evidence(player) {
+            return Some(SeparationOriginEvidence {
+                pose,
+                pending_stop: None,
+            });
+        }
+        let pose = self.separation_canonical_pose(player)?;
+        let stop = self.pending_owned_stop.as_ref()?;
+        if !stop.same_physical_scope(&self.state)
+            || !stop.handoff.authority_matches(self.state.stamp())
+            || !matches!(
+                pose.provenance,
+                MovementProvenance::Server | MovementProvenance::BotPrediction
+            )
+            || !self
+                .matching_navigation_player_pose(player)
+                .is_some_and(|observed| observed.provenance == pose.provenance)
+        {
+            return None;
+        }
+        Some(SeparationOriginEvidence {
+            pose,
+            pending_stop: Some(stop.handoff.into()),
+        })
+    }
+
+    pub(super) fn resolve_separation_origin(
+        &self,
+        origin: &SeparationOriginEvidence,
+        player: WorldPosition,
+    ) -> Option<SeparationPoseEvidence> {
+        let current = self.separation_pose_evidence(player)?;
+        if let Some(stop) = origin.pending_stop {
+            (current.settled_stop == Some(stop)
+                && current.player == origin.pose.player
+                && current.position == origin.pose.position
+                && current.authority == origin.pose.authority
+                && player_client_time_is_newer(current.client_time, origin.pose.client_time))
+            .then_some(current)
+        } else {
+            (current == origin.pose).then_some(current)
+        }
+    }
+
+    pub(super) fn separation_pose_diagnostic(&self, player: WorldPosition) -> serde_json::Value {
+        let state = &self.state.authoritative;
+        serde_json::json!({"canonical":state.position,"requested":player,
+            "observed":self.observed_vision_pose.map(|pose|serde_json::json!({
+                "player":pose.player,"position":pose.position,"client_time":pose.client_time,
+                "provenance":pose.provenance,"age_ms":pose.observed_at.elapsed().as_millis()})),
+            "settled_stop":self.settled_separation_pose.as_deref().map(|pose|serde_json::json!({"player":pose.player,"position":pose.position,"client_time":pose.client_time,"provenance":pose.provenance,"stamp":pose.authority,"stop_client_time":pose.settled_stop.map(|stop|stop.client_time)})),
+            "stamp":self.state.stamp(),"mover":state.control.mover,"transport":state.transport.attached,
+            "pending_stop":self.pending_owned_stop.is_some(),"pending_facing":self.pending_facing.is_some(),
+            "world_transfer":self.world_transfer_held,"runnable":self.state.runnable(),
+            "activation":format!("{:?}",self.state.activation),"group":format!("{:?}",state.group.lifecycle),
+            "combat":self.short_recovery_combat_active()})
+    }
+
     pub(super) fn fresh_navigation_player_provenance(
         &self,
         player: WorldPosition,
@@ -138,6 +365,16 @@ impl LaneEngine {
         player: WorldPosition,
         locomotion: LocomotionMode,
     ) -> Option<VisionContext> {
+        self.navigation_vision_context_result(movement, player, locomotion)
+            .ok()
+    }
+
+    pub(super) fn navigation_vision_context_result(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+    ) -> Result<VisionContext, VisionContextUnavailable> {
         if locomotion != LocomotionMode::Ground
             || self.state.authoritative.control.mover.is_some()
             || self.state.authoritative.transport.attached == Some(true)
@@ -150,14 +387,18 @@ impl LaneEngine {
             || movement.purpose.recovery()
             || matches!(movement.purpose, MovementPurpose::BattlegroundEscort(_))
         {
-            return None;
+            return Err(VisionContextUnavailable::IneligibleMovement);
         }
-        let pose = self.fresh_navigation_player_pose(player)?;
+        let pose = self
+            .fresh_navigation_player_pose(player)
+            .ok_or(VisionContextUnavailable::StalePose)?;
         let (facing, route_revision) = self
             .movement_controller
-            .as_ref()?
-            .local_vision_context(player, movement.route_target())?;
-        Some(VisionContext {
+            .as_ref()
+            .ok_or(VisionContextUnavailable::NoController)?
+            .local_vision_context(player, movement.route_target())
+            .ok_or(VisionContextUnavailable::NoHeading)?;
+        Ok(VisionContext {
             owner: VisionOwner::new(
                 movement.runtime.id,
                 pose.player,
@@ -284,7 +525,7 @@ impl LaneEngine {
     fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
         // Preserve specialized risk/route rules and already requested quest
         // detours. One advisory repair per owned movement plus shared cooldown.
-        !movement.vision_repair_attempted
+        !movement.retry.vision_repair_attempted
             && matches!(movement.search_detour, SearchDetour::Direct)
             && movement.purpose != MovementPurpose::LocalExploration
             && movement.purpose != MovementPurpose::FrostmaneExploration
@@ -304,8 +545,8 @@ impl LaneEngine {
         player: WorldPosition,
     ) -> bool {
         let now = Instant::now();
-        if movement.started_at.elapsed() >= wow_navigation::detour::VISION_UPDATE_INTERVAL
-            || movement.route_failures != 0
+        if movement.retry.started_at.elapsed() >= wow_navigation::detour::VISION_UPDATE_INTERVAL
+            || movement.retry.route_failures != 0
             || movement.runtime.route.is_some()
             || matches!(movement.purpose, MovementPurpose::GroupFollow(_))
             || !self.vision_repair_eligible(movement)
@@ -363,7 +604,7 @@ impl LaneEngine {
             && self.local_vision.should_replan_structural_departure(
                 context,
                 now,
-                movement.last_progress_at,
+                movement.retry.last_progress_at,
             );
         let admitted = if structural_departure {
             false
@@ -371,11 +612,15 @@ impl LaneEngine {
             self.local_vision.should_replan_exact_obstruction(
                 context,
                 now,
-                movement.last_progress_at,
+                movement.retry.last_progress_at,
             )
         } else {
-            self.local_vision
-                .should_replan(context, now, route_state, movement.last_progress_at)
+            self.local_vision.should_replan(
+                context,
+                now,
+                route_state,
+                movement.retry.last_progress_at,
+            )
         };
         let short_recovery = structural_departure
             || (!admitted
@@ -386,7 +631,7 @@ impl LaneEngine {
                 && self.local_vision.should_replan_short_obstruction(
                     context,
                     now,
-                    movement.last_progress_at,
+                    movement.retry.last_progress_at,
                 ));
         if !admitted && !short_recovery {
             return false;
@@ -438,8 +683,8 @@ impl LaneEngine {
         }
         self.local_vision.clear();
         movement.reset_route_progress();
-        movement.vision_blocked_since = None;
-        movement.vision_repair_attempted = true;
+        movement.retry.vision_blocked_since = None;
+        movement.retry.vision_repair_attempted = true;
         movement.vision_via = opening;
         if short_recovery {
             movement.short_recovery = Some(ShortRecovery {
@@ -449,6 +694,7 @@ impl LaneEngine {
                 sent: None,
                 structural_requested: structural_departure,
                 departure: None,
+                separation: None,
             });
         }
         if exact_obstruction || structural_departure {
@@ -517,8 +763,8 @@ impl LaneEngine {
             return None;
         }
         let now = Instant::now();
-        let first_rejection = movement.vision_blocked_since.is_none();
-        let first = *movement.vision_blocked_since.get_or_insert(now);
+        let first_rejection = movement.retry.vision_blocked_since.is_none();
+        let first = *movement.retry.vision_blocked_since.get_or_insert(now);
         if first_rejection
             && (movement.awaiting_progress || self.state.authoritative.position.moving)
         {
@@ -585,6 +831,34 @@ impl LaneEngine {
         true
     }
 
+    pub(super) fn local_vision_status(&self) -> serde_json::Value {
+        let context = (|| {
+            let movement = self
+                .pending_movement
+                .as_ref()
+                .ok_or(VisionContextUnavailable::NoMovement)?;
+            let player = self
+                .state
+                .authoritative
+                .position
+                .player
+                .ok_or(VisionContextUnavailable::NoPlayer)?;
+            self.navigation_vision_context_result(
+                movement,
+                player,
+                LocomotionMode::from_server_flags(false, self.active_movement_flags()),
+            )
+        })();
+        match context {
+            Ok(context) => {
+                let (status, pending_age_ms) =
+                    self.local_vision.sample_status(context, Instant::now());
+                serde_json::json!({"status": status.as_str(), "pending_age_ms": pending_age_ms})
+            }
+            Err(reason) => serde_json::json!({"status": "no_context", "reason": reason.as_str()}),
+        }
+    }
+
     pub(super) fn local_vision_snapshot(&self) -> Option<serde_json::Value> {
         let movement = self.pending_movement.as_ref()?;
         let player = self.state.authoritative.position.player?;
@@ -597,13 +871,18 @@ impl LaneEngine {
         Some(serde_json::json!({
             "map":frame.origin.map,"origin":frame.origin,"facing":frame.facing,
             "age_ms":frame.sampled_at.elapsed().as_millis(),"cells":frame.cells,
+            "near_radii_yards":wow_navigation::detour::VISION_NEAR_RADII,
+            "far_radii_yards":wow_navigation::detour::VISION_FAR_RADII,
+            "near_angle_start_degrees":-90,"near_angle_step_degrees":10,
+            "far_angle_start_degrees":-85,"far_angle_step_degrees":10,
+            "far_columns":wow_navigation::detour::VISION_FAR_COLUMNS,
             "static_clearance":frame.static_clearance,"origin_support":frame.origin_support,
             "surface_anchor_z":frame.surface_anchor_z,"verified_opening_count":frame.ranked_verified_openings().len(),
-            "origin_provenance":provenance,
+            "origin_provenance":provenance,"connected_corridors":frame.ranked_connected_corridors(),"directional_evidence":frame.directional_evidence(),
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
             "drop_ahead":frame.drop_ahead,"opening":frame.preferred_opening(),
-            "vision_repair_attempted":movement.vision_repair_attempted,
+            "vision_repair_attempted":movement.retry.vision_repair_attempted,
         }))
     }
 }
@@ -669,7 +948,7 @@ mod tests {
             provenance: MovementProvenance::Server,
         });
         let movement = engine.pending_movement.as_mut().unwrap();
-        movement.last_progress_at = now - Duration::from_millis(650);
+        movement.retry.last_progress_at = now - Duration::from_millis(650);
         movement.runtime.route = Some(wow_navigation::Route {
             points: vec![player.point, goal.point],
             cost: 30.,
@@ -682,6 +961,145 @@ mod tests {
             )
             .unwrap();
         (engine, proxy, player, context, now)
+    }
+
+    #[test]
+    fn typed_separation_pending_origin_requires_its_own_exact_settled_stop() {
+        let (mut engine, _, player, _, now) = fixture();
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        engine.state.authoritative.position.moving = true;
+        engine.state.authoritative.position.flags = 1;
+        engine.observed_vision_pose.as_mut().unwrap().observed_at = now - Duration::from_secs(5);
+        engine.arm_owned_stop(
+            MovementHandoff::capture(&engine.state, true),
+            PlanOrigin::SystemPolicy,
+        );
+        let origin = engine
+            .capture_separation_origin(player)
+            .expect("accepted moving pose bound to exact pending stop");
+        assert!(engine.resolve_separation_origin(&origin, player).is_none());
+        let settle = |engine: &mut LaneEngine| {
+            engine.state.authoritative.position.client_time += 1;
+            engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
+            engine.state.authoritative.position.moving = false;
+            engine.state.authoritative.position.flags = 0;
+            let time = engine.state.authoritative.position.client_time;
+            let stop = engine.pending_owned_stop.as_mut().unwrap();
+            stop.action = Some(ActionId(12));
+            stop.written = Some((time, 0));
+            engine.refresh_owned_stop();
+            assert!(engine.pending_owned_stop.is_none());
+        };
+        settle(&mut engine);
+        let accepted = engine
+            .resolve_separation_origin(&origin, player)
+            .expect("same stop settles exact stationary origin");
+        assert_eq!(engine.separation_pose_evidence(player), Some(accepted));
+        assert!(
+            engine
+                .resolve_separation_origin(
+                    &origin,
+                    WorldPosition {
+                        orientation: 1.,
+                        ..player
+                    }
+                )
+                .is_none()
+        );
+        engine.state.authoritative.position.client_time += 1;
+        assert!(engine.resolve_separation_origin(&origin, player).is_none());
+        engine.state.authoritative.position.client_time -= 1;
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        engine.state.authoritative.position.moving = true;
+        engine.state.authoritative.position.flags = 1;
+        engine.observe_vision_player_pose(
+            player,
+            engine.state.authoritative.position.client_time,
+            true,
+        );
+        engine.arm_owned_stop(
+            MovementHandoff::capture(&engine.state, true),
+            PlanOrigin::SystemPolicy,
+        );
+        let other = engine
+            .capture_separation_origin(player)
+            .expect("another pending stop");
+        assert_ne!(origin, other);
+        settle(&mut engine);
+        assert!(engine.resolve_separation_origin(&other, player).is_some());
+        assert!(engine.resolve_separation_origin(&origin, player).is_none());
+    }
+
+    #[test]
+    fn typed_separation_stationary_pose_is_not_a_fresh_vision_sample() {
+        let (mut engine, _, player, _, now) = fixture();
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.observed_vision_pose.as_mut().unwrap().observed_at = now - Duration::from_secs(5);
+        let evidence = engine
+            .separation_pose_evidence(player)
+            .expect("exact accepted stationary pose");
+        assert!(
+            engine
+                .navigation_vision_context(
+                    engine.pending_movement.as_ref().unwrap(),
+                    player,
+                    LocomotionMode::Ground
+                )
+                .is_none()
+        );
+        assert_eq!(
+            engine.observed_vision_pose.unwrap().observed_at,
+            now - Duration::from_secs(5)
+        );
+        let moved = WorldPosition {
+            orientation: 1.,
+            ..player
+        };
+        assert!(engine.separation_pose_evidence(moved).is_none());
+        engine.state.authoritative.position.client_time += 1;
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.state.authoritative.position.client_time -= 1;
+        engine.state.authoritative.position.moving = true;
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.state.authoritative.position.moving = false;
+        engine.state.authoritative.control.mover = Some(EntityId(2));
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.state.authoritative.control.mover = None;
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.state.pause.remove(PauseReasons::PLAYER_CONTROL);
+        engine.arm_owned_stop(
+            MovementHandoff::capture(&engine.state, false),
+            PlanOrigin::SystemPolicy,
+        );
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.pending_owned_stop = None;
+        assert_eq!(engine.separation_pose_evidence(player), Some(evidence));
+        engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
+        engine.observed_vision_pose.as_mut().unwrap().provenance =
+            MovementProvenance::BotPrediction;
+        assert!(engine.separation_pose_evidence(player).is_none());
+        // The existing correlated stop settlement is the only caller that
+        // marks a predicted pose as stationary enough for this exception.
+        engine.arm_owned_stop(
+            MovementHandoff::capture(&engine.state, false),
+            PlanOrigin::SystemPolicy,
+        );
+        assert!(engine.separation_pose_evidence(player).is_none());
+        engine.state.authoritative.position.client_time += 1;
+        let time = engine.state.authoritative.position.client_time;
+        let stop = engine.pending_owned_stop.as_mut().unwrap();
+        stop.action = Some(ActionId(9));
+        stop.written = Some((time, 0));
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_none());
+        assert!(engine.separation_pose_evidence(player).is_some());
+        engine.state.authoritative.position.provenance = MovementProvenance::PlayerPrediction;
+        engine.observed_vision_pose.as_mut().unwrap().provenance =
+            MovementProvenance::PlayerPrediction;
+        assert!(engine.separation_pose_evidence(player).is_none());
     }
 
     fn frame(context: VisionContext, sampled_at: Instant, center: VisionCell) -> LocalVisionFrame {
@@ -732,7 +1150,7 @@ mod tests {
         let (mut engine, mut proxy, player, context, now) = fixture();
         let mut movement = engine.pending_movement.take().unwrap();
         let original_goal = movement.destination;
-        let original_budget = movement.operation_budget;
+        let original_budget = movement.retry.operation_budget;
         record(
             &mut engine,
             context,
@@ -781,7 +1199,7 @@ mod tests {
         );
         assert!(movement.runtime.route.is_none());
         assert_eq!(movement.destination, original_goal);
-        assert_eq!(movement.operation_budget, original_budget);
+        assert_eq!(movement.retry.operation_budget, original_budget);
         let via = movement
             .vision_via
             .expect("known side opening is a planner hint");
@@ -869,7 +1287,7 @@ mod tests {
                 .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
                 .await
         );
-        movement.vision_blocked_since = Some(Instant::now() - VISION_CONFIRMATION_BUDGET);
+        movement.retry.vision_blocked_since = Some(Instant::now() - VISION_CONFIRMATION_BUDGET);
         assert!(
             !engine
                 .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
@@ -920,7 +1338,7 @@ mod tests {
             movement.awaiting_progress = true;
             engine.state.authoritative.position.moving = true;
             if repair_attempted {
-                movement.vision_repair_attempted = true;
+                movement.retry.vision_repair_attempted = true;
             } else {
                 engine.observed_vision_pose = None;
             }
@@ -1037,7 +1455,7 @@ mod tests {
         let (frame, facing) = engine.fresh_vision_route_frame(movement, player).unwrap();
         assert!(frame.is_fresh(Instant::now(), player, facing));
         assert!(!frame.ranked_openings().is_empty());
-        assert!(!movement.vision_repair_attempted);
+        assert!(!movement.retry.vision_repair_attempted);
         assert!(movement.runtime.route.is_some());
         engine.local_vision.clear();
         assert!(

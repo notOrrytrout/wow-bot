@@ -179,7 +179,7 @@ impl MovementController {
             }
             // A successful short preview does not prove the entire replacement.
             let steps = 64;
-            let Some((_, end, true)) = self.prove_static_join_prefix(
+            let Some((_, end, true, _)) = self.prove_static_join_prefix(
                 &leg,
                 GroundStaticJoinRequest {
                     current: from,
@@ -189,6 +189,8 @@ impl MovementController {
                     ..request
                 },
                 StaticJoinProofLimits {
+                    allow_connector_end: false,
+                    require_clear: false,
                     required: steps,
                     preferred: steps,
                     cancelled,

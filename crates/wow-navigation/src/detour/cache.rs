@@ -124,11 +124,123 @@ impl<'a> GeometryBatch<'a> {
 const NEGATIVE_ROUTE_CACHE_CAPACITY: usize = 64;
 const NEGATIVE_ROUTE_TTL: Duration = Duration::from_secs(10);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CachedGraph {
     key: GraphKey,
     id: u64,
     graph: std::sync::Arc<RouteGraph>,
+    complete_window: bool,
+    params_identity: Option<AssetIdentity>,
+}
+
+/// Map-aware advisory topology. No state authorizes movement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalConnection {
+    Connected,
+    Unknown,
+    ProvenDisconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct GoalOpeningTopology {
+    pub point: wow_domain::Vec3,
+    pub connection: GoalConnection,
+    pub reason: &'static str,
+}
+
+impl GoalOpeningTopology {
+    fn unknown(point: wow_domain::Vec3, reason: &'static str) -> Self {
+        Self {
+            point,
+            connection: GoalConnection::Unknown,
+            reason,
+        }
+    }
+}
+
+/// A hard negative is only possible for a closed loaded weak component
+/// whose conservative geometry cannot touch the semantic arrival envelope.
+fn closed_goal_component(
+    graph: &RouteGraph,
+    tiles: &[&DetourTile],
+    start: PolygonRef,
+    goal: (Option<DetourPoint>, f32),
+    complete_window: bool,
+    ground: &dyn Fn(PolygonRef) -> bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), &'static str> {
+    if !complete_window {
+        return Err("incomplete_tile_window");
+    }
+    if tiles
+        .iter()
+        .any(|tile| !tile.off_mesh_connections.is_empty())
+    {
+        return Err("off_mesh_transition_possible");
+    }
+    let (goal_detour, acceptable_range) = goal;
+    let goal_detour = goal_detour.ok_or("invalid_goal")?;
+    let mut visited = HashSet::from([start]);
+    let mut pending = VecDeque::from([start]);
+    while let Some(node) = pending.pop_front() {
+        if stopped() || visited.len() >= GOAL_REACHABILITY_NODE_LIMIT {
+            return Err("topology_budget");
+        }
+        let tile = &tiles[node.tile];
+        let polygon = tile
+            .polygons
+            .get(node.polygon)
+            .ok_or("unsupported_polygon")?;
+        if !ground(node)
+            || polygon
+                .neighbors
+                .iter()
+                .any(|&neighbor| neighbor & EXTERNAL_LINK != 0)
+        {
+            return Err("open_or_unsupported_component");
+        }
+        // Any adjacent non-ground surface can invalidate an exhaustive
+        // ground-only disconnection claim.
+        if polygon.neighbors.iter().any(|&neighbor| {
+            neighbor != 0
+                && !ground(PolygonRef {
+                    tile: node.tile,
+                    polygon: usize::from(neighbor) - 1,
+                })
+        }) {
+            return Err("unsupported_adjacent_surface");
+        }
+        // Conservative horizontal bounds: if any polygon might reach
+        // the semantic arrival region, no negative claim even when
+        // the exact target floor is a different component.
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for &vertex in &polygon.vertices {
+            let v = tile
+                .vertices
+                .get(usize::from(vertex))
+                .ok_or("unsupported_polygon")?;
+            min[0] = min[0].min(v[0]);
+            min[1] = min[1].min(v[2]);
+            max[0] = max[0].max(v[0]);
+            max[1] = max[1].max(v[2]);
+        }
+        if !min[0].is_finite()
+            || goal_detour.x >= min[0] - acceptable_range - 1.
+                && goal_detour.x <= max[0] + acceptable_range + 1.
+                && goal_detour.z >= min[1] - acceptable_range - 1.
+                && goal_detour.z <= max[1] + acceptable_range + 1.
+        {
+            return Err("possible_arrival_range_overlap");
+        }
+        for next in graph.weak_neighbors(node) {
+            if visited.insert(next) {
+                pending.push_back(next);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct LoadedTiles {
@@ -434,10 +546,13 @@ impl NavigationData {
             return None;
         }
         let started_at = Instant::now();
-        Some(super::vision::LocalGeometrySample::new(
-            started_at,
-            self.cached_surface_samples(map_id, points),
-        ))
+        let (samples, exact_surfaces) = self
+            .cached_surface_evidence(map_id, points)
+            .into_iter()
+            .unzip();
+        let mut evidence = super::vision::LocalGeometrySample::new(started_at, samples);
+        evidence.exact_surfaces = exact_surfaces;
+        Some(evidence)
     }
 
     /// Sample route-local tiles. Missing or malformed tiles are unknown, not
@@ -448,14 +563,26 @@ impl NavigationData {
         map_id: u32,
         points: &[[f32; 3]],
     ) -> Vec<LocalSurfaceSample> {
+        self.cached_surface_evidence(map_id, points)
+            .into_iter()
+            .map(|(sample, _)| sample)
+            .collect()
+    }
+
+    fn cached_surface_evidence(
+        &self,
+        map_id: u32,
+        points: &[[f32; 3]],
+    ) -> Vec<(LocalSurfaceSample, Option<super::surface::RouteSurface>)> {
         let mut batch = GeometryBatch::new(self, map_id);
         let samples = points
             .iter()
             .map(|point| {
-                let tile = batch.tile_at(*point).map(|tile| &tile.geometry);
+                let queried = batch.tile_at(*point);
                 let probe = DetourPoint::from_wow(point[0], point[1], point[2]);
-                match (tile, probe) {
-                    (Some(tile), Ok(probe)) => {
+                match (queried, probe) {
+                    (Some(queried), Ok(probe)) => {
+                        let tile = &queried.geometry;
                         // Exact-step probes use the same indexed candidate set
                         // as advisory surface sensing but a floor-match bound,
                         // not the wider diagnostic scan window.
@@ -466,28 +593,218 @@ impl NavigationData {
                             false,
                             tile.nearby(*point),
                         );
-                        LocalSurfaceSample {
-                            available: true,
-                            height: nearest.as_ref().map(|nearest| nearest.point.to_wow().2),
-                            tile: Some([tile.header.x, tile.header.y, tile.header.layer]),
-                            polygon: nearest.map(|nearest| nearest.polygon),
-                        }
+                        let exact = nearest.as_ref().and_then(|nearest| {
+                            let polygon = tile.polygons.get(nearest.polygon)?;
+                            let kind = super::surface::SurfaceKind::from_flags(polygon.flags);
+                            (kind == super::surface::SurfaceKind::Ground).then_some(
+                                super::surface::RouteSurface {
+                                    identity: SurfaceIdentity {
+                                        map_id,
+                                        tile: [tile.header.x, tile.header.y, tile.header.layer],
+                                        polygon: nearest.polygon,
+                                    },
+                                    asset_identity: queried.identity,
+                                    height: nearest.point.to_wow().2,
+                                    kind,
+                                    flags: polygon.flags,
+                                    area: polygon.area,
+                                },
+                            )
+                        });
+                        (
+                            LocalSurfaceSample {
+                                available: true,
+                                height: nearest.as_ref().map(|nearest| nearest.point.to_wow().2),
+                                tile: Some([tile.header.x, tile.header.y, tile.header.layer]),
+                                polygon: nearest.map(|nearest| nearest.polygon),
+                            },
+                            exact,
+                        )
                     }
-                    _ => LocalSurfaceSample::unavailable(),
+                    _ => (LocalSurfaceSample::unavailable(), None),
                 }
             })
             .collect();
         if batch.is_current() {
             samples
         } else {
-            vec![LocalSurfaceSample::unavailable(); points.len()]
+            vec![(LocalSurfaceSample::unavailable(), None); points.len()]
         }
+    }
+
+    /// Recheck the exact identities captured by a positive support sample.
+    /// Reject another floor, stale assets, and unproved surface transitions.
+    pub(crate) fn exact_ground_support_current(
+        &self,
+        map_id: u32,
+        points: &[[f32; 3]],
+        surfaces: &[super::surface::RouteSurface],
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        use super::surface::SurfaceKind;
+        if points.is_empty() || points.len() != surfaces.len() {
+            return false;
+        }
+        let mut batch = GeometryBatch::new(self, map_id);
+        for (point, surface) in points.iter().zip(surfaces) {
+            if stopped() || surface.kind != SurfaceKind::Ground || surface.identity.map_id != map_id
+            {
+                return false;
+            }
+            let Some(queried) = batch.tile_at(*point) else {
+                return false;
+            };
+            let tile = &queried.geometry;
+            if queried.identity != surface.asset_identity
+                || [tile.header.x, tile.header.y, tile.header.layer] != surface.identity.tile
+            {
+                return false;
+            }
+            let Ok(probe) = DetourPoint::from_wow(point[0], point[1], point[2]) else {
+                return false;
+            };
+            let Some(poly) = tile.polygons.get(surface.identity.polygon) else {
+                return false;
+            };
+            if SurfaceKind::from_flags(poly.flags) != SurfaceKind::Ground
+                || poly.flags != surface.flags
+                || poly.area != surface.area
+            {
+                return false;
+            }
+            let Some(selected) = tile.nearest_polygon_in(
+                probe,
+                0.05,
+                crate::vmap::FLOOR_MATCH_YARDS,
+                false,
+                tile.nearby(*point),
+            ) else {
+                return false;
+            };
+            if selected.polygon != surface.identity.polygon
+                || selected.point.to_wow().2 != surface.height
+            {
+                return false;
+            }
+            // Adjacent equal-height edge contacts can name either polygon.
+            // Independently overlapping/stacked supports are ambiguous.
+            for other in tile.nearby(*point) {
+                if stopped() {
+                    return false;
+                }
+                if other == selected.polygon {
+                    continue;
+                }
+                let Some(hit) = tile.nearest_polygon_in(
+                    probe,
+                    0.05,
+                    crate::vmap::FLOOR_MATCH_YARDS,
+                    false,
+                    [other],
+                ) else {
+                    continue;
+                };
+                let other_id = SurfaceIdentity {
+                    polygon: other,
+                    ..surface.identity
+                };
+                if !crate::vmap::FloorCache::contact_matches_pose(
+                    hit.point.to_wow().2,
+                    wow_domain::Vec3::new(point[0], point[1], surface.height),
+                ) || self
+                    .adjacent_ground_surfaces(
+                        map_id,
+                        [*point, *point],
+                        [surface.identity, other_id],
+                    )
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+        }
+        for (p, s) in points.windows(2).zip(surfaces.windows(2)) {
+            if stopped()
+                || (s[0].identity != s[1].identity
+                    && self
+                        .adjacent_ground_surfaces(
+                            map_id,
+                            [p[0], p[1]],
+                            [s[0].identity, s[1].identity],
+                        )
+                        .is_none())
+            {
+                return false;
+            }
+        }
+        !stopped() && batch.is_current()
     }
 
     /// Attach the exact navmesh floor to accepted route points. Route points
     /// were projected onto these tiles during path construction, so Z is used
     /// to disambiguate bridges, basements, and stacked interiors. A route tile
     /// that was evicted from the small hot cache is loaded again explicitly.
+    /// Exact current sampled ground surfaces on the same tile: either the
+    /// identical polygon or an actual reciprocal Detour portal. Unproved
+    /// adjacency is not a passage; crossing still needs body/feet proof.
+    pub(crate) fn adjacent_ground_surfaces(
+        &self,
+        map: u32,
+        points: [[f32; 3]; 2],
+        surfaces: [super::surface::SurfaceIdentity; 2],
+    ) -> Option<Option<[wow_domain::Vec3; 2]>> {
+        let mut batch = GeometryBatch::new(self, map);
+        let first = batch.tile_at(points[0])?;
+        let tile = first.geometry.clone();
+        let second = batch.tile_at(points[1])?;
+        if !Arc::ptr_eq(&tile, &second.geometry) {
+            return None;
+        }
+        let tile_id = [
+            tile.tile.header.x,
+            tile.tile.header.y,
+            tile.tile.header.layer,
+        ];
+        if surfaces
+            .iter()
+            .any(|surface| surface.map_id != map || surface.tile != tile_id)
+        {
+            return None;
+        }
+        let a = surfaces[0].polygon;
+        let b = surfaces[1].polygon;
+        let pa = tile.tile.polygons.get(a)?;
+        let pb = tile.tile.polygons.get(b)?;
+        if [pa, pb].iter().any(|poly| {
+            !poly.walkable(false)
+                || super::surface::SurfaceKind::from_flags(poly.flags)
+                    != super::surface::SurfaceKind::Ground
+        }) || !batch.is_current()
+        {
+            return None;
+        }
+        if a == b {
+            return Some(None);
+        }
+        let edge = pa
+            .neighbors
+            .iter()
+            .position(|&neighbor| usize::from(neighbor) == b + 1)?;
+        let reverse = pb
+            .neighbors
+            .iter()
+            .position(|&neighbor| usize::from(neighbor) == a + 1)?;
+        let portal = polygon_edge(&tile.tile, a, edge).ok()?;
+        let back = polygon_edge(&tile.tile, b, reverse).ok()?;
+        if !same_portal(portal, back) {
+            return None;
+        }
+        Some(Some(portal.map(|point| {
+            let (x, y, z) = point.to_wow();
+            wow_domain::Vec3::new(x, y, z)
+        })))
+    }
+
     pub fn route_surfaces(
         &self,
         map_id: u32,
@@ -828,6 +1145,268 @@ impl NavigationData {
         Ok(loaded)
     }
 
+    /// Advisory query for at most four already-sampled ground openings.
+    /// Reuse the route worker's immutable cached graph; do not build a graph
+    /// or load new tiles on the sensing/movement lane. A cache/asset miss,
+    /// ambiguity, incomplete component, or deadline yields Unknown.
+    pub(crate) fn goal_opening_topology(
+        &self,
+        map_id: u32,
+        goal: wow_domain::Vec3,
+        acceptable_range: f32,
+        retained_goal: Option<(wow_domain::Vec3, super::surface::RouteSurface)>,
+        openings: &[wow_domain::Vec3],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<GoalOpeningTopology> {
+        let started = Instant::now();
+        let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(35);
+        let openings = &openings[..openings.len().min(4)];
+        let unknown = |reason| {
+            openings
+                .iter()
+                .map(|&point| GoalOpeningTopology::unknown(point, reason))
+                .collect()
+        };
+        if stopped() || !goal.is_finite() || !acceptable_range.is_finite() || acceptable_range < 0.
+        {
+            return unknown("budget_or_invalid_goal");
+        }
+        let tile_name = |point: wow_domain::Vec3| {
+            let (x, y) = wow_grid(point.x, point.y).ok()?;
+            Some(format!("{map_id:03}{x:02}{y:02}.mmtile"))
+        };
+        let goal_surface_point = retained_goal.map_or(goal, |(point, _)| point);
+        let Some(goal_name) = tile_name(goal_surface_point) else {
+            return unknown("goal_outside_map");
+        };
+        let graph = {
+            let Ok(graphs) = self.graphs.try_lock() else {
+                return unknown("graph_cache_busy");
+            };
+            graphs
+                .iter()
+                .filter(|entry| {
+                    entry.key.0 == map_id
+                        && !entry.key.1
+                        && entry.key.2.iter().any(|(name, _, _)| *name == goal_name)
+                })
+                .max_by_key(|entry| {
+                    openings
+                        .iter()
+                        .filter(|&&point| {
+                            tile_name(point).is_some_and(|name| {
+                                entry.key.2.iter().any(|(known, _, _)| *known == name)
+                            })
+                        })
+                        .count()
+                })
+                .cloned()
+        };
+        let Some(entry) = graph else {
+            return unknown("goal_graph_not_cached");
+        };
+        let params_path = self.mmaps_dir.join(format!("{map_id:03}.mmap"));
+        let assets_current = || -> Result<(), &'static str> {
+            if !entry
+                .params_identity
+                .is_some_and(|identity| asset_identity(&params_path) == Some(identity))
+            {
+                return Err("map_asset_missing_or_changed");
+            }
+            for (name, len, mtime) in &entry.key.2 {
+                if stopped() {
+                    return Err("topology_budget");
+                }
+                if asset_identity(&self.mmaps_dir.join(name)) != Some((*len, *mtime)) {
+                    return Err("tile_asset_missing_or_changed");
+                }
+            }
+            Ok(())
+        };
+        if let Err(reason) = assets_current() {
+            return unknown(reason);
+        }
+        let cached_tiles = {
+            let Ok(cache) = self.cache.try_lock() else {
+                return unknown("tile_cache_busy");
+            };
+            entry
+                .key
+                .2
+                .iter()
+                .map(|(name, len, mtime)| {
+                    let tile = cache.entries.get(&self.mmaps_dir.join(name))?;
+                    (tile.identity == (*len, *mtime)).then(|| tile.clone())
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let Some(cached_tiles) = cached_tiles else {
+            return unknown("graph_tile_not_resident");
+        };
+        let Some(tiles) = cached_tiles
+            .iter()
+            .map(|tile| tile.parsed().ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return unknown("graph_tile_unavailable");
+        };
+        // Match exact sampled surface on the same tile asset, not nearest
+        // projected geometry across a floor or wall.
+        let surface = |point: wow_domain::Vec3,
+                       retained: Option<super::surface::RouteSurface>|
+         -> Result<PolygonRef, &'static str> {
+            if stopped() {
+                return Err("topology_budget");
+            }
+            if !point.is_finite() {
+                return Err("nonfinite_surface");
+            }
+            let name = tile_name(point).ok_or("surface_outside_map")?;
+            let tile_index = entry
+                .key
+                .2
+                .iter()
+                .position(|(known, _, _)| *known == name)
+                .ok_or("surface_tile_outside_cached_graph")?;
+            let tile = &tiles[tile_index];
+            let observation = super::surface::observe_indexed_surface(
+                map_id,
+                Some(tile),
+                &super::surface::SurfaceProbe {
+                    point: [point.x, point.y, point.z],
+                    raw_terrain_height: None,
+                    route_height: None,
+                    previous: None,
+                },
+            );
+            if !observation.available {
+                return Err("surface_tile_unavailable");
+            }
+            if observation.truncated {
+                return Err("surface_observation_truncated");
+            }
+            if observation.candidate_count == 0 {
+                return Err("surface_support_missing");
+            }
+            let height = super::vision::observed_ground_height(&observation)
+                .ok_or("surface_floor_ambiguous_or_unsupported")?;
+            let selected = observation
+                .selected_candidate()
+                .ok_or("surface_missing_or_ambiguous")?;
+            if selected.horizontal_offset_yards > 0.05 {
+                return Err("surface_horizontal_projection_required");
+            }
+            if (height - point.z).abs() > 0.25 {
+                return Err("surface_floor_mismatch");
+            }
+            if selected.identity.tile
+                != [
+                    tile.tile.header.x,
+                    tile.tile.header.y,
+                    tile.tile.header.layer,
+                ]
+            {
+                return Err("surface_identity_mismatch");
+            }
+            if let Some(retained) = retained {
+                let (_, len, mtime) = &entry.key.2[tile_index];
+                if retained.identity != selected.identity
+                    || retained.asset_identity != (*len, *mtime)
+                {
+                    return Err("retained_goal_surface_changed");
+                }
+            }
+            let poly = PolygonRef {
+                tile: tile_index,
+                polygon: selected.identity.polygon,
+            };
+            entry
+                .graph
+                .edges()
+                .contains_key(&poly)
+                .then_some(poly)
+                .ok_or("surface_not_in_ground_graph")
+        };
+        let goal_poly = match surface(
+            goal_surface_point,
+            retained_goal.map(|(_, surface)| surface),
+        ) {
+            Ok(poly) => poly,
+            Err(reason) => return unknown(reason),
+        };
+        let candidates: Vec<_> = openings.iter().map(|&point| surface(point, None)).collect();
+        let ground = |poly: PolygonRef| {
+            tiles
+                .get(poly.tile)
+                .filter(|tile| crate::vmap::GroundAgent::from_header(&tile.tile.header).is_some())
+                .and_then(|tile| tile.tile.polygons.get(poly.polygon))
+                .is_some_and(|polygon| {
+                    polygon.walkable(false)
+                        && super::surface::SurfaceKind::from_flags(polygon.flags)
+                            == super::surface::SurfaceKind::Ground
+                })
+        };
+        if !ground(goal_poly) {
+            return unknown("unsupported_goal_agent_or_surface");
+        }
+        let wanted = candidates
+            .iter()
+            .filter_map(|candidate| candidate.as_ref().ok())
+            .copied()
+            .filter(|&candidate| entry.graph.same_component(candidate, goal_poly))
+            .collect::<HashSet<_>>();
+        let reached = entry
+            .graph
+            .reaching_goal(goal_poly, &wanted, ground, &stopped);
+        let goal_detour = DetourPoint::from_wow(goal.x, goal.y, goal.z).ok();
+        let tile_views = tiles.iter().map(|tile| &tile.tile).collect::<Vec<_>>();
+        let closed = |start| {
+            closed_goal_component(
+                &entry.graph,
+                &tile_views,
+                start,
+                (goal_detour, acceptable_range),
+                entry.complete_window,
+                &ground,
+                &stopped,
+            )
+        };
+        let result = openings
+            .iter()
+            .zip(candidates)
+            .map(|(&point, candidate)| {
+                let poly = match candidate {
+                    Ok(poly) => poly,
+                    Err(reason) => return GoalOpeningTopology::unknown(point, reason),
+                };
+                if reached.contains(&poly) {
+                    GoalOpeningTopology {
+                        point,
+                        connection: GoalConnection::Connected,
+                        reason: "directed_ground_portal_path",
+                    }
+                } else if stopped() {
+                    GoalOpeningTopology::unknown(point, "topology_budget")
+                } else if entry.graph.same_component(poly, goal_poly) {
+                    GoalOpeningTopology::unknown(point, "directed_path_not_established")
+                } else {
+                    match closed(poly) {
+                        Ok(()) => GoalOpeningTopology {
+                            point,
+                            connection: GoalConnection::ProvenDisconnected,
+                            reason: "closed_component_outside_arrival_range",
+                        },
+                        Err(reason) => GoalOpeningTopology::unknown(point, reason),
+                    }
+                }
+            })
+            .collect();
+        if let Err(reason) = assets_current() {
+            return unknown(reason);
+        }
+        result
+    }
+
     pub fn route(
         &self,
         map_id: u32,
@@ -869,6 +1448,8 @@ impl NavigationData {
             bail!("navigation route spans too many map tiles");
         }
 
+        let params_path = self.mmaps_dir.join(format!("{map_id:03}.mmap"));
+        let params_identity = asset_identity(&params_path);
         let params = self.map_params(map_id)?;
         let loaded =
             self.load_tile_window(map_id, min_x..=max_x, min_y..=max_y, &params, cancelled)?;
@@ -930,7 +1511,7 @@ impl NavigationData {
             let mut graphs = lock_recover(&self.graphs, "navigation graphs");
             graphs
                 .iter()
-                .position(|known| known.key == key)
+                .position(|known| known.key == key && known.params_identity == params_identity)
                 .map(|index| {
                     let entry = graphs.remove(index).expect("existing graph");
                     let id = entry.id;
@@ -951,6 +1532,9 @@ impl NavigationData {
                     key,
                     id,
                     graph: graph.clone(),
+                    complete_window: tiles.len() == tile_count,
+                    params_identity: params_identity
+                        .filter(|&identity| asset_identity(&params_path) == Some(identity)),
                 });
                 while graphs.len() > self.tuning.graph_cache_capacity {
                     graphs.pop_front();
@@ -1146,6 +1730,12 @@ mod tests {
     // indexed queries. A triangle and a quad have different asset lengths
     // but preserve the same polygon identity and support at the test point.
     fn flat_tile(vertices: &[[f32; 3]]) -> Vec<u8> {
+        floor_tile(&[vertices])
+    }
+
+    fn floor_tile(floors: &[&[[f32; 3]]]) -> Vec<u8> {
+        let count = floors.len() as u32;
+        let vertex_count = floors.iter().map(|floor| floor.len() as u32).sum::<u32>();
         let mut payload = Vec::new();
         for value in [
             DETOUR_NAVMESH_MAGIC,
@@ -1154,39 +1744,50 @@ mod tests {
             0,
             0,
             0,
-            1,
-            vertices.len() as u32,
+            count,
+            vertex_count,
             0,
-            1,
-            0,
-            0,
+            count,
             0,
             0,
-            1,
+            0,
+            0,
+            count,
         ] {
             payload.extend(value.to_le_bytes());
         }
-        for value in [2.0_f32, 0.5, 1.0, 0.0, 0.0, 0.0, 3.0, 0.0, 3.0, 1.0] {
+        let max_y = floors
+            .iter()
+            .flat_map(|floor| floor.iter())
+            .map(|v| v[1])
+            .fold(0.0_f32, f32::max);
+        for value in [2.0_f32, 0.5, 1.0, 0.0, 0.0, 0.0, 3.0, max_y, 3.0, 1.0] {
             payload.extend(value.to_le_bytes());
         }
-        for vertex in vertices {
+        for vertex in floors.iter().flat_map(|floor| floor.iter()) {
             for value in vertex {
                 payload.extend(value.to_le_bytes());
             }
         }
-        payload.extend(0_u32.to_le_bytes());
-        for index in 0..VERTICES_PER_POLYGON {
-            let vertex = if index < vertices.len() {
-                index as u16
-            } else {
-                0
-            };
-            payload.extend(vertex.to_le_bytes());
+        let mut offset = 0_u16;
+        for vertices in floors {
+            payload.extend(0_u32.to_le_bytes());
+            for index in 0..VERTICES_PER_POLYGON {
+                let vertex = if index < vertices.len() {
+                    offset + index as u16
+                } else {
+                    0
+                };
+                payload.extend(vertex.to_le_bytes());
+            }
+            payload.extend([0; VERTICES_PER_POLYGON * 2]);
+            payload.extend(NAV_GROUND.to_le_bytes());
+            payload.extend([vertices.len() as u8, 0]);
+            offset += vertices.len() as u16;
         }
-        payload.extend([0; VERTICES_PER_POLYGON * 2]);
-        payload.extend(NAV_GROUND.to_le_bytes());
-        payload.extend([vertices.len() as u8, 0]);
-        payload.extend([0; 12]); // Empty detail mesh.
+        for _ in floors {
+            payload.extend([0; 12]);
+        }
         let mut bytes = Vec::new();
         for value in [
             MMAP_MAGIC,
@@ -1199,6 +1800,212 @@ mod tests {
         bytes.extend([0; MMAP_HEADER_SIZE - 16]);
         bytes.extend(payload);
         bytes
+    }
+
+    #[test]
+    fn exact_ground_support_rejects_stacked_ambiguous_or_replaced_geometry() {
+        let root = FixtureDirectory::new();
+        let point = [0.5, 0.5, 0.];
+        let path = root.tile(point);
+        let floor = [[0., 0., 0.], [3., 0., 0.], [3., 0., 3.], [0., 0., 3.]];
+        let stacked = floor.map(|[x, _, z]| [x, 1., z]);
+        fs::write(&path, flat_tile(&floor)).unwrap();
+        let nav = NavigationData::new(&root.0).unwrap();
+        let sample = nav.local_geometry_sample(0, &[point]).unwrap();
+        let stored = sample.exact_surfaces[0].unwrap();
+        assert!(nav.exact_ground_support_current(0, &[point], &[stored], &|| false));
+        assert!(!nav.exact_ground_support_current(0, &[point], &[stored], &|| true));
+        fs::write(&path, floor_tile(&[&floor, &stacked])).unwrap();
+        let sample = nav.local_geometry_sample(0, &[point]).unwrap();
+        let ambiguous = sample.exact_surfaces[0].unwrap();
+        assert!(
+            !nav.exact_ground_support_current(0, &[point], &[stored], &|| false),
+            "stale asset"
+        );
+        assert!(
+            !nav.exact_ground_support_current(0, &[point], &[ambiguous], &|| false),
+            "stacked support must not provide route metadata"
+        );
+        fs::remove_file(path).unwrap();
+        assert!(
+            !nav.exact_ground_support_current(0, &[point], &[ambiguous], &|| false),
+            "missing asset"
+        );
+    }
+
+    #[test]
+    fn goal_topology_closed_left_and_connected_right_with_away_facing_portals() {
+        // Left is an isolated square. Right must first move away in X
+        // through the U-shaped ordered polygon chain before reaching goal.
+        let vertices = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 0., 1.],
+            [0., 0., 1.],
+            [3., 0., 0.],
+            [4., 0., 0.],
+            [4., 0., 1.],
+            [3., 0., 1.],
+            [5., 0., 0.],
+            [5., 0., 1.],
+            [5., 0., 2.],
+            [4., 0., 2.],
+            [3., 0., 2.],
+            [3., 0., 3.],
+            [4., 0., 3.],
+        ];
+        let mut tile = test_tile(
+            vertices,
+            &[
+                &[0, 1, 2, 3],
+                &[4, 5, 6, 7],
+                &[5, 8, 9, 6],
+                &[6, 9, 10, 11],
+                &[7, 6, 11, 12],
+                &[12, 11, 14, 13],
+            ],
+        );
+        tile.polygons[0].neighbors = vec![0, 0, 0, 0];
+        // Directed edges, actual shared polygon portal boundaries.
+        tile.polygons[1].neighbors = vec![0, 3, 0, 0];
+        tile.polygons[2].neighbors = vec![0, 0, 4, 0];
+        tile.polygons[3].neighbors = vec![0, 0, 0, 5];
+        tile.polygons[4].neighbors = vec![0, 0, 6, 0];
+        tile.polygons[5].neighbors = vec![0, 0, 0, 0];
+        let poly = |polygon| PolygonRef { tile: 0, polygon };
+        let graph = build_graph(&[tile.clone()], false, &|| false).unwrap();
+        let wanted = HashSet::from([poly(0), poly(1), poly(3)]);
+        let reached = graph.reaching_goal(poly(5), &wanted, |_| true, &|| false);
+        assert!(reached.contains(&poly(1)));
+        assert!(reached.contains(&poly(3)));
+        assert!(!reached.contains(&poly(0)));
+        // Weak membership alone is not a directed path in reverse.
+        assert!(graph.same_component(poly(1), poly(5)));
+        assert!(
+            !graph
+                .reaching_goal(poly(1), &HashSet::from([poly(5)]), |_| true, &|| false)
+                .contains(&poly(5))
+        );
+        let goal = Some(DetourPoint {
+            x: 3.5,
+            y: 0.,
+            z: 2.5,
+        });
+        let closed = |tile: &DetourTile, range, complete, stopped: &dyn Fn() -> bool| {
+            closed_goal_component(
+                &graph,
+                &[tile],
+                poly(0),
+                (goal, range),
+                complete,
+                &|_| true,
+                stopped,
+            )
+        };
+        assert_eq!(closed(&tile, 0.1, true, &|| false), Ok(()));
+        assert_eq!(
+            closed(&tile, 4., true, &|| false),
+            Err("possible_arrival_range_overlap")
+        );
+        assert_eq!(
+            closed(&tile, 0.1, false, &|| false),
+            Err("incomplete_tile_window")
+        );
+        assert_eq!(closed(&tile, 0.1, true, &|| true), Err("topology_budget"));
+        let mut boundary = tile.clone();
+        boundary.polygons[0].neighbors[0] = EXTERNAL_LINK;
+        assert_eq!(
+            closed(&boundary, 0.1, true, &|| false),
+            Err("open_or_unsupported_component")
+        );
+        let mut offmesh = tile.clone();
+        offmesh.off_mesh_connections.push(OffMeshConnection {
+            start: DetourPoint {
+                x: 0.,
+                y: 0.,
+                z: 0.,
+            },
+            end: DetourPoint {
+                x: 3.,
+                y: 0.,
+                z: 2.,
+            },
+            radius: 0.5,
+            polygon: 0,
+            bidirectional: true,
+            side: 0,
+            user_id: 0,
+        });
+        assert_eq!(
+            closed(&offmesh, 0.1, true, &|| false),
+            Err("off_mesh_transition_possible")
+        );
+        // Same XY on distinct floors is conservatively an overlapping arrival
+        // region, not a disconnected negative based on stacked geometry.
+        let stacked_goal = Some(DetourPoint {
+            x: 0.5,
+            y: 20.,
+            z: 0.5,
+        });
+        assert_eq!(
+            closed_goal_component(
+                &graph,
+                &[&tile],
+                poly(0),
+                (stacked_goal, 0.1),
+                true,
+                &|_| true,
+                &|| false
+            ),
+            Err("possible_arrival_range_overlap")
+        );
+    }
+
+    #[test]
+    fn goal_topology_never_reuses_replaced_mmap_asset() {
+        use wow_domain::Vec3;
+        let root = FixtureDirectory::new();
+        let nav = NavigationData::new(&root.0).unwrap();
+        let point = [0.5, 0.5, 0.];
+        let path = root.tile(point);
+        let quad = [[0., 0., 0.], [3., 0., 0.], [3., 0., 3.], [0., 0., 3.]];
+        fs::write(&path, flat_tile(&quad)).unwrap();
+        let params = root.0.join("000.mmap");
+        fs::write(&params, [0; 16]).unwrap(); // identity only for this injected graph
+        let cached = nav.load_cached_tile(&path).unwrap();
+        let tile = cached.parsed().unwrap();
+        let graph =
+            Arc::new(build_graph(std::slice::from_ref(&tile.tile), false, &|| false).unwrap());
+        nav.graphs.lock().unwrap().push_back(CachedGraph {
+            key: (
+                0,
+                false,
+                vec![(
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    cached.identity.0,
+                    cached.identity.1,
+                )],
+            ),
+            id: 1,
+            graph,
+            complete_window: true,
+            params_identity: asset_identity(&params),
+        });
+        let goal = Vec3::new(0.5, 0.5, 0.);
+        let opening = Vec3::new(1., 1., 0.);
+        let initial = nav.goal_opening_topology(0, goal, 0.2, None, &[opening], &|| false);
+        assert_eq!(
+            initial[0].connection,
+            GoalConnection::Connected,
+            "{initial:?}"
+        );
+        let triangle = [[0., 0., 0.], [3., 0., 0.], [0., 0., 3.]];
+        fs::write(&path, flat_tile(&triangle)).unwrap();
+        let changed = nav.goal_opening_topology(0, goal, 0.2, None, &[opening], &|| false);
+        assert_eq!(changed[0].connection, GoalConnection::Unknown);
+        assert_eq!(changed[0].reason, "tile_asset_missing_or_changed");
+        let wrong_map = nav.goal_opening_topology(1, goal, 0.2, None, &[opening], &|| false);
+        assert_eq!(wrong_map[0].connection, GoalConnection::Unknown);
     }
 
     #[test]
