@@ -12325,6 +12325,15 @@ impl LaneEngine {
                 ..hold
             });
         } else if falling && (provenance.is_server() || provenance.is_prediction()) {
+            // A fall invalidates an unsent arrival, even if it ends before
+            // the next mission tick. Keep the queue, stop and sent receipts.
+            self.corpses_ready_to_loot.clear();
+            if matches!(
+                self.pending_quest_action,
+                Some(PendingQuestAction::CorpseLootDelay { .. })
+            ) {
+                self.pending_quest_action = None;
+            }
             self.lane_airborne_hold = Some(LaneAirborneHold {
                 character,
                 mover,
@@ -24448,6 +24457,11 @@ impl LaneEngine {
         command: GameplayCommand,
         pending: PendingQuestAction,
     ) -> bool {
+        if matches!(command, GameplayCommand::Loot(_)) && self.lane_ground_airborne() {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("loot deferred until observed landing".into());
+            return true;
+        }
         if self.physical_loot_blocks_command(&command) {
             self.last_dispatch = DispatchOutcome::Rejected;
             self.waiting(
@@ -44288,6 +44302,106 @@ mod tests {
             engine.pending_quest_action,
             Some(PendingQuestAction::Interact { .. })
         ));
+    }
+
+    async fn settle_corpse_arrival(
+        engine: &mut LaneEngine,
+        out: &mut mpsc::Receiver<WorkerToProxy>,
+    ) {
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("corpse stop") else {
+            panic!("expected corpse stop");
+        };
+        settle_test_owned_stop(engine, &stop).await;
+        let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
+            engine.pending_quest_action.as_mut()
+        else {
+            panic!("expected stationary corpse arrival");
+        };
+        *arrived_at = Instant::now() - Duration::from_secs(1);
+    }
+
+    #[tokio::test]
+    async fn post_kill_fall_requires_new_grounded_arrival_before_loot() {
+        for (already_stopped, landed_z) in [(true, -1.), (false, -1.), (true, -8.)] {
+            let (mut engine, mut out) = global_loot_fixture(Mission::quest(MissionId(9)));
+            let target = EntityId(77);
+            queue_ready_priority_corpse(&mut engine).await;
+            if already_stopped {
+                assert!(engine.tick_mission().await);
+                settle_corpse_arrival(&mut engine, &mut out).await;
+            }
+            let time = engine.state.authoritative.position.client_time;
+            let position = |offset, flags| ProtocolObservation::PlayerPosition {
+                position: WorldPosition {
+                    point: Vec3::new(0., 0., landed_z),
+                    ..Default::default()
+                },
+                moving: false,
+                flags,
+                client_time: time.wrapping_add(offset),
+            };
+            engine
+                .handle(LaneMessage::Observation(position(1, 0x1000)))
+                .await;
+            assert!(engine.lane_ground_airborne());
+            assert!(engine.tick_mission().await);
+            assert!(out.try_recv().is_err(), "corpse action during fall");
+            assert!(engine.pending_quest_action.is_none());
+            engine
+                .handle(local_prediction_message(
+                    &engine,
+                    MovementProvenance::BotPrediction,
+                    EntityId(1),
+                    time.wrapping_add(2),
+                    position(2, 0),
+                ))
+                .await;
+            assert!(engine.tick_mission().await);
+            assert!(out.try_recv().is_err(), "prediction is not a landing");
+            assert!(!engine.loot_retry_after.contains_key(&target));
+            assert_eq!(engine.post_combat_loot.front().unwrap().target, target);
+            engine
+                .handle(LaneMessage::Observation(position(3, 0)))
+                .await;
+            assert!(!engine.lane_ground_airborne());
+            assert!(engine.tick_mission().await);
+            if landed_z == -8. {
+                let approach = engine
+                    .pending_movement
+                    .as_ref()
+                    .expect("reapproach after landing");
+                assert_eq!(approach.resume, Some(GameplayCommand::Loot(target)));
+                assert!(out.try_recv().is_err());
+                assert!(!engine.loot_retry_after.contains_key(&target));
+                continue;
+            }
+            settle_corpse_arrival(&mut engine, &mut out).await;
+            assert!(engine.tick_mission().await);
+            assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::Loot(target)));
+            // A subsequent fall cannot cancel a request already sent.
+            engine
+                .handle(LaneMessage::Observation(position(10, 0x1000)))
+                .await;
+            assert!(engine.lane_ground_airborne());
+            assert!(
+                matches!(engine.pending_quest_action, Some(PendingQuestAction::CorpseLoot { target: id, .. }) if id == target)
+            );
+            for event in [
+                ProtocolObservation::LootOpened {
+                    target,
+                    ownership: wow_state::LootOwnership::Bot,
+                },
+                ProtocolObservation::LootClosed {
+                    ownership: wow_state::LootOwnership::Bot,
+                },
+            ] {
+                assert!(engine.handle(LaneMessage::Observation(event)).await);
+            }
+            assert!(!engine.pending_quest_action_blocks());
+            assert!(engine.looted_corpses.contains(&target));
+            assert!(out.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

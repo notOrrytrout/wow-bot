@@ -343,6 +343,17 @@ impl ActionValidator {
         if let Some(movement) = spatial::movement_requirement(snapshot, &action.command) {
             return ValidationOutcome::NeedsMovement(movement);
         }
+        // No movement requirement can also mean missing or incompatible
+        // positions. Require positive range evidence before sending loot.
+        if matches!(action.command, GameplayCommand::Loot(_))
+            && spatial::is_in_range(snapshot, &action.command) != Some(true)
+        {
+            return reject(
+                "loot_range_unconfirmed",
+                "loot requires a confirmed target within reach on the same map",
+                true,
+            );
+        }
         if let Some(facing) = spatial::facing_requirement(snapshot, &action.command) {
             return ValidationOutcome::NeedsFacing(facing);
         }

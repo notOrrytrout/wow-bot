@@ -619,9 +619,9 @@ fn loot_approach_requirement(
     }
 
     let vertical_distance = (mover.point.z - target.point.z).abs();
-    if vertical_distance >= profile.maximum_range {
-        return None;
-    }
+    // A large drop still needs a checked approach. Loot movement uses
+    // 3-D arrival, so reaching the same XY on a different floor cannot
+    // complete the route.
     let horizontal_limit = (profile.approach_range * profile.approach_range
         - vertical_distance * vertical_distance)
         .max(0.0)

@@ -1169,6 +1169,7 @@ impl LaneEngine {
     fn global_corpse_safety_allowed(&self, snapshot: &Snapshot) -> bool {
         let state = &snapshot.state;
         !self.player_is_dead()
+            && !self.lane_ground_airborne()
             && state.control.mover.is_none()
             && state.transport.attached != Some(true)
             && !state.inventory.trade.open
