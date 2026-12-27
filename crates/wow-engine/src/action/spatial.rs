@@ -464,15 +464,33 @@ pub fn npc_front_approach_target(command: &GameplayCommand) -> Option<EntityId> 
     }
 }
 
+fn is_self_targeted_command(snapshot: &Snapshot, command: &GameplayCommand) -> bool {
+    let Some(player) = snapshot.state.session.character_guid.map(EntityId) else {
+        return false;
+    };
+    match command {
+        GameplayCommand::MaintainBuff { target, .. } => *target == player,
+        GameplayCommand::UseItemInstance {
+            target: Some(target),
+            ..
+        }
+        | GameplayCommand::UseItem {
+            target: Some(target),
+            ..
+        }
+        | GameplayCommand::Cast {
+            target: Some(target),
+            ..
+        } => *target == player,
+        _ => false,
+    }
+}
+
 pub fn movement_requirement(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Option<MovementRequirement> {
-    if matches!(
-        command,
-        GameplayCommand::MaintainBuff { target, .. }
-            if snapshot.state.session.character_guid.map(EntityId) == Some(*target)
-    ) {
+    if is_self_targeted_command(snapshot, command) {
         return None;
     }
     let profile = effective_profile(snapshot, command)?;
@@ -580,6 +598,9 @@ pub fn combat_approach_candidates(
 /// Report whether a targeted action is authoritatively in range. `None` means
 /// the mover or target position is unavailable, or the action has no spatial profile.
 pub fn is_in_range(snapshot: &Snapshot, command: &GameplayCommand) -> Option<bool> {
+    if is_self_targeted_command(snapshot, command) {
+        return active_mover(snapshot).map(|_| true);
+    }
     let profile = effective_profile(snapshot, command)?;
     let mover = active_mover(snapshot)?;
     let target = target_position(snapshot, profile.target)?;
@@ -651,11 +672,7 @@ pub fn facing_requirement(
     snapshot: &Snapshot,
     command: &GameplayCommand,
 ) -> Option<FacingRequirement> {
-    if matches!(
-        command,
-        GameplayCommand::MaintainBuff { target, .. }
-            if snapshot.state.session.character_guid.map(EntityId) == Some(*target)
-    ) {
+    if is_self_targeted_command(snapshot, command) {
         return None;
     }
     let profile = profile(command)?;
@@ -769,6 +786,45 @@ mod tests {
         let after = 0.02;
         assert!((super::angular_distance(before, after) - 0.04).abs() < 0.0001);
         assert!((super::angular_distance(after, before) - 0.04).abs() < 0.0001);
+    }
+
+    #[test]
+    fn self_targeted_item_use_ignores_stale_player_entity_position() {
+        let player = EntityId(3190);
+        let live = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5061.8, 443.3, 413.9),
+            orientation: 0.0,
+        };
+        let stale = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5636.4, -336.8, 385.8),
+            orientation: 0.0,
+        };
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(live);
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(stale),
+                ..Default::default()
+            },
+        );
+        let snap = Snapshot::from_state(&state);
+        let eat = GameplayCommand::UseItemInstance {
+            item: 117,
+            item_guid: EntityId(999),
+            backpack_slot: 25,
+            spell: 433,
+            target: Some(player),
+            cast_count: 0,
+        };
+        assert_eq!(movement_requirement(&snap, &eat), None);
+        assert_eq!(facing_requirement(&snap, &eat), None);
+        assert_eq!(is_in_range(&snap, &eat), Some(true));
     }
 
     use super::*;

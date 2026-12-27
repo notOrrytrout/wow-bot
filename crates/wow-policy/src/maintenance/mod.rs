@@ -1613,20 +1613,58 @@ fn recovery_kinds(metadata: &wow_state::inventory::ItemTemplateMetadata) -> Reco
             ..Default::default()
         },
         5 => {
+            const DRINK_TERMS: &[&str] = &[
+                "water", "drink", "milk", "juice", "nectar", "dew", "tea", "cider",
+            ];
+            const FOOD_TERMS: &[&str] = &[
+                "food",
+                "bread",
+                "biscuit",
+                "jerky",
+                "meat",
+                "fish",
+                "cheese",
+                "mild",
+                "cheddar",
+                "swiss",
+                "gouda",
+                "muffin",
+                "rye",
+                "pumpernickel",
+                "sourdough",
+                "roll",
+                "cake",
+                "pie",
+                "apple",
+                "melon",
+                "banana",
+                "berry",
+                "mushroom",
+                "boar",
+                "ham",
+                "steak",
+                "rib",
+                "sausage",
+                "egg",
+                "stew",
+                "soup",
+                "crab",
+                "clam",
+                "lobster",
+                "mackerel",
+                "snapper",
+                "trout",
+                "salmon",
+                "mutton",
+                "venison",
+                "poultry",
+                "turkey",
+                "haunch",
+            ];
             let name = metadata.name.to_ascii_lowercase();
-            let is_drink = name.contains("water")
-                || name.contains("drink")
-                || name.contains("refreshment")
-                || name.contains("strudel");
-            let is_food = name.contains("food")
-                || name.contains("bread")
-                || name.contains("biscuit")
-                || name.contains("jerky")
-                || name.contains("meat")
-                || name.contains("fish")
-                || name.contains("cheese")
-                || name.contains("strudel")
-                || name.contains("refreshment");
+            let dual = name.contains("refreshment") || name.contains("strudel");
+            let is_drink = dual || DRINK_TERMS.iter().any(|term| name.contains(term));
+            let is_food = dual || (!is_drink && FOOD_TERMS.iter().any(|term| name.contains(term)));
             RecoveryKinds {
                 food: is_food,
                 drink: is_drink,
@@ -3195,6 +3233,44 @@ mod tests {
         let selected = select_player_recovery_item(&Snapshot::from_state(&state)).unwrap();
         assert_eq!(selected.kind, PlayerRecoveryKind::Food);
         assert_eq!((selected.item, selected.spell), (201, 301));
+    }
+
+    #[test]
+    fn recovery_kinds_recognizes_common_starter_food_and_drink() {
+        let meta = |name: &str| wow_state::inventory::ItemTemplateMetadata {
+            name: name.to_string(),
+            item_class: 0,
+            subclass: 5,
+            use_spell_id: 433,
+            ..Default::default()
+        };
+        for name in [
+            "Tough Hunk of Bread",
+            "Tough Jerky",
+            "Dwarven Mild",
+            "Shiny Red Apple",
+            "Forest Mushroom Cap",
+            "Conjured Muffin",
+            "Slitherskin Mackerel",
+            "Roasted Boar Meat",
+        ] {
+            let kinds = recovery_kinds(&meta(name));
+            assert!(kinds.food && !kinds.drink, "{name} should be food only");
+        }
+        for name in [
+            "Refreshing Spring Water",
+            "Ice Cold Milk",
+            "Moonberry Juice",
+            "Sweet Nectar",
+            "Morning Glory Dew",
+        ] {
+            let kinds = recovery_kinds(&meta(name));
+            assert!(kinds.drink && !kinds.food, "{name} should be drink only");
+        }
+        for name in ["Mana Strudel", "Conjured Mana Strudel"] {
+            let kinds = recovery_kinds(&meta(name));
+            assert!(kinds.food && kinds.drink, "{name} should be food and drink");
+        }
     }
 
     #[test]
