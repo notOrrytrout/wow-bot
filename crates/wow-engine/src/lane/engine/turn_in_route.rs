@@ -87,7 +87,6 @@ impl TurnInRetry {
     pub(super) fn for_geometry(goal: WorldPosition, now: Instant) -> Self {
         let mut retry = Self::new(goal, None, Vec::new(), now);
         retry.geometry_only = true;
-        retry.cool_down(now);
         retry
     }
 
@@ -100,6 +99,11 @@ impl TurnInRetry {
     }
 
     fn cool_down(&mut self, now: Instant) {
+        // Geometry profiles are distinct and exhausted after one pass.
+        // Only a threat detour can repeat a profile and needs a cooldown.
+        if self.geometry_only {
+            return;
+        }
         let delay = if self.batches <= 1 {
             Duration::from_secs(5)
         } else {
@@ -794,15 +798,14 @@ mod tests {
         let player = pos(0., 0.);
         let mut retry = TurnInRetry::for_geometry(goal, now);
         assert!(retry.geometry_only());
-        assert!(!retry.ready(now));
+        assert!(retry.ready(now));
         for batch in 0..FLANKS.len() {
-            let due = retry.next_at;
-            let (destination, attempt) = retry.next_attempt(player, &[], due).unwrap();
+            let (destination, attempt) = retry.next_attempt(player, &[], now).unwrap();
             assert_eq!(destination, goal);
             assert_eq!(attempt.mode, DetourMode::GeometryFlank(batch));
             assert!(attempt.remembered.is_empty(), "do not invent threats");
-            retry.interrupt(&attempt, due, None, &[]);
-            assert!(retry.next_attempt(player, &[], due).is_none());
+            retry.interrupt(&attempt, now, None, &[]);
+            assert_eq!(retry.ready(now), batch + 1 < FLANKS.len());
         }
         let later = retry.next_at + Duration::from_secs(600);
         assert!(!retry.ready(later));

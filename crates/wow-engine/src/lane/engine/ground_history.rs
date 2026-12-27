@@ -544,13 +544,10 @@ impl Trail {
         self.failed.iter().any(|[a, b]| {
             points.windows(2).any(|pair| {
                 let [from, to] = [pair[0], pair[1]];
-                let close = |p: Vec3, q: Vec3| {
-                    (p.z - q.z).abs() < REVISIT_Z && p.distance(q) < REVISIT_RADIUS
-                };
-                close(from, *a)
-                    && close(to, *b)
-                    && from.distance(*b) > from.distance(*a)
-                    && to.distance(*a) > to.distance(*b)
+                // Replanning can split an edge or move a sample past its end.
+                // Match the finite shared span, but permit the reverse exit.
+                let forward = (to.x - from.x) * (b.x - a.x) + (to.y - from.y) * (b.y - a.y);
+                forward > 0. && parallel_retrace_overlap(from, to, *a, *b)
             })
         })
     }
@@ -840,6 +837,32 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_approach_tracks_direction_across_step_boundaries() {
+        let p = |x, y| Vec3::new(x, y, 0.);
+        let a = p(0., 0.);
+        let b = p(0.7, 0.);
+        let mut trail = Trail::default();
+        trail.failed.push_back([a, b]);
+        assert!(trail.returns_checked_horizon(&[a, b]));
+        assert!(trail.returns_checked_horizon(&[a, p(0.35, 0.), b]));
+        assert!(trail.returns_checked_horizon(&[p(-0.2, 0.), p(1., 0.)]));
+        assert!(!trail.returns_checked_horizon(&[b, a]));
+        assert!(!trail.returns_checked_horizon(&[b, p(1., 0.)]));
+        assert!(!trail.returns_checked_horizon(&[a, a]));
+        assert!(!trail.returns_checked_horizon(&[p(0., 1.), p(0.7, 1.)]));
+    }
+
+    #[test]
+    fn failed_approach_does_not_block_transverse_crossings() {
+        let p = |x, y| Vec3::new(x, y, 0.);
+        let mut trail = Trail::default();
+        trail.failed.push_back([p(0., 0.), p(0.7, 0.)]);
+        for dx in [0., 0.001, -0.001] {
+            assert!(!trail.returns_checked_horizon(&[p(0.35 - dx, -0.3), p(0.35 + dx, 0.3)]));
+        }
+    }
 
     #[test]
     fn projected_exact_suffix_is_veto_only_and_rejects_wrong_or_ambiguous_seam() {

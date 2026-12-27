@@ -22512,18 +22512,35 @@ impl LaneEngine {
             .active
             .iter()
             .filter(|(quest, _)| {
-                self.storage_compatible_reward_probe(**quest)
-                    && self.turn_in_can_replan(**quest, player, now)
-                    && self
-                        .opportunistic_turn_in_after
-                        .get(quest)
+                let quest = **quest;
+                if !self.storage_compatible_reward_probe(quest)
+                    || !self.turn_in_can_replan(quest, player, now)
+                {
+                    return false;
+                }
+                let alternate = self.can_retry_turn_in_alternate(quest, now);
+                // A blocked direct approach must not delay a distinct geometry
+                // flank. Keep the direct interaction and threat timers intact.
+                if self
+                    .opportunistic_turn_in_after
+                    .get(&quest)
+                    .is_some_and(|&until| until > now)
+                {
+                    return alternate
+                        && player
+                            .is_some_and(|p| self.turn_in_search_hint_in_failed_area(quest, p))
+                        && self
+                            .turn_in_search_failures
+                            .get(&quest)
+                            .and_then(|failure| failure.retry.as_ref())
+                            .is_some_and(turn_in_route::TurnInRetry::geometry_only);
+                }
+                alternate
+                    || self.verified_turn_in_approach(quest, now).is_some()
+                    || self
+                        .turn_in_hint_after
+                        .get(&quest)
                         .is_none_or(|&until| until <= now)
-                    && (self.verified_turn_in_approach(**quest, now).is_some()
-                        || self.can_retry_turn_in_alternate(**quest, now)
-                        || self
-                            .turn_in_hint_after
-                            .get(quest)
-                            .is_none_or(|&until| until <= now))
             })
             // A fresh completed quest is preferable to reattempting a failed
             // approach when no incomplete objective is runnable; prefer the
@@ -63564,7 +63581,7 @@ mod tests {
         let movement = engine.pending_movement.take().unwrap();
         engine.release_static_geometry_recovery(&movement, "local_vision_blocked_step");
         let now = Instant::now();
-        assert_eq!(engine.fallback_quest_turn_in(now), None);
+        assert_eq!(engine.fallback_quest_turn_in(now), Some(quest));
         let due = now + OPPORTUNISTIC_TURN_IN_RETRY_DELAY;
         assert!(engine.turn_in_giver_geometry_deferred(
             quest,
@@ -63573,8 +63590,7 @@ mod tests {
             now + Duration::from_secs(4),
         ));
         assert!(!engine.turn_in_giver_geometry_deferred(quest, EntityId(44), goal, due));
-        assert_eq!(engine.fallback_quest_turn_in(due), Some(quest));
-        assert!(engine.queue_due_turn_in_retry(quest, player, due));
+        assert!(engine.queue_due_turn_in_retry(quest, player, now));
         let retry = engine.pending_movement.unwrap();
         assert_eq!(retry.destination, goal);
         assert!(matches!(
@@ -63647,10 +63663,17 @@ mod tests {
                 .geometry_only()
         );
         let now = Instant::now();
+        assert!(
+            engine.turn_in_search_failures[&quest]
+                .retry
+                .as_ref()
+                .unwrap()
+                .ready(now)
+        );
         assert_eq!(
             engine.fallback_quest_turn_in(now),
             None,
-            "alternate is still in bounded cooldown"
+            "no geometry alternate without a navigation controller"
         );
         assert_eq!(engine.blocked_turn_in_recovery_radius(), Some(500.));
         assert_eq!(
