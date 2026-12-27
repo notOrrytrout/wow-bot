@@ -32,6 +32,30 @@ impl LocalGeometrySample {
         }
     }
 
+    /// True only for a single interior rasterization seam between two distinct,
+    /// available polygons at the same floor height (<= 0.25 yd delta).
+    /// Endpoint gaps, consecutive gaps, same-polygon holes, unkeyed synthetic
+    /// probes, and large height deltas return `false`.
+    pub(crate) fn is_bridged_polygon_seam(&self, index: usize) -> bool {
+        if index == 0 || index + 1 >= self.points.len() {
+            return false;
+        }
+        let prev = &self.points[index - 1];
+        let next = &self.points[index + 1];
+        let (Some(h1), Some(h2)) = (prev.height, next.height) else {
+            return false;
+        };
+        let (Some(t1), Some(p1), Some(t2), Some(p2)) =
+            (prev.tile, prev.polygon, next.tile, next.polygon)
+        else {
+            return false;
+        };
+        h1.is_finite()
+            && h2.is_finite()
+            && (t1, p1) != (t2, p2)
+            && (h1 - h2).abs() <= 0.25
+    }
+
     /// Only fresh, complete samples with bounded floor changes authorize a step.
     pub fn assess(
         &self,
@@ -49,7 +73,16 @@ impl LocalGeometrySample {
         {
             return LocalRouteAssessment::Unknown;
         }
-        if self.points.iter().any(|point| point.height.is_none()) {
+        // Only a single interior rasterization seam between two distinct,
+        // available polygons at the same floor height (<= 0.25 yd delta) is
+        // treated as bridged. The independent VMAP swept-body check still
+        // rejects any physical obstacle across the step.
+        if self
+            .points
+            .iter()
+            .enumerate()
+            .any(|(index, point)| point.height.is_none() && !self.is_bridged_polygon_seam(index))
+        {
             return LocalRouteAssessment::Blocked;
         }
         if self
@@ -1748,6 +1781,71 @@ mod tests {
         assert_eq!(
             sample(&[Some(5.0), Some(1.0)]).assess(Instant::now(), Duration::from_secs(1), 2.0),
             LocalRouteAssessment::UnsafeDrop
+        );
+    }
+
+    #[test]
+    fn single_interior_same_floor_polygon_seam_is_bridged_but_holes_stay_blocked() {
+        let now = Instant::now();
+        let tile = Some([12, 13, 0]);
+        let seam = LocalGeometrySample::new(
+            now,
+            vec![
+                LocalSurfaceSample {
+                    available: true,
+                    height: Some(80.885_86),
+                    tile,
+                    polygon: Some(1603),
+                },
+                LocalSurfaceSample {
+                    available: true,
+                    height: None,
+                    tile,
+                    polygon: None,
+                },
+                LocalSurfaceSample {
+                    available: true,
+                    height: Some(80.848_44),
+                    tile,
+                    polygon: Some(1598),
+                },
+            ],
+        );
+        assert_eq!(
+            seam.assess(now, Duration::from_secs(1), 2.0),
+            LocalRouteAssessment::Clear
+        );
+
+        // Same polygon on both sides = interior hole, stays Blocked.
+        let mut same_poly = seam.clone();
+        same_poly.points[2].polygon = Some(1603);
+        assert_eq!(
+            same_poly.assess(now, Duration::from_secs(1), 2.0),
+            LocalRouteAssessment::Blocked
+        );
+
+        // Large height delta across the gap = step/cliff, stays Blocked.
+        let mut cliff = seam.clone();
+        cliff.points[2].height = Some(82.0);
+        assert_eq!(
+            cliff.assess(now, Duration::from_secs(1), 2.0),
+            LocalRouteAssessment::Blocked
+        );
+
+        // Consecutive missing probes = real gap, stays Blocked.
+        let mut wide_gap = seam;
+        wide_gap.points.insert(
+            2,
+            LocalSurfaceSample {
+                available: true,
+                height: None,
+                tile,
+                polygon: None,
+            },
+        );
+        assert_eq!(
+            wide_gap.assess(now, Duration::from_secs(1), 2.0),
+            LocalRouteAssessment::Blocked
         );
     }
 }

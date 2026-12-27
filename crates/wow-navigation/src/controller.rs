@@ -6895,20 +6895,31 @@ impl MovementController {
             {
                 // Floor continuity is not enough: reject a steep climb even
                 // when adjacent sampled heights are within the old delta cap.
-                let grade_ok = agent.supports_grade(current.point, step.next)
-                    && probes
-                        .windows(2)
-                        .zip(sample.points.windows(2))
-                        .all(|(points, heights)| {
-                            let (Some(from), Some(to)) = (heights[0].height, heights[1].height)
-                            else {
-                                return false;
-                            };
-                            agent.supports_grade(
-                                Vec3::new(points[0][0], points[0][1], from),
-                                Vec3::new(points[1][0], points[1][1], to),
-                            )
-                        });
+                // Check grade across consecutive supported samples, skipping
+                // only an already-approved single interior polygon seam.
+                let mut previous_supported = None::<Vec3>;
+                let mut grade_ok = agent.supports_grade(current.point, step.next);
+                for (index, (probe, height)) in
+                    probes.iter().zip(sample.points.iter()).enumerate()
+                {
+                    if !grade_ok {
+                        break;
+                    }
+                    let Some(z) = height.height else {
+                        if !sample.is_bridged_polygon_seam(index) {
+                            grade_ok = false;
+                        }
+                        continue;
+                    };
+                    let point = Vec3::new(probe[0], probe[1], z);
+                    if let Some(prev) = previous_supported
+                        && !agent.supports_grade(prev, point)
+                    {
+                        grade_ok = false;
+                        break;
+                    }
+                    previous_supported = Some(point);
+                }
                 if grade_ok {
                     let (clearance, blocker) = if let Some(token) = assets {
                         let mut floors = self
