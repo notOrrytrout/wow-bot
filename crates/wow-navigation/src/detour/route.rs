@@ -382,29 +382,6 @@ fn route_between_loaded_polygons(
                 if attempt == 3 {
                     break;
                 }
-                // If the steep detail is within a single polygon and start/end
-                // share that polygon, try a bounded lateral detour inside the
-                // same polygon before failing. Every segment still passes the
-                // exact same `route_grade_supported` check.
-                if violation.from_polygon == violation.to_polygon
-                    && start.0 == end.0
-                    && violation.to_polygon == start.0
-                    && let Some(detour) = try_lateral_polygon_detour(
-                        tiles,
-                        violation.to_polygon,
-                        start.1,
-                        end.1,
-                        tuning.terrain_sample_spacing_yards,
-                        cancelled,
-                    )?
-                {
-                    tracing::debug!(
-                        polygon = ?violation.to_polygon,
-                        execution_points = detour.len(),
-                        "routed around internal grade spike via lateral line inside same polygon"
-                    );
-                    return Ok(detour);
-                }
                 // If the steep detail is within a polygon, first retry a
                 // different portal to that polygon. If a subsequent attempt
                 // still fails inside the same polygon, exclude all incoming
@@ -1366,13 +1343,14 @@ pub(super) fn corridor_midpoint_surface_route(
             surface_point_in_polygon(tiles, polygon, end)?
         };
 
-        append_polygon_surface_segment(
+        append_polygon_surface_segment_or_detour(
             tiles,
             polygon,
             current,
             target,
             sample_spacing,
             &mut route,
+            cancelled,
         )?;
         sample_polygons.resize(route.len(), index);
         current = target;
@@ -1884,6 +1862,44 @@ fn validate_corridor_order(
             Ok(())
         },
     )
+}
+
+/// Append a sampled surface segment within `polygon`. If the direct line
+/// hits an internal detail-mesh `RouteGradeViolation`, roll back any partial
+/// samples and try a bounded two-segment lateral detour inside that same
+/// polygon. Every detour sample passes the exact same `route_grade_supported`
+/// check via `append_polygon_surface_segment`.
+fn append_polygon_surface_segment_or_detour(
+    tiles: &[DetourTile],
+    polygon: PolygonRef,
+    start: DetourPoint,
+    end: DetourPoint,
+    sample_spacing: f32,
+    route: &mut Vec<DetourPoint>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let saved_len = route.len();
+    match append_polygon_surface_segment(tiles, polygon, start, end, sample_spacing, route) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if error.downcast_ref::<RouteGradeViolation>().is_some()
+                && let Some(detour) =
+                    try_lateral_polygon_detour(tiles, polygon, start, end, sample_spacing, cancelled)?
+            {
+                route.truncate(saved_len);
+                let skip = usize::from(route.last() == detour.first());
+                route.extend_from_slice(&detour[skip..]);
+                tracing::debug!(
+                    ?polygon,
+                    execution_points = detour.len(),
+                    "routed around internal grade spike via lateral line inside polygon"
+                );
+                return Ok(());
+            }
+            route.truncate(saved_len);
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn append_polygon_surface_segment(
