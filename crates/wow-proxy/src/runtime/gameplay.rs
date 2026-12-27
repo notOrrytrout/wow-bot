@@ -36,8 +36,10 @@ const MAX_PLAYER_PACKET_DELTA_YARDS: f32 = 250.0;
 const BOT_DELTA_ALLOWANCE_YARDS: f32 = 2.0;
 const BOT_DELTA_ALLOWANCE_PER_MS: f32 = 0.01;
 const MIN_VISUAL_MOVE_MS: u32 = 40;
-// Coalesce straight visual updates only. Never stretch a step over an idle gap.
-const VISUAL_BATCH_MS: u32 = 180;
+// One straight spline covers two movement ticks. Reserve one scheduling
+// margin so a slightly early second tick does not defer an entire batch.
+const MOVE_TICK_MS: u32 = 100;
+const VISUAL_BATCH_MS: u32 = 2 * MOVE_TICK_MS - 5;
 // Leave the attended client time to process held movement keys between
 // forced splines. This changes only the local visual, never upstream motion.
 const INPUT_WINDOW_MS: u32 = 40;
@@ -176,12 +178,16 @@ impl ServerMotionProjection {
             .and_then(|segment| project_segment(segment, client_time))
             .unwrap_or(previous);
         self.last = Some((mover, position, client_time));
-        let duration = if self.visual.is_none() || facing_delta.abs() >= 0.1 {
-            // First steps and turns can be followed by an unbatched step.
-            elapsed.min(100).saturating_sub(INPUT_WINDOW_MS).max(1)
-        } else {
-            BATCH_DURATION_MS
-        };
+        let duration =
+            if self.visual.is_none() || elapsed > 3 * MOVE_TICK_MS || facing_delta.abs() >= 0.1 {
+                // First steps and turns can be followed by an unbatched step.
+                elapsed
+                    .min(MOVE_TICK_MS)
+                    .saturating_sub(INPUT_WINDOW_MS)
+                    .max(1)
+            } else {
+                BATCH_DURATION_MS
+            };
         self.visual = Some(VisualSegment {
             start,
             destination: position,
@@ -3449,6 +3455,35 @@ mod movement_clock_tests {
             }
         }
         assert!(emitted >= 10);
+    }
+
+    #[test]
+    fn straight_splines_cover_two_ticks_except_for_takeover_and_clock_jitter() {
+        let mut projection = ServerMotionProjection::default();
+        let id = EntityId(7);
+        let mut position = WorldPosition::default();
+        projection.reset_to(id, position, 0);
+        let mut end = None;
+        for tick in 1..=229 {
+            let now = tick * MOVE_TICK_MS + tick % 4;
+            position.point.x += 0.7;
+            let emitted = projection.project(id, position, now, true).is_some();
+            assert_eq!(emitted, tick == 1 || tick % 2 == 0);
+            if emitted {
+                if let Some(previous_end) = end {
+                    assert!((INPUT_WINDOW_MS..=50).contains(&(now - previous_end)));
+                }
+                let segment = projection.visual.unwrap();
+                assert_eq!(segment.destination, position);
+                end = Some(now + segment.duration_ms);
+            }
+        }
+        position.point.x += 0.7;
+        assert!(projection.project(id, position, 30000, true).is_some());
+        assert_eq!(
+            projection.visual.unwrap().duration_ms,
+            MOVE_TICK_MS - INPUT_WINDOW_MS
+        );
     }
 
     #[test]
