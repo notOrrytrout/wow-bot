@@ -382,6 +382,29 @@ fn route_between_loaded_polygons(
                 if attempt == 3 {
                     break;
                 }
+                // If the steep detail is within a single polygon and start/end
+                // share that polygon, try a bounded lateral detour inside the
+                // same polygon before failing. Every segment still passes the
+                // exact same `route_grade_supported` check.
+                if violation.from_polygon == violation.to_polygon
+                    && start.0 == end.0
+                    && violation.to_polygon == start.0
+                    && let Some(detour) = try_lateral_polygon_detour(
+                        tiles,
+                        violation.to_polygon,
+                        start.1,
+                        end.1,
+                        tuning.terrain_sample_spacing_yards,
+                        cancelled,
+                    )?
+                {
+                    tracing::debug!(
+                        polygon = ?violation.to_polygon,
+                        execution_points = detour.len(),
+                        "routed around internal grade spike via lateral line inside same polygon"
+                    );
+                    return Ok(detour);
+                }
                 // If the steep detail is within a polygon, first retry a
                 // different portal to that polygon. If a subsequent attempt
                 // still fails inside the same polygon, exclude all incoming
@@ -653,6 +676,55 @@ fn route_grade_supported(
     }
     let agent = previous.merge(next);
     agent.supports_grade(from.world_point(), to.world_point())
+}
+
+/// When a direct line inside a single polygon hits an internal detail-mesh
+/// grade spike, try a bounded two-segment lateral detour through points on
+/// that same polygon. Both halves pass the exact same `route_grade_supported`
+/// check via `append_polygon_surface_segment`.
+fn try_lateral_polygon_detour(
+    tiles: &[DetourTile],
+    polygon: PolygonRef,
+    start: DetourPoint,
+    end: DetourPoint,
+    sample_spacing: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<DetourPoint>>> {
+    let dx = end.x - start.x;
+    let dz = end.z - start.z;
+    let chord = dx.hypot(dz);
+    if !chord.is_finite() || chord <= 0.1 {
+        return Ok(None);
+    }
+    let nx = -dz / chord;
+    let nz = dx / chord;
+    let mid_x = (start.x + end.x) * 0.5;
+    let mid_y = (start.y + end.y) * 0.5;
+    let mid_z = (start.z + end.z) * 0.5;
+    for offset in [0.75_f32, -0.75, 1.5, -1.5, 2.5, -2.5] {
+        ensure_route_not_cancelled(cancelled)?;
+        let probe = DetourPoint {
+            x: mid_x + nx * offset,
+            y: mid_y,
+            z: mid_z + nz * offset,
+        };
+        let Ok(mid) = surface_point_in_polygon(tiles, polygon, probe) else {
+            continue;
+        };
+        if (mid.x - probe.x).hypot(mid.z - probe.z) > 0.15 {
+            continue;
+        }
+        let mut route = vec![start];
+        if append_polygon_surface_segment(tiles, polygon, start, mid, sample_spacing, &mut route)
+            .is_ok()
+            && append_polygon_surface_segment(tiles, polygon, mid, end, sample_spacing, &mut route)
+                .is_ok()
+            && route.len() >= 2
+        {
+            return Ok(Some(route));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn connected_direct_surface_route(

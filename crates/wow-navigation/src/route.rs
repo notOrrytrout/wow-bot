@@ -284,12 +284,19 @@ impl GroundCandidateScore {
     }
 
     /// True when a candidate is ideal enough to short-circuit further optional
-    /// fallback probes (non-returning, non-reversing, full route, or forward
-    /// progress exceeding 0.25 yards).
+    /// fallback probes: non-returning, non-reversing, and either a full route
+    /// or a partial prefix making efficient forward progress toward the goal
+    /// (avoiding long sideways detours that barely close distance).
     pub fn is_strong_forward(&self) -> bool {
-        !self.returns_history
-            && !self.reverses_travel
-            && (!self.is_partial_prefix || self.forward_progress_yards > 0.25)
+        if self.returns_history || self.reverses_travel {
+            return false;
+        }
+        if !self.is_partial_prefix {
+            return true;
+        }
+        self.forward_progress_yards >= 0.5
+            && self.ground_cost.length.is_finite()
+            && self.forward_progress_yards >= self.ground_cost.length * 0.35
     }
 }
 
@@ -403,6 +410,19 @@ fn ground_candidate_score_prefers_forward_nonreversing_and_full_over_stub() {
     assert!(full_route.is_strong_forward());
     assert!(forward_stub.is_strong_forward());
     assert!(!reverse_stub.is_strong_forward());
+
+    // A partial prefix that walks 7.5 yd mostly sideways to gain only 0.4 yd
+    // must NOT short-circuit further bypass probes as "strong forward".
+    let sideways_stub = GroundCandidateScore::from_points(
+        &[origin, Vec3::new(0.4, 7.5, 0.)],
+        origin,
+        goal,
+        true,
+        false,
+        false,
+        4,
+    );
+    assert!(!sideways_stub.is_strong_forward());
 }
 
 #[test]
