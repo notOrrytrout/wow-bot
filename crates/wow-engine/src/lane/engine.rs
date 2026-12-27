@@ -763,12 +763,18 @@ fn remembered_class_trainer_destination(
     )
 }
 
+struct TurningDepartureAttempt {
+    origin: vision_travel::SeparationOriginEvidence,
+    witness: tokio::sync::oneshot::Receiver<wow_navigation::GroundDepartureWitness>,
+}
+
 struct RoutePlanJob {
     token: crate::movement::ReplanToken,
     stamped: crate::runtime::Stamped<WorldPosition>,
     cancellation: crate::runtime::CancellationToken,
     started_at: Instant,
     deadline_exceeded: bool,
+    turning_departure: Option<Box<TurningDepartureAttempt>>,
     task: RoutePlanTask,
 }
 
@@ -868,6 +874,7 @@ struct AdmittedGroundHorizon {
     crossing: Option<Box<ground_history::CrossingProof>>,
     discarded_returning_tail: bool,
     floor_transition: Option<Box<wow_navigation::FloorTransitionHint>>,
+    turning_departure: bool,
 }
 
 impl AdmittedGroundHorizon {
@@ -902,6 +909,7 @@ impl AdmittedGroundHorizon {
             crossing,
             discarded_returning_tail,
             floor_transition: None,
+            turning_departure: false,
         })
     }
 }
@@ -14597,6 +14605,7 @@ impl LaneEngine {
                     cancellation,
                     started_at,
                     deadline_exceeded: false,
+                    turning_departure: None,
                     task: RoutePlanTask::Horizon(HorizonPlanTask {
                         task,
                         incumbent: Some(incumbent_rx),
@@ -14606,6 +14615,40 @@ impl LaneEngine {
             }
         }
         movement.rolling_horizon = Some(rolling);
+    }
+
+    /// Commit only a current stationary worker's exact negative-only attempt.
+    fn remember_current_turning_departure(
+        &mut self,
+        attempt: Option<Box<TurningDepartureAttempt>>,
+        movement: &PendingMovement,
+        player: WorldPosition,
+        locomotion: wow_navigation::LocomotionMode,
+        selected_result: bool,
+    ) -> bool {
+        let Some(mut attempt) = attempt else {
+            return false;
+        };
+        let Ok(witness) = attempt.witness.try_recv() else {
+            return false;
+        };
+        if (witness.completion() == Some(wow_navigation::GroundDepartureCompletion::Selected))
+            != selected_result
+        {
+            return false;
+        }
+        let Some(context) = self.ordinary_ground_prefix_context(movement, locomotion) else {
+            return false;
+        };
+        if movement.awaiting_progress
+            || self
+                .resolve_separation_origin(&attempt.origin, player)
+                .is_none()
+        {
+            return false;
+        }
+        self.ground_history
+            .remember_departure(context, player, witness)
     }
 
     /// Validate a held intermediate contact using the normal checked step.
@@ -14854,8 +14897,30 @@ impl LaneEngine {
                     None
                 };
                 if stale.is_none() {
+                    let turning_reserved = self.remember_current_turning_departure(
+                        job.turning_departure,
+                        &movement,
+                        player,
+                        locomotion,
+                        matches!(&result, Ok(Ok((_, _, _, _, Some(proof)))) if proof.turning_departure),
+                    );
                     match result {
                         Ok(Ok((destination, plan, used_recovery_hint, departure, horizon))) => {
+                            if horizon
+                                .as_ref()
+                                .is_some_and(|proof| proof.turning_departure)
+                            {
+                                if !turning_reserved {
+                                    return Box::pin(self.finish_terminal_planning_failure(
+                                        &movement,
+                                        &wow_navigation::NavigationError::RetryExhausted,
+                                    ))
+                                    .await;
+                                }
+                                movement.route_turn = route_turn::RouteTurn::Obstruction;
+                                self.diagnostic(DiagnosticStream::Navigation,"turning_departure_admitted",
+                                    serde_json::json!({"movement_id":movement.runtime.id.0,"origin":player,"goal":movement.destination}));
+                            }
                             if let Some(departure) = departure {
                                 if movement
                                     .short_recovery
@@ -15049,6 +15114,7 @@ impl LaneEngine {
                                     crossing,
                                     discarded_returning_tail,
                                     floor_transition: _,
+                                    turning_departure: _,
                                 }) = horizon
                                 {
                                     if (crossing.is_some()
@@ -15651,6 +15717,29 @@ impl LaneEngine {
                     trail.clone()
                 })
                 .unwrap_or_default();
+            let turning_origin = separation_origin_pose.as_deref().copied().filter(|_| {
+                ordinary_preview_context.is_some()
+                    && !ingress_active
+                    && !movement.awaiting_progress
+                    && movement.floor_transition.is_none()
+                    && movement.short_recovery.is_none()
+                    && matches!(search_detour, SearchDetour::Direct)
+                    && movement.route_target() == movement.destination.point
+            });
+            let turning_attempts = ordinary_preview_context
+                .filter(|_| turning_origin.is_some())
+                .map(|context| {
+                    self.ground_history
+                        .departure_attempts(route_start.map, context)
+                })
+                .unwrap_or_default();
+            let (departure_tx, departure_rx) = tokio::sync::oneshot::channel();
+            let turning_departure = turning_origin.map(|origin| {
+                Box::new(TurningDepartureAttempt {
+                    origin,
+                    witness: departure_rx,
+                })
+            });
             let vision_goal = movement.route_target();
             let entrance_tables = self
                 .travel_source_proof
@@ -15705,6 +15794,7 @@ impl LaneEngine {
             let planning_started_at = Instant::now();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = route_planning_permit;
+                let turning_sender = std::cell::RefCell::new(turning_origin.map(|_| departure_tx));
                 let interruption = || {
                     if worker_token.is_cancelled() {
                         Err(wow_navigation::NavigationError::RoutePlanningCancelled)
@@ -16772,6 +16862,135 @@ impl LaneEngine {
                         selected = Some((None, plan));
                         local_bypass = true;
                     }
+                    let turning_available = turning_sender.borrow().is_some();
+                    // A confirmed zero-positive static edge can require
+                    // moving away from the destination before useful onward
+                    // progress is possible. Keep ordinary successful
+                    // candidates and all existing alternate/safety gates.
+                    if selected.is_none()
+                        && destination == vision_goal
+                        && ordinary_static_rejected.get()
+                        && !ingress_active
+                        && !ground_effect_blocked
+                        && invalid_route.is_none()
+                        && turning_available
+                        && let Some(blocked) = blocked_ordinary.borrow().as_ref()
+                        && let Some(context) = ordinary_preview_context
+                        && !(separation_origin_pose.is_some()
+                            && trail.can_reserve_separation(route_start.point)
+                            && separation_candidate.get().is_some_and(|witness| {
+                                witness.matches(context, route_start, destination)
+                            }))
+                    {
+                        let attempt_stop = || {
+                            cancelled()
+                                || planning_started_at.elapsed()
+                                    >= ROUTE_PLAN_DEADLINE
+                                        .saturating_sub(Duration::from_millis(350))
+                        };
+                        if let Some(proof) = worker_controller.plan_blocked_departure(
+                            blocked,
+                            &attempt_stop,
+                            |witness| {
+                                if turning_attempts
+                                    .iter()
+                                    .any(|old| old.same_obstruction(witness))
+                                {
+                                    return false;
+                                }
+                                turning_sender.borrow().is_some()
+                            },
+                            |witness| {
+                                if let Some(sender) = turning_sender.borrow_mut().take() {
+                                    let _ = sender.send(witness);
+                                }
+                            },
+                            safe_step,
+                            |first, stop| {
+                                if trail.returns_checked_horizon(first.segment.points())
+                                    || trail.reverses_recent_departure(first.segment.points())
+                                    || !safe_route(&first.segment)
+                                {
+                                    return None;
+                                }
+                                let projected = trail.projected_exact_suffix(
+                                    first.segment.points(),
+                                    route_start.point,
+                                    first.endpoint.point,
+                                )?;
+                                let request = wow_navigation::GroundStaticJoinRequest {
+                                    context,
+                                    current: first.endpoint,
+                                    destination,
+                                    maximum_step: preview_step,
+                                    acceptable_range,
+                                    use_3d_arrival,
+                                };
+                                let onward = std::cell::RefCell::new(None);
+                                let _ = worker_controller.plan_progress_connector(
+                                    request,
+                                    stop,
+                                    safe_step,
+                                    |plan| {
+                                        let Some(next) = worker_controller
+                                            .checked_ground_horizon(plan, request, stop, safe_step)
+                                        else {
+                                            return false;
+                                        };
+                                        let previous = first.segment.points();
+                                        let distinct =
+                                            next.segment.points().iter().skip(1).all(|point| {
+                                                previous[..previous.len() - 1]
+                                                    .iter()
+                                                    .all(|old| point.distance(*old) >= 0.6)
+                                            });
+                                        if !distinct
+                                            || projected
+                                                .returns_checked_horizon(next.segment.points())
+                                            || projected
+                                                .reverses_recent_departure(next.segment.points())
+                                            || !planning_ground_risk
+                                                .allows_route(first.endpoint, next.segment.points())
+                                            || validate_route_candidate(
+                                                &next.segment,
+                                                first.endpoint,
+                                                &planning_ground_risk,
+                                                purpose,
+                                                combat_danger.as_deref(),
+                                            )
+                                            .is_err()
+                                            || first.endpoint.point.distance(destination)
+                                                - next.endpoint.point.distance(destination)
+                                                < 1.5
+                                        {
+                                            return false;
+                                        }
+                                        *onward.borrow_mut() = Some(next);
+                                        true
+                                    },
+                                )?;
+                                onward.into_inner()
+                            },
+                        ) && let Some(mut admitted) =
+                            AdmittedGroundHorizon::history_checked(&trail, proof, false, false)
+                        {
+                            interruption()?;
+                            admitted.turning_departure = true;
+                            let plan = admitted.proof.segment.clone();
+                            if let Some(logger) = &diagnostics {
+                                logger.record(DiagnosticStream::Navigation,lane,"turning_departure_selected",
+                                    serde_json::json!({"movement_id":movement_id,"origin":route_start,"goal":destination,
+                                        "departure":admitted.proof.segment.points(),"onward":admitted.proof.prepared.as_ref().map(|next|next.segment.points())}));
+                            }
+                            candidate_horizons.borrow_mut().push((
+                                plan.clone(),
+                                false,
+                                Some(admitted),
+                            ));
+                            selected = Some((None, plan));
+                            local_bypass = true;
+                        }
+                    }
                     if let Some((candidate_via, plan)) = selected {
                         let mut plan = plan;
                         let mut destination = destination;
@@ -17037,6 +17256,7 @@ impl LaneEngine {
                 cancellation,
                 started_at: planning_started_at,
                 deadline_exceeded: false,
+                turning_departure,
                 task: RoutePlanTask::Ordinary(task),
             });
             self.pending_movement = Some(movement);
@@ -39384,6 +39604,7 @@ mod tests {
                 cancellation: cancellation.clone(),
                 started_at: Instant::now(),
                 deadline_exceeded: false,
+                turning_departure: None,
                 task: RoutePlanTask::Ordinary(tokio::spawn(async move {
                     wait_for_cancel.cancelled().await;
                     Err(wow_navigation::NavigationError::RoutePlanningCancelled.into())
@@ -52510,6 +52731,7 @@ mod tests {
                 cancellation,
                 started_at: Instant::now(),
                 deadline_exceeded: lane_deadline,
+                turning_departure: None,
                 task: RoutePlanTask::Ordinary(task),
             });
 
@@ -61181,6 +61403,7 @@ mod tests {
                 cancellation: crate::runtime::CancellationToken::new(),
                 started_at: began,
                 deadline_exceeded: false,
+                turning_departure: None,
                 task: RoutePlanTask::Ordinary(tokio::spawn(async move {
                     Ok((goal, raw, true, None, Some(admitted)))
                 })),
@@ -64632,6 +64855,271 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires deployed assets; exact two captured stationary blocked objectives"]
+    async fn turning_departure_actual_stationary_objectives_use_checked_onward() {
+        for (quest, point, range) in [
+            (170, Vec3::new(-6208.34, 605.062, 393.214), 18.),
+            (233, Vec3::new(-6222.47, 688.973, 385.002), 3.75),
+        ] {
+            Box::pin(drive_turning_departure_case(quest, point, range)).await;
+        }
+    }
+
+    async fn drive_turning_departure_case(quest: u32, point: Vec3, range: f32) {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6064.007, 383.42892, 392.76285),
+            orientation: 2.8991518,
+        };
+        let goal = WorldPosition {
+            point,
+            orientation: 0.,
+            ..origin
+        };
+        let (mut engine, mut output) = combat_engine();
+        engine.movement_controller = Some(controller.clone());
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(origin);
+        state.position.provenance = MovementProvenance::Server;
+        state.position.client_time = 100;
+        state.position.run_speed_yards_per_second = Some(7.);
+        state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(origin);
+        state.transport.attached = Some(false);
+        state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        state.quests.journal_authoritative = true;
+        state.quests.active.insert(
+            quest,
+            wow_state::quests::QuestProgress {
+                complete: quest == 233,
+                ..Default::default()
+            },
+        );
+        engine.observe_vision_player_pose(origin, 100, true);
+        let dir = std::env::temp_dir().join(format!(
+            "wow-turning-departure-{}-{quest}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("navigation.jsonl");
+        let logger = DiagnosticLogger::new(
+            "recorded-stationary-turning-departure",
+            [(DiagnosticStream::Navigation, LaneId(1), path.clone())],
+        );
+        engine = engine.with_diagnostics(logger.clone());
+        let key = if quest == 170 {
+            QuestWorkKey::TravelToObjective {
+                quest,
+                objective: 0,
+                destination: goal,
+            }
+        } else {
+            QuestWorkKey::TurnIn { quest }
+        };
+        let work = engine.set_work(key);
+        engine.queue_world_movement(
+            goal,
+            range,
+            (quest == 233).then_some(GameplayCommand::QueryQuestGivers),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let mut moved = 0;
+        let mut travelled = 0.;
+        let mut actual = origin;
+        let mut trail = ground_history::Trail::default();
+        trail.observe(origin.point);
+        let mut prepared_end = None;
+        let mut departed = false;
+        let mut selected = false;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(35) && moved < 60 {
+            let Some(movement) = engine.pending_movement.as_ref() else {
+                break;
+            };
+            assert_eq!(movement.destination, goal);
+            assert_eq!(movement.requested_goal.point, goal.point);
+            assert_eq!(movement.acceptable_range, range);
+            let prior_step = movement.last_step;
+            assert!(Box::pin(engine.tick_movement()).await);
+            let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            };
+            let current = engine.state.authoritative.position.player.unwrap();
+            let time = engine
+                .state
+                .authoritative
+                .position
+                .client_time
+                .wrapping_add(100);
+            match *action.command() {
+                GameplayCommand::FaceDirection { orientation } => {
+                    let position = WorldPosition {
+                        orientation,
+                        ..current
+                    };
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            &engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(1),
+                            time,
+                            ProtocolObservation::FacingWritten {
+                                action: action.id(),
+                                mover: EntityId(1),
+                                position
+                            }
+                        )))
+                        .await
+                    );
+                }
+                GameplayCommand::MoveTo(next) => {
+                    assert!(
+                        controller.strictly_clear_ground_step(current, next),
+                        "ordinary strict checked departure"
+                    );
+                    assert!(!trail.observe(next), "actual path revisits old contact");
+                    let distance = current.point.distance(next);
+                    assert_fixture_step_budget(&engine, prior_step, distance, true);
+                    let movement = engine.pending_movement.as_ref().unwrap();
+                    assert!(
+                        engine
+                            .ground_route_risk(movement, wow_navigation::LocomotionMode::Ground)
+                            .allows_step(current, next)
+                    );
+                    if moved == 0 {
+                        let context = engine
+                            .ordinary_ground_prefix_context(
+                                movement,
+                                wow_navigation::LocomotionMode::Ground,
+                            )
+                            .unwrap();
+                        selected = !engine
+                            .ground_history
+                            .departure_attempts(current.map, context)
+                            .is_empty();
+                        assert!(selected, "exact new turning reservation required");
+                        assert!(
+                            next.distance(goal.point) > origin.point.distance(goal.point),
+                            "first proven movement backs away"
+                        );
+                        let rolling = movement.rolling_horizon.as_ref().unwrap();
+                        prepared_end = rolling.prepared.as_ref().map(|p| p.endpoint.point);
+                        assert!(
+                            prepared_end.is_some(),
+                            "separate checked onward already prepared"
+                        );
+                    }
+                    moved += 1;
+                    travelled += distance;
+                    let position = WorldPosition {
+                        point: next,
+                        orientation: (next.y - current.point.y).atan2(next.x - current.point.x),
+                        ..current
+                    };
+                    assert!(
+                        Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                            action: action.id(),
+                            accepted: true
+                        }))
+                        .await
+                    );
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            &engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(1),
+                            time,
+                            ProtocolObservation::PlayerPosition {
+                                position,
+                                moving: true,
+                                flags: 1,
+                                client_time: time
+                            }
+                        )))
+                        .await
+                    );
+                    assert_eq!(engine.state.authoritative.position.player, Some(position));
+                    actual = position;
+                    if next.distance(origin.point) > 1.9 {
+                        departed = true;
+                    }
+                    if departed && prepared_end.is_some_and(|end| next.distance(end) < 0.15) {
+                        break;
+                    }
+                }
+                GameplayCommand::StopMovement => settle_test_owned_stop(&mut engine, &action).await,
+                _ => panic!("unexpected action {action:?}"),
+            }
+        }
+        engine.cancel_route_job();
+        logger.flush();
+        let records = std::fs::read_to_string(&path).unwrap();
+        let rows = records
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        eprintln!(
+            "TURNING ENGINE quest={quest} moves={moved} arc={travelled} selected={selected} prepared_end={prepared_end:?} actual={actual:?} log={path:?}"
+        );
+        assert!(
+            selected && departed && prepared_end.is_some_and(|p| p.distance(actual.point) < 0.15)
+        );
+        assert!(
+            actual.point.distance(point) + 1.0 < origin.point.distance(point),
+            "useful positive progress around blockage"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["record_type"] == "turning_departure_admitted")
+                .count(),
+            1
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["record_type"] == "movement_horizon_rollover")
+        );
+        // The attempt is scoped to the current physical lane, not the quest.
+        // A reissued other objective snapshots the same negative-only memo.
+        let context = engine
+            .ordinary_ground_prefix_context(
+                engine.pending_movement.as_ref().unwrap(),
+                wow_navigation::LocomotionMode::Ground,
+            )
+            .unwrap();
+        let mut reissued = context;
+        reissued.stamp.movement = MovementEpoch(context.stamp.movement.get() + 1);
+        assert_eq!(
+            engine
+                .ground_history
+                .departure_attempts(origin.map, reissued)
+                .len(),
+            1
+        );
+        let mut manual = reissued;
+        manual.stamp.ownership = OwnershipGeneration(context.stamp.ownership.get() + 1);
+        assert!(
+            engine
+                .ground_history
+                .departure_attempts(origin.map, manual)
+                .is_empty()
+        );
+        engine.retire_manual_owned_movement();
+        assert!(engine.pending_movement.is_none());
+        assert!(controller.installed_route_revision().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
     async fn rolling_horizon_actual_engine_replays_two_indoor_alternates() {
         // Same table-second origin and goal as the retained historical
@@ -65628,6 +66116,7 @@ mod tests {
                 cancellation: cancellation.clone(),
                 started_at: Instant::now() - elapsed,
                 deadline_exceeded: false,
+                turning_departure: None,
                 task: RoutePlanTask::Horizon(HorizonPlanTask {
                     task,
                     incumbent: Some(early_rx),
@@ -65758,6 +66247,7 @@ mod tests {
             cancellation: cancellation.clone(),
             started_at: Instant::now(),
             deadline_exceeded: false,
+            turning_departure: None,
             task: RoutePlanTask::Horizon(HorizonPlanTask {
                 task: tokio::spawn(async move {
                     held.cancelled().await;
@@ -65922,6 +66412,7 @@ mod tests {
                 cancellation: cancellation.clone(),
                 started_at: Instant::now(),
                 deadline_exceeded: false,
+                turning_departure: None,
                 task: RoutePlanTask::Horizon(HorizonPlanTask {
                     task,
                     incumbent: None,
@@ -66004,6 +66495,7 @@ mod tests {
             cancellation: crate::runtime::CancellationToken::new(),
             started_at: Instant::now(),
             deadline_exceeded: false,
+            turning_departure: None,
             task: RoutePlanTask::Ordinary(tokio::spawn(async {
                 Err(wow_navigation::NavigationError::RoutePlanningCancelled.into())
             })),

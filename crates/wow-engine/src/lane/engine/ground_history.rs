@@ -515,13 +515,16 @@ impl Trail {
 
     /// A failed or dispatched recovery may not be repeated from the same
     /// operational neighborhood on a reissued copy of this objective.
-    pub(super) fn reserve_separation(&mut self, origin: Vec3) -> bool {
-        if self.separation_origins.len() >= 32
-            || self
+    pub(super) fn can_reserve_separation(&self, origin: Vec3) -> bool {
+        self.separation_origins.len() < 32
+            && !self
                 .separation_origins
                 .iter()
                 .any(|old| old.distance(origin) < 0.2)
-        {
+    }
+
+    pub(super) fn reserve_separation(&mut self, origin: Vec3) -> bool {
+        if !self.can_reserve_separation(origin) {
             return false;
         }
         self.separation_origins.push(origin);
@@ -725,13 +728,63 @@ struct Scope {
     stamp: ValidityStamp,
 }
 
+impl Scope {
+    fn for_ground(map: u32, context: wow_navigation::GroundPreviewContext) -> Self {
+        Self {
+            map,
+            character: context.character,
+            stamp: ValidityStamp {
+                state: Default::default(),
+                movement: Default::default(),
+                ..context.stamp
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
     objectives: VecDeque<(Objective, Trail)>,
     failures: VecDeque<(Scope, [Vec3; 2])>,
+    // Negative-only, actual static edge attempts survive objective reissues.
+    departures: VecDeque<(Scope, wow_navigation::GroundDepartureWitness)>,
 }
 
 impl History {
+    pub(super) fn departure_attempts(
+        &self,
+        map: u32,
+        context: wow_navigation::GroundPreviewContext,
+    ) -> Vec<wow_navigation::GroundDepartureWitness> {
+        let scope = Scope::for_ground(map, context);
+        self.departures
+            .iter()
+            .filter(|(old, _)| *old == scope)
+            .map(|(_, edge)| edge.clone())
+            .collect()
+    }
+
+    pub(super) fn remember_departure(
+        &mut self,
+        context: wow_navigation::GroundPreviewContext,
+        actual: WorldPosition,
+        witness: wow_navigation::GroundDepartureWitness,
+    ) -> bool {
+        let scope = Scope::for_ground(actual.map, context);
+        if witness.completion().is_none()
+            || !witness.current(context, actual)
+            || self
+                .departures
+                .iter()
+                .any(|(old, edge)| *old == scope && edge.same_obstruction(&witness))
+        {
+            return false;
+        }
+        self.departures.truncate(31);
+        self.departures.push_front((scope, witness));
+        true
+    }
+
     fn failed_edges(&self, scope: Scope) -> VecDeque<[Vec3; 2]> {
         self.failures
             .iter()
@@ -787,15 +840,7 @@ impl History {
         let objective = Objective {
             key: movement.work.key.clone(),
             destination: movement.requested_goal.point,
-            scope: Scope {
-                map: movement.destination.map,
-                character: context.character,
-                stamp: ValidityStamp {
-                    state: Default::default(),
-                    movement: Default::default(),
-                    ..context.stamp
-                },
-            },
+            scope: Scope::for_ground(movement.destination.map, context),
         };
         if let Some(i) = self.objectives.iter().position(|(k, _)| k == &objective) {
             if i != 0 {

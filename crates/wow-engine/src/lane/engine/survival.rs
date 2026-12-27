@@ -1047,6 +1047,7 @@ impl LaneEngine {
             cancellation,
             started_at,
             deadline_exceeded: false,
+            turning_departure: None,
             task: RoutePlanTask::StaticRouteJoin(Box::new(StaticJoinJob {
                 task,
                 scope,
