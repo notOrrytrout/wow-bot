@@ -14866,7 +14866,12 @@ impl LaneEngine {
                         };
                     let recovery = |stop: &(dyn Fn() -> bool + Sync), extended: bool| {
                         let mut proof = None;
-                        controller.local_ground_alternate(request, stop, |plan| {
+                        let mut reverse_fallback: Option<(
+                            wow_navigation::GroundCandidateScore,
+                            wow_navigation::CheckedGroundHorizon,
+                        )> = None;
+                        let mut tie = 0_usize;
+                        let _ = controller.local_ground_alternate(request, stop, |plan| {
                             let Some(mut next) = checked(plan, stop) else {
                                 #[cfg(test)]
                                 if seam_diagnostic { eprintln!("LOWER SEAM ALTERNATE rejected raw={} elapsed_ms={} stop={}",plan.rejection_identity(),started_at.elapsed().as_millis(),stop()); }
@@ -14887,10 +14892,33 @@ impl LaneEngine {
                             })) {
                                 return false;
                             }
+                            let reverses = trail.reverses_recent_departure(next.segment.points())
+                                || projected.as_ref().is_some_and(|trail| {
+                                    trail.reverses_recent_departure(next.segment.points())
+                                });
+                            if reverses {
+                                let score = wow_navigation::GroundCandidateScore::from_points(
+                                    next.segment.points(),
+                                    endpoint.point,
+                                    request.destination,
+                                    next.segment.requires_replan_at_end(),
+                                    false,
+                                    true,
+                                    tie,
+                                );
+                                tie += 1;
+                                if reverse_fallback
+                                    .as_ref()
+                                    .is_none_or(|(best, _)| score.is_better_than(best))
+                                {
+                                    reverse_fallback = Some((score, next));
+                                }
+                                return tie >= 4;
+                            }
                             proof = Some(next);
                             true
-                        })?;
-                        proof
+                        });
+                        proof.or_else(|| reverse_fallback.map(|(_, next)| next))
                     };
                     let ordinary = || {
                         let hint = if let Some((candidates, frame, facing)) = vision_opening {
@@ -17223,17 +17251,67 @@ impl LaneEngine {
                                     )
                                 })
                         };
-                        if selected.as_ref().is_none_or(|(_, plan)| !promising(plan))
-                            && let Some(plan) = worker_controller.local_ground_alternate(
+                        let reverse_alternate = std::cell::RefCell::new(
+                            None::<(wow_navigation::GroundCandidateScore, wow_navigation::PlannedRoute)>,
+                        );
+                        let found_nonreversing = std::cell::Cell::new(false);
+                        let mut alt_tie = 0_usize;
+                        let found_alt = if selected.as_ref().is_none_or(|(_, plan)| !promising(plan))
+                        {
+                            worker_controller.local_ground_alternate(
                                 request,
                                 &cancelled,
                                 |plan| {
-                                    !trail.returns(plan.points())
-                                        && safe_route(plan)
-                                        && ensure_horizon(plan, &cancelled, false).is_ok()
-                                        && promising(plan)
+                                    if trail.returns(plan.points())
+                                        || !safe_route(plan)
+                                        || ensure_horizon(plan, &cancelled, false).is_err()
+                                        || !promising(plan)
+                                    {
+                                        return false;
+                                    }
+                                    let reverses = trail.reverses_recent_departure(plan.points())
+                                        || candidate_horizons.borrow().iter().any(
+                                            |(candidate, _, admitted)| {
+                                                candidate == plan
+                                                    && admitted.as_ref().is_some_and(|admitted| {
+                                                        trail.reverses_recent_departure(
+                                                            admitted.proof.segment.points(),
+                                                        )
+                                                    })
+                                            },
+                                        );
+                                    if reverses {
+                                        let score =
+                                            wow_navigation::GroundCandidateScore::from_points(
+                                                plan.points(),
+                                                route_start.point,
+                                                destination,
+                                                plan.requires_replan_at_end(),
+                                                false,
+                                                true,
+                                                alt_tie,
+                                            );
+                                        alt_tie += 1;
+                                        let mut slot = reverse_alternate.borrow_mut();
+                                        if slot
+                                            .as_ref()
+                                            .is_none_or(|(best, _)| score.is_better_than(best))
+                                        {
+                                            *slot = Some((score, plan.clone()));
+                                        }
+                                        // Bound extra search after retaining a reversing fallback.
+                                        return alt_tie >= 4;
+                                    }
+                                    found_nonreversing.set(true);
+                                    true
                                 },
                             )
+                        } else {
+                            None
+                        };
+                        if let Some(plan) = found_alt
+                            .filter(|_| found_nonreversing.get())
+                            .or_else(|| reverse_alternate.into_inner().map(|(_, p)| p))
                         {
                             selected = Some((None, plan));
                             local_bypass = true;
@@ -17247,7 +17325,10 @@ impl LaneEngine {
                         && let Some(blocked) = blocked_ordinary.borrow().as_ref()
                     {
                         let denied = std::cell::RefCell::new(Vec::<serde_json::Value>::new());
-                        let reverse_incumbent = std::cell::RefCell::new(None);
+                        let reverse_incumbent = std::cell::RefCell::new(
+                            None::<(wow_navigation::GroundCandidateScore, wow_navigation::PlannedRoute)>,
+                        );
+                        let reverse_tie = std::cell::Cell::new(0_usize);
                         let bypass = worker_controller.plan_local_bypass_admitted(
                             blocked,
                             planning_started_at + ROUTE_PLAN_DEADLINE,
@@ -17255,26 +17336,57 @@ impl LaneEngine {
                             safe_step,
                             safe_route,
                             |plan| {
-                                let raw_returns=trail.returns(plan.points());
+                                let raw_returns = trail.returns(plan.points());
+                                let reverses_departure =
+                                    trail.reverses_recent_departure(plan.points())
+                                        || candidate_horizons.borrow().iter().any(
+                                            |(candidate, allow_crossing, admitted)| {
+                                                candidate == plan
+                                                    && *allow_crossing
+                                                    && admitted.as_ref().is_some_and(|admitted| {
+                                                        admitted.crossing.is_none()
+                                                            && trail.reverses_recent_departure(
+                                                                admitted.proof.segment.points(),
+                                                            )
+                                                    })
+                                            },
+                                        );
                                 let reason = if ensure_horizon(plan, &cancelled, true).is_err() {
                                     if raw_returns {
                                         cycle.set(true);
                                         reroute.set(true);
                                         Some("route_history")
-                                    } else {Some("horizon_rejected")}
-                                } else if raw_returns && plan.requires_replan_at_end()
-                                    && candidate_horizons.borrow().iter().any(|(candidate,allow_crossing,admitted)|
-                                        candidate==plan && *allow_crossing && admitted.as_ref().is_some_and(|admitted|
-                                            admitted.crossing.is_none() && trail.reverses_recent_departure(admitted.proof.segment.points())))
-                                {
-                                    // Keep the positively admitted reverse partial as a fallback only.
-                                    // The bounded retained-witness search can still find a distinct
-                                    // nonreversing departure. No history or clearance gate changes.
-                                    if reverse_incumbent.borrow().is_none() {
-                                        *reverse_incumbent.borrow_mut()=Some(plan.clone());
+                                    } else {
+                                        Some("horizon_rejected")
+                                    }
+                                } else if reverses_departure {
+                                    // Keep any positively admitted reversing candidate as a
+                                    // ranked fallback only, regardless of whether `raw_returns`
+                                    // fired or whether the candidate is a partial prefix.
+                                    // Continue searching bounded alternatives for a distinct
+                                    // non-reversing departure. No history or clearance gate changes.
+                                    let tie = reverse_tie.get();
+                                    reverse_tie.set(tie + 1);
+                                    let score = wow_navigation::GroundCandidateScore::from_points(
+                                        plan.points(),
+                                        route_start.point,
+                                        destination,
+                                        plan.requires_replan_at_end(),
+                                        raw_returns,
+                                        true,
+                                        tie,
+                                    );
+                                    let mut slot = reverse_incumbent.borrow_mut();
+                                    if slot
+                                        .as_ref()
+                                        .is_none_or(|(best, _)| score.is_better_than(best))
+                                    {
+                                        *slot = Some((score, plan.clone()));
                                     }
                                     Some("prefer_nonreversing_departure")
-                                } else {None};
+                                } else {
+                                    None
+                                };
                                 if let Some(reason) = reason {
                                     if diagnostics.is_some() {
                                         denied.borrow_mut().push(serde_json::json!({"route":plan.rejection_identity(),"reason":reason,
@@ -17289,7 +17401,10 @@ impl LaneEngine {
                         let bypass = bypass.or_else(|| {
                             reverse_incumbent
                                 .into_inner()
-                                .map(|plan| wow_navigation::CheckedLocalBypass { plan, via: None })
+                                .map(|(_, plan)| wow_navigation::CheckedLocalBypass {
+                                    plan,
+                                    via: None,
+                                })
                         });
                         let candidate = bypass.as_ref().and_then(|bypass| {
                             diagnostics

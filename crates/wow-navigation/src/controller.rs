@@ -2978,6 +2978,29 @@ impl MovementController {
         // Only final positive candidates enter this bounded exact-identity
         // cache; no full horizon checks on arbitrary explored grid nodes.
         let candidate_results = std::cell::RefCell::new(Vec::<(PlannedRoute, bool)>::new());
+        let best_candidate =
+            std::cell::RefCell::new(None::<(crate::route::GroundCandidateScore, CheckedLocalBypass)>);
+        let mut tie_index = 0_usize;
+        let record_candidate = |candidate: CheckedLocalBypass, tie: usize| -> bool {
+            let score = crate::route::GroundCandidateScore::from_points(
+                candidate.plan.points(),
+                request.current.point,
+                request.destination,
+                candidate.plan.requires_replan_at_end(),
+                false,
+                false,
+                tie,
+            );
+            let strong = score.is_strong_forward();
+            let mut slot = best_candidate.borrow_mut();
+            if slot
+                .as_ref()
+                .is_none_or(|(best_score, _)| score.is_better_than(best_score))
+            {
+                *slot = Some((score, candidate));
+            }
+            strong
+        };
         let admit = |plan: &PlannedRoute| {
             const MAX_ADMISSION_CANDIDATES: usize = 12;
             if interruption().is_err() {
@@ -3022,10 +3045,17 @@ impl MovementController {
             prefix.replan_at_end = true;
             if prefix.integrity_issue().is_none() && !prefix_stopped() && admit(&prefix) {
                 interruption()?;
-                return Ok(Some(CheckedLocalBypass {
-                    plan: prefix,
-                    via: None,
-                }));
+                let tie = tie_index;
+                tie_index += 1;
+                if record_candidate(
+                    CheckedLocalBypass {
+                        plan: prefix,
+                        via: None,
+                    },
+                    tie,
+                ) {
+                    return Ok(best_candidate.into_inner().map(|(_, c)| c));
+                }
             }
         }
         interruption()?;
@@ -3088,13 +3118,39 @@ impl MovementController {
                 blocker.z,
             )) {
                 interruption()?;
-                return Ok(Some(candidate));
+                let tie = tie_index;
+                tie_index += 1;
+                if record_candidate(candidate, tie) {
+                    return Ok(best_candidate.into_inner().map(|(_, c)| c));
+                }
             }
         }
         let start = request.current.point;
         let (sin, cos) = (request.destination.y - start.y)
             .atan2(request.destination.x - start.x)
             .sin_cos();
+        // Prefer forward/lateral bypasses before backing away from the wall.
+        for (ahead, offset) in BYPASS_OFFSETS
+            .into_iter()
+            .flat_map(|(ahead, side)| [(ahead, side), (ahead, -side)])
+        {
+            if probes_stopped() {
+                break;
+            }
+            let via = Vec3::new(
+                start.x + cos * ahead - sin * offset,
+                start.y + sin * ahead + cos * offset,
+                start.z,
+            );
+            if let Some(candidate) = try_via(via) {
+                interruption()?;
+                let tie = tie_index;
+                tie_index += 1;
+                if record_candidate(candidate, tie) {
+                    return Ok(best_candidate.into_inner().map(|(_, c)| c));
+                }
+            }
+        }
         // When standing flush against a wide flat wall or railing, single-via
         // diagonals clip the corner. Step back slightly, clear the end
         // laterally, then cross forward before rejoining the destination.
@@ -3113,25 +3169,19 @@ impl MovementController {
             let via2 = Vec3::new(via1.x + cos * cross, via1.y + sin * cross, start.z);
             if let Some(candidate) = try_waypoints(&[via1, via2], via1) {
                 interruption()?;
-                return Ok(Some(candidate));
+                let tie = tie_index;
+                tie_index += 1;
+                if record_candidate(candidate, tie) {
+                    return Ok(best_candidate.into_inner().map(|(_, c)| c));
+                }
             }
         }
-        for (ahead, offset) in BYPASS_OFFSETS
-            .into_iter()
-            .flat_map(|(ahead, side)| [(ahead, side), (ahead, -side)])
+        if best_candidate
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, best)| !best.plan.requires_replan_at_end())
         {
-            if probes_stopped() {
-                break;
-            }
-            let via = Vec3::new(
-                start.x + cos * ahead - sin * offset,
-                start.y + sin * ahead + cos * offset,
-                start.z,
-            );
-            if let Some(candidate) = try_via(via) {
-                interruption()?;
-                return Ok(Some(candidate));
-            }
+            return Ok(best_candidate.into_inner().map(|(_, c)| c));
         }
         let connector_deadline = deadline.checked_sub(FINAL_MARGIN).unwrap_or(deadline);
         let connector_cutoff = || Instant::now() >= connector_deadline;
@@ -3145,11 +3195,12 @@ impl MovementController {
             &admit,
         );
         interruption()?;
-        let candidate = plan
-            .filter(|plan| plan.integrity_issue().is_none() && admit(plan))
-            .map(|plan| CheckedLocalBypass { plan, via: None });
+        if let Some(plan) = plan.filter(|plan| plan.integrity_issue().is_none() && admit(plan)) {
+            let tie = tie_index;
+            record_candidate(CheckedLocalBypass { plan, via: None }, tie);
+        }
         interruption()?;
-        Ok(candidate)
+        Ok(best_candidate.into_inner().map(|(_, c)| c))
     }
 
     /// Cache up to three more checked segments. Near the goal require
@@ -3224,14 +3275,15 @@ impl MovementController {
             Vec3::new(start.x + cos * a - sin * b, start.y + sin * a + cos * b, z)
         };
         // Near the goal, try to get around the obstruction laterally
-        // before adding distance along the blocked direction.
+        // before adding distance along the blocked direction. Farther out,
+        // try modest forward and lateral probes before negative retreat steps.
         let (sides, advances): (&[f32], &[f32]) = if start.distance(request.destination) < 12. {
             (
                 &[8., 9., 10., 7., 6., 5., 4., 3., 2.],
-                &[0., -2., 2., -4., -3.],
+                &[0., 2., -2., -4., -3.],
             )
         } else {
-            (&[4., 6., 8., 10., 5.], &[2., 0., -2., -4., -6., 4., 8.])
+            (&[4., 6., 8., 10., 5.], &[2., 0., 4., -2., -4., -6., 8.])
         };
         for &side in sides {
             for &ahead in advances {
@@ -3276,13 +3328,15 @@ impl MovementController {
         let distance = origin.point.distance(request.destination);
         let heading =
             (request.destination.y - origin.point.y).atan2(request.destination.x - origin.point.x);
+        let mut best: Option<(crate::route::GroundCandidateScore, PlannedRoute)> = None;
+        let mut tie_index = 0_usize;
         for reach in [8., 5., 3., 2.] {
             if reach >= distance {
                 continue;
             }
             for angle in [0_f32, -15., 15., -30., 30., -45., 45., -60., 60.] {
                 if stopped() {
-                    return None;
+                    return best.map(|(_, plan)| plan);
                 }
                 let (sin, cos) = (heading + angle.to_radians()).sin_cos();
                 let point = Vec3::new(
@@ -3312,12 +3366,33 @@ impl MovementController {
                         && allow_route(&plan)
                         && !stopped()
                     {
-                        return Some(plan);
+                        let score = crate::route::GroundCandidateScore::from_points(
+                            plan.points(),
+                            origin.point,
+                            request.destination,
+                            true,
+                            false,
+                            false,
+                            tie_index,
+                        );
+                        tie_index += 1;
+                        if best
+                            .as_ref()
+                            .is_none_or(|(best_score, _)| score.is_better_than(best_score))
+                        {
+                            best = Some((score, plan));
+                        }
+                        if angle == 0. {
+                            return best.map(|(_, plan)| plan);
+                        }
                     }
                 }
             }
+            if best.is_some() {
+                return best.map(|(_, plan)| plan);
+            }
         }
-        None
+        best.map(|(_, plan)| plan)
     }
 
     /// A bounded departure from the exact origin of a confirmed zero-step

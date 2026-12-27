@@ -602,18 +602,13 @@ impl Trail {
     }
 
     pub(super) fn reverses_recent_departure(&self, points: &[Vec3]) -> bool {
-        let Some((&origin, rest)) = points.split_first() else {
+        let Some(&origin) = points.first() else {
             return false;
         };
-        let Some((dx, dy)) = self.recent_departure_delta(origin) else {
+        let Some(delta) = self.recent_departure_delta(origin) else {
             return false;
         };
-        let Some(next) = rest.iter().find(|next| origin.distance(**next) > 0.) else {
-            return false;
-        };
-        let ex = next.x - origin.x;
-        let ey = next.y - origin.y;
-        dx * ex + dy * ey < -0.65 * dx.hypot(dy) * ex.hypot(ey)
+        wow_navigation::route_reverses_heading(points, delta)
     }
 
     pub(super) fn returns_checked_horizon(&self, points: &[Vec3]) -> bool {
