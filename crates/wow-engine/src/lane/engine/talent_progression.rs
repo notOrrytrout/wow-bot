@@ -165,7 +165,10 @@ impl TalentFlow {
                 "observed_existing_talents",
             )
         } else {
-            (config.specialization_tree, "configured_fresh_character")
+            (
+                config.specialization_tree,
+                "character_development_preference",
+            )
         };
         let Some(tree) = tree else {
             self.preview = Some(json!({"status":"blocked","reason":if populated {
@@ -292,7 +295,7 @@ impl TalentFlow {
             "auto_talents":config.auto_talents,"active_group":caps.active_talent_group,
             "group_count":caps.talent_group_count,"unspent_points":caps.unspent_talent_points,
             "provenance":caps.talent_observation,"ranks":caps.talent_observation.map(|_| &caps.active_talents),
-            "specialization_tree":caps.specialization_tree,"active_glyphs":caps.active_glyph_properties,
+            "specialization_tree":caps.specialization_tree,"intended_specialization_tree":config.specialization_tree,"active_glyphs":caps.active_glyph_properties,
             "groups":caps.talent_groups,
             "build":self.build,"available":self.available,"next":self.preview,
             "validate":self.preview,"result":self.result,

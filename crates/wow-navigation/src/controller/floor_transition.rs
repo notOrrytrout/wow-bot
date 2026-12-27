@@ -147,6 +147,7 @@ impl MovementController {
         let nav = self.navigation.as_ref()?;
         let agent = nav.ground_agent(map, &[[point.x, point.y, point.z]])?;
         let mut assets = VisionAssetEvidence {
+            origin_surface: None,
             assets: Default::default(),
         };
         let (sampled, used) = {
@@ -538,6 +539,7 @@ impl MovementController {
                         continue;
                     }
                     let mut assets = VisionAssetEvidence {
+                        origin_surface: None,
                         assets: Default::default(),
                     };
                     if !assets.collect(portal.assets.clone())

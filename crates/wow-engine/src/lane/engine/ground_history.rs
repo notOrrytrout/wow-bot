@@ -545,13 +545,9 @@ impl Trail {
     // waypoint indices, work IDs or the semantic destination.
     pub(super) fn repeats_failure(&self, points: &[Vec3]) -> bool {
         self.failed.iter().any(|[a, b]| {
-            points.windows(2).any(|pair| {
-                let [from, to] = [pair[0], pair[1]];
-                // Replanning can split an edge or move a sample past its end.
-                // Match the finite shared span, but permit the reverse exit.
-                let forward = (to.x - from.x) * (b.x - a.x) + (to.y - from.y) * (b.y - a.y);
-                forward > 0. && parallel_retrace_overlap(from, to, *a, *b)
-            })
+            points
+                .windows(2)
+                .any(|pair| same_approach(pair[0], pair[1], *a, *b))
         })
     }
 
@@ -586,27 +582,35 @@ impl Trail {
 
     /// Preference only, based on actual recent operational displacement.
     /// A new route revision or facing change is not evidence of motion.
+    fn recent_departure_delta(&self, origin: Vec3) -> Option<(f32, f32)> {
+        let latest = self.points.back()?;
+        if latest.point.distance(origin) > REVISIT_RADIUS {
+            return None;
+        }
+        let prior = self.points.iter().rev().find(|old| {
+            let distance = origin.distance(old.point);
+            distance >= 0.2 && (old.point.z - origin.z).abs() < REVISIT_Z
+        })?;
+        let dx = origin.x - prior.point.x;
+        let dy = origin.y - prior.point.y;
+        (dx.hypot(dy) > 0.).then_some((dx, dy))
+    }
+
+    pub(super) fn recent_departure_heading(&self, origin: Vec3) -> Option<f32> {
+        let (dx, dy) = self.recent_departure_delta(origin)?;
+        Some(dy.atan2(dx))
+    }
+
     pub(super) fn reverses_recent_departure(&self, points: &[Vec3]) -> bool {
         let Some((&origin, rest)) = points.split_first() else {
             return false;
         };
-        let Some(latest) = self.points.back() else {
-            return false;
-        };
-        if latest.point.distance(origin) > REVISIT_RADIUS {
-            return false;
-        }
-        let Some(prior) = self.points.iter().rev().find(|old| {
-            let distance = origin.distance(old.point);
-            distance >= 0.2 && (old.point.z - origin.z).abs() < REVISIT_Z
-        }) else {
+        let Some((dx, dy)) = self.recent_departure_delta(origin) else {
             return false;
         };
         let Some(next) = rest.iter().find(|next| origin.distance(**next) > 0.) else {
             return false;
         };
-        let dx = origin.x - prior.point.x;
-        let dy = origin.y - prior.point.y;
         let ex = next.x - origin.x;
         let ey = next.y - origin.y;
         dx * ex + dy * ey < -0.65 * dx.hypot(dy) * ex.hypot(ey)
@@ -721,7 +725,7 @@ struct Objective {
     scope: Scope,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Scope {
     map: u32,
     character: u64,
@@ -742,8 +746,136 @@ impl Scope {
     }
 }
 
+fn same_approach(from: Vec3, to: Vec3, a: Vec3, b: Vec3) -> bool {
+    let forward = (to.x - from.x) * (b.x - a.x) + (to.y - from.y) * (b.y - a.y);
+    forward > 0. && parallel_retrace_overlap(from, to, a, b)
+}
+
+/// A completed attempt never grants movement authority. Match the current
+/// physical observation and semantic goal, not a scan timestamp or route id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisionRepairMode {
+    ExactOpening,
+    StalledOpening,
+    ShortObstruction,
+    StructuralDeparture,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VisionRepairSource {
+    Assets(wow_navigation::VisionAssetEvidence),
+    #[cfg(test)]
+    Synthetic,
+}
+impl VisionRepairSource {
+    fn current(&self) -> bool {
+        match self {
+            Self::Assets(assets) => assets.current(),
+            #[cfg(test)]
+            Self::Synthetic => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VisionRepair {
+    scope: Scope,
+    origin: Vec3,
+    blocked: Option<Vec3>,
+    goal: Vec3,
+    destination: WorldPosition,
+    range: f32,
+    survey_origin: Vec3,
+    anchor: Option<f32>,
+    support: wow_navigation::detour::VisionOriginSupport,
+    source: VisionRepairSource,
+    pub(super) mode: VisionRepairMode,
+    pub(super) opening: Option<Vec3>,
+}
+
+impl VisionRepair {
+    pub(super) fn new(
+        context: wow_navigation::GroundPreviewContext,
+        vision: super::local_vision::VisionContext,
+        frame: &wow_navigation::detour::LocalVisionFrame,
+        source: VisionRepairSource,
+        blocked: Option<Vec3>,
+        mode: VisionRepairMode,
+        opening: Option<Vec3>,
+    ) -> Self {
+        Self {
+            scope: Scope::for_ground(vision.origin.map, context),
+            origin: vision.origin.point,
+            blocked,
+            goal: vision.goal,
+            destination: vision.semantic_destination,
+            range: vision.acceptable_range,
+            survey_origin: frame.origin.point,
+            anchor: frame.surface_anchor_z,
+            support: frame.origin_support,
+            source,
+            mode,
+            opening,
+        }
+    }
+
+    pub(super) fn current(
+        &self,
+        context: wow_navigation::GroundPreviewContext,
+        origin: WorldPosition,
+        goal: Vec3,
+        destination: WorldPosition,
+        range: f32,
+    ) -> bool {
+        self.scope == Scope::for_ground(origin.map, context)
+            && self.origin == origin.point
+            && self.goal == goal
+            && self.destination == destination
+            && self.range == range
+            && self.source.current()
+    }
+
+    fn same_site(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.origin == other.origin
+            && self.goal == other.goal
+            && self.destination == other.destination
+            && self.range == other.range
+            && self.survey_origin == other.survey_origin
+            && self.anchor == other.anchor
+            && self.support == other.support
+            && self.mode == other.mode
+            && self.source == other.source
+            && match (self.blocked, other.blocked) {
+                (Some(a), Some(b)) => a == b || same_approach(self.origin, a, other.origin, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (self.opening, other.opening) {
+                (Some(a), Some(b)) => a == b || same_approach(self.origin, a, other.origin, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VisionRepairAttempt {
+    pub(super) key: VisionRepair,
+    pub(super) completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl VisionRepairAttempt {
+    pub(super) fn new(key: VisionRepair) -> Self {
+        Self {
+            key,
+            completed: Default::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
+    vision_repairs: VecDeque<VisionRepair>,
     objectives: VecDeque<(Objective, Trail)>,
     failures: VecDeque<(Scope, [Vec3; 2])>,
     // Negative-only, actual static edge attempts survive objective reissues.
@@ -751,6 +883,17 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn repeated_repair(&self, key: &VisionRepair) -> bool {
+        key.source.current() && self.vision_repairs.iter().any(|old| old.same_site(key))
+    }
+
+    pub(super) fn remember_repair(&mut self, key: VisionRepair) {
+        if key.source.current() && !self.repeated_repair(&key) {
+            self.vision_repairs.truncate(31);
+            self.vision_repairs.push_front(key);
+        }
+    }
+
     pub(super) fn departure_attempts(
         &self,
         map: u32,

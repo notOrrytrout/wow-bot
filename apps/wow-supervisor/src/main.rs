@@ -475,6 +475,10 @@ async fn main() -> Result<()> {
         transport_routes: &transport_routes,
         runtime_tuning: &config.runtime.runtime_tuning,
         memory: &worker_memory,
+        development: &wow_infra::development::DevelopmentStore::configured(
+            app_paths.state.clone(),
+            &config.upstream,
+        ),
         log_dir: &app_paths.logs,
         run_id: &run_id,
     };
@@ -1477,6 +1481,7 @@ struct WorkerLaunch<'a> {
     transport_routes: &'a Path,
     runtime_tuning: &'a wow_infra::config::runtime_data::RuntimeTuning,
     memory: &'a HashMap<LaneId, WorkerMemoryConfig>,
+    development: &'a wow_infra::development::DevelopmentStore,
     log_dir: &'a Path,
     run_id: &'a str,
 }
@@ -1496,6 +1501,7 @@ fn worker_command(
         transport_routes,
         runtime_tuning,
         memory,
+        development,
         log_dir,
         run_id,
     } = *launch;
@@ -1520,6 +1526,8 @@ fn worker_command(
         .arg(transport_routes)
         .arg("--runtime-tuning-json")
         .arg(serde_json::to_string(runtime_tuning).context("serialize worker runtime tuning")?)
+        .arg("--development-config-json")
+        .arg(serde_json::to_string(development).context("serialize character development store")?)
         .arg("--memory-config-json")
         .arg(
             serde_json::to_string(
@@ -1923,6 +1931,10 @@ mod tests {
             transport_routes: Path::new("/fixture/transports.json"),
             runtime_tuning: &runtime_tuning,
             memory: &memory,
+            development: &wow_infra::development::DevelopmentStore::configured(
+                PathBuf::from("/fixture/state"),
+                &Default::default(),
+            ),
             log_dir: Path::new("/fixture/logs"),
             run_id: "test",
         };

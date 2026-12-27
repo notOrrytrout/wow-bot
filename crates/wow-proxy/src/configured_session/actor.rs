@@ -299,6 +299,7 @@ pub enum SessionMessage {
     MovementPrediction {
         world: u64,
         fall_land: bool,
+        player_sequence: Option<u64>,
         prediction: LocalMovementPrediction,
     },
     ForgetReconnectMemory {
@@ -737,6 +738,7 @@ impl ConfiguredSessionActor {
                             epoch: owner.movement_epoch,
                             started: at,
                             diagnosed: false,
+                            written: None,
                         });
                     }
                 }
@@ -989,9 +991,18 @@ impl ConfiguredSessionActor {
             }
             SessionMessage::MovementPrediction {
                 world,
-                prediction,
+                mut prediction,
                 fall_land,
+                player_sequence,
             } => {
+                // This typed receipt is minted only here after ordered actual
+                // writes, never accepted from an incoming prediction.
+                if matches!(
+                    &prediction.observation,
+                    ProtocolObservation::ManualFallLandWritten { .. }
+                ) {
+                    return false;
+                }
                 let current = self.state.ownership.snapshot();
                 let permitted = match prediction.source {
                     MovementProvenance::BotPrediction => current.permits(ClientKind::Bot),
@@ -1006,7 +1017,38 @@ impl ConfiguredSessionActor {
                     && !self.state.world_transfer_held
                     && prediction.position().is_some()
                 {
-                    self.observe_manual_airborne_prediction(world, &prediction, fall_land);
+                    let write = writer
+                        .zip(player_sequence)
+                        .filter(|(_, sequence)| *sequence != 0);
+                    if prediction.source == MovementProvenance::PlayerPrediction
+                        && let Some((writer, sequence)) = write
+                        && self.state.manual_airborne.is_some_and(|hold| {
+                            hold.sample.world == world
+                                && hold.sample.mover == prediction.mover
+                                && hold.owner == prediction.owner
+                                && hold.epoch == prediction.epoch
+                                && hold.written.is_some_and(|(old_writer, old_sequence, _)| {
+                                    old_writer == writer && sequence <= old_sequence
+                                })
+                        })
+                    {
+                        return false;
+                    }
+                    if self.observe_manual_airborne_prediction(world, &prediction, fall_land, write)
+                        && let ProtocolObservation::PlayerPosition {
+                            position,
+                            moving,
+                            flags,
+                            client_time,
+                        } = prediction.observation
+                    {
+                        prediction.observation = ProtocolObservation::ManualFallLandWritten {
+                            position,
+                            moving,
+                            flags,
+                            client_time,
+                        };
+                    }
                     self.send_worker(ProxyToWorker::observation(
                         ProtocolObservation::MovementPrediction(Box::new(prediction)),
                     ))
@@ -1121,7 +1163,8 @@ impl ConfiguredSessionActor {
         world: u64,
         prediction: &LocalMovementPrediction,
         fall_land: bool,
-    ) {
+        write: Option<(WriterSessionId, u64)>,
+    ) -> bool {
         use wow_state::position::{has_ground_falling_flag, movement_time_is_newer};
         if prediction.source != MovementProvenance::PlayerPrediction
             || self
@@ -1129,7 +1172,7 @@ impl ConfiguredSessionActor {
                 .observed_character
                 .is_some_and(|character| character != prediction.mover)
         {
-            return;
+            return false;
         }
         let ProtocolObservation::PlayerPosition {
             position,
@@ -1138,7 +1181,7 @@ impl ConfiguredSessionActor {
             ..
         } = &prediction.observation
         else {
-            return;
+            return false;
         };
         let sample = ManualAirborneSample {
             mover: prediction.mover,
@@ -1166,7 +1209,7 @@ impl ConfiguredSessionActor {
                 .manual_airborne
                 .is_some_and(|hold| !same_scope(hold))
             {
-                return;
+                return false;
             }
             let old = self.state.manual_airborne.filter(|hold| same_scope(*hold));
             if old.is_none_or(|hold| movement_time_is_newer(*client_time, hold.sample.client_time))
@@ -1177,13 +1220,35 @@ impl ConfiguredSessionActor {
                     epoch: prediction.epoch,
                     started: old.map_or_else(Instant::now, |hold| hold.started),
                     diagnosed: old.is_some_and(|hold| hold.diagnosed),
+                    written: write.map(|(writer, sequence)| (writer, sequence, true)),
                 });
+            } else if let Some(hold) = self.state.manual_airborne.as_mut()
+                && *client_time == hold.sample.client_time
+                && let Some((writer, sequence)) = write
+                && hold
+                    .written
+                    .is_some_and(|(old, previous, _)| old == writer && sequence > previous)
+            {
+                hold.written = Some((writer, sequence, true));
             }
         } else if fall_land
             && self.state.manual_airborne.is_some_and(|hold| {
-                same_scope(hold) && movement_time_is_newer(*client_time, hold.sample.client_time)
+                same_scope(hold)
+                    && (movement_time_is_newer(*client_time, hold.sample.client_time)
+                        || (*client_time == hold.sample.client_time
+                            && self.state.observed_character == Some(prediction.mover)
+                            && self.state.observed_player_map == Some(position.map)
+                            && write.is_some_and(|(writer, sequence)| {
+                                hold.written.is_some_and(|(old, previous, falling)| {
+                                    falling && old == writer && sequence > previous
+                                })
+                            })))
             })
         {
+            let equal = self
+                .state
+                .manual_airborne
+                .is_some_and(|hold| hold.sample.client_time == *client_time);
             self.state.manual_airborne = None;
             // Landing is passive; it cannot take control or arm a manual-off window.
             if self.state.player.idle_resume_armed
@@ -1191,6 +1256,7 @@ impl ConfiguredSessionActor {
             {
                 self.state.player.moved(Instant::now());
             }
+            return equal;
         } else if !fall_land
             && let Some(hold) = self.state.manual_airborne.as_mut()
             && same_scope(*hold)
@@ -1199,7 +1265,21 @@ impl ConfiguredSessionActor {
             // An ordinary accepted ground prediction raises the timestamp
             // fence, but is not evidence of an actual FallLand.
             hold.sample.client_time = *client_time;
+            hold.written = write.map(|(writer, sequence)| (writer, sequence, false));
         }
+        // Every later actual written sample in the same scope fences out
+        // reordered receipts, even when its client tick is stale. It never
+        // changes the canonical falling timestamp on stale/equal feedback.
+        if let Some(hold) = self.state.manual_airborne.as_mut()
+            && same_scope(*hold)
+            && let Some((writer, sequence)) = write
+            && let Some((old, previous, falling)) = hold.written
+            && old == writer
+            && sequence > previous
+        {
+            hold.written = Some((writer, sequence, falling));
+        }
+        false
     }
 
     fn observe_manual_airborne_server(&mut self, observation: &ProtocolObservation) {
@@ -1236,6 +1316,19 @@ impl ConfiguredSessionActor {
                     self.state.observed_player_map = Some(position.map);
                 }
                 let owner = self.state.ownership.snapshot();
+                if let Some(hold) = self.state.manual_airborne.as_mut()
+                    && hold.sample.world == self.world_generation
+                    && Some(hold.sample.mover) == self.state.observed_character
+                    && hold.sample.map == position.map
+                    && hold.owner == owner.generation
+                    && hold.epoch == owner.movement_epoch
+                    && *client_time == hold.sample.client_time
+                {
+                    // A same-tick server correction defeats local landing
+                    // order evidence, even if the normal server hold gate
+                    // still needs a newer tick.
+                    hold.written = None;
+                }
                 let matches = |hold: ManualAirborneHold| {
                     hold.sample.world == self.world_generation
                         && Some(hold.sample.mover) == self.state.observed_character
@@ -1267,6 +1360,7 @@ impl ConfiguredSessionActor {
                         epoch: owner.movement_epoch,
                         started: old.map_or_else(Instant::now, |hold| hold.started),
                         diagnosed: old.is_some_and(|hold| hold.diagnosed),
+                        written: None,
                     });
                 }
             }
@@ -1998,6 +2092,7 @@ mod tests {
         };
         actor
             .handle_fixture(SessionMessage::MovementPrediction {
+                player_sequence: None,
                 fall_land: false,
                 world: 6,
                 prediction: prediction.clone(),
@@ -2005,6 +2100,7 @@ mod tests {
             .await;
         actor
             .handle_fixture(SessionMessage::MovementPrediction {
+                player_sequence: None,
                 fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
@@ -2015,6 +2111,7 @@ mod tests {
             .await;
         actor
             .handle_fixture(SessionMessage::MovementPrediction {
+                player_sequence: None,
                 fall_land: false,
                 world: 7,
                 prediction: LocalMovementPrediction {
@@ -2026,6 +2123,7 @@ mod tests {
         assert!(worker_rx.try_recv().is_err());
         actor
             .handle_fixture(SessionMessage::MovementPrediction {
+                player_sequence: None,
                 fall_land: false,
                 world: 7,
                 prediction,
@@ -2364,6 +2462,7 @@ mod tests {
             };
             actor
                 .handle_fixture(SessionMessage::MovementPrediction {
+                    player_sequence: Some(1),
                     fall_land: false,
                     world: if case == "stale" { 6 } else { 7 },
                     prediction,
@@ -2457,6 +2556,7 @@ mod tests {
         ] {
             actor
                 .handle_fixture(SessionMessage::MovementPrediction {
+                    player_sequence: None,
                     world,
                     fall_land,
                     prediction: prediction(mover, time, flags),
@@ -2467,6 +2567,7 @@ mod tests {
         }
         actor
             .handle_fixture(SessionMessage::MovementPrediction {
+                player_sequence: None,
                 world: 7,
                 fall_land: true,
                 prediction: prediction(EntityId(1), 45, 0),
@@ -2483,6 +2584,187 @@ mod tests {
             ))
             .await;
         assert!(actor.state.ownership.snapshot().bot_allowed());
+    }
+
+    #[tokio::test]
+    async fn exact_same_tick_written_fall_land_releases_only_current_ordered_manual_hold() {
+        use wow_domain::EntityId;
+        let (mut actor, mut worker_rx, _supervisor_rx, at, position) =
+            airborne_manual_actor_fixture("accepted").await;
+        let owner = actor.state.ownership.snapshot();
+        let prediction = |mover, time, flags| LocalMovementPrediction {
+            source: MovementProvenance::PlayerPrediction,
+            owner: owner.generation,
+            epoch: owner.movement_epoch,
+            mover,
+            client_time: time,
+            observation: ProtocolObservation::PlayerPosition {
+                position,
+                moving: wow_state::position::has_movement_flags(flags),
+                flags,
+                client_time: time,
+            },
+        };
+        // Exact captured same-tick falling flags, after a written predecessor.
+        actor
+            .handle_fixture(SessionMessage::MovementPrediction {
+                world: 7,
+                fall_land: false,
+                player_sequence: Some(2),
+                prediction: prediction(EntityId(1), 41, 0x1010),
+            })
+            .await;
+        while worker_rx.try_recv().is_ok() {}
+        // Equal ordinary write, old sequence, old client tick, wrong mover,
+        // old world, no actual write evidence, stale authority.
+        for (world, mover, time, flags, landing, sequence, stale_owner) in [
+            (7, EntityId(1), 41, 0, false, Some(3), false),
+            (7, EntityId(1), 41, 0, true, Some(2), false),
+            (7, EntityId(1), 40, 0, true, Some(4), false),
+            (7, EntityId(1), 41, 0, true, Some(3), false),
+            (7, EntityId(2), 41, 0, true, Some(5), false),
+            (6, EntityId(1), 41, 0, true, Some(6), false),
+            (7, EntityId(1), 41, 0, true, None, false),
+            (7, EntityId(1), 41, 0, true, Some(7), true),
+        ] {
+            let mut sample = prediction(mover, time, flags);
+            if stale_owner {
+                sample.owner =
+                    wow_domain::OwnershipGeneration(owner.generation.get().wrapping_add(1));
+            }
+            actor
+                .handle_fixture(SessionMessage::MovementPrediction {
+                    world,
+                    fall_land: landing,
+                    player_sequence: sequence,
+                    prediction: sample,
+                })
+                .await;
+            while let Ok(message) = worker_rx.try_recv() {
+                assert!(!matches!(message, ProxyToWorker::Observation(value)
+                    if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                        if matches!(&pred.observation, ProtocolObservation::ManualFallLandWritten{..}))));
+            }
+            assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        }
+        let other_writer = actor.writer_sessions.allocate().unwrap();
+        actor
+            .handle(SessionMessage::Writer {
+                writer: other_writer,
+                event: Box::new(SessionMessage::MovementPrediction {
+                    world: 7,
+                    fall_land: true,
+                    player_sequence: Some(8),
+                    prediction: prediction(EntityId(1), 41, 0),
+                }),
+            })
+            .await;
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        // No write outcome (abandon/cancel) cannot create a typed receipt.
+        actor
+            .handle_fixture(SessionMessage::PlayerAirborneWriteAbandoned(
+                ManualAirborneSample {
+                    mover: EntityId(1),
+                    map: position.map,
+                    client_time: 41,
+                    world: 7,
+                },
+            ))
+            .await;
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        actor
+            .handle_fixture(SessionMessage::MovementPrediction {
+                world: 7,
+                fall_land: true,
+                player_sequence: Some(9),
+                prediction: prediction(EntityId(1), 41, 0),
+            })
+            .await;
+        assert!(!actor.manual_airborne_blocks(Instant::now()));
+        assert!(
+            matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value))
+            if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                if matches!(&pred.observation, ProtocolObservation::ManualFallLandWritten{client_time:41,flags:0,..})))
+        );
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+        // Replaying the same landing cannot manufacture another typed receipt.
+        actor
+            .handle_fixture(SessionMessage::MovementPrediction {
+                world: 7,
+                fall_land: true,
+                player_sequence: Some(9),
+                prediction: prediction(EntityId(1), 41, 0),
+            })
+            .await;
+        assert!(
+            matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value))
+            if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                if matches!(&pred.observation, ProtocolObservation::PlayerPosition{client_time:41,..})))
+        );
+        actor
+            .handle_fixture(SessionMessage::Tick(
+                Instant::now()
+                    + actor.state.player.idle_window
+                    + std::time::Duration::from_millis(50),
+            ))
+            .await;
+        assert!(actor.state.ownership.snapshot().bot_allowed());
+    }
+
+    #[tokio::test]
+    async fn same_tick_server_correction_invalidates_local_landing_order() {
+        use wow_domain::EntityId;
+        let (mut actor, mut worker_rx, _supervisor_rx, at, position) =
+            airborne_manual_actor_fixture("accepted").await;
+        let owner = actor.state.ownership.snapshot();
+        actor
+            .handle_fixture(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: true,
+                    flags: 0x1010,
+                    client_time: 41,
+                },
+            ))
+            .await;
+        while worker_rx.try_recv().is_ok() {}
+        actor
+            .handle_fixture(SessionMessage::MovementPrediction {
+                world: 7,
+                fall_land: true,
+                player_sequence: Some(2),
+                prediction: LocalMovementPrediction {
+                    source: MovementProvenance::PlayerPrediction,
+                    owner: owner.generation,
+                    epoch: owner.movement_epoch,
+                    mover: EntityId(1),
+                    client_time: 41,
+                    observation: ProtocolObservation::PlayerPosition {
+                        position,
+                        moving: false,
+                        flags: 0,
+                        client_time: 41,
+                    },
+                },
+            })
+            .await;
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(3)));
+        assert!(
+            matches!(worker_rx.try_recv(), Ok(ProxyToWorker::Observation(value))
+            if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                if matches!(pred.observation, ProtocolObservation::PlayerPosition{client_time:41,..})))
+        );
+        actor
+            .handle_fixture(SessionMessage::Observation(
+                ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: false,
+                    flags: 0,
+                    client_time: 42,
+                },
+            ))
+            .await;
+        assert!(!actor.manual_airborne_blocks(Instant::now()));
     }
 
     #[tokio::test]
@@ -2918,6 +3200,7 @@ mod tests {
                 world: actor.world_generation,
                 prediction,
                 fall_land: false,
+                player_sequence: None,
             })
             .await;
         assert_eq!(
@@ -2981,6 +3264,7 @@ mod tests {
                     world,
                     prediction: written_manual_continuation_fixture(owner, source, displaced),
                     fall_land: false,
+                    player_sequence: None,
                 })
                 .await;
             assert!(queued.is_current(*actor.ownership_state.borrow(), actor.world_generation));

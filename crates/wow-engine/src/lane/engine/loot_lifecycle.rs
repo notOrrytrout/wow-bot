@@ -1197,7 +1197,7 @@ impl LaneEngine {
             })
     }
 
-    fn own_active_cast(&self, wall_ms: u64) -> bool {
+    pub(super) fn own_active_cast(&self, wall_ms: u64) -> bool {
         let state = &self.state.authoritative;
         state
             .session

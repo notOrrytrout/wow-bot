@@ -28,6 +28,17 @@ impl LocalMovementPrediction {
                 client_time,
                 ..
             } if *client_time == self.client_time => *position,
+            ProtocolObservation::ManualFallLandWritten {
+                position,
+                client_time,
+                flags,
+                ..
+            } if self.source == MovementProvenance::PlayerPrediction
+                && *client_time == self.client_time
+                && !crate::position::has_ground_falling_flag(*flags) =>
+            {
+                *position
+            }
             ProtocolObservation::ControlledMover {
                 mover: Some(mover),
                 position: Some(position),
@@ -101,6 +112,15 @@ pub enum ProtocolObservation {
     },
     /// Local movement is kept distinct from inbound observations throughout the worker pipeline.
     MovementPrediction(Box<LocalMovementPrediction>),
+    /// Later successful explicit player FallLand write at the same client
+    /// tick, ordered by the current proxy writer. Valid only in the fenced
+    /// local prediction envelope, never an inbound server observation.
+    ManualFallLandWritten {
+        position: WorldPosition,
+        moving: bool,
+        flags: u32,
+        client_time: u32,
+    },
     /// Local facing packet was written under the bot movement fence; not a server observation.
     FacingWritten {
         action: ActionId,

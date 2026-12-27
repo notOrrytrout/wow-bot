@@ -109,8 +109,10 @@ mod tests {
         packet.extend_from_slice(&value_u32(1234)); // item use spell
         packet.extend_from_slice(&value_u32(0)); // on use
         packet.extend_from_slice(&[0; 16]);
-        for _ in 0..4 {
-            packet.extend_from_slice(&[0; 24]);
+        for (spell, trigger) in [(7683, 1), (7683, 1), (5678, 2), (u32::MAX, 1)] {
+            packet.extend_from_slice(&value_u32(spell));
+            packet.extend_from_slice(&value_u32(trigger));
+            packet.extend_from_slice(&[0; 16]);
         }
 
         let Some(ProtocolObservation::ItemTemplate { item, metadata }) =
@@ -127,6 +129,7 @@ mod tests {
         assert_eq!(metadata.delay_ms, 1800);
         assert_eq!(metadata.name, "Conjured Frostwater");
         assert_eq!(metadata.use_spell_id, 1234);
+        assert_eq!(metadata.equip_spell_ids, vec![7683]);
     }
 
     #[test]
@@ -1333,12 +1336,18 @@ fn parse_item_template(body: &[u8]) -> Option<ProtocolObservation> {
     let ammo_type = read_u32(body, &mut offset)?;
     offset = offset.checked_add(4)?; // ranged modifier
     let mut use_spell_id = 0;
+    let mut equip_spell_ids = Vec::with_capacity(5);
     for _ in 0..5 {
         let spell = read_u32(body, &mut offset)?;
         let trigger = read_u32(body, &mut offset)?;
         offset = offset.checked_add(16)?; // charges, cooldown and category fields
         if use_spell_id == 0 && spell != 0 && trigger == 0 {
             use_spell_id = spell;
+        }
+        // Negative/sentinel IDs are not actual spells. On-use and chance-on-hit
+        // effects must never masquerade as permanent equipment bonuses.
+        if trigger == 1 && (spell as i32) > 0 && !equip_spell_ids.contains(&spell) {
+            equip_spell_ids.push(spell);
         }
     }
     Some(ProtocolObservation::ItemTemplate {
@@ -1361,6 +1370,7 @@ fn parse_item_template(body: &[u8]) -> Option<ProtocolObservation> {
             container_slots,
             ammo_type,
             use_spell_id,
+            equip_spell_ids,
         },
     })
 }

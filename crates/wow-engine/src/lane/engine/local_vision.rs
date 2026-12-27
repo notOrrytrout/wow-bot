@@ -1,9 +1,6 @@
 //! Bounded, advisory local-geometry history for ordinary grounded travel.
 //! The sensor never owns movement, searches for routes, or authorizes a step.
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Instant};
 use tokio::task::JoinHandle;
 use wow_domain::{
     EntityId, MissionRevision, MovementEpoch, MovementId, OwnershipGeneration, PermissionRevision,
@@ -21,7 +18,6 @@ use wow_policy::questing::tasks::QuestWorkId;
 use wow_state::position::MovementProvenance;
 
 const HISTORY_CAPACITY: usize = 10;
-const REPLAN_COOLDOWN: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VisionOwner {
@@ -204,7 +200,6 @@ pub(super) struct LocalVisionHistory {
     last_requested_at: Option<Instant>,
     pending: Option<VisionRequest>,
     job: Option<VisionJob>,
-    last_replan_at: Option<Instant>,
     last_scan_outcome: Option<(u64, &'static str, u128)>,
     last_invalidation: Option<&'static str>,
 }
@@ -218,7 +213,6 @@ impl Default for LocalVisionHistory {
             last_requested_at: None,
             pending: None,
             job: None,
-            last_replan_at: None,
             last_scan_outcome: None,
             last_invalidation: None,
         }
@@ -697,7 +691,26 @@ impl LocalVisionHistory {
         .then_some((frame, record.request.context.position_provenance))
     }
 
-    /// Consume a bounded suggestion to ask the existing route planner for a
+    pub(super) fn repair_source(
+        &self,
+        current: VisionContext,
+        now: Instant,
+    ) -> Option<super::ground_history::VisionRepairSource> {
+        self.latest_fresh(current, now)?;
+        let record = self.frames.back()?;
+        #[cfg(test)]
+        if record.synthetic_source {
+            return Some(super::ground_history::VisionRepairSource::Synthetic);
+        }
+        record
+            .assets
+            .as_ref()
+            .filter(|assets| assets.current() && assets.origin_surface().is_some())
+            .cloned()
+            .map(super::ground_history::VisionRepairSource::Assets)
+    }
+
+    /// Check fresh evidence to ask the existing route planner for a
     /// new safe path. Only a caller-confirmed failed or stalled route may act
     /// on this advisory evidence. A progressing or pending route always wins.
     fn replan_allowed(
@@ -714,10 +727,6 @@ impl LocalVisionHistory {
                 VisionRouteState::Stalled | VisionRouteState::Failed
             )
             && last_progress_at <= now
-            && !self.last_replan_at.is_some_and(|previous| {
-                now.checked_duration_since(previous)
-                    .is_none_or(|age| age < REPLAN_COOLDOWN)
-            })
     }
 
     pub(super) fn exact_obstruction_status(
@@ -742,7 +751,7 @@ impl LocalVisionHistory {
     }
 
     /// A fresh exact collision is stronger than two advisory blocked scans.
-    /// Still require a fresh connected opening and the same recovery cooldown.
+    /// Still require a fresh connected opening.
     pub(super) fn should_replan_exact_obstruction(
         &mut self,
         current: VisionContext,
@@ -760,13 +769,12 @@ impl LocalVisionHistory {
         {
             return false;
         }
-        self.last_replan_at = Some(now);
         true
     }
 
     /// The exact step's known missing start polygon admits a bounded search,
     /// not movement. Physical WMO and connected landing proof are checked by
-    /// the route worker. This shares the normal repair cooldown.
+    /// the route worker.
     pub(super) fn should_replan_structural_departure(
         &mut self,
         current: VisionContext,
@@ -778,7 +786,6 @@ impl LocalVisionHistory {
         {
             return false;
         }
-        self.last_replan_at = Some(now);
         true
     }
 
@@ -803,7 +810,6 @@ impl LocalVisionHistory {
         {
             return false;
         }
-        self.last_replan_at = Some(now);
         true
     }
 
@@ -849,7 +855,6 @@ impl LocalVisionHistory {
         {
             return false;
         }
-        self.last_replan_at = Some(now);
         true
     }
 }
@@ -925,6 +930,7 @@ fn survey_context_mismatch(left: VisionContext, right: VisionContext) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use wow_navigation::detour::{VISION_COLUMNS, VISION_RANGE_YARDS, VISION_ROWS, VisionCell};
 
     fn context(now: Instant) -> VisionContext {
@@ -1221,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_collision_requires_verified_opening_and_respects_cooldown() {
+    fn exact_collision_requires_verified_opening() {
         let now = Instant::now();
         let pose = context(now);
         let mut history = LocalVisionHistory::default();
@@ -1242,11 +1248,10 @@ mod tests {
         assert!(history.record(request, pose, next, Some(observed)));
         assert!(!history.should_replan(pose, next, VisionRouteState::Failed, now));
         assert!(history.should_replan_exact_obstruction(pose, next, now));
-        assert!(!history.should_replan_exact_obstruction(pose, next, now));
     }
 
     #[test]
-    fn short_obstruction_admission_requires_fresh_supported_origin_and_shares_cooldown() {
+    fn short_obstruction_admission_requires_fresh_supported_origin() {
         let now = Instant::now();
         let pose = context(now);
         let mut history = LocalVisionHistory::default();
@@ -1266,7 +1271,6 @@ mod tests {
         let observed = frame(request, VisionCell::Blocked);
         assert!(history.record(request, pose, next, Some(observed)));
         assert!(history.should_replan_short_obstruction(pose, next, now));
-        assert!(!history.should_replan_short_obstruction(pose, next, now));
         assert!(!history.should_replan_short_obstruction(
             pose,
             next + MAX_AGE + Duration::from_millis(1),
@@ -1275,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn structural_departure_admission_is_bounded_by_fresh_context_and_cooldown() {
+    fn structural_departure_admission_is_bounded_by_fresh_context() {
         let now = Instant::now();
         let pose = context(now);
         let mut history = LocalVisionHistory::default();
@@ -1288,7 +1292,6 @@ mod tests {
             now
         ));
         assert!(history.should_replan_structural_departure(pose, now, now));
-        assert!(!history.should_replan_structural_departure(pose, now, now));
         assert!(!history.should_replan_structural_departure(
             pose,
             now + MAX_AGE + Duration::from_millis(1),
@@ -1419,10 +1422,6 @@ mod tests {
             "actual progress after first scan invalidates the streak"
         );
         assert!(history.should_replan(pose, now, VisionRouteState::Failed, start));
-        assert!(
-            !history.should_replan(pose, now, VisionRouteState::Failed, start),
-            "one repair per cooldown"
-        );
         assert!(history.latest().unwrap().verified_center_blocked());
     }
 
@@ -1566,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_survives_route_replacement_but_allows_new_fresh_evidence_later() {
+    fn fresh_frames_are_immediately_eligible_after_route_replacement() {
         let start = Instant::now();
         let mut history = LocalVisionHistory::default();
         let pose = context(start);
@@ -1594,29 +1593,11 @@ mod tests {
             repaired_at + SAMPLE_INTERVAL * 2,
             Some(VisionCell::Blocked),
         );
-        assert!(!history.should_replan(
+        assert!(history.should_replan(
             route_changed,
             repaired_at + SAMPLE_INTERVAL * 2,
             VisionRouteState::Stalled,
             start
-        ));
-        let next = repaired_at + REPLAN_COOLDOWN;
-        let new_pose = VisionContext {
-            position_observed_at: next,
-            ..route_changed
-        };
-        sample(&mut history, new_pose, next, Some(VisionCell::Blocked));
-        sample(
-            &mut history,
-            new_pose,
-            next + SAMPLE_INTERVAL,
-            Some(VisionCell::Blocked),
-        );
-        assert!(history.should_replan(
-            new_pose,
-            next + SAMPLE_INTERVAL,
-            VisionRouteState::Stalled,
-            next
         ));
     }
     #[test]

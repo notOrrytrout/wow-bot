@@ -22,16 +22,6 @@ pub(super) struct VisionVia {
 }
 
 impl VisionVia {
-    fn from_frame(frame: &LocalVisionFrame, goal: Vec3, authority: VisionOwner) -> Option<Self> {
-        Some(Self {
-            origin: frame.origin,
-            sampled_at: frame.sampled_at,
-            point: frame.preferred_opening()?,
-            goal,
-            authority,
-        })
-    }
-
     fn fresh_point(
         self,
         current: WorldPosition,
@@ -391,9 +381,11 @@ impl LaneEngine {
         {
             return Err(VisionContextUnavailable::IneligibleMovement);
         }
-        let independent = self
-            .ordinary_ground_prefix_context(movement, locomotion)
-            .is_some();
+        // A staged ingress has its own exact directional target.
+        let independent = movement.abbey_ingress.is_none()
+            && self
+                .ordinary_ground_prefix_context(movement, locomotion)
+                .is_some();
         let observed = self
             .matching_navigation_player_pose(player)
             .ok_or(VisionContextUnavailable::StalePose)?;
@@ -564,10 +556,10 @@ impl LaneEngine {
     }
 
     fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
-        // Only repair actuation is one-shot. Fresh independent advisory
-        // candidates remain available for the current ordinary objective.
-        !movement.retry.vision_repair_attempted
-            && self.vision_candidate_eligible(movement)
+        self.vision_candidate_eligible(movement)
+            && movement.short_recovery.is_none()
+            && movement.abbey_ingress.is_none()
+            && movement.retry.started_at.elapsed() < movement.retry.operation_budget
             && !self
                 .route_job
                 .as_ref()
@@ -584,6 +576,7 @@ impl LaneEngine {
     ) -> bool {
         let now = Instant::now();
         if movement.retry.started_at.elapsed() >= wow_navigation::detour::VISION_UPDATE_INTERVAL
+            || movement.retry.recovery_started
             || movement.retry.route_failures != 0
             || movement.runtime.route.is_some()
             || matches!(movement.purpose, MovementPurpose::GroupFollow(_))
@@ -630,6 +623,75 @@ impl LaneEngine {
         Ok((frame.clone(), context.facing))
     }
 
+    fn repair_key(
+        &self,
+        context: VisionContext,
+        frame: &LocalVisionFrame,
+        blocked: Option<Vec3>,
+        mode: ground_history::VisionRepairMode,
+        opening: Option<Vec3>,
+    ) -> Option<ground_history::VisionRepair> {
+        Some(ground_history::VisionRepair::new(
+            wow_navigation::GroundPreviewContext {
+                stamp: self.state.stamp(),
+                character: self.state.authoritative.session.character_guid?,
+            },
+            context,
+            frame,
+            self.local_vision.repair_source(context, Instant::now())?,
+            blocked,
+            mode,
+            opening,
+        ))
+    }
+
+    pub(super) fn blocked_edge(&self, player: WorldPosition) -> Option<Vec3> {
+        self.movement_controller
+            .as_ref()?
+            .current_static_obstruction_segment(player)
+            .map(|(_, end)| end)
+    }
+
+    fn new_opening(
+        &self,
+        context: VisionContext,
+        blocked: Option<Vec3>,
+        frame: &LocalVisionFrame,
+        exact: bool,
+    ) -> Option<(Vec3, Option<ground_history::VisionRepair>)> {
+        use ground_history::VisionRepairMode::*;
+        let mode = if exact { ExactOpening } else { StalledOpening };
+        let candidates = if exact {
+            frame.ranked_verified_openings()
+        } else {
+            // Preserve the original two-scan advisory preference. Once that
+            // exact opening was consumed, only try independently verified
+            // distinct alternatives from this same bounded survey.
+            let preferred = frame.preferred_opening()?;
+            std::iter::once(preferred)
+                .chain(
+                    frame
+                        .ranked_verified_openings()
+                        .into_iter()
+                        .filter(|point| *point != preferred),
+                )
+                .take(4)
+                .collect()
+        };
+        candidates.into_iter().find_map(|point| {
+            let key = self.repair_key(context, frame, blocked, mode, Some(point));
+            // A missing source is not equivalent to a completed attempt.
+            // Ordinary independent repair requires actual current evidence.
+            if context.independent && key.is_none() {
+                return None;
+            }
+            (!key
+                .as_ref()
+                .is_some_and(|key| self.ground_history.repeated_repair(key)))
+            .then_some((point, key))
+        })
+    }
+
     pub(super) async fn try_vision_route_repair(
         &mut self,
         movement: &mut PendingMovement,
@@ -646,11 +708,8 @@ impl LaneEngine {
         else {
             return false;
         };
-        let exact_obstruction = route_state == VisionRouteState::Failed
-            && self.movement_controller.as_ref().is_some_and(|controller| {
-                controller.local_geometry_failure(player)
-                    == Some(LocalGeometryFailureKind::StaticObstruction)
-            });
+        let blocked = self.blocked_edge(player);
+        let exact_obstruction = route_state == VisionRouteState::Failed && blocked.is_some();
         let now = Instant::now();
         let structural_departure = route_state == VisionRouteState::Failed
             && !self.short_recovery_combat_active()
@@ -699,21 +758,51 @@ impl LaneEngine {
             return false;
         };
         let evidence = self.local_vision.latest_fresh(context, Instant::now());
-        let opening = evidence.and_then(|(frame, _)| {
-            if structural_departure {
-                None
-            } else if exact_obstruction {
+        use ground_history::VisionRepairMode::*;
+        let (opening, repair_key) = if short_recovery {
+            let mode = if structural_departure {
+                StructuralDeparture
+            } else {
+                ShortObstruction
+            };
+            let key = evidence
+                .and_then(|(frame, _)| self.repair_key(context, frame, blocked, mode, None));
+            if key
+                .as_ref()
+                .is_some_and(|key| self.ground_history.repeated_repair(key))
+            {
+                return false;
+            }
+            // Structural departure is independently checked by the existing
+            // worker even when no survey can establish origin support.
+            if key.is_none() && !structural_departure && context.independent {
+                return false;
+            }
+            (None, key)
+        } else {
+            let Some((frame, _)) = evidence else {
+                return false;
+            };
+            let Some((point, key)) = self.new_opening(context, blocked, frame, exact_obstruction)
+            else {
+                return false;
+            };
+            (
                 Some(VisionVia {
                     origin: frame.origin,
                     sampled_at: frame.sampled_at,
-                    point: frame.ranked_verified_openings().into_iter().next()?,
+                    point,
                     goal: movement.route_target(),
                     authority,
-                })
-            } else {
-                VisionVia::from_frame(frame, movement.route_target(), authority)
-            }
-        });
+                }),
+                key,
+            )
+        };
+        // Specialized anchored scans without independent asset evidence keep
+        // their prior per-operation one-shot policy, never a cross-goal memo.
+        if repair_key.is_none() && movement.retry.recovery_started {
+            return false;
+        }
         let origin_provenance = evidence.map(|(_, provenance)| provenance);
         self.diagnostic(
             DiagnosticStream::Navigation,
@@ -743,8 +832,10 @@ impl LaneEngine {
         self.local_vision.clear();
         movement.reset_route_progress();
         movement.retry.vision_blocked_since = None;
-        movement.retry.vision_repair_attempted = true;
+        movement.retry.recovery_started = true;
         movement.vision_via = opening;
+        movement.vision_repair =
+            repair_key.map(|key| Box::new(ground_history::VisionRepairAttempt::new(key)));
         if short_recovery {
             movement.short_recovery = Some(ShortRecovery {
                 origin: player,
@@ -860,10 +951,44 @@ impl LaneEngine {
         // checks; stopping the rejected step does not authorize a repair.
         let context = self.navigation_vision_context(movement, player, locomotion);
         let eligible = self.vision_repair_eligible(movement);
-        if !eligible
-            || context.is_none()
-            || now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET
-        {
+        let can_confirm = eligible
+            && context.is_some_and(|context| {
+                if context.stationary.is_some() {
+                    return false;
+                }
+                let blocked = self.blocked_edge(player);
+                self.local_vision
+                    .latest_fresh(context, now)
+                    .is_some_and(|(frame, _)| {
+                        let opening = self
+                            .new_opening(context, blocked, frame, blocked.is_some())
+                            .is_some();
+                        let short = blocked.is_some()
+                            && frame.ranked_verified_openings().is_empty()
+                            && matches!(
+                                frame.origin_support,
+                                wow_navigation::detour::VisionOriginSupport::Navmesh
+                                    | wow_navigation::detour::VisionOriginSupport::VerifiedContact
+                            )
+                            && !self.short_recovery_combat_active()
+                            && !movement.purpose.checks_combat_route_risk()
+                            && !matches!(movement.purpose, MovementPurpose::GroupFollow(_))
+                            && self
+                                .repair_key(
+                                    context,
+                                    frame,
+                                    blocked,
+                                    ground_history::VisionRepairMode::ShortObstruction,
+                                    None,
+                                )
+                                .is_some_and(|key| !self.ground_history.repeated_repair(&key));
+                        (opening
+                            && (blocked.is_some()
+                                || (frame.verified_center_blocked() && !frame.drop_ahead)))
+                            || short
+                    })
+            });
+        if !can_confirm || now.saturating_duration_since(first) >= VISION_CONFIRMATION_BUDGET {
             if self.movement_controller.as_ref().is_some_and(|controller| {
                 controller.local_geometry_failure(player)
                     == Some(LocalGeometryFailureKind::StaticObstruction)
@@ -871,7 +996,11 @@ impl LaneEngine {
                 let reason = if !eligible {
                     "repair_ineligible"
                 } else if let Some(context) = context {
-                    self.local_vision.exact_obstruction_status(context, now)
+                    if can_confirm {
+                        self.local_vision.exact_obstruction_status(context, now)
+                    } else {
+                        "no_new_repair"
+                    }
                 } else if self.observed_vision_pose.is_none() {
                     "missing_pose"
                 } else if self
@@ -942,7 +1071,7 @@ impl LaneEngine {
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
             "drop_ahead":frame.drop_ahead,"opening":frame.preferred_opening(),
-            "vision_repair_attempted":movement.retry.vision_repair_attempted,
+            "recovery_started":movement.retry.recovery_started,
         }))
     }
 }
@@ -1227,8 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_stationary_survey_requires_exact_owned_stop_and_one_shot_does_not_mask_advisory()
-    {
+    fn independent_stationary_survey_requires_exact_owned_stop_after_repair() {
         let (mut engine, _, player, _, now) = fixture();
         engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
         engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
@@ -1275,9 +1403,9 @@ mod tests {
             .as_mut()
             .unwrap()
             .retry
-            .vision_repair_attempted = true;
+            .recovery_started = true;
         let movement = engine.pending_movement.as_ref().unwrap();
-        assert!(!engine.vision_repair_eligible(movement));
+        assert!(engine.vision_repair_eligible(movement));
         assert!(engine.fresh_vision_route_frame(movement, player).is_some());
         assert_eq!(
             engine.observed_vision_pose.unwrap().observed_at,
@@ -1336,6 +1464,269 @@ mod tests {
             timestamp + Duration::from_millis(10),
             Some(frame(context, timestamp, center))
         ));
+    }
+
+    #[test]
+    fn verified_turns_share_only_completed_exact_evidence() {
+        use ground_history::{VisionRepairMode as Mode, VisionRepairSource};
+        let (mut engine, _, player, context, now) = fixture();
+        let mut sample = frame(context, now, VisionCell::Blocked);
+        sample.static_clearance =
+            [[wow_navigation::vmap::StaticClearance::Clear; VISION_COLUMNS]; VISION_ROWS];
+        let start = wow_navigation::GroundPreviewContext {
+            stamp: engine.state.stamp(),
+            character: engine.state.authoritative.session.character_guid.unwrap(),
+        };
+        let blocked = Some(Vec3::new(0.7, 0., 0.));
+        let key = |vision, edge, mode, point| {
+            ground_history::VisionRepair::new(
+                start,
+                vision,
+                &sample,
+                VisionRepairSource::Synthetic,
+                edge,
+                mode,
+                point,
+            )
+        };
+        let first = sample.ranked_verified_openings()[0];
+        let other = sample.ranked_verified_openings()[1];
+        let attempt = key(context, blocked, Mode::ExactOpening, Some(first));
+        assert!(!engine.ground_history.repeated_repair(&attempt));
+        engine.ground_history.remember_repair(attempt);
+        assert!(engine.ground_history.repeated_repair(&key(
+            context,
+            blocked,
+            Mode::ExactOpening,
+            Some(first)
+        )));
+        assert!(!engine.ground_history.repeated_repair(&key(
+            context,
+            blocked,
+            Mode::ExactOpening,
+            Some(other)
+        )));
+        assert!(!engine.ground_history.repeated_repair(&key(
+            context,
+            blocked,
+            Mode::ShortObstruction,
+            None
+        )));
+        assert!(!engine.ground_history.repeated_repair(&key(
+            context,
+            None,
+            Mode::ExactOpening,
+            Some(first)
+        )));
+        let changed = VisionContext {
+            goal: Vec3::new(1., 2., 3.),
+            ..context
+        };
+        assert!(!engine.ground_history.repeated_repair(&key(
+            changed,
+            blocked,
+            Mode::ExactOpening,
+            Some(first)
+        )));
+        let changed = VisionContext {
+            origin: WorldPosition {
+                point: Vec3::new(player.point.x, player.point.y, player.point.z + 0.1),
+                ..player
+            },
+            ..context
+        };
+        assert!(!engine.ground_history.repeated_repair(&key(
+            changed,
+            blocked,
+            Mode::ExactOpening,
+            Some(first)
+        )));
+    }
+
+    #[tokio::test]
+    async fn stalled_repair_uses_distinct_verified_opening_then_yields_when_consumed() {
+        use ground_history::VisionRepairMode::StalledOpening;
+        for exhaust in [false, true] {
+            let (mut engine, mut proxy, player, context, now) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            let mode = LocomotionMode::Ground;
+            let mut sample = frame(
+                context,
+                now - Duration::from_millis(250),
+                VisionCell::Blocked,
+            );
+            sample.static_clearance =
+                [[wow_navigation::vmap::StaticClearance::Clear; VISION_COLUMNS]; VISION_ROWS];
+            for age in [500, 250] {
+                let time = now - Duration::from_millis(age);
+                let mut observed = sample.clone();
+                observed.sampled_at = time;
+                assert!(engine.local_vision.record_test_frame(
+                    context,
+                    time,
+                    time + Duration::from_millis(10),
+                    Some(observed)
+                ));
+            }
+            let preferred = sample.preferred_opening().unwrap();
+            let verified = sample.ranked_verified_openings();
+            let key = engine
+                .repair_key(context, &sample, None, StalledOpening, Some(preferred))
+                .unwrap();
+            engine.ground_history.remember_repair(key);
+            let distinct = engine.new_opening(context, None, &sample, false).unwrap().0;
+            assert_ne!(preferred, distinct);
+            assert!(verified.contains(&distinct));
+            assert_eq!(
+                engine.new_opening(context, None, &sample, true).unwrap().0,
+                verified[0],
+                "stalled history cannot consume the exact-obstruction mode"
+            );
+            if exhaust {
+                for point in verified {
+                    let key = engine
+                        .repair_key(context, &sample, None, StalledOpening, Some(point))
+                        .unwrap();
+                    engine.ground_history.remember_repair(key);
+                }
+                assert!(engine.new_opening(context, None, &sample, false).is_none());
+                assert!(
+                    !engine
+                        .try_vision_route_repair(
+                            &mut movement,
+                            player,
+                            mode,
+                            VisionRouteState::Stalled
+                        )
+                        .await
+                );
+                assert!(
+                    !engine
+                        .wait_for_vision_confirmation(&mut movement, player, mode)
+                        .await
+                );
+                assert!(movement.runtime.route.is_some());
+            } else {
+                assert!(
+                    engine
+                        .try_vision_route_repair(
+                            &mut movement,
+                            player,
+                            mode,
+                            VisionRouteState::Stalled
+                        )
+                        .await
+                );
+                assert_eq!(movement.vision_via.unwrap().point, distinct);
+                assert!(movement.runtime.route.is_none());
+            }
+            assert!(proxy.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_operation_cannot_wait_or_repair_with_new_evidence() {
+        let (mut engine, mut proxy, player, context, now) = fixture();
+        let mut movement = engine.pending_movement.take().unwrap();
+        for age in [500, 250] {
+            record(
+                &mut engine,
+                context,
+                now - Duration::from_millis(age),
+                VisionCell::Blocked,
+            );
+        }
+        movement.retry.started_at = now - movement.retry.operation_budget;
+        let mode = LocomotionMode::Ground;
+        assert!(
+            !engine
+                .try_vision_route_repair(&mut movement, player, mode, VisionRouteState::Failed)
+                .await
+        );
+        assert!(
+            !engine
+                .wait_for_vision_confirmation(&mut movement, player, mode)
+                .await
+        );
+        assert!(movement.runtime.route.is_some());
+        assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn vision_repair_uses_geometry_instead_of_time_or_movement_id() {
+        for different_turn in [false, true] {
+            let (mut engine, mut proxy, player, context, now) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            let deadline = movement.retry.started_at + movement.retry.operation_budget;
+            let mode = LocomotionMode::Ground;
+            for age in [620, 420] {
+                record(
+                    &mut engine,
+                    context,
+                    now - Duration::from_millis(age),
+                    VisionCell::Blocked,
+                );
+            }
+            let route = movement.runtime.route.clone();
+            assert!(
+                engine
+                    .try_vision_route_repair(&mut movement, player, mode, VisionRouteState::Failed)
+                    .await
+            );
+            let first = movement.vision_via.take().unwrap().point;
+            let attempt = movement.vision_repair.take().unwrap();
+            assert!(!engine.ground_history.repeated_repair(&attempt.key));
+            engine.ground_history.remember_repair(attempt.key);
+            assert!(
+                !engine
+                    .wait_for_vision_confirmation(&mut movement, player, mode)
+                    .await
+            );
+            movement.runtime.route = route;
+            if !different_turn {
+                movement.runtime.id = MovementId(movement.runtime.id.0 + 1);
+            }
+            let next = engine
+                .navigation_vision_context(&movement, player, mode)
+                .unwrap();
+            for age in [220, 20] {
+                let time = now - Duration::from_millis(age);
+                let mut sample = frame(next, time, VisionCell::Blocked);
+                if different_turn {
+                    // Keep only the opposite opening.
+                    for row in &mut sample.cells {
+                        row[VISION_COLUMNS / 2 + 1..].fill(VisionCell::Occluded);
+                    }
+                }
+                assert!(engine.local_vision.record_test_frame(
+                    next,
+                    time,
+                    time + Duration::from_millis(10),
+                    Some(sample)
+                ));
+            }
+            assert_eq!(
+                engine
+                    .try_vision_route_repair(&mut movement, player, mode, VisionRouteState::Failed)
+                    .await,
+                different_turn
+            );
+            if different_turn {
+                assert!(movement.vision_via.unwrap().point.y * first.y < 0.);
+            } else {
+                assert!(movement.runtime.route.is_some());
+                assert!(
+                    !engine
+                        .wait_for_vision_confirmation(&mut movement, player, mode)
+                        .await
+                );
+            }
+            assert_eq!(
+                movement.retry.started_at + movement.retry.operation_budget,
+                deadline
+            );
+            assert!(proxy.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -1425,7 +1816,7 @@ mod tests {
                     VisionRouteState::Failed
                 )
                 .await,
-            "one repair per owned movement"
+            "a consumed frame cannot authorize another repair"
         );
         assert!(
             proxy.try_recv().is_err(),
@@ -1477,7 +1868,7 @@ mod tests {
                 .await
         );
         assert!(
-            engine
+            !engine
                 .wait_for_vision_confirmation(&mut movement, player, LocomotionMode::Ground)
                 .await
         );
@@ -1500,7 +1891,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocked_step_stops_owned_forward_motion_once_during_confirmation() {
-        let (mut engine, mut proxy, player, _, _) = fixture();
+        let (mut engine, mut proxy, player, context, now) = fixture();
+        record(
+            &mut engine,
+            context,
+            now - Duration::from_millis(250),
+            VisionCell::Blocked,
+        );
         let mut movement = engine.pending_movement.take().unwrap();
         movement.awaiting_progress = true;
         engine.state.authoritative.position.moving = true;
@@ -1532,7 +1929,7 @@ mod tests {
             movement.awaiting_progress = true;
             engine.state.authoritative.position.moving = true;
             if repair_attempted {
-                movement.retry.vision_repair_attempted = true;
+                movement.retry.recovery_started = true;
             } else {
                 engine.observed_vision_pose = None;
             }
@@ -1649,7 +2046,7 @@ mod tests {
         let (frame, facing) = engine.fresh_vision_route_frame(movement, player).unwrap();
         assert!(frame.is_fresh(Instant::now(), player, facing));
         assert!(!frame.ranked_openings().is_empty());
-        assert!(!movement.retry.vision_repair_attempted);
+        assert!(!movement.retry.recovery_started);
         assert!(movement.runtime.route.is_some());
         engine.local_vision.clear();
         assert!(

@@ -307,6 +307,37 @@ mod tests {
     }
 
     #[test]
+    fn same_tick_manual_landing_roundtrips_only_as_fenced_local_evidence() {
+        use wow_domain::{EntityId, WorldPosition};
+        use wow_state::{LocalMovementPrediction, position::MovementProvenance};
+        let position = WorldPosition::default();
+        let prediction = LocalMovementPrediction {
+            source: MovementProvenance::PlayerPrediction,
+            owner: OwnershipGeneration(4),
+            epoch: MovementEpoch(6),
+            mover: EntityId(1),
+            client_time: 41,
+            observation: ProtocolObservation::ManualFallLandWritten {
+                position,
+                moving: false,
+                flags: 0,
+                client_time: 41,
+            },
+        };
+        let wire = ProxyToWorker::observation(ProtocolObservation::MovementPrediction(Box::new(
+            prediction,
+        )));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(
+            matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
+            if matches!(&*value, ProtocolObservation::MovementPrediction(pred)
+                if pred.position() == Some(position) && pred.source == MovementProvenance::PlayerPrediction
+                    && pred.owner == OwnershipGeneration(4) && pred.epoch == MovementEpoch(6)
+                    && matches!(pred.observation, ProtocolObservation::ManualFallLandWritten{client_time:41, flags:0,..})))
+        );
+    }
+
+    #[test]
     fn owned_stop_write_roundtrips_exact_local_evidence() {
         use wow_domain::{ActionId, EntityId, WorldPosition};
         use wow_state::{LocalMovementPrediction, position::MovementProvenance};
@@ -347,7 +378,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
             if matches!(*value, ProtocolObservation::LootReleasedWithoutWindow { target: wow_domain::EntityId(42), action: wow_domain::ActionId(91) }))
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 13);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
     }
 
     #[test]
@@ -382,7 +413,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::LootPhysicalState(value) if value == state)
         );
         assert!(!state.lease.unwrap().blocks_taxi());
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 13);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
     }
 
     #[test]
@@ -419,7 +450,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),
             ProxyToWorker::ActionResult {action:ActionId(8),result:ActionTransportResult::Accepted,loot_admission:Some(value)} if value==binding)
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 13);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
     }
 
     #[test]
@@ -467,7 +498,7 @@ mod tests {
                 matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),ProxyToWorker::LootSemantic(value) if value==event)
             );
         }
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 13);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
     }
 
     #[test]

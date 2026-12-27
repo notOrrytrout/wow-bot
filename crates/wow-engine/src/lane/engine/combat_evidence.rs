@@ -99,6 +99,7 @@ struct PendingCast {
     target: Option<EntityId>,
     sent_at: Instant,
     sent_unix_ms: u64,
+    scope: Option<super::EconomicReceiptContext>,
 }
 
 impl CombatEvidence {
@@ -134,7 +135,56 @@ impl CombatEvidence {
             target,
             sent_at: now,
             sent_unix_ms: Millis::wall_clock_now().0,
+            scope: None,
         });
+    }
+
+    pub(super) fn record_owned_cast(
+        &mut self,
+        id: ActionId,
+        spell: u32,
+        target: Option<EntityId>,
+        now: Instant,
+        scope: super::EconomicReceiptContext,
+    ) {
+        self.record_cast(id, spell, target, now);
+        if let Some(pending) = self.pending.as_mut() {
+            pending.scope = Some(scope);
+        }
+    }
+
+    /// Only a known noninstant cast awaiting its actual response can occupy
+    /// ordinary movement before the server has reported CastStarted.
+    pub(super) fn awaiting_noninstant_movement(
+        &self,
+        lane: &super::LaneState,
+        now: Instant,
+        wall: u64,
+    ) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.scope.is_some_and(|scope| scope.matches(lane))
+                && self.awaiting_recovery_cast_response(now)
+                && wow_policy::combat::spells::metadata(pending.spell)
+                    .and_then(|metadata| metadata.cast_time_ms)
+                    .is_some_and(|ms| ms > 0)
+                && lane
+                    .authoritative
+                    .session
+                    .character_guid
+                    .map(EntityId)
+                    .and_then(|player| lane.authoritative.active_casts.get(&player))
+                    .is_none_or(|active| {
+                        active.spell != pending.spell
+                            || active.started_at_ms < pending.sent_unix_ms
+                            || active.ends_at_ms > wall
+                    })
+        })
+    }
+
+    pub(super) fn reject_transport(&mut self, action: ActionId) {
+        if self.pending.as_ref().is_some_and(|p| p.id == action) {
+            self.pending = None;
+        }
     }
 
     pub(super) fn awaiting_recovery_cast_response(&self, now: Instant) -> bool {
@@ -193,6 +243,31 @@ impl CombatEvidence {
         Some(
             json!({"action_id":p.id,"spell":p.spell,"target":p.target,"status":status,"unix_ms":p.sent_unix_ms}),
         )
+    }
+
+    pub(super) fn exact_failed_action(
+        &self,
+        observation: &ProtocolObservation,
+        action: ActionId,
+        now: Instant,
+    ) -> Option<u8> {
+        let pending = self.pending.as_ref()?;
+        if pending.id != action
+            || pending.target.is_none()
+            || !within_cast_evidence_window(pending.sent_at, now)
+        {
+            return None;
+        }
+        match matching_cast_observation(
+            observation,
+            None,
+            pending.spell,
+            pending.target,
+            FailureTarget::RequireRequested,
+        ) {
+            Some(ObservedCast::Failed(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     /// A targetless server failure can use the existing pending request's

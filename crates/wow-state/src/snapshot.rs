@@ -5,12 +5,22 @@ use wow_domain::{StateRevision, WorldPosition};
 pub struct Snapshot {
     pub revision: StateRevision,
     pub state: AuthoritativeState,
+    /// Policy preference, never an observed talent allocation.
+    #[serde(default)]
+    pub intended_specialization_tree: Option<u8>,
 }
 impl Snapshot {
+    pub fn gear_tree(&self) -> Option<u8> {
+        self.state
+            .capabilities
+            .specialization_tree
+            .or(self.intended_specialization_tree)
+    }
     pub fn from_state(state: &AuthoritativeState) -> Self {
         Self {
             revision: state.revision,
             state: state.clone(),
+            intended_specialization_tree: None,
         }
     }
 }

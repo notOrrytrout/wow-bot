@@ -248,6 +248,7 @@ pub fn reduce_with_movement_provenance(
     if matches!(
         &observation,
         ProtocolObservation::MovementPrediction(_)
+            | ProtocolObservation::ManualFallLandWritten { .. }
             | ProtocolObservation::FacingWritten { .. }
             | ProtocolObservation::StopWritten { .. }
     ) {
@@ -303,6 +304,7 @@ pub fn reduce_with_movement_provenance(
         | ProtocolObservation::FacingWritten { .. }
         | ProtocolObservation::StopWritten { .. }
         | ProtocolObservation::MovementPrediction(_)
+        | ProtocolObservation::ManualFallLandWritten { .. }
         | ProtocolObservation::QuestDirectOffer { .. } => {}
         ProtocolObservation::Authenticated { realm } => {
             let reset = state.session.in_world

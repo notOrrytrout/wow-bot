@@ -20,6 +20,8 @@ pub(super) struct ManualAirborneHold {
     pub epoch: wow_domain::MovementEpoch,
     pub started: Instant,
     pub diagnosed: bool,
+    // Only an actual successful player write can supply this ordered fence.
+    pub written: Option<(super::actor::WriterSessionId, u64, bool)>,
 }
 
 pub struct ConfiguredSessionState {

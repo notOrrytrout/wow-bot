@@ -811,6 +811,27 @@ pub struct PlannedRoute {
     connector_prefix_len: usize,
 }
 
+/// Rank only lateral displacement of an already strictly checked contact
+/// that recedes from the same physical obstruction. Symmetric under reflection.
+fn necessary_retreat_lateral_score(
+    origin: Vec3,
+    incoming: f32,
+    blocker: Vec3,
+    next: Vec3,
+) -> Option<f32> {
+    let dx = next.x - origin.x;
+    let dy = next.y - origin.y;
+    let (sin, cos) = incoming.sin_cos();
+    let lateral = (cos * dy - sin * dx).abs();
+    (lateral.is_finite() && dx * (blocker.x - origin.x) + dy * (blocker.y - origin.y) < 0.)
+        .then_some(lateral)
+}
+
+/// Admission supplies a separate strict continuation; the caller owns
+/// actual history, risk, and action authority.
+pub type GroundDepartureAdmission<'a> =
+    dyn Fn(&CheckedGroundHorizon, &(dyn Fn() -> bool + Sync)) -> Option<CheckedGroundHorizon> + 'a;
+
 /// Positive executable ground segment plus an advisory unvalidated tail.
 /// The tail starts at the exact proof endpoint, never at a projected future
 /// actor pose accepted as actual movement.
@@ -1484,11 +1505,17 @@ struct GroundContactFailure {
 
 /// Immutable bounded source identity of an advisory local survey. It never
 /// grants execution authority; every step retains the independent proof.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisionAssetEvidence {
+    origin_surface: Option<crate::detour::SurfaceIdentity>,
     assets: std::collections::BTreeMap<std::path::PathBuf, crate::terrain::AssetIdentity>,
 }
 impl VisionAssetEvidence {
+    /// The supported, unambiguous floor selected at the actual survey origin.
+    pub fn origin_surface(&self) -> Option<crate::detour::SurfaceIdentity> {
+        self.origin_surface
+    }
+
     const MAX_ASSETS: usize = 64;
     fn collect(
         &mut self,
@@ -3308,6 +3335,34 @@ impl MovementController {
             &(dyn Fn() -> bool + Sync),
         ) -> Option<CheckedGroundHorizon>,
     ) -> Option<CheckedGroundHorizon> {
+        self.plan_blocked_departure_with_retreat(
+            blocked,
+            stopped,
+            reserve,
+            completed,
+            allow_step,
+            admit_onward,
+            None,
+        )
+    }
+
+    /// A necessary retreat is a separate, opt-in alternative after the
+    /// existing nonreversing departure search completed without a candidate.
+    /// The incoming bearing must be supplied by current operational history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_blocked_departure_with_retreat(
+        &self,
+        blocked: &BlockedGroundCandidate,
+        stopped: &(dyn Fn() -> bool + Sync),
+        reserve: impl FnOnce(&GroundDepartureWitness) -> bool,
+        completed: impl FnOnce(GroundDepartureWitness),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        admit_onward: impl Fn(
+            &CheckedGroundHorizon,
+            &(dyn Fn() -> bool + Sync),
+        ) -> Option<CheckedGroundHorizon>,
+        retreat: Option<(f32, &GroundDepartureAdmission<'_>)>,
+    ) -> Option<CheckedGroundHorizon> {
         let request = blocked.request;
         let segment = blocked.failure.segment?;
         if stopped()
@@ -3330,6 +3385,7 @@ impl MovementController {
         let navigation = self.navigation.as_ref()?;
         let witness_probe = self.isolated_probe(request.maximum_step.min(0.7));
         let mut assets = VisionAssetEvidence {
+            origin_surface: None,
             assets: Default::default(),
         };
         let step = MovementStep {
@@ -3374,105 +3430,23 @@ impl MovementController {
             .measurements(origin)?
             .planned_polyline
             .three_d_yards;
-        // Back away from the witnessed edge first, then checked lateral and
-        // diagonal headings. These are relative to the actual obstruction,
-        // not fixed world headings or a required gain toward the far goal.
+        // Preserve the existing ordinary candidate order, budget, and admission.
         for offset in [180_f32, 150., 210., 120., 240., 90., 270.] {
             if expired() {
                 return None;
             }
             let angle = blocker_heading + offset.to_radians();
-            let mut current = origin;
-            let mut legs = Vec::new();
-            let mut support = ExactGroundSupportChain::new();
-            for _ in 0..3 {
-                if expired() {
-                    return None;
-                }
-                let Some((_, _, step)) =
-                    self.short_ground_candidate(&probe, current, angle, 0.8, false, &expired)
-                else {
-                    break;
-                };
-                if !probe.strictly_clear_ground_step(current, step.next)
-                    || current.point.distance(step.next) > maximum_step
-                    || !allow_step(current, step.next)
-                    || (step.next.x - current.point.x) * angle.cos()
-                        + (step.next.y - current.point.y) * angle.sin()
-                        <= 0.
-                    || step.next.distance(origin.point) <= current.point.distance(origin.point)
-                {
-                    break;
-                }
-                let exact = {
-                    let guard = lock_recover(&probe.geometry);
-                    guard.as_ref().and_then(|e| {
-                        let probes = e.probes.clone()?;
-                        let surfaces = e
-                            .sample
-                            .as_ref()?
-                            .exact_surfaces
-                            .iter()
-                            .copied()
-                            .collect::<Option<Vec<_>>>()?;
-                        (probes.len() == surfaces.len())
-                            .then_some(ExactGroundStepSupport { probes, surfaces })
-                    })
-                };
-                support.push(exact);
-                legs.push((current, step.next));
-                current = WorldPosition {
-                    point: step.next,
-                    // The existing proof replay retains the initial heading;
-                    // heading selection is independent of physical proof.
-                    ..current
-                };
-            }
-            if legs.is_empty() || expired() {
-                continue;
-            }
-            let Some(mut plan) = self
-                .checked_connector_segments(
-                    origin,
-                    request.destination,
-                    legs.clone(),
-                    &blocked.base,
-                    &expired,
-                )
-                .or_else(|| {
-                    self.checked_connector_support_fallback(
-                        request,
-                        &legs,
-                        &support,
-                        &expired,
-                        &allow_step,
-                    )
-                })
-            else {
+            let Some(mut first) = self.checked_blocked_departure_prefix(
+                blocked,
+                &probe,
+                angle,
+                3,
+                full_hint_cost,
+                &expired,
+                &allow_step,
+            ) else {
                 continue;
             };
-            plan.connector_prefix_len = plan.points.len();
-            plan.replan_at_end = true;
-            let Some(mut first) =
-                self.checked_ground_horizon(&plan, request, &expired, &allow_step)
-            else {
-                continue;
-            };
-            if first.endpoint.point != current.point
-                || first.segment.points().len() != legs.len() + 1
-                || first
-                    .segment
-                    .points()
-                    .iter()
-                    .skip(1)
-                    .zip(&legs)
-                    .any(|(p, (_, next))| p != next)
-                || expired()
-            {
-                continue;
-            }
-            first.continuation_hint = None;
-            first.full_hint_cost = full_hint_cost;
             if let Some(mut next) = admit_onward(&first, &expired)
                 && next.segment.targets(request.destination)
                 && next.segment.points().first() == Some(&first.endpoint.point)
@@ -3486,11 +3460,175 @@ impl MovementController {
                 return Some(first);
             }
         }
-        if !expired() {
+        if expired() {
+            return None;
+        }
+        if let Some((incoming, admit_retreat)) =
+            retreat.filter(|(incoming, _)| incoming.is_finite())
+        {
+            // Evaluate both shoulders of the actual incoming bearing. A
+            // 35-degree departure from directly backward avoids retracing
+            // the incoming line. Rank only independently proved lateral
+            // displacement, not a map coordinate or semantic target chord.
+            let mut candidates = Vec::with_capacity(2);
+            for offset in [145_f32, -145.] {
+                if stopped() {
+                    return None;
+                }
+                let Some(first) = self.checked_blocked_departure_prefix(
+                    blocked,
+                    &probe,
+                    incoming + offset.to_radians(),
+                    1,
+                    full_hint_cost,
+                    stopped,
+                    &allow_step,
+                ) else {
+                    continue;
+                };
+                if let Some(score) = necessary_retreat_lateral_score(
+                    origin.point,
+                    incoming,
+                    segment.1,
+                    first.endpoint.point,
+                ) {
+                    candidates.push((score, first));
+                }
+            }
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let attempted = !candidates.is_empty();
+            for (_, mut first) in candidates {
+                if stopped() {
+                    return None;
+                }
+                if let Some(mut next) = admit_retreat(&first, stopped)
+                    && next.segment.targets(request.destination)
+                    && next.segment.points().first() == Some(&first.endpoint.point)
+                    && let Some(third) = next.prepared.as_mut()
+                    && third.segment.targets(request.destination)
+                    && third.segment.points().first() == Some(&next.endpoint.point)
+                    && !stopped()
+                {
+                    // Only the two explicit checked successors survive. A
+                    // future seam is still subject to ordinary actual rebase.
+                    third.continuation_hint = None;
+                    third.prepared = None;
+                    next.continuation_hint = None;
+                    first.prepared = Some(Box::new(next));
+                    witness.completion = Some(GroundDepartureCompletion::Selected);
+                    completed(witness);
+                    return Some(first);
+                }
+            }
+            // The local connector may have consumed an optional search
+            // bound. Do not turn incomplete onward evidence into an exact
+            // persistent negative attempt across unrelated objectives.
+            if attempted {
+                return None;
+            }
+        }
+        if !stopped() {
             witness.completion = Some(GroundDepartureCompletion::Exhausted);
             completed(witness);
         }
         None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked_blocked_departure_prefix(
+        &self,
+        blocked: &BlockedGroundCandidate,
+        probe: &MovementController,
+        angle: f32,
+        max_legs: usize,
+        full_hint_cost: f32,
+        stopped: &(dyn Fn() -> bool + Sync),
+        allow_step: &impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<CheckedGroundHorizon> {
+        let request = blocked.request;
+        let origin = request.current;
+        let maximum_step = request.maximum_step.min(0.7);
+        let mut current = origin;
+        let mut legs = Vec::new();
+        let mut support = ExactGroundSupportChain::new();
+        for _ in 0..max_legs {
+            if stopped() {
+                return None;
+            }
+            let Some((_, _, step)) =
+                self.short_ground_candidate(probe, current, angle, 0.8, false, stopped)
+            else {
+                break;
+            };
+            if !probe.strictly_clear_ground_step(current, step.next)
+                || current.point.distance(step.next) > maximum_step
+                || !allow_step(current, step.next)
+                || (step.next.x - current.point.x) * angle.cos()
+                    + (step.next.y - current.point.y) * angle.sin()
+                    <= 0.
+                || step.next.distance(origin.point) <= current.point.distance(origin.point)
+            {
+                break;
+            }
+            let exact = {
+                let guard = lock_recover(&probe.geometry);
+                guard.as_ref().and_then(|e| {
+                    let probes = e.probes.clone()?;
+                    let surfaces = e
+                        .sample
+                        .as_ref()?
+                        .exact_surfaces
+                        .iter()
+                        .copied()
+                        .collect::<Option<Vec<_>>>()?;
+                    (probes.len() == surfaces.len())
+                        .then_some(ExactGroundStepSupport { probes, surfaces })
+                })
+            };
+            support.push(exact);
+            legs.push((current, step.next));
+            current = WorldPosition {
+                point: step.next,
+                // The existing proof replay retains the initial heading;
+                // heading selection is independent of physical proof.
+                ..current
+            };
+        }
+        if legs.is_empty() || stopped() {
+            return None;
+        }
+        let mut plan = self
+            .checked_connector_segments(
+                origin,
+                request.destination,
+                legs.clone(),
+                &blocked.base,
+                stopped,
+            )
+            .or_else(|| {
+                self.checked_connector_support_fallback(
+                    request, &legs, &support, stopped, allow_step,
+                )
+            })?;
+        plan.connector_prefix_len = plan.points.len();
+        plan.replan_at_end = true;
+        let mut first = self.checked_ground_horizon(&plan, request, stopped, allow_step)?;
+        if first.endpoint.point != current.point
+            || first.segment.points().len() != legs.len() + 1
+            || first
+                .segment
+                .points()
+                .iter()
+                .skip(1)
+                .zip(&legs)
+                .any(|(p, (_, next))| p != next)
+            || stopped()
+        {
+            return None;
+        }
+        first.continuation_hint = None;
+        first.full_hint_cost = full_hint_cost;
+        Some(first)
     }
 
     /// Search short connected legs around a confirmed static obstruction.
@@ -3502,6 +3640,19 @@ impl MovementController {
         cancelled: &(dyn Fn() -> bool + Sync),
         optional_cutoff: &(dyn Fn() -> bool + Sync),
         allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<PlannedRoute> {
+        self.plan_local_connector_admitted(request, cancelled, optional_cutoff, allowed, |_| true)
+    }
+
+    /// Local-only version for a proved short contact where remote via probes
+    /// would repeat the same blocked edge. Uses the existing connector budget.
+    pub fn plan_local_connector_admitted(
+        &self,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        optional_cutoff: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+        admit: impl Fn(&PlannedRoute) -> bool,
     ) -> Option<PlannedRoute> {
         let started = Instant::now();
         let primary_stopped = || {
@@ -3524,7 +3675,7 @@ impl MovementController {
             cancelled,
             optional_cutoff,
             &allowed,
-            &|_| true,
+            &admit,
         )
     }
 
@@ -4602,7 +4753,8 @@ impl MovementController {
             .then_some((segments, pose, false, next_index))
     }
 
-    fn current_static_obstruction_segment(
+    /// Fresh blocked edge for comparing repair attempts. Never authorizes movement.
+    pub fn current_static_obstruction_segment(
         &self,
         pose: WorldPosition,
     ) -> Option<(WorldPosition, Vec3)> {
@@ -5678,6 +5830,7 @@ impl MovementController {
         let (surfaces, mesh_assets) =
             navigation.surface_candidates_with_assets(current.map, &probes);
         let mut source = capture_assets.then(|| VisionAssetEvidence {
+            origin_surface: None,
             assets: Default::default(),
         });
         if let Some(token) = source.as_mut()
@@ -5835,6 +5988,18 @@ impl MovementController {
             }
         }
         frame.refresh_support_clearance();
+        if let Some(token) = source.as_mut()
+            && matches!(
+                frame.origin_support,
+                crate::detour::VisionOriginSupport::Navmesh
+                    | crate::detour::VisionOriginSupport::VerifiedContact
+            )
+        {
+            token.origin_surface = surfaces
+                .first()
+                .and_then(|surface| surface.selected_candidate())
+                .map(|candidate| candidate.identity);
+        }
         let source = source.filter(VisionAssetEvidence::current);
         Some((frame, source))
     }
@@ -7334,6 +7499,21 @@ pub fn crosses_exact_ground_portal(path: &[WorldPosition], portal: [Vec3; 2]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn necessary_retreat_shoulder_rank_is_mirrored_and_recedes_blocker() {
+        let origin = Vec3::new(0., 0., 0.);
+        let blocker = Vec3::new(0.7, 0., 0.);
+        let left = Vec3::new(-0.5, 0.4, 0.);
+        let right = Vec3::new(-0.4, -0.2, 0.);
+        let score = |p| necessary_retreat_lateral_score(origin, 0., blocker, p).unwrap();
+        assert!(score(left) > score(right));
+        let mirror = |p: Vec3| Vec3::new(p.x, -p.y, p.z);
+        assert_eq!(score(left), score(mirror(left)));
+        assert_eq!(score(right), score(mirror(right)));
+        assert!(
+            necessary_retreat_lateral_score(origin, 0., blocker, Vec3::new(0.3, 0.4, 0.)).is_none()
+        );
+    }
     use super::*;
 
     #[derive(Clone, Copy)]
@@ -13016,6 +13196,7 @@ mod tests {
         std::fs::write(&path, b"one").unwrap();
         let first = crate::terrain::asset_identity(&path).unwrap();
         let mut proof = VisionAssetEvidence {
+            origin_surface: None,
             assets: Default::default(),
         };
         assert!(proof.collect([(path.clone(), first)]));

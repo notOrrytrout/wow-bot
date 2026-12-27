@@ -4948,6 +4948,34 @@ mod tests {
         assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_ok());
         state.inventory.vendor_inventory.as_mut().unwrap().offers[0].price_copper = 501;
         assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_err());
+
+        // Final purchase validation uses the same real equip-school gain as
+        // the policy, not a separate generic item level heuristic.
+        state.inventory.vendor_inventory.as_mut().unwrap().offers[0].price_copper = 200;
+        let school_gear = |spell| wow_state::inventory::ItemTemplateMetadata {
+            item_class: 4,
+            subclass: 1,
+            inventory_type: 1,
+            item_level: 20,
+            quality: 2,
+            required_level: 1,
+            stats: vec![(45, 4)],
+            equip_spell_ids: vec![spell],
+            ..Default::default()
+        };
+        state
+            .inventory
+            .item_metadata
+            .insert(6947, school_gear(7689)); // Fire +10
+        state
+            .inventory
+            .item_metadata
+            .insert(9001, school_gear(4870)); // Frost +10
+        state.inventory.equipped_items.insert(0, 9001);
+        state.capabilities.specialization_tree = Some(1);
+        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_ok());
+        state.capabilities.specialization_tree = Some(2);
+        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_err());
     }
 
     #[test]

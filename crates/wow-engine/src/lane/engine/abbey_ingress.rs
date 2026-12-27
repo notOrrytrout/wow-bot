@@ -336,7 +336,8 @@ impl LaneEngine {
         error: &NavigationError,
     ) -> Option<IngressService> {
         if *error != NavigationError::LocalGeometryBlocked
-            || movement.retry.vision_repair_attempted
+            || movement.retry.recovery_started
+            || movement.retry.started_at.elapsed() >= movement.retry.operation_budget
             || movement.abbey_ingress.is_some()
             || movement.turn_in_danger.is_some()
             || !matches!(movement.search_detour, super::SearchDetour::Direct)
@@ -381,7 +382,7 @@ impl LaneEngine {
         }
         self.local_vision.clear();
         movement.reset_route_progress();
-        movement.retry.vision_repair_attempted = true;
+        movement.retry.recovery_started = true;
         movement.retry.record_failure();
         movement.vision_via = None;
         movement.alternate_destinations.clear();

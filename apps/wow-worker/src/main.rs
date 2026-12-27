@@ -32,6 +32,7 @@ struct Args {
     transport_routes: Option<std::path::PathBuf>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
     memory: Option<WorkerMemoryConfig>,
+    development: Option<wow_infra::development::DevelopmentStore>,
 }
 
 fn args() -> Result<Args> {
@@ -49,6 +50,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut transport_routes = None;
     let mut runtime_tuning = None;
     let mut memory = None;
+    let mut development = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--lane" => {
@@ -96,6 +98,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
                 runtime_tuning =
                     Some(serde_json::from_str(&value).context("parse runtime tuning")?);
             }
+            "--development-config-json" => {
+                development = Some(serde_json::from_str(
+                    &it.next()
+                        .context("--development-config-json requires a value")?,
+                )?);
+            }
             "--memory-config-json" => {
                 let value = it.next().context("--memory-config-json requires a value")?;
                 memory = Some(
@@ -123,6 +131,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         transport_routes,
         runtime_tuning: runtime_tuning.unwrap_or_default(),
         memory,
+        development,
     })
 }
 
@@ -282,6 +291,7 @@ async fn main() -> Result<()> {
         .with_debug_receipts(receipt_tx)
         .with_movement_controller(movement_controller)
         .with_runtime_tuning(args.runtime_tuning.clone())
+        .with_development_store(args.development.clone())
         .with_diagnostics(diagnostics.clone())
         .with_durable_memory(
             durable_memory,
@@ -755,6 +765,7 @@ mod tests {
             transport_routes: None,
             runtime_tuning: Default::default(),
             memory: None,
+            development: None,
         };
         let lane = args.lane;
         let generation = args.generation;

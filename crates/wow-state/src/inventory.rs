@@ -58,6 +58,9 @@ pub struct ItemTemplateMetadata {
     pub ammo_type: u32,
     #[serde(default)]
     pub use_spell_id: u32,
+    /// Positive spell IDs with the server item-query OnEquip trigger, not use/proc spells.
+    #[serde(default)]
+    pub equip_spell_ids: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

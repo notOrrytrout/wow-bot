@@ -41,9 +41,8 @@ pub fn reviewed_talents() -> &'static BTreeMap<u32, TalentLocation> {
     &catalog().talents
 }
 
-/// Resolve the active talent tree only when every selected talent has reviewed metadata
-/// and one tree has a unique highest point count.
-pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
+/// Count trees only when all invested ranks have reviewed, valid metadata.
+pub fn tree_points(class_id: Option<u8>, talents: &[TalentRank]) -> Option<[u32; 3]> {
     let class_id = class_id?;
     if talents.is_empty() {
         return None;
@@ -62,6 +61,12 @@ pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
         }
         points[location.tree as usize] += u32::from(talent.rank) + 1;
     }
+    Some(points)
+}
+
+/// Resolve the active talent tree only when one tree has a unique highest point count.
+pub fn active_tree(class_id: Option<u8>, talents: &[TalentRank]) -> Option<u8> {
+    let points = tree_points(class_id, talents)?;
     let highest = *points.iter().max()?;
     if highest == 0 || points.iter().filter(|points| **points == highest).count() != 1 {
         return None;

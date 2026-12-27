@@ -3133,12 +3133,34 @@ async fn configured_world(
                         }
                     }
                 }
-                if frame.opcode == 0x0095 {
-                    if *assistance_armed.borrow() && is_afk_chat_request(&frame) {
-                        tracing::info!(account=%account_name, "suppressed AFK request while bot assistance is enabled");
+                if let Some(request) = client_idle_request(&frame) {
+                    // Only the actual current attended bot owner may discard
+                    // passive client AFK/sit feedback. Do not suppress a
+                    // request received under stale or temporary manual control.
+                    let observed_owner = account.manual_input_revision.stamp(*ownership_state.borrow());
+                    let movement_guard = account.movement_gate.clone().lock_owned().await;
+                    let owner = account.manual_input_revision.stamp(*ownership_state.borrow());
+                    let player_ready = movement_world_generation != 0
+                        && player_guid.is_some_and(|guid| guid.0 != 0)
+                        && canonical_position.is_some_and(|pose| pose.point.is_finite() && pose.orientation.is_finite())
+                        && controlled_mover.is_none()
+                        && !transfer.holds_bot_actions();
+                    let suppress = suppress_attended_client_idle_request(
+                        observed_owner, owner,
+                        account.writer_sessions.current() == Some(writer_session),
+                        player_ready, *assistance_armed.borrow(),
+                    );
+                    drop(movement_guard);
+                    if suppress {
+                        tracing::info!(account=%account_name, ?request, writer=writer_session.0,
+                            world=movement_world_generation, ownership_generation=owner.generation.get(),
+                            movement_epoch=owner.movement_epoch.get(), "suppressed passive attended client idle request during bot ownership");
                         continue;
                     }
-                    if let Some((family, text)) = proxy_chat(&frame.body) {
+                }
+                if frame.opcode == 0x0095
+                    && let Some((family, text)) = proxy_chat(&frame.body)
+                {
                         if crate::commands::chat::is_local_namespace(text) {
                             tracing::info!(account=%account_name, ?family, command=%text, "local proxy chat command received");
                         }
@@ -3217,7 +3239,6 @@ async fn configured_world(
                                 continue;
                             }
                         }
-                    }
                 }
                 if suppress_client_movement_upstream {
                     if let Some(sample) = airborne_intent {
@@ -3353,7 +3374,10 @@ async fn configured_world(
                         canonical_flags = flags;
                         projected_mover = Some(guid);
                         movement_clock.observe(client_time);
-                        let source = if frame.opcode == 0x00C9 { WrittenMovementSource::PlayerFallLand } else { WrittenMovementSource::Ordinary(MovementProvenance::PlayerPrediction) };
+                        let source = WrittenMovementSource::Player {
+                            sequence: (player_guid == Some(guid) && controlled_mover.is_none()).then_some(stamp.sequence),
+                            fall_land: frame.opcode == 0x00C9,
+                        };
                         publish_local_movement(&account, owner, movement_world_generation,
                             source, Some(guid), client_time,
                             ProtocolObservation::PlayerPosition { position: current, moving: has_movement_flags(flags), flags, client_time }).await;
@@ -5093,7 +5117,10 @@ fn is_locomotion(command: &GameplayCommand) -> bool {
 
 enum WrittenMovementSource {
     Ordinary(MovementProvenance),
-    PlayerFallLand,
+    Player {
+        sequence: Option<u64>,
+        fall_land: bool,
+    },
 }
 impl From<MovementProvenance> for WrittenMovementSource {
     fn from(source: MovementProvenance) -> Self {
@@ -5111,9 +5138,12 @@ async fn publish_local_movement(
     observation: ProtocolObservation,
 ) {
     if let Some(mover) = mover {
-        let (source, fall_land) = match source.into() {
-            WrittenMovementSource::Ordinary(source) => (source, false),
-            WrittenMovementSource::PlayerFallLand => (MovementProvenance::PlayerPrediction, true),
+        let (source, fall_land, player_sequence) = match source.into() {
+            WrittenMovementSource::Ordinary(source) => (source, false, None),
+            WrittenMovementSource::Player {
+                sequence,
+                fall_land,
+            } => (MovementProvenance::PlayerPrediction, fall_land, sequence),
         };
         let prediction = LocalMovementPrediction {
             source,
@@ -5129,6 +5159,7 @@ async fn publish_local_movement(
                 world,
                 prediction,
                 fall_land,
+                player_sequence,
             })
             .await;
     }
@@ -8214,10 +8245,54 @@ fn proxy_chat(body: &[u8]) -> Option<(crate::commands::chat::ChatFamily, &str)> 
     Some((family, text))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientIdleRequest {
+    Afk,
+    Sit,
+}
+
 fn is_afk_chat_request(frame: &ClientFrame) -> bool {
-    frame.opcode == 0x0095
-        && frame.body.len() >= 9
-        && frame.body.get(..4) == Some(23_u32.to_le_bytes().as_slice())
+    if frame.opcode != 0x0095
+        || frame.body.len() < 9
+        || frame.body.get(..4) != Some(23_u32.to_le_bytes().as_slice())
+    {
+        return false;
+    }
+    // CMSG_MESSAGECHAT AFK: subtype, language, exactly one C-string.
+    // Preserve malformed/unknown packets for normal protocol handling.
+    let mut offset = 8;
+    protocol_observations::read_cstring(&frame.body, &mut offset).is_some()
+        && offset == frame.body.len()
+}
+
+fn client_idle_request(frame: &ClientFrame) -> Option<ClientIdleRequest> {
+    if is_afk_chat_request(frame) {
+        Some(ClientIdleRequest::Afk)
+    } else if frame.opcode == wow_domain::CMSG_STANDSTATECHANGE_OPCODE
+        && frame.body.as_slice() == 1_u32.to_le_bytes()
+    {
+        Some(ClientIdleRequest::Sit)
+    } else {
+        None
+    }
+}
+
+fn suppress_attended_client_idle_request(
+    observed: crate::ownership::OwnershipSnapshot,
+    current: crate::ownership::OwnershipSnapshot,
+    writer_current: bool,
+    player_ready: bool,
+    assistance_armed: bool,
+) -> bool {
+    use crate::ownership::{AttendedControlState, ClientKind, ControlMode};
+    observed == current
+        && writer_current
+        && player_ready
+        && assistance_armed
+        && current.player_present()
+        && current.mode == ControlMode::Bot
+        && current.attended_control == AttendedControlState::PlayerAttachedBotOn
+        && current.permits(ClientKind::Bot)
 }
 
 async fn execute_terminal_bot_command(
@@ -10742,6 +10817,113 @@ mod quest_protocol_tests {
             ]
             .concat(),
         }));
+    }
+
+    #[test]
+    fn attended_client_idle_filter_accepts_exact_afk_and_sit_only() {
+        let afk = |body: Vec<u8>| ClientFrame {
+            opcode: 0x0095,
+            body,
+        };
+        let mut valid = 23_u32.to_le_bytes().to_vec();
+        valid.extend_from_slice(&0_u32.to_le_bytes());
+        valid.extend_from_slice(b"away\0");
+        assert_eq!(
+            client_idle_request(&afk(valid.clone())),
+            Some(ClientIdleRequest::Afk)
+        );
+        let mut malformed = valid.clone();
+        malformed.pop();
+        assert!(client_idle_request(&afk(malformed)).is_none());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(client_idle_request(&afk(trailing)).is_none());
+        let mut dnd = valid;
+        dnd[..4].copy_from_slice(&24_u32.to_le_bytes());
+        assert!(client_idle_request(&afk(dnd)).is_none());
+        for state in [0_u32, 2, 3, u32::MAX] {
+            assert!(
+                client_idle_request(&ClientFrame {
+                    opcode: wow_domain::CMSG_STANDSTATECHANGE_OPCODE,
+                    body: state.to_le_bytes().to_vec(),
+                })
+                .is_none()
+            );
+        }
+        assert_eq!(
+            client_idle_request(&ClientFrame {
+                opcode: wow_domain::CMSG_STANDSTATECHANGE_OPCODE,
+                body: 1_u32.to_le_bytes().to_vec(),
+            }),
+            Some(ClientIdleRequest::Sit)
+        );
+        for body in [vec![1], vec![1, 0, 0, 0, 0]] {
+            assert!(
+                client_idle_request(&ClientFrame {
+                    opcode: wow_domain::CMSG_STANDSTATECHANGE_OPCODE,
+                    body,
+                })
+                .is_none()
+            );
+        }
+        assert!(
+            client_idle_request(&ClientFrame {
+                opcode: 0x0102,
+                body: 1_u32.to_le_bytes().to_vec()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn attended_client_idle_filter_requires_same_live_bot_owner_and_writer() {
+        use crate::ownership::AccountOwnership;
+        let mut ownership = AccountOwnership::default();
+        let unattended = ownership.snapshot();
+        assert!(!suppress_attended_client_idle_request(
+            unattended, unattended, true, true, true
+        ));
+        ownership.player_attached_bot_on();
+        let bot = ownership.snapshot();
+        assert!(suppress_attended_client_idle_request(
+            bot, bot, true, true, true
+        ));
+        assert!(!suppress_attended_client_idle_request(
+            bot, bot, false, true, true
+        ));
+        assert!(!suppress_attended_client_idle_request(
+            bot, bot, true, false, true
+        ));
+        assert!(!suppress_attended_client_idle_request(
+            bot, bot, true, true, false
+        ));
+        ownership.fence_movement();
+        let new_epoch = ownership.snapshot();
+        assert!(!suppress_attended_client_idle_request(
+            bot, new_epoch, true, true, true
+        ));
+        let mut changed_input = new_epoch;
+        changed_input.manual_input_revision += 1;
+        assert!(!suppress_attended_client_idle_request(
+            new_epoch,
+            changed_input,
+            true,
+            true,
+            true
+        ));
+        ownership.player_movement_takeover();
+        let manual = ownership.snapshot();
+        assert!(!suppress_attended_client_idle_request(
+            new_epoch, manual, true, true, true
+        ));
+        assert!(!suppress_attended_client_idle_request(
+            manual, manual, true, true, true
+        ));
+        ownership.player_attached_manual_off();
+        let manual_off = ownership.snapshot();
+        assert!(!suppress_attended_client_idle_request(
+            manual_off, manual_off, true, true, true
+        ));
     }
 
     #[test]

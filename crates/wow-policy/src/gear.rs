@@ -1,3 +1,4 @@
+use crate::gear_profiles;
 use wow_domain::EntityId;
 use wow_state::{
     Snapshot,
@@ -441,7 +442,7 @@ pub fn item_score_with_spec(
     class: u8,
     spec_tree: Option<u8>,
 ) -> f32 {
-    item_score_components(metadata, class, spec_tree, true)
+    item_score_components(metadata, class, spec_tree, true, 1)
 }
 
 // Reward comparisons use the same measured combat components without
@@ -451,9 +452,11 @@ fn item_score_components(
     class: u8,
     spec_tree: Option<u8>,
     include_heuristics: bool,
+    level: u32,
 ) -> f32 {
-    let armor_score =
-        metadata.armor as f32 * armor_weight(class, spec_tree, metadata.inventory_type);
+    let profile = gear_profiles::profile(class, spec_tree);
+    let armor = armor_weight(class, spec_tree, metadata.inventory_type);
+    let armor_score = metadata.armor as f32 * profile.map_or(armor, |p| armor.max(p.armor));
     // For a warrior's plain gray/white armor, use the protection it
     // actually provides rather than treating item level or color as a stat.
     // Starter gear in an armor-bearing slot can have zero armor; it must
@@ -465,6 +468,7 @@ fn item_score_components(
         && metadata.quality <= 1
         && (metadata.armor > 0 || armor_bearing_slot)
         && metadata.use_spell_id == 0
+        && metadata.equip_spell_ids.is_empty()
         && metadata.stats.iter().all(|&(_, value)| value == 0)
     {
         return armor_score;
@@ -476,10 +480,16 @@ fn item_score_components(
     };
 
     for (stat_type, value) in &metadata.stats {
-        score += *value as f32 * stat_weight(class, spec_tree, *stat_type);
+        let weight = profile.map_or_else(
+            || inference_stat_weight(class, spec_tree, *stat_type),
+            |p| p.weight(*stat_type, level),
+        );
+        score += *value as f32 * weight;
     }
 
-    score + weapon_damage_score(metadata, class, spec_tree)
+    score
+        + profile.map_or(0.0, |p| p.equip_score(&metadata.equip_spell_ids))
+        + weapon_damage_score(metadata, class, spec_tree)
 }
 
 fn weapon_damage_score(metadata: &ItemTemplateMetadata, class: u8, spec_tree: Option<u8>) -> f32 {
@@ -488,7 +498,11 @@ fn weapon_damage_score(metadata: &ItemTemplateMetadata, class: u8, spec_tree: Op
     }
     let average_damage = (metadata.damage_min + metadata.damage_max) * 0.5;
     let dps = average_damage * 1000.0 / metadata.delay_ms as f32;
-    dps * weapon_weight(class, spec_tree, metadata.inventory_type)
+    let base = weapon_weight(class, spec_tree, metadata.inventory_type);
+    let ranged = matches!(metadata.inventory_type, 15 | 25 | 26);
+    let reference = gear_profiles::profile(class, spec_tree)
+        .map_or(0.0, |p| if ranged { p.ranged_dps } else { p.melee_dps });
+    dps * base.max(reference)
 }
 
 /// Compare a usable item with its best observed equipment slot.
@@ -577,9 +591,9 @@ fn best_slot_with_score(
     if equipment_blocker(&snapshot.state, metadata, class, level.min(255) as u8).is_some() {
         return None;
     }
-    let spec = snapshot.state.capabilities.specialization_tree;
+    let spec = snapshot.gear_tree();
     let slot_score = |item: &ItemTemplateMetadata, slot: u8| {
-        let score = item_score_components(item, class, spec, include_heuristics);
+        let score = item_score_components(item, class, spec, include_heuristics, level);
         if slot == OFF_HAND && item.item_class == 2 {
             // Only the damage component is reduced; stats and armor still
             // contribute normally when an item is held in the off-hand.
@@ -708,7 +722,9 @@ fn is_healer_spec(class: u8, spec_tree: Option<u8>) -> bool {
     )
 }
 
-fn stat_weight(class: u8, spec_tree: Option<u8>, stat: i32) -> f32 {
+/// Legacy discriminative scale used for conservative gear identity inference and
+/// unknown-spec ranking. Different source EP reference units cannot establish spec.
+fn inference_stat_weight(class: u8, spec_tree: Option<u8>, stat: i32) -> f32 {
     if let Some(weight) = spec_stat_weight(class, spec_tree, stat) {
         return weight;
     }
@@ -891,6 +907,72 @@ fn spec_stat_weight(class: u8, spec_tree: Option<u8>, stat: i32) -> Option<f32> 
     Some(weight)
 }
 
+/// Fully observed worn templates are required before treating absent
+/// discriminative equipment as starter/generic evidence.
+pub fn worn_templates_known(state: &wow_state::AuthoritativeState) -> bool {
+    state.inventory.equipment_slots_authoritative
+        && state
+            .inventory
+            .equipped_items
+            .values()
+            .all(|id| *id == 0 || state.inventory.item_metadata.contains_key(id))
+}
+
+/// Gear is advisory; use only independently informative stats with a
+/// uniquely preferred tree on at least two worn items and no conflicting
+/// informative item. Generic quality, armor and spell/item level never vote.
+pub fn infer_worn_tree(state: &wow_state::AuthoritativeState, class: u8) -> Option<u8> {
+    if !worn_templates_known(state) {
+        return None;
+    }
+    let mut votes = [0u32; 3];
+    for id in state
+        .inventory
+        .equipped_items
+        .values()
+        .filter(|id| **id != 0)
+    {
+        let item = state.inventory.item_metadata.get(id)?;
+        let mut item_votes = [0u32; 3];
+        for &(stat, value) in &item.stats {
+            if value <= 0 {
+                continue;
+            }
+            let weights = [0, 1, 2].map(|tree| inference_stat_weight(class, Some(tree), stat));
+            let highest = weights.into_iter().fold(0.0_f32, f32::max);
+            let mut distinct = weights.iter().enumerate().filter(|(_, w)| **w == highest);
+            let Some((tree, _)) = distinct.next() else {
+                continue;
+            };
+            if distinct.next().is_some()
+                || weights
+                    .iter()
+                    .enumerate()
+                    .any(|(i, w)| i != tree && highest - *w < 0.5)
+            {
+                continue;
+            }
+            item_votes[tree] += 1;
+        }
+        if let Some(tree) = item_votes.iter().position(|&n| n > 0) {
+            if item_votes
+                .iter()
+                .enumerate()
+                .any(|(i, n)| i != tree && *n > 0)
+            {
+                return None;
+            }
+            votes[tree] += 1;
+        }
+    }
+    let tree = votes.iter().position(|&n| n >= 2)?;
+    votes
+        .iter()
+        .enumerate()
+        .all(|(i, n)| i == tree || *n == 0)
+        .then_some(tree as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +981,105 @@ mod tests {
         AuthoritativeState, Snapshot,
         entities::{EntityKind, EntityState},
     };
+
+    #[test]
+    fn worn_tree_uses_independent_discriminative_items_and_never_equipment_quality() {
+        let mut state = AuthoritativeState::default();
+        state.inventory.equipment_slots_authoritative = true;
+        state.inventory.equipped_items.insert(0, 1);
+        state.inventory.equipped_items.insert(1, 2);
+        state
+            .inventory
+            .item_metadata
+            .insert(1, item(1, 20, (4, 10)));
+        assert_eq!(infer_worn_tree(&state, 2), None);
+        state
+            .inventory
+            .item_metadata
+            .insert(2, item(5, 20, (4, 10)));
+        assert_eq!(infer_worn_tree(&state, 2), Some(2));
+        assert_eq!(infer_worn_tree(&state, 8), None);
+        state
+            .inventory
+            .item_metadata
+            .insert(2, item(5, 20, (5, 10)));
+        assert_eq!(infer_worn_tree(&state, 2), None);
+        let mut snapshot = Snapshot::from_state(&state);
+        snapshot.intended_specialization_tree = Some(2);
+        assert_eq!(snapshot.gear_tree(), Some(2));
+        snapshot.state.capabilities.specialization_tree = Some(0);
+        assert_eq!(snapshot.gear_tree(), Some(0));
+    }
+
+    #[test]
+    fn intended_tree_changes_upgrade_scoring_but_actual_tree_wins() {
+        let mut state = hand_state();
+        state.capabilities.class_id = Some(2);
+        state.capabilities.specialization_tree = None;
+        state
+            .inventory
+            .item_metadata
+            .insert(801, item(1, 20, (4, 10)));
+        state
+            .inventory
+            .item_metadata
+            .insert(802, item(1, 20, (5, 10)));
+        let mut snapshot = Snapshot::from_state(&state);
+        snapshot.intended_specialization_tree = Some(0);
+        let score = |snapshot: &Snapshot, id| equipment_score_comparison(snapshot, id).unwrap().1;
+        assert!(score(&snapshot, 802) > score(&snapshot, 801));
+        snapshot.intended_specialization_tree = Some(2);
+        assert!(score(&snapshot, 801) > score(&snapshot, 802));
+        snapshot.state.capabilities.specialization_tree = Some(0);
+        assert!(score(&snapshot, 802) > score(&snapshot, 801));
+    }
+
+    #[test]
+    fn mage_school_bonuses_drive_owned_vendor_and_reward_using_same_profile() {
+        let mut state = hand_state();
+        state.capabilities.class_id = Some(8);
+        state.capabilities.specialization_tree = Some(1); // Fire
+        let school_item = |spell| ItemTemplateMetadata {
+            item_class: 4,
+            subclass: 1,
+            inventory_type: 1,
+            item_level: 20,
+            required_level: 1,
+            quality: 2,
+            sell_price: 1,
+            stats: vec![(45, 4)],
+            equip_spell_ids: vec![spell],
+            ..Default::default()
+        };
+        // Same raw spell power and rarity, real DBC effects +10 each.
+        for (id, spell) in [(800, 4870), (801, 7689), (802, 13596)] {
+            state.inventory.item_metadata.insert(id, school_item(spell));
+        }
+        state.inventory.equipped_items.insert(0, 800);
+        let fire = Snapshot::from_state(&state);
+        assert_eq!(usable_equipment_upgrade(&fire, 801), Some(true));
+        assert!(crate::maintenance::vendor_gear_upgrade_destination(&fire, 801).is_some());
+        assert_eq!(
+            crate::questing::rewards::best_reward_index(&fire, &[802, 801], &[1, 1]),
+            Some(1)
+        );
+        let mut frost = fire.clone();
+        frost.state.capabilities.specialization_tree = Some(2);
+        assert_eq!(usable_equipment_upgrade(&frost, 801), Some(false));
+        assert!(crate::maintenance::vendor_gear_upgrade_destination(&frost, 801).is_none());
+        let mut arcane = fire.clone();
+        arcane.state.capabilities.specialization_tree = Some(0);
+        assert_eq!(
+            crate::questing::rewards::best_reward_index(&arcane, &[801, 802], &[1, 1]),
+            Some(1)
+        );
+        let mut only_raw = school_item(7689);
+        only_raw.equip_spell_ids.clear();
+        let baseline = item_score_with_spec(&only_raw, 8, Some(1));
+        only_raw.equip_spell_ids = vec![7689, 7689, 999_999];
+        // The actual on-equip damage bonus is separate from existing raw SP.
+        assert!((item_score_with_spec(&only_raw, 8, Some(1)) - baseline - 9.2).abs() < 0.001);
+    }
 
     fn item(inventory_type: u32, item_level: u32, stat: (i32, i32)) -> ItemTemplateMetadata {
         ItemTemplateMetadata {
@@ -919,6 +1100,7 @@ mod tests {
             delay_ms: 0,
             ammo_type: 0,
             use_spell_id: 0,
+            equip_spell_ids: Vec::new(),
         }
     }
 
