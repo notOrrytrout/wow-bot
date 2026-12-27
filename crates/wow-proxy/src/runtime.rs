@@ -1378,6 +1378,13 @@ fn movement_visual_is_current(stamp: MovementStamp, current: MovementStamp) -> b
                 && stamp.route_epoch == current.route_epoch))
 }
 
+// The bridge publishes and consumes visuals on the same task. Packet sequence
+// numbers also cover player input and server corrections. Only replacement
+// of an unread visual loses a frame. An unread invalidation contains None.
+fn mirror_pending(receiver: &watch::Receiver<Option<MovementMirror>>) -> bool {
+    receiver.has_changed().unwrap_or(false) && receiver.borrow().is_some()
+}
+
 fn invalidate_movement_mirror(epoch: &mut u64, updates: &watch::Sender<Option<MovementMirror>>) {
     *epoch = epoch.wrapping_add(1).max(1);
     updates.send_replace(None);
@@ -3588,6 +3595,9 @@ async fn configured_world(
                                                     movement_mirror_epoch,
                                                     stamped_world_generation,
                                                 );
+                                                if mirror_pending(&movement_mirror_rx) {
+                                                    tracing::warn!(account=%account_name, skipped=1_u64, sequence, "replaced unread movement visual");
+                                                }
                                                 movement_mirror_tx.send_replace(Some(MovementMirror {
                                                     stamp,
                                                     frame: visual,
@@ -3620,9 +3630,6 @@ async fn configured_world(
                                 last_mirrored_sequence = last_mirrored_sequence.max(update.stamp.sequence);
                                 tracing::debug!(account=%account_name, source=?update.stamp.source, sequence=update.stamp.sequence, session=update.stamp.session_id, current_session=movement_session_id, update_generation=update.stamp.ownership_generation, current_generation=?current_owner.generation, update_epoch=update.stamp.movement_epoch, current_epoch=?current_owner.movement_epoch, world_generation=update.stamp.world_generation, reason="stale or mismatched movement visual", "dropped movement mirror");
                                 continue;
-                            }
-                            if update.stamp.sequence > last_mirrored_sequence.saturating_add(1) {
-                                tracing::warn!(account=%account_name, skipped=update.stamp.sequence - last_mirrored_sequence - 1, sequence=update.stamp.sequence, "movement mirror fell behind; sending the latest bot position");
                             }
                             shared.action_logs.packet(
                                 &account_name,
@@ -8665,8 +8672,7 @@ mod runtime_chat_tests {
         assert!(!accepts(3, 7, 4));
     }
 
-    #[test]
-    fn takeover_invalidation_removes_queued_movement_visual() {
+    fn test_mirror() -> MovementMirror {
         let stamp = MovementStamp {
             source: MovementVisualSource::Bot,
             session_id: 3,
@@ -8676,13 +8682,34 @@ mod runtime_chat_tests {
             route_epoch: 8,
             world_generation: 7,
         };
-        let mirror = MovementMirror {
+        MovementMirror {
             stamp,
             frame: crate::framing::ServerFrame {
                 opcode: 1,
                 body: Vec::new(),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn mirror_only_counts_unread_visuals_across_packet_sequence_gaps() {
+        let (updates, mut receiver) = watch::channel(None);
+        let mut visual = test_mirror();
+        updates.send_replace(Some(visual.clone()));
+        assert!(mirror_pending(&receiver));
+        receiver.borrow_and_update();
+        visual.stamp.sequence += 313;
+        assert!(!mirror_pending(&receiver));
+        updates.send_replace(Some(visual));
+        assert!(mirror_pending(&receiver));
+        let mut epoch = 8;
+        invalidate_movement_mirror(&mut epoch, &updates);
+        assert!(!mirror_pending(&receiver));
+    }
+
+    #[test]
+    fn takeover_invalidation_removes_queued_movement_visual() {
+        let mirror = test_mirror();
         let (updates, mut receiver) = watch::channel(Some(mirror.clone()));
         let mut route_epoch = 8;
         invalidate_movement_mirror(&mut route_epoch, &updates);
