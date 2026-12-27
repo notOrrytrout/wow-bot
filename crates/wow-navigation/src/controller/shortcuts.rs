@@ -13,6 +13,29 @@ fn near_return(from: Vec3, to: Vec3, arc: f32, chord: f32) -> bool {
     (0.15..=4.).contains(&chord) && arc >= 6. && arc >= 3. * chord && (from.z - to.z).abs() <= 0.6
 }
 
+// A lateral bypass can spend its entire preview walking away, then
+// return to the same wall. Check through the return and the next approach.
+pub(super) fn bypass_steps(points: &[Vec3], step: f32) -> usize {
+    const NORMAL: usize = 48;
+    const LIMIT: usize = 192;
+    let Some(&start) = points.first() else {
+        return NORMAL;
+    };
+    let mut arc = 0.;
+    let mut steps = NORMAL;
+    for pair in points.windows(2).take(LOOP_SAMPLES) {
+        arc += pair[0].distance(pair[1]);
+        if arc > LOOP_ARC {
+            break;
+        }
+        if near_return(start, pair[1], arc, start.distance(pair[1])) {
+            steps = (((arc + GROUND_PREVIEW_HORIZON_YARDS) / step).ceil() as usize)
+                .clamp(NORMAL, LIMIT);
+        }
+    }
+    steps
+}
+
 // Total horizontal change in heading, including turns at the two joins.
 fn turning(points: &[Vec3]) -> f32 {
     let mut prior: Option<f32> = None;
@@ -268,6 +291,34 @@ mod tests {
             3.
         ));
         assert!(!near_return(circle[0], circle[180], 0.4, 0.34));
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    fn bypass_must_check_the_return_to_the_blocked_start() {
+        let nav = assets();
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6461.026, 527.2609, 385.87164),
+            orientation: -1.456762,
+        };
+        let destination = Vec3::new(-6458.3535, 522.84186, 385.9947);
+        let via = Vec3::new(-6445.623, 536.57544, 385.87164);
+        let plan = nav
+            .plan_ground_route_via(current, via, destination, &|| false)
+            .unwrap();
+        let request = GroundStaticJoinRequest {
+            current,
+            destination,
+            maximum_step: 0.7,
+            acceptable_range: 0.75,
+            use_3d_arrival: false,
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+        };
+        assert!(!nav.checked_bypass_prefix(&plan, request, &|| false, |_, _| true));
     }
 
     #[test]

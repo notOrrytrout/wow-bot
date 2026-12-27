@@ -1422,13 +1422,13 @@ impl MovementController {
         cancelled: &(dyn Fn() -> bool + Sync),
         allowed: impl Fn(WorldPosition, Vec3) -> bool,
     ) -> bool {
-        const STEPS: usize = 48;
+        let steps = shortcuts::bypass_steps(&plan.points, request.maximum_step);
         self.prove_static_join_prefix(
             plan,
             request,
             StaticJoinProofLimits {
-                required: STEPS,
-                preferred: STEPS,
+                required: steps,
+                preferred: steps,
                 cancelled,
                 optional_cutoff: &|_| false,
             },
