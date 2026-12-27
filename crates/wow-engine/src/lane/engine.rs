@@ -13743,6 +13743,44 @@ impl LaneEngine {
                         }
                     }
                     if let Some((candidate_via, plan)) = selected {
+                        let mut plan = plan;
+                        if let Some(context) = ordinary_preview_context
+                            && !local_bypass
+                            && candidate_via.is_none()
+                            && !ingress_active
+                            && matches!(search_detour, SearchDetour::Direct)
+                        {
+                            let started = Instant::now();
+                            let stop = || {
+                                cancelled()
+                                    || started.elapsed() >= Duration::from_millis(150)
+                                    || planning_started_at.elapsed()
+                                        >= ROUTE_PLAN_DEADLINE.saturating_sub(Duration::from_millis(350))
+                            };
+                            if let Some(shorter) = worker_controller.shortcut_ground_route(
+                                &plan,
+                                wow_navigation::GroundStaticJoinRequest {
+                                    context,
+                                    current: route_start,
+                                    destination,
+                                    maximum_step: preview_step,
+                                    acceptable_range,
+                                    use_3d_arrival,
+                                },
+                                &stop,
+                                |from, next| planning_ground_risk.allows_step(from, next),
+                            ) && validate_plan(&shorter, &stop, false).is_ok()
+                                && !stop()
+                            {
+                                tracing::debug!(
+                                    before = ?plan.measurements(route_start),
+                                    after = ?shorter.measurements(route_start),
+                                    "shortened checked ground route"
+                                );
+                                plan = shorter;
+                            }
+                            interruption()?;
+                        }
                         let selection_reason = if local_bypass {
                             "checked_local_bypass".into()
                         } else if candidate_via.is_none() {

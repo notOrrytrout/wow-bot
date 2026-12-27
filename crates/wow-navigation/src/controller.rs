@@ -1,3 +1,5 @@
+mod shortcuts;
+
 use crate::{
     NavigationError, PlannedRouteMeasurements, RemainingRouteEstimate, RouteArcPosition,
     RouteCorrectionOutcome, RouteDistance, RouteDistanceBasis, TerrainSampler,
