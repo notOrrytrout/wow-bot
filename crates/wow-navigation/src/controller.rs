@@ -455,6 +455,11 @@ pub struct PlannedRoute {
     destination: Vec3,
     points: Vec<Vec3>,
     surfaces: Vec<Option<RouteSurface>>,
+    // An explicitly partial connector is not an arrival at destination.
+    replan_at_end: bool,
+    // Retain the checked execution corners rather than applying the ordinary
+    // near-waypoint shortcut to the connector's collision proof.
+    connector_prefix_len: usize,
 }
 
 fn route_length(points: &[[f32; 3]]) -> f32 {
@@ -538,6 +543,8 @@ fn planned_route(
         destination,
         points,
         surfaces,
+        replan_at_end: false,
+        connector_prefix_len: 0,
     })
 }
 

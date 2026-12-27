@@ -13745,7 +13745,6 @@ impl LaneEngine {
                     if let Some((candidate_via, plan)) = selected {
                         let mut plan = plan;
                         if let Some(context) = ordinary_preview_context
-                            && !local_bypass
                             && candidate_via.is_none()
                             && !ingress_active
                             && matches!(search_detour, SearchDetour::Direct)

@@ -4,6 +4,14 @@ const MAX_ARC: f32 = 24.;
 const MIN_SAVING: f32 = 0.10;
 const MAX_PROBES: usize = 12;
 const MAX_SAMPLES: usize = 96;
+const LOOP_ARC: f32 = 120.;
+const LOOP_SAMPLES: usize = 512;
+
+// A return near an earlier point is a hint, never authority to skip a turn.
+// A loop may close just short of its start or turn back along the same path.
+fn near_return(from: Vec3, to: Vec3, arc: f32, chord: f32) -> bool {
+    (0.15..=4.).contains(&chord) && arc >= 6. && arc >= 3. * chord && (from.z - to.z).abs() <= 0.6
+}
 
 // Total horizontal change in heading, including turns at the two joins.
 fn turning(points: &[Vec3]) -> f32 {
@@ -42,29 +50,42 @@ fn candidates(points: &[Vec3], cancelled: &dyn Fn() -> bool) -> Vec<(usize, usiz
         }
         let mut arc = 0.;
         let mut best = None;
-        for j in i + 1..points.len().min(i + 1 + MAX_SAMPLES) {
+        let mut loop_end = None;
+        for j in i + 1..points.len().min(i + 1 + LOOP_SAMPLES) {
             arc += points[j - 1].distance(points[j]);
-            if arc > MAX_ARC {
+            if arc > LOOP_ARC {
                 break;
             }
             let chord = from.distance(points[j]);
             let saving = arc - chord;
-            if chord >= 1. && saving >= MIN_SAVING && best.is_none_or(|(s, _)| saving > s) {
+
+            if near_return(from, points[j], arc, chord)
+                && loop_end.is_none_or(|(s, _)| arc / chord > s)
+            {
+                loop_end = Some((arc / chord, j));
+            }
+            if j - i <= MAX_SAMPLES
+                && arc <= MAX_ARC
+                && chord >= 1.
+                && saving >= MIN_SAVING
+                && best.is_none_or(|(s, _)| saving > s)
+            {
                 best = Some((saving, j));
             }
         }
-        if let Some((saving, j)) = best {
-            bends.push((saving, i, j));
+        if let Some((saving, j)) = loop_end.or(best) {
+            bends.push((loop_end.is_some(), saving, i, j));
         }
     }
-    bends.sort_by(|a, b| b.0.total_cmp(&a.0));
-    bends.into_iter().map(|(_, i, j)| (i, j)).collect()
+    // Give near-returns priority over ordinary smoothing within the same budget.
+    bends.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+    bends.into_iter().map(|(_, _, i, j)| (i, j)).collect()
 }
 
 impl MovementController {
     /// Try shorter, connected ground legs on a validated ordinary route.
     /// The caller retains the original route until policy accepts the result.
-    /// Only pass ordinary planner output, never recovery connectors or authored paths.
+    /// A complete recovery route can be shortened only beyond its checked prefix.
     pub fn shortcut_ground_route(
         &self,
         plan: &PlannedRoute,
@@ -73,6 +94,7 @@ impl MovementController {
         allowed: impl Fn(WorldPosition, Vec3) -> bool,
     ) -> Option<PlannedRoute> {
         if cancelled()
+            || plan.replan_at_end
             || plan.map != request.current.map
             || plan.destination != request.destination
             || plan.points.last().is_none_or(|end| {
@@ -86,21 +108,34 @@ impl MovementController {
         }
         let started = Instant::now();
         let mut edits = Vec::new();
-        let mut probes = 0;
-        for (i, j) in candidates(&plan.points, cancelled) {
-            if cancelled() || probes == MAX_PROBES || started.elapsed() >= Duration::from_millis(90)
+        let mut probes: Vec<(Vec3, Vec3)> = Vec::new();
+        let offset = plan.connector_prefix_len;
+        for (i, j) in candidates(plan.points.get(offset..)?, cancelled) {
+            let (i, j) = (i + offset, j + offset);
+            if cancelled()
+                || probes.len() == MAX_PROBES
+                || started.elapsed() >= Duration::from_millis(90)
             {
                 break;
             }
             if edits.iter().any(|(a, b, _)| i <= *b && *a <= j) || !ground(&plan.surfaces[i..=j]) {
                 continue;
             }
-            probes += 1;
+
             let from = WorldPosition {
                 point: plan.points[i],
                 ..request.current
             };
             let to = plan.points[j];
+            // Do not spend every probe on adjacent samples of one blocked bend.
+            if probes
+                .iter()
+                .any(|(a, b)| a.distance(from.point) < 2. && b.distance(to) < 2.)
+            {
+                continue;
+            }
+            probes.push((from.point, to));
+
             let Ok(leg) = self.plan_route_cancellable(from, to, cancelled) else {
                 continue;
             };
@@ -113,6 +148,10 @@ impl MovementController {
                 || length(&leg.points) + MIN_SAVING > length(&plan.points[i..=j])
                 || leg.integrity_issue().is_some()
             {
+                continue;
+            }
+            // Do not replace a loop with another near-return.
+            if near_return(from.point, to, length(&leg.points), from.point.distance(to)) {
                 continue;
             }
             // A successful short preview does not prove the entire replacement.
@@ -166,6 +205,38 @@ fn ground(surfaces: &[Option<RouteSurface>]) -> bool {
 mod tests {
     use super::*;
 
+    fn assets() -> MovementController {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7)
+    }
+
+    fn via(
+        controller: &MovementController,
+        current: WorldPosition,
+        offsets: &[(f32, f32)],
+    ) -> PlannedRoute {
+        let mut pose = current;
+        let mut points = Vec::new();
+        let mut surfaces = Vec::new();
+        for &(x, y) in offsets {
+            let point = Vec3::new(current.point.x + x, current.point.y + y, current.point.z);
+            let leg = controller
+                .plan_route_cancellable(pose, point, &|| false)
+                .unwrap();
+            pose.point = *leg.points.last().unwrap();
+            let skip = usize::from(!points.is_empty());
+            points.extend(leg.points.into_iter().skip(skip));
+            surfaces.extend(leg.surfaces.into_iter().skip(skip));
+        }
+        planned_route(current.map, pose.point, points, surfaces).unwrap()
+    }
+
     #[test]
     fn repeated_small_turns_add_up_but_straight_paths_need_no_probes() {
         let mut path: Vec<_> = (0..17).map(|i| Vec3::new(i as f32, 0., 0.)).collect();
@@ -179,16 +250,30 @@ mod tests {
     }
 
     #[test]
+    fn circles_beyond_the_smoothing_window_and_near_closures() {
+        let circle: Vec<_> = (0..=180)
+            .map(|i| {
+                let (sin, cos) = (i as f32 * 6.24 / 180.).sin_cos();
+                Vec3::new(8. * cos, 8. * sin, 0.)
+            })
+            .collect();
+        assert_eq!(candidates(&circle, &|| false)[0], (0, 180));
+        assert!(!near_return(
+            circle[0],
+            Vec3 {
+                z: 3.,
+                ..circle[180]
+            },
+            50.,
+            3.
+        ));
+        assert!(!near_return(circle[0], circle[180], 0.4, 0.34));
+    }
+
+    #[test]
     #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
     fn checked_shortcuts_remove_zigzags_and_respect_risk() {
-        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
-        let controller = MovementController::new_with_mmaps_and_vmaps(
-            TerrainSampler::new(root.join("maps")).unwrap(),
-            root.join("mmaps"),
-            root.join("vmaps"),
-        )
-        .unwrap()
-        .with_maximum_step(0.7);
+        let controller = assets();
         let current = WorldPosition {
             map: 0,
             point: Vec3::new(-6240., 331., 383.),
@@ -206,20 +291,12 @@ mod tests {
                 character: 1,
             },
         };
-        let mut pose = current;
-        let mut points = Vec::new();
-        let mut surfaces = Vec::new();
-        for (x, y) in [(4., 2.), (8., -2.), (12., 2.), (16., 0.)] {
-            let point = Vec3::new(current.point.x + x, current.point.y + y, current.point.z);
-            let leg = controller
-                .plan_route_cancellable(pose, point, &|| false)
-                .unwrap();
-            pose.point = *leg.points.last().unwrap();
-            let skip = usize::from(!points.is_empty());
-            points.extend(leg.points.into_iter().skip(skip));
-            surfaces.extend(leg.surfaces.into_iter().skip(skip));
-        }
-        let plan = planned_route(current.map, destination, points, surfaces).unwrap();
+        let mut plan = via(
+            &controller,
+            current,
+            &[(4., 2.), (8., -2.), (12., 2.), (16., 0.)],
+        );
+        plan.destination = destination;
         assert!(controller.checked_bypass_prefix(&plan, request, &|| false, |_, _| true));
         let run = |allow| controller.shortcut_ground_route(&plan, request, &|| false, |_, _| allow);
         assert!(run(false).is_none());
@@ -250,5 +327,92 @@ mod tests {
                 .shortcut_ground_route(&plan, request, &|| true, |_, _| true)
                 .is_none()
         );
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    fn long_loop_requires_a_checked_connection() {
+        let nav = assets();
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6240., 331., 383.),
+            orientation: 0.,
+        };
+        let mut plan = via(
+            &nav,
+            current,
+            &[(12., 0.), (12., 5.), (0., 5.), (0., 1.), (-6., 1.)],
+        );
+        plan.connector_prefix_len = 2;
+        let request = GroundStaticJoinRequest {
+            current,
+            destination: plan.destination,
+            maximum_step: 0.7,
+            acceptable_range: 1.,
+            use_3d_arrival: true,
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+        };
+        assert!(plan.integrity_issue().is_none());
+        let shorter = nav
+            .shortcut_ground_route(&plan, request, &|| false, |_, _| true)
+            .expect("checked loop removal");
+        eprintln!(
+            "LOOP {} -> {}",
+            length(&plan.points),
+            length(&shorter.points)
+        );
+        assert_eq!(shorter.points[..2], plan.points[..2]);
+        assert_eq!(shorter.surfaces[..2], plan.surfaces[..2]);
+        assert!(length(&plan.points) - length(&shorter.points) > MAX_ARC);
+        assert!(nav.checked_bypass_prefix(&shorter, request, &|| false, |_, _| true));
+        assert!(
+            nav.shortcut_ground_route(&plan, request, &|| false, |_, _| false)
+                .is_none()
+        );
+        plan.replan_at_end = true;
+        assert!(
+            nav.shortcut_ground_route(&plan, request, &|| false, |_, _| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    fn recorded_ice_cave_preserves_recovery_steps() {
+        let nav = assets();
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6487.7983, 485.7371, 387.69763),
+            orientation: -2.90039,
+        };
+        let destination = Vec3::new(-6508.82, 300.758, 370.446);
+        let request = GroundStaticJoinRequest {
+            current,
+            destination,
+            maximum_step: 0.7,
+            acceptable_range: 18.,
+            use_3d_arrival: true,
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+        };
+        let mut plan = nav
+            .plan_route_cancellable(current, destination, &|| false)
+            .unwrap();
+        plan.connector_prefix_len = 12;
+        let run = |p: &PlannedRoute| nav.shortcut_ground_route(p, request, &|| false, |_, _| true);
+        // Different map routes can have no safe shortcut after the entrance.
+        if let Some(shorter) = run(&plan) {
+            assert_eq!(shorter.points[..12], plan.points[..12]);
+            assert_eq!(shorter.surfaces[..12], plan.surfaces[..12]);
+            assert!(length(&shorter.points) < length(&plan.points));
+            assert!(turning(&shorter.points) <= turning(&plan.points) + 0.001);
+        }
+        plan.connector_prefix_len = plan.points.len();
+        assert!(run(&plan).is_none());
     }
 }
