@@ -27,10 +27,20 @@ The class rows are bounded findings, not completeness claims. Integrations
 and matched regression results belong to their owning helper's milestone
 report. For older broad comparisons, see [legacy behavior](LEGACY_BEHAVIOR_AUDIT.md).
 
-For the current machine-readable stage and evidence index, see the
+For the revision-specific machine-readable stage and evidence index (baseline
+`b26ecb9`), see the
 [development inventory](development-coverage.json) or run
 `wowctl development coverage --json`. The comparison below preserves
 historical context and does not imply a newer verification result.
+
+## Current voluntary combat continuity
+
+The current shared solo quest/field encounter lifecycle retains the selected
+living target across cast completion and global cooldown rather than selecting
+a new voluntary target simply because the cast ended. See
+[voluntary combat continuity](QUEST_AUTONOMY.md#voluntary-combat-continuity)
+for scope, bounded no-progress and authority rules. This is a shared scheduler
+change, not completion of a class rotation or proof of live combat performance.
 
 ## Retained diagnostics
 
@@ -80,7 +90,7 @@ known zero spendable points are different states.
 
 ### Character-development configuration
 
-The proposed opt-in belongs under `runtime_tuning.character_development`:
+The implemented opt-in belongs under `runtime_tuning.character_development`:
 
 ```toml
 [runtime_tuning.character_development]
@@ -88,7 +98,7 @@ auto_talents = false
 # specialization_tree = 0
 ```
 
-The default is off. When supported, `specialization_tree` is a numeric
+The default is off. `specialization_tree` is a numeric
 class-local tree index (0–2), not a spell ID or a talent rank. Leave it
 unset unless a reviewed build exists and that tree is compatible with
 the observed character. Existing authoritative character choices take
@@ -97,6 +107,10 @@ trigger allocation. Neither setting requests a respec or authorizes
 overwriting existing talents. A proposed rank and a dispatched request
 are not confirmation: fresh observed rank in the same character, world
 entry, and talent group is the relevant evidence.
+
+The current specialization preference is distinct from observed talents. See
+[character development settings](CONFIGURATION.md#intended-specialization-and-automatic-first-assignment)
+for first assignment, persisted identity and worn-gear inference.
 
 The matrix and fixtures establish bounded offline behavior only, not
 live realm confirmation, client UI parity, universal specialization

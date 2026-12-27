@@ -5,6 +5,13 @@ older diagnostic baselines. Use [Movement quality](MOVEMENT_QUALITY.md) for
 geometry and route checks and [wowctl](WOWCTL.md#facing-scheduler-and-route-evidence)
 for retained evidence commands.
 
+Manual same-timestamp landing handling is a narrow exception for an exact
+later-written player FallLand receipt within the current bridge and
+ownership scope. The private worker protocol is version 14. The receipt
+is a player prediction, not an authoritative server landing; all ordinary
+movement timestamps and server-correction fences retain their previous
+checks. See [manual control during a route](MOVEMENT_QUALITY.md#manual-control-during-a-route).
+
 ## Current facing and movement provenance
 
 The code keeps the existing shared spatial validator, reducer, and navigation
@@ -59,6 +66,15 @@ bounded quest fallback remains; en-route giver opportunities are cancelled when
 a qualifying heading is missing at the deadline. The shared watchdog uses
 non-confirming `Answered` evidence for successful local operational movement or
 written combat facing, without updating confirmed progress.
+
+An ordinary checked-horizon contact may require a distinct exact residual
+movement. The dispatch and confirmation diagnostics are local operational
+contact evidence, not semantic arrival. A correlated positive receipt and
+new accepted pose must match the current revision/contact; an independent
+correction cannot grant credit for a stale residual. A prepared continuation
+is checked again from actual contact. The same distinction applies to an
+intermediate surface transition: a skipped or unconfirmed waypoint cannot
+establish a protected floor crossing.
 
 ### Reading the current evidence
 

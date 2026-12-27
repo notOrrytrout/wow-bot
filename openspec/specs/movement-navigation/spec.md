@@ -56,6 +56,31 @@ The system SHALL bound repeated route replanning and SHALL return control to str
 - **THEN** the movement operation reports failure or suppression
 - **AND** the runtime does not spin indefinitely
 
+### Requirement: Checked ordinary ground horizons
+For eligible ordinary ground travel, the runtime SHALL admit a bounded positive
+executable strip no longer than ten yards, with exact current support, legal
+grade, verified static clearance, risk and history checks. The original semantic
+destination and operation budget SHALL remain unchanged by a partial endpoint.
+A prepared continuation SHALL be revalidated at the actual contact under
+current authority. A local prediction or intermediate contact SHALL NOT establish
+semantic arrival or a server-confirmed result.
+
+#### Scenario: A current static obstruction requires another departure
+- **WHEN** existing ordinary alternatives and admissible typed recovery do not
+  provide a positive route from the current stationary blocked pose
+- **THEN** a bounded search MAY admit a strictly checked short departure and
+  independently checked useful onward strip, including a turn temporarily away
+  from the goal
+- **AND** only after normal nonreversing departure and admissible separation
+  alternatives fail, a necessary single checked step may reverse the recent
+  incoming direction if two independently checked nonreturning and
+  nonreversing successor strips are prepared, with no failed edge, self-loop,
+  raw-tail permission or history reset
+- **AND** exhausted or completed equivalent attempts are compared using scoped
+  physical evidence; incomplete or cancelled optional searches do not establish
+  a failed attempt
+- **AND** manual ownership, survival and all actual step checks remain authoritative
+
 ### Requirement: Material risk improvement for routine replan
 The system SHALL avoid oscillating between routes for immaterial risk-score differences.
 

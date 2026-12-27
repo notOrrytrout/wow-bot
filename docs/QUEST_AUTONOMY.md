@@ -65,12 +65,76 @@ unchanged observation and command interface. Use the
 - A removed or respawned corpse retires its own bag-pressure sentinel, not
   an independent authoritative zero-slot observation. Delayed-only corpse
   retries yield to other eligible work; open owned loot keeps normal priority.
-  The shared unconfirmed-arrival cooldown is checked before selecting a corpse,
-  opportunistic loot object, quest-giver or optional combat/vendor opportunity.
-  Deferred candidates remain eligible after their original deadline; the final
-  action validator still owns the same check.
+  Living combat arrival failures have their own target-specific deferral.
+  A credited kill or observed death retires that living-only deferral, not
+  a genuine corpse or general interaction deferral. A corpse or loot object,
+  quest-giver and vendor retain their own existing checks. The final action
+  validator still owns the applicable checks. This does not resolve a possible
+  unsolicited loot-close response race before the expected transaction stage;
+  loot credit still requires matching transaction evidence.
   Repeat-death grinding also requires the current character and appropriate
   quest/combat permissions; otherwise eligible quest work may resume.
+
+## Grounded turn-in and loot approaches
+
+A failed direct geometry approach does not delay a distinct validated
+geometry flank. Geometry flank profiles are bounded and exhausted after
+one pass; actual threat-related and direct interaction retry policies remain
+separate. Directional failed approach history recognizes resampled forward
+edges, but permits distinct transverse or reverse departures that pass the
+normal history and safety checks. The stationary checked departure fallback
+can select a short safe turn and useful onward route without changing the
+quest objective.
+
+During an owned static turn-in search, the worker can query missing status
+for an eligible matching observed giver without interrupting the ongoing
+route. A current authoritative reward status permits the existing grounded
+same-quest handoff; the stop and approach must still pass their own ownership,
+risk and range checks. Static hints are not live interaction authority.
+
+Corpse approach and final loot validation use current three-dimensional
+range. A recently fallen mover must have valid landing evidence before loot.
+If the corpse position changes during approach, refresh the current target
+and revalidate arrival instead of using the obsolete contact. A local route
+endpoint, successful movement write or opened loot window is not proof that
+items entered inventory.
+
+## Voluntary combat continuity
+
+After committing to a voluntary solo quest or field encounter, the engine
+retains the exact living target across individual cast completion and global
+cooldown. The target is scoped to the current character, world, mission,
+owner and work. The next legal offensive action can continue that encounter;
+a cast finish is not a kill and need not start another pull. Actual death,
+ineligibility, explicit failure or loss of scope retires the engagement.
+Observed health improvement renews the bounded no-progress check; the existing
+30-second absence-of-progress bound prevents indefinite target retention.
+This is not a new delay between spells. Survival and actual attackers,
+manual control, group rules, legal action readiness and urgent maintenance
+retain priority. Offline regressions exercise cast-cycle continuity, release
+and death credit; live combat verification is pending.
+
+### Own cast occupancy
+
+A current observed own cast or channel occupies ordinary movement until its
+observed end or exact outcome. A sent, current-scope known noninstant cast
+can also occupy movement while awaiting its correlated response, under the
+existing bounded 2.75-second response window. This is not confirmation of
+a cast, an extra global-cooldown wait or a post-cast delay. Exact terminal
+or failed response and expiry release the corresponding evidence; an
+unrelated caster/spell observation cannot end the actual owned cast.
+
+New ordinary route requests, existing ordinary route execution, immediate
+movement/facing and the facing prerequisite all respect this occupancy.
+A valid existing route remains available for revalidation and continuation
+after the cast. Existing authorized recovery purposes (survival approach,
+corpse run, escape and bounded defensive reposition), operator control and
+STOP retain their existing authority and safety checks. The defensive
+reposition path itself already rejects active player or threat casts,
+requires a current qualifying attacker and revalidates risk and range; it
+is not a general exemption for voluntary tactical movement. Manual takeover
+continues to fence the bot. Live cast and trainer behavior require separate
+verification; these are offline-tested changes.
 
 ## Server status before starter hints
 

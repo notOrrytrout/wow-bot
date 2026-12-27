@@ -105,6 +105,28 @@ A discrete offensive spell cast SHALL re-enter deterministic combat selection af
 - **THEN** combat reevaluates after the bounded cast cycle
 - **AND** another legal ranged action may be selected without waiting for a 12-second melee timeout
 
+### Requirement: Own cast occupancy prevents ordinary movement interruption
+A current observed owned cast or channel SHALL prevent ordinary system
+movement and facing until the observed end or matching outcome. A current
+sent known noninstant cast awaiting its exact correlated response SHALL use
+the existing bounded response evidence window before observed CastStarted.
+The system SHALL retain the current valid ordinary route rather than
+discard it or emit an ordinary movement/facing command during occupancy.
+It SHALL NOT add an independent global-cooldown or post-cast wait.
+Authorized recovery, operator control and STOP SHALL retain their existing
+authority and validation. Ordinary voluntary tactical movement SHALL NOT
+bypass the occupancy.
+
+### Requirement: Voluntary encounter continuity
+For eligible solo quest and field work, the system SHALL retain a current
+exact living voluntary target across discrete cast completion and global
+cooldown. The engagement SHALL remain scoped to character, world, mission,
+owner and current work and SHALL retire on actual death, ineligibility,
+explicit failure, scope invalidation or bounded absence of progress.
+Survival, actual attackers, manual control, group policy, urgent maintenance
+and normal action validation SHALL retain priority. A cast completion alone
+SHALL NOT establish death or authorize a new voluntary pull.
+
 ### Requirement: Melee caster fallback requires authoritative ranged-slot absence
 For caster fallback, an unobserved ranged equipment slot SHALL NOT be treated as proof that no wand/ranged fallback exists. Melee fallback requires both authoritative OOM state and authoritative equipment state proving no usable wand/ranged fallback.
 

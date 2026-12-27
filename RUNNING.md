@@ -171,7 +171,7 @@ The default locations are:
 
 ```text
 <repo>/wow-bot-data/logs/wow-bot.log
-<repo>/wow-bot-data/logs/action-<ACCOUNT>-<timestamp>.jsonl
+<repo>/wow-bot-data/logs/action-<ACCOUNT>-<timestamp>-<pid>-<unique>.jsonl
 <repo>/wow-bot-data/logs/navigation/<LANE_ID>.jsonl
 <repo>/wow-bot-data/logs/movement-heartbeats/<LANE_ID>.jsonl
 <repo>/wow-bot-data/logs/transitions/<LANE_ID>.jsonl
@@ -185,6 +185,13 @@ If `WOW_BOT_HOME` is set, the log directory is `$WOW_BOT_HOME/logs/` instead.
 Configured-account chat commands such as `.bot on`, `.bot off`, `.bot status`, `.bot help`, `.log start`, `.log stop`, `.log status`, and `.log mark` are consumed by the proxy and are not forwarded to AzerothCore. Each recognized command is printed to the supervisor console and written to `wow-bot.log`.
 
 `.log start` creates a per-account JSONL packet/action trace in the same log directory. The console prints the exact path. `.log status` prints whether action logging is active and its path. `.log stop` closes the trace and prints its path.
+
+With actual current attended bot ownership, valid client AFK chat requests
+and ordinary sit requests are suppressed in the client-to-server direction.
+Stand, other posture and all genuine server updates are unchanged. Deliberate
+AFK or sit remains available when the player takes manual ownership.
+See [manual control during a route](docs/MOVEMENT_QUALITY.md#manual-control-during-a-route)
+for the scope and current verification limit.
 
 The supervisor also enables six metadata-only JSONL diagnostic streams. Each
 stream has a separate file for each lane ID. Worker processes receive their four
@@ -221,7 +228,7 @@ the first record and then in batches. Other streams flush every record.
 
 ### Worker binary discovery
 
-When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 4. Rebuild the matching `wowctl` as well when movement or observation diagnostics change; older captures do not acquire the new evidence fields.
+When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 14 (the separate envelope protocol version is 1). Rebuild the matching `wowctl` as well when movement or observation diagnostics change; older captures do not acquire the new evidence fields.
 
 ## Project details and generated runtime data
 
@@ -304,9 +311,9 @@ for the current evidence fields and verification limits.
 
 ### Bot memory status
 
-The runtime keeps authoritative and mission state in RAM, plus persistent logs and configuration. The configured dedicated MySQL memory database supports bounded, confirmed death-risk evidence for the current server, account, and authoritative character GUID. The worker can load unexpired evidence after a restart. Other gameplay state, predicted movement, and general learned facts are not stored by this feature. The supervisor and worker verify secure backend readiness before startup when `memory.required` is true; absent or unusable optional storage is explicitly reported as degraded. Existing local risk handling continues without waiting on database I/O. The protected explicit `.bot forget` command reports local and current-character durable clear outcomes separately from its existing legacy bot-ID clear. It does not automatically migrate or clear legacy data at startup. Do not confuse action logs or static world knowledge with durable bot memory.
+The runtime keeps authoritative and mission state in RAM, plus persistent logs and configuration. The separate private specialization preference store under `state/development/` retains an eligible first character assignment across restarts; it stores preference, not observed talent ranks. See [character development settings](docs/CONFIGURATION.md#intended-specialization-and-automatic-first-assignment). The configured dedicated MySQL memory database supports bounded, confirmed death-risk evidence for the current server, account, and authoritative character GUID. The worker can load unexpired evidence after a restart. Other gameplay state, predicted movement, and general learned facts are not stored by this feature. The supervisor and worker verify secure backend readiness before startup when `memory.required` is true; absent or unusable optional storage is explicitly reported as degraded. Existing local risk handling continues without waiting on database I/O. The protected explicit `.bot forget` command reports local and current-character durable clear outcomes separately from its existing legacy bot-ID clear. It does not automatically migrate or clear legacy data at startup. Do not confuse action logs or static world knowledge with durable bot memory.
 
 
 ### Multi-level ground navigation
 
-Routed ground movement treats the Detour/MMAP corridor as the vertical authority. Route points retain optional `RouteSurface` identities (map/tile/polygon), and small execution steps are re-projected onto adjacent authorized route polygons when possible. Raw `maps/` terrain is a height source, not permission for engine-owned ordinary ground movement without MMAP coverage, and does not overwrite a valid routed cave/bridge/interior floor. The resolved configured VMAP directory is passed to the worker; legacy standalone use without an explicit root keeps the sibling-directory fallback. VMAP provides floor-height support only. See [movement validation limits](docs/LOCAL_NAVIGATION_VISION.md). This prevents stacked geometry from being snapped onto an unrelated outdoor terrain layer.
+Routed ground movement treats the Detour/MMAP corridor as the vertical authority. Route points retain optional `RouteSurface` identities (map/tile/polygon), and small execution steps are re-projected onto adjacent authorized route polygons when possible. Raw `maps/` terrain is a height source, not permission for engine-owned ordinary ground movement without MMAP coverage, and does not overwrite a valid routed cave/bridge/interior floor. The resolved configured VMAP directory is passed to the worker; legacy standalone use without an explicit root keeps the sibling-directory fallback. VMAP provides physical floor support and independent static swept-body clearance against loaded M2/WMO geometry. It does not establish dynamic collision clearance. See [movement validation limits](docs/LOCAL_NAVIGATION_VISION.md). This prevents stacked geometry from being snapped onto an unrelated outdoor terrain layer.

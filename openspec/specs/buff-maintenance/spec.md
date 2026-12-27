@@ -218,13 +218,27 @@ Rogue maintenance SHALL apply the highest ranked matching poison from authoritat
 - **THEN** maintenance issues a typed item-on-item command for those exact item GUIDs
 
 ### Requirement: Local class training uses current trainer offers
-Maintenance SHALL learn at most one class spell at a time from an observed class trainer within interaction range. It SHALL use the current authoritative trainer list, skip known spells and offers that are unavailable, above the player's level, or require an unverified skill rank, and preserve at least 1,000 copper. A sent purchase SHALL NOT count as learned until the server updates the known-spell state. Profession trainers SHALL remain under profession policy.
+Maintenance SHALL learn at most one class spell at a time from an observed class trainer within interaction range. It SHALL use the current authoritative trainer list, skip known spells and offers that are unavailable, above the player's level, or require an unverified skill rank, and preserve the applicable class-training money reserve (no minimum for levels 1–9; at least 1,000 copper from level 10). A sent purchase SHALL NOT count as confirmed solely from transport. A paid purchase requires matching learned-spell and authoritative money-debit evidence; a free purchase requires matching learned-spell evidence. An uncertain purchase SHALL NOT be blindly repeated. Profession trainers SHALL remain under profession policy.
 
 #### Scenario: Nearby class trainer offers an affordable spell
 - **WHEN** a trainer NPC is observed within five yards and its current list offers an unknown eligible class spell
 - **THEN** maintenance requests the list if needed
-- **AND** buys one spell only when its cost preserves the maintenance reserve
-- **AND** waits for authoritative spellbook state before selecting that spell again
+- **AND** buys one spell only when its cost preserves the applicable class-training reserve
+- **AND** waits for matching authoritative receipt evidence before selecting another eligible spell at the same current trainer
+- **AND** a definite non-write does not prevent consideration of a distinct current eligible offer
+
+#### Scenario: Fresh nearby class offer during quest work
+- **WHEN** a current authoritative type-0 offer identifies an eligible affordable spell at the exact nearby class trainer
+- **THEN** the engine considers one immediate purchase before unrelated voluntary departure, without waiting for the ordinary maintenance poll
+- **AND** pending quest confirmation, safety, urgent maintenance, manual/group control and existing receipt validation retain priority
+- **AND** an unavailable or ineligible offer does not block unrelated eligible work
+
+#### Scenario: Nearby class trainer has no current list
+- **WHEN** the stationary lane can safely perform maintenance before a new voluntary departure and the existing nearby class policy requests a list
+- **THEN** it requests that list once under the existing query gate without adding a response wait
+- **AND** a later current eligible offer may cancel only replaceable undispatched stationary voluntary planning, retaining the logical work and issuing no STOP
+- **AND** a static turn-in search qualifies only for a completed authoritative journal quest, known destination map and QueryQuestGivers continuation, with no observed reward giver, current reward dialog, priority quest/handoff, danger or short recovery
+- **AND** it does not preempt actual movement, live reward-giver approaches, pending quest accept/reward transactions, protected loot work, specialized travel, urgent safety or manual/group control
 
 #### Scenario: Trainer offer is stale or unaffordable
 - **WHEN** the trainer, offer, level, skill rank, known-spell state, or money no longer matches the observation

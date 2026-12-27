@@ -11,7 +11,7 @@ The project targets the Wrath of the Lich King protocol through Tentacli. It use
 | Task | Guide |
 | --- | --- |
 | Set up a private test | [Running](RUNNING.md) and [configuration](docs/CONFIGURATION.md) |
-| Check login, turning, stops and ground height | [Movement quality](docs/MOVEMENT_QUALITY.md) |
+| Check login, turning, stops and ground height | [Movement quality](docs/MOVEMENT_QUALITY.md) and [local navigation vision](docs/LOCAL_NAVIGATION_VISION.md) |
 | Understand facing, local movement and server evidence | [Facing and movement diagnostics](docs/FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance) |
 | Diagnose an empty main hand or skipped gear | [Equipment reports](docs/WOWCTL.md#equipment-and-unarmed-warrior-recovery) and [selection rules](docs/PROJECT_DETAILS.md#equipment-decisions) |
 | Understand travel with an empty quest journal | [Quest hub search](docs/QUEST_AUTONOMY.md#empty-journal-hub-search) |
@@ -44,12 +44,12 @@ See [verification status](docs/FACING_AND_MOVEMENT_DIAGNOSTICS.md#verification-s
 - A WoW account and character on the configured server.
 - For headless play on a Warden-enabled AzerothCore server, a local WoW 3.3.5a `Wow.exe` image for supported memory checks.
 
-Cargo fetches the Tentacli Git revision specified in `Cargo.toml` and the other build dependencies.
+Cargo uses the vendored Tentacli baseline (16.0.0, upstream revision `8dc29b48`) with the repository's [local parser patches](vendor/tentacli/LOCAL-PATCHES.md), and fetches the other build dependencies as needed.
 
 ## Quick start
 
-Keep `config.toml` and `bots.toml` beside the `wow-bot/` directory. The supervisor reads the TOML files directly; it does not require users to edit JSON.
-See [runtime behavior settings](docs/CONFIGURATION.md) for group loot vote defaults and opt-in choices.
+Keep `config.toml` and `bots.toml` beside the `wow-bot/` directory. The supervisor reads the TOML files directly; it does not require users to edit JSON. An explicit `--config` can also select a JSON configuration. Without it, an existing adjacent `config.toml` is preferred; otherwise the writable runtime root's `config.json` is used.
+See [runtime behavior settings](docs/CONFIGURATION.md) for character development, talent-spending opt-in and group loot choices.
 
 Start with [config.example.toml](config.example.toml) and [bots.example.toml](bots.example.toml). Follow the [first run instructions](RUNNING.md#first-run) to set paths and account details. For macOS or Linux, run these commands from the repository root after setup.
 
@@ -100,6 +100,7 @@ wow-bot-data/
   generated/
   cache/
   state/
+    development/  # private character specialization preferences
 tmp/
   bin-<uid>/
   logs/
@@ -140,7 +141,7 @@ Use the full local and live verification checklist in [Testing](docs/TESTING.md)
 
 ### Optional service travel
 
-The runtime `runtime.runtime_tuning.maintenance` settings `auto_bind_inn_enabled`,
+The TOML `[runtime_tuning.maintenance]` settings `auto_bind_inn_enabled`,
 `auto_hearthstone_enabled`, and `auto_mailbox_travel_enabled` default to `false`.
 Inn binding requires a current, safe observed innkeeper and a server-confirmed
 distant homebind. Hearthstone use requires an authoritative owned item, matching use spell,

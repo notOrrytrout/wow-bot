@@ -99,7 +99,10 @@ wowctl development regressions --json
 These four commands read [the checked-in inventory](development-coverage.json)
 compiled into the binary. They do not read a runtime home, contact a worker,
 or rerun tests. `source_revision` identifies the audited baseline, not the
-current checkout or a live build.
+current checkout or a live build. The checked-in inventory records revision
+`b26ecb9`; later code and scoped test changes are not automatically reflected
+in its stages. See the current guides and revision-specific verification records
+for newer changes. Do not treat the inventory as a complete current feature list.
 
 - `coverage` lists feature rows and counts by highest documented stage.
 - `missing` separates implementation/audit gaps from implemented items
@@ -809,6 +812,18 @@ snapshot blockers and `quest available` shows observed offers.
 has no verified chain/prerequisite graph; quest IDs and common givers do
 not establish relationships.
 
+### Character specialization evidence
+
+The read-only `wowctl talents status` and `wowctl talents explain` views expose
+the retained progression object. Its `specialization_tree` is the observed
+active talent tree; `intended_specialization_tree` is a compatible planning
+preference, not an observed rank. The lane snapshot also publishes
+`gear_intended_specialization_tree` separately for eligible gear ranking.
+Inspect current observation provenance and active group, the build and next
+point, and the later confirmed rank and free-point balance. A preference,
+preview or sent point request is not proof that the server spent the point.
+See [configuration](CONFIGURATION.md#intended-specialization-and-automatic-first-assignment).
+
 ### Equipment and unarmed warrior recovery
 
 Use the numeric lane from your roster. These commands read retained evidence on Windows, Linux and macOS.
@@ -825,6 +840,13 @@ wowctl equipment history 1 --offline --json
 ```
 
 The snapshot lists owned equipment candidates and IDs with missing metadata. A null reason means the character checks passed. The slot comparison, score, retry and safety checks still apply. The rejected view includes pending evidence. Missing snapshots or older runs can lack the new fields.
+
+The policy uses observed talent tree, then compatible intended tree for
+actual eligible-slot comparisons. The existing equipment report can still
+show generic class scoring before a talent tree is observed; it is not a
+complete preview of intended-tree ranking. Item scores are local ranking
+heuristics, not observed stats, damage or optimal cap-aware gear. See
+[profile sources and limitations](PROJECT_DETAILS.md#specialization-specific-gear-weights).
 
 For a two-handed sword, check skill 55. Skill 43 covers one-handed swords. The skill map gives the observed current and maximum rank. A missing rank with incomplete skill data gives `proficiency_unobserved`. A zero rank or absence from a complete skill list gives `proficiency_missing`. Neither authorizes an equip. New skill observations can change the decision.
 

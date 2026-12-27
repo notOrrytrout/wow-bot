@@ -117,6 +117,51 @@ Both revisions have rounded_funnel_points in crates/wow-navigation/src/detour/ro
 
 The stationary turn in route_turn.rs uses the shortest arc. It divides the angle evenly across the required intervals. It does not simulate held keys. It does not treat a requested angle as observed server state. Moving routes retain the existing steering interface. A correlated local written-facing receipt may support ordinary combat revalidation, but is not a server confirmation.
 
+## Checked ground horizons and attached movement
+
+Ordinary ground movement executes checked horizons of at most ten yards;
+shorter positive strips are valid. A future continuation may be prepared
+under the existing single worker budget while the actor still traverses a
+valid strip. At the actual seam a current exact support, static clearance,
+risk and history check is required. Exact terminal and distinct intermediate
+surface-transition contacts use the typed checked-contact policy, including
+bounded receipt-correlated residual movement when applicable. Legacy route
+and semantic arrival ranges are unchanged. A candidate that returns to its
+own earlier same-floor contact can be rejected before any actual movement.
+
+For a stationary zero-positive static obstruction, normal alternatives and
+admissible typed separation retain priority. A bounded search may admit a
+strict short departure and independently checked nonreturning onward segment,
+even if its first motion is away from the goal. After those nonreversing
+options are exhausted, the exact current zero-positive static witness may
+permit one necessary reversing step only with two independently strict
+nonreturning, nonreversing prepared successor strips. No earlier visited
+region, failed edge or self-loop is authorized; current assets, risk,
+history, ownership and receipt-backed actual seams remain checked. No
+unchecked raw tail is used. Only complete scoped attempt evidence suppresses
+equivalent recovery. See [local navigation vision](LOCAL_NAVIGATION_VISION.md).
+
+The proxy writes START_FORWARD when forward motion begins, HEARTBEAT while
+forward motion remains active, and STOP when required. Successfully written
+movement updates the fenced operational flags, not server authority. For the
+attached client, the separate visual projection sends bounded synthetic
+movement splines and leaves input windows for manual takeover. This can
+produce visual pauses even with continuous upstream heartbeats. The client
+animation and input latency require attended verification; upstream cadence
+alone does not prove smooth rendering. Explicit player movement invalidates
+queued bot visuals.
+
+### Cast occupancy and route execution
+
+Current own cast/channel evidence and scoped known noninstant pending
+response evidence now prevent ordinary movement and facing commands. Existing
+ordinary checked routes are held for revalidation, not automatically stopped
+or discarded. Casting does not create a separate movement retry delay.
+Authorized recovery purposes, operator control and STOP remain separate.
+See [own cast occupancy](QUEST_AUTONOMY.md#own-cast-occupancy) for the exact
+scope and limitations. This does not change the client visual projection or
+fix the independently observed cave approach failure.
+
 ## Exhausted routes and operational arrival
 
 An accepted route can run out of steps at a projected or cached route endpoint
@@ -195,3 +240,38 @@ keeps the idle grace alive even if a wall or obstruction prevents any
 displacement. A neutral heartbeat cannot extend the grace by itself, and
 passive feedback never takes movement away from an active bot. The two-second
 idle interval starts from the last recognized manual activity.
+
+The proxy filters only exact valid client-to-server AFK chat (subtype 23)
+and ordinary sit (stand-state value 1) requests under the current attended
+bot owner, selected player/world and writer fence. These packets do not
+signal manual takeover while bot-owned. Temporary or explicit manual control
+passes them through; take manual control first for deliberate AFK or sit.
+Stand and other posture requests, bot-issued typed posture/rest and genuine
+server-to-client state updates retain their existing handling. The protocol
+does not distinguish automatic idle sit from an explicit sit packet under
+the same bot ownership. A previous attached capture showed stand feedback,
+not an automatic sit request; live auto-sit behavior remains unverified.
+
+An airborne manual hold also requires valid landing evidence. The proxy
+now recognizes an explicit later successfully written FallLand packet with
+the same client timestamp only when the prior falling write and landing
+have the same current writer, character, map, world, owner and epoch, with
+strictly ordered packet sequences. A same-tick server correction defeats
+that local evidence. The worker accepts the typed receipt only against the
+matching current falling player-prediction pose and lane hold, not an
+independent server correction, unrelated or duplicate movement. It does not
+alter the client timestamp, grant authority to general equal-time samples,
+or clear a bot route's separate server landing gate. After a valid landing,
+the normal two-second idle policy applies; later recognized manual activity
+extends that interval. This uses private worker protocol 14. The regression
+tests model the captured timestamp ordering; live return timing is still
+to be verified.
+
+The attended visual projection is unchanged by the manual return fix.
+A captured session recorded 155 ms synthetic one-point movement splines
+with a median 200 ms interval (45 ms stationary gap), and faster short
+turn splines. The upstream forward heartbeat interval was about 100 ms.
+These are local packet/projection observations, not proof of the rendered
+animation or its cause. Smooth client gait and held-key takeover need a
+separate attended verification; do not treat the landing fix as a visual
+scooting correction.

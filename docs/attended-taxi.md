@@ -1,6 +1,6 @@
 # Direct taxis (opt-in)
 
-Set `runtime.runtime_tuning.maintenance.auto_taxi_enabled` to `true` to permit reviewed same-map flights on either an attached WotLK client or the headless controller. The default is `false`.
+Set `auto_taxi_enabled = true` under TOML `[runtime_tuning.maintenance]` (JSON: `runtime.runtime_tuning.maintenance.auto_taxi_enabled`) to permit reviewed same-map flights on either an attached WotLK client or the headless controller. The default is `false`.
 
 When an existing long quest travel goal has a currently observed nearby flightmaster, the worker may request the normal server taxi menu. The source and destination must both be in that freshly confirmed menu. The path must be a direct same-map route in the reviewed local DBC-derived catalog and save at least 250 yards on a trip of at least 600 yards, leave the ordinary maintenance copper reserve intact, and not compete with a repair-funding obligation. No mount, combat, trade, other cast, controlled mover, or transport authorizes preparation. No flight paths are chained or invented.
 

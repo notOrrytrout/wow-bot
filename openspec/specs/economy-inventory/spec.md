@@ -26,6 +26,29 @@ During maintenance, the system SHALL compare usable backpack equipment with the 
 - **THEN** the system queries the missing metadata
 - **AND** it does not compare or equip that item until the metadata is authoritative
 
+### Requirement: Specialization-specific eligible gear ranking
+
+The system SHALL use one shared eligible-slot comparison with class/tree
+stat-weight profiles for all 30 WotLK trees when the tree is known. Observed
+active talent evidence SHALL take precedence over compatible gear intent.
+Generic class scoring SHALL remain available when neither establishes a tree.
+Ranking SHALL preserve level-aware resource and survival safeguards,
+eligibility, displacement and improvement checks. A supported permanent
+school-damage bonus SHALL require an authoritative item OnEquip spell ID
+and the reviewed fixed-effect catalog. Multiple school masks or unsupported
+stacking SHALL NOT multiply the bonus.
+
+#### Scenario: Equipment has known matching school damage
+- **WHEN** an eligible item has an authoritative OnEquip spell ID with a supported fixed permanent school-damage aura
+- **THEN** the shared comparison uses its relevant tree weight and the strongest supported school bonus once
+- **AND** it adds ordinary raw spell power separately
+- **AND** it does not infer bonuses from unknown, proc, conditional or on-use effects
+
+#### Scenario: Gear comparison uses a leveling character
+- **WHEN** known current character level is below 80
+- **THEN** the policy uses the reference profile with conservative local leveling floors
+- **AND** the comparison does not treat the reference as an observed combat result or universal stat-cap optimizer
+
 ### Requirement: Equipment repair uses observed durability and repair service
 The system SHALL repair equipment only when observed equipped-item durability shows a broken item or a lowest durability below 25 percent. Unknown durability SHALL NOT authorize repair. A repair action SHALL target a currently observed, interactable unit whose entry is listed as repair-capable in trusted world knowledge, and SHALL pass through the shared action validator. The system SHALL not leave an active group to perform routine repair and SHALL use a bounded wait and retry after sending a repair request.
 
@@ -71,6 +94,14 @@ The system SHALL not treat an attempted loot action as successful until authorit
 - **THEN** the bot approaches the best current corpse position supported by authoritative state and the kill observation
 - **AND** it does not use the stale spawn position when a nearby killer position is available
 
+### Requirement: Living-target arrival deferral is distinct from corpse loot
+
+A living combat approach failure SHALL NOT defer a corpse solely because the
+same entity GUID was the living target. An explicitly credited kill or observed
+death SHALL retire the living-only arrival deferral. Genuine corpse retry,
+three-dimensional contact, ownership, capacity and authoritative transaction
+receipt checks SHALL remain independently applicable.
+
 ### Requirement: Grounded vendor transactions
 The system SHALL require a current valid vendor/service interaction state before committing a vendor transaction.
 
@@ -114,6 +145,12 @@ The system SHALL use current mailbox state and SHALL not fabricate mail money or
 #### Scenario: Mail contents change
 - **WHEN** mailbox state changes after planning
 - **THEN** any state-changing mail action revalidates the current contents before execution
+
+### Requirement: Loot requires current three-dimensional contact
+The runtime SHALL use the current owned mover and authoritative corpse position
+for three-dimensional range checks. It SHALL require confirmed landing evidence
+when a fall invalidates ground contact. A changed corpse position during travel
+SHALL require revalidation of the same target, not credit for an obsolete arrival.
 
 ### Requirement: Loot is a complete deterministic transaction
 A semantic loot action SHALL execute through one shared deterministic loot runtime. Opening a loot window alone SHALL NOT count as completing the loot action. For a bot-owned loot target, the runtime SHALL consume the authoritative loot response, take eligible loot slots and money through the corresponding Wrath client messages, release the loot target, and wait for authoritative inventory, loot-release, or entity-state evidence before the scheduler may retry or consider the operation complete.

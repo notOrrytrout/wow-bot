@@ -17,7 +17,7 @@ cargo test --locked -p wowctl -p world-knowledge-gen
 
 The legacy Python checks can still be run separately as reference comparisons. They are not required to build or run the Rust CLI. The offline CLI CI matrix exercises the native tools on macOS, Linux, and Windows.
 
-The workspace pins Tentacli 16.0.0 at revision `8dc29b48` in `Cargo.toml`. If Cargo reports an adapter API mismatch after a dependency change, compare the adapter with that pinned revision before changing the runtime interfaces.
+The workspace uses the path dependency `vendor/tentacli`, based on Tentacli 16.0.0 upstream revision `8dc29b48` with [local patches](../vendor/tentacli/LOCAL-PATCHES.md). If Cargo reports an adapter API mismatch, compare the adapter with the vendored source before changing the runtime interfaces.
 
 The current lifecycle and data consistency repair has offline regression
 coverage only; see the [audit repair summary](AUDIT_FIXES.md#current-lifecycle-and-data-consistency-repair)
@@ -256,10 +256,147 @@ For a ground route through a cave, bridge, building, tunnel, ramp, dungeon, or o
 1. Start a quest/travel action whose Detour route crosses a walkable layer whose Z disagrees with raw `maps/` terrain at the same X/Y.
 2. Confirm route execution continues on the MMAP/Detour corridor instead of immediately failing with `FloorDiscontinuity` because of the unrelated terrain layer.
 3. Confirm movement remains on the connected route surface through polygon boundaries; it must not snap to a floor above/below merely because that raw terrain height is numerically available.
-4. Confirm ordinary unrouted ground movement still samples AzerothCore `maps/` terrain and still fails closed on an unsafe vertical discontinuity.
+4. Confirm standalone unrouted terrain sampling retains its own height behavior. Engine-owned ordinary ground travel requires MMAP coverage and fails closed on unsupported or unsafe discontinuities.
 5. Confirm server-authorized flight still advances in explicit 3-D and is not terrain-clamped.
 
 The cave turn-in regression that motivated this check previously selected a valid long MMAP route but failed its first execution step when raw terrain Z disagreed with the interior corridor. A successful run should show route progress rather than repeated identical turn-in work with immediate `FloorDiscontinuity`.
+
+## Checked ground and vision regressions
+
+Use the current revision's deployed asset test fixtures separately from the
+default workspace suite. Set `WOW_TEST_DATA` to the actual local AzerothCore
+data root. The following are offline, ignored-by-default tests:
+
+```sh
+export WOW_TEST_DATA=/path/to/azerothcore/data
+cargo test --locked -p wow-engine --lib turning_departure_actual_stationary_objectives_use_checked_onward -- --ignored
+cargo test --locked -p wow-engine --lib cave_necessary_retreat_actual_worker_prepares_two_distinct_successors -- --ignored
+cargo test --locked -p wow-engine --lib rolling_horizon_actual_engine_replays_two_indoor_alternates -- --ignored
+cargo test --locked -p wow-engine --lib durnan_from_ -- --ignored --test-threads=1
+cargo test --locked -p wow-engine --lib marryk_from_clean_headless_observed_giver_paced -- --ignored
+cargo test --locked -p wow-engine --lib diagnostic_griknir_cave_hydrated_speed_paced_typed_recovery -- --ignored
+cargo test --locked -p wow-engine --lib stalled_repair_uses_distinct_verified_opening_then_yields_when_consumed
+```
+
+The fixtures drive actual engine/planner code with modeled current receipts
+and local extracted assets. They do not use a realm. Check strict actual
+step evidence, no invalid reversal or repeated obstruction, immutable
+semantic destination, typed recovery and current receipt handling, and the
+appropriate completion envelope. An ignored test is not a pass. Report
+individual fixture failures and the exact tested revision; do not infer
+successful server quests from reaching an offline approach.
+
+The necessary-retreat fixture uses both recorded blocked cave approach
+goals with actual deployed assets and paced modeled receipts. Each case
+checks 31 movement steps, about 16.4 yards of strict progress, one necessary
+reversing step followed by two distinct nonreversing strips, and no
+additional STOP after the mandatory prior stop. First usable recovery took
+approximately 6–9 seconds in the tested fixture; the result is local
+progress, not full cave arrival or a server quest result. A preceding
+proactive-contact diagnostic produced positive geometry evidence but did
+not have sufficient lookahead headroom and was not implemented. It is not
+part of this production change. Separate Coldridge navigation experiments
+are not included in this revision; an interim unassisted quest 2160 reward
+does not establish efficient routing or acceptance of those experiments.
+
+For live acceptance on an approved private realm, verify each requested
+quest's actual server credit or reward outcome separately. When comparing
+client rendering with upstream movement, capture downstream visual splines
+and manual takeover latency as well as START_FORWARD, HEARTBEAT and STOP.
+Do not use successful transport alone as proof of animation, server pose,
+inventory receipt or quest completion.
+
+## Character development regressions
+
+The current assignment policy uses authoritative level 1–9, empty single
+active-group evidence and fully observed worn templates. Verify stability
+across a fresh store and restart, realm/character/class isolation, no random
+assignment at level 10 or above, explicit configuration and actual talent
+precedence, unknown/corrupt storage, ambiguous gear and manual/dual-tab
+safeguards. Offline tests include:
+
+```sh
+cargo test --locked -p wow-infra --lib durable_choice_is_scoped_and_stable_and_roughly_uniform
+cargo test --locked -p wow-engine --lib development_under_ten_persists_and_reconnect_never_rerolls
+cargo test --locked -p wow-policy --lib worn_tree_uses_independent_discriminative_items_and_never_equipment_quality
+cargo test --locked -p wow-engine --lib talent_progression
+```
+
+These checks exercise local data and synthetic observations. Do not infer a
+live talent allocation, spellbook transition or client behavior from their
+results. A separate authorized test must check the actual newer server rank
+and points after opt-in spending.
+
+## Attended idle request filtering
+
+Offline proxy checks verify exact AFK chat and ordinary sit layouts, current
+attended bot ownership and stale writer/epoch/manual-revision rejection:
+
+```sh
+cargo test --locked --offline -p wow-proxy --lib attended_client_idle_filter
+```
+
+During a separately authorized attended session, verify that actual client
+AFK/sit requests are suppressed only while bot-owned, without dropping stand
+or genuine server state updates. Confirm manual AFK/sit still passes through
+after takeover or explicit manual-off, and that typed bot posture/rest is
+unchanged. The prior capture contained client stand feedback but no sit
+request; the offline checks do not establish the client's live behavior.
+
+## Cast occupancy and nearby trainer discovery regressions
+
+Check current own noninstant pending and active cast/channel evidence, exact
+outcomes, unrelated observation rejection, bounded expiry, ordinary movement
+and facing admission, valid route retention, and authorized recovery STOP.
+Verify that fresh verified nearby class-list discovery needs no new response
+wait; a delayed affordable exact class offer may replace only undispatched
+stationary voluntary route planning, preserving quest and receipt priority.
+The late-list fixture includes an authoritative completed quest 282 static
+turn-in search with QueryQuestGivers continuation and no observed reward
+giver; it verifies the immediate eligible buy, no STOP and retained work ID.
+Live giver approaches, active reward dialogue, pending accept, acquisition
+and a dispatched move remain negative controls. Offline focused checks include:
+
+```sh
+cargo test --locked --offline -p wow-engine --lib own_cast_pending_scope_rejection_expiry_and_instant_do_not_hold_movement
+cargo test --locked --offline -p wow-engine --lib own_noninstant_cast_occupies_ordinary_movement_until_exact_outcome
+cargo test --locked --offline -p wow-engine --lib fresh_class_offer
+```
+
+These focused checks do not establish live cast execution or successful
+purchases. The separate cave approach investigation remains diagnostic-only;
+it has not changed production route selection.
+
+## Gear weight regressions
+
+Check all 30 tree profiles, split rating channels, leveling floors, equipment
+eligibility and shared owned/vendor/reward comparison. The school-damage
+tests check actual catalog spell IDs, matching Fire and Frost preferences,
+raw spell power, unknown IDs and conservative non-stacking behavior.
+For offline checks:
+
+```sh
+cargo test --locked --offline -p wow-policy --lib gear
+python3 -m unittest discover -s tools/tests -p test_generate_gear_equip_auras.py
+```
+
+The checked-in aura catalog contains 489 build-12340 spell IDs, generated
+from the exact Spell.dbc and SpellDuration.dbc whose digests are stored in
+the artifact. To reproduce without modifying the checked-in file, use the
+actual local DBC directory and a temporary output path:
+
+```sh
+python3 tools/generate_gear_equip_auras.py /Volumes/SSD/WoWDev/azeroth-server/data/dbc /tmp/gear-equip-auras.json
+cmp crates/wow-policy/data/gear-equip-auras.json /tmp/gear-equip-auras.json
+```
+
+The generator accepts the DBC directory and output path as positional
+arguments. For an intentional catalog refresh, use the repository catalog
+path as the output and review the source digests and record changes; do not
+copy this catalog from an unrelated client build. The extraction and policy
+tests do not prove an actual equipment bonus, upgrade or damage output on a
+live server. Verify the subsequent authoritative equipment observation
+during separately authorized server-connected tests.
 
 ## Unarmed warrior
 

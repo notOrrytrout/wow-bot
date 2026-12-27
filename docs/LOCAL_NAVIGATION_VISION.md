@@ -1,19 +1,26 @@
 # Local navigation vision
 
-The worker uses deterministic local MMAP geometry, not screenshots or an AI
-image model. While an ordinary grounded movement is owned by the worker, it
-samples a 180-degree forward fan in the direction of the current route waypoint:
-twenty rows, eighteen columns, up to forty yards. The original two-yard radial
-and ten-degree angular spacing is retained; 361 bounded observations include
-the origin. The outermost cell centers are 39 yards and ±85 degrees, with
-clearance measured to the nominal 40-yard cell boundary. Each lane requests at
-most one off-lane scan at a time and at most one every 200 ms. The ten-frame history shares the
-navigation layer's freshness rules (one second, three yards, 30 degrees).
-A movement, route, ownership, permission, or map change invalidates old
-observations. A replayed player pose does not refresh the sensor. The origin of each frame
-retains its pose provenance (server, prediction or unknown). A prediction is
-not confirmation of server movement; a later server observation does not
-change the provenance of an earlier sampled origin.
+The worker uses deterministic local MMAP geometry and VMAP static collision,
+not screenshots or an AI image model. An ordinary owned ground survey faces
+the accepted actor heading; specialized route-anchored surveys use the
+matching waypoint direction. The near fan has 19 columns at 10-degree steps
+from -90 to +90 degrees, and 11 rows at 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8,
+10 and 12 yards. The independent far fan has 18 columns from -85 to +85 degrees
+and eight rows at 15, 18, 21, 24, 28, 32, 36 and 40 yards. There are 354 probes
+including the origin; the unused far column remains Unknown. Near static
+queries use a bounded probe budget (90) and a 25 ms static query budget. Far support is
+advisory and does not imply static clearance or legal grade.
+
+Each lane has at most one scan in flight and requests at most one every 200 ms.
+The ten-frame history uses a one-second age, three-yard origin displacement
+and 30-degree heading limit. A matching independent, fresh survey can survive
+an ordinary route revision change; route-anchored observations cannot.
+Authority, map, floor, assets and goal context remain subject to validation.
+A replayed pose does not refresh its timestamp. A correlated settled stop
+can permit a new advisory geometry scan at the unchanged accepted pose;
+it does not establish a new server pose or authorize repair. The frame
+retains the source provenance of its origin; local predictions are not
+server movement confirmation.
 
 A cell reports clear ground, verified missing local ground, unsafe vertical
 difference, unknown geometry, or occlusion. Missing tiles, uncertain stacked
@@ -25,8 +32,9 @@ steps. It checks actual M2/WMO triangles, including tilted placements, with
 the loaded MMAP agent radius, height and grade. It does not establish collision
 for dynamic objects or the position of a moving transport deck. Executed
 routed ground steps require MMAP support, bounded denser indexed probes,
-legal grade and verified static clearance (or continuously separating
-contact). Shortened steps sample contact at the final XY. The exact sample budget supports a maximum 7.5-yard
+legal grade and verified static clearance. Ordinary checked horizons require
+Clear; continuously separating contact is restricted to the existing typed
+short escape policy. Shortened steps sample contact at the final XY. The exact sample budget supports a maximum 7.5-yard
 three-dimensional segment at quarter-yard spacing, including its midpoint.
 Terrain elevation alone is not a clearance test. A rejected ground step due
 to blocked, unavailable, unknown, stale or discontinuous geometry requests
@@ -42,16 +50,16 @@ Large models retain their parsed VMAP groups and derived triangle bounds;
 the local query examines only intersecting groups, not the entire model.
 Non-tiled global VMAP geometry is not supported by this query. A sampled
 support surface alone does not prove physical clearance, and the body shape
-uses the baked MMAP agent, not a server-confirmed character collision shape. The first ten yards retain their local action
-semantics; farther cells provide a preview and can only break ties among
-already supported near openings. Wider coverage does not make clear samples
+uses the baked MMAP agent, not a server-confirmed character collision shape.
+The executable ordinary horizon is at most ten yards, not a required minimum.
+Far cells can help rank a connected direction, never establish a movement leg. Wider coverage does not make clear samples
 permission to move, and distant geometry may still be occluded or unavailable.
 
 ## Route assessment
 
 The sensor can compare an ordinary route and an alternate candidate with the
-same fresh fan. It checks at most five points at one, three, five, seven and
-nine yards along the path prefix, using existing nearby fan cells. This is
+same fresh fan. It checks bounded samples at 0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8 and 10 yards
+along the path prefix, using existing nearby fan cells. This is
 an advisory comparison, not exact segment validation. Samples outside the
 near fan, repeated cells, uncertain geometry and incompatible floors report
 unknown support. A candidate can rank ahead of another only with equally
@@ -59,9 +67,10 @@ long comparable prefixes, at least as much ground support, improved support
 or static evidence, and no increase in blocked or unsafe-elevation samples. Ties retain the original candidate.
 Side openings rank by near-field support first and distant preview only as a
 tie-break. At most four existing side openings can be ranked. The planner
-must still validate the complete candidate route. Normal admission evaluates
-its ordinary route first. Only a fresh fan with adverse near support may
-propose one optional side route; the same candidate checks apply to both.
+must still check route integrity, risk and the exact executable prefix.
+Normal admission evaluates ordinary routes before optional alternatives.
+Connected topology and verified entrance transitions can guide ranking; unknown
+coverage is not proof of disconnection. No advisory opening is a MoveTo command.
 Expired evidence, ties, or an invalid alternate retain the validated ordinary
 route unless the movement itself is cancelled or its shared deadline expires.
 The first ordinary admission can wait for an already-pending fresh scan for
@@ -69,26 +78,69 @@ at most one 200 ms interval, without changing the movement deadline. Recovery,
 group following and retries do not wait for optional evidence. No new scan or
 tile load is necessary for the route-prefix comparison.
 
+## Connected route guidance
+
+The controller may load the optional versioned `entrance-catalog.json` from
+the configured AzerothCore data root when the maps, MMAP and VMAP directories
+match that root. It is generated offline from physical WMO/MMAP transition
+evidence. Record directions separately; only verified directional crossings
+with matching current asset identities qualify for candidate guidance.
+Candidate labels and unknown/disconnected topology do not authorize movement.
+Ordinary viable routes retain precedence; the catalog is a fallback, not a
+replacement for the semantic destination or current clearance proof. This
+does not imply universal map entrance coverage or server-confirmed passage.
+
+For ground corridors the bounded grade preference adds cost to angles over
+12 degrees and can select a connected alternative up to 25% longer if its
+weighted cost is more than 5% lower. The baked grade limits are unchanged.
+Shortcut checks preserve the gentler route when a shortcut would lose that
+preference. This cannot establish movement through unsafe geometry.
+
 ## Route recovery
 
-Vision may suggest one bounded route repair per owned movement after two
-distinct fresh, verified near-center blockages and a real blocked movement
-step or operational progress stall. A progressing route or running planning job
-is never interrupted by the advisory sensor. An exact static collision can
-request repair immediately if the latest fresh frame identifies a connected
-opening with verified static clearance. Unknown clearance does not qualify.
-The existing cooldown and ownership checks still apply. A checked recovery
-route can turn the stopped character toward its first exact validated segment
-before movement resumes. A confirmed side opening is a
-candidate waypoint only: the existing grounded route planner must validate
-both legs to the original destination. When fresh near blockage qualifies for
-repair, the worker invalidates only the matching installed reusable corridor
-before replanning. It does not alter extracted data or permanently blacklist
-the whole map tile. The blockage evidence remains subject to the same
-freshness, route and ownership fences. All normal route installation, risk,
-step, ownership and time-budget checks remain in force. Missing or invalid
-openings fall back to ordinary checked planning rather than direct movement.
-There is a three-second repair cooldown across route replacements.
+A failed exact step or an operational stall can request a checked alternative.
+A progressing route or running planning job is not interrupted just because
+a scan suggests an opening. Generic stalled repair requires two distinct,
+fresh, verified near-center blockages. Exact static obstruction can use a
+single fresh independently verified opening. The ordinary preferred opening
+remains first; after it is consumed, up to four distinct candidates in total
+can be considered using verified alternatives. Specialized recovery retains
+its existing bounded admission and safety rules.
+
+There is no lane-wide three-second vision repair cooldown. For ordinary
+repair with current evidence, the lane records completed attempts by mode,
+actual pose, blocked direction, opening, map, semantic goal/range, current
+asset and support evidence, and authority. A new timestamp or route revision
+alone does not make an old attempt new. A cancelled, stale or incomplete
+optional search does not create a completed failure. Structural recovery
+without adequate survey evidence retains its bounded per-operation gate.
+An exhausted set of openings yields to existing planning or scheduling
+rather than waiting for the same scan. The bounded confirmation wait is only
+for still-eligible fresh evidence. The original operation budget remains.
+
+The worker invalidates only the matching reusable corridor. It does not
+alter extracted assets or blacklist a whole tile. A fresh opening is only a
+candidate waypoint; exact movement still requires support, grade, static
+clearance, risk, history, ownership and current execution evidence. A
+stationary zero-step static blockage can use a separately checked short
+departure and independently checked useful onward segment after the existing
+positive routes and admissible typed recovery fail to supply a path. This
+can begin away from the goal. Both strips preserve the original semantic
+destination and each is checked again for actual execution.
+
+A narrowly scoped necessary retreat is available only after the existing
+ordinary alternatives, eligible typed separation and normal nonreversing
+departure search fail to provide a checked route. From an exact current
+zero-positive static-blockage witness, one strictly checked step may reverse
+the recent incoming direction. It must not return into an earlier visited
+region, repeat a failed edge, or form a self-loop. Two independently checked
+nonreturning, nonreversing successor strips must already be available from
+the exact future contacts, under current MMAP/VMAP assets, floor, grade,
+risk and history evidence. Each strip remains at most ten yards; the
+existing parent 12-second planning deadline and actual operation budget
+remain. Unproved raw tails do not authorize movement. The current owned
+receipt and actual seam must revalidate the next strip before use. This is
+not a general permission to reverse or a reset of movement history.
 
 Route admission checks dense connected-surface grade against the baked MMAP
 agent limit. It can check a bounded number of alternative corridors without
