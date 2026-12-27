@@ -6323,7 +6323,7 @@ impl MovementController {
             || {
                 candidates
                     .iter()
-                    .take(4)
+                    .take(8)
                     .map(|&point| GoalOpeningTopology {
                         point,
                         connection: GoalConnection::Unknown,
@@ -6342,10 +6342,19 @@ impl MovementController {
                 )
             },
         );
-        ranked.sort_by_key(|candidate| match candidate.connection {
-            GoalConnection::Connected => 0,
-            GoalConnection::Unknown => 1,
-            GoalConnection::ProvenDisconnected => 2,
+        ranked.sort_by(|left, right| {
+            let class = |connection| match connection {
+                GoalConnection::Connected => 0_u8,
+                GoalConnection::Unknown => 1,
+                GoalConnection::ProvenDisconnected => 2,
+            };
+            let distance = |point: Vec3| {
+                let d = point.distance(destination);
+                if d.is_finite() { d } else { f32::INFINITY }
+            };
+            class(left.connection)
+                .cmp(&class(right.connection))
+                .then_with(|| distance(left.point).total_cmp(&distance(right.point)))
         });
         tracing::debug!(
             map = current.map,

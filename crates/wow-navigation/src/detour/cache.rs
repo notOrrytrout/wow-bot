@@ -1399,7 +1399,7 @@ impl NavigationData {
     ) -> Vec<GoalOpeningTopology> {
         let started = Instant::now();
         let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(35);
-        let openings = &openings[..openings.len().min(4)];
+        let openings = &openings[..openings.len().min(8)];
         let unknown = |reason| {
             openings
                 .iter()

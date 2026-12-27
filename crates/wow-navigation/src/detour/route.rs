@@ -1180,6 +1180,38 @@ fn shared_portal_midpoint(
     surface_point_in_polygon(tiles, from, midpoint)
 }
 
+fn shared_portal_candidates(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    from: PolygonRef,
+    to: PolygonRef,
+) -> Result<Vec<DetourPoint>> {
+    let edge = graph
+        .get(&from)
+        .and_then(|edges| edges.iter().find(|edge| edge.to == to))
+        .context("navigation corridor portal is missing")?;
+    let [left, right] = edge.portal;
+    let mut points = Vec::with_capacity(5);
+    for t in [0.5_f32, 0.35, 0.65, 0.2, 0.8] {
+        let sample = DetourPoint {
+            x: left.x + (right.x - left.x) * t,
+            y: left.y + (right.y - left.y) * t,
+            z: left.z + (right.z - left.z) * t,
+        };
+        if let Ok(projected) = surface_point_in_polygon(tiles, from, sample) {
+            points.push(projected);
+        }
+    }
+    if points.is_empty() {
+        points.push(surface_point_in_polygon(
+            tiles,
+            from,
+            portal_midpoint(edge.portal),
+        )?);
+    }
+    Ok(points)
+}
+
 /// Divide a corridor that failed whole-corridor string-pulling so clean
 /// spans keep straight Detour funnel segments and only the small slice
 /// containing the bad seam drops to the portal-midpoint fallback.
@@ -1337,21 +1369,46 @@ pub(super) fn corridor_midpoint_surface_route(
             }
         }
 
-        let target = if let Some(next) = corridor.get(index + 1).copied() {
-            shared_portal_midpoint(tiles, graph, polygon, next)?
+        let targets = if let Some(next) = corridor.get(index + 1).copied() {
+            shared_portal_candidates(tiles, graph, polygon, next)?
         } else {
-            surface_point_in_polygon(tiles, polygon, end)?
+            vec![surface_point_in_polygon(tiles, polygon, end)?]
         };
 
-        append_polygon_surface_segment_or_detour(
-            tiles,
-            polygon,
-            current,
-            target,
-            sample_spacing,
-            &mut route,
-            cancelled,
-        )?;
+        let saved_len = route.len();
+        let mut chosen_target = None;
+        let mut last_error = None;
+        for candidate in targets {
+            route.truncate(saved_len);
+            match append_polygon_surface_segment_or_detour(
+                tiles,
+                polygon,
+                current,
+                candidate,
+                sample_spacing,
+                &mut route,
+                cancelled,
+            ) {
+                Ok(()) => {
+                    chosen_target = Some(candidate);
+                    break;
+                }
+                Err(error) => {
+                    let grade_error = error.downcast_ref::<RouteGradeViolation>().is_some();
+                    last_error = Some(error);
+                    if !grade_error {
+                        break;
+                    }
+                }
+            }
+        }
+        let target = match chosen_target {
+            Some(target) => target,
+            None => {
+                return Err(last_error
+                    .unwrap_or_else(|| anyhow::anyhow!("navigation corridor portal has no valid path")));
+            }
+        };
         sample_polygons.resize(route.len(), index);
         current = target;
         push_distinct_point(&mut steering_corners, target);
