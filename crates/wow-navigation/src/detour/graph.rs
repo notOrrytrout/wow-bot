@@ -656,6 +656,25 @@ pub(super) fn oriented_portal(
     })
 }
 
+#[test]
+fn funnel_tightens_toward_the_inside_of_oriented_portals() {
+    let point = |x, z| DetourPoint { x, y: 0., z };
+    let start = point(0., 0.);
+    let end = point(4., 0.);
+    let mut portals = [
+        [start; 2],
+        [point(1., 2.), point(1., -1.)],
+        [point(2., 1.), point(2., -2.)],
+        [point(3., 2.), point(3., -1.)],
+        [end; 2],
+    ];
+    assert_eq!(string_pull(&portals), [start, end]);
+    portals[2] = [point(2., 2.), point(2., 1.)];
+    assert_eq!(string_pull(&portals), [start, point(2., 1.), end]);
+}
+
+// oriented_portal places the positive XZ cross product on the left.
+// The right edge tightens counterclockwise and the left edge clockwise.
 pub(super) fn string_pull(portals: &[[DetourPoint; 2]]) -> Vec<DetourPoint> {
     if portals.is_empty() {
         return Vec::new();
@@ -670,8 +689,8 @@ pub(super) fn string_pull(portals: &[[DetourPoint; 2]]) -> Vec<DetourPoint> {
     while index < portals.len() {
         let new_left = portals[index][0];
         let new_right = portals[index][1];
-        if triangle_area_xz(apex, right, new_right) <= 0.0 {
-            if near_point(apex, right) || triangle_area_xz(apex, left, new_right) > 0.0 {
+        if triangle_area_xz(apex, right, new_right) >= 0.0 {
+            if near_point(apex, right) || triangle_area_xz(apex, left, new_right) < 0.0 {
                 right = new_right;
                 right_index = index;
             } else {
@@ -685,8 +704,8 @@ pub(super) fn string_pull(portals: &[[DetourPoint; 2]]) -> Vec<DetourPoint> {
                 continue;
             }
         }
-        if triangle_area_xz(apex, left, new_left) >= 0.0 {
-            if near_point(apex, left) || triangle_area_xz(apex, right, new_left) < 0.0 {
+        if triangle_area_xz(apex, left, new_left) <= 0.0 {
+            if near_point(apex, left) || triangle_area_xz(apex, right, new_left) > 0.0 {
                 left = new_left;
                 left_index = index;
             } else {
