@@ -400,6 +400,17 @@ impl BotLootLease {
                 !self.manual_ambiguous
                     && (!self.opened || (self.release_sent && !self.release_ambiguous))
             }
+            0x0161
+                if self.manual_ambiguous
+                    && self.authority_retired
+                    && body.len() == 9
+                    && body[8] == 1
+                    && body.get(..8) != Some(self.target.0.to_le_bytes().as_slice()) =>
+            {
+                // A confirmed release for a different GUID proves the server
+                // moved past and closed the player's loot window.
+                true
+            }
             _ => false,
         }
     }
@@ -3237,8 +3248,12 @@ async fn configured_world(
                     }
                 }
                 log_loot_wire_packet(&account_name, "client_to_server", frame.opcode, &frame.body);
-                if manual_loot_mutation(&frame) {
-                    abandon_bot_loot(&account, &mut bot_loot).await;
+                if manual_loot_mutation(&frame)
+                    || (bot_loot_visual_kneel && player_movement_stamp.is_some())
+                {
+                    if manual_loot_mutation(&frame) {
+                        abandon_bot_loot(&account, &mut bot_loot).await;
+                    }
                     if let Err(error) = sync_bot_loot_visual_kneel(
                         false,
                         &mut bot_loot_visual_kneel,
@@ -3474,8 +3489,10 @@ async fn configured_world(
                                 if let Some(lease) = loot_candidate {
                                     install_written_bot_loot(&account,&mut bot_loot,lease,writer_session);
                                 }
-                                if interrupts_loot && dispatch.bot_stamp().is_some()
-                                    && bot_loot.as_ref().is_some_and(|lease| lease.interrupted)
+                                if interrupts_loot
+                                    && (bot_loot_visual_kneel
+                                        || (dispatch.bot_stamp().is_some()
+                                            && bot_loot.as_ref().is_some_and(|lease| lease.interrupted)))
                                     && let Err(error) = sync_bot_loot_visual_kneel(false, &mut bot_loot_visual_kneel, &mut dw, &mut down_enc).await
                                 {
                                     break Err(error);
@@ -3670,6 +3687,16 @@ async fn configured_world(
                     if hold_for_server {
                         transfer = AttendedTransfer::FarPending;
                         abandon_bot_loot(&account, &mut bot_loot).await;
+                        if let Err(error) = sync_bot_loot_visual_kneel(
+                            false,
+                            &mut bot_loot_visual_kneel,
+                            &mut dw,
+                            &mut down_enc,
+                        )
+                        .await
+                        {
+                            break Err(error);
+                        }
                         last_bot_cast = None;
                     }
                     if !fence_world_movement(
@@ -3733,6 +3760,16 @@ async fn configured_world(
                         transfer = AttendedTransfer::Near;
                         last_bot_visual = None;
                         abandon_bot_loot(&account, &mut bot_loot).await;
+                        if let Err(error) = sync_bot_loot_visual_kneel(
+                            false,
+                            &mut bot_loot_visual_kneel,
+                            &mut dw,
+                            &mut down_enc,
+                        )
+                        .await
+                        {
+                            break Err(error);
+                        }
                         last_bot_cast = None;
                     }
                     if let Some(request) = parsed {
@@ -5944,6 +5981,12 @@ mod bot_loot_target_tests {
         assert!(observations.try_recv().is_err());
         // A genuinely new writer begins with no old local lease.
         assert!(!bot_loot_blocks_admission(None, true, true));
+        // A confirmed release for a different GUID proves the server closed
+        // the player's window and must clear the retired manual-ambiguous barrier.
+        let mut other_release = 99_u64.to_le_bytes().to_vec();
+        other_release.push(1);
+        assert!(!observe_bot_loot(&account, 8, &mut current, 0x0161, &other_release).await);
+        assert!(current.is_none());
     }
 
     async fn physical_loot_manual_cast_response_fixture(
