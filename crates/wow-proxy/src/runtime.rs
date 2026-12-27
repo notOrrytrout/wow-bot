@@ -3324,6 +3324,21 @@ async fn configured_world(
                             && owner.permits(crate::ownership::ClientKind::Player),
                         canonical_position, player_movement_prediction.as_ref().map(|(_, pose, _, _)| *pose),
                     );
+                    // End only a delivered bot spline, under the same ownership
+                    // fence as the successful player write. Server splines win.
+                    if write_result.is_ok() && stamp.source == MovementVisualSource::Player
+                        && let Some((guid, current, _, client_time)) = player_movement_prediction
+                    {
+                        if projected_mover == Some(guid) && controlled_mover.is_none() {
+                            if let Some(stop) = server_motion.accept_player_pose(
+                                guid, current, client_time, frame.opcode, std::time::Instant::now(),
+                            ) && let Err(error) = write_server_frame(&mut dw, &mut down_enc, &stop).await {
+                                break Err(error);
+                            }
+                        } else {
+                            server_motion.reset_to(guid, current, client_time);
+                        }
+                    }
                     drop(movement_guard);
                     if let Err(error) = write_result {
                         if let Some(sample) = airborne_intent {
@@ -3336,7 +3351,6 @@ async fn configured_world(
                     {
                         canonical_position = Some(current);
                         canonical_flags = flags;
-                        server_motion.reset_to(guid, current, client_time);
                         projected_mover = Some(guid);
                         movement_clock.observe(client_time);
                         let source = if frame.opcode == 0x00C9 { WrittenMovementSource::PlayerFallLand } else { WrittenMovementSource::Ordinary(MovementProvenance::PlayerPrediction) };
@@ -3676,6 +3690,7 @@ async fn configured_world(
                                 tracing::error!(account=%account_name, sequence=update.stamp.sequence, %error, "player movement mirror failed; closing this world bridge for safe reconnect");
                                 break Err(error);
                             }
+                            server_motion.visual_written(std::time::Instant::now());
                             last_mirrored_sequence = update.stamp.sequence;
                             drop(movement_guard);
                         }

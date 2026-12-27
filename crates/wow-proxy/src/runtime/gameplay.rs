@@ -36,14 +36,10 @@ const MAX_PLAYER_PACKET_DELTA_YARDS: f32 = 250.0;
 const BOT_DELTA_ALLOWANCE_YARDS: f32 = 2.0;
 const BOT_DELTA_ALLOWANCE_PER_MS: f32 = 0.01;
 const MIN_VISUAL_MOVE_MS: u32 = 40;
-// One straight spline covers two movement ticks. Reserve one scheduling
-// margin so a slightly early second tick does not defer an entire batch.
+// Cover the next movement tick plus scheduling jitter. Each update starts
+// at the interpolated pose and ends at an already written position.
 const MOVE_TICK_MS: u32 = 100;
-const VISUAL_BATCH_MS: u32 = 2 * MOVE_TICK_MS - 5;
-// Leave the attended client time to process held movement keys between
-// forced splines. This changes only the local visual, never upstream motion.
-const INPUT_WINDOW_MS: u32 = 40;
-const BATCH_DURATION_MS: u32 = VISUAL_BATCH_MS - INPUT_WINDOW_MS;
+const VISUAL_DURATION_MS: u32 = MOVE_TICK_MS + 10;
 
 pub(super) fn validate_movement_position(
     from: Option<WorldPosition>,
@@ -104,12 +100,43 @@ pub(super) struct ServerMotionProjection {
     next_spline_id: u32,
     last: Option<(EntityId, WorldPosition, u32)>,
     visual: Option<VisualSegment>,
+    playing_until: Option<Instant>,
 }
 
 impl ServerMotionProjection {
     pub(super) fn reset_to(&mut self, mover: EntityId, position: WorldPosition, client_time: u32) {
         self.last = Some((mover, position, client_time));
         self.visual = None;
+        self.playing_until = None;
+    }
+
+    // The bridge owns both ends of the latest-only mirror. A queued or
+    // discarded frame must never count as a playing client spline.
+    pub(super) fn visual_written(&mut self, now: Instant) {
+        self.playing_until = self
+            .visual
+            .map(|segment| now + Duration::from_millis(u64::from(segment.duration_ms)));
+    }
+
+    pub(super) fn accept_player_pose(
+        &mut self,
+        mover: EntityId,
+        position: WorldPosition,
+        client_time: u32,
+        opcode: u32,
+        now: Instant,
+    ) -> Option<ServerFrame> {
+        let interrupt = is_explicit_player_movement_intent(opcode)
+            && self
+                .last
+                .is_some_and(|(id, pose, _)| id == mover && pose.map == position.map)
+            && self.playing_until.is_some_and(|end| now < end);
+        self.reset_to(mover, position, client_time);
+        if interrupt {
+            self.stop(mover, position)
+        } else {
+            None
+        }
     }
 
     /// End a conflicting client spline only for a stationary server observation.
@@ -160,15 +187,6 @@ impl ServerMotionProjection {
         if elapsed < MIN_VISUAL_MOVE_MS {
             return None;
         }
-        if let Some(segment) = self.visual {
-            let age = client_time.wrapping_sub(segment.started_at);
-            if age < VISUAL_BATCH_MS
-                && segment.duration_ms == BATCH_DURATION_MS
-                && facing_delta.abs() < 0.1
-            {
-                return None;
-            }
-        }
         if distance <= 0.001 && facing_delta.abs() <= 0.01 {
             self.last = Some((mover, position, client_time));
             return None;
@@ -178,23 +196,13 @@ impl ServerMotionProjection {
             .and_then(|segment| project_segment(segment, client_time))
             .unwrap_or(previous);
         self.last = Some((mover, position, client_time));
-        let duration =
-            if self.visual.is_none() || elapsed > 3 * MOVE_TICK_MS || facing_delta.abs() >= 0.1 {
-                // First steps and turns can be followed by an unbatched step.
-                elapsed
-                    .min(MOVE_TICK_MS)
-                    .saturating_sub(INPUT_WINDOW_MS)
-                    .max(1)
-            } else {
-                BATCH_DURATION_MS
-            };
         self.visual = Some(VisualSegment {
             start,
             destination: position,
             started_at: client_time,
-            duration_ms: duration,
+            duration_ms: VISUAL_DURATION_MS,
         });
-        Some(self.move_frame(start, position, duration))
+        Some(self.move_frame(start, position, VISUAL_DURATION_MS))
     }
 
     fn move_frame(
@@ -3438,72 +3446,121 @@ mod movement_clock_tests {
     }
 
     #[test]
-    fn continuous_walking_leaves_input_windows_for_player_takeover() {
+    fn continuous_run_covers_every_tick_and_turn_with_no_extrapolation() {
         let mut projection = ServerMotionProjection::default();
         let id = EntityId(7);
         let mut position = WorldPosition::default();
-        projection.reset_to(id, position, 0);
-        let mut previous_end = 0;
-        let mut emitted = 0;
-        for tick in 1..=20 {
-            position.point.x += 0.7;
-            let now = tick * 100;
-            if projection.project(id, position, now, true).is_some() {
-                assert!(now >= previous_end + INPUT_WINDOW_MS);
-                previous_end = now + projection.visual.unwrap().duration_ms;
-                emitted += 1;
-            }
-        }
-        assert!(emitted >= 10);
-    }
-
-    #[test]
-    fn straight_splines_cover_two_ticks_except_for_takeover_and_clock_jitter() {
-        let mut projection = ServerMotionProjection::default();
-        let id = EntityId(7);
-        let mut position = WorldPosition::default();
-        projection.reset_to(id, position, 0);
-        let mut end = None;
+        let origin = u32::MAX - 500;
+        projection.reset_to(id, position, origin);
         for tick in 1..=229 {
-            let now = tick * MOVE_TICK_MS + tick % 4;
-            position.point.x += 0.7;
-            let emitted = projection.project(id, position, now, true).is_some();
-            assert_eq!(emitted, tick == 1 || tick % 2 == 0);
-            if emitted {
-                if let Some(previous_end) = end {
-                    assert!((INPUT_WINDOW_MS..=50).contains(&(now - previous_end)));
+            let now = origin.wrapping_add(tick * MOVE_TICK_MS + tick % 4);
+            let start = match projection.visual {
+                Some(segment) => {
+                    assert!(now.wrapping_sub(segment.started_at) < segment.duration_ms);
+                    project_segment(segment, now).unwrap()
                 }
-                let segment = projection.visual.unwrap();
-                assert_eq!(segment.destination, position);
-                end = Some(now + segment.duration_ms);
-            }
+                None => position,
+            };
+            position.orientation = if tick <= 150 { 0. } else { tick as f32 * 0.2 };
+            position.point.x += 0.7 * position.orientation.cos();
+            position.point.y += 0.7 * position.orientation.sin();
+            let frame = projection.project(id, position, now, true).unwrap();
+            let segment = projection.visual.unwrap();
+            assert_eq!(segment.start, start);
+            assert_eq!(segment.destination, position);
+            assert!(start.point.distance(position.point) <= 0.8);
+            let duration_offset = frame.body.len() - 20;
+            assert_eq!(
+                &frame.body[duration_offset..duration_offset + 4],
+                &segment.duration_ms.to_le_bytes()
+            );
+            assert!(segment.duration_ms <= 120);
         }
+        // An actual pause must not stretch the next movement over the gap.
+        let previous = position;
         position.point.x += 0.7;
-        assert!(projection.project(id, position, 30000, true).is_some());
-        assert_eq!(
-            projection.visual.unwrap().duration_ms,
-            MOVE_TICK_MS - INPUT_WINDOW_MS
-        );
+        projection.project(id, position, 30000, true).unwrap();
+        let resumed = projection.visual.unwrap();
+        assert_eq!(resumed.start.point, previous.point);
+        assert_eq!(resumed.duration_ms, VISUAL_DURATION_MS);
     }
 
     #[test]
-    fn visual_projection_batches_straight_steps_but_flushes_turns_and_stops() {
-        let mut projection = ServerMotionProjection::default();
+    fn explicit_input_interrupts_a_running_visual_on_the_first_written_packet() {
         let id = EntityId(7);
-        let at = |x, orientation| WorldPosition {
-            point: Vec3::new(x, 0., 0.),
-            orientation,
-            ..Default::default()
-        };
-        projection.reset_to(id, at(0., 0.), 0);
-        assert!(projection.project(id, at(0.3, 0.), 43000, true).is_some());
-        assert_eq!(projection.visual.unwrap().duration_ms, 60);
-        assert!(projection.project(id, at(0.6, 0.), 43100, true).is_some());
-        assert!(projection.project(id, at(0.9, 0.), 43200, true).is_none());
-        assert!(projection.project(id, at(1.2, 0.), 43300, true).is_some());
-        assert!(projection.project(id, at(1.2, 1.), 43400, true).is_some());
-        assert!(projection.stop(id, at(1.2, 1.)).is_some());
-        assert!(projection.visual.is_none());
+        let now = Instant::now();
+        let origin = WorldPosition::default();
+        let mut destination = origin;
+        destination.point.x = 0.7;
+        for (opcode, flags) in [
+            (0xB5, 1),
+            (0xB6, 2),
+            (0xB8, 4),
+            (0xB9, 8),
+            (0xBC, 16),
+            (0xBD, 32),
+            (0xBB, 4096),
+        ] {
+            let mut projection = ServerMotionProjection::default();
+            projection.reset_to(id, origin, 0);
+            projection.project(id, destination, 100, true).unwrap();
+            projection.visual_written(now);
+            let pose = project_segment(projection.visual.unwrap(), 150).unwrap();
+            assert!(
+                validate_attended_player_movement(
+                    opcode,
+                    (id, flags, 150, pose.point, pose.orientation),
+                    Some(id),
+                    Some(destination)
+                )
+                .unwrap()
+            );
+            let stop = projection
+                .accept_player_pose(id, pose, 150, opcode, now + Duration::from_millis(50))
+                .unwrap();
+            assert_eq!(stop.opcode, 0xDD);
+            assert_eq!(stop.body.last(), Some(&1));
+            assert_eq!(&stop.body[3..7], &pose.point.x.to_le_bytes());
+            assert!(projection.visual.is_none());
+            assert!(
+                projection
+                    .accept_player_pose(id, pose, 151, opcode, now)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_never_cancels_unwritten_expired_or_unrelated_motion() {
+        let id = EntityId(7);
+        let now = Instant::now();
+        let origin = WorldPosition::default();
+        let mut destination = origin;
+        destination.point.x = 0.7;
+        for (written, mover, opcode, age) in [
+            (false, id, 0xB5, 1),
+            (true, id, 0xB5, 120),
+            (true, EntityId(8), 0xB5, 1),
+            (true, id, 0xEE, 1),
+        ] {
+            let mut projection = ServerMotionProjection::default();
+            projection.reset_to(id, origin, 0);
+            projection.project(id, destination, 100, true).unwrap();
+            if written {
+                projection.visual_written(now);
+            }
+            assert!(
+                projection
+                    .accept_player_pose(
+                        mover,
+                        origin,
+                        101,
+                        opcode,
+                        now + Duration::from_millis(age)
+                    )
+                    .is_none()
+            );
+        }
     }
 
     #[test]
