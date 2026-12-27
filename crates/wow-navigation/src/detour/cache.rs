@@ -322,6 +322,217 @@ impl LocalSurfaceSample {
     }
 }
 
+fn portal_side_on_own_ground(
+    tile: &DetourTile,
+    polygon_index: usize,
+    map: u32,
+    midpoint: DetourPoint,
+) -> Option<(wow_domain::WorldPosition, SurfaceIdentity)> {
+    let polygon = tile.polygons.get(polygon_index)?;
+    if !polygon.walkable(false) || SurfaceKind::from_flags(polygon.flags) != SurfaceKind::Ground {
+        return None;
+    }
+    let center = tile.polygon_center(polygon_index).ok()?;
+    let (dx, dz) = (center.x - midpoint.x, center.z - midpoint.z);
+    let length = dx.hypot(dz);
+    if length < 0.1 {
+        return None;
+    }
+    let fraction = (0.8 / length).min(0.8);
+    let projected = tile.closest_point_on_polygon(
+        polygon_index,
+        DetourPoint {
+            x: midpoint.x + dx * fraction,
+            y: midpoint.y + (center.y - midpoint.y) * fraction,
+            z: midpoint.z + dz * fraction,
+        },
+    )?;
+    let (x, y, z) = projected.to_wow();
+    Some((
+        wow_domain::WorldPosition {
+            map,
+            point: wow_domain::Vec3::new(x, y, z),
+            orientation: 0.,
+        },
+        SurfaceIdentity {
+            map_id: map,
+            tile: [tile.header.x, tile.header.y, tile.header.layer],
+            polygon: polygon_index,
+        },
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedCorridorPortal {
+    pub boundary: [wow_domain::Vec3; 2],
+    pub sides: [wow_domain::WorldPosition; 2],
+    pub surfaces: [SurfaceIdentity; 2],
+    pub assets: Vec<(PathBuf, AssetIdentity)>,
+}
+
+impl NavigationData {
+    /// Read only the exact ordered edges from an already resident route graph.
+    /// No new graph, file load, nearest polygon or geometric connection guess.
+    pub(crate) fn cached_corridor_portals(
+        &self,
+        map: u32,
+        pairs: &[[super::surface::RouteSurface; 2]],
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<(usize, CachedCorridorPortal)> {
+        let Ok(graphs) = self.graphs.try_lock() else {
+            return Vec::new();
+        };
+        let entries: Vec<_> = graphs
+            .iter()
+            .rev()
+            .filter(|entry| entry.key.0 == map && !entry.key.1)
+            .cloned()
+            .collect();
+        drop(graphs);
+        let params_path = self.mmaps_dir.join(format!("{map:03}.mmap"));
+        let mut result = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in entries {
+            if stopped() {
+                break;
+            }
+            let Some(params_identity) = entry
+                .params_identity
+                .filter(|identity| asset_identity(&params_path) == Some(*identity))
+            else {
+                continue;
+            };
+            let Ok(cache) = self.cache.try_lock() else {
+                break;
+            };
+            let cached: Option<Vec<_>> = entry
+                .key
+                .2
+                .iter()
+                .map(|(name, len, mtime)| {
+                    let path = self.mmaps_dir.join(name);
+                    cache
+                        .entries
+                        .get(&path)
+                        .filter(|tile| tile.identity == (*len, *mtime))
+                        .map(|tile| (path, tile.clone()))
+                })
+                .collect();
+            drop(cache);
+            let Some(cached) = cached else {
+                continue;
+            };
+            let Some(tiles) = cached
+                .iter()
+                .map(|(_, tile)| tile.parsed().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            for (index, pair) in pairs.iter().enumerate() {
+                if stopped() {
+                    return result;
+                }
+                if seen.contains(&index) {
+                    continue;
+                }
+                let lookup = |surface: super::surface::RouteSurface| {
+                    let tile_index = tiles.iter().position(|tile| {
+                        [tile.header.x, tile.header.y, tile.header.layer] == surface.identity.tile
+                    })?;
+                    let (path, cached) = &cached[tile_index];
+                    (cached.identity == surface.asset_identity
+                        && asset_identity(path) == Some(cached.identity))
+                    .then_some(PolygonRef {
+                        tile: tile_index,
+                        polygon: surface.identity.polygon,
+                    })
+                };
+                let Some((from, to)) = lookup(pair[0]).zip(lookup(pair[1])) else {
+                    continue;
+                };
+                let Some(edge) = entry
+                    .graph
+                    .edges()
+                    .get(&from)
+                    .and_then(|edges| edges.iter().find(|edge| edge.to == to))
+                else {
+                    continue;
+                };
+                if !entry.graph.edges().get(&to).is_some_and(|edges| {
+                    edges
+                        .iter()
+                        .any(|back| back.to == from && same_portal(back.portal, edge.portal))
+                }) {
+                    continue;
+                }
+                let boundary = if (from.tile, from.polygon) <= (to.tile, to.polygon) {
+                    edge.portal
+                } else {
+                    entry
+                        .graph
+                        .edges()
+                        .get(&to)
+                        .and_then(|edges| {
+                            edges.iter().find(|back| {
+                                back.to == from && same_portal(back.portal, edge.portal)
+                            })
+                        })
+                        .map_or(edge.portal, |back| back.portal)
+                };
+                let [a, b] = boundary;
+                if (a.x - b.x).hypot(a.z - b.z) < 0.1 {
+                    continue;
+                }
+                let midpoint = DetourPoint {
+                    x: (a.x + b.x) * 0.5,
+                    y: (a.y + b.y) * 0.5,
+                    z: (a.z + b.z) * 0.5,
+                };
+                let Some((upper, lower)) =
+                    portal_side_on_own_ground(&tiles[from.tile], from.polygon, map, midpoint).zip(
+                        portal_side_on_own_ground(&tiles[to.tile], to.polygon, map, midpoint),
+                    )
+                else {
+                    continue;
+                };
+                if upper.1 != pair[0].identity
+                    || lower.1 != pair[1].identity
+                    || upper.0.point.distance(lower.0.point) < 0.1
+                {
+                    continue;
+                }
+                let world = |p: DetourPoint| {
+                    let (x, y, z) = p.to_wow();
+                    wow_domain::Vec3::new(x, y, z)
+                };
+                let mut assets = vec![
+                    (params_path.clone(), params_identity),
+                    (cached[from.tile].0.clone(), cached[from.tile].1.identity),
+                ];
+                if from.tile != to.tile {
+                    assets.push((cached[to.tile].0.clone(), cached[to.tile].1.identity));
+                }
+                seen.insert(index);
+                result.push((
+                    index,
+                    CachedCorridorPortal {
+                        boundary: [world(a), world(b)],
+                        sides: [upper.0, lower.0],
+                        surfaces: [upper.1, lower.1],
+                        assets,
+                    },
+                ));
+            }
+            if seen.len() == pairs.len() {
+                break;
+            }
+        }
+        result.sort_by_key(|(index, _)| *index);
+        result
+    }
+}
+
 // Pilot-only geometry witnesses. These are graph edges, never doorway
 // identities or movement authority. Production consumption requires separate
 // verified connector and asset/catalog policy.
@@ -359,7 +570,7 @@ impl NavigationData {
         radius: f32,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<LocalPortalSurvey> {
-        use wow_domain::{Vec3, WorldPosition};
+        use wow_domain::Vec3;
         if !radius.is_finite() || !(0.1..=80.).contains(&radius) {
             bail!("pilot entrance region radius is invalid");
         }
@@ -421,46 +632,16 @@ impl NavigationData {
                 }) {
                     continue;
                 }
-                let side = |poly: PolygonRef| -> Option<(WorldPosition, SurfaceIdentity)> {
-                    let tile = tiles.get(poly.tile)?;
-                    let polygon = tile.polygons.get(poly.polygon)?;
-                    if !polygon.walkable(false)
-                        || SurfaceKind::from_flags(polygon.flags) != SurfaceKind::Ground
-                    {
-                        return None;
-                    }
-                    let center_point = tile.polygon_center(poly.polygon).ok()?;
-                    let dx = center_point.x - midpoint.x;
-                    let dz = center_point.z - midpoint.z;
-                    let len = dx.hypot(dz);
-                    if len < 0.1 {
-                        return None;
-                    }
-                    let fraction = (0.8 / len).min(0.8);
-                    let projected = tile.closest_point_on_polygon(
+                let side = |poly: PolygonRef| {
+                    let projected = portal_side_on_own_ground(
+                        tiles.get(poly.tile)?,
                         poly.polygon,
-                        DetourPoint {
-                            x: midpoint.x + dx * fraction,
-                            y: midpoint.y + (center_point.y - midpoint.y) * fraction,
-                            z: midpoint.z + dz * fraction,
-                        },
+                        center.map,
+                        midpoint,
                     )?;
-                    let (x, y, z) = projected.to_wow();
-                    if (x - point.x).abs() > radius || (y - point.y).abs() > radius {
-                        return None;
-                    }
-                    Some((
-                        WorldPosition {
-                            map: center.map,
-                            point: Vec3::new(x, y, z),
-                            orientation: 0.,
-                        },
-                        SurfaceIdentity {
-                            map_id: center.map,
-                            tile: [tile.header.x, tile.header.y, tile.header.layer],
-                            polygon: poly.polygon,
-                        },
-                    ))
+                    ((projected.0.point.x - point.x).abs() <= radius
+                        && (projected.0.point.y - point.y).abs() <= radius)
+                        .then_some(projected)
                 };
                 let Some((first, second)) = side(from).zip(side(edge.to)) else {
                     continue;
@@ -957,6 +1138,44 @@ impl NavigationData {
         (horizontal <= 0.75 && vertical <= 2.0 && batch.is_current()).then_some(closest.to_wow().2)
     }
 
+    /// Exact explicit route-surface support for a known directed portal
+    /// bracket, never a nearest-floor selection. Match current asset, own
+    /// polygon flags/area and the existing .05 horizontal / floor band.
+    pub(crate) fn exact_own_ground_surface_current(
+        &self,
+        surface: super::surface::RouteSurface,
+        point: [f32; 3],
+    ) -> Option<super::surface::RouteSurface> {
+        let mut batch = GeometryBatch::new(self, surface.identity.map_id);
+        let queried = batch.tile_at(point)?;
+        let tile = &queried.geometry;
+        if queried.identity != surface.asset_identity
+            || [tile.header.x, tile.header.y, tile.header.layer] != surface.identity.tile
+        {
+            return None;
+        }
+        let polygon = tile.polygons.get(surface.identity.polygon)?;
+        if surface.kind != SurfaceKind::Ground
+            || SurfaceKind::from_flags(polygon.flags) != SurfaceKind::Ground
+            || polygon.flags != surface.flags
+            || polygon.area != surface.area
+        {
+            return None;
+        }
+        let probe = DetourPoint::from_wow(point[0], point[1], point[2]).ok()?;
+        let closest = tile.closest_point_on_polygon(surface.identity.polygon, probe)?;
+        if (closest.x - probe.x).hypot(closest.z - probe.z) > 0.05
+            || (closest.y - probe.y).abs() > crate::vmap::FLOOR_MATCH_YARDS
+            || !batch.is_current()
+        {
+            return None;
+        }
+        Some(super::surface::RouteSurface {
+            height: closest.to_wow().2,
+            ..surface
+        })
+    }
+
     /// Observe alternative surfaces and load the endpoint tile when needed.
     /// Ranking is advisory; route connectivity and independent collision must
     /// still authorize any correction before movement uses it.
@@ -965,6 +1184,17 @@ impl NavigationData {
         map_id: u32,
         probes: &[super::surface::SurfaceProbe],
     ) -> Vec<super::surface::SurfaceObservation> {
+        self.surface_candidates_with_assets(map_id, probes).0
+    }
+
+    pub(crate) fn surface_candidates_with_assets(
+        &self,
+        map_id: u32,
+        probes: &[super::surface::SurfaceProbe],
+    ) -> (
+        Vec<super::surface::SurfaceObservation>,
+        Option<Vec<(PathBuf, AssetIdentity)>>,
+    ) {
         let mut batch = GeometryBatch::new(self, map_id);
         let observations = probes
             .iter()
@@ -974,12 +1204,21 @@ impl NavigationData {
             })
             .collect();
         if batch.is_current() {
-            observations
+            let assets = batch
+                .tiles
+                .values()
+                .flatten()
+                .map(|tile| (tile.path.clone(), tile.identity))
+                .collect();
+            (observations, Some(assets))
         } else {
-            probes
-                .iter()
-                .map(|probe| super::surface::observe_indexed_surface(map_id, None, probe))
-                .collect()
+            (
+                probes
+                    .iter()
+                    .map(|probe| super::surface::observe_indexed_surface(map_id, None, probe))
+                    .collect(),
+                None,
+            )
         }
     }
 

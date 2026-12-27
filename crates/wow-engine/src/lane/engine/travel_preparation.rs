@@ -295,13 +295,21 @@ impl LaneEngine {
         }
         let surface = surface_safety(player.movement_flags, observed_surface());
         let snapshot = Snapshot::from_state(state);
+        let route_distance_yards = movement.runtime.route.as_ref().map(|route| {
+            route
+                .points
+                .windows(2)
+                .map(|pair| pair[0].distance(pair[1]))
+                .sum::<f32>()
+        });
         let base = TravelContext {
             alive: player.health.map(|(health, _)| health > 0),
             in_combat: player.in_combat(),
             controlled: state.control.mover.is_some(),
             mounted: player.mounted(),
             surface,
-            distance_yards: position.point.distance(movement.destination.point),
+            distance_yards: route_distance_yards
+                .unwrap_or_else(|| position.point.distance(movement.destination.point)),
             ready_ability: None,
         };
         let now = Instant::now();
@@ -1067,5 +1075,21 @@ mod tests {
             .unwrap()
         );
         assert!(engine.pending_movement.is_none());
+    }
+
+    #[test]
+    fn short_installed_route_does_not_trigger_travel_form_for_distant_destination() {
+        let (engine, _proxy, origin, _action) = fixture();
+        let mut movement = engine.pending_movement.as_ref().unwrap().clone();
+        movement.destination.point =
+            Vec3::new(origin.point.x + 164.0, origin.point.y, origin.point.z);
+        movement.runtime.route = Some(wow_navigation::Route {
+            points: vec![
+                origin.point,
+                Vec3::new(origin.point.x + 0.7, origin.point.y, origin.point.z),
+            ],
+            cost: 0.7,
+        });
+        assert!(engine.travel_action_for(&movement, origin).is_none());
     }
 }

@@ -1,6 +1,10 @@
 mod entrance;
+mod floor_transition;
 mod shortcuts;
 pub use entrance::{EntranceCatalog, EntranceHint, EntranceSurveySite};
+pub use floor_transition::{
+    FLOOR_TRANSITION_CONTACT_RANGE, FloorTransitionHint, FloorTransitionSelection,
+};
 
 use crate::{
     NavigationError, PlannedRouteMeasurements, RemainingRouteEstimate, RouteArcPosition,
@@ -41,6 +45,12 @@ pub const LOCAL_CONNECTOR_BUDGET: Duration = Duration::from_millis(3_500);
 const LOCAL_CONNECTOR_CELL: f32 = 2.;
 const LOCAL_CONNECTOR_GRID: f32 = 0.5;
 const LOCAL_CONNECTOR_END_RANGE: f32 = 0.15;
+// Existing routed waypoint contact snap (not an interaction/arrival range).
+const ROUTED_WAYPOINT_CONTACT_EPSILON: f32 = 0.01;
+
+pub fn checked_horizon_contact_matches(actual: Vec3, endpoint: Vec3) -> bool {
+    actual.distance(endpoint) < ROUTED_WAYPOINT_CONTACT_EPSILON
+}
 
 /// Same reached-waypoint predicate used by the exact connector cursor.
 pub fn checked_ground_waypoint_reached(actual: Vec3, waypoint: Vec3) -> bool {
@@ -95,6 +105,17 @@ pub struct MovementStep {
     pub remaining: f32,
     pub remaining_basis: RouteDistanceBasis,
     pub remaining_target: Vec3,
+}
+
+/// One exact skipped checked contact, bound to the installed route cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckedTurnResidual {
+    pub revision: u64,
+    pub index: usize,
+    pub contact: Vec3,
+    pub onward: Vec3,
+    /// A precision contact held at the current cursor, not a skipped corner.
+    pub pre_advance: bool,
 }
 
 /// A single elevation resolver with distinct evidence contracts. Choosing a
@@ -461,6 +482,12 @@ struct RouteStepTarget {
     final_waypoint: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectorEndPolicy {
+    LegacyRange,
+    CheckedEndpoint,
+}
+
 #[derive(Clone, Debug)]
 struct RouteCursor {
     revision: u64,
@@ -474,6 +501,7 @@ struct RouteCursor {
     remaining_distances: Arc<[Option<RouteDistance>]>,
     replan_at_end: bool,
     connector_prefix_len: usize,
+    connector_end_policy: ConnectorEndPolicy,
 }
 
 impl RouteCursor {
@@ -494,6 +522,7 @@ impl RouteCursor {
             surfaces: plan.surfaces,
             replan_at_end: plan.replan_at_end,
             connector_prefix_len: plan.connector_prefix_len,
+            connector_end_policy: ConnectorEndPolicy::LegacyRange,
             index,
         }
     }
@@ -519,15 +548,94 @@ impl RouteCursor {
         true
     }
 
-    fn connector_end_reached(&self, current: WorldPosition, destination: Vec3) -> bool {
-        self.replan_at_end
+    fn at_connector_terminal(&self, current: WorldPosition, destination: Vec3) -> Option<Vec3> {
+        (self.replan_at_end
             && self.destination == destination
             && self.matches(current, destination)
-            && self.index + 1 == self.points.len()
+            && self.index + 1 == self.points.len())
+        .then(|| self.points.last().copied())
+        .flatten()
+    }
+
+    fn connector_end_reached(&self, current: WorldPosition, destination: Vec3) -> bool {
+        self.at_connector_terminal(current, destination)
+            .is_some_and(|end| match self.connector_end_policy {
+                ConnectorEndPolicy::LegacyRange => {
+                    current.point.distance(end) <= LOCAL_CONNECTOR_END_RANGE
+                }
+                ConnectorEndPolicy::CheckedEndpoint => {
+                    checked_horizon_contact_matches(current.point, end)
+                }
+            })
+    }
+
+    /// Surface identity is a precision trigger only; normal execution must
+    /// still prove the actual ground and static clearance of every step.
+    fn exact_intermediate_contact_required(&self) -> bool {
+        self.connector_end_policy == ConnectorEndPolicy::CheckedEndpoint
+            && self.connector_prefix_len == self.points.len()
+            && self.index > 0
+            && self.index + 1 < self.points.len()
             && self
-                .points
-                .last()
-                .is_some_and(|end| current.point.distance(*end) <= LOCAL_CONNECTOR_END_RANGE)
+                .surfaces
+                .get(self.index)
+                .copied()
+                .flatten()
+                .zip(self.surfaces.get(self.index + 1).copied().flatten())
+                .is_some_and(|(from, to)| {
+                    from.kind == crate::detour::SurfaceKind::Ground
+                        && to.kind == crate::detour::SurfaceKind::Ground
+                        && from.identity != to.identity
+                })
+    }
+
+    fn near_exact_intermediate_contact(&self, current: Vec3) -> Option<Vec3> {
+        let contact = *self.points.get(self.index)?;
+        (self.exact_intermediate_contact_required()
+            && checked_ground_waypoint_reached(current, contact)
+            && !checked_horizon_contact_matches(current, contact))
+        .then_some(contact)
+    }
+
+    fn intermediate_forward_gap(&self, current: Vec3, contact: Vec3) -> bool {
+        let prior = self.points[self.index - 1];
+        let (dx, dy) = (contact.x - prior.x, contact.y - prior.y);
+        let (gx, gy) = (contact.x - current.x, contact.y - current.y);
+        dx.hypot(dy) >= 0.001
+            && gx.hypot(gy) >= ROUTED_WAYPOINT_CONTACT_EPSILON
+            && dx * gx + dy * gy > 0.
+    }
+
+    fn checked_endpoint_forward_gap(&self, current: Vec3, end: Vec3) -> bool {
+        self.points
+            .get(self.points.len().saturating_sub(2))
+            .is_some_and(|prior| {
+                let (dx, dy) = (end.x - prior.x, end.y - prior.y);
+                dx.hypot(dy) >= 0.001 && dx * (end.x - current.x) + dy * (end.y - current.y) > 0.
+            })
+    }
+
+    fn checked_endpoint_residual(&self, current: WorldPosition, destination: Vec3) -> Option<Vec3> {
+        let end = self.at_connector_terminal(current, destination)?;
+        (self.connector_end_policy == ConnectorEndPolicy::CheckedEndpoint
+            && !checked_horizon_contact_matches(current.point, end)
+            && current.point.distance(end) <= LOCAL_CONNECTOR_END_RANGE
+            && (current.point.x - end.x).hypot(current.point.y - end.y)
+                >= ROUTED_WAYPOINT_CONTACT_EPSILON
+            && self.checked_endpoint_forward_gap(current.point, end))
+        .then_some(end)
+    }
+
+    fn checked_endpoint_contact_mismatch(&self, current: WorldPosition, destination: Vec3) -> bool {
+        self.connector_end_policy == ConnectorEndPolicy::CheckedEndpoint
+            && self
+                .at_connector_terminal(current, destination)
+                .is_some_and(|end| {
+                    !checked_horizon_contact_matches(current.point, end)
+                        && ((current.point.x - end.x).hypot(current.point.y - end.y)
+                            < ROUTED_WAYPOINT_CONTACT_EPSILON
+                            || !self.checked_endpoint_forward_gap(current.point, end))
+                })
     }
 
     fn remaining_distances(points: &[Vec3]) -> Arc<[Option<RouteDistance>]> {
@@ -816,6 +924,11 @@ impl PlannedRoute {
 
     pub fn points(&self) -> &[Vec3] {
         &self.points
+    }
+
+    /// Exact semantic or navigation-only target retained by this proof.
+    pub fn targets(&self, destination: Vec3) -> bool {
+        self.destination == destination
     }
 
     /// Complete metadata for one checked executable segment only.
@@ -1320,6 +1433,39 @@ struct GroundContactFailure {
     sampled_floor_z: f32,
     vertical_delta_yards: f32,
     maximum_vertical_delta_yards: f32,
+}
+
+/// Immutable bounded source identity of an advisory local survey. It never
+/// grants execution authority; every step retains the independent proof.
+#[derive(Clone, Debug)]
+pub struct VisionAssetEvidence {
+    assets: std::collections::BTreeMap<std::path::PathBuf, crate::terrain::AssetIdentity>,
+}
+impl VisionAssetEvidence {
+    const MAX_ASSETS: usize = 64;
+    fn collect(
+        &mut self,
+        assets: impl IntoIterator<Item = (std::path::PathBuf, crate::terrain::AssetIdentity)>,
+    ) -> bool {
+        for (path, identity) in assets {
+            if self.assets.get(&path).is_some_and(|old| *old != identity) {
+                return false;
+            }
+            self.assets.insert(path, identity);
+            if self.assets.len() > Self::MAX_ASSETS {
+                return false;
+            }
+        }
+        true
+    }
+    pub fn current(&self) -> bool {
+        !self.assets.is_empty()
+            && self.assets.len() <= Self::MAX_ASSETS
+            && self
+                .assets
+                .iter()
+                .all(|(path, identity)| crate::terrain::asset_identity(path) == Some(*identity))
+    }
 }
 
 #[derive(Clone)]
@@ -2249,6 +2395,54 @@ impl MovementController {
         )
     }
 
+    /// Remove only a redundant short initial reverse seed from an already
+    /// positive partial. The direct edge and unchanged remainder must replay
+    /// exactly with strict Clear evidence. Failure leaves the incumbent intact.
+    pub fn checked_horizon_without_reverse_seed(
+        &self,
+        proof: &CheckedGroundHorizon,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<CheckedGroundHorizon> {
+        let segment = &proof.segment;
+        let [origin, seed, forward, ..] = segment.points.as_slice() else {
+            return None;
+        };
+        let a = [seed.x - origin.x, seed.y - origin.y];
+        let b = [forward.x - seed.x, forward.y - seed.y];
+        let chord = origin.distance(*forward);
+        if cancelled()
+            || !segment.replan_at_end
+            || segment.connector_prefix_len != segment.points.len()
+            || *origin != request.current.point
+            || origin.distance(*seed) >= 0.2
+            || seed.distance(*forward) <= origin.distance(*seed)
+            || a[0] * b[0] + a[1] * b[1] >= 0.
+            || chord <= 0.2
+            || chord > request.maximum_step.min(0.7)
+        {
+            return None;
+        }
+        let mut shortened = segment.clone();
+        shortened.points.remove(1);
+        shortened.surfaces.remove(1);
+        shortened.connector_prefix_len = shortened.points.len();
+        let mut verified = self.checked_ground_horizon(&shortened, request, cancelled, allowed)?;
+        if cancelled()
+            || verified.segment.points != shortened.points
+            || verified.segment.surfaces != shortened.surfaces
+            || verified.endpoint != proof.endpoint
+            || !verified.segment.replan_at_end
+        {
+            return None;
+        }
+        verified.full_hint_cost = proof.full_hint_cost;
+        verified.continuation_hint = None;
+        verified.prepared = None;
+        Some(verified)
+    }
+
     pub fn checked_ground_horizon_observed(
         &self,
         hint: &PlannedRoute,
@@ -2519,7 +2713,7 @@ impl MovementController {
         }
         diagnostic.stage = GroundHorizonStage::Accepted;
         Some(CheckedGroundHorizon {
-            prepared:None,
+            prepared: None,
             segment,
             endpoint,
             continuation_hint,
@@ -4810,6 +5004,7 @@ impl MovementController {
         lock_recover(&self.route).as_ref().is_some_and(|route| {
             route.matches(current, destination)
                 && !route.connector_end_reached(current, destination)
+                && !route.checked_endpoint_contact_mismatch(current, destination)
         })
     }
 
@@ -4817,6 +5012,261 @@ impl MovementController {
         lock_recover(&self.route)
             .as_ref()
             .is_some_and(|route| route.connector_end_reached(current, destination))
+    }
+
+    /// A short residual of an explicitly installed ordinary positive horizon,
+    /// not an authorization. The normal exact routed step must still pass.
+    pub fn checked_horizon_endpoint_residual(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> Option<Vec3> {
+        lock_recover(&self.route)
+            .as_ref()?
+            .checked_endpoint_residual(current, destination)
+    }
+
+    /// A failed checked step across a loaded support hole may have cut a
+    /// previously proven corner. Try only the exact immediately skipped
+    /// contact, never a nearest arbitrary point or an unknown support gap.
+    pub fn checked_horizon_turn_residual_after_failure(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        maximum_step: f32,
+        last_attempted: &mut usize,
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<(CheckedTurnResidual, MovementStep)> {
+        if !maximum_step.is_finite() || maximum_step <= 0. {
+            return None;
+        }
+        let failed = {
+            let guard = lock_recover(&self.geometry);
+            let evidence = guard.as_ref()?;
+            let probes = evidence.probes.as_ref()?;
+            let samples = &evidence.sample.as_ref()?.points;
+            if evidence.map != current.map
+                || evidence.recorded_at.elapsed() > LOCAL_VISION_MAX_AGE
+                || evidence.assessment != Some(LocalRouteAssessment::Blocked)
+                || !evidence
+                    .static_clearance
+                    .is_none_or(|clearance| clearance == StaticClearance::Unknown)
+                || probes.first() != Some(&[current.point.x, current.point.y, current.point.z])
+                || samples.len() < 3
+                || !samples.iter().all(|sample| sample.available)
+                || samples.first()?.height.is_none()
+                || samples.last()?.height.is_none()
+                || !samples[1..samples.len() - 1]
+                    .iter()
+                    .any(|sample| sample.height.is_none() && sample.polygon.is_none())
+            {
+                return None;
+            }
+            *probes.last()?
+        };
+        let (turn, prior, contact_surface, onward_surface) = {
+            let guard = lock_recover(&self.route);
+            let route = guard.as_ref()?;
+            let index = route.index.checked_sub(1)?;
+            if route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+                || route.connector_prefix_len != route.points.len()
+                || !route.matches(current, destination)
+                || route.last_position != current.point
+                || index == 0
+                || index <= *last_attempted
+            {
+                return None;
+            }
+            let contact = *route.points.get(index)?;
+            let onward = *route.points.get(route.index)?;
+            let prior = *route.points.get(index - 1)?;
+            (
+                CheckedTurnResidual {
+                    revision: route.revision,
+                    index,
+                    contact,
+                    onward,
+                    pre_advance: false,
+                },
+                prior,
+                route.surfaces.get(index).copied().flatten()?,
+                route.surfaces.get(route.index).copied().flatten()?,
+            )
+        };
+        let (dx, dy) = (turn.contact.x - prior.x, turn.contact.y - prior.y);
+        let (gap_x, gap_y) = (
+            turn.contact.x - current.point.x,
+            turn.contact.y - current.point.y,
+        );
+        let gap = current.point.distance(turn.contact);
+        if checked_horizon_contact_matches(current.point, turn.contact)
+            || gap > LOCAL_CONNECTOR_END_RANGE
+            || gap > maximum_step
+            || gap_x.hypot(gap_y) < ROUTED_WAYPOINT_CONTACT_EPSILON
+            || dx.hypot(dy) < 0.001
+            || dx * gap_x + dy * gap_y <= 0.
+        {
+            return None;
+        }
+        // Evidence must describe this exact outgoing direction and loaded
+        // support loss, not an older unrelated step from the same position.
+        let (ex, ey) = (
+            turn.onward.x - current.point.x,
+            turn.onward.y - current.point.y,
+        );
+        let (fx, fy) = (failed[0] - current.point.x, failed[1] - current.point.y);
+        let run = ex.hypot(ey);
+        if run < 0.001
+            || ex * fx + ey * fy <= 0.
+            || (ex * fy - ey * fx).abs() / run > ROUTED_WAYPOINT_CONTACT_EPSILON
+            || fx.hypot(fy) > run + ROUTED_WAYPOINT_CONTACT_EPSILON
+        {
+            return None;
+        }
+        // Reserve the exact attempted contact before any optional proof.
+        // Even a rejected support/risk check cannot re-probe this index.
+        *last_attempted = turn.index;
+        let navigation = self.navigation.as_ref()?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        navigation.exact_own_ground_surface_current(contact_surface, xyz(current.point))?;
+        navigation.exact_own_ground_surface_current(contact_surface, xyz(turn.contact))?;
+        navigation.exact_own_ground_surface_current(onward_surface, xyz(turn.onward))?;
+        let reached = WorldPosition {
+            point: turn.contact,
+            ..current
+        };
+        let step = |from: WorldPosition, to: Vec3| MovementStep {
+            next: to,
+            ground_heights: None,
+            remaining: from.point.distance(to),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: to,
+        };
+        if !allowed(current, turn.contact) || !allowed(reached, turn.onward) {
+            return None;
+        }
+        // First check original onward and residual on an isolated probe, so a
+        // failed optional recovery cannot overwrite the actual failed evidence.
+        let probe = self.isolated_probe(0.7);
+        probe
+            .validate_local_geometry(navigation, reached, step(reached, turn.onward))
+            .ok()?;
+        if !probe.strictly_clear_ground_step(reached, turn.onward) {
+            return None;
+        }
+        let residual = step(current, turn.contact);
+        probe
+            .validate_local_geometry(navigation, current, residual)
+            .ok()?;
+        if !probe.strictly_clear_ground_step(current, turn.contact) {
+            return None;
+        }
+        // Install only the actual residual's fresh, exact geometry evidence.
+        // Cursor is already at the original next point; do not rewind it.
+        if self.installed_route_revision() != Some(turn.revision) {
+            return None;
+        }
+        self.validate_local_geometry(navigation, current, residual)
+            .ok()?;
+        self.strictly_clear_ground_step(current, turn.contact)
+            .then_some((turn, residual))
+    }
+
+    /// Identify the exact contact the ordinary cursor has intentionally not
+    /// skipped. The normal grounded step executor remains the authority.
+    pub fn checked_horizon_proactive_turn_contact(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> Option<CheckedTurnResidual> {
+        let guard = lock_recover(&self.route);
+        let route = guard.as_ref()?;
+        if route.destination != destination || !route.matches(current, destination) {
+            return None;
+        }
+        let contact = route.near_exact_intermediate_contact(current.point)?;
+        route
+            .intermediate_forward_gap(current.point, contact)
+            .then_some(CheckedTurnResidual {
+                revision: route.revision,
+                index: route.index,
+                contact,
+                onward: *route.points.get(route.index + 1)?,
+                pre_advance: true,
+            })
+    }
+
+    pub fn checked_horizon_turn_contact_matches(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        turn: CheckedTurnResidual,
+        dispatched: Vec3,
+    ) -> bool {
+        if !checked_horizon_contact_matches(dispatched, turn.contact)
+            || !checked_horizon_contact_matches(current.point, dispatched)
+        {
+            return false;
+        }
+        let surface = {
+            let guard = lock_recover(&self.route);
+            let Some(route) = guard.as_ref() else {
+                return false;
+            };
+            if route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+                || route.revision != turn.revision
+                || !route.matches(current, destination)
+                || route.index != turn.index + usize::from(!turn.pre_advance)
+                || (turn.pre_advance
+                    && (route.destination != destination
+                        || !route.exact_intermediate_contact_required()))
+                || route.points.get(turn.index) != Some(&turn.contact)
+                || route.points.get(turn.index + 1) != Some(&turn.onward)
+                || !checked_horizon_contact_matches(current.point, turn.contact)
+            {
+                return false;
+            }
+            route.surfaces.get(turn.index).copied().flatten()
+        };
+        // A pre-advance contact uses the exact surface from its normal
+        // dispatched Clear step, not the broader route metadata projection.
+        let surface = if turn.pre_advance {
+            self.observed_step_support_surface(WorldPosition {
+                point: dispatched,
+                ..current
+            })
+        } else {
+            surface
+        };
+        surface.is_some_and(|surface| {
+            self.navigation.as_ref().is_some_and(|navigation| {
+                navigation
+                    .exact_own_ground_surface_current(
+                        surface,
+                        [current.point.x, current.point.y, current.point.z],
+                    )
+                    .is_some()
+            })
+        })
+    }
+
+    /// Do not turn a corrected past-terminal or vertically mismatched pose
+    /// back into a residual leg. Replan the unchanged goal from actual contact.
+    pub fn checked_horizon_endpoint_needs_replan(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> bool {
+        lock_recover(&self.route).as_ref().is_some_and(|route| {
+            route.checked_endpoint_contact_mismatch(current, destination)
+                || (route.destination == destination
+                    && route.matches(current, destination)
+                    && route
+                        .near_exact_intermediate_contact(current.point)
+                        .is_some_and(|contact| {
+                            !route.intermediate_forward_gap(current.point, contact)
+                        }))
+        })
     }
 
     pub fn has_navigation_data(&self) -> bool {
@@ -4830,6 +5280,17 @@ impl MovementController {
         &self,
         current: WorldPosition,
         destination: Vec3,
+    ) -> Option<(f32, Option<u64>)> {
+        self.local_vision_context_for_survey(current, destination, false)
+    }
+
+    /// Independent world-space surveys face the accepted actor, not the
+    /// mutable route chord. Anchored surveys retain the matching cursor heading.
+    pub fn local_vision_context_for_survey(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+        independent: bool,
     ) -> Option<(f32, Option<u64>)> {
         if !current.point.is_finite() || !destination.is_finite() {
             return None;
@@ -4851,6 +5312,12 @@ impl MovementController {
             }
             None => (destination, None),
         };
+        if independent {
+            return current
+                .orientation
+                .is_finite()
+                .then_some((current.orientation, revision));
+        }
         let dx = target.x - current.point.x;
         let dy = target.y - current.point.y;
         (dx.hypot(dy).is_finite() && dx.hypot(dy) > 0.05).then_some((dy.atan2(dx), revision))
@@ -4908,6 +5375,27 @@ impl MovementController {
         facing: f32,
         route_revision: Option<u64>,
     ) -> Option<LocalVisionFrame> {
+        self.sample_local_vision_evidence(current, facing, route_revision, false)
+            .map(|(frame, _)| frame)
+    }
+
+    /// Route-independent survey with bounded source identities for compatible
+    /// healthy rollover retention. Unknown cells stay unknown.
+    pub fn sample_independent_local_vision(
+        &self,
+        current: WorldPosition,
+        facing: f32,
+    ) -> Option<(LocalVisionFrame, Option<VisionAssetEvidence>)> {
+        self.sample_local_vision_evidence(current, facing, None, true)
+    }
+
+    fn sample_local_vision_evidence(
+        &self,
+        current: WorldPosition,
+        facing: f32,
+        route_revision: Option<u64>,
+        capture_assets: bool,
+    ) -> Option<(LocalVisionFrame, Option<VisionAssetEvidence>)> {
         let sampled_at = Instant::now();
         let navigation = self.navigation.as_ref()?;
         let points = local_vision_points(current, facing)?;
@@ -4925,7 +5413,23 @@ impl MovementController {
                 previous: None,
             })
             .collect();
-        let surfaces = navigation.cached_surface_candidates(current.map, &probes);
+        let (surfaces, mesh_assets) =
+            navigation.surface_candidates_with_assets(current.map, &probes);
+        let mut source = capture_assets.then(|| VisionAssetEvidence {
+            assets: Default::default(),
+        });
+        if let Some(token) = source.as_mut()
+            && !mesh_assets.is_some_and(|assets| token.collect(assets))
+        {
+            source = None;
+        }
+        let mut collect = |used: std::collections::BTreeMap<_, _>| {
+            if let Some(token) = source.as_mut()
+                && !token.collect(used)
+            {
+                source = None;
+            }
+        };
         // A physical contact may differ from the mesh reference. Require existing
         // independent WMO support at the actual pose before bridging that offset.
         let verified_contact = surfaces.first().and_then(|surface| {
@@ -4937,12 +5441,21 @@ impl MovementController {
                 current.map,
                 &[[current.point.x, current.point.y, current.point.z]],
             )?;
-            self.floors.try_lock().ok()?.verified_support_height(
-                &self.vmaps_dir,
-                current.map,
-                current.point,
-                agent,
-            )
+            let mut cache = self.floors.try_lock().ok()?;
+            if capture_assets {
+                let (value, used) = cache.with_asset_evidence(|cache| {
+                    cache.verified_support_height(
+                        &self.vmaps_dir,
+                        current.map,
+                        current.point,
+                        agent,
+                    )
+                });
+                collect(used);
+                value
+            } else {
+                cache.verified_support_height(&self.vmaps_dir, current.map, current.point, agent)
+            }
         });
         let mut frame = LocalVisionFrame::from_observations(
             current,
@@ -5018,9 +5531,21 @@ impl MovementController {
                     probes_used += 1;
                     if contact_reference {
                         from = last_contact[column];
-                        let Some(contact) =
+                        let contact = if capture_assets {
+                            let (value, used) = cache.with_asset_evidence(|cache| {
+                                cache.verified_support_height(
+                                    &self.vmaps_dir,
+                                    current.map,
+                                    to,
+                                    agent,
+                                )
+                            });
+                            collect(used);
+                            value
+                        } else {
                             cache.verified_support_height(&self.vmaps_dir, current.map, to, agent)
-                        else {
+                        };
+                        let Some(contact) = contact else {
                             continue;
                         };
                         to.z = contact;
@@ -5034,14 +5559,22 @@ impl MovementController {
                         }
                         continue;
                     }
-                    frame.static_clearance[row][column] =
-                        cache.clearance(&self.vmaps_dir, current.map, from, to, agent);
+                    frame.static_clearance[row][column] = if capture_assets {
+                        let (value, used) = cache.with_asset_evidence(|cache| {
+                            cache.clearance(&self.vmaps_dir, current.map, from, to, agent)
+                        });
+                        collect(used);
+                        value
+                    } else {
+                        cache.clearance(&self.vmaps_dir, current.map, from, to, agent)
+                    };
                     last_contact[column] = to;
                 }
             }
         }
         frame.refresh_support_clearance();
-        Some(frame)
+        let source = source.filter(VisionAssetEvidence::current);
+        Some((frame, source))
     }
 
     /// Accept an authored waypoint only when MMAP projects it onto a nearby
@@ -5163,7 +5696,7 @@ impl MovementController {
                     });
                     position.point.z = if (position.point.x - waypoint.x)
                         .hypot(position.point.y - waypoint.y)
-                        < 0.01
+                        < ROUTED_WAYPOINT_CONTACT_EPSILON
                     {
                         waypoint.z
                     } else {
@@ -5605,12 +6138,29 @@ impl MovementController {
     }
 
     pub fn install_route(&self, plan: PlannedRoute, current: Vec3) {
+        self.install_route_with_end_policy(plan, current, ConnectorEndPolicy::LegacyRange);
+    }
+
+    /// Only an ordinary checked-horizon admission may select exact terminal
+    /// contact. Legacy connector/search callers keep their existing range.
+    pub fn install_checked_horizon_route(&self, plan: PlannedRoute, current: Vec3) {
+        self.install_route_with_end_policy(plan, current, ConnectorEndPolicy::CheckedEndpoint);
+    }
+
+    fn install_route_with_end_policy(
+        &self,
+        plan: PlannedRoute,
+        current: Vec3,
+        policy: ConnectorEndPolicy,
+    ) {
         *lock_recover(&self.geometry) = None;
         let revision = self
             .route_revision
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
-        *lock_recover(&self.route) = Some(RouteCursor::new(plan, current, revision));
+        let mut route = RouteCursor::new(plan, current, revision);
+        route.connector_end_policy = policy;
+        *lock_recover(&self.route) = Some(route);
         self.advance_route_cursor(current);
     }
 
@@ -5787,7 +6337,34 @@ impl MovementController {
         current: WorldPosition,
         step: MovementStep,
     ) -> Result<(), NavigationError> {
+        self.validate_local_geometry_capture(navigation, current, step, None)
+    }
+
+    fn validate_local_geometry_capture(
+        &self,
+        navigation: &NavigationData,
+        current: WorldPosition,
+        step: MovementStep,
+        mut assets: Option<&mut VisionAssetEvidence>,
+    ) -> Result<(), NavigationError> {
         let probes = local_segment_points(current.point, step.next);
+        if let Some(token) = assets.as_deref_mut() {
+            let mesh_probes: Vec<_> = probes
+                .as_ref()
+                .ok_or(NavigationError::LocalGeometryUnavailable)?
+                .iter()
+                .map(|&point| SurfaceProbe {
+                    point,
+                    raw_terrain_height: None,
+                    route_height: None,
+                    previous: None,
+                })
+                .collect();
+            let (_, used) = navigation.surface_candidates_with_assets(current.map, &mesh_probes);
+            if !used.is_some_and(|used| token.collect(used)) {
+                return Err(NavigationError::LocalGeometryUnavailable);
+            }
+        }
         let sample = probes
             .as_ref()
             .and_then(|probes| navigation.local_geometry_sample(current.map, probes));
@@ -5822,13 +6399,33 @@ impl MovementController {
                             )
                         });
                 if grade_ok {
-                    let (clearance, blocker) = lock_recover(&self.floors).clearance_evidence(
-                        &self.vmaps_dir,
-                        current.map,
-                        current.point,
-                        step.next,
-                        agent,
-                    );
+                    let (clearance, blocker) = if let Some(token) = assets {
+                        let mut floors = self
+                            .floors
+                            .try_lock()
+                            .map_err(|_| NavigationError::LocalGeometryUnavailable)?;
+                        let (evidence, used) = floors.with_asset_evidence(|floors| {
+                            floors.clearance_evidence(
+                                &self.vmaps_dir,
+                                current.map,
+                                current.point,
+                                step.next,
+                                agent,
+                            )
+                        });
+                        if !token.collect(used) {
+                            return Err(NavigationError::LocalGeometryUnavailable);
+                        }
+                        evidence
+                    } else {
+                        lock_recover(&self.floors).clearance_evidence(
+                            &self.vmaps_dir,
+                            current.map,
+                            current.point,
+                            step.next,
+                            agent,
+                        )
+                    };
                     static_clearance = Some(clearance);
                     static_blocker = blocker;
                     if sample.assess(
@@ -6082,7 +6679,11 @@ impl MovementController {
     ) -> Result<(Vec3, usize, bool, bool), NavigationError> {
         // A checked partial connector ends without authorizing a new raw
         // route or reporting arrival. The owner must replan to its goal.
-        if self.local_connector_end_reached(current, destination) {
+        if self.local_connector_end_reached(current, destination)
+            || lock_recover(&self.route)
+                .as_ref()
+                .is_some_and(|route| route.checked_endpoint_contact_mismatch(current, destination))
+        {
             return Err(NavigationError::RouteCursorMissing);
         }
         let needs_route = !self.route_is_ready(current, destination);
@@ -6121,12 +6722,19 @@ impl MovementController {
                 surfaces,
                 replan_at_end: false,
                 connector_prefix_len: 0,
+                connector_end_policy: ConnectorEndPolicy::LegacyRange,
                 index,
             });
         }
         self.advance_route_cursor(current.point);
         let guard = lock_recover(&self.route);
         let route = guard.as_ref().ok_or(NavigationError::RouteCursorMissing)?;
+        if route
+            .near_exact_intermediate_contact(current.point)
+            .is_some_and(|contact| !route.intermediate_forward_gap(current.point, contact))
+        {
+            return Err(NavigationError::RouteCursorMissing);
+        }
         Ok((
             route
                 .points
@@ -6153,7 +6761,12 @@ impl MovementController {
         while route.index + 1 < route.points.len() {
             let point = route.points[route.index];
             if route.index < route.connector_prefix_len {
-                if checked_ground_waypoint_reached(current, point) {
+                let reached = if route.exact_intermediate_contact_required() {
+                    checked_horizon_contact_matches(current, point)
+                } else {
+                    checked_ground_waypoint_reached(current, point)
+                };
+                if reached {
                     route.index += 1;
                     continue;
                 }
@@ -8173,6 +8786,538 @@ mod tests {
         )
         .unwrap()
         .with_maximum_step(0.7)
+    }
+
+    // Diagnostic-only generator: derive transition contact candidates from a
+    // full original goal route and actual asset-backed directed portal.
+    // No previously successful contact coordinate is a seed or rank input.
+    #[test]
+    #[ignore = "requires deployed assets; generate directed goal-floor transition contacts"]
+    fn generated_goal_floor_transition_contacts_from_full_corridor() {
+        use crate::detour::{GoalConnection, SurfaceIdentity, SurfaceKind};
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let cases = [
+            (
+                "marryk_full",
+                Vec3::new(-6150.69, 382.66635, 395.54282),
+                0.11190445,
+                Vec3::new(-6058.053, 387.79337, 393.2152),
+            ),
+            (
+                "marryk_first_block",
+                Vec3::new(-6133.918, 385.76337, 395.5425),
+                0.17451139,
+                Vec3::new(-6058.053, 387.79337, 393.2152),
+            ),
+            (
+                "durnan_road",
+                Vec3::new(-6196.882, 379.0652, 391.23016),
+                0.,
+                Vec3::new(-6058.379, 385.14322, 393.05124),
+            ),
+            (
+                "durnan_upper",
+                Vec3::new(-6089.253, 374.12634, 395.54214),
+                -0.3474587,
+                Vec3::new(-6058.379, 385.14322, 393.05124),
+            ),
+        ];
+        for (label, point, orientation, goal) in cases {
+            let c = lookahead_asset_controller(&root);
+            let nav = c.navigation.as_ref().unwrap();
+            let start = WorldPosition {
+                map: 0,
+                point,
+                orientation,
+            };
+            let started = Instant::now();
+            let stop = || started.elapsed() >= Duration::from_secs(12);
+            let raw = match c.plan_route_cancellable(start, goal, &stop) {
+                Ok(raw) if raw.integrity_issue().is_none() => raw,
+                result => {
+                    eprintln!("GENERATE {label} raw unavailable {result:?}");
+                    continue;
+                }
+            };
+            let physical = |point: Vec3, expected: SurfaceIdentity| -> Option<WorldPosition> {
+                if stop() {
+                    return None;
+                }
+                let agent = nav.ground_agent(start.map, &[[point.x, point.y, point.z]])?;
+                let z = lock_recover(&c.floors).verified_support_height(
+                    &c.vmaps_dir,
+                    start.map,
+                    point,
+                    agent,
+                )?;
+                if (z - point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS {
+                    return None;
+                }
+                let pose = WorldPosition {
+                    point: Vec3::new(point.x, point.y, z),
+                    ..start
+                };
+                let sample = nav.local_geometry_sample(start.map, &[[point.x, point.y, z]])?;
+                let surface = sample.exact_surfaces.first().copied().flatten()?;
+                (surface.kind == SurfaceKind::Ground
+                    && surface.identity == expected
+                    && nav.exact_ground_support_current(
+                        start.map,
+                        &[[point.x, point.y, z]],
+                        &[surface],
+                        &stop,
+                    ))
+                .then_some(pose)
+            };
+            let mut transitions = Vec::new();
+            for (index, (points, surfaces)) in raw
+                .points
+                .windows(2)
+                .zip(raw.surfaces.windows(2))
+                .enumerate()
+            {
+                let (Some(a), Some(b)) = (surfaces[0], surfaces[1]) else {
+                    continue;
+                };
+                if a.kind == SurfaceKind::Ground
+                    && b.kind == SurfaceKind::Ground
+                    && a.identity != b.identity
+                {
+                    let pair = [a.identity, b.identity];
+                    if transitions
+                        .last()
+                        .is_none_or(|(_, previous, _)| *previous != pair)
+                    {
+                        transitions.push((index, pair, points[0]));
+                    }
+                }
+            }
+            // Survey actual ordered corridor anchors nearest to the
+            // destination floor, not the current player's local radius.
+            // One existing cached local survey around the last eligible
+            // upper-to-lower transition covers nearby directed edges.
+            let Some((anchor_idx, _, anchor_point)) = transitions
+                .iter()
+                .rev()
+                .find(|(index, _, p)| {
+                    p.z > goal.z && raw.points.get(*index + 1).is_some_and(|n| n.z < p.z)
+                })
+                .or_else(|| transitions.last())
+            else {
+                continue;
+            };
+            let survey = match nav.local_ground_portals(
+                WorldPosition {
+                    point: *anchor_point,
+                    ..start
+                },
+                35.,
+                &stop,
+            ) {
+                Ok(s) => s,
+                Err(error) => {
+                    eprintln!("GENERATE {label} survey unavailable {error:?}");
+                    continue;
+                }
+            };
+            eprintln!(
+                "GENERATE {label} raw_cost={:?} transition_count={} survey_anchor_index={anchor_idx} anchor={anchor_point:?} portal_count={} complete={}",
+                raw.measurements(start),
+                transitions.len(),
+                survey.portals.len(),
+                survey.complete
+            );
+            type GeneratedContact = (
+                usize,
+                WorldPosition,
+                WorldPosition,
+                [SurfaceIdentity; 2],
+                [Vec3; 2],
+                f32,
+                WorldPosition,
+                Option<WorldPosition>,
+                bool,
+            );
+            let mut generated: Vec<GeneratedContact> = Vec::new();
+            for (index, pair, _) in &transitions {
+                if stop() {
+                    break;
+                }
+                for portal in &survey.portals {
+                    let direction = if portal.surfaces == *pair {
+                        0
+                    } else if portal.surfaces == [pair[1], pair[0]] {
+                        1
+                    } else {
+                        continue;
+                    };
+                    let Some(upper) = physical(portal.sides[direction].point, pair[0]) else {
+                        continue;
+                    };
+                    let Some(lower) = physical(portal.sides[1 - direction].point, pair[1]) else {
+                        continue;
+                    };
+                    let drop = upper.point.z - lower.point.z;
+                    if drop <= 0.01
+                        || (lower.point.z - goal.z).abs() >= (upper.point.z - goal.z).abs()
+                    {
+                        continue;
+                    }
+                    let upstream = (0..=*index)
+                        .rev()
+                        .take_while(|&ordinal| {
+                            raw.surfaces[ordinal].is_some_and(|surface| surface.identity == pair[0])
+                        })
+                        .filter_map(|ordinal| physical(raw.points[ordinal], pair[0]))
+                        .last();
+                    let wmo_contact = |pose: WorldPosition| {
+                        let probe = lock_recover(&c.floors).area_floor(
+                            &c.vmaps_dir,
+                            pose.map,
+                            pose.point,
+                        )?;
+                        let (z, area) = probe.contact?;
+                        ((z - pose.point.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS)
+                            .then_some((area, probe.placement?))
+                    };
+                    let upstream_wmo = upstream.and_then(wmo_contact);
+                    eprintln!(
+                        "GENERATE {label} upstream index={index} contact={upstream:?} wmo={:?} upper_side={upper:?}",
+                        upstream_wmo.as_ref().map(|(area, _)| area)
+                    );
+                    let [p, q] = portal.boundary;
+                    let (tx, ty) = (q.x - p.x, q.y - p.y);
+                    let length = tx.hypot(ty);
+                    if length <= 0.1 {
+                        continue;
+                    }
+                    let (nx, ny) = (
+                        upper.point.x - (p.x + q.x) * 0.5,
+                        upper.point.y - (p.y + q.y) * 0.5,
+                    );
+                    let normal = nx.hypot(ny);
+                    if normal <= 0.1 {
+                        continue;
+                    }
+                    eprintln!(
+                        "GENERATE {label} descending index={index} pair={pair:?} boundary={:?} drop={drop}",
+                        portal.boundary
+                    );
+                    // Bounded deterministic tangent/inward contact candidates.
+                    for fraction in [0.15_f32, 0.35, 0.5, 0.65, 0.85] {
+                        for inset in [0.4_f32, 0.8, 1.6, 2.4] {
+                            if stop() {
+                                break;
+                            }
+                            let sample = Vec3::new(
+                                p.x + tx * fraction + nx / normal * inset,
+                                p.y + ty * fraction + ny / normal * inset,
+                                portal.sides[direction].point.z,
+                            );
+                            let Some(contact) = physical(sample, pair[0]) else {
+                                continue;
+                            };
+                            if generated.iter().any(|(_, c, _, previous, _, _, _, _, _)| {
+                                *previous == *pair && c.point.distance(contact.point) < 0.1
+                            }) {
+                                continue;
+                            }
+                            let same_wmo = upstream_wmo
+                                .as_ref()
+                                .zip(wmo_contact(contact).as_ref())
+                                .is_some_and(|(before, current)| before == current);
+                            generated.push((
+                                *index,
+                                contact,
+                                lower,
+                                *pair,
+                                portal.boundary,
+                                drop,
+                                upper,
+                                upstream,
+                                same_wmo,
+                            ));
+                        }
+                    }
+                }
+            }
+            generated.sort_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    start
+                        .point
+                        .distance(a.1.point)
+                        .total_cmp(&start.point.distance(b.1.point))
+                })
+            });
+            eprintln!(
+                "GENERATE {label} contacts={} elapsed_ms={} cutoff={}",
+                generated.len(),
+                started.elapsed().as_millis(),
+                stop()
+            );
+            let request = GroundStaticJoinRequest {
+                context: GroundPreviewContext {
+                    stamp: ValidityStamp::default(),
+                    character: 1,
+                },
+                current: start,
+                destination: goal,
+                maximum_step: 0.7,
+                acceptable_range: 0.6,
+                use_3d_arrival: true,
+            };
+            // Diagnostic-only projection. Never claim future path points as
+            // server observations. Reuse positive exact horizon proof at
+            // the actual test origin/seams, and veto loops or reverse legs.
+            let chain = |initial: &PlannedRoute,
+                         initial_request: GroundStaticJoinRequest,
+                         fresh: bool| {
+                let mut path = vec![initial_request.current];
+                let mut arc = 0_f32;
+                let mut proof =
+                    c.checked_ground_horizon(initial, initial_request, &stop, |_, _| true);
+                let mut completed = 0;
+                for _ in 0..4 {
+                    let Some(segment) = proof.take() else {
+                        break;
+                    };
+                    if stop() || segment.segment.points().first() != path.last().map(|p| &p.point) {
+                        break;
+                    }
+                    let mut valid = true;
+                    for &point in segment.segment.points().iter().skip(1) {
+                        let current = path.last().unwrap().point;
+                        let length = current.distance(point);
+                        if !(length > 0. && length <= 0.71) {
+                            valid = false;
+                            break;
+                        }
+                        if path.len() >= 2 {
+                            let before = path[path.len() - 2].point;
+                            let (dx, dy) = (current.x - before.x, current.y - before.y);
+                            let (ex, ey) = (point.x - current.x, point.y - current.y);
+                            if dx * ex + dy * ey < -0.65 * dx.hypot(dy) * ex.hypot(ey) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if path
+                            .iter()
+                            .take(path.len().saturating_sub(5))
+                            .any(|old| old.point.distance(point) < 0.85)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        arc += length;
+                        path.push(WorldPosition {
+                            point,
+                            ..segment.endpoint
+                        });
+                    }
+                    if !valid {
+                        break;
+                    }
+                    completed += 1;
+                    let endpoint = segment.endpoint;
+                    if endpoint.point.distance(initial_request.destination)
+                        <= initial_request.acceptable_range
+                    {
+                        break;
+                    }
+                    let next_request = GroundStaticJoinRequest {
+                        current: endpoint,
+                        ..initial_request
+                    };
+                    proof = segment.continuation_hint.as_ref().and_then(|hint| {
+                        c.checked_ground_horizon(hint, next_request, &stop, |_, _| true)
+                    });
+                    if proof.is_none() && fresh {
+                        proof = c
+                            .plan_route_cancellable(endpoint, initial_request.destination, &stop)
+                            .ok()
+                            .filter(|raw| raw.integrity_issue().is_none())
+                            .and_then(|raw| {
+                                c.checked_ground_horizon(&raw, next_request, &stop, |_, _| true)
+                            });
+                    }
+                }
+                (path, arc, completed)
+            };
+            let mut qualified = Vec::new();
+            for (index, contact, lower, pair, boundary, drop, upper, upstream, same_wmo) in
+                generated.into_iter().take(48)
+            {
+                if stop() {
+                    break;
+                }
+                // Actual strict contact-to-goal execution proof; require the
+                // same finite directed boundary and lower support on the
+                // independently checked horizon, not merely a graph link.
+                let Ok(onward) = c.plan_route_cancellable(contact, goal, &stop) else {
+                    continue;
+                };
+                if onward.integrity_issue().is_some() {
+                    continue;
+                }
+                let (mut path, mut onward_arc, mut onward_strips) = chain(
+                    &onward,
+                    GroundStaticJoinRequest {
+                        current: contact,
+                        ..request
+                    },
+                    true,
+                );
+                let verifies = |path: &[WorldPosition]| {
+                    crosses_exact_ground_portal(path, boundary)
+                        && path.iter().skip(1).any(|&pose| {
+                            c.ground_surface_identity(pose) == Some(pair[1])
+                                && pose.point.z < contact.point.z
+                        })
+                };
+                let mut onward_origin = contact;
+                // If exact center does not certify the crossing, screen
+                // distinct own-surface, same WMO contacts inside the original
+                // stage arrival envelope; execution tests still require the
+                // actual arrival pose and current proof.
+                if !verifies(&path) {
+                    for radius in [0.25_f32, 0.5] {
+                        for heading in [0., 45., 90., 135., 180., 225., 270., 315.] {
+                            if stop() {
+                                break;
+                            }
+                            let (sin, cos) = (heading as f32).to_radians().sin_cos();
+                            let sample = Vec3::new(
+                                contact.point.x + radius * cos,
+                                contact.point.y + radius * sin,
+                                contact.point.z,
+                            );
+                            let Some(pose) = physical(sample, pair[0]) else {
+                                continue;
+                            };
+                            if pose.point.distance(contact.point) > 0.6 {
+                                continue;
+                            }
+                            let Ok(candidate) = c.plan_route_cancellable(pose, goal, &stop) else {
+                                continue;
+                            };
+                            if candidate.integrity_issue().is_some() {
+                                continue;
+                            }
+                            let (candidate_path, candidate_arc, candidate_strips) = chain(
+                                &candidate,
+                                GroundStaticJoinRequest {
+                                    current: pose,
+                                    ..request
+                                },
+                                true,
+                            );
+                            if verifies(&candidate_path) {
+                                path = candidate_path;
+                                onward_arc = candidate_arc;
+                                onward_strips = candidate_strips;
+                                onward_origin = pose;
+                                break;
+                            }
+                        }
+                        if verifies(&path) {
+                            break;
+                        }
+                    }
+                }
+                let crossed = crosses_exact_ground_portal(&path, boundary);
+                let lower_hit = path.iter().skip(1).any(|&pose| {
+                    c.ground_surface_identity(pose) == Some(pair[1])
+                        && pose.point.z < contact.point.z
+                });
+                let onward_endpoint = *path.last().unwrap();
+                let connection = c.rank_goal_openings(
+                    contact,
+                    goal,
+                    0.6,
+                    Some(&onward),
+                    &[onward_endpoint.point],
+                    &stop,
+                );
+                let connected = connection
+                    .iter()
+                    .any(|candidate| candidate.connection == GoalConnection::Connected);
+                let approach = match c.plan_route_cancellable(start, contact.point, &stop) {
+                    Ok(p) if p.integrity_issue().is_none() => p,
+                    _ => continue,
+                };
+                let Some(first) = c.checked_ground_horizon(
+                    &approach,
+                    GroundStaticJoinRequest {
+                        destination: contact.point,
+                        ..request
+                    },
+                    &stop,
+                    |_, _| true,
+                ) else {
+                    continue;
+                };
+                let (approach_path, approach_arc, approach_strips) = chain(
+                    &approach,
+                    GroundStaticJoinRequest {
+                        destination: contact.point,
+                        ..request
+                    },
+                    false,
+                );
+                let approach_reached = approach_path
+                    .last()
+                    .is_some_and(|pose| pose.point.distance(contact.point) <= 0.6);
+                let total = approach
+                    .measurements(start)
+                    .unwrap()
+                    .planned_polyline
+                    .three_d_yards
+                    + onward
+                        .measurements(contact)
+                        .unwrap()
+                        .planned_polyline
+                        .three_d_yards;
+                let upstream_delta = upstream.map_or(f32::INFINITY, |reference| {
+                    (reference.point.z - contact.point.z).abs()
+                });
+                let upper_approach =
+                    same_wmo && upstream.is_some() && contact.point.z >= upper.point.z;
+                let score = serde_json::json!({"upper_side":upper,"upstream":upstream,"same_wmo":same_wmo,"upstream_height_delta":upstream_delta.is_finite().then_some(upstream_delta),"upper_approach":upper_approach,"label":label,"source":start,"goal":goal,"range":0.6,"index":index,"contact":contact,"upper":pair[0],"lower":pair[1],"boundary":boundary,"drop":drop,
+                    "lower_support":lower,"crossed":crossed,"lower_hit":lower_hit,"connection":format!("{connection:?}"),"connected":connected,
+                    "initial_endpoint":first.endpoint,"onward_endpoint":onward_endpoint,"onward_origin":onward_origin,"onward_strips":onward_strips,"onward_arc":onward_arc,"approach_strips":approach_strips,"approach_arc":approach_arc,"approach_reached":approach_reached,"raw_total":total});
+                eprintln!("GENERATED CANDIDATE {score}");
+                if crossed && lower_hit && total.is_finite() {
+                    qualified.push((!upper_approach, upstream_delta, !connected, total, score));
+                }
+            }
+            // Preserve original cost/connected rank and separately evaluate
+            // the actual upstream approach contact rank. Unknown upstream
+            // evidence is not a proof that a contact is unusable.
+            let original = qualified
+                .iter()
+                .min_by(|a, b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+                .map(|x| x.4.clone());
+            eprintln!(
+                "GENERATED ORIGINAL RANK {label} {}",
+                serde_json::json!(original)
+            );
+            qualified.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.total_cmp(&b.3))
+            });
+            assert!(survey.assets_current());
+            let best = qualified.first().map(|x| &x.4);
+            eprintln!(
+                "GENERATED WINNER {label} {} qualified={} cutoff={} elapsed_ms={}",
+                serde_json::json!(best),
+                qualified.len(),
+                stop(),
+                started.elapsed().as_millis()
+            );
+        }
     }
 
     #[test]
@@ -10699,6 +11844,18 @@ mod tests {
         assert!((heading.0 - std::f32::consts::FRAC_PI_2).abs() < 0.001);
         assert_eq!(heading.1, Some(1));
         assert_eq!(controller.route_snapshot(), snapshot);
+        let accepted = WorldPosition {
+            orientation: -1.1109774,
+            ..current
+        };
+        assert_eq!(
+            controller.local_vision_context_for_survey(accepted, destination, true),
+            Some((accepted.orientation, Some(1)))
+        );
+        assert_eq!(
+            controller.local_vision_context_for_survey(accepted, destination, false),
+            Some(heading)
+        );
         assert_eq!(
             controller.local_vision_context(current, Vec3::new(20., 0., 0.)),
             Some((0., None)),
@@ -10709,9 +11866,712 @@ mod tests {
             Some((0., None))
         );
         assert_eq!(
+            controller.local_vision_context_for_survey(accepted, destination, true),
+            Some((accepted.orientation, None))
+        );
+        assert!(
+            controller
+                .local_vision_context_for_survey(
+                    WorldPosition {
+                        orientation: f32::NAN,
+                        ..accepted
+                    },
+                    destination,
+                    true
+                )
+                .is_none()
+        );
+        assert_eq!(
             controller.local_vision_context(current, current.point),
             None
         );
+    }
+
+    #[test]
+    #[ignore = "requires deployed assets; captured cave ordinary checked turn residue and exact onward"]
+    fn recorded_cave_checked_turn_residual_geometry_diagnostic() {
+        // Final live run1798369229877-14406 seq92/94: exact intended
+        // waypoint, actual accepted short pose and following route points.
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let nav = c.navigation.as_ref().unwrap();
+        let actual = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6526.407, 468.64838, 388.54584),
+            orientation: -2.7247498,
+        };
+        let intended = Vec3::new(-6526.4575, 468.62607, 388.54294);
+        let bad = Vec3::new(-6526.9062, 468.18518, 388.6054);
+        let onward = Vec3::new(-6526.9336, 468.15997, 388.609);
+        let end = Vec3::new(-6527.313, 467.5764, 388.5492);
+        let step = |from: WorldPosition, to: Vec3| MovementStep {
+            next: to,
+            ground_heights: None,
+            remaining: from.point.distance(to),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: to,
+        };
+        let probe = c.isolated_probe(0.7);
+        assert_eq!(
+            probe.validate_local_geometry(nav, actual, step(actual, bad)),
+            Err(NavigationError::LocalGeometryBlocked)
+        );
+        eprintln!("CAVE TURN DIRECT FAIL {:?}", probe.geometry_snapshot());
+        assert!(checked_ground_waypoint_reached(actual.point, intended));
+        assert!(!checked_horizon_contact_matches(actual.point, intended));
+        let mut here = actual;
+        for next in [intended, onward, end] {
+            let result = probe.validate_local_geometry(nav, here, step(here, next));
+            eprintln!(
+                "CAVE TURN EXACT {:?}->{next:?} result={result:?} geometry={:?}",
+                here.point,
+                probe.geometry_snapshot()
+            );
+            assert!(result.is_ok());
+            assert!(probe.strictly_clear_ground_step(here, next));
+            here.point = next;
+        }
+        // Reconstruct the exact deployed checked suffix from seq91/92/94.
+        // This is fixture-only captured geometry, not an introduced route.
+        let prior = Vec3::new(-6525.82, 468.90854, 388.58023);
+        let goal = Vec3::new(-6508.82, 300.758, 370.446);
+        let points = vec![prior, intended, onward, end];
+        let surfaces = nav.route_surfaces(
+            0,
+            &points.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>(),
+        );
+        let mut plan = planned_route(0, goal, points, surfaces).unwrap();
+        plan.replan_at_end = true;
+        plan.connector_prefix_len = 4;
+        c.install_checked_horizon_route(plan.clone(), actual.point);
+        let contact = c
+            .checked_horizon_proactive_turn_contact(actual, goal)
+            .expect("precision contact prevents original support hole");
+        let positive = c
+            .next_step_with_3d_arrival(actual, goal, 18., LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(positive.next, intended);
+        assert!(c.strictly_clear_ground_step(actual, positive.next));
+        assert!(c.checked_horizon_turn_contact_matches(
+            WorldPosition {
+                point: intended,
+                ..actual
+            },
+            goal,
+            contact,
+            intended
+        ));
+        // Preserve the post-skip recovery regression as a distinct state:
+        // reproduce the old already-advanced cursor from the capture.
+        c.install_checked_horizon_route(plan.clone(), actual.point);
+        lock_recover(&c.route).as_mut().unwrap().index = 2;
+        let revision = c.installed_route_revision().unwrap();
+        let fail = || {
+            assert_eq!(
+                c.validate_local_geometry(nav, actual, step(actual, bad)),
+                Err(NavigationError::LocalGeometryBlocked)
+            );
+        };
+        fail();
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(actual, goal, 0.01, &mut 0, |_, _| true)
+                .is_none()
+        );
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(actual, goal, 0.7, &mut 1, |_, _| true)
+                .is_none()
+        );
+        let mut rejected = 0;
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(
+                actual,
+                goal,
+                0.7,
+                &mut rejected,
+                |_, _| false
+            )
+            .is_none()
+        );
+        assert_eq!(rejected, 1, "reserve even rejected proof");
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(
+                actual,
+                goal,
+                0.7,
+                &mut rejected,
+                |_, _| true
+            )
+            .is_none()
+        );
+        let (turn, residual) = c
+            .checked_horizon_turn_residual_after_failure(actual, goal, 0.6849138, &mut 0, |_, _| {
+                true
+            })
+            .expect("exact skipped checked corner recovery");
+        assert_eq!(turn.revision, revision);
+        assert_eq!(turn.index, 1);
+        assert_eq!(residual.next, intended);
+        assert_eq!(turn.onward, onward);
+        assert!(c.strictly_clear_ground_step(actual, residual.next));
+        assert_eq!(c.route_snapshot().unwrap()["index"], 2);
+        let reached = WorldPosition {
+            point: intended,
+            ..actual
+        };
+        assert!(c.checked_horizon_turn_contact_matches(reached, goal, turn, turn.contact));
+        assert!(!c.checked_horizon_turn_contact_matches(actual, goal, turn, turn.contact));
+        assert!(!c.local_connector_end_reached(reached, goal));
+        let next = c
+            .next_step_with_3d_arrival(reached, goal, 18., LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        assert!(c.strictly_clear_ground_step(reached, next.next));
+        assert_eq!(next.next, onward);
+        let mut missing = plan.clone();
+        missing.surfaces[1] = None;
+        c.install_checked_horizon_route(missing, actual.point);
+        fail();
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(actual, goal, 0.7, &mut 0, |_, _| true)
+                .is_none()
+        );
+        c.install_route(plan, actual.point);
+        fail();
+        assert!(
+            c.checked_horizon_turn_residual_after_failure(actual, goal, 0.7, &mut 0, |_, _| true)
+                .is_none()
+        );
+        assert!(!c.checked_horizon_turn_contact_matches(reached, goal, turn, turn.contact));
+    }
+
+    #[test]
+    #[ignore = "requires deployed assets; exact deep cave grade failure diagnostic"]
+    fn recorded_deep_cave_checked_turn_grade_diagnostic() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = lookahead_asset_controller(&root);
+        let nav = c.navigation.as_ref().unwrap();
+        let actual = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6472.6934, 350.9532, 378.15063),
+            orientation: -2.536_265,
+        };
+        let prior = Vec3::new(-6472.1753, 351.26477, 378.1986);
+        let intended = Vec3::new(-6472.769, 350.9008, 378.14307);
+        let bad = Vec3::new(-6472.869, 350.27634, 378.13223);
+        let onward = Vec3::new(-6472.8857, 350.21228, 378.1254);
+        let end = Vec3::new(-6472.996, 349.5258, 378.05838);
+        let goal = Vec3::new(-6508.82, 300.758, 370.446);
+        let old_pass = Vec3::new(-6472.7476, 350.91476, 378.1452);
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        let step = |from: WorldPosition, to: Vec3| MovementStep {
+            next: to,
+            ground_heights: None,
+            remaining: from.point.distance(to),
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: to,
+        };
+        let surfaces = nav.route_surfaces(0, &[xyz(prior), xyz(intended), xyz(onward), xyz(end)]);
+        eprintln!("DEEP CAVE ROUTE SURFACES {surfaces:?}");
+        let agent = nav
+            .ground_agent(0, &[xyz(actual.point), xyz(intended), xyz(onward)])
+            .unwrap();
+        for point in [prior, actual.point, intended, old_pass, onward] {
+            let pose = WorldPosition { point, ..actual };
+            eprintln!(
+                "DEEP CAVE CONTACT {point:?} nearest={:?} physical={:?} own={:?}",
+                nav.route_surfaces(0, &[xyz(point)]),
+                c.resolve_ground_z(pose, GroundZMode::PhysicalSupport(agent), &|| false),
+                surfaces
+                    .iter()
+                    .flatten()
+                    .map(|&surface| nav.exact_own_ground_surface_current(surface, xyz(point)))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let probe = c.isolated_probe(0.7);
+        let direct = probe.validate_local_geometry(nav, actual, step(actual, bad));
+        eprintln!(
+            "DEEP CAVE DIRECT {direct:?} {:?}",
+            probe.geometry_snapshot()
+        );
+        assert_eq!(direct, Err(NavigationError::FloorDiscontinuity));
+        assert!(checked_ground_waypoint_reached(actual.point, intended));
+        assert!(!checked_horizon_contact_matches(actual.point, intended));
+        for (from, to) in [
+            (actual.point, intended),
+            (intended, onward),
+            (old_pass, onward),
+            (intended, end),
+        ] {
+            let pose = WorldPosition {
+                point: from,
+                ..actual
+            };
+            let result = probe.validate_local_geometry(nav, pose, step(pose, to));
+            if result.is_ok() {
+                let guard = lock_recover(&probe.geometry);
+                let evidence = guard.as_ref().unwrap();
+                let points = evidence.probes.as_ref().unwrap();
+                let exact = evidence
+                    .sample
+                    .as_ref()
+                    .unwrap()
+                    .exact_surfaces
+                    .iter()
+                    .copied()
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap();
+                eprintln!(
+                    "DEEP CAVE EXACT CHAIN {from:?}->{to:?} valid={} evidence={exact:?}",
+                    nav.exact_ground_support_current(0, points, &exact, &|| false)
+                );
+            }
+            eprintln!(
+                "DEEP CAVE LEG {from:?}->{to:?} result={result:?} strict={} geometry={:?}",
+                probe.strictly_clear_ground_step(pose, to),
+                probe.geometry_snapshot()
+            );
+        }
+        // Actual preceding accepted prediction (seq529), rather than the
+        // planned prior contact. Inspect exact live support alternatives.
+        let before = WorldPosition {
+            point: Vec3::new(-6_472.115, 351.35324, 378.20316),
+            ..actual
+        };
+        let before_result = probe.validate_local_geometry(nav, before, step(before, actual.point));
+        eprintln!(
+            "DEEP CAVE PRECEDING {before_result:?} {:?}",
+            probe.geometry_snapshot()
+        );
+        let old_contact = probe.observed_step_support_surface(actual).unwrap();
+        let prior_surface = surfaces[0].unwrap();
+        let onward_surface = surfaces[2].unwrap();
+        eprintln!(
+            "DEEP CAVE ADJACENCY old={:?} new={:?}",
+            nav.adjacent_ground_surfaces(
+                0,
+                [xyz(before.point), xyz(actual.point)],
+                [prior_surface.identity, old_contact.identity]
+            ),
+            nav.adjacent_ground_surfaces(
+                0,
+                [xyz(intended), xyz(onward)],
+                [old_contact.identity, onward_surface.identity]
+            )
+        );
+        for point in [
+            before.point,
+            actual.point,
+            Vec3::new(
+                (actual.point.x + intended.x) * 0.5,
+                (actual.point.y + intended.y) * 0.5,
+                (actual.point.z + intended.z) * 0.5,
+            ),
+            intended,
+            onward,
+        ] {
+            let observation = nav
+                .surface_candidates(
+                    0,
+                    &[SurfaceProbe {
+                        point: xyz(point),
+                        raw_terrain_height: None,
+                        route_height: None,
+                        previous: None,
+                    }],
+                )
+                .remove(0);
+            let physics =
+                lock_recover(&c.floors).verified_support_height(&c.vmaps_dir, 0, point, agent);
+            eprintln!(
+                "DEEP CAVE OWN CHAIN point={point:?} physical={physics:?} complete={} alternatives={:?}",
+                !observation.truncated, observation.candidates
+            );
+            for candidate in observation.candidates {
+                let surface = RouteSurface {
+                    identity: candidate.identity,
+                    height: candidate.height,
+                    flags: candidate.flags,
+                    kind: candidate.kind,
+                    area: candidate.area,
+                    ..old_contact
+                };
+                if let Some(own) = nav.exact_own_ground_surface_current(surface, xyz(point)) {
+                    eprintln!(
+                        "DEEP CAVE OWN ALTERNATIVE point={point:?} own={own:?} reciprocal={:?} same_height={}",
+                        nav.adjacent_ground_surfaces(
+                            0,
+                            [xyz(point), xyz(point)],
+                            [old_contact.identity, own.identity]
+                        ),
+                        crate::vmap::FloorCache::contact_matches_pose(
+                            own.height,
+                            Vec3::new(
+                                point.x,
+                                point.y,
+                                nav.exact_own_ground_surface_current(old_contact, xyz(point))
+                                    .map_or(f32::NAN, |s| s.height)
+                            )
+                        )
+                    );
+                }
+            }
+        }
+        // All fifteen exact installed route27 contacts from seq522–531.
+        let full = vec![
+            Vec3::new(-6469.835, 354.74033, 378.11646),
+            Vec3::new(-6470.2207, 354.1563, 378.1181),
+            Vec3::new(-6470.609, 353.5762, 378.14935),
+            Vec3::new(-6470.999, 352.99768, 378.18036),
+            Vec3::new(-6471.391, 352.42017, 378.21124),
+            Vec3::new(-6471.783, 351.84225, 378.22858),
+            prior,
+            intended,
+            onward,
+            end,
+            Vec3::new(-6473.105, 348.83896, 377.99146),
+            Vec3::new(-6473.21, 348.15152, 377.92487),
+            Vec3::new(-6473.305, 347.4626, 377.85904),
+            Vec3::new(-6473.3896, 346.7722, 377.79413),
+            Vec3::new(-6473.4736, 346.0872, 377.68686),
+        ];
+        let source = planned_route(
+            0,
+            goal,
+            full.clone(),
+            nav.route_surfaces(0, &full.iter().copied().map(xyz).collect::<Vec<_>>()),
+        )
+        .unwrap();
+        let start = WorldPosition {
+            point: full[0],
+            orientation: -2.1534052,
+            ..actual
+        };
+        let legs = full
+            .windows(2)
+            .map(|pair| {
+                (
+                    WorldPosition {
+                        point: pair[0],
+                        ..start
+                    },
+                    pair[1],
+                )
+            })
+            .collect::<Vec<_>>();
+        let rebuilt = c
+            .checked_connector_segments(start, goal, legs.clone(), &source, &|| false)
+            .unwrap();
+        eprintln!(
+            "DEEP CAVE FULL METADATA {:?} {:?}",
+            rebuilt.surfaces[7], rebuilt.surfaces[8]
+        );
+        for (from, to) in &legs {
+            let result = probe.validate_local_geometry(nav, *from, step(*from, *to));
+            eprintln!(
+                "DEEP CAVE FULL LEG {:?}->{to:?} result={result:?} exact={:?}",
+                from.point,
+                probe.observed_step_support_surface(WorldPosition {
+                    point: *to,
+                    ..*from
+                })
+            );
+        }
+        eprintln!(
+            "DEEP CAVE FULL OWN {:?} {:?} {:?}",
+            nav.exact_own_ground_surface_current(rebuilt.surfaces[7].unwrap(), xyz(actual.point)),
+            nav.exact_own_ground_surface_current(rebuilt.surfaces[7].unwrap(), xyz(intended)),
+            nav.exact_own_ground_surface_current(rebuilt.surfaces[8].unwrap(), xyz(onward))
+        );
+        let mut plan = rebuilt;
+        plan.replan_at_end = true;
+        plan.connector_prefix_len = plan.points.len();
+        // The production cursor holds this exact intermediate contact.
+        // No route replacement, cursor rewind, or alternate surface.
+        let exact = c.isolated_probe(0.7009684);
+        exact.install_checked_horizon_route(plan.clone(), start.point);
+        for point in &full[..7] {
+            exact
+                .next_step_with_3d_arrival(
+                    WorldPosition {
+                        point: *point,
+                        ..actual
+                    },
+                    goal,
+                    18.,
+                    LocomotionMode::Ground,
+                    true,
+                )
+                .unwrap();
+        }
+        {
+            let guard = lock_recover(&exact.route);
+            let cursor = guard.as_ref().unwrap();
+            assert_eq!(cursor.index, 7);
+            assert_eq!(
+                cursor.connector_end_policy,
+                ConnectorEndPolicy::CheckedEndpoint
+            );
+            assert_ne!(
+                cursor.surfaces[7].unwrap().identity,
+                cursor.surfaces[8].unwrap().identity
+            );
+            assert!(checked_ground_waypoint_reached(
+                actual.point,
+                cursor.points[7]
+            ));
+            assert!(!checked_horizon_contact_matches(
+                actual.point,
+                cursor.points[7]
+            ));
+        }
+        // A nearby position outside the incoming forward half-space or
+        // purely vertical correction never authorizes a residual.
+        let past = WorldPosition {
+            point: Vec3::new(intended.x - 0.03, intended.y - 0.02, intended.z),
+            ..actual
+        };
+        let vertical = WorldPosition {
+            point: Vec3::new(intended.x, intended.y, intended.z + 0.05),
+            ..actual
+        };
+        for invalid in [past, vertical] {
+            assert!(exact.checked_horizon_endpoint_needs_replan(invalid, goal));
+            assert!(
+                exact
+                    .checked_horizon_proactive_turn_contact(invalid, goal)
+                    .is_none()
+            );
+        }
+        // Same-surface metadata is not a precision trigger.
+        let mut same = lock_recover(&exact.route).as_ref().unwrap().clone();
+        same.surfaces[8] = same.surfaces[7];
+        assert!(!same.exact_intermediate_contact_required());
+        let contact = exact
+            .checked_horizon_proactive_turn_contact(actual, goal)
+            .unwrap();
+        let short = exact
+            .clone()
+            .with_maximum_step(0.05)
+            .next_step_with_3d_arrival(actual, goal, 18., LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        assert!(exact.strictly_clear_ground_step(actual, short.next));
+        assert!(actual.point.distance(short.next) <= 0.05);
+        assert!(!checked_horizon_contact_matches(short.next, intended));
+        assert_eq!(exact.route_snapshot().unwrap()["index"], 7);
+        assert!(!exact.checked_horizon_turn_contact_matches(
+            WorldPosition {
+                point: intended,
+                ..actual
+            },
+            goal,
+            contact,
+            intended
+        ));
+        assert_eq!(contact.index, 7);
+        assert!(contact.pre_advance);
+        // The proof is keyed to the exact sent point, not a rounded
+        // intended waypoint, when normal grounding ends within .01.
+        let shifted = Vec3::new(intended.x + 0.004, intended.y, intended.z);
+        assert_ne!(shifted, intended);
+        assert!(checked_horizon_contact_matches(shifted, intended));
+        exact
+            .validate_local_geometry(nav, actual, step(actual, shifted))
+            .unwrap();
+        let shifted_pose = WorldPosition {
+            point: shifted,
+            ..actual
+        };
+        assert!(exact.checked_horizon_turn_contact_matches(shifted_pose, goal, contact, shifted));
+        assert!(!exact.checked_horizon_turn_contact_matches(shifted_pose, goal, contact, intended));
+
+        let residual = exact
+            .next_step_with_3d_arrival(actual, goal, 18., LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "DEEP CAVE PROACTIVE normal residual={residual:?} geometry={:?}",
+            exact.geometry_snapshot()
+        );
+        assert_eq!(residual.next, intended);
+        assert!(exact.strictly_clear_ground_step(actual, residual.next));
+        assert_eq!(exact.route_snapshot().unwrap()["index"], 7);
+        let accepted = WorldPosition {
+            point: residual.next,
+            ..actual
+        };
+        assert!(exact.checked_horizon_turn_contact_matches(accepted, goal, contact, residual.next));
+        assert!(!exact.checked_horizon_turn_contact_matches(actual, goal, contact, residual.next));
+        let mut stale = contact;
+        stale.revision += 1;
+        assert!(!exact.checked_horizon_turn_contact_matches(accepted, goal, stale, residual.next));
+        let next = exact
+            .next_step_with_3d_arrival(accepted, goal, 18., LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "DEEP CAVE PROACTIVE actual accepted contact onward={next:?} geometry={:?}",
+            exact.geometry_snapshot()
+        );
+        assert_eq!(next.next, onward);
+        assert!(exact.strictly_clear_ground_step(accepted, next.next));
+        assert_eq!(exact.route_snapshot().unwrap()["index"], 8);
+        c.install_route(plan, start.point);
+        for point in &full[..7] {
+            let _ = c
+                .next_step_with_3d_arrival(
+                    WorldPosition {
+                        point: *point,
+                        ..actual
+                    },
+                    goal,
+                    18.,
+                    LocomotionMode::Ground,
+                    true,
+                )
+                .unwrap();
+        }
+        let result = c.next_step_with_3d_arrival(actual, goal, 18., LocomotionMode::Ground, true);
+        eprintln!(
+            "DEEP CAVE INSTALLED {result:?} route={:?} geometry={:?}",
+            c.route_snapshot(),
+            c.geometry_snapshot()
+        );
+        assert_eq!(result.unwrap_err(), NavigationError::FloorDiscontinuity);
+    }
+
+    #[test]
+    #[ignore = "requires deployed assets; exact recorded ordinary horizon residuals"]
+    fn recorded_checked_horizon_endpoint_consumes_both_residuals_without_legacy_range_change() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = lookahead_asset_controller(&root);
+        let nav = c.navigation.as_ref().unwrap();
+        let goal = Vec3::new(-6222.47, 688.973, 385.002);
+        let endpoint = Vec3::new(-6073.201, 385.77606, 393.59787);
+        for point in [
+            Vec3::new(-6073.116, 385.7645, 393.5977),
+            Vec3::new(-6073.0913, 385.7611, 393.59763),
+        ] {
+            let origin = WorldPosition {
+                map: 0,
+                point,
+                orientation: -2.30607,
+            };
+            let surfaces = nav.route_surfaces(
+                0,
+                &[
+                    [point.x, point.y, point.z],
+                    [endpoint.x, endpoint.y, endpoint.z],
+                ],
+            );
+            let mut plan = planned_route(0, goal, vec![point, endpoint], surfaces).unwrap();
+            plan.replan_at_end = true;
+            plan.connector_prefix_len = 2;
+            // The very same physical source retains legacy approximate endpoint semantics.
+            c.install_route(plan.clone(), point);
+            assert!(c.local_connector_end_reached(origin, goal));
+            c.install_checked_horizon_route(plan.clone(), point);
+            assert!(c.route_is_ready(origin, goal));
+            assert!(!c.local_connector_end_reached(origin, goal));
+            assert_eq!(
+                c.checked_horizon_endpoint_residual(origin, goal),
+                Some(endpoint)
+            );
+            let step = c
+                .next_step_with_3d_arrival(origin, goal, 5., LocomotionMode::Ground, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(step.next, endpoint);
+            assert!(c.strictly_clear_ground_step(origin, step.next));
+            let reached = WorldPosition {
+                point: step.next,
+                ..origin
+            };
+            assert!(c.local_connector_end_reached(reached, goal));
+            assert!(!c.route_is_ready(reached, goal));
+            assert_eq!(
+                c.next_step_with_3d_arrival(reached, goal, 5., LocomotionMode::Ground, true),
+                Err(NavigationError::RouteCursorMissing)
+            );
+            // Same XY, wrong floor cannot cause vertical-only movement or seam credit.
+            let wrong = WorldPosition {
+                point: Vec3 {
+                    z: endpoint.z + 0.5,
+                    ..endpoint
+                },
+                ..origin
+            };
+            assert!(!c.local_connector_end_reached(wrong, goal));
+            assert!(!c.route_is_ready(wrong, goal));
+            assert_eq!(
+                c.next_step_with_3d_arrival(wrong, goal, 5., LocomotionMode::Ground, true),
+                Err(NavigationError::RouteCursorMissing)
+            );
+            let past = WorldPosition {
+                point: Vec3::new(
+                    endpoint.x + (endpoint.x - point.x) * 0.5,
+                    endpoint.y + (endpoint.y - point.y) * 0.5,
+                    endpoint.z,
+                ),
+                ..origin
+            };
+            assert!(c.checked_horizon_endpoint_needs_replan(past, goal));
+            assert!(!c.local_connector_end_reached(past, goal));
+            assert!(c.checked_horizon_endpoint_residual(past, goal).is_none());
+            assert!(!c.route_is_ready(past, goal));
+            // Reached exact endpoint yields the actual static witness and a strict onward strip.
+            let base = c.plan_route_cancellable(reached, goal, &|| false).unwrap();
+            let request = GroundStaticJoinRequest {
+                context: GroundPreviewContext {
+                    stamp: ValidityStamp::default(),
+                    character: 1,
+                },
+                current: reached,
+                destination: goal,
+                maximum_step: 0.7,
+                acceptable_range: 5.,
+                use_3d_arrival: true,
+            };
+            let (_, witness) = c.preview_ground_bypass_candidate(&base, request, false, &|| false);
+            let candidate = c
+                .plan_local_bypass(
+                    &witness.expect("exact contact static witness"),
+                    Instant::now() + Duration::from_secs(12),
+                    &|| false,
+                    |_, _| true,
+                    |_| true,
+                )
+                .unwrap()
+                .expect("existing checked bypass");
+            let onward = c
+                .checked_ground_horizon(&candidate.plan, request, &|| false, |_, _| true)
+                .expect("positive onward strip");
+            assert!(onward.endpoint.point.distance(reached.point) > 5.);
+        }
+    }
+
+    #[test]
+    fn independent_vision_asset_evidence_detects_replacement_and_conflicting_identity() {
+        let path = std::env::temp_dir().join(format!("wow-vision-assets-{}", std::process::id()));
+        std::fs::write(&path, b"one").unwrap();
+        let first = crate::terrain::asset_identity(&path).unwrap();
+        let mut proof = VisionAssetEvidence {
+            assets: Default::default(),
+        };
+        assert!(proof.collect([(path.clone(), first)]));
+        assert!(proof.current());
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(!proof.current());
+        assert!(!proof.collect([(path.clone(), crate::terrain::asset_identity(&path).unwrap())]));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

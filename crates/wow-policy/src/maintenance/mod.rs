@@ -311,6 +311,29 @@ pub fn decide_next_with_vendor_context(
     nearby_class_trainer: Option<EntityId>,
     can_spend_warlock_shards: bool,
 ) -> MaintenanceDecision {
+    let training = class_training(snapshot, retry_after, now, nearby_class_trainer, |_| true);
+    decide_next_with_class_training(
+        snapshot,
+        retry_after,
+        now,
+        include_party,
+        nearby_vendors,
+        training,
+        can_spend_warlock_shards,
+    )
+}
+
+/// The engine may supply a class decision filtered by its authoritative
+/// purchase lifecycle. Keep all other maintenance priority in this selector.
+pub fn decide_next_with_class_training(
+    snapshot: &Snapshot,
+    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    now: Instant,
+    include_party: bool,
+    nearby_vendors: NearbyVendorContext,
+    training: Option<MaintenanceDecision>,
+    can_spend_warlock_shards: bool,
+) -> MaintenanceDecision {
     let NearbyVendorContext {
         sell: nearby_sell_vendor,
         gear: nearby_gear_vendor,
@@ -401,6 +424,10 @@ pub fn decide_next_with_vendor_context(
     }
     if let Some(decision) =
         equipment_decision(snapshot, player, retry_after, now, nearby_gear_vendor)
+        && (matches!(decision, MaintenanceDecision::EquipItem { .. })
+            || training.is_none()
+            || snapshot.state.group.lifecycle != GroupLifecycle::Solo
+            || !snapshot.state.group.members.is_empty())
     {
         return decision;
     }
@@ -515,7 +542,7 @@ pub fn decide_next_with_vendor_context(
             }
         }
     }
-    if let Some(decision) = class_training(snapshot, retry_after, now, nearby_class_trainer) {
+    if let Some(decision) = training {
         return decision;
     }
     first_deferred.unwrap_or(MaintenanceDecision::Satisfied)
@@ -594,18 +621,36 @@ pub fn is_vendor_maintenance_decision(decision: &MaintenanceDecision) -> bool {
     )
 }
 
-fn class_training(
+/// Only a live, friendly/nonhostile, interactable class service is actionable.
+pub fn observed_class_trainer_entity(entity: &wow_state::entities::EntityState) -> bool {
+    entity.kind == wow_state::entities::EntityKind::Unit
+        && entity.interactable
+        && !entity.is_dead()
+        && !entity.hostile
+        && entity.npc_flags.is_some_and(is_class_trainer_flags)
+}
+
+pub fn nearby_observed_class_trainer(snapshot: &Snapshot, trainer: EntityId) -> bool {
+    snapshot
+        .state
+        .position
+        .player
+        .zip(snapshot.state.entities.0.get(&trainer))
+        .is_some_and(|(pose, entity)| {
+            observed_class_trainer_entity(entity)
+                && crate::interaction::is_nearby_interactable_unit(entity, pose, 5.)
+        })
+}
+
+pub fn class_training(
     snapshot: &Snapshot,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
     now: Instant,
     nearby_trainer: Option<EntityId>,
+    allowed: impl Fn(u32) -> bool,
 ) -> Option<MaintenanceDecision> {
     let trainer = nearby_trainer?;
-    let entity = snapshot.state.entities.0.get(&trainer)?;
-    if entity.kind != wow_state::entities::EntityKind::Unit
-        || !entity.interactable
-        || !entity.npc_flags.is_some_and(is_class_trainer_flags)
-    {
+    if !nearby_observed_class_trainer(snapshot, trainer) {
         return None;
     }
     let list_matches = snapshot.state.trainer.trainer == Some(trainer);
@@ -632,7 +677,8 @@ fn class_training(
         .offers
         .iter()
         .filter(|offer| {
-            class_training_offer_is_eligible(snapshot, offer, player_level)
+            allowed(offer.spell)
+                && class_training_offer_is_eligible(snapshot, offer, player_level)
                 && class_training_required_budget(offer, player_level) <= money
                 && !retry_after
                     .get(&(offer.spell, trainer))
@@ -699,6 +745,13 @@ pub fn class_training_required_budget(
 
 /// Cheapest currently learnable class spell, using the level-appropriate reserve rule.
 pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
+    class_training_minimum_budget_matching(snapshot, |_| true)
+}
+
+pub fn class_training_minimum_budget_matching(
+    snapshot: &Snapshot,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<u64> {
     if snapshot.state.trainer.trainer_type != Some(0) {
         return None;
     }
@@ -708,7 +761,9 @@ pub fn class_training_minimum_budget(snapshot: &Snapshot) -> Option<u64> {
         .trainer
         .offers
         .iter()
-        .filter(|offer| class_training_offer_is_eligible(snapshot, offer, player_level))
+        .filter(|offer| {
+            allowed(offer.spell) && class_training_offer_is_eligible(snapshot, offer, player_level)
+        })
         .map(|offer| class_training_required_budget(offer, player_level))
         .min()
 }
@@ -1089,6 +1144,10 @@ fn poison_name_rank(name: &str, family: &str) -> Option<u8> {
     }
 }
 
+fn can_spend_at_vendor(inventory: &wow_state::inventory::InventoryState) -> bool {
+    copper_after_maintenance_reserve(inventory.money) > 0
+}
+
 fn rogue_poison_restock(
     snapshot: &Snapshot,
     retry_after: &BTreeMap<(u32, EntityId), Instant>,
@@ -1103,6 +1162,9 @@ fn rogue_poison_restock(
     }
 
     let vendor = nearby_sell_vendor?;
+    if !can_spend_at_vendor(&snapshot.state.inventory) {
+        return None;
+    }
     if snapshot.state.inventory.vendor != Some(vendor) {
         if retry_after
             .get(&(0, vendor))
@@ -1269,6 +1331,9 @@ fn spell_reagent_restock(
     }
     let vendor = nearby_vendor?;
     let inventory = &snapshot.state.inventory;
+    if !can_spend_at_vendor(inventory) {
+        return None;
+    }
     let offers = inventory
         .vendor_inventory
         .as_ref()
@@ -1409,6 +1474,7 @@ fn ranged_ammo_maintenance(
     let (_, target_count) = ranged_ammo_target_counts(ranged.delay_ms)?;
 
     if current_count < target_count
+        && can_spend_at_vendor(inventory)
         && let Some(vendor) = nearby_vendor
     {
         let offers = inventory
@@ -1683,6 +1749,9 @@ fn recovery_supply_restock(
         return None;
     }
     let vendor = nearby_vendor?;
+    if !can_spend_at_vendor(inventory) {
+        return None;
+    }
     let offer_list = inventory
         .vendor_inventory
         .as_ref()
@@ -5417,6 +5486,108 @@ mod tests {
             required_level: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn class_spell_precedes_optional_gear_list_query_purchase_but_free_equipment_wins() {
+        use wow_state::inventory::{InventoryItemInstance, VendorInventory};
+        let (mut state, vendor, position) = gear_vendor_state();
+        let player = EntityId(7);
+        let trainer = EntityId(56);
+        state.entities.0.get_mut(&player).unwrap().level = Some(5);
+        state.auras.by_entity.entry(player).or_default();
+        state.entities.0.insert(
+            trainer,
+            EntityState {
+                id: trainer,
+                kind: wow_state::entities::EntityKind::Unit,
+                interactable: true,
+                npc_flags: Some(0x30),
+                position: Some(position),
+                ..Default::default()
+            },
+        );
+        state.trainer = wow_state::trainer::TrainerState {
+            trainer: Some(trainer),
+            trainer_type: Some(0),
+            offers: vec![wow_state::trainer::TrainerSpellOffer {
+                spell: 116,
+                cost_copper: 100,
+                required_level: 4,
+                ..Default::default()
+            }],
+        };
+        let now = Instant::now();
+        let retry = BTreeMap::new();
+        let decide = |state: &AuthoritativeState| {
+            decide_next_with_nearby_services(
+                &Snapshot::from_state(state),
+                &retry,
+                now,
+                false,
+                Some(vendor),
+                Some(trainer),
+                true,
+            )
+        };
+        // With no trainer offer, existing vendor-list path is still viable.
+        state.capabilities.spells.insert(116);
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::GearVendorList { vendor }
+        );
+        state.capabilities.spells.remove(&116);
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 116
+            }
+        );
+        state.inventory.vendor_inventory = Some(VendorInventory {
+            vendor,
+            offers: vec![gear_offer(100, 3, 50)],
+        });
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 116
+            }
+        );
+        state.inventory.item_metadata.insert(
+            100,
+            wow_state::inventory::ItemTemplateMetadata {
+                subclass: 1,
+                ..gear_metadata(5)
+            },
+        );
+        assert_eq!(
+            decide(&state),
+            MaintenanceDecision::TrainerBuy {
+                trainer,
+                spell: 116
+            }
+        );
+        state.capabilities.spells.insert(116);
+        assert!(matches!(
+            decide(&state),
+            MaintenanceDecision::GearVendorBuy { item: 100, .. }
+        ));
+        state.capabilities.spells.remove(&116);
+        state.inventory.instances.insert(
+            EntityId(10),
+            InventoryItemInstance {
+                item: 100,
+                guid: EntityId(10),
+                count: 1,
+                backpack_slot: 23,
+            },
+        );
+        assert!(matches!(
+            decide(&state),
+            MaintenanceDecision::EquipItem { item: 100, .. }
+        ));
     }
 
     #[test]

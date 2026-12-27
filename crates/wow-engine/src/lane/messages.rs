@@ -8,6 +8,7 @@ pub enum LaneMessage {
     LootPhysicalState(wow_control_proto::LootPhysicalSnapshot),
     LootQueueBinding(wow_control_proto::LootQueueBinding),
     LootSemantic(wow_control_proto::LootSemanticEvent),
+    TrainerAdmission(wow_control_proto::TrainerAdmissionEvent),
     Propose(ProposedAction),
     DebugAction(DebugGameplayRequest),
     DebugTransportResult {

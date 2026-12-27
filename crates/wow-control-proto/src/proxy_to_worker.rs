@@ -18,6 +18,36 @@ pub struct OwnershipSnapshot {
     #[serde(default)]
     pub world_transfer_held: bool,
 }
+/// Exact class/profession TrainerBuy admission identity. A queue binding is
+/// not a socket write; terminal writer evidence is not server purchase proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainerAdmissionKey {
+    pub account: AccountId,
+    pub lane: LaneId,
+    pub worker: WorkerGeneration,
+    pub writer: u64,
+    pub world: u64,
+    pub owner: OwnershipGeneration,
+    pub epoch: MovementEpoch,
+    pub action: ActionId,
+    pub sequence: u64,
+    pub trainer: EntityId,
+    pub spell: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrainerAdmissionPhase {
+    Queued,
+    RejectedBeforeQueue,
+    RejectedBeforeWrite,
+    Written,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainerAdmissionEvent {
+    pub key: TrainerAdmissionKey,
+    pub phase: TrainerAdmissionPhase,
+}
+
 /// Exact currently supported physical loot-request classes. This is not a
 /// spell success, inventory observation, or semantic action outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +211,7 @@ pub enum ProxyToWorker {
     Observation(Box<ProtocolObservation>),
     LootPhysicalState(LootPhysicalSnapshot),
     LootSemantic(LootSemanticEvent),
+    TrainerAdmission(TrainerAdmissionEvent),
     OwnershipChanged(OwnershipSnapshot),
     MovementFence(MovementEpoch),
     ActionResult {
@@ -211,6 +242,37 @@ impl ProxyToWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trainer_admission_wire_roundtrip_preserves_exact_phase_and_scope() {
+        let key = TrainerAdmissionKey {
+            account: AccountId(1),
+            lane: LaneId(2),
+            worker: WorkerGeneration(3),
+            writer: 4,
+            world: 5,
+            owner: OwnershipGeneration(6),
+            epoch: MovementEpoch(7),
+            action: ActionId(8),
+            sequence: 9,
+            trainer: EntityId(10),
+            spell: 116,
+        };
+        for phase in [
+            TrainerAdmissionPhase::Queued,
+            TrainerAdmissionPhase::RejectedBeforeQueue,
+            TrainerAdmissionPhase::RejectedBeforeWrite,
+            TrainerAdmissionPhase::Written,
+            TrainerAdmissionPhase::Unknown,
+        ] {
+            let event = TrainerAdmissionEvent { key, phase };
+            let encoded = serde_json::to_string(&ProxyToWorker::TrainerAdmission(event)).unwrap();
+            assert!(
+                matches!(serde_json::from_str::<ProxyToWorker>(&encoded).unwrap(),
+                ProxyToWorker::TrainerAdmission(value) if value==event)
+            );
+        }
+    }
 
     #[test]
     fn local_movement_prediction_roundtrips_without_becoming_a_server_observation() {

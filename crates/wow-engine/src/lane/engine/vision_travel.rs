@@ -1,5 +1,7 @@
 //! Connect advisory local geometry to the existing grounded route planner.
-use super::local_vision::{GiverEnvironmentTarget, VisionContext, VisionOwner, VisionRouteState};
+use super::local_vision::{
+    GiverEnvironmentTarget, StationaryVisionKey, VisionContext, VisionOwner, VisionRouteState,
+};
 use super::*;
 use wow_navigation::{
     LocalGeometryFailureKind, LocomotionMode,
@@ -389,14 +391,41 @@ impl LaneEngine {
         {
             return Err(VisionContextUnavailable::IneligibleMovement);
         }
-        let pose = self
-            .fresh_navigation_player_pose(player)
+        let independent = self
+            .ordinary_ground_prefix_context(movement, locomotion)
+            .is_some();
+        let observed = self
+            .matching_navigation_player_pose(player)
             .ok_or(VisionContextUnavailable::StalePose)?;
+        let stationary = if observed.observed_at.elapsed() <= VISION_MAX_AGE {
+            None
+        } else if independent && !movement.awaiting_progress {
+            // Only the exact existing, correlated owned STOP permits a new
+            // geometry-only survey at this unchanged accepted pose.
+            let proof = self
+                .separation_pose_evidence(player)
+                .filter(|proof| {
+                    proof.provenance == observed.provenance
+                        && proof.client_time == observed.client_time
+                })
+                .ok_or(VisionContextUnavailable::StalePose)?;
+            let stop = proof
+                .settled_stop
+                .ok_or(VisionContextUnavailable::StalePose)?;
+            Some(StationaryVisionKey {
+                stop_started: stop.started,
+                stop_client_time: stop.client_time,
+                settled_client_time: proof.client_time,
+            })
+        } else {
+            return Err(VisionContextUnavailable::StalePose);
+        };
+        let pose = observed;
         let (facing, route_revision) = self
             .movement_controller
             .as_ref()
             .ok_or(VisionContextUnavailable::NoController)?
-            .local_vision_context(player, movement.route_target())
+            .local_vision_context_for_survey(player, movement.route_target(), independent)
             .ok_or(VisionContextUnavailable::NoHeading)?;
         Ok(VisionContext {
             owner: VisionOwner::new(
@@ -409,6 +438,11 @@ impl LaneEngine {
             facing,
             position_observed_at: pose.observed_at,
             position_provenance: pose.provenance,
+            independent,
+            goal: movement.route_target(),
+            semantic_destination: movement.destination,
+            acceptable_range: movement.acceptable_range,
+            stationary,
         })
     }
 
@@ -522,14 +556,18 @@ impl LaneEngine {
         serde_json::json!({"basis":"captured_local_static_environment_not_server_phase_or_entrance", "npc_entry":target.map(|target|target.entry),"quest":target.and_then(|target|target.quest),"target_evidence":if target.is_some(){"current_observed_entity"}else{"unknown"},"player_environment":player.map_or(LocalEnvironment::Unknown,|e|e.environment),"player_source":player.map_or(EnvironmentSource::Unknown,|e|e.source),"player_pose_provenance":provenance,"giver_environment":giver.map_or(LocalEnvironment::Unknown,|e|e.environment),"giver_source":giver.map_or(EnvironmentSource::Unknown,|e|e.source)})
     }
 
-    fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
-        // Preserve specialized risk/route rules and already requested quest
-        // detours. One advisory repair per owned movement plus shared cooldown.
-        !movement.retry.vision_repair_attempted
-            && matches!(movement.search_detour, SearchDetour::Direct)
+    fn vision_candidate_eligible(&self, movement: &PendingMovement) -> bool {
+        matches!(movement.search_detour, SearchDetour::Direct)
             && movement.purpose != MovementPurpose::LocalExploration
             && movement.purpose != MovementPurpose::FrostmaneExploration
             && movement.turn_in_danger.is_none()
+    }
+
+    fn vision_repair_eligible(&self, movement: &PendingMovement) -> bool {
+        // Only repair actuation is one-shot. Fresh independent advisory
+        // candidates remain available for the current ordinary objective.
+        !movement.retry.vision_repair_attempted
+            && self.vision_candidate_eligible(movement)
             && !self
                 .route_job
                 .as_ref()
@@ -566,12 +604,30 @@ impl LaneEngine {
         movement: &PendingMovement,
         player: WorldPosition,
     ) -> Option<(LocalVisionFrame, f32)> {
-        if !self.vision_repair_eligible(movement) {
-            return None;
+        self.fresh_vision_route_frame_result(movement, player).ok()
+    }
+
+    pub(super) fn fresh_vision_route_frame_result(
+        &self,
+        movement: &PendingMovement,
+        player: WorldPosition,
+    ) -> Result<(LocalVisionFrame, f32), &'static str> {
+        let context = self
+            .navigation_vision_context_result(movement, player, LocomotionMode::Ground)
+            .map_err(VisionContextUnavailable::as_str)?;
+        if !(if context.independent {
+            self.vision_candidate_eligible(movement)
+        } else {
+            self.vision_repair_eligible(movement)
+        }) {
+            return Err("advisory_policy_ineligible");
         }
-        let context = self.navigation_vision_context(movement, player, LocomotionMode::Ground)?;
-        let (frame, _) = self.local_vision.latest_fresh(context, Instant::now())?;
-        Some((frame.clone(), context.facing))
+        let now = Instant::now();
+        let (frame, _) = self
+            .local_vision
+            .latest_fresh(context, now)
+            .ok_or_else(|| self.local_vision.sample_status(context, now).0.as_str())?;
+        Ok((frame.clone(), context.facing))
     }
 
     pub(super) async fn try_vision_route_repair(
@@ -584,7 +640,10 @@ impl LaneEngine {
         if !self.vision_repair_eligible(movement) {
             return false;
         }
-        let Some(context) = self.navigation_vision_context(movement, player, locomotion) else {
+        let Some(context) = self
+            .navigation_vision_context(movement, player, locomotion)
+            .filter(|context| context.stationary.is_none())
+        else {
             return false;
         };
         let exact_obstruction = route_state == VisionRouteState::Failed
@@ -727,7 +786,8 @@ impl LaneEngine {
         player: WorldPosition,
     ) -> Option<Vec3> {
         let hint = movement.vision_via.take()?;
-        self.navigation_vision_context(movement, player, LocomotionMode::Ground)?;
+        self.navigation_vision_context(movement, player, LocomotionMode::Ground)
+            .filter(|context| context.stationary.is_none())?;
         hint.fresh_point(
             player,
             movement.route_target(),
@@ -1100,6 +1160,140 @@ mod tests {
         engine.observed_vision_pose.as_mut().unwrap().provenance =
             MovementProvenance::PlayerPrediction;
         assert!(engine.separation_pose_evidence(player).is_none());
+    }
+
+    #[test]
+    fn independent_survey_uses_accepted_facing_not_goal_chord() {
+        let (mut engine, _, player, _, _) = fixture();
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        let player = WorldPosition {
+            orientation: -1.1109774,
+            ..player
+        };
+        engine.state.authoritative.position.player = Some(player);
+        let time = engine.state.authoritative.position.client_time;
+        engine.observe_vision_player_pose(player, time, true);
+        let context = |engine: &LaneEngine, position| {
+            engine
+                .navigation_vision_context(
+                    engine.pending_movement.as_ref().unwrap(),
+                    position,
+                    LocomotionMode::Ground,
+                )
+                .unwrap()
+        };
+        let original = context(&engine, player);
+        assert!(original.independent);
+        assert_eq!(original.facing, player.orientation);
+        assert_eq!(
+            engine
+                .movement_controller
+                .as_ref()
+                .unwrap()
+                .local_vision_context(player, original.goal)
+                .unwrap()
+                .0,
+            0.
+        );
+        // The measured successful via from the identical physical seam
+        // lies in the actor's actual fan (bearing -1.413 rad), not east.
+        assert!((-1.413_f32 - original.facing).abs() < std::f32::consts::FRAC_PI_6);
+        let now = Instant::now();
+        assert!(engine.local_vision.record_test_frame(
+            original,
+            now,
+            now,
+            Some(frame(original, now, VisionCell::Clear))
+        ));
+        engine.movement_controller.as_ref().unwrap().clear_route();
+        let after = context(&engine, player);
+        assert_eq!(after.facing, original.facing);
+        assert!(engine.local_vision.latest_fresh(after, now).is_some());
+        let turned = WorldPosition {
+            orientation: player.orientation + 0.7,
+            ..player
+        };
+        engine.state.authoritative.position.player = Some(turned);
+        engine.state.authoritative.position.client_time += 1;
+        engine.observe_vision_player_pose(turned, time + 1, true);
+        let actual_turn = context(&engine, turned);
+        assert!(
+            engine
+                .local_vision
+                .latest_fresh(actual_turn, Instant::now())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn independent_stationary_survey_requires_exact_owned_stop_and_one_shot_does_not_mask_advisory()
+    {
+        let (mut engine, _, player, _, now) = fixture();
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
+        engine.state.authoritative.position.moving = false;
+        engine.state.authoritative.position.flags = 0;
+        engine.observed_vision_pose.as_mut().unwrap().provenance =
+            MovementProvenance::BotPrediction;
+        engine.observed_vision_pose.as_mut().unwrap().observed_at = now - Duration::from_secs(5);
+        let context = |engine: &LaneEngine| {
+            engine.navigation_vision_context(
+                engine.pending_movement.as_ref().unwrap(),
+                player,
+                LocomotionMode::Ground,
+            )
+        };
+        assert!(context(&engine).is_none());
+        engine.arm_owned_stop(
+            MovementHandoff::capture(&engine.state, false),
+            PlanOrigin::SystemPolicy,
+        );
+        assert!(context(&engine).is_none());
+        engine.state.authoritative.position.client_time += 1;
+        let time = engine.state.authoritative.position.client_time;
+        let stop = engine.pending_owned_stop.as_mut().unwrap();
+        stop.action = Some(ActionId(9));
+        stop.written = Some((time, 0));
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_none());
+        engine.observe_vision_player_pose(player, time, false);
+        let observed_at = now - Duration::from_secs(5);
+        engine.observed_vision_pose.as_mut().unwrap().observed_at = observed_at;
+        let settled = context(&engine).expect("exact correlated stationary ordinary survey");
+        assert!(settled.stationary.is_some());
+        assert_eq!(settled.position_observed_at, observed_at);
+        let sampled = Instant::now();
+        assert!(engine.local_vision.record_test_frame(
+            settled,
+            sampled,
+            sampled,
+            Some(frame(settled, sampled, VisionCell::Clear))
+        ));
+        engine
+            .pending_movement
+            .as_mut()
+            .unwrap()
+            .retry
+            .vision_repair_attempted = true;
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert!(!engine.vision_repair_eligible(movement));
+        assert!(engine.fresh_vision_route_frame(movement, player).is_some());
+        assert_eq!(
+            engine.observed_vision_pose.unwrap().observed_at,
+            observed_at
+        );
+        engine.pending_movement.as_mut().unwrap().awaiting_progress = true;
+        assert!(context(&engine).is_none());
+        engine.pending_movement.as_mut().unwrap().awaiting_progress = false;
+        engine.state.authoritative.position.moving = true;
+        assert!(context(&engine).is_none());
+        engine.state.authoritative.position.moving = false;
+        engine.state.authoritative.position.client_time += 1;
+        assert!(context(&engine).is_none());
+        engine.state.authoritative.position.client_time -= 1;
+        engine.state.pause.insert(PauseReasons::PLAYER_CONTROL);
+        assert!(context(&engine).is_none());
     }
 
     fn frame(context: VisionContext, sampled_at: Instant, center: VisionCell) -> LocalVisionFrame {

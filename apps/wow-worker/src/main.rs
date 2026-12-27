@@ -431,6 +431,17 @@ async fn read_control(
                     break;
                 }
             }
+            SupervisorWire::Proxy(ProxyToWorker::TrainerAdmission(event)) => {
+                if event.key.lane == lane
+                    && event.key.worker == generation
+                    && lane_tx
+                        .send(LaneMessage::TrainerAdmission(event))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
             SupervisorWire::Proxy(ProxyToWorker::OwnershipChanged(owner)) => {
                 world_transfer_held = owner.world_transfer_held;
                 if lane_tx

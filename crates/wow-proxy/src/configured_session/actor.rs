@@ -295,6 +295,7 @@ pub enum SessionMessage {
     },
     Observation(ProtocolObservation),
     LootSemantic(wow_control_proto::LootSemanticEvent),
+    TrainerAdmission(wow_control_proto::TrainerAdmissionEvent),
     MovementPrediction {
         world: u64,
         fall_land: bool,
@@ -318,6 +319,7 @@ impl SessionMessage {
                 | Self::MovementPrediction { .. }
                 | Self::Observation(_)
                 | Self::LootSemantic(_)
+                | Self::TrainerAdmission(_)
         )
     }
 }
@@ -1024,6 +1026,24 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
+            SessionMessage::TrainerAdmission(event) => {
+                let owner = self.state.ownership.snapshot();
+                if writer.is_some_and(|writer| writer.0 == event.key.writer)
+                    && event.key.account == self.state.account
+                    && event.key.lane == self.state.lane
+                    && Some(event.key.worker) == self.state.worker
+                    && event.key.world == self.world_generation
+                    && event.key.owner == owner.generation
+                    && event.key.epoch == owner.movement_epoch
+                    && let Some(output) = &self.worker_tx
+                    && output
+                        .try_send(ProxyToWorker::TrainerAdmission(event))
+                        .is_err()
+                {
+                    tracing::warn!(lane=?self.state.lane,action=?event.key.action,"exact trainer writer evidence unavailable; retain uncertainty");
+                }
+                false
+            }
             SessionMessage::Observation(observation) => {
                 self.observe_manual_airborne_server(&observation);
                 self.send_worker(ProxyToWorker::observation(observation))
@@ -1451,6 +1471,12 @@ impl ConfiguredSessionActor {
                         };
                         let changes = self.admission_receipts.prepare(identity, Instant::now());
                         self.record_admission_changes(changes);
+                        let trainer_key = match action.command() {
+                            GameplayCommand::TrainerBuy { trainer, spell } => {
+                                Some(identity.trainer_key(*trainer, *spell))
+                            }
+                            _ => None,
+                        };
                         let dispatch = GameplayDispatch::BotAction {
                             writer,
                             admission: Some(Box::new(identity)),
@@ -1482,6 +1508,23 @@ impl ConfiguredSessionActor {
                         let changes =
                             self.admission_receipts
                                 .record_queue(identity, &result, Instant::now());
+                        if let Some(key) = trainer_key {
+                            use wow_control_proto::TrainerAdmissionPhase as Phase;
+                            let phase=if matches!(result,ActionTransportResult::Accepted) {
+                                Some(Phase::Queued)
+                            } else if changes.iter().any(|record|record.identity==identity &&
+                                matches!(record.state,super::admission_receipts::AdmissionState::RejectedBeforeQueue(_))) {
+                                Some(Phase::RejectedBeforeQueue)
+                            } else {None};
+                            if let Some(phase) = phase {
+                                // Actor processes this queue binding before
+                                // the relay's terminal event on the same actor.
+                                self.send_worker(ProxyToWorker::TrainerAdmission(
+                                    wow_control_proto::TrainerAdmissionEvent { key, phase },
+                                ))
+                                .await;
+                            }
+                        }
                         self.record_admission_changes(changes);
                         result
                     }
@@ -3026,6 +3069,86 @@ mod tests {
             },
             command,
         }))
+    }
+
+    #[tokio::test]
+    async fn trainer_admission_actor_binds_actual_queue_and_definite_nonqueue_only() {
+        use wow_control_proto::{TrainerAdmissionEvent, TrainerAdmissionPhase as Phase};
+        use wow_domain::EntityId;
+        for closed in [false, true] {
+            let (mut actor, mut queued, _) = retired_worker_dispatch_fixture();
+            let (tx, mut results) = mpsc::channel(8);
+            actor.worker_tx = Some(tx);
+            let scope = actor.admission_scope().unwrap();
+            if closed {
+                queued.close();
+            }
+            actor
+                .handle(SessionMessage::Worker(loot_queue_bind_actor_action(
+                    91,
+                    scope,
+                    GameplayCommand::TrainerBuy {
+                        trainer: EntityId(42),
+                        spell: 116,
+                    },
+                )))
+                .await;
+            let ProxyToWorker::TrainerAdmission(event) = results.try_recv().unwrap() else {
+                panic!("exact trainer admission");
+            };
+            assert_eq!(event.key.trainer, EntityId(42));
+            assert_eq!(event.key.spell, 116);
+            assert_eq!(event.key.action, ActionId(91));
+            assert_eq!(event.key.worker, scope.worker);
+            assert_eq!(event.key.owner, scope.owner);
+            assert_eq!(event.key.epoch, scope.epoch);
+            assert_eq!(
+                event.phase,
+                if closed {
+                    Phase::RejectedBeforeQueue
+                } else {
+                    Phase::Queued
+                }
+            );
+            assert!(matches!(
+                results.try_recv(),
+                Ok(ProxyToWorker::ActionResult {
+                    action: ActionId(91),
+                    ..
+                })
+            ));
+            if closed {
+                assert!(queued.try_recv().is_err());
+            } else {
+                let identity = queued.try_recv().unwrap().admission_identity().unwrap();
+                assert_eq!(event.key, identity.trainer_key(EntityId(42), 116));
+                let terminal = TrainerAdmissionEvent {
+                    key: event.key,
+                    phase: Phase::Written,
+                };
+                let mut stale = terminal;
+                stale.key.world += 1;
+                actor
+                    .handle(SessionMessage::Writer {
+                        writer: scope.writer,
+                        event: Box::new(SessionMessage::TrainerAdmission(stale)),
+                    })
+                    .await;
+                assert!(
+                    results.try_recv().is_err(),
+                    "stale world writer evidence cannot reach worker"
+                );
+                actor
+                    .handle(SessionMessage::Writer {
+                        writer: scope.writer,
+                        event: Box::new(SessionMessage::TrainerAdmission(terminal)),
+                    })
+                    .await;
+                assert!(
+                    matches!(results.try_recv(),Ok(ProxyToWorker::TrainerAdmission(value)) if value==terminal)
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -941,6 +941,20 @@ fn begin_admission_delivery(
                     wow_control_proto::LootSemanticEvent { key, phase },
                 )
             })
+        } else if let GameplayCommand::TrainerBuy { trainer, spell } = dispatch.command() {
+            let key = identity.trainer_key(*trainer, *spell);
+            let session = account.session_tx.clone();
+            delivery.with_trainer_terminal_sink(move |phase| {
+                // Both relays call the shared write boundary synchronously.
+                // Queue this event on the same SessionSender before the relay
+                // can read and publish subsequent server observations.
+                if session.writer.is_some_and(|writer|writer.0==key.writer)
+                    && session.try_send(SessionMessage::TrainerAdmission(
+                        wow_control_proto::TrainerAdmissionEvent{key,phase})).is_err()
+                {
+                    tracing::warn!(action=?key.action,?phase,"trainer write evidence unavailable; retain uncertainty");
+                }
+            })
         } else {
             delivery
         },
@@ -3531,6 +3545,11 @@ async fn configured_world(
                                     }
                                 }
                                 let written_owner = *account.ownership_state.borrow();
+                                let prediction_current = dispatch.is_current_for_writer(
+                                    account.manual_input_revision.stamp(written_owner), movement_world_generation,
+                                    *account.worker_lifecycle.borrow(), account.config.worker,
+                                    writer_session, account.writer_sessions.current(),
+                                );
                                 drop(movement_guard);
                                 if let Some((position, moving, flags, client_time)) = movement {
                                     let current_owner = *ownership_state.borrow();
@@ -3545,19 +3564,19 @@ async fn configured_world(
                                         canonical_position = Some(position);
                                         publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     } else if publish_movement_prediction
-                                        && (bot_visual_stamp.is_none() || dispatch.is_current(current_owner, movement_world_generation))
+                                        && let Some(observation) = apply_written_movement_prediction(
+                                            prediction_current && dispatch.is_current(current_owner, movement_world_generation),
+                                            controlled_mover,
+                                            (position, moving, flags, client_time),
+                                            (&mut canonical_position, &mut canonical_flags),
+                                            (&mut controlled_position, &mut controlled_flags),
+                                        )
                                     {
                                         shared.action_logs.position(
                                             &account_name, "bot_prediction", position,
                                             PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                                         ).await;
-                                        if controlled_mover.is_some() {
-                                            controlled_position = Some(position);
-                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags }).await;
-                                        } else {
-                                            canonical_position = Some(position);
-                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::PlayerPosition { position, moving, flags, client_time }).await;
-                                        }
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     }
                                     let visual_source = if let Some((_, _, _, world_generation)) = bot_visual_stamp
                                         && dispatch.is_current(*ownership_state.borrow(), movement_world_generation)
@@ -4527,6 +4546,11 @@ async fn run_headless_world_session(
                                     }
                                 }
                                 let written_owner = *account.ownership_state.borrow();
+                                let prediction_current = dispatch.is_current_for_writer(
+                                    account.manual_input_revision.stamp(written_owner), movement_world_generation,
+                                    *account.worker_lifecycle.borrow(), account.config.worker,
+                                    writer_session, account.writer_sessions.current(),
+                                );
                                 drop(movement_guard);
                                 if let Some((position, moving, flags, client_time)) = movement {
                                     let current_owner = *account.ownership_state.borrow();
@@ -4538,20 +4562,19 @@ async fn run_headless_world_session(
                                         canonical_position = Some(position);
                                         publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     } else if should_publish_movement_prediction(&command)
-                                        && (dispatch.bot_stamp().is_none() || dispatch.is_current(current_owner, movement_world_generation))
+                                        && let Some(observation) = apply_written_movement_prediction(
+                                            prediction_current && dispatch.is_current(current_owner, movement_world_generation),
+                                            controlled_mover,
+                                            (position, moving, flags, client_time),
+                                            (&mut canonical_position, &mut canonical_flags),
+                                            (&mut controlled_position, &mut controlled_flags),
+                                        )
                                     {
                                         shared.action_logs.position(
                                             &account.config.account_name, "bot_prediction", position,
                                             PositionMetadata { mover: movement_context.mover, opcode: Some(frame.opcode), flags: Some(flags), client_time: Some(client_time) },
                                         ).await;
-                                        if controlled_mover.is_some() {
-                                            controlled_position = Some(position);
-                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::ControlledMover { mover: controlled_mover, position: Some(position), flags }).await;
-                                        } else {
-                                            canonical_position = Some(position);
-                                            canonical_flags = flags;
-                                            publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, ProtocolObservation::PlayerPosition { position, moving, flags, client_time }).await;
-                                        }
+                                        publish_local_movement(&account, written_owner, movement_world_generation, local_dispatch_provenance(&dispatch), movement_context.mover, client_time, observation).await;
                                     }
                                 }
                             }
@@ -5108,6 +5131,41 @@ fn local_dispatch_provenance(
 
 fn should_publish_movement_prediction(command: &GameplayCommand) -> bool {
     !matches!(command, GameplayCommand::FaceDirection { .. })
+}
+
+/// Commit the exact encoded pose and movement flags to the writer's local
+/// encoding context, never to authoritative server evidence. Both writer
+/// modes call this only after a successful socket write and check the fence
+/// again before committing. Subsequent server/manual samples replace it.
+fn apply_written_movement_prediction(
+    written_and_current: bool,
+    controlled_mover: Option<EntityId>,
+    movement: (WorldPosition, bool, u32, u32),
+    player: (&mut Option<WorldPosition>, &mut u32),
+    controlled: (&mut Option<WorldPosition>, &mut u32),
+) -> Option<ProtocolObservation> {
+    if !written_and_current {
+        return None;
+    }
+    let (position, moving, flags, client_time) = movement;
+    if controlled_mover.is_some() {
+        *controlled.0 = Some(position);
+        *controlled.1 = flags;
+        Some(ProtocolObservation::ControlledMover {
+            mover: controlled_mover,
+            position: Some(position),
+            flags,
+        })
+    } else {
+        *player.0 = Some(position);
+        *player.1 = flags;
+        Some(ProtocolObservation::PlayerPosition {
+            position,
+            moving,
+            flags,
+            client_time,
+        })
+    }
 }
 
 /// Call only after the movement frame was successfully written. Do not publish
@@ -6645,6 +6703,100 @@ mod bot_loot_target_tests {
     }
 
     #[tokio::test]
+    async fn trainer_admission_shared_writer_boundary_orders_terminal_before_observation() {
+        use wow_control_proto::TrainerAdmissionPhase as Phase;
+        for attended in [false, true] {
+            for phase in [Phase::Written, Phase::RejectedBeforeWrite, Phase::Unknown] {
+                let (mut account, mut rx, lease, _) =
+                    exact_semantic_proxy_fixture(wow_control_proto::PhysicalLootKind::Direct);
+                if attended {
+                    account.session_tx.attended = Some(7);
+                }
+                let identity = lease.admission.unwrap();
+                let writer = identity.scope.writer;
+                let key = identity.trainer_key(EntityId(42), 116);
+                account
+                    .admission_receipts
+                    .prepare(identity, std::time::Instant::now());
+                account.admission_receipts.record_queue(
+                    identity,
+                    &wow_control_proto::ActionTransportResult::Accepted,
+                    std::time::Instant::now(),
+                );
+                let dispatch = crate::configured_session::GameplayDispatch::BotAction {
+                    writer,
+                    admission: Some(Box::new(identity)),
+                    command: GameplayCommand::TrainerBuy {
+                        trainer: EntityId(42),
+                        spell: 116,
+                    },
+                    action_id: Some(identity.action),
+                    owned_stop_scope: None,
+                    generation: identity.scope.owner,
+                    movement_epoch: identity.scope.epoch,
+                    sequence: identity.sequence,
+                    world_generation: identity.scope.world,
+                };
+                let mut delivery = begin_admission_delivery(&account, &dispatch, writer).unwrap();
+                let outcome = write_primary_after_cleanup(
+                    || phase != Phase::RejectedBeforeWrite,
+                    async {
+                        if phase == Phase::Unknown {
+                            Err(anyhow::anyhow!("uncertain write"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    Some(&mut delivery),
+                    false,
+                )
+                .await;
+                match phase {
+                    Phase::Written => assert!(outcome.unwrap()),
+                    Phase::RejectedBeforeWrite => assert!(!outcome.unwrap()),
+                    Phase::Unknown => assert!(outcome.is_err()),
+                    _ => unreachable!(),
+                }
+                drop(delivery);
+                account
+                    .session_tx
+                    .try_send(SessionMessage::Observation(ProtocolObservation::Money {
+                        copper: 400,
+                    }))
+                    .unwrap();
+                let unwrap_scope = |msg: SessionMessage| {
+                    let msg = if let SessionMessage::Attended { connection, event } = msg {
+                        assert!(attended);
+                        assert_eq!(connection, 7);
+                        *event
+                    } else {
+                        assert!(!attended);
+                        msg
+                    };
+                    let SessionMessage::Writer {
+                        writer: observed,
+                        event,
+                    } = msg
+                    else {
+                        panic!("writer scope");
+                    };
+                    assert_eq!(observed, writer);
+                    *event
+                };
+                let terminal = unwrap_scope(rx.try_recv().unwrap());
+                assert!(
+                    matches!(terminal,SessionMessage::TrainerAdmission(event) if event.key==key && event.phase==phase)
+                );
+                assert!(matches!(
+                    unwrap_scope(rx.try_recv().unwrap()),
+                    SessionMessage::Observation(ProtocolObservation::Money { copper: 400 })
+                ));
+                assert!(rx.try_recv().is_err(), "one exact terminal only");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn loot_exact_semantic_proxy_unique_no_primary_and_started_unknown_are_distinct() {
         use crate::configured_session::admission_receipts::{
             AdmissionDelivery, ReceiptAdmissionLedger,
@@ -7652,6 +7804,131 @@ mod gameplay_movement_context_tests {
         assert_eq!(context.mover, Some(EntityId(1)));
         assert_eq!(context.position, Some(player_position));
         assert_eq!(context.flags, 0x10);
+    }
+
+    #[test]
+    fn written_movement_prediction_drives_start_heartbeat_and_stop_for_each_mover() {
+        let player_id = EntityId(1);
+        let vehicle_id = EntityId(2);
+        for controlled_mover in [None, Some(vehicle_id)] {
+            let mut player_position = Some(WorldPosition::default());
+            let mut controlled_position = Some(WorldPosition::default());
+            // Distinct capability flags ensure there is no cross-mover overwrite.
+            let mut player_flags = 0x0200_0000;
+            let mut controlled_flags = 0x0100_0000;
+            let initial_flags = (player_flags, controlled_flags);
+            let mut clock = MovementClock::default();
+            for (command, expected, written) in [
+                (
+                    GameplayCommand::MoveTo(Vec3::new(0.7, 0.0, 0.0)),
+                    0xB5,
+                    false,
+                ),
+                (
+                    GameplayCommand::MoveTo(Vec3::new(0.7, 0.0, 0.0)),
+                    0xB5,
+                    true,
+                ),
+                (
+                    GameplayCommand::MoveTo(Vec3::new(1.4, 0.0, 0.0)),
+                    0xEE,
+                    true,
+                ),
+                (GameplayCommand::StopMovement, 0xB7, false),
+                (
+                    GameplayCommand::MoveTo(Vec3::new(2.1, 0.0, 0.0)),
+                    0xEE,
+                    true,
+                ),
+                (GameplayCommand::StopMovement, 0xB7, true),
+                (
+                    GameplayCommand::MoveTo(Vec3::new(2.8, 0.0, 0.0)),
+                    0xB5,
+                    true,
+                ),
+            ] {
+                let context = gameplay_movement_context(
+                    controlled_mover,
+                    controlled_position,
+                    controlled_flags,
+                    Some(player_id),
+                    player_position,
+                    player_flags,
+                );
+                let (frame, movement) = encode_gameplay_command(
+                    command,
+                    context.mover,
+                    context.position,
+                    context.flags,
+                    &mut clock,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(frame.opcode, expected);
+                let before = (
+                    player_position,
+                    player_flags,
+                    controlled_position,
+                    controlled_flags,
+                );
+                let movement = movement.unwrap();
+                let accepted = apply_written_movement_prediction(
+                    written,
+                    controlled_mover,
+                    movement,
+                    (&mut player_position, &mut player_flags),
+                    (&mut controlled_position, &mut controlled_flags),
+                );
+                assert_eq!(accepted.is_some(), written);
+                if !written {
+                    assert_eq!(
+                        before,
+                        (
+                            player_position,
+                            player_flags,
+                            controlled_position,
+                            controlled_flags
+                        )
+                    );
+                } else if controlled_mover.is_some() {
+                    assert_eq!(controlled_position, Some(movement.0));
+                    assert_eq!(controlled_flags, movement.2);
+                    assert_eq!(player_flags, initial_flags.0);
+                } else {
+                    assert_eq!(player_position, Some(movement.0));
+                    assert_eq!(player_flags, movement.2);
+                    assert_eq!(controlled_flags, initial_flags.1);
+                }
+                assert_eq!(player_flags & !1, initial_flags.0);
+                assert_eq!(controlled_flags & !1, initial_flags.1);
+            }
+
+            // Authoritative correction or manual stop replaces the selected
+            // local pose/flags, just as the existing receive branches do.
+            if controlled_mover.is_some() {
+                controlled_flags = initial_flags.1;
+            } else {
+                player_flags = initial_flags.0;
+            }
+            let corrected = gameplay_movement_context(
+                controlled_mover,
+                controlled_position,
+                controlled_flags,
+                Some(player_id),
+                player_position,
+                player_flags,
+            );
+            let (frame, _) = encode_gameplay_command(
+                GameplayCommand::MoveTo(Vec3::new(3.5, 0.0, 0.0)),
+                corrected.mover,
+                corrected.position,
+                corrected.flags,
+                &mut clock,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(frame.opcode, 0xB5);
+        }
     }
 
     #[test]

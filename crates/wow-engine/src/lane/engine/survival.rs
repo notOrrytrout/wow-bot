@@ -933,8 +933,8 @@ impl LaneEngine {
                 RoutePlanTask::Ordinary(task) => {
                     let _ = task.await;
                 }
-                RoutePlanTask::Horizon(task) => {
-                    let _ = task.await;
+                RoutePlanTask::Horizon(job) => {
+                    let _ = job.task.await;
                 }
             }
         }

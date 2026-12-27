@@ -29,6 +29,25 @@ pub struct AdmissionIdentity {
     pub(crate) sequence: u64,
 }
 impl AdmissionIdentity {
+    pub(crate) fn trainer_key(
+        self,
+        trainer: wow_domain::EntityId,
+        spell: u32,
+    ) -> wow_control_proto::TrainerAdmissionKey {
+        wow_control_proto::TrainerAdmissionKey {
+            account: self.scope.account,
+            lane: self.scope.lane,
+            worker: self.scope.worker,
+            writer: self.scope.writer.0,
+            world: self.scope.world,
+            owner: self.scope.owner,
+            epoch: self.scope.epoch,
+            action: self.action,
+            sequence: self.sequence,
+            trainer,
+            spell,
+        }
+    }
     pub(crate) fn loot_key(
         self,
         target: wow_domain::EntityId,
@@ -445,6 +464,8 @@ pub(crate) struct AdmissionDelivery {
     progress: WriteProgress,
     finished: bool,
     loot_terminal_sink: Option<Box<dyn Fn(wow_control_proto::LootSemanticPhase) + Send + Sync>>,
+    trainer_terminal_sink:
+        Option<Box<dyn Fn(wow_control_proto::TrainerAdmissionPhase) + Send + Sync>>,
 }
 impl AdmissionDelivery {
     pub(crate) fn new(
@@ -462,6 +483,7 @@ impl AdmissionDelivery {
             progress: WriteProgress::NotObserved,
             finished: false,
             loot_terminal_sink: None,
+            trainer_terminal_sink: None,
         }
     }
     pub(crate) fn with_loot_terminal_sink(
@@ -469,6 +491,13 @@ impl AdmissionDelivery {
         sink: impl Fn(wow_control_proto::LootSemanticPhase) + Send + Sync + 'static,
     ) -> Self {
         self.loot_terminal_sink = Some(Box::new(sink));
+        self
+    }
+    pub(crate) fn with_trainer_terminal_sink(
+        mut self,
+        sink: impl Fn(wow_control_proto::TrainerAdmissionPhase) + Send + Sync + 'static,
+    ) -> Self {
+        self.trainer_terminal_sink = Some(Box::new(sink));
         self
     }
     #[cfg(test)]
@@ -492,6 +521,20 @@ impl AdmissionDelivery {
                         AdmissionState::Unknown(AdmissionUnknown::PrimaryWriteUnknown) => {
                             sink(wow_control_proto::LootSemanticPhase::PrimaryUnknown)
                         }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(sink) = &self.trainer_terminal_sink {
+                use wow_control_proto::TrainerAdmissionPhase as Phase;
+                for record in &changes {
+                    if record.identity != self.identity {
+                        continue;
+                    }
+                    match record.state {
+                        AdmissionState::Written => sink(Phase::Written),
+                        AdmissionState::RejectedBeforeWrite => sink(Phase::RejectedBeforeWrite),
+                        AdmissionState::Unknown(_) => sink(Phase::Unknown),
                         _ => {}
                     }
                 }

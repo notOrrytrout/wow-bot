@@ -411,7 +411,7 @@ pub(crate) struct FloorCache {
     models: BTreeMap<PathBuf, ModelEntry>,
     model_order: VecDeque<PathBuf>,
     cached_faces: usize,
-    // Only an explicit offline catalog survey enables asset recording.
+    // Explicit catalog and scoped advisory queries enable asset recording.
     catalog_assets: Option<BTreeMap<PathBuf, AssetIdentity>>,
 }
 
@@ -422,6 +422,25 @@ impl FloorCache {
     pub(crate) fn finish_catalog_assets(&mut self) -> BTreeMap<PathBuf, AssetIdentity> {
         self.catalog_assets.take().unwrap_or_default()
     }
+    /// Collect the actual assets used by one bounded advisory query, without
+    /// holding the cache lock across cells or disrupting a catalog survey.
+    pub(crate) fn with_asset_evidence<T>(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> T,
+    ) -> (T, BTreeMap<PathBuf, AssetIdentity>) {
+        let prior = self.catalog_assets.take();
+        self.begin_catalog_assets();
+        let value = query(self);
+        let used = self.finish_catalog_assets();
+        self.catalog_assets = prior;
+        if let Some(assets) = self.catalog_assets.as_mut() {
+            for (path, identity) in &used {
+                assets.entry(path.clone()).or_insert(*identity);
+            }
+        }
+        (value, used)
+    }
+
     fn record_catalog_asset(&mut self, path: &Path, identity: AssetIdentity) {
         if let Some(assets) = self.catalog_assets.as_mut() {
             assets.entry(path.to_owned()).or_insert(identity);

@@ -7,11 +7,11 @@ use std::{
 use tokio::task::JoinHandle;
 use wow_domain::{
     EntityId, MissionRevision, MovementEpoch, MovementId, OwnershipGeneration, PermissionRevision,
-    StateRevision, ValidityStamp, WorkerGeneration, WorldPosition,
+    StateRevision, ValidityStamp, Vec3, WorkerGeneration, WorldPosition,
 };
 use wow_navigation::environment::{EnvironmentTables, LocalEnvironmentEvidence};
 use wow_navigation::{
-    MovementController,
+    MovementController, VisionAssetEvidence,
     detour::{
         LocalVisionFrame, VISION_MAX_AGE as MAX_AGE, VISION_MAX_FACING_DELTA as MAX_FACING_DELTA,
         VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
@@ -57,6 +57,15 @@ impl VisionOwner {
     }
 }
 
+/// Identity of an already validated owned stop, not a new pose grant. The
+/// context separately carries exact actual pose/provenance and owner scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StationaryVisionKey {
+    pub(super) stop_started: Instant,
+    pub(super) stop_client_time: u32,
+    pub(super) settled_client_time: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VisionContext {
     pub(super) owner: VisionOwner,
@@ -67,6 +76,14 @@ pub(super) struct VisionContext {
     pub(super) position_observed_at: Instant,
     /// Origin provenance is retained on the request and on the recorded frame.
     pub(super) position_provenance: MovementProvenance,
+    /// Independent ordinary survey; anchored specialized sampling remains route-specific.
+    pub(super) independent: bool,
+    pub(super) goal: Vec3,
+    pub(super) semantic_destination: WorldPosition,
+    pub(super) acceptable_range: f32,
+    /// Exact existing owned-stop proof, only for a new geometry survey of an
+    /// unchanged accepted stationary pose. Never a refreshed pose timestamp.
+    pub(super) stationary: Option<StationaryVisionKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +125,7 @@ struct VisionRequest {
 #[derive(Default)]
 struct VisionScan {
     frame: Option<LocalVisionFrame>,
+    assets: Option<VisionAssetEvidence>,
     environment: Option<LocalEnvironmentEvidence>,
     giver_environment: Option<LocalEnvironmentEvidence>,
 }
@@ -123,8 +141,28 @@ struct VisionRecord {
     /// An unsuccessful scan is still a frame in the history: unknown cannot
     /// bridge two verified blocked samples.
     frame: Option<LocalVisionFrame>,
+    assets: Option<VisionAssetEvidence>,
+    #[cfg(test)]
+    synthetic_source: bool,
     environment: Option<LocalEnvironmentEvidence>,
     giver_environment: Option<LocalEnvironmentEvidence>,
+}
+
+impl VisionRecord {
+    fn source_status(&self) -> Option<&'static str> {
+        if !self.request.context.independent {
+            return None;
+        }
+        #[cfg(test)]
+        if self.synthetic_source {
+            return None;
+        }
+        match self.assets.as_ref() {
+            None => Some("asset_evidence_missing"),
+            Some(assets) if !assets.current() => Some("asset_changed"),
+            Some(_) => None,
+        }
+    }
 }
 
 struct VisionJob {
@@ -140,6 +178,8 @@ pub(super) enum VisionSampleStatus {
     InvalidatedSample,
     UnavailableSample,
     StaleSample,
+    AssetMissing,
+    AssetChanged,
 }
 
 impl VisionSampleStatus {
@@ -151,6 +191,8 @@ impl VisionSampleStatus {
             Self::InvalidatedSample => "invalidated_sample",
             Self::UnavailableSample => "unavailable_sample",
             Self::StaleSample => "stale_sample",
+            Self::AssetMissing => "asset_evidence_missing",
+            Self::AssetChanged => "asset_changed",
         }
     }
 }
@@ -163,6 +205,8 @@ pub(super) struct LocalVisionHistory {
     pending: Option<VisionRequest>,
     job: Option<VisionJob>,
     last_replan_at: Option<Instant>,
+    last_scan_outcome: Option<(u64, &'static str, u128)>,
+    last_invalidation: Option<&'static str>,
 }
 
 impl Default for LocalVisionHistory {
@@ -175,6 +219,8 @@ impl Default for LocalVisionHistory {
             pending: None,
             job: None,
             last_replan_at: None,
+            last_scan_outcome: None,
+            last_invalidation: None,
         }
     }
 }
@@ -184,6 +230,14 @@ impl LocalVisionHistory {
     /// until drained and retain the rate limits across route/ownership changes.
     /// A running blocking task cannot be reliably interrupted by abort().
     pub(super) fn clear(&mut self) {
+        self.clear_with_reason("explicit_invalidation");
+    }
+
+    fn clear_with_reason(&mut self, reason: &'static str) {
+        if self.context.is_some() || self.pending.is_some() || !self.frames.is_empty() {
+            self.last_invalidation = Some(reason);
+            tracing::trace!(reason, "local vision evidence invalidated");
+        }
         self.context = None;
         self.frames.clear();
         self.pending = None;
@@ -228,8 +282,20 @@ impl LocalVisionHistory {
                         .then_some(environment_request.tables)
                         .flatten()
                         .map(|tables| controller.local_environment(origin, tables));
-                    let frame =
-                        controller.sample_local_vision_for_route(origin, facing, route_revision);
+                    let (frame, assets) = if request.context.independent {
+                        controller
+                            .sample_independent_local_vision(origin, facing)
+                            .map_or((None, None), |(frame, assets)| (Some(frame), assets))
+                    } else {
+                        (
+                            controller.sample_local_vision_for_route(
+                                origin,
+                                facing,
+                                route_revision,
+                            ),
+                            None,
+                        )
+                    };
                     // Extra diagnostic sampling is optional in this same job.
                     // If existing work consumed the cadence, report Unknown
                     // rather than extending it with another sample or wait.
@@ -250,6 +316,7 @@ impl LocalVisionHistory {
                         });
                     VisionScan {
                         frame,
+                        assets,
                         environment,
                         giver_environment,
                     }
@@ -258,18 +325,39 @@ impl LocalVisionHistory {
         }
     }
 
+    /// A healthy ordinary revision rollover invalidates route-specific
+    /// interpretations, never compatible source independent geometry.
+    pub(super) fn retain_independent(&mut self) {
+        if self.context.is_none_or(|context| !context.independent) {
+            self.clear();
+        }
+    }
+
     fn refresh_context(&mut self, context: VisionContext, now: Instant) -> bool {
         if !context_valid(context, now) {
-            self.clear();
+            self.clear_with_reason("invalid_or_expired_pose");
             return false;
         }
-        if self
+        if let Some(reason) = self
             .context
-            .is_none_or(|previous| !same_context(previous, context))
+            .and_then(|previous| survey_context_mismatch(previous, context))
         {
-            self.clear();
-            self.context = Some(context);
+            self.clear_with_reason(reason);
+        } else if self
+            .context
+            .is_some_and(|previous| previous.owner.route_revision != context.owner.route_revision)
+        {
+            let previous_frames = self.frames.len();
+            self.frames.retain(|record| {
+                record.request.context.independent
+                    && same_survey_context(record.request.context, context)
+                    && record.source_status().is_none()
+            });
+            if previous_frames > 0 && self.frames.is_empty() {
+                self.last_invalidation = Some("revision_frame_asset_or_pose_changed");
+            }
         }
+        self.context = Some(context);
         true
     }
 
@@ -330,6 +418,7 @@ impl LocalVisionHistory {
         self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
         self.last_requested_at = Some(now);
         self.pending = Some(request);
+        tracing::trace!(sequence=request.sequence, owner=?context.owner, origin=?context.origin, goal=?context.goal, independent=context.independent, stationary=context.stationary.is_some(), "local vision scan requested");
         Some(request)
     }
 
@@ -361,6 +450,7 @@ impl LocalVisionHistory {
     ) -> bool {
         let VisionScan {
             frame,
+            assets,
             environment,
             giver_environment,
         } = scan;
@@ -368,23 +458,49 @@ impl LocalVisionHistory {
             .pending
             .is_none_or(|expected| expected.sequence != request.sequence)
         {
+            self.last_scan_outcome = Some((
+                request.sequence,
+                "request_invalidated",
+                now.saturating_duration_since(request.requested_at)
+                    .as_millis(),
+            ));
+            tracing::trace!(
+                sequence = request.sequence,
+                reason = "request_invalidated",
+                "local vision scan completed"
+            );
             return false;
         }
         self.pending = None;
         if !self.refresh_context(current, now)
-            || !same_context(request.context, current)
+            || !same_survey_context(request.context, current)
             || current.position_observed_at < request.context.position_observed_at
             || !within_age(request.requested_at, now)
         {
             self.frames.clear();
+            self.last_scan_outcome = Some((
+                request.sequence,
+                "context_or_request_age",
+                now.saturating_duration_since(request.requested_at)
+                    .as_millis(),
+            ));
+            tracing::trace!(
+                sequence = request.sequence,
+                reason = "context_or_request_age",
+                "local vision scan completed"
+            );
             return false;
         }
         // Include time queued for a blocking thread, not just scan time. A
         // failed, stale or mismatched result is a gap rather than a blockage.
+        let returned = frame.is_some();
         let frame = frame.filter(|frame| {
             frame.sampled_at >= request.requested_at
                 && within_age(frame.sampled_at, now)
-                && within_age(request.context.position_observed_at, frame.sampled_at)
+                && (request.context.stationary.is_some()
+                    || within_age(request.context.position_observed_at, frame.sampled_at))
+                && (request.context.owner.route_revision == current.owner.route_revision
+                    || assets.as_ref().is_some_and(VisionAssetEvidence::current))
                 && frame.origin == request.context.origin
                 && facing_matches(frame.facing, request.context.facing)
                 && frame.is_fresh(now, current.origin, current.facing)
@@ -392,9 +508,34 @@ impl LocalVisionHistory {
         if self.frames.len() == HISTORY_CAPACITY {
             self.frames.pop_front();
         }
+        let reason = if frame.is_some() {
+            "available"
+        } else if returned {
+            "frame_context_asset_or_age"
+        } else {
+            "sampler_returned_none"
+        };
+        self.last_scan_outcome = Some((
+            request.sequence,
+            reason,
+            now.saturating_duration_since(request.requested_at)
+                .as_millis(),
+        ));
+        tracing::trace!(
+            sequence = request.sequence,
+            reason,
+            elapsed_ms = now
+                .saturating_duration_since(request.requested_at)
+                .as_millis(),
+            independent = request.context.independent,
+            "local vision scan completed"
+        );
         self.frames.push_back(VisionRecord {
             request,
             frame,
+            assets,
+            #[cfg(test)]
+            synthetic_source: false,
             environment,
             giver_environment,
         });
@@ -409,8 +550,15 @@ impl LocalVisionHistory {
         now: Instant,
         frame: Option<LocalVisionFrame>,
     ) -> bool {
-        self.begin_sample(context, requested_at)
-            .is_some_and(|request| self.record(request, context, now, frame))
+        let recorded = self
+            .begin_sample(context, requested_at)
+            .is_some_and(|request| self.record(request, context, now, frame));
+        // Explicit synthetic frames in existing scheduler tests substitute a
+        // deterministic source proof; production records never use this path.
+        if recorded && let Some(record) = self.frames.back_mut() {
+            record.synthetic_source = true;
+        }
+        recorded
     }
 
     pub(super) fn sample_status(
@@ -428,7 +576,7 @@ impl LocalVisionHistory {
             if self
                 .pending
                 .is_some_and(|request| request.sequence == job.request.sequence)
-                && same_context(job.request.context, current)
+                && same_survey_context(job.request.context, current)
                 && within_age(job.request.requested_at, now)
             {
                 VisionSampleStatus::Pending
@@ -439,12 +587,25 @@ impl LocalVisionHistory {
             if record.frame.is_none() {
                 VisionSampleStatus::UnavailableSample
             } else {
-                VisionSampleStatus::StaleSample
+                match record.source_status() {
+                    Some("asset_evidence_missing") => VisionSampleStatus::AssetMissing,
+                    Some(_) => VisionSampleStatus::AssetChanged,
+                    None => VisionSampleStatus::StaleSample,
+                }
             }
         } else {
             VisionSampleStatus::NoSample
         };
         (status, age_ms)
+    }
+
+    pub(super) fn scan_diagnostic(&self, now: Instant) -> serde_json::Value {
+        serde_json::json!({"last_invalidation":self.last_invalidation,"pending_sequence":self.pending.map(|request|request.sequence),
+            "pending_ms":self.pending.map(|request|now.saturating_duration_since(request.requested_at).as_millis()),
+            "last_completed":self.last_scan_outcome.map(|(sequence,reason,elapsed_ms)|serde_json::json!({"sequence":sequence,"reason":reason,"elapsed_ms":elapsed_ms})),
+            "last_frame_sequence":self.frames.back().map(|record|record.request.sequence),
+            "last_frame_age_ms":self.latest().map(|frame|now.saturating_duration_since(frame.sampled_at).as_millis()),
+        })
     }
 
     pub(super) fn latest(&self) -> Option<&LocalVisionFrame> {
@@ -474,8 +635,14 @@ impl LocalVisionHistory {
         current: VisionContext,
         now: Instant,
     ) -> Option<&wow_navigation::environment::LocalEnvironmentEvidence> {
+        if current.stationary.is_some() {
+            return None;
+        }
         self.latest_fresh(current, now)?;
         let record = self.frames.back()?;
+        if !same_context(record.request.context, current) {
+            return None;
+        }
         if !record.request.travel_environment {
             return None;
         }
@@ -492,7 +659,8 @@ impl LocalVisionHistory {
         now: Instant,
     ) -> Option<GiverEnvironmentObservation<'_>> {
         let record = self.frames.back()?;
-        if !context_valid(current, now)
+        if current.stationary.is_some()
+            || !context_valid(current, now)
             || !same_context(record.request.context, current)
             || current.position_observed_at < record.request.context.position_observed_at
             || !within_age(record.request.requested_at, now)
@@ -521,9 +689,10 @@ impl LocalVisionHistory {
         let record = self.frames.back()?;
         let frame = self.latest()?;
         (context_valid(current, now)
-            && same_context(record.request.context, current)
+            && same_survey_context(record.request.context, current)
             && current.position_observed_at >= record.request.context.position_observed_at
             && within_age(record.request.requested_at, now)
+            && record.source_status().is_none()
             && frame.is_fresh(now, current.origin, current.facing))
         .then_some((frame, record.request.context.position_provenance))
     }
@@ -538,7 +707,8 @@ impl LocalVisionHistory {
         route_state: VisionRouteState,
         last_progress_at: Instant,
     ) -> bool {
-        self.refresh_context(current, now)
+        current.stationary.is_none()
+            && self.refresh_context(current, now)
             && matches!(
                 route_state,
                 VisionRouteState::Stalled | VisionRouteState::Failed
@@ -583,6 +753,10 @@ impl LocalVisionHistory {
             || !self
                 .latest_fresh(current, now)
                 .is_some_and(|(frame, _)| !frame.ranked_verified_openings().is_empty())
+            || self
+                .frames
+                .back()
+                .is_none_or(|record| !same_context(record.request.context, current))
         {
             return false;
         }
@@ -616,6 +790,10 @@ impl LocalVisionHistory {
     ) -> bool {
         use wow_navigation::detour::VisionOriginSupport;
         if !self.replan_allowed(current, now, VisionRouteState::Failed, last_progress_at)
+            || self
+                .frames
+                .back()
+                .is_none_or(|record| !same_context(record.request.context, current))
             || !self.latest_fresh(current, now).is_some_and(|(frame, _)| {
                 matches!(
                     frame.origin_support,
@@ -651,6 +829,8 @@ impl LocalVisionHistory {
             record.request.requested_at >= last_progress_at
                 && within_age(record.request.requested_at, now)
                 && same_context(record.request.context, current)
+                && same_survey_context(record.request.context, current)
+                && record.source_status().is_none()
                 && current.position_observed_at >= record.request.context.position_observed_at
                 && frame.is_fresh(now, current.origin, current.facing)
                 && !frame.drop_ahead
@@ -683,7 +863,8 @@ fn context_valid(context: VisionContext, now: Instant) -> bool {
     context.owner.mover != EntityId(0)
         && context.origin.point.is_finite()
         && context.facing.is_finite()
-        && within_age(context.position_observed_at, now)
+        && (!context.independent || context.position_provenance != MovementProvenance::Unknown)
+        && (context.stationary.is_some() || within_age(context.position_observed_at, now))
 }
 
 fn facing_matches(left: f32, right: f32) -> bool {
@@ -694,15 +875,56 @@ fn facing_matches(left: f32, right: f32) -> bool {
 
 fn same_context(left: VisionContext, right: VisionContext) -> bool {
     left.owner == right.owner
+        && left.goal == right.goal
+        && left.semantic_destination == right.semantic_destination
+        && left.acceptable_range == right.acceptable_range
+        && left.stationary == right.stationary
+        && left.independent == right.independent
         && left.origin.map == right.origin.map
         && left.origin.point.distance(right.origin.point) <= MAX_CONTEXT_DISTANCE
         && facing_matches(left.facing, right.facing)
 }
 
+fn same_survey_context(left: VisionContext, right: VisionContext) -> bool {
+    survey_context_mismatch(left, right).is_none()
+}
+
+fn survey_context_mismatch(left: VisionContext, right: VisionContext) -> Option<&'static str> {
+    let independent = left.independent && right.independent;
+    let mut owner = left.owner;
+    if independent {
+        owner.route_revision = right.owner.route_revision;
+    }
+    if owner != right.owner {
+        return Some("owner_or_anchored_revision_changed");
+    }
+    if left.goal != right.goal
+        || left.semantic_destination != right.semantic_destination
+        || left.acceptable_range != right.acceptable_range
+    {
+        return Some("goal_changed");
+    }
+    if left.stationary != right.stationary || left.independent != right.independent {
+        return Some("pose_basis_or_survey_scope_changed");
+    }
+    if left.origin.map != right.origin.map {
+        return Some("map_changed");
+    }
+    if independent && (left.origin.point.z - right.origin.point.z).abs() > 0.25 {
+        return Some("floor_changed");
+    }
+    if left.origin.point.distance(right.origin.point) > MAX_CONTEXT_DISTANCE {
+        return Some("origin_shift");
+    }
+    if !facing_matches(left.facing, right.facing) {
+        return Some("heading_changed");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wow_domain::Vec3;
     use wow_navigation::detour::{VISION_COLUMNS, VISION_RANGE_YARDS, VISION_ROWS, VisionCell};
 
     fn context(now: Instant) -> VisionContext {
@@ -721,6 +943,15 @@ mod tests {
             facing: 0.,
             position_observed_at: now,
             position_provenance: MovementProvenance::Server,
+            independent: false,
+            goal: Vec3::new(10., 0., 0.),
+            semantic_destination: WorldPosition {
+                map: 1,
+                point: Vec3::new(10., 0., 0.),
+                orientation: 0.,
+            },
+            acceptable_range: 0.6,
+            stationary: None,
         }
     }
 
@@ -761,6 +992,197 @@ mod tests {
             now,
             middle.map(|cell| frame(request, cell))
         ));
+    }
+
+    #[test]
+    fn independent_pending_survives_only_compatible_revision_with_source_proof() {
+        let now = Instant::now();
+        let original = VisionContext {
+            independent: true,
+            ..context(now)
+        };
+        let seam = VisionContext {
+            owner: VisionOwner {
+                route_revision: Some(2),
+                ..original.owner
+            },
+            ..original
+        };
+        let mut same = LocalVisionHistory::default();
+        let r = same.begin_sample(original, now).unwrap();
+        assert!(same.record(r, original, now, Some(frame(r, VisionCell::Clear))));
+        assert!(
+            same.latest_fresh(original, now).is_none(),
+            "missing source cannot feed independent same revision"
+        );
+        assert_eq!(
+            same.sample_status(original, now).0,
+            VisionSampleStatus::AssetMissing
+        );
+        assert!(!same_survey_context(
+            original,
+            VisionContext {
+                origin: WorldPosition {
+                    point: Vec3::new(0., 0., 1.),
+                    ..original.origin
+                },
+                ..original
+            }
+        ));
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(original, now).unwrap();
+        history.retain_independent();
+        assert!(history.refresh_context(seam, now));
+        assert!(
+            history.pending.is_some(),
+            "compatible independent job remains admitted"
+        );
+        assert!(history.record(request, seam, now, Some(frame(request, VisionCell::Clear))));
+        assert!(
+            history.latest_fresh(seam, now).is_none(),
+            "no actual asset proof across revisions"
+        );
+        for changed in [
+            VisionContext {
+                goal: Vec3::new(11., 0., 0.),
+                ..seam
+            },
+            VisionContext {
+                origin: WorldPosition {
+                    map: 2,
+                    ..seam.origin
+                },
+                ..seam
+            },
+            VisionContext {
+                origin: WorldPosition {
+                    point: Vec3::new(0., 0., 1.),
+                    ..seam.origin
+                },
+                owner: VisionOwner {
+                    route_revision: Some(3),
+                    ..seam.owner
+                },
+                ..seam
+            },
+            VisionContext { facing: 1., ..seam },
+            VisionContext {
+                owner: VisionOwner {
+                    ownership: OwnershipGeneration(5),
+                    ..seam.owner
+                },
+                ..seam
+            },
+        ] {
+            let mut h = LocalVisionHistory::default();
+            let r = h.begin_sample(seam, now).unwrap();
+            assert!(!h.record(r, changed, now, Some(frame(r, VisionCell::Clear))));
+            assert!(h.latest().is_none());
+        }
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(original, now).unwrap();
+        history.clear();
+        assert!(!history.record(request, seam, now, Some(frame(request, VisionCell::Clear))));
+        let late = now + MAX_AGE + Duration::from_millis(1);
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(original, now).unwrap();
+        assert!(!history.record(
+            request,
+            VisionContext {
+                position_observed_at: late,
+                ..seam
+            },
+            late,
+            Some(frame(request, VisionCell::Clear))
+        ));
+    }
+
+    #[test]
+    #[ignore = "deployed MMAP and VMAP assets"]
+    fn independent_real_asset_fan_survives_healthy_seam_and_not_route_repair() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").expect("assets"));
+        let temp = std::env::temp_dir().join(format!("wow-vision-seam-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let copied_tile = temp.join("0004832.mmtile");
+        std::fs::copy(root.join("mmaps/0004832.mmtile"), &copied_tile).unwrap();
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            &temp,
+            root.join("vmaps"),
+        )
+        .unwrap();
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8908.877, -133.39398, 80.49638),
+            orientation: 0.,
+        };
+        let now = Instant::now();
+        let original = VisionContext {
+            origin,
+            independent: true,
+            goal: Vec3::new(-8947.64, -132.319, 83.7199),
+            ..context(now)
+        };
+        let mut h = LocalVisionHistory::default();
+        let request = h.begin_sample(original, now).unwrap();
+        let (frame, assets) = c
+            .sample_independent_local_vision(origin, original.facing)
+            .expect("actual fan");
+        assert!(
+            assets.as_ref().is_some_and(VisionAssetEvidence::current),
+            "captured source proof"
+        );
+        let seam = VisionContext {
+            owner: VisionOwner {
+                route_revision: Some(2),
+                ..original.owner
+            },
+            ..original
+        };
+        h.retain_independent();
+        let done = Instant::now();
+        assert!(h.record_scan(
+            request,
+            seam,
+            done,
+            VisionScan {
+                frame: Some(frame),
+                assets,
+                ..Default::default()
+            }
+        ));
+        assert!(h.latest_fresh(seam, done).is_some());
+        let third = VisionContext {
+            owner: VisionOwner {
+                route_revision: Some(3),
+                ..seam.owner
+            },
+            ..seam
+        };
+        h.retain_independent();
+        assert!(h.refresh_context(third, done));
+        assert!(h.latest_fresh(third, done).is_some());
+        assert!(
+            !h.should_replan_exact_obstruction(third, done, now),
+            "prior route scan cannot actuate repair"
+        );
+        // Change only the copied source after the third revision was admitted.
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&copied_tile)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert!(h.latest_fresh(third, done).is_none());
+        assert_eq!(
+            h.sample_status(third, done).0,
+            VisionSampleStatus::AssetChanged
+        );
+        h.clear();
+        assert!(h.latest_fresh(third, done).is_none());
+        std::fs::remove_file(copied_tile).unwrap();
+        std::fs::remove_dir(temp).unwrap();
     }
 
     #[test]
@@ -1229,6 +1651,7 @@ mod tests {
             pose,
             now,
             VisionScan {
+                assets: None,
                 frame: Some(frame(request, VisionCell::Clear)),
                 ..Default::default()
             }
@@ -1374,6 +1797,7 @@ mod tests {
             pose,
             complete,
             VisionScan {
+                assets: None,
                 frame: Some(frame(request, VisionCell::Clear)),
                 environment: Some(environment),
                 giver_environment: Some(giver_environment)

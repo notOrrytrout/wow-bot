@@ -43,6 +43,29 @@ const REVISIT_ARC: f32 = 5.;
 const CROSSING_EXIT_MARGIN: f32 = 0.15;
 const MAX_CROSSINGS: usize = 16;
 
+/// Arc positions of the exact positive executable strip, not raw route tail.
+fn checked_strip_arcs(points: &[Vec3]) -> Vec<f32> {
+    let mut arcs = vec![0.];
+    let mut arc = 0.;
+    for edge in points.windows(2) {
+        arc += edge[0].distance(edge[1]);
+        arcs.push(arc);
+    }
+    arcs
+}
+
+/// A pure veto of a strip returning to its own earlier contact. Reuse the
+/// existing crossing certificate's thresholds exactly; never create history.
+fn checked_strip_self_returns(points: &[Vec3], arcs: &[f32]) -> bool {
+    points.iter().enumerate().skip(1).any(|(index, &point)| {
+        points[..index].iter().enumerate().any(|(old, p)| {
+            arcs[index] - arcs[old] >= REVISIT_ARC
+                && p.distance(point) < REVISIT_RADIUS
+                && (p.z - point.z).abs() < REVISIT_Z
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ObservationOutcome {
     New,
@@ -231,28 +254,18 @@ impl Trail {
         let origin = *points.first()?;
         let latest = self.points.back()?;
         let start_arc = latest.arc + latest.point.distance(origin);
-        let mut arcs = vec![0.];
-        for edge in points.windows(2) {
-            arcs.push(arcs.last()? + edge[0].distance(edge[1]));
-        }
+        let arcs = checked_strip_arcs(points);
         if !arcs
             .last()
             .is_some_and(|arc| arc.is_finite() && *arc > 0. && *arc <= 10.)
             || self.revisits(origin, start_arc)
+            || checked_strip_self_returns(points, &arcs)
         {
             return None;
         }
         let mut prior_indices = std::collections::BTreeSet::new();
         let mut overlap = Vec::new();
         for (index, &point) in points.iter().enumerate().skip(1) {
-            // Do not certify a loop in the newly proposed segment either.
-            if points[..index].iter().enumerate().any(|(old, p)| {
-                arcs[index] - arcs[old] >= REVISIT_ARC
-                    && p.distance(point) < REVISIT_RADIUS
-                    && (p.z - point.z).abs() < REVISIT_Z
-            }) {
-                return None;
-            }
             let mut hit = false;
             for (old, prior) in self.points.iter().enumerate() {
                 if Self::matches_revisit(prior, point, start_arc + arcs[index]) {
@@ -545,8 +558,65 @@ impl Trail {
     /// A checked horizon can be shorter than the ordinary 1.5-yard
     /// route-ranking window. Veto a meaningful returning leg even in such
     /// a short proof; the start point itself is not a new traversed leg.
+    /// Future proof points are used only to veto a proposed next strip. They
+    /// are not observations and cannot grant an actual crossing certificate.
+    pub(super) fn projected_exact_suffix(
+        &self,
+        points: &[Vec3],
+        actual: Vec3,
+        seam: Vec3,
+    ) -> Option<Self> {
+        if points.last() != Some(&seam) {
+            return None;
+        }
+        let mut matches = points
+            .iter()
+            .enumerate()
+            .filter(|(_, point)| **point == actual);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut projected = self.clone();
+        for &point in &points[index..] {
+            projected.observe(point);
+        }
+        Some(projected)
+    }
+
+    /// Preference only, based on actual recent operational displacement.
+    /// A new route revision or facing change is not evidence of motion.
+    pub(super) fn reverses_recent_departure(&self, points: &[Vec3]) -> bool {
+        let Some((&origin, rest)) = points.split_first() else {
+            return false;
+        };
+        let Some(latest) = self.points.back() else {
+            return false;
+        };
+        if latest.point.distance(origin) > REVISIT_RADIUS {
+            return false;
+        }
+        let Some(prior) = self.points.iter().rev().find(|old| {
+            let distance = origin.distance(old.point);
+            distance >= 0.2 && (old.point.z - origin.z).abs() < REVISIT_Z
+        }) else {
+            return false;
+        };
+        let Some(next) = rest.iter().find(|next| origin.distance(**next) > 0.) else {
+            return false;
+        };
+        let dx = origin.x - prior.point.x;
+        let dy = origin.y - prior.point.y;
+        let ex = next.x - origin.x;
+        let ey = next.y - origin.y;
+        dx * ex + dy * ey < -0.65 * dx.hypot(dy) * ex.hypot(ey)
+    }
+
     pub(super) fn returns_checked_horizon(&self, points: &[Vec3]) -> bool {
-        if self.repeats_failure(points) {
+        if self.repeats_failure(points)
+            || (points.len() >= 3
+                && checked_strip_self_returns(points, &checked_strip_arcs(points)))
+        {
             return true;
         }
         let Some((&first, rest)) = points.split_first() else {
@@ -770,6 +840,39 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_exact_suffix_is_veto_only_and_rejects_wrong_or_ambiguous_seam() {
+        let mut observed = Trail::default();
+        let p = |x, y, z| Vec3::new(x, y, z);
+        let actual = p(0., 0., 0.);
+        let seam = p(2., 0., 0.);
+        observed.observe(p(-1., 0., 0.));
+        observed.observe(actual);
+        let route = [actual, p(1., 0., 0.), seam];
+        let projected = observed
+            .projected_exact_suffix(&route, actual, seam)
+            .unwrap();
+        assert!(projected.reverses_recent_departure(&[seam, p(1.5, 0., 0.)]));
+        assert!(!projected.reverses_recent_departure(&[seam, p(2., 0.5, 0.)]));
+        assert_eq!(observed.points.back().unwrap().point, actual);
+        assert_eq!(projected.points.back().unwrap().point, seam);
+        assert!(
+            observed
+                .projected_exact_suffix(&route, p(0., 0., 1.), seam)
+                .is_none()
+        );
+        assert!(
+            observed
+                .projected_exact_suffix(&route, actual, p(2., 0., 1.))
+                .is_none()
+        );
+        assert!(
+            observed
+                .projected_exact_suffix(&[actual, actual, seam], actual, seam)
+                .is_none()
+        );
+    }
 
     #[test]
     fn crossing_direction_requires_proper_perpendicular_intersection() {
@@ -1107,6 +1210,40 @@ mod tests {
         assert!(!trail.returns_checked_horizon(&[b, Vec3::new(0.7, 0.7, 0.)]));
         assert!(!trail.allows_separation_step(b, Vec3::new(0.75, 0., 0.)));
         assert!(trail.allows_separation_step(b, Vec3::new(1.4, 0., 0.)));
+    }
+
+    #[test]
+    fn exact_checked_strip_self_return_rejected_even_without_prior_trail() {
+        // Captured indoor replay route install seq241, candidate
+        // 6386790932067016336. The planned pair reaches within .823116yd
+        // after 6.234725yd with .172302 Z difference. Existing thresholds.
+        let points:Vec<Vec3>=serde_json::from_str(r#"[{"x":-6083.43603515625,"y":376.0416259765625,"z":393.90240478515625},{"x":-6083.916015625,"y":375.55615234375,"z":394.04669189453125},{"x":-6084.39892578125,"y":375.0733337402344,"z":394.1907958984375},{"x":-6084.8828125,"y":374.5916442871094,"z":394.33477783203125},{"x":-6085.3671875,"y":374.1102600097656,"z":394.47882080078125},{"x":-6084.94775390625,"y":373.5548095703125,"z":394.53802490234375},{"x":-6084.45556640625,"y":373.06085205078125,"z":394.57763671875},{"x":-6083.96240234375,"y":372.56781005859375,"z":394.6170349121094},{"x":-6083.47119140625,"y":372.0769958496094,"z":394.6012268066406},{"x":-6083.9033203125,"y":371.5793762207031,"z":394.70263671875},{"x":-6084.40576171875,"y":372.06390380859375,"z":394.734130859375},{"x":-6084.908203125,"y":372.5492248535156,"z":394.723876953125},{"x":-6085.41015625,"y":373.033935546875,"z":394.68707275390625},{"x":-6085.89990234375,"y":373.50689697265625,"z":394.651123046875},{"x":-6085.93603515625,"y":373.5416259765625,"z":394.64849853515625}]"#).unwrap();
+        let arcs = checked_strip_arcs(&points);
+        assert!(arcs[13] - arcs[4] >= REVISIT_ARC);
+        assert!(points[4].distance(points[13]) < REVISIT_RADIUS);
+        assert!(checked_strip_self_returns(&points, &arcs));
+        let trail = Trail::default();
+        assert!(trail.returns_checked_horizon(&points));
+        assert_eq!(
+            trail.points.len(),
+            0,
+            "projected rejection grants no observed history"
+        );
+        let short = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(1., 0., 0.),
+            Vec3::new(1., 1., 0.),
+            Vec3::new(0.1, 0., 0.),
+        ];
+        assert!(!trail.returns_checked_horizon(&short));
+        let stacked = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 0., 0.),
+            Vec3::new(2., 2., 0.),
+            Vec3::new(0., 2., 0.),
+            Vec3::new(0.1, 0., 0.8),
+        ];
+        assert!(!trail.returns_checked_horizon(&stacked));
     }
 
     #[test]
