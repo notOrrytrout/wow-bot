@@ -618,21 +618,11 @@ fn loot_approach_requirement(
         return None;
     }
 
-    let vertical_distance = (mover.point.z - target.point.z).abs();
-    // A large drop still needs a checked approach. Loot movement uses
-    // 3-D arrival, so reaching the same XY on a different floor cannot
-    // complete the route.
-    let horizontal_limit = (profile.approach_range * profile.approach_range
-        - vertical_distance * vertical_distance)
-        .max(0.0)
-        .sqrt();
-    let acceptable_range = profile
-        .approach_range
-        .min((horizontal_limit - 0.25).max(0.25));
-
+    // Ground loot arrival already measures 3-D distance. Apply the
+    // approach margin once, without projecting the radius onto the ground.
     Some(MovementRequirement {
         destination: target.point,
-        acceptable_range,
+        acceptable_range: profile.approach_range - 0.25,
     })
 }
 

@@ -13370,7 +13370,8 @@ impl LaneEngine {
                         .destination
                         .point
                         .distance(refreshed_destination.point)
-                        > 0.5)
+                        > 0.5
+                    || movement.acceptable_range != acceptable_range)
             {
                 movement.destination = refreshed_destination;
                 movement.runtime.destination = refreshed_destination;
@@ -27294,16 +27295,17 @@ fn refresh_cached_post_combat_corpse(
 
 fn current_loot_approach(snapshot: &Snapshot, target: EntityId) -> Option<(WorldPosition, f32)> {
     let target_position = crate::action::spatial::target_position(snapshot, target)?;
-    let requirement =
-        crate::action::spatial::movement_requirement(snapshot, &GameplayCommand::Loot(target))?;
-    Some((
-        WorldPosition {
-            map: target_position.map,
-            point: requirement.destination,
-            orientation: target_position.orientation,
-        },
-        requirement.acceptable_range,
-    ))
+    let command = GameplayCommand::Loot(target);
+    // A corpse can move into reach during an active approach. Return its
+    // current goal so normal arrival still requires a stop and revalidation.
+    let range = match crate::action::spatial::movement_requirement(snapshot, &command) {
+        Some(requirement) => requirement.acceptable_range,
+        None if crate::action::spatial::is_in_range(snapshot, &command) == Some(true) => {
+            crate::action::spatial::profile(&command)?.approach_range
+        }
+        None => return None,
+    };
+    Some((target_position, range))
 }
 
 fn player_client_time_is_newer(sample: u32, previous: u32) -> bool {
@@ -44562,6 +44564,68 @@ mod tests {
             panic!("expected stationary corpse arrival");
         };
         *arrived_at = Instant::now() - Duration::from_secs(1);
+    }
+
+    #[tokio::test]
+    async fn corpse_approach_tracks_current_position_inside_loot_range() {
+        let target = EntityId(77);
+        let set_position = |engine: &mut LaneEngine, x| {
+            let entities = &mut engine.state.authoritative.entities.0;
+            entities.get_mut(&target).unwrap().position = Some(WorldPosition {
+                point: Vec3::new(x, 0., 0.),
+                ..Default::default()
+            });
+        };
+        // Also cover a change smaller than the usual half-yard refresh threshold.
+        for (initial, updated) in [(8., 1.), (2.7, 2.4)] {
+            let (mut engine, mut out) = global_loot_fixture(Mission::quest(MissionId(9)));
+            queue_ready_priority_corpse(&mut engine).await;
+            set_position(&mut engine, initial);
+            assert!(engine.tick_mission().await);
+            assert_eq!(
+                engine
+                    .pending_movement
+                    .as_ref()
+                    .unwrap()
+                    .destination
+                    .point
+                    .x,
+                initial
+            );
+            set_position(&mut engine, updated);
+            assert!(Box::pin(engine.tick_movement()).await);
+            let movement = engine.pending_movement.as_ref().unwrap();
+            assert_eq!(movement.destination.point.x, updated);
+            assert!(movement.arrival_stop_issued);
+            let WorkerToProxy::Action(stop) = out.try_recv().expect("arrival stop") else {
+                panic!("expected movement stop");
+            };
+            settle_test_owned_stop(&mut engine, &stop).await;
+            assert!(Box::pin(engine.tick_movement()).await);
+            assert!(engine.pending_movement.is_none());
+            settle_corpse_arrival(&mut engine, &mut out).await;
+            assert!(engine.tick_mission().await);
+            assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::Loot(target)));
+            assert!(out.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn corpse_approach_tracks_three_dimensional_arrival_on_a_slope() {
+        let (mut engine, _out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let target = EntityId(77);
+        let state = &mut engine.state.authoritative;
+        state.entities.0.get_mut(&target).unwrap().position = Some(WorldPosition {
+            point: Vec3::new(8., 0., 2.),
+            ..Default::default()
+        });
+        let (goal, radius) = current_loot_approach(&Snapshot::from_state(state), target).unwrap();
+        let closest = Vec3::new(goal.point.x, goal.point.y, 0.);
+        assert!(
+            closest.distance(goal.point) <= radius,
+            "unreachable 3D radius {radius}"
+        );
     }
 
     #[tokio::test]
