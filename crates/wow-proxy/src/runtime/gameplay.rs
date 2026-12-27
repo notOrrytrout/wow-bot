@@ -38,7 +38,10 @@ const BOT_DELTA_ALLOWANCE_PER_MS: f32 = 0.01;
 const MIN_VISUAL_MOVE_MS: u32 = 40;
 // Coalesce straight visual updates only. Never stretch a step over an idle gap.
 const VISUAL_BATCH_MS: u32 = 180;
-const MAX_VISUAL_MOVE_MS: u32 = 260;
+// Leave the attended client time to process held movement keys between
+// forced splines. This changes only the local visual, never upstream motion.
+const INPUT_WINDOW_MS: u32 = 40;
+const BATCH_DURATION_MS: u32 = VISUAL_BATCH_MS - INPUT_WINDOW_MS;
 
 pub(super) fn validate_movement_position(
     from: Option<WorldPosition>,
@@ -158,7 +161,7 @@ impl ServerMotionProjection {
         if let Some(segment) = self.visual {
             let age = client_time.wrapping_sub(segment.started_at);
             if age < VISUAL_BATCH_MS
-                && segment.duration_ms >= VISUAL_BATCH_MS + 40
+                && segment.duration_ms == BATCH_DURATION_MS
                 && facing_delta.abs() < 0.1
             {
                 return None;
@@ -173,14 +176,11 @@ impl ServerMotionProjection {
             .and_then(|segment| project_segment(segment, client_time))
             .unwrap_or(previous);
         self.last = Some((mover, position, client_time));
-        let duration = if elapsed > MAX_VISUAL_MOVE_MS || self.visual.is_none() {
-            // The first step has no preceding segment to blend from.
-            120
+        let duration = if self.visual.is_none() || facing_delta.abs() >= 0.1 {
+            // First steps and turns can be followed by an unbatched step.
+            elapsed.min(100).saturating_sub(INPUT_WINDOW_MS).max(1)
         } else {
-            elapsed
-                .max(VISUAL_BATCH_MS)
-                .saturating_add(40)
-                .min(MAX_VISUAL_MOVE_MS)
+            BATCH_DURATION_MS
         };
         self.visual = Some(VisualSegment {
             start,
@@ -3432,6 +3432,26 @@ mod movement_clock_tests {
     }
 
     #[test]
+    fn continuous_walking_leaves_input_windows_for_player_takeover() {
+        let mut projection = ServerMotionProjection::default();
+        let id = EntityId(7);
+        let mut position = WorldPosition::default();
+        projection.reset_to(id, position, 0);
+        let mut previous_end = 0;
+        let mut emitted = 0;
+        for tick in 1..=20 {
+            position.point.x += 0.7;
+            let now = tick * 100;
+            if projection.project(id, position, now, true).is_some() {
+                assert!(now >= previous_end + INPUT_WINDOW_MS);
+                previous_end = now + projection.visual.unwrap().duration_ms;
+                emitted += 1;
+            }
+        }
+        assert!(emitted >= 10);
+    }
+
+    #[test]
     fn visual_projection_batches_straight_steps_but_flushes_turns_and_stops() {
         let mut projection = ServerMotionProjection::default();
         let id = EntityId(7);
@@ -3442,7 +3462,7 @@ mod movement_clock_tests {
         };
         projection.reset_to(id, at(0., 0.), 0);
         assert!(projection.project(id, at(0.3, 0.), 43000, true).is_some());
-        assert_eq!(projection.visual.unwrap().duration_ms, 120);
+        assert_eq!(projection.visual.unwrap().duration_ms, 60);
         assert!(projection.project(id, at(0.6, 0.), 43100, true).is_some());
         assert!(projection.project(id, at(0.9, 0.), 43200, true).is_none());
         assert!(projection.project(id, at(1.2, 0.), 43300, true).is_some());
