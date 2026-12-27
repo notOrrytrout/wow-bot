@@ -2051,8 +2051,7 @@ struct ClassTrainingContinuation {
 enum ClassTrainingUncertainty {
     Ambiguous,
     DefiniteNonWrite {
-        trainer: EntityId,
-        offer_revision: Option<u64>,
+        offer_revision: u64,
         owner: OwnershipGeneration,
     },
 }
@@ -10092,13 +10091,13 @@ impl LaneEngine {
         match self.class_training_uncertain.get(&(character, spell)) {
             Some(ClassTrainingUncertainty::Ambiguous) => false,
             Some(ClassTrainingUncertainty::DefiniteNonWrite {
-                trainer,
                 offer_revision,
                 owner,
             }) => {
                 self.state.ownership != *owner
                     || self.last_class_offer.is_some_and(|(current, revision)| {
-                        current == *trainer && Some(revision) != *offer_revision
+                        snapshot.state.trainer.trainer == Some(current)
+                            && revision != *offer_revision
                     })
             }
             None => {
@@ -10294,8 +10293,10 @@ impl LaneEngine {
         &mut self,
         receipt: PendingEconomicReceipt<TrainerPurchaseReceipt>,
     ) {
-        if let Some(class) = receipt.payload.class
-            && let Some(character) = receipt.context.character
+        let Some(class) = receipt.payload.class else {
+            return;
+        };
+        if let Some(character) = receipt.context.character
             && !self
                 .state
                 .authoritative
@@ -10306,19 +10307,13 @@ impl LaneEngine {
             self.class_training_uncertain.insert(
                 (character, receipt.payload.spell),
                 ClassTrainingUncertainty::DefiniteNonWrite {
-                    trainer: class.trainer,
-                    offer_revision: self
-                        .last_class_offer
-                        .filter(|(trainer, _)| *trainer == class.trainer)
-                        .map(|(_, revision)| revision),
+                    offer_revision: self.class_offer_revision,
                     owner: self.state.ownership,
                 },
             );
         }
-        if let Some(class) = receipt.payload.class {
-            self.maintenance_retry_after
-                .remove(&(receipt.payload.spell, class.trainer));
-        }
+        self.maintenance_retry_after
+            .remove(&(receipt.payload.spell, class.trainer));
         self.finish_class_trainer_receipt(receipt, false);
     }
 
@@ -32624,22 +32619,33 @@ mod tests {
             assert!(engine.trainer_buy_pending.is_none());
             let snapshot = Snapshot::from_state(&engine.state.authoritative);
             assert!(!engine.class_training_offer_allowed(&snapshot, 116));
-            // Actual new authoritative trainer list can reopen only a definite non-write.
-            let offers = engine.state.authoritative.trainer.offers.clone();
-            assert!(
-                engine
-                    .handle(LaneMessage::Observation(ProtocolObservation::TrainerList {
-                        trainer,
-                        trainer_type: 0,
-                        offers,
-                    }))
-                    .await
-            );
+            // A fresh class list can come from a different trainer. Only a
+            // definite non-write can be reopened by that evidence.
+            let other = EntityId(trainer.0 + 1);
+            let mut second = engine.state.authoritative.entities.0[&trainer].clone();
+            second.id = other;
+            engine.state.authoritative.entities.0.insert(other, second);
+            for trainer in [other, trainer] {
+                let offers = engine.state.authoritative.trainer.offers.clone();
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(ProtocolObservation::TrainerList {
+                            trainer,
+                            trainer_type: 0,
+                            offers,
+                        }))
+                        .await
+                );
+                let snapshot = Snapshot::from_state(&engine.state.authoritative);
+                assert_eq!(
+                    engine.class_training_offer_allowed(&snapshot, 116),
+                    phase != Phase::Unknown
+                );
+                assert!(wow_policy::maintenance::nearby_observed_class_trainer(
+                    &snapshot, trainer
+                ));
+            }
             let snapshot = Snapshot::from_state(&engine.state.authoritative);
-            assert_eq!(
-                engine.class_training_offer_allowed(&snapshot, 116),
-                phase != Phase::Unknown
-            );
             assert!(engine.class_training_offer_allowed(&snapshot, 133));
             assert!(engine.class_training_continuation.is_none());
         }
