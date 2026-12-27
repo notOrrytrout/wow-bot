@@ -422,13 +422,13 @@ pub(super) fn find_loaded_path_with_retry(
     if !graph.same_component(start, end) {
         return Err(NavigationError::Disconnected { explored: None }.into());
     }
-    let result = find_loaded_path_excluding(
+    let result = search_corridor(
         tiles,
         graph.edges(),
         start,
         end,
         initial_limit,
-        excluded_edges,
+        CorridorSearch::Exclude(excluded_edges),
         cancelled,
     );
     let expanded_limit = maximum_limit.min(graph.len());
@@ -440,13 +440,13 @@ pub(super) fn find_loaded_path_with_retry(
         // A short geometric distance can still require a large detour. Retry
         // only budget exhaustion, within the configured hard cap.
         ensure_route_not_cancelled(cancelled)?;
-        return find_loaded_path_excluding(
+        return search_corridor(
             tiles,
             graph.edges(),
             start,
             end,
             expanded_limit,
-            excluded_edges,
+            CorridorSearch::Exclude(excluded_edges),
             cancelled,
         )
         .map_err(navigation_search_limit);
@@ -462,24 +462,29 @@ pub(super) fn find_loaded_path(
     max_visited: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<PolygonRef>> {
-    find_loaded_path_excluding(
+    search_corridor(
         tiles,
         graph,
         start,
         end,
         max_visited,
-        &HashSet::new(),
+        CorridorSearch::Exclude(&HashSet::new()),
         cancelled,
     )
 }
 
-fn find_loaded_path_excluding(
+pub(super) enum CorridorSearch<'a> {
+    Exclude(&'a HashSet<(PolygonRef, PolygonRef)>),
+    Gentle,
+}
+
+pub(super) fn search_corridor(
     tiles: &[DetourTile],
     graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
     start: PolygonRef,
     end: PolygonRef,
     max_visited: usize,
-    excluded_edges: &HashSet<(PolygonRef, PolygonRef)>,
+    search: CorridorSearch<'_>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<PolygonRef>> {
     let limit = max_visited.max(1);
@@ -519,12 +524,24 @@ fn find_loaded_path_excluding(
         }
         let current_center = loaded_polygon_center(tiles, node.polygon)?;
         for edge in graph.get(&node.polygon).into_iter().flatten() {
-            if closed.contains(&edge.to) || excluded_edges.contains(&(node.polygon, edge.to)) {
+            if closed.contains(&edge.to)
+                || matches!(search, CorridorSearch::Exclude(edges) if edges.contains(&(node.polygon, edge.to)))
+            {
                 continue;
             }
             let neighbor_center = loaded_polygon_center(tiles, edge.to)?;
+            let from = current_center.world_point();
+            let to = neighbor_center.world_point();
             let next = costs[&node.polygon]
-                + terrain_aware_transition_cost(current_center, neighbor_center);
+                + match search {
+                    CorridorSearch::Exclude(_) => crate::route::GroundCost::segment(from, to),
+                    CorridorSearch::Gentle => {
+                        // A center-to-center average can hide a steep rise at the seam.
+                        let mid = portal_midpoint(edge.portal).world_point();
+                        crate::route::GroundCost::segment(from, mid)
+                            + crate::route::GroundCost::segment(mid, to)
+                    }
+                };
             if next < *costs.get(&edge.to).unwrap_or(&f32::INFINITY) {
                 costs.insert(edge.to, next);
                 previous.insert(edge.to, node.polygon);
@@ -539,18 +556,6 @@ fn find_loaded_path_excluding(
         explored: Some(closed.len()),
     }
     .into())
-}
-
-/// Prefer level ground when two navmesh corridors are otherwise viable. Mmaps
-/// mark polygons as walkable, but they do not encode a preference for roads or
-/// valleys. Keep steep ground available for necessary climbs while making it
-/// progressively more expensive than a flatter detour.
-fn terrain_aware_transition_cost(from: DetourPoint, to: DetourPoint) -> f32 {
-    let horizontal = (to.x - from.x).hypot(to.z - from.z).max(0.01);
-    let distance = distance3(from, to);
-    let slope_degrees = ((to.y - from.y).abs() / horizontal).atan().to_degrees();
-    let excess = (slope_degrees - 12.0).max(0.0);
-    distance * (1.0 + excess * excess * 0.02)
 }
 
 pub(super) fn loaded_polygon_center(
@@ -681,6 +686,14 @@ pub(super) fn near_point(left: DetourPoint, right: DetourPoint) -> bool {
         && (left.z - right.z).abs() <= PORTAL_EPSILON
 }
 
+pub(super) fn portal_midpoint(portal: [DetourPoint; 2]) -> DetourPoint {
+    DetourPoint {
+        x: (portal[0].x + portal[1].x) * 0.5,
+        y: (portal[0].y + portal[1].y) * 0.5,
+        z: (portal[0].z + portal[1].z) * 0.5,
+    }
+}
+
 pub(super) fn oriented_portal(
     tiles: &[DetourTile],
     from: PolygonRef,
@@ -692,11 +705,7 @@ pub(super) fn oriented_portal(
     }
     let from = loaded_polygon_center(tiles, from)?;
     let to = loaded_polygon_center(tiles, to)?;
-    let middle = DetourPoint {
-        x: (portal[0].x + portal[1].x) * 0.5,
-        y: (portal[0].y + portal[1].y) * 0.5,
-        z: (portal[0].z + portal[1].z) * 0.5,
-    };
+    let middle = portal_midpoint(portal);
     let cross =
         (to.x - from.x) * (portal[0].z - middle.z) - (to.z - from.z) * (portal[0].x - middle.x);
     Ok(if cross >= 0.0 {

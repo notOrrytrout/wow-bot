@@ -170,6 +170,9 @@ impl MovementController {
                 || leg.surfaces.last() != plan.surfaces.get(j)
                 || length(&leg.points) + MIN_SAVING > length(&plan.points[i..=j])
                 || leg.integrity_issue().is_some()
+                || crate::route::GroundCost::measure(&leg.points, |p| p).prefers_detour(
+                    crate::route::GroundCost::measure(&plan.points[i..=j], |p| p),
+                )
             {
                 continue;
             }

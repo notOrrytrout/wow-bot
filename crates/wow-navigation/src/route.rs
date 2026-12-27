@@ -138,3 +138,55 @@ pub enum RouteCorrectionOutcome {
     Invalidated,
     NotCurrent,
 }
+
+/// Use the same slope penalty for polygon search and sampled ground legs.
+/// This ranks alternatives only. The baked agent limits still govern traversal.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GroundCost {
+    length: f32,
+    weighted: f32,
+}
+
+impl GroundCost {
+    pub(crate) fn segment(from: Vec3, to: Vec3) -> f32 {
+        let run = (to.x - from.x).hypot(to.y - from.y).max(0.01);
+        let degrees = ((to.z - from.z).abs() / run).atan().to_degrees();
+        let excess = (degrees - 12.).max(0.);
+        from.distance(to) * (1. + excess * excess * 0.02)
+    }
+
+    pub(crate) fn measure<T: Copy>(points: &[T], world: impl Fn(T) -> Vec3) -> Self {
+        let mut cost = Self::default();
+        for pair in points.windows(2) {
+            let (a, b) = (world(pair[0]), world(pair[1]));
+            cost.length += a.distance(b);
+            cost.weighted += Self::segment(a, b);
+        }
+        cost
+    }
+
+    pub(crate) fn worth_comparing(self) -> bool {
+        self.weighted > self.length * 1.05
+    }
+
+    /// Only give up a short connection for a meaningful improvement.
+    pub(crate) fn prefers_detour(self, other: Self) -> bool {
+        other.length <= self.length * 1.25 && other.weighted < self.weighted * 0.95
+    }
+}
+
+#[test]
+fn grade_preference_allows_a_longer_ramp_but_limits_extra_distance() {
+    let start = Vec3::new(0., 0., 0.);
+    let end = Vec3::new(10., 0., 4.);
+    let direct = GroundCost::measure(&[start, end], |p| p);
+    let ramp = |offset| GroundCost::measure(&[start, Vec3::new(5., offset, 2.), end], |p| p);
+    let gentle = ramp(3.);
+    assert!(gentle.length > direct.length);
+    assert!(direct.prefers_detour(gentle));
+    assert!(!gentle.prefers_detour(direct));
+    let long = ramp(6.);
+    assert!(long.weighted < direct.weighted);
+    assert!(!direct.prefers_detour(long));
+    assert!(!GroundCost::measure(&[start, Vec3::new(10., 0., 1.)], |p| p).worth_comparing());
+}

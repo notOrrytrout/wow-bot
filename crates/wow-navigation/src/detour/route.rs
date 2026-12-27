@@ -17,6 +17,11 @@ pub(super) fn ensure_route_not_cancelled(cancelled: &(dyn Fn() -> bool + Sync)) 
 }
 
 impl DetourPoint {
+    pub(super) fn world_point(self) -> wow_domain::Vec3 {
+        let (x, y, z) = self.to_wow();
+        wow_domain::Vec3::new(x, y, z)
+    }
+
     pub(super) fn to_wow_array(self) -> [f32; 3] {
         let (x, y, z) = self.to_wow();
         [x, y, z]
@@ -262,6 +267,48 @@ fn route_between_loaded_polygons(
         tuning.terrain_sample_spacing_yards,
         cancelled,
     )? {
+        let measure = |path: &[DetourPoint]| {
+            crate::route::GroundCost::measure(path, DetourPoint::world_point)
+        };
+        let direct = measure(&route);
+        // Keep the fast path on easy ground. For steep legs, try one
+        // bounded search without expanded budgets or exclusion retries.
+        if start.0 != end.0 && direct.worth_comparing() {
+            let alternate = crate::timing::measure(
+                |t| &mut t.polygon_search_us,
+                || {
+                    search_corridor(
+                        tiles,
+                        graph.edges(),
+                        start.0,
+                        end.0,
+                        max_visited,
+                        CorridorSearch::Gentle,
+                        cancelled,
+                    )
+                },
+            )
+            .and_then(|corridor| {
+                corridor_surface_route(
+                    tiles,
+                    graph.edges(),
+                    &corridor,
+                    start.1,
+                    end.1,
+                    tuning.terrain_sample_spacing_yards,
+                    cancelled,
+                )
+            });
+            ensure_route_not_cancelled(cancelled)?;
+            if let Ok(alternate) = alternate {
+                let cost = measure(&alternate);
+                if direct.prefers_detour(cost) {
+                    tracing::info!(?direct, alternate = ?cost, execution_points = alternate.len(),
+                        "selected a gentler connected ground route");
+                    return Ok(alternate);
+                }
+            }
+        }
         let direct = (end.1.x - start.1.x).hypot(end.1.z - start.1.z);
         let length = route
             .windows(2)
@@ -604,12 +651,8 @@ fn route_grade_supported(
     if run <= 0.001 {
         return (to.y - from.y).abs() <= PORTAL_EPSILON;
     }
-    let to_world = |point: DetourPoint| {
-        let (x, y, z) = point.to_wow();
-        wow_domain::Vec3::new(x, y, z)
-    };
     let agent = previous.merge(next);
-    agent.supports_grade(to_world(from), to_world(to))
+    agent.supports_grade(from.world_point(), to.world_point())
 }
 
 pub(super) fn connected_direct_surface_route(
@@ -1084,11 +1127,7 @@ fn shared_portal_midpoint(
         .get(&from)
         .and_then(|edges| edges.iter().find(|edge| edge.to == to))
         .context("navigation corridor portal is missing")?;
-    let midpoint = DetourPoint {
-        x: (edge.portal[0].x + edge.portal[1].x) * 0.5,
-        y: (edge.portal[0].y + edge.portal[1].y) * 0.5,
-        z: (edge.portal[0].z + edge.portal[1].z) * 0.5,
-    };
+    let midpoint = portal_midpoint(edge.portal);
     surface_point_in_polygon(tiles, from, midpoint)
 }
 
@@ -2132,6 +2171,68 @@ mod tests {
             error.downcast_ref::<NavigationError>(),
             Some(NavigationError::Disconnected { .. })
         ));
+    }
+
+    #[test]
+    fn gentle_corridor_beats_a_walkable_direct_ridge_in_both_directions() {
+        let cells: Vec<_> = (0..9).flat_map(|x| [(x, 0, 0), (x, 1, 0)]).collect();
+        let mut tile = ordinary_surface_grid(&cells, 0.);
+        for [x, height, z] in &mut tile.vertices {
+            if *z == 0. && (16.0..=20.0).contains(x) {
+                *height = 3.6;
+            }
+        }
+        let tiles = [tile];
+        let graph = build_graph(&tiles, false, &|| false).unwrap();
+        let a = DetourPoint {
+            x: 1.,
+            y: 0.,
+            z: 0.5,
+        };
+        let b = DetourPoint { x: 35., ..a };
+        for (start, end, first, last) in [(a, b, 0, 16), (b, a, 16, 0)] {
+            let direct = connected_direct_surface_route(
+                &tiles,
+                graph.edges(),
+                (
+                    PolygonRef {
+                        tile: 0,
+                        polygon: first,
+                    },
+                    start,
+                ),
+                (
+                    PolygonRef {
+                        tile: 0,
+                        polygon: last,
+                    },
+                    end,
+                ),
+                0.5,
+                &|| false,
+            )
+            .unwrap()
+            .expect("the direct ridge must also be walkable");
+            // Exhausting the optional search must preserve the valid direct path.
+            assert_eq!(
+                route_loaded_tiles(&tiles, start, end, false, 1).unwrap(),
+                direct
+            );
+            let selected = route_loaded_tiles(&tiles, start, end, false, 64).unwrap();
+            assert_eq!(selected.first(), Some(&start));
+            assert_eq!(selected.last(), Some(&end));
+            assert!(
+                selected.iter().any(|p| p.z >= 4.),
+                "route stayed on the ridge"
+            );
+            assert!(selected.iter().all(|p| p.y < 1.));
+            let length = |path: &[DetourPoint]| {
+                path.windows(2)
+                    .map(|pair| distance3(pair[0], pair[1]))
+                    .sum::<f32>()
+            };
+            assert!(length(&selected) <= 1.25 * length(&direct));
+        }
     }
 
     #[test]
