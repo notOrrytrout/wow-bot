@@ -53483,6 +53483,194 @@ mod tests {
         assert!(until.saturating_duration_since(Instant::now()) <= Duration::from_secs(11));
     }
 
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn durnan_from_outside_south() {
+        Box::pin(drive_durnan(Vec3::new(-6203.402, 369.4971, 388.54932))).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn durnan_from_outside_road() {
+        Box::pin(drive_durnan(Vec3::new(-6196.882, 379.0652, 391.23016))).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn durnan_from_upper_floor() {
+        Box::pin(drive_durnan(Vec3::new(-6154.7725, 384.0182, 395.54245))).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn durnan_from_wall() {
+        Box::pin(drive_durnan(Vec3::new(-6065.64, 385.51, 393.6))).await;
+    }
+
+    // Replay only the approach. Supply synthetic observations at the positions
+    // the engine actually dispatches. Never inject an entrance or an intermediate goal.
+    async fn drive_durnan(point: Vec3) {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let start = WorldPosition {
+            point,
+            ..Default::default()
+        };
+        let destination = WorldPosition {
+            point: Vec3::new(-6058.379, 385.14322, 393.05124),
+            ..start
+        };
+        let (mut engine, mut out, giver) = turn_in_oscillation_fixture(3364, start, destination);
+        engine.state.authoritative.transport.attached = Some(false);
+        let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        engine.movement_controller = Some(controller.clone());
+        let work = engine.set_work(QuestWorkKey::TurnIn { quest: 3364 });
+        engine.queue_world_movement(
+            destination,
+            0.6,
+            Some(GameplayCommand::TurnInQuest { quest: 3364, giver }),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        let mut steps = 0;
+        let mut walked = 0.;
+        let mut revision = None;
+        let start_time = Instant::now();
+        eprintln!("START {point:?}");
+        while start_time.elapsed() < Duration::from_secs(45) && steps < 500 {
+            let Some(m) = engine.pending_movement.as_mut() else {
+                break;
+            };
+            assert_eq!(m.destination, destination);
+            assert_eq!(
+                m.resume,
+                Some(GameplayCommand::TurnInQuest { quest: 3364, giver })
+            );
+            m.last_step = None;
+            Box::pin(engine.tick_movement()).await;
+            let Ok(WorkerToProxy::Action(action)) = out.try_recv() else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            };
+            let current = engine.state.authoritative.position.player.unwrap();
+            let time = engine
+                .state
+                .authoritative
+                .position
+                .client_time
+                .wrapping_add(100);
+            match *action.command() {
+                GameplayCommand::FaceDirection { orientation } => {
+                    let position = WorldPosition {
+                        orientation,
+                        ..current
+                    };
+                    Box::pin(engine.handle(local_prediction_message(
+                        &engine,
+                        MovementProvenance::BotPrediction,
+                        EntityId(1),
+                        time,
+                        ProtocolObservation::FacingWritten {
+                            action: action.id(),
+                            mover: EntityId(1),
+                            position,
+                        },
+                    )))
+                    .await;
+                }
+                GameplayCommand::MoveTo(point) => {
+                    if revision != controller.installed_route_revision() {
+                        revision = controller.installed_route_revision();
+                        eprintln!("route {revision:?} step {steps} at {:?}", current.point);
+                    }
+                    let distance = point.distance(current.point);
+                    assert!(distance > 0. && distance <= 0.71, "step {distance}");
+                    walked += distance;
+                    let position = WorldPosition { point, ..current };
+                    steps += 1;
+                    Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                        action: action.id(),
+                        accepted: true,
+                    }))
+                    .await;
+                    Box::pin(engine.handle(LaneMessage::Observation(
+                        ProtocolObservation::PlayerPosition {
+                            position,
+                            moving: true,
+                            flags: 1,
+                            client_time: time,
+                        },
+                    )))
+                    .await;
+                    if point.distance(destination.point) <= 0.6 {
+                        eprintln!("ARRIVAL {steps} walked {walked} {point:?}");
+                        return;
+                    }
+                }
+                GameplayCommand::StopMovement => {
+                    eprintln!("STOP {steps} {:?}", current.point);
+                    settle_test_owned_stop(&mut engine, &action).await;
+                }
+                _ => panic!("unexpected {:?}", action.command()),
+            }
+        }
+        panic!(
+            "Durnan was not reached after {steps} steps and {walked} yards from {point:?}: {:?} {:?}",
+            engine.state.authoritative.position.player, engine.last_wait_reason
+        );
+    }
+
+    fn turn_in_oscillation_fixture(
+        quest: u32,
+        start: WorldPosition,
+        giver_position: WorldPosition,
+    ) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>, EntityId) {
+        let (mut engine, out) = en_route_quest_giver_fixture();
+        let giver = EntityId(44);
+        let catalog = wow_infra::world_knowledge::embedded_azerothcore_catalog();
+        let entry = catalog
+            .world()
+            .quest_turn_ins
+            .iter()
+            .find(|row| {
+                row.quest_id == quest
+                    && row.giver_kind == wow_infra::world_knowledge::KnowledgeEntityKind::Creature
+            })
+            .expect("known turn-in relation")
+            .giver_entry_id;
+        engine.pending_movement = None;
+        engine.current_work = None;
+        let state = &mut engine.state.authoritative;
+        state.position.player = Some(start);
+        state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(start);
+        let entity = state.entities.0.get_mut(&giver).unwrap();
+        entity.entry = entry;
+        entity.position = Some(giver_position);
+        state.quests.active.clear();
+        state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        for id in [3114, 182, 3364] {
+            state.quests.active.insert(
+                id,
+                wow_state::quests::QuestProgress {
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        state.quests.giver_status.insert(giver, 6);
+        let directory = std::env::current_dir().unwrap();
+        let terrain = wow_navigation::TerrainSampler::new(&directory).unwrap();
+        engine.movement_controller =
+            Some(wow_navigation::MovementController::new_with_mmaps(terrain, &directory).unwrap());
+        (engine, out, giver)
+    }
+
     #[test]
     fn turn_in_search_continues_past_the_old_eighteen_yard_envelope() {
         let destination = Vec3::new(0.0, 0.0, 20.0);
