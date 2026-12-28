@@ -60,6 +60,7 @@ fn lock_recover<'a, T>(
 }
 
 mod cache;
+mod corridor;
 mod format;
 mod graph;
 mod route;
@@ -67,6 +68,9 @@ mod surface;
 mod vision;
 
 pub use cache::{GoalConnection, GoalOpeningTopology, NavigationData};
+pub use corridor::{
+    DirectedCorridor, DirectedCorridorEdge, DirectedCorridorSource, DirectedCorridorSurface,
+};
 pub use format::{
     DetailMesh, DetourPoint, DetourTile, DetourTileHeader, MmapTile, NavMeshParams, NavPolygon,
     OffMeshConnection, PolygonPoint,

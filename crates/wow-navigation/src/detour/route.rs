@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::cache::*;
+use super::corridor::RouteBuildTrace;
 #[allow(unused_imports)]
 use super::format::*;
 #[allow(unused_imports)]
@@ -104,6 +105,33 @@ pub(super) fn route_loaded_tiles_with_graph(
     cancelled: &(dyn Fn() -> bool + Sync),
     cached_graph: Option<&RouteGraph>,
 ) -> Result<Vec<DetourPoint>> {
+    route_loaded_tiles_with_graph_observed(
+        tiles,
+        start,
+        end,
+        allow_water,
+        max_visited,
+        tuning,
+        cancelled,
+        cached_graph,
+        false,
+        &mut None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_loaded_tiles_with_graph_observed(
+    tiles: &[DetourTile],
+    start: DetourPoint,
+    end: DetourPoint,
+    allow_water: bool,
+    max_visited: usize,
+    tuning: &NavigationTuning,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    cached_graph: Option<&RouteGraph>,
+    capture: bool,
+    trace: &mut Option<RouteBuildTrace>,
+) -> Result<Vec<DetourPoint>> {
     ensure_route_not_cancelled(cancelled)?;
     let requested_start = start;
     let requested_end = end;
@@ -176,7 +204,17 @@ pub(super) fn route_loaded_tiles_with_graph(
             &built_graph
         }
     };
-    match route_between_loaded_polygons(tiles, graph, start, end, max_visited, tuning, cancelled) {
+    match route_between_loaded_polygons(
+        tiles,
+        graph,
+        start,
+        end,
+        max_visited,
+        tuning,
+        cancelled,
+        capture,
+        trace,
+    ) {
         Ok(route) => Ok(route),
         Err(primary_error) => {
             // Alternate endpoint polygons are a recovery for endpoints that had
@@ -222,6 +260,8 @@ pub(super) fn route_loaded_tiles_with_graph(
                             max_visited,
                             tuning,
                             cancelled,
+                            capture,
+                            trace,
                         ) {
                             tracing::info!(
                                 "recovered navigation route using alternate endpoint polygons"
@@ -247,6 +287,7 @@ pub(super) fn route_loaded_tiles_with_graph(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_between_loaded_polygons(
     tiles: &[DetourTile],
     graph: &RouteGraph,
@@ -255,17 +296,21 @@ fn route_between_loaded_polygons(
     max_visited: usize,
     tuning: &NavigationTuning,
     cancelled: &(dyn Fn() -> bool + Sync),
+    capture: bool,
+    trace: &mut Option<RouteBuildTrace>,
 ) -> Result<Vec<DetourPoint>> {
     if !graph.same_component(start.0, end.0) {
         return Err(NavigationError::Disconnected { explored: None }.into());
     }
-    if let Some(route) = connected_direct_surface_route(
+    let mut direct_trace = capture.then(|| RouteBuildTrace::direct(start.0));
+    if let Some(route) = connected_direct_surface_route_observed(
         tiles,
         graph.edges(),
         start,
         end,
         tuning.terrain_sample_spacing_yards,
         cancelled,
+        direct_trace.as_mut(),
     )? {
         let measure = |path: &[DetourPoint]| {
             crate::route::GroundCost::measure(path, DetourPoint::world_point)
@@ -298,13 +343,17 @@ fn route_between_loaded_polygons(
                     tuning.terrain_sample_spacing_yards,
                     cancelled,
                 )
+                .map(|route| (route, corridor))
             });
             ensure_route_not_cancelled(cancelled)?;
-            if let Ok(alternate) = alternate {
+            if let Ok((alternate, corridor)) = alternate {
                 let cost = measure(&alternate);
                 if direct.prefers_detour(cost) {
                     tracing::info!(?direct, alternate = ?cost, execution_points = alternate.len(),
                         "selected a gentler connected ground route");
+                    if capture {
+                        *trace = Some(RouteBuildTrace::graph(corridor, graph.edges()));
+                    }
                     return Ok(alternate);
                 }
             }
@@ -322,6 +371,7 @@ fn route_between_loaded_polygons(
             execution_points = route.len(),
             "using connected near-direct mmap surface route"
         );
+        *trace = direct_trace;
         return Ok(route);
     }
     let mut excluded = HashSet::new();
@@ -372,6 +422,9 @@ fn route_between_loaded_polygons(
                     grade_alternate_attempt = attempt,
                     "built collision-constrained navigation corridor"
                 );
+                if capture {
+                    *trace = Some(RouteBuildTrace::graph(corridor, graph.edges()));
+                }
                 return Ok(route);
             }
             Err(error) => {
@@ -712,6 +765,26 @@ pub(super) fn connected_direct_surface_route(
     sample_spacing: f32,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<DetourPoint>>> {
+    connected_direct_surface_route_observed(
+        tiles,
+        graph,
+        start,
+        end,
+        sample_spacing,
+        cancelled,
+        None,
+    )
+}
+
+fn connected_direct_surface_route_observed(
+    tiles: &[DetourTile],
+    graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
+    start: (PolygonRef, DetourPoint),
+    end: (PolygonRef, DetourPoint),
+    sample_spacing: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    mut trace: Option<&mut RouteBuildTrace>,
+) -> Result<Option<Vec<DetourPoint>>> {
     const HORIZONTAL_EPSILON: f32 = 0.08;
     const MAX_SAMPLE_VERTICAL_DELTA_YARDS: f32 = 1.5;
 
@@ -800,6 +873,23 @@ pub(super) fn connected_direct_surface_route(
         let Some((_, _, next_polygon, surface)) = best else {
             return Ok(None);
         };
+        if let Some(trace) = trace.as_deref_mut()
+            && polygon != next_polygon
+        {
+            // Capture only a unique finite portal intersecting the chosen
+            // supported source samples (not the raw XY request). This is
+            // advisory; ambiguity is represented, never filled by a guess.
+            let mut matching = graph.get(&polygon).into_iter().flatten().filter(|edge| {
+                edge.to == next_polygon && crosses_portal(previous, surface, edge.portal)
+            });
+            let boundary = matching
+                .next()
+                .map(|edge| edge.portal)
+                .filter(|_| matching.next().is_none());
+            trace.nodes.push(next_polygon);
+            trace.crossings.push(boundary);
+            trace.sample_brackets.push(Some([previous, surface]));
+        }
         polygon = next_polygon;
         if route.last().is_none_or(|last| {
             (last.x - surface.x).hypot(last.z - surface.z) > 0.01
@@ -1405,8 +1495,9 @@ pub(super) fn corridor_midpoint_surface_route(
         let target = match chosen_target {
             Some(target) => target,
             None => {
-                return Err(last_error
-                    .unwrap_or_else(|| anyhow::anyhow!("navigation corridor portal has no valid path")));
+                return Err(last_error.unwrap_or_else(|| {
+                    anyhow::anyhow!("navigation corridor portal has no valid path")
+                }));
             }
         };
         sample_polygons.resize(route.len(), index);
@@ -1940,8 +2031,14 @@ fn append_polygon_surface_segment_or_detour(
         Ok(()) => Ok(()),
         Err(error) => {
             if error.downcast_ref::<RouteGradeViolation>().is_some()
-                && let Some(detour) =
-                    try_lateral_polygon_detour(tiles, polygon, start, end, sample_spacing, cancelled)?
+                && let Some(detour) = try_lateral_polygon_detour(
+                    tiles,
+                    polygon,
+                    start,
+                    end,
+                    sample_spacing,
+                    cancelled,
+                )?
             {
                 route.truncate(saved_len);
                 let skip = usize::from(route.last() == detour.first());

@@ -1,0 +1,1084 @@
+//! Shared candidate evidence over existing checked movement. Ordinary/vision
+//! comparison observes the legacy preference and can verify one narrowly
+//! stronger current arrival. The existing ahead-static fallback shares exact
+//! pair admission. No candidate can install a route here; actual adoption
+//! retains lane authority and seam rebase/risk/history checks.
+use super::{ground_effect_route::GroundRouteRisk, ground_history::Trail};
+use wow_navigation::{
+    CheckedGroundHorizon, GroundCandidateObservation, GroundContinuationUnknown,
+    GroundHorizonDiagnostic, GroundKnownNegativeKind, GroundObservedContinuation,
+    GroundStaticJoinRequest,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CandidateScope {
+    pub request: GroundStaticJoinRequest,
+    pub movement: u64,
+    pub work: u64,
+    pub installed_revision: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CandidateSource {
+    Ordinary,
+    VisionVia,
+    AheadStatic,
+    RollingRetained,
+    RollingVision,
+    RollingRecovery,
+    LocalAlternate,
+    StaticBypass,
+    ProgressConnector,
+    Shortcut,
+    Entrance,
+    FloorTransition,
+    TurningDeparture,
+    NecessaryRetreat,
+    Separation,
+    StructuralEscape,
+    ShortEscape,
+    GeometryFlank,
+}
+impl CandidateSource {
+    fn specialized(self) -> bool {
+        matches!(
+            self,
+            Self::Entrance
+                | Self::FloorTransition
+                | Self::TurningDeparture
+                | Self::NecessaryRetreat
+                | Self::Separation
+                | Self::StructuralEscape
+                | Self::ShortEscape
+                | Self::GeometryFlank
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapturedProvenance {
+    OriginalGraphAdvisory,
+    Unmapped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CandidateAdmissibility {
+    Checked,
+    Specialized,
+    NoCheckedFirst,
+    ProjectedHistory,
+    CurrentRisk,
+    ScopeMismatch,
+    IncompleteProjectedHistory,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CandidateEvidence {
+    scope: CandidateScope,
+    source: CandidateSource,
+    identity: u64,
+    observation: GroundCandidateObservation,
+    admissibility: CandidateAdmissibility,
+    reverses_checked_strip: bool,
+    provenance: CapturedProvenance,
+    projected_history_available: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CandidateAttemptObservation<'a> {
+    pub diagnostic: Option<&'a GroundHorizonDiagnostic>,
+    pub cancelled: bool,
+    pub projected_history_unavailable: bool,
+}
+
+impl CandidateEvidence {
+    /// Reuse existing strict checked evidence and current pure vetoes. No
+    /// geometry or fresh ground support query, and no projected history write.
+    pub fn observe(
+        scope: CandidateScope,
+        source: CandidateSource,
+        first: Option<&CheckedGroundHorizon>,
+        specialized: bool,
+        history: &Trail,
+        risk: &GroundRouteRisk,
+    ) -> Self {
+        Self::observe_diagnostic(
+            scope,
+            source,
+            first,
+            specialized,
+            history,
+            risk,
+            CandidateAttemptObservation::default(),
+        )
+    }
+
+    /// Exact captured attempt evidence. Rejected previews keep their existing
+    /// typed diagnostic; missing cache detail never becomes a known blocker.
+    pub fn observe_diagnostic(
+        scope: CandidateScope,
+        source: CandidateSource,
+        first: Option<&CheckedGroundHorizon>,
+        specialized: bool,
+        history: &Trail,
+        risk: &GroundRouteRisk,
+        attempt: CandidateAttemptObservation<'_>,
+    ) -> Self {
+        let observation = GroundCandidateObservation::from_checked(
+            scope.request,
+            first,
+            attempt.diagnostic,
+            attempt.cancelled,
+        );
+        let provenance = if first.is_some_and(|proof| proof.segment.directed_corridor().is_some()) {
+            CapturedProvenance::OriginalGraphAdvisory
+        } else {
+            CapturedProvenance::Unmapped
+        };
+        let identity = first
+            .and_then(|h| h.segment.rejection_identity()["identity"].as_u64())
+            .unwrap_or(0);
+        let mut reverses_checked_strip = false;
+        let admissibility = if specialized || source.specialized() {
+            CandidateAdmissibility::Specialized
+        } else if observation.continuation
+            == GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+        {
+            CandidateAdmissibility::ScopeMismatch
+        } else if observation.checked_strips == 0 {
+            CandidateAdmissibility::NoCheckedFirst
+        } else if attempt.projected_history_unavailable {
+            CandidateAdmissibility::IncompleteProjectedHistory
+        } else {
+            let mut projected = history.clone();
+            let mut here = scope.request.current;
+            let mut leg = first;
+            let mut admissibility = CandidateAdmissibility::Checked;
+            for _ in 0..observation.checked_strips {
+                let Some(h) = leg else {
+                    admissibility = CandidateAdmissibility::ScopeMismatch;
+                    break;
+                };
+                let points = h.segment.points();
+                if !risk.allows_route(here, points) {
+                    admissibility = CandidateAdmissibility::CurrentRisk;
+                    break;
+                }
+                if projected.returns_checked_horizon(points) {
+                    admissibility = CandidateAdmissibility::ProjectedHistory;
+                    break;
+                }
+                reverses_checked_strip |= checked_strip_reverses(&projected, points);
+                let Some(next) =
+                    projected.projected_exact_suffix(points, here.point, h.endpoint.point)
+                else {
+                    admissibility = CandidateAdmissibility::ScopeMismatch;
+                    break;
+                };
+                projected = next;
+                here = h.endpoint;
+                leg = h.prepared.as_deref();
+            }
+            admissibility
+        };
+        Self {
+            scope,
+            source,
+            identity,
+            observation,
+            admissibility,
+            reverses_checked_strip,
+            provenance,
+            projected_history_available: !attempt.projected_history_unavailable,
+        }
+    }
+
+    /// Existing ahead-static mechanism requires exact, nonreturning,
+    /// nonreversing positive first and second strips. This is not a global
+    /// reversal ban or a route-selection rule for other callers.
+    pub fn admits_ahead_prefix(self) -> bool {
+        self.source == CandidateSource::AheadStatic
+            && self.is_checked()
+            && self.observation.checked_strips == 1
+            && !self.reverses_checked_strip
+    }
+
+    /// Rebuild the shared evidence for the supplied exact pair, so stored
+    /// summaries or route hashes cannot authorize a different proof.
+    pub fn current_exact_ahead_pair(
+        scope: CandidateScope,
+        first: &CheckedGroundHorizon,
+        history: &Trail,
+        risk: &GroundRouteRisk,
+    ) -> Option<Self> {
+        let evidence = Self::observe(
+            scope,
+            CandidateSource::AheadStatic,
+            Some(first),
+            false,
+            history,
+            risk,
+        );
+        (evidence.is_checked()
+            && evidence.observation.checked_strips == 2
+            && !evidence.reverses_checked_strip
+            && first.captured_assets_current()
+            && first
+                .prepared
+                .as_ref()
+                .is_some_and(|next| next.prepared.is_none() && next.captured_assets_current()))
+        .then_some(evidence)
+    }
+
+    pub fn admits_directed_rejoin(self) -> bool {
+        self.is_checked()
+            && self.observation.checked_strips >= 2
+            && !self.reverses_checked_strip
+            && matches!(
+                self.observation.continuation,
+                GroundObservedContinuation::PositiveTail | GroundObservedContinuation::Arrived
+            )
+    }
+
+    pub fn admits_ordinary_incumbent(self) -> bool {
+        self.is_checked() && !self.reverses_checked_strip
+    }
+
+    fn is_checked(self) -> bool {
+        self.admissibility == CandidateAdmissibility::Checked
+            && self.observation.checked_strips > 0
+            && !matches!(
+                self.observation.continuation,
+                GroundObservedContinuation::Cancelled
+            )
+    }
+
+    pub fn summary(self) -> serde_json::Value {
+        serde_json::json!({
+            "source": format!("{:?}",self.source), "identity": self.identity,
+            "observation": self.observation, "admissibility": format!("{:?}",self.admissibility),
+            "meaningful_reverse":self.reverses_checked_strip,
+            "captured_directed_provenance":format!("{:?}",self.provenance),
+            "scope":{"movement_id":self.scope.movement,"work_id":self.scope.work,
+                "revision":self.scope.installed_revision,"origin":self.scope.request.current,
+                "goal":self.scope.request.destination,"range":self.scope.request.acceptable_range,
+                "use_3d":self.scope.request.use_3d_arrival,"context":{"character":self.scope.request.context.character,"stamp":self.scope.request.context.stamp}},
+            "asset_basis":"captured_not_revalidated_by_observation",
+            "risk_basis":"captured_worker_snapshot",
+            "history_basis":if self.projected_history_available {"captured_worker_history_with_required_projection"} else {"incoming_projection_unavailable"},
+            "movement_authority":false
+        })
+    }
+}
+
+fn checked_strip_reverses(trail: &Trail, points: &[super::Vec3]) -> bool {
+    let mut projected = trail.clone();
+    for edge in points.windows(2) {
+        if projected.reverses_recent_departure(edge) {
+            return true;
+        }
+        projected.observe(edge[1]);
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComparisonReason {
+    ScopeMismatch,
+    IncumbentSpecialized,
+    NoCheckedChallenger,
+    ChallengerArrivedBeyondKnownNegative,
+    IncomparableKeepIncumbent,
+    StableInitial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Comparison {
+    pub challenger_preferred: bool,
+    pub reason: ComparisonReason,
+}
+impl Comparison {
+    pub fn summary(self) -> serde_json::Value {
+        serde_json::json!({"challenger_preferred":self.challenger_preferred,"reason":format!("{:?}",self.reason)})
+    }
+}
+
+/// Incumbent remains independently usable when a challenger is unknown or
+/// incomparable. Arrived versus one concretely rejected continuation is the
+/// only stronger relation available from this *observed* legacy evidence.
+/// PositiveTail alone is not evidence of crossing/avoiding that rejected
+/// edge. Directed relative proof and current actual adoption are later steps.
+pub(super) fn compare(incumbent: &CandidateEvidence, challenger: &CandidateEvidence) -> Comparison {
+    let keep = |reason| Comparison {
+        challenger_preferred: false,
+        reason,
+    };
+    if incumbent.scope != challenger.scope {
+        return keep(ComparisonReason::ScopeMismatch);
+    }
+    if incumbent.admissibility == CandidateAdmissibility::Specialized {
+        return keep(ComparisonReason::IncumbentSpecialized);
+    }
+    if incumbent.admissibility == CandidateAdmissibility::IncompleteProjectedHistory
+        || challenger.admissibility == CandidateAdmissibility::IncompleteProjectedHistory
+    {
+        return keep(ComparisonReason::IncomparableKeepIncumbent);
+    }
+    if !challenger.is_checked() {
+        return keep(ComparisonReason::NoCheckedChallenger);
+    }
+    if !incumbent.is_checked() {
+        return Comparison {
+            challenger_preferred: true,
+            reason: ComparisonReason::StableInitial,
+        };
+    }
+    if matches!(
+        incumbent.observation.continuation,
+        GroundObservedContinuation::KnownNegative(_)
+    ) && challenger.observation.continuation == GroundObservedContinuation::Arrived
+    {
+        return Comparison {
+            challenger_preferred: true,
+            reason: ComparisonReason::ChallengerArrivedBeyondKnownNegative,
+        };
+    }
+    keep(ComparisonReason::IncomparableKeepIncumbent)
+}
+
+/// Stable source+exact candidate identity for candidates without a current
+/// incumbent. No distance or point-count rank and no timing-dependent tie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CandidateIdentity {
+    pub source: CandidateSource,
+    pub identity: u64,
+}
+impl CandidateIdentity {
+    pub fn summary(self) -> serde_json::Value {
+        serde_json::json!({"source":format!("{:?}",self.source),"identity":self.identity})
+    }
+}
+
+pub(super) fn choose_initial(
+    candidates: &[CandidateEvidence],
+    scope: CandidateScope,
+) -> Option<CandidateIdentity> {
+    candidates
+        .iter()
+        .filter(|c| c.scope == scope && c.is_checked())
+        .min_by_key(|c| (c.source, c.identity))
+        .map(|c| CandidateIdentity {
+            source: c.source,
+            identity: c.identity,
+        })
+}
+
+/// Extend only the already admitted exact raw hints, never generate another
+/// route. Each next strip remains a projected veto until its actual seam.
+fn extend_existing_candidate(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+    capture_hole: bool,
+) -> Option<CheckedGroundHorizon> {
+    let mut projected = history.clone();
+    let mut here = scope.request.current;
+    let mut leg = first.clone();
+    let mut chain = Vec::with_capacity(4);
+    for _ in 0..4 {
+        if stop() || !leg.captured_assets_current() {
+            return None;
+        }
+        let existing = leg.prepared.take();
+        let request = GroundStaticJoinRequest {
+            current: here,
+            ..scope.request
+        };
+        let observation =
+            GroundCandidateObservation::from_checked(request, Some(&leg), None, false);
+        if observation.checked_strips != 1
+            || observation.continuation
+                == GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+            || projected.returns_checked_horizon(leg.segment.points())
+            || !risk.allows_route(here, leg.segment.points())
+        {
+            return None;
+        }
+        projected = projected.projected_exact_suffix(
+            leg.segment.points(),
+            here.point,
+            leg.endpoint.point,
+        )?;
+        here = leg.endpoint;
+        let hint = leg.continuation_hint.clone();
+        chain.push(leg);
+        if let Some(next) = existing {
+            leg = *next;
+            continue;
+        }
+        if matches!(
+            observation.continuation,
+            GroundObservedContinuation::Arrived | GroundObservedContinuation::KnownNegative(_)
+        ) || chain.len() == 4
+        {
+            break;
+        }
+        let Some(hint) = hint else {
+            break;
+        };
+        let next_request = GroundStaticJoinRequest {
+            current: here,
+            ..scope.request
+        };
+        let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
+        let next = if capture_hole {
+            controller.checked_ground_horizon_observed(
+                &hint,
+                next_request,
+                stop,
+                |from, to| risk.allows_step(from, to),
+                &mut diagnostic,
+            )
+        } else {
+            controller.checked_ground_horizon(&hint, next_request, stop, |from, to| {
+                risk.allows_step(from, to)
+            })
+        };
+        let Some(next) = next else {
+            if capture_hole
+                && !stop()
+                && let Some(last) = chain.last_mut()
+            {
+                last.retain_zero_loaded_hole(next_request, &diagnostic);
+            }
+            break;
+        };
+        leg = next;
+    }
+    if stop() {
+        return None;
+    }
+    let mut next = None;
+    for mut leg in chain.into_iter().rev() {
+        leg.prepared = next;
+        next = Some(Box::new(leg));
+    }
+    next.map(|leg| *leg)
+}
+
+pub(super) struct VerifiedArrivalPreference {
+    pub prefer_alternate: bool,
+    pub proof: CheckedGroundHorizon,
+    negative: CheckedGroundHorizon,
+    pub ordinary: CandidateEvidence,
+    pub alternate: CandidateEvidence,
+}
+
+impl VerifiedArrivalPreference {
+    /// Both original complete proof chains must still be current at readiness.
+    /// No geometry query: the earlier bounded physical revalidation owns that.
+    pub fn current_tokens(
+        &self,
+        controller: &wow_navigation::MovementController,
+        request: GroundStaticJoinRequest,
+    ) -> bool {
+        let (ordinary, alternate) = if self.prefer_alternate {
+            (&self.negative, &self.proof)
+        } else {
+            (&self.proof, &self.negative)
+        };
+        controller.candidate_continuation_assets_current(
+            request,
+            ordinary,
+            self.ordinary.observation.continuation,
+        ) && controller.candidate_continuation_assets_current(
+            request,
+            alternate,
+            self.alternate.observation.continuation,
+        )
+    }
+}
+
+/// Pending optional preference. The legacy selector/cache remain untouched
+/// until this exact pair is current and ready to replace the selected proof.
+pub(super) struct StagedArrivalPreference {
+    pub ordinary: wow_navigation::PlannedRoute,
+    pub alternate: wow_navigation::PlannedRoute,
+    pub alternate_via: super::Vec3,
+    pub legacy_preferred: bool,
+    pub verified: VerifiedArrivalPreference,
+    pub elapsed_us: u128,
+}
+
+impl StagedArrivalPreference {
+    pub fn current_choice(
+        &self,
+        controller: &wow_navigation::MovementController,
+        request: GroundStaticJoinRequest,
+        selected: Option<&(Option<super::Vec3>, wow_navigation::PlannedRoute)>,
+        stopped: bool,
+    ) -> Option<(Option<super::Vec3>, &wow_navigation::PlannedRoute)> {
+        let legacy = if self.legacy_preferred {
+            (Some(self.alternate_via), &self.alternate)
+        } else {
+            (None, &self.ordinary)
+        };
+        if stopped
+            || !selected.is_some_and(|(via, plan)| *via == legacy.0 && plan == legacy.1)
+            || !self.verified.current_tokens(controller, request)
+        {
+            return None;
+        }
+        Some(if self.verified.prefer_alternate {
+            (Some(self.alternate_via), &self.alternate)
+        } else {
+            (None, &self.ordinary)
+        })
+    }
+}
+
+/// Only a strong exact arrival-versus-negative relation can change the
+/// existing ordinary-via choice. All other outcomes preserve the legacy
+/// decision, including optional cutoff. The two raw candidates are supplied
+/// by the existing caller; no additional candidate generator is invoked.
+pub(super) fn verify_existing_arrival_preference(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    (ordinary, alternate): (&CheckedGroundHorizon, &CheckedGroundHorizon),
+    legacy_preferred: bool,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<VerifiedArrivalPreference> {
+    let legacy_budget = super::route_budget(if legacy_preferred {
+        alternate.full_hint_cost
+    } else {
+        ordinary.full_hint_cost
+    });
+    let mut ordinary =
+        extend_existing_candidate(controller, scope, ordinary, history, risk, stop, false)?;
+    let mut alternate =
+        extend_existing_candidate(controller, scope, alternate, history, risk, stop, false)?;
+    let mut ordinary_evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(&ordinary),
+        false,
+        history,
+        risk,
+    );
+    let mut alternate_evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::VisionVia,
+        Some(&alternate),
+        false,
+        history,
+        risk,
+    );
+    let stronger = |ordinary: &CandidateEvidence, alternate: &CandidateEvidence| {
+        if [ordinary,alternate].iter().any(|e|matches!(e.observation.continuation,
+            GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)){return None;}
+        if compare(ordinary, alternate).reason
+            == ComparisonReason::ChallengerArrivedBeyondKnownNegative
+            && !alternate.reverses_checked_strip
+        {
+            Some(true)
+        } else if compare(alternate, ordinary).reason
+            == ComparisonReason::ChallengerArrivedBeyondKnownNegative
+            && !ordinary.reverses_checked_strip
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let prefer_alternate = stronger(&ordinary_evidence, &alternate_evidence)?;
+    let expected_ordinary = ordinary_evidence.observation.continuation;
+    let expected_alternate = alternate_evidence.observation.continuation;
+    if stop()
+        || !controller.revalidate_candidate_continuation(
+            scope.request,
+            &mut ordinary,
+            expected_ordinary,
+            stop,
+        )
+        || !controller.revalidate_candidate_continuation(
+            scope.request,
+            &mut alternate,
+            expected_alternate,
+            stop,
+        )
+        || stop()
+    {
+        return None;
+    }
+    ordinary_evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(&ordinary),
+        false,
+        history,
+        risk,
+    );
+    alternate_evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::VisionVia,
+        Some(&alternate),
+        false,
+        history,
+        risk,
+    );
+    if stronger(&ordinary_evidence, &alternate_evidence) != Some(prefer_alternate)
+        || !controller.candidate_continuation_assets_current(
+            scope.request,
+            &ordinary,
+            expected_ordinary,
+        )
+        || !controller.candidate_continuation_assets_current(
+            scope.request,
+            &alternate,
+            expected_alternate,
+        )
+    {
+        return None;
+    }
+    let (proof, negative) = if prefer_alternate {
+        (alternate, ordinary)
+    } else {
+        (ordinary, alternate)
+    };
+    // A preference may not enlarge the legacy candidate's initial operation
+    // lifetime. The selected hint's own measured cost remains unmodified.
+    if stop() || super::route_budget(proof.full_hint_cost) > legacy_budget {
+        return None;
+    }
+    Some(VerifiedArrivalPreference {
+        prefer_alternate,
+        proof,
+        negative,
+        ordinary: ordinary_evidence,
+        alternate: alternate_evidence,
+    })
+}
+
+/// Optional retained ordinary worker comparison: only an independently
+/// completed loaded-support-hole witness can justify a different later
+/// common directed suffix. No raw graph route is executable.
+pub(super) fn prove_directed_hole_rejoin(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    incumbent: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
+    let mut old =
+        extend_existing_candidate(controller, scope, incumbent, history, risk, stop, true)?;
+    let ordinary = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(&old),
+        false,
+        history,
+        risk,
+    );
+    let known = ordinary.observation.continuation;
+    if !ordinary.is_checked()
+        || ordinary.reverses_checked_strip
+        || !matches!(known,GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)
+        || !controller.revalidate_candidate_continuation(scope.request, &mut old, known, stop)
+    {
+        return None;
+    }
+    let contacts = controller.directed_loaded_hole_portals(&old, scope.request, stop)?;
+    for (occurrence, contact) in contacts {
+        if stop() {
+            return None;
+        }
+        let Ok(raw) = controller.plan_ground_route_via(
+            scope.request.current,
+            contact.point,
+            scope.request.destination,
+            stop,
+        ) else {
+            continue;
+        };
+        if !risk.allows_route(scope.request.current, raw.points()) || history.returns(raw.points())
+        {
+            continue;
+        }
+        let Some(first) =
+            controller.checked_ground_horizon(&raw, scope.request, stop, |from, to| {
+                risk.allows_step(from, to)
+            })
+        else {
+            continue;
+        };
+        let Some(mut candidate) =
+            extend_existing_candidate(controller, scope, &first, history, risk, stop, false)
+        else {
+            continue;
+        };
+        let evidence = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&candidate),
+            false,
+            history,
+            risk,
+        );
+        let expected = evidence.observation.continuation;
+        if !evidence.is_checked()
+            || evidence.reverses_checked_strip
+            || !matches!(
+                expected,
+                GroundObservedContinuation::PositiveTail | GroundObservedContinuation::Arrived
+            )
+            || !controller.rebase_checked_ground_horizon(&mut candidate, scope.request.current)
+            || !controller.candidate_continuation_assets_current(
+                scope.request,
+                &candidate,
+                expected,
+            )
+        {
+            continue;
+        }
+        let Some(relation) =
+            controller.projected_suffix_rejoin(scope.request, &old, &candidate, stop)
+        else {
+            continue;
+        };
+        let current = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&candidate),
+            false,
+            history,
+            risk,
+        );
+        if stop()
+            || !current.is_checked()
+            || current.reverses_checked_strip
+            || !controller.candidate_continuation_assets_current(scope.request, &old, known)
+            || !controller.candidate_continuation_assets_current(
+                scope.request,
+                &candidate,
+                expected,
+            )
+        {
+            continue;
+        }
+        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"old":ordinary.summary(),"candidate":current.summary(),"relation":relation.summary()});
+        candidate.mark_directed_rejoin(old, relation);
+        return Some((candidate, summary));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wow_domain::{ValidityStamp, Vec3, WorldPosition};
+    use wow_navigation::{
+        GroundContinuationUnknown, GroundKnownNegativeKey, GroundKnownNegativeKind,
+        GroundPreviewContext,
+    };
+
+    fn scope() -> CandidateScope {
+        CandidateScope {
+            request: GroundStaticJoinRequest {
+                context: GroundPreviewContext {
+                    stamp: ValidityStamp::default(),
+                    character: 1,
+                },
+                current: WorldPosition {
+                    map: 0,
+                    point: Vec3::new(1., 2., 3.),
+                    orientation: 0.,
+                },
+                destination: Vec3::new(8., 9., 3.),
+                maximum_step: 0.7,
+                acceptable_range: 0.6,
+                use_3d_arrival: true,
+            },
+            movement: 11,
+            work: 22,
+            installed_revision: Some(33),
+        }
+    }
+
+    fn candidate(
+        source: CandidateSource,
+        identity: u64,
+        outcome: GroundObservedContinuation,
+    ) -> CandidateEvidence {
+        CandidateEvidence {
+            scope: scope(),
+            source,
+            identity,
+            observation: GroundCandidateObservation {
+                checked_strips: 1,
+                endpoint: Some(scope().request.current),
+                continuation: outcome,
+                asset_current_at_comparison:
+                    wow_navigation::GroundCandidateAssetObservation::CapturedAtProofNotRevalidated,
+            },
+            admissibility: CandidateAdmissibility::Checked,
+            reverses_checked_strip: false,
+            provenance: CapturedProvenance::Unmapped,
+            projected_history_available: true,
+        }
+    }
+
+    fn known() -> GroundObservedContinuation {
+        GroundObservedContinuation::KnownNegative(GroundKnownNegativeKey {
+            kind: GroundKnownNegativeKind::StaticBlocked,
+            from: scope().request.current,
+            to: Vec3::new(1.5, 2., 3.),
+        })
+    }
+
+    #[test]
+    fn shared_attempt_records_source_cancel_unknown_and_specialized_without_authority() {
+        let trail = Trail::default();
+        let risk = GroundRouteRisk::default();
+        let diagnostic = GroundHorizonDiagnostic::default();
+        for source in [
+            CandidateSource::Ordinary,
+            CandidateSource::VisionVia,
+            CandidateSource::LocalAlternate,
+            CandidateSource::StaticBypass,
+            CandidateSource::ProgressConnector,
+            CandidateSource::RollingRetained,
+            CandidateSource::RollingVision,
+            CandidateSource::RollingRecovery,
+            CandidateSource::AheadStatic,
+            CandidateSource::Shortcut,
+        ] {
+            let unknown = CandidateEvidence::observe_diagnostic(
+                scope(),
+                source,
+                None,
+                false,
+                &trail,
+                &risk,
+                CandidateAttemptObservation {
+                    diagnostic: Some(&diagnostic),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(unknown.source, source);
+            assert_eq!(
+                unknown.admissibility,
+                CandidateAdmissibility::NoCheckedFirst
+            );
+            assert_eq!(
+                unknown.observation.continuation,
+                GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete)
+            );
+            assert_eq!(unknown.provenance, CapturedProvenance::Unmapped);
+            assert_eq!(unknown.summary()["movement_authority"], false);
+            let cancelled = CandidateEvidence::observe_diagnostic(
+                scope(),
+                source,
+                None,
+                false,
+                &trail,
+                &risk,
+                CandidateAttemptObservation {
+                    cancelled: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                cancelled.observation.continuation,
+                GroundObservedContinuation::Cancelled
+            );
+            assert!(!cancelled.is_checked());
+        }
+        for source in [
+            CandidateSource::Entrance,
+            CandidateSource::FloorTransition,
+            CandidateSource::TurningDeparture,
+            CandidateSource::NecessaryRetreat,
+            CandidateSource::Separation,
+            CandidateSource::StructuralEscape,
+            CandidateSource::ShortEscape,
+            CandidateSource::GeometryFlank,
+        ] {
+            let specialized =
+                CandidateEvidence::observe(scope(), source, None, false, &trail, &risk);
+            assert_eq!(
+                specialized.admissibility,
+                CandidateAdmissibility::Specialized
+            );
+            assert!(!specialized.is_checked());
+        }
+        let mut old = candidate(CandidateSource::RollingRetained, 1, known());
+        old.admissibility = CandidateAdmissibility::IncompleteProjectedHistory;
+        let arriving = candidate(
+            CandidateSource::RollingRecovery,
+            2,
+            GroundObservedContinuation::Arrived,
+        );
+        assert_eq!(
+            compare(&old, &arriving).reason,
+            ComparisonReason::IncomparableKeepIncumbent
+        );
+    }
+
+    #[test]
+    fn unknown_incomplete_and_unrelated_positive_tail_preserve_incumbent() {
+        let incumbent = candidate(CandidateSource::Ordinary, 10, known());
+        for outcome in [
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined),
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete),
+            GroundObservedContinuation::Cancelled,
+            GroundObservedContinuation::PositiveTail,
+            known(),
+        ] {
+            let challenger = candidate(CandidateSource::VisionVia, 20, outcome);
+            assert!(!compare(&incumbent, &challenger).challenger_preferred);
+        }
+        let arrived = candidate(
+            CandidateSource::VisionVia,
+            20,
+            GroundObservedContinuation::Arrived,
+        );
+        assert_eq!(
+            compare(&incumbent, &arrived).reason,
+            ComparisonReason::ChallengerArrivedBeyondKnownNegative
+        );
+        let unknown = candidate(
+            CandidateSource::Ordinary,
+            10,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined),
+        );
+        assert!(!compare(&unknown, &arrived).challenger_preferred);
+    }
+
+    #[test]
+    fn exact_scope_and_vetoes_fence_comparison() {
+        let incumbent = candidate(CandidateSource::Ordinary, 10, known());
+        let arrived = candidate(
+            CandidateSource::VisionVia,
+            20,
+            GroundObservedContinuation::Arrived,
+        );
+        for variant in 0..6 {
+            let mut other = arrived;
+            match variant {
+                0 => other.scope.request.current.point.z += 3.,
+                1 => other.scope.request.current.map += 1,
+                2 => other.scope.request.destination.x += 1.,
+                3 => other.scope.work += 1,
+                4 => other.scope.installed_revision = Some(99),
+                _ => other.scope.request.acceptable_range += 1.,
+            }
+            assert_eq!(
+                compare(&incumbent, &other).reason,
+                ComparisonReason::ScopeMismatch
+            );
+        }
+        for veto in [
+            CandidateAdmissibility::ProjectedHistory,
+            CandidateAdmissibility::CurrentRisk,
+            CandidateAdmissibility::NoCheckedFirst,
+            CandidateAdmissibility::ScopeMismatch,
+            CandidateAdmissibility::Specialized,
+        ] {
+            let mut other = arrived;
+            other.admissibility = veto;
+            assert_eq!(
+                compare(&incumbent, &other).reason,
+                ComparisonReason::NoCheckedChallenger
+            );
+        }
+        let mut specialized = incumbent;
+        specialized.admissibility = CandidateAdmissibility::Specialized;
+        assert_eq!(
+            compare(&specialized, &arrived).reason,
+            ComparisonReason::IncumbentSpecialized
+        );
+    }
+
+    #[test]
+    fn shadow_enabled_and_disabled_leave_the_legacy_selector_identical() {
+        use super::super::{RouteCandidateHints, select_valid_route_candidate};
+        let via = Vec3::new(2., 3., 3.);
+        let ordinary = candidate(CandidateSource::Ordinary, 10, known());
+        let alternate = candidate(
+            CandidateSource::VisionVia,
+            20,
+            GroundObservedContinuation::Arrived,
+        );
+        assert!(compare(&ordinary, &alternate).challenger_preferred);
+        for legacy_preference in [false, true] {
+            let run = |shadow_enabled| {
+                let mut planned = Vec::new();
+                let mut validated = Vec::new();
+                let mut observed = Vec::new();
+                let selected = select_valid_route_candidate(
+                    RouteCandidateHints {
+                        vision_via: None,
+                        blocked_alternate: || None,
+                    },
+                    || Ok(()),
+                    |candidate| {
+                        planned.push(candidate);
+                        Ok(candidate)
+                    },
+                    |candidate| {
+                        validated.push(*candidate);
+                        Ok(())
+                    },
+                    |_, _| panic!("fixture both valid"),
+                    |_| Some(via),
+                    |_, _| {
+                        if shadow_enabled {
+                            observed.push(compare(&ordinary, &alternate));
+                        }
+                        legacy_preference
+                    },
+                )
+                .unwrap();
+                (selected, planned, validated, observed)
+            };
+            let off = run(false);
+            let on = run(true);
+            assert_eq!((off.0, off.1, off.2), (on.0, on.1, on.2));
+            assert!(off.3.is_empty());
+            assert_eq!(on.3.len(), 1);
+            assert!(on.3[0].challenger_preferred);
+        }
+    }
+
+    #[test]
+    fn initial_tie_is_stable_across_permutations() {
+        let a = candidate(
+            CandidateSource::Ordinary,
+            10,
+            GroundObservedContinuation::PositiveTail,
+        );
+        let b = candidate(
+            CandidateSource::Ordinary,
+            20,
+            GroundObservedContinuation::PositiveTail,
+        );
+        let c = candidate(
+            CandidateSource::VisionVia,
+            1,
+            GroundObservedContinuation::Arrived,
+        );
+        for pair in [[a, b], [b, a], [a, c], [c, a]] {
+            let result = choose_initial(&pair, scope()).unwrap();
+            assert_eq!(result.source, CandidateSource::Ordinary);
+            assert_eq!(result.identity, 10);
+        }
+        let mut invalid = a;
+        invalid.admissibility = CandidateAdmissibility::CurrentRisk;
+        assert_eq!(choose_initial(&[invalid], scope()), None);
+    }
+}

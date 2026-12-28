@@ -448,6 +448,7 @@ type ExactGroundSupportChain = Vec<Option<ExactGroundStepSupport>>;
 struct StaticJoinCapture<'a> {
     diagnostic: Option<&'a mut GroundHorizonDiagnostic>,
     support: Option<&'a mut ExactGroundSupportChain>,
+    assets: Option<&'a mut Vec<VisionAssetEvidence>>,
 }
 
 const STATIC_JOIN_PREFERRED_STEPS: usize = 36;
@@ -549,6 +550,7 @@ struct RouteCursor {
     replan_at_end: bool,
     connector_prefix_len: usize,
     connector_end_policy: ConnectorEndPolicy,
+    checked_install_proof: Option<CheckedHorizonInstallProof>,
 }
 
 impl RouteCursor {
@@ -570,6 +572,7 @@ impl RouteCursor {
             replan_at_end: plan.replan_at_end,
             connector_prefix_len: plan.connector_prefix_len,
             connector_end_policy: ConnectorEndPolicy::LegacyRange,
+            checked_install_proof: None,
             index,
         }
     }
@@ -634,6 +637,21 @@ impl RouteCursor {
                         && to.kind == crate::detour::SurfaceKind::Ground
                         && from.identity != to.identity
                 })
+    }
+
+    fn advance_checked_contact_index(&mut self, current: Vec3) {
+        while self.index + 1 < self.points.len() && self.index < self.connector_prefix_len {
+            let point = self.points[self.index];
+            let reached = if self.exact_intermediate_contact_required() {
+                checked_horizon_contact_matches(current, point)
+            } else {
+                checked_ground_waypoint_reached(current, point)
+            };
+            if !reached {
+                break;
+            }
+            self.index += 1;
+        }
     }
 
     fn near_exact_intermediate_contact(&self, current: Vec3) -> Option<Vec3> {
@@ -798,7 +816,7 @@ impl RouteCursor {
 /// A route computed off the lane thread and ready for installation.
 /// Equality is the complete execution identity (including floor assets,
 /// surface order, connector corners and semantic end mode).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PlannedRoute {
     map: u32,
     destination: Vec3,
@@ -809,6 +827,19 @@ pub struct PlannedRoute {
     // Retain the checked execution corners rather than applying the ordinary
     // near-waypoint shortcut to the connector's collision proof.
     connector_prefix_len: usize,
+    // Advisory original generation (not the checked segment or cursor).
+    corridor: Option<Arc<[crate::detour::DirectedCorridor]>>,
+}
+
+impl PartialEq for PlannedRoute {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+            && self.destination == other.destination
+            && self.points == other.points
+            && self.surfaces == other.surfaces
+            && self.replan_at_end == other.replan_at_end
+            && self.connector_prefix_len == other.connector_prefix_len
+    }
 }
 
 /// Rank only lateral displacement of an already strictly checked contact
@@ -843,6 +874,638 @@ pub struct CheckedGroundHorizon {
     pub endpoint: WorldPosition,
     pub continuation_hint: Option<PlannedRoute>,
     pub full_hint_cost: f32,
+    // Exact static assets used by the executable proof, not its raw tail.
+    assets: VisionAssetEvidence,
+    // Original proof scope and optional observed exact rejected continuation.
+    // Neither grants authority to a future pose.
+    observation: Box<GroundProofObservation>,
+}
+
+/// Immutable proof token for the exact currently installed checked strip.
+#[derive(Clone, Debug)]
+pub struct CheckedHorizonInstallProof {
+    request: GroundStaticJoinRequest,
+    segment_identity: u64,
+    assets: Arc<VisionAssetEvidence>,
+}
+/// Captured current cursor and last strict actual endpoint. Advisory only.
+#[derive(Clone, Debug)]
+pub struct GroundCursorStitch {
+    route: RouteCursor,
+    current: WorldPosition,
+    origin_surface: RouteSurface,
+    index: usize,
+    remaining_after_contact: f32,
+}
+/// Strict projected stitch, with the actual incoming proof token retained.
+#[derive(Clone, Debug)]
+pub struct GroundCursorStitchProof {
+    points: Vec<Vec3>,
+    assets: Arc<VisionAssetEvidence>,
+    revision: u64,
+}
+impl GroundCursorStitchProof {
+    pub fn points(&self) -> &[Vec3] {
+        &self.points
+    }
+    pub fn assets_current(&self) -> bool {
+        self.assets.current()
+    }
+}
+#[derive(Clone, Debug)]
+struct DirectedStitchAdmission {
+    assets: Arc<VisionAssetEvidence>,
+    revision: u64,
+    speed: f32,
+}
+impl GroundCursorStitch {
+    /// Conservative known arc; excludes the as-yet-unproved current stitch.
+    pub fn remaining_after_contact(&self) -> f32 {
+        self.remaining_after_contact
+    }
+}
+impl CheckedGroundHorizon {
+    pub fn checked_install_proof(&self) -> Option<CheckedHorizonInstallProof> {
+        Some(CheckedHorizonInstallProof {
+            request: self.observation.request,
+            segment_identity: self.segment.rejection_identity()["identity"].as_u64()?,
+            assets: Arc::new(self.assets.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GroundProofObservation {
+    request: GroundStaticJoinRequest,
+    negative: Option<Box<GroundKnownNegative>>,
+    directed_support: Option<Arc<[Option<ExactGroundStepSupport>]>>,
+    directed_admission: Option<Box<DirectedRejoinAdmission>>,
+}
+
+/// Projected strict rejoin evidence only; no actor receipt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectedSuffixJoinProof {
+    incumbent_terminal_occurrence: usize,
+    incumbent_rejoin_occurrence: usize,
+    candidate_rejoin_occurrence: usize,
+    common_suffix_edges: usize,
+    edge: crate::detour::DirectedCorridorEdge,
+    crossing: [Vec3; 2],
+    strip: usize,
+    step: usize,
+    independent_successor_strips: usize,
+    onward_occurrence: usize,
+    onward_endpoint: Vec3,
+    remaining_graph_cost: f32,
+}
+impl DirectedSuffixJoinProof {
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({"incumbent_terminal_occurrence":self.incumbent_terminal_occurrence,
+            "incumbent_rejoin_occurrence":self.incumbent_rejoin_occurrence,"candidate_rejoin_occurrence":self.candidate_rejoin_occurrence,
+            "common_suffix_edges":self.common_suffix_edges,"edge":self.edge,"projected_strict_crossing":self.crossing,
+            "strict_strip":self.strip,"strict_step":self.step,"independent_successor_strips":self.independent_successor_strips,
+            "same_suffix_onward_occurrence":self.onward_occurrence,"same_suffix_onward_endpoint":self.onward_endpoint,
+            "same_remaining_graph_cost_advisory":self.remaining_graph_cost,"actor_receipt":false,"movement_authority":false})
+    }
+}
+#[derive(Clone, Debug)]
+struct DirectedRejoinAdmission {
+    incumbent: Box<CheckedGroundHorizon>,
+    relation: DirectedSuffixJoinProof,
+    stitch: Option<DirectedStitchAdmission>,
+}
+
+/// A concrete observed rejection of one checked chord, not a claim that a
+/// whole route is blocked. These observations never grant movement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundKnownNegativeKind {
+    StaticBlocked,
+    SeparationOnly,
+    LoadedSupportHole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct GroundKnownNegativeKey {
+    pub kind: GroundKnownNegativeKind,
+    pub from: WorldPosition,
+    pub to: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct GroundKnownNegative {
+    request: GroundStaticJoinRequest,
+    key: GroundKnownNegativeKey,
+    assets: VisionAssetEvidence,
+    hole_support: Option<[RouteSurface; 2]>,
+}
+
+impl GroundKnownNegative {
+    fn matches(&self, request: GroundStaticJoinRequest, endpoint: WorldPosition) -> bool {
+        same_ground_candidate_request(self.request, request)
+            && self.key.from.map == endpoint.map
+            && self.key.from.point == endpoint.point
+            && !self.assets.assets.is_empty()
+    }
+}
+
+fn same_ground_candidate_request(a: GroundStaticJoinRequest, b: GroundStaticJoinRequest) -> bool {
+    a.context.matches(b.context)
+        && a.current.map == b.current.map
+        && a.destination == b.destination
+        && a.maximum_step.is_finite()
+        && b.maximum_step.is_finite()
+        && a.maximum_step > 0.
+        && b.maximum_step > 0.
+        && a.maximum_step.min(0.7) == b.maximum_step.min(0.7)
+        && a.acceptable_range == b.acceptable_range
+        && a.use_3d_arrival == b.use_3d_arrival
+}
+
+/// Why already-produced checked evidence stops. An unexamined raw hint,
+/// legacy readiness rejection or missing geometry is Unknown, not a blocker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundContinuationUnknown {
+    NotExamined,
+    ScopeMismatch,
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundObservedContinuation {
+    Arrived,
+    PositiveTail,
+    KnownNegative(GroundKnownNegativeKey),
+    Unknown(GroundContinuationUnknown),
+    Cancelled,
+}
+
+/// An asset token is captured by the original proof, not queried again by
+/// the shadow comparator. Actual adoption must revalidate the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundCandidateAssetObservation {
+    NotCaptured,
+    CapturedAtProofNotRevalidated,
+}
+
+/// Pure observation over already checked segments. No extra route, geometry,
+/// file or asset query is performed and no executable authority is added.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct GroundCandidateObservation {
+    pub checked_strips: usize,
+    pub endpoint: Option<WorldPosition>,
+    pub continuation: GroundObservedContinuation,
+    pub asset_current_at_comparison: GroundCandidateAssetObservation,
+}
+
+impl GroundCandidateObservation {
+    pub fn from_checked(
+        request: GroundStaticJoinRequest,
+        first: Option<&CheckedGroundHorizon>,
+        diagnostic: Option<&GroundHorizonDiagnostic>,
+        cancelled: bool,
+    ) -> Self {
+        let mut observation = Self {
+            checked_strips: 0,
+            endpoint: None,
+            asset_current_at_comparison: GroundCandidateAssetObservation::NotCaptured,
+            continuation: GroundObservedContinuation::Unknown(
+                GroundContinuationUnknown::NotExamined,
+            ),
+        };
+        if cancelled || diagnostic.is_some_and(|d| matches!(d.stage, GroundHorizonStage::Cancelled))
+        {
+            observation.continuation = GroundObservedContinuation::Cancelled;
+            return observation;
+        }
+        let Some(mut leg) = first else {
+            if let Some(negative) = diagnostic
+                .and_then(|d| d.observed_negative.as_ref())
+                .filter(|negative| negative.matches(request, request.current))
+            {
+                observation.continuation = GroundObservedContinuation::KnownNegative(negative.key);
+                observation.asset_current_at_comparison =
+                    GroundCandidateAssetObservation::CapturedAtProofNotRevalidated;
+            } else if diagnostic.is_some() {
+                observation.continuation =
+                    GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete);
+            }
+            return observation;
+        };
+        let mut here = request.current;
+        for _ in 0..4 {
+            if !same_ground_candidate_request(leg.observation.request, request)
+                || leg.observation.request.current.point != here.point
+                || leg.segment.points.first() != Some(&here.point)
+                || leg.segment.points.last() != Some(&leg.endpoint.point)
+                || leg.segment.map != here.map
+                || leg.endpoint.map != here.map
+                || !leg.segment.targets(request.destination)
+                || leg.segment.points.len() < 2
+                || leg.assets.assets.is_empty()
+            {
+                observation.continuation =
+                    GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch);
+                return observation;
+            }
+            observation.checked_strips += 1;
+            observation.asset_current_at_comparison =
+                GroundCandidateAssetObservation::CapturedAtProofNotRevalidated;
+            observation.endpoint = Some(leg.endpoint);
+            here = leg.endpoint;
+            let distance = if request.use_3d_arrival {
+                here.point.distance(request.destination)
+            } else {
+                (here.point.x - request.destination.x).hypot(here.point.y - request.destination.y)
+            };
+            if !leg.segment.requires_replan_at_end() && distance <= request.acceptable_range {
+                observation.continuation = GroundObservedContinuation::Arrived;
+                return observation;
+            }
+            if let Some(next) = leg.prepared.as_deref() {
+                // An independently checked successor can supersede the old
+                // raw continuation's observed rejection at this same seam.
+                leg = next;
+                continue;
+            }
+            if let Some(negative) = leg
+                .observation
+                .negative
+                .as_ref()
+                .filter(|negative| negative.matches(request, here))
+            {
+                observation.continuation = GroundObservedContinuation::KnownNegative(negative.key);
+                return observation;
+            }
+            break;
+        }
+        if observation.checked_strips > 1 {
+            observation.continuation = GroundObservedContinuation::PositiveTail;
+        }
+        observation
+    }
+}
+
+/// Advisory actual occurrence tracking for one original exact graph leg.
+/// It has no effect on movement permissions, route cursor or arrival.
+#[derive(Clone, Debug)]
+pub struct DirectedCorridorTrack {
+    corridor: Arc<[crate::detour::DirectedCorridor]>,
+    assets: VisionAssetEvidence,
+    request: GroundStaticJoinRequest,
+    occurrence: usize,
+    seeded: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DirectedCorridorCrossing {
+    occurrence: usize,
+    route_revision: u64,
+    cursor_index: usize,
+    from: WorldPosition,
+    to: WorldPosition,
+    supports: [RouteSurface; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DirectedCorridorStep {
+    Within,
+    Crossing(DirectedCorridorCrossing),
+}
+
+impl DirectedCorridorTrack {
+    fn leg(&self) -> &crate::detour::DirectedCorridor {
+        &self.corridor[0]
+    }
+    pub fn from_horizon(horizon: &CheckedGroundHorizon) -> Option<Self> {
+        let corridor = horizon.segment.corridor.clone()?;
+        // Multi-leg exact joins are captured, but not an accepted contact
+        // cursor until their intermediate receipts are independently modeled.
+        let [leg] = corridor.as_ref() else {
+            return None;
+        };
+        let request = horizon.observation.request;
+        if leg.map != request.current.map || leg.requested_goal != request.destination {
+            return None;
+        }
+        Some(Self {
+            corridor,
+            assets: horizon.assets.clone(),
+            request,
+            occurrence: 0,
+            seeded: false,
+        })
+    }
+    pub fn rebind(&mut self, next: &Self) -> bool {
+        if Arc::ptr_eq(&self.corridor, &next.corridor)
+            && same_ground_candidate_request(self.request, next.request)
+            && next.assets.current()
+            && next.leg().assets_current()
+        {
+            self.assets = next.assets.clone();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn matches(&self, context: GroundPreviewContext, map: u32, goal: Vec3, range: f32) -> bool {
+        self.request.context.matches(context)
+            && self.request.current.map == map
+            && self.request.destination == goal
+            && self.request.acceptable_range == range
+    }
+    pub fn observed_occurrence(&self) -> Option<usize> {
+        self.seeded.then_some(self.occurrence)
+    }
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({"seeded_at_actual_origin":self.seeded,"occurrence":self.occurrence,
+            "corridor":self.leg().occurrence_summary(self.occurrence),"arrival_authority":false})
+    }
+    fn current_assets(&self) -> bool {
+        self.assets.current() && self.leg().assets_current()
+    }
+    fn current_surface(&self) -> &crate::detour::DirectedCorridorSurface {
+        self.leg()
+            .edges
+            .get(self.occurrence)
+            .map(|edge| &edge.from)
+            .unwrap_or(&self.leg().goal)
+    }
+    /// Observe the current actual strict step only. No replan/stop permission
+    /// and no receipt or occurrence progress is granted at dispatch.
+    pub fn checked_step(
+        &mut self,
+        controller: &MovementController,
+        revision: u64,
+        from: WorldPosition,
+        to: WorldPosition,
+    ) -> Option<DirectedCorridorStep> {
+        if from.map != self.leg().map
+            || from.map != to.map
+            || !controller.strictly_clear_ground_step(from, to.point)
+        {
+            return None;
+        }
+        let (cursor_index, owned_start) = {
+            let route = lock_recover(&controller.route);
+            let route = route.as_ref()?;
+            if route.revision != revision
+                || route.map != from.map
+                || route.destination != self.request.destination
+                || route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+                || route.connector_prefix_len != route.points.len()
+            {
+                return None;
+            }
+            route.points.get(route.index)?;
+            (
+                route.index,
+                route
+                    .surfaces
+                    .get(route.index.checked_sub(1)?)
+                    .copied()
+                    .flatten()?,
+            )
+        };
+        let supports = {
+            let geometry = lock_recover(&controller.geometry);
+            let sample = geometry.as_ref()?.sample.as_ref()?;
+            sample
+                .exact_surfaces
+                .iter()
+                .copied()
+                .collect::<Option<Vec<_>>>()?
+        };
+        let a = *supports.first()?;
+        let b = *supports.last()?;
+        let navigation = controller.navigation.as_ref()?;
+        if !self.current_surface().matches_checked(a) {
+            return None;
+        }
+        if !self.seeded {
+            // A freshly generated graph starts only at its actual request
+            // origin, never at a projected future seam or nearest polygon.
+            if self.occurrence != 0
+                || from.point != self.leg().requested_origin
+                || !self.current_assets()
+                || !owned_start.same_ground_identity(a)
+                || !navigation.exact_ground_support_current(
+                    from.map,
+                    &[[from.point.x, from.point.y, from.point.z]],
+                    &[a],
+                    &|| false,
+                )
+            {
+                return None;
+            }
+            self.seeded = true;
+        }
+        if self.current_surface().matches_checked(b) {
+            return supports
+                .iter()
+                .all(|p| self.current_surface().matches_checked(*p))
+                .then_some(DirectedCorridorStep::Within);
+        }
+        let edge = self.leg().edges.get(self.occurrence)?;
+        let boundary = edge.boundary?;
+
+        // Projected installed metadata can name the adjacent overlapping
+        // polygon; it is not actual support evidence. The owned exact
+        // installed cursor and latest actual strict sampled support chain
+        // remain binding; independent current own support is required below.
+        let mut entered = false;
+        if !edge.from.matches_checked(a)
+            || !edge.to.matches_checked(b)
+            || !supports.iter().all(|p| {
+                if edge.to.matches_checked(*p) {
+                    entered = true;
+                    true
+                } else {
+                    !entered && edge.from.matches_checked(*p)
+                }
+            })
+        {
+            return None;
+        }
+        let [p, q] = boundary;
+        let side = |r: Vec3| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        if (side(from.point) * side(to.point)).partial_cmp(&0.) != Some(std::cmp::Ordering::Less)
+            || !crosses_exact_ground_portal(&[from, to], boundary)
+            || !self.current_assets()
+            || !navigation.exact_ground_support_current(
+                from.map,
+                &[
+                    [from.point.x, from.point.y, from.point.z],
+                    [to.point.x, to.point.y, to.point.z],
+                ],
+                &[a, b],
+                &|| false,
+            )
+        {
+            return None;
+        }
+        Some(DirectedCorridorStep::Crossing(DirectedCorridorCrossing {
+            occurrence: self.occurrence,
+            route_revision: revision,
+            cursor_index,
+            from,
+            to,
+            supports: [a, b],
+        }))
+    }
+    /// This only records an exact crossing after the engine has correlated
+    /// its actual current transport and pose receipt. Never called for a
+    /// forecast or from the raw graph.
+    pub fn accept_crossing(
+        &mut self,
+        controller: &MovementController,
+        crossing: DirectedCorridorCrossing,
+        actual: WorldPosition,
+    ) -> bool {
+        if !self.seeded
+            || crossing.occurrence != self.occurrence
+            || actual.map != crossing.to.map
+            || actual.point != crossing.to.point
+            || !self.current_assets()
+        {
+            return false;
+        }
+        let owned = lock_recover(&controller.route)
+            .as_ref()
+            .is_some_and(|route| {
+                route.revision == crossing.route_revision
+                    && route.index == crossing.cursor_index
+                    && route.map == actual.map
+                    && route.destination == self.request.destination
+                    && route.connector_end_policy == ConnectorEndPolicy::CheckedEndpoint
+            });
+        if !owned {
+            return false;
+        }
+        let Some(edge) = self.leg().edges.get(self.occurrence) else {
+            return false;
+        };
+        if !edge.from.matches_checked(crossing.supports[0])
+            || !edge.to.matches_checked(crossing.supports[1])
+        {
+            return false;
+        }
+        if !controller.navigation.as_ref().is_some_and(|navigation| {
+            navigation.exact_ground_support_current(
+                actual.map,
+                &[
+                    [
+                        crossing.from.point.x,
+                        crossing.from.point.y,
+                        crossing.from.point.z,
+                    ],
+                    [actual.point.x, actual.point.y, actual.point.z],
+                ],
+                &crossing.supports,
+                &|| false,
+            )
+        }) {
+            return false;
+        }
+        self.occurrence += 1;
+        true
+    }
+}
+
+impl CheckedGroundHorizon {
+    pub fn retain_zero_loaded_hole(
+        &mut self,
+        request: GroundStaticJoinRequest,
+        diagnostic: &GroundHorizonDiagnostic,
+    ) -> bool {
+        let Some(negative) = diagnostic.observed_negative.as_ref().filter(|negative| {
+            negative.key.kind == GroundKnownNegativeKind::LoadedSupportHole
+                && negative.key.from == self.endpoint
+                && negative.matches(request, self.endpoint)
+                && negative.hole_support.is_some()
+                && negative.assets.current()
+        }) else {
+            return false;
+        };
+        if diagnostic.checked_steps != 0
+            || diagnostic.positive_arc_yards != 0.
+            || !self.assets.current()
+        {
+            return false;
+        }
+        self.observation.negative = Some(negative.clone());
+        true
+    }
+
+    pub fn mark_directed_rejoin(
+        &mut self,
+        incumbent: CheckedGroundHorizon,
+        relation: DirectedSuffixJoinProof,
+    ) {
+        self.observation.directed_admission = Some(Box::new(DirectedRejoinAdmission {
+            incumbent: Box::new(incumbent),
+            relation,
+            stitch: None,
+        }));
+    }
+    pub fn has_directed_rejoin(&self) -> bool {
+        self.observation.directed_admission.is_some()
+    }
+
+    /// A changed incoming asset or speed rejects only that optional
+    /// preference at the actual seam; it cannot erase the old incumbent.
+    pub fn bind_directed_rejoin_stitch(&mut self, proof: &GroundCursorStitchProof, speed: f32) {
+        if let Some(marker) = self.observation.directed_admission.as_mut() {
+            marker.stitch = Some(DirectedStitchAdmission {
+                assets: proof.assets.clone(),
+                revision: proof.revision,
+                speed,
+            });
+        }
+    }
+    pub fn directed_rejoin_stitch_current(&self, revision: u64, speed: Option<f32>) -> bool {
+        self.observation
+            .directed_admission
+            .as_ref()
+            .is_none_or(|marker| {
+                marker.stitch.as_ref().is_none_or(|stitch| {
+                    stitch.revision == revision
+                        && speed == Some(stitch.speed)
+                        && stitch.assets.current()
+                })
+            })
+    }
+
+    pub fn directed_rejoin_request(
+        &self,
+        context: GroundPreviewContext,
+        current: WorldPosition,
+    ) -> Option<GroundStaticJoinRequest> {
+        self.has_directed_rejoin()
+            .then_some(GroundStaticJoinRequest {
+                context,
+                current,
+                ..self.observation.request
+            })
+    }
+
+    pub fn has_loaded_hole(&self) -> bool {
+        self.observation
+            .negative
+            .as_ref()
+            .is_some_and(|n| n.key.kind == GroundKnownNegativeKind::LoadedSupportHole)
+    }
+}
+
+impl CheckedGroundHorizon {
+    /// Recheck the immutable source token for this already checked strip.
+    /// This does not rebase a future pose or authorize any movement.
+    pub fn captured_assets_current(&self) -> bool {
+        self.assets.current()
+    }
 }
 
 /// One bounded diagnostic for the exact attempted positive horizon.
@@ -879,6 +1542,8 @@ pub struct GroundHorizonDiagnostic {
     pub shortened_from_steps: Option<usize>,
     #[serde(skip)]
     pub separation: Option<GroundSeparationWitness>,
+    #[serde(skip)]
+    observed_negative: Option<Box<GroundKnownNegative>>,
     #[serde(skip)]
     cursor_indices: Vec<Option<usize>>,
 }
@@ -966,10 +1631,22 @@ fn planned_route(
         surfaces,
         replan_at_end: false,
         connector_prefix_len: 0,
+        corridor: None,
     })
 }
 
 impl PlannedRoute {
+    /// Original advisory directed graph data; not execution authority.
+    pub fn directed_corridor(&self) -> Option<&[crate::detour::DirectedCorridor]> {
+        self.corridor.as_deref()
+    }
+
+    pub fn directed_corridor_summary(&self) -> serde_json::Value {
+        self.directed_corridor()
+            .map(|legs| serde_json::Value::Array(legs.iter().map(|leg| leg.summary()).collect()))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     /// Bounded rejection identity; the hash includes every execution point
     /// and source surface, while the summary exposes only the endpoints.
     pub fn rejection_identity(&self) -> serde_json::Value {
@@ -1253,6 +1930,7 @@ fn append_local_connector_leg(prefix: &PlannedRoute, leg: PlannedRoute) -> Optio
         return None;
     }
     let mut joined = prefix.clone();
+    joined.corridor = None;
     *joined.surfaces.last_mut()? = *leg.surfaces.first()?;
     joined.points.extend(leg.points.into_iter().skip(1));
     joined.surfaces.extend(leg.surfaces.into_iter().skip(1));
@@ -1278,7 +1956,22 @@ fn preserve_connector_fallback(
     None
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalConnectorSearchProfile {
+    Legacy,
+    AheadExactStatic,
+}
+impl LocalConnectorSearchProfile {
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Self::Legacy => (64, 128),
+            Self::AheadExactStatic => (160, 320),
+        }
+    }
+}
 struct LocalConnectorSearchControl<'a> {
+    // Finite probe profiles, all subject to the same existing absolute deadline.
+    profile: LocalConnectorSearchProfile,
     cancelled: &'a dyn Fn() -> bool,
     expired: &'a dyn Fn() -> bool,
     admit: &'a dyn Fn(&PlannedRoute) -> bool,
@@ -1295,6 +1988,7 @@ fn search_local_connector(
     stats: &mut LocalConnectorStats,
 ) -> Option<PlannedRoute> {
     let LocalConnectorSearchControl {
+        profile,
         cancelled,
         expired,
         admit,
@@ -1358,8 +2052,14 @@ fn search_local_connector(
     if nodes[0].1.points.len() > 1 {
         record_partial(origin, &nodes[0].1, &mut best);
     }
-    for _ in 0..64 {
-        if stopped() || stats.proven >= 128 {
+    let (max_expanded, max_proven) = profile.limits();
+    let already_expanded = if profile == LocalConnectorSearchProfile::Legacy {
+        0
+    } else {
+        stats.expanded
+    };
+    for _ in already_expanded..max_expanded {
+        if stopped() || stats.proven >= max_proven {
             break;
         }
         let Some((_, index, x, y)) = frontier.pop() else {
@@ -1480,6 +2180,45 @@ struct GeometryEvidence {
     static_blocker: Option<String>,
     shortened_for_static_obstruction: bool,
     ground_contact_failure: Option<GroundContactFailure>,
+    exact_assets: Option<VisionAssetEvidence>,
+}
+
+impl GeometryEvidence {
+    fn loaded_support_hole(&self, from: WorldPosition) -> Option<(Vec3, [RouteSurface; 2])> {
+        let probes = self.probes.as_ref()?;
+        let sample = self.sample.as_ref()?;
+        let points = &sample.points;
+        if self.map != from.map
+            || self.recorded_at.elapsed() > LOCAL_VISION_MAX_AGE
+            || self.assessment != Some(LocalRouteAssessment::Blocked)
+            || !self
+                .static_clearance
+                .is_none_or(|c| c == StaticClearance::Unknown)
+            || probes.first() != Some(&[from.point.x, from.point.y, from.point.z])
+            || points.len() < 4
+            || points.len() != probes.len()
+            || !points.iter().all(|p| p.available)
+            || !points.first()?.height.is_some_and(f32::is_finite)
+            || !points.last()?.height.is_some_and(f32::is_finite)
+            || !points[1..points.len() - 1].windows(2).any(|pair| {
+                pair.iter()
+                    .all(|p| p.height.is_none() && p.polygon.is_none())
+            })
+        {
+            return None;
+        }
+        let (a, b) = (
+            sample.exact_surfaces.first().copied().flatten()?,
+            sample.exact_surfaces.last().copied().flatten()?,
+        );
+        if a.kind != crate::detour::SurfaceKind::Ground
+            || b.kind != crate::detour::SurfaceKind::Ground
+        {
+            return None;
+        }
+        let [x, y, z] = *probes.last()?;
+        Some((Vec3::new(x, y, z), [a, b]))
+    }
 }
 
 /// Classification of the most recent exact owned ground-step rejection.
@@ -1521,8 +2260,21 @@ impl VisionAssetEvidence {
     /// older advisory history. The caller discards it on failure.
     pub fn include_current_survey(&mut self, next: &Self) -> bool {
         self.current()
-            && self.assets.keys().any(|path| next.assets.contains_key(path))
+            && self
+                .assets
+                .keys()
+                .any(|path| next.assets.contains_key(path))
             && self.collect(next.assets.iter().map(|(path, id)| (path.clone(), *id)))
+    }
+
+    pub(crate) fn from_exact_assets(
+        assets: impl IntoIterator<Item = (std::path::PathBuf, crate::terrain::AssetIdentity)>,
+    ) -> Option<Self> {
+        let mut token = Self {
+            origin_surface: None,
+            assets: Default::default(),
+        };
+        token.collect(assets).then_some(token)
     }
 
     const MAX_ASSETS: usize = 64;
@@ -1558,6 +2310,7 @@ pub struct MovementController {
     entrance_catalog: Option<Arc<EntranceCatalog>>,
     floors: Arc<Mutex<crate::vmap::FloorCache>>,
     maximum_step: f32,
+    capture_exact_assets: bool,
     navigation: Option<Arc<NavigationData>>,
     geometry: Arc<Mutex<Option<GeometryEvidence>>>,
     route_revision: Arc<AtomicU64>,
@@ -1607,6 +2360,7 @@ impl MovementController {
             entrance_catalog: None,
             floors: Default::default(),
             maximum_step: 1.5,
+            capture_exact_assets: false,
             navigation,
             geometry: Arc::new(Mutex::new(None)),
             route_revision: Arc::new(AtomicU64::new(0)),
@@ -1621,6 +2375,205 @@ impl MovementController {
             self.maximum_step = value;
         }
         self
+    }
+
+    /// Read-only exact snapshot, no geometry query or movement authority.
+    /// The lane has already validated accepted pose and installed ownership.
+    pub fn capture_ground_cursor_stitch(
+        &self,
+        current: WorldPosition,
+        revision: u64,
+        request: GroundStaticJoinRequest,
+    ) -> Option<GroundCursorStitch> {
+        let GroundStaticJoinRequest {
+            context,
+            current: seam,
+            destination,
+            acceptable_range,
+            use_3d_arrival,
+            ..
+        } = request;
+        if seam.map != current.map {
+            return None;
+        }
+        let seam = seam.point;
+        let mut route = lock_recover(&self.route).as_ref()?.clone();
+        let token = route.checked_install_proof.as_ref()?;
+        if route.revision != revision
+            || route.map != current.map
+            || route.destination != destination
+            || route.points.last() != Some(&seam)
+            || route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+            || route.connector_prefix_len != route.points.len()
+            || !route.replan_at_end
+            || !route.matches(current, destination)
+            || route.points.contains(&current.point)
+            || !token.request.context.matches(context)
+            || token.request.destination != destination
+            || token.request.acceptable_range != acceptable_range
+            || token.request.use_3d_arrival != use_3d_arrival
+        {
+            return None;
+        }
+        let origin_surface = self.observed_step_support_surface(current)?;
+        route.advance_checked_contact_index(current.point);
+        let index = route.index;
+        let contact = *route.points.get(index)?;
+        if index == 0
+            || route.points.iter().filter(|&&p| p == contact).count() != 1
+            || route
+                .near_exact_intermediate_contact(current.point)
+                .is_some()
+                && !route.intermediate_forward_gap(current.point, contact)
+        {
+            return None;
+        }
+        let remaining_after_contact = route.points[index..]
+            .windows(2)
+            .map(|p| p[0].distance(p[1]))
+            .sum::<f32>();
+        if !remaining_after_contact.is_finite()
+            || remaining_after_contact <= 0.
+            || remaining_after_contact > 10.
+        {
+            return None;
+        }
+        Some(GroundCursorStitch {
+            route,
+            current,
+            origin_surface,
+            index,
+            remaining_after_contact,
+        })
+    }
+
+    /// Worker-only strict current-to-contact stitch. The unchanged installed
+    /// suffix remains advisory projected history, never observed movement.
+    pub fn prove_ground_cursor_stitch(
+        &self,
+        snapshot: GroundCursorStitch,
+        stopped: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<GroundCursorStitchProof> {
+        let navigation = self.navigation.as_ref()?;
+        let GroundCursorStitch {
+            route,
+            current,
+            origin_surface,
+            index,
+            ..
+        } = snapshot;
+        let revision = route.revision;
+        let token = route.checked_install_proof.as_ref()?;
+        if stopped()
+            || !token.assets.current()
+            || self.installed_route_revision() != Some(revision)
+            || !navigation.checked_route_assets_current(route.map, &route.points, &route.surfaces)
+        {
+            return None;
+        }
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        navigation.exact_own_ground_surface_current(origin_surface, xyz(current.point))?;
+        let contact = *route.points.get(index)?;
+        let mut probe = self.isolated_probe(0.7);
+        probe.capture_exact_assets = true;
+        *lock_recover(&probe.route) = Some(route.clone());
+        let cs = route.surfaces.get(index).copied().flatten()?;
+        navigation.exact_own_ground_surface_current(cs, xyz(contact))?;
+        let mut points = vec![current.point];
+        let mut here = current;
+        let mut assets = (*token.assets).clone();
+        let target = RouteStepTarget {
+            waypoint: contact,
+            index,
+            final_waypoint: false,
+        };
+        // Same normal first routed step; only exact tiny residual remains.
+        let first = probe
+            .checked_routed_ground_step(navigation, here, target, 0., true)
+            .ok()??;
+        if here.point.distance(first.next) > 0.7
+            || !allowed(here, first.next)
+            || !probe.strictly_clear_ground_step(here, first.next)
+            || stopped()
+        {
+            return None;
+        }
+        assets
+            .collect(
+                lock_recover(&probe.geometry)
+                    .as_ref()?
+                    .exact_assets
+                    .as_ref()?
+                    .assets
+                    .clone(),
+            )
+            .then_some(())?;
+        points.push(first.next);
+        here.point = first.next;
+        if here.point != contact {
+            let gap = here.point.distance(contact);
+            let (dx, dy) = (contact.x - current.point.x, contact.y - current.point.y);
+            let (rx, ry) = (contact.x - here.point.x, contact.y - here.point.y);
+            if gap <= 0.
+                || gap > 0.7
+                || rx.hypot(ry) <= 0.
+                || dx * rx + dy * ry <= 0.
+                || !allowed(here, contact)
+                || stopped()
+            {
+                return None;
+            }
+            probe
+                .validate_local_geometry(
+                    navigation,
+                    here,
+                    MovementStep {
+                        next: contact,
+                        ground_heights: None,
+                        remaining: gap,
+                        remaining_basis: RouteDistanceBasis::ThreeD,
+                        remaining_target: contact,
+                    },
+                )
+                .ok()?;
+            if !probe.strictly_clear_ground_step(here, contact) {
+                return None;
+            }
+            assets
+                .collect(
+                    lock_recover(&probe.geometry)
+                        .as_ref()?
+                        .exact_assets
+                        .as_ref()?
+                        .assets
+                        .clone(),
+                )
+                .then_some(())?;
+            points.push(contact);
+        }
+        for pair in route.points[index..].windows(2) {
+            if stopped()
+                || !allowed(
+                    WorldPosition {
+                        point: pair[0],
+                        ..current
+                    },
+                    pair[1],
+                )
+            {
+                return None;
+            }
+            points.push(pair[1]);
+        }
+        if stopped() || !assets.current() || self.installed_route_revision() != Some(revision) {
+            return None;
+        }
+        Some(GroundCursorStitchProof {
+            points,
+            assets: Arc::new(assets),
+            revision,
+        })
     }
 
     pub fn installed_route_revision(&self) -> Option<u64> {
@@ -1979,6 +2932,7 @@ impl MovementController {
         probe.route = Default::default();
         probe.route_revision = Default::default();
         probe.geometry = Default::default();
+        probe.capture_exact_assets = false;
         probe
     }
 
@@ -2571,6 +3525,7 @@ impl MovementController {
         let steps = (10.0 / maximum_step).floor().min(48.) as usize;
         diagnostic.stage = GroundHorizonStage::PositivePrefix;
         let mut exact_support = ExactGroundSupportChain::new();
+        let mut exact_assets = Vec::new();
         let (segments, mut endpoint, arrived, next_index) = self
             .prove_static_join_prefix_observed(
                 hint,
@@ -2591,6 +3546,7 @@ impl MovementController {
                 StaticJoinCapture {
                     diagnostic: Some(diagnostic),
                     support: Some(&mut exact_support),
+                    assets: Some(&mut exact_assets),
                 },
             )?;
         diagnostic.stage = GroundHorizonStage::Arc;
@@ -2695,6 +3651,7 @@ impl MovementController {
             })?;
         segment.connector_prefix_len = segment.points.len();
         segment.replan_at_end = !arrived;
+        segment.corridor = hint.corridor.clone();
         let build_tail = |segment: &PlannedRoute,
                           endpoint: WorldPosition,
                           arrived: bool,
@@ -2723,6 +3680,7 @@ impl MovementController {
                     .collect();
                 let mut tail = planned_route(hint.map, hint.destination, points, surfaces).ok()?;
                 tail.replan_at_end = hint.replan_at_end;
+                tail.corridor = hint.corridor.clone();
                 if hint.connector_prefix_len > start_index {
                     tail.connector_prefix_len =
                         (hint.connector_prefix_len - start_index + 1).min(tail.points.len());
@@ -2762,7 +3720,9 @@ impl MovementController {
                 if shorter.integrity_issue().is_some() || !RouteCursor::tracks_connector(&shorter) {
                     continue;
                 }
-                let Some((rechecked, checked_end, _, _)) = self.prove_static_join_prefix(
+                let mut shortened_assets = Vec::new();
+                let mut shortened_support = ExactGroundSupportChain::new();
+                let Some((rechecked, checked_end, _, _)) = self.prove_static_join_prefix_observed(
                     &shorter,
                     GroundStaticJoinRequest {
                         maximum_step,
@@ -2777,10 +3737,19 @@ impl MovementController {
                         optional_cutoff: &|_| false,
                     },
                     &|_, step| step.is_none_or(|(from, to)| allowed(from, to)),
+                    &mut None,
+                    StaticJoinCapture {
+                        assets: Some(&mut shortened_assets),
+                        support: Some(&mut shortened_support),
+                        ..Default::default()
+                    },
                 ) else {
                     continue;
                 };
-                if rechecked != segments[..length] || cancelled() {
+                if shortened_assets.len() != length
+                    || rechecked != segments[..length]
+                    || cancelled()
+                {
                     continue;
                 }
                 let shorter_arc = rechecked
@@ -2793,10 +3762,29 @@ impl MovementController {
                 let Some(tail) = build_tail(&shorter, checked_end, false, source_index) else {
                     continue;
                 };
-                replacement = Some((shorter, checked_end, tail, length, shorter_arc));
+                replacement = Some((
+                    shorter,
+                    checked_end,
+                    tail,
+                    length,
+                    shorter_arc,
+                    shortened_assets,
+                    shortened_support,
+                ));
                 break;
             }
-            let (shorter, checked_end, tail, length, shorter_arc) = replacement?;
+            let (
+                shorter,
+                checked_end,
+                tail,
+                length,
+                shorter_arc,
+                shortened_assets,
+                shortened_support,
+            ) = replacement?;
+            exact_support = shortened_support;
+            exact_assets.truncate(length);
+            exact_assets.extend(shortened_assets);
             diagnostic.shortened_from_steps = Some(segments.len());
             diagnostic.checked_steps = length;
             diagnostic.positive_arc_yards = shorter_arc;
@@ -2809,6 +3797,20 @@ impl MovementController {
             diagnostic.stage = GroundHorizonStage::Cancelled;
             return None;
         }
+        let mut assets = VisionAssetEvidence {
+            origin_surface: None,
+            assets: Default::default(),
+        };
+        if exact_assets.len() < segment.points.len().saturating_sub(1)
+            || !exact_assets
+                .into_iter()
+                .all(|leg| assets.collect(leg.assets))
+            || !assets.current()
+            || cancelled()
+        {
+            return None;
+        }
+        let directed_support = segment.corridor.as_ref().map(|_| Arc::from(exact_support));
         diagnostic.stage = GroundHorizonStage::Accepted;
         Some(CheckedGroundHorizon {
             prepared: None,
@@ -2816,6 +3818,16 @@ impl MovementController {
             endpoint,
             continuation_hint,
             full_hint_cost,
+            assets,
+            observation: Box::new(GroundProofObservation {
+                request,
+                directed_support,
+                directed_admission: None,
+                negative: diagnostic
+                    .observed_negative
+                    .clone()
+                    .filter(|negative| negative.matches(request, endpoint)),
+            }),
         })
     }
 
@@ -2828,6 +3840,9 @@ impl MovementController {
         horizon: &mut CheckedGroundHorizon,
         actual: WorldPosition,
     ) -> bool {
+        if !horizon.assets.current() {
+            return false;
+        }
         let segment = &mut horizon.segment;
         if actual.map != segment.map || !actual.point.is_finite() {
             return false;
@@ -2841,10 +3856,15 @@ impl MovementController {
         let Some(navigation) = self.navigation.as_ref() else {
             return false;
         };
+        if !navigation.checked_route_assets_current(segment.map, &segment.points, &segment.surfaces)
+        {
+            return false;
+        }
         // The old installed cursor's latest step evidence describes the
         // incoming leg, not this new outgoing leg. Recheck the exact seam
         // segment in a separate probe, without overwriting live evidence.
-        let probe = self.isolated_probe(actual.point.distance(next));
+        let mut probe = self.isolated_probe(actual.point.distance(next));
+        probe.capture_exact_assets = true;
         if probe
             .validate_local_geometry(
                 navigation,
@@ -2865,6 +3885,18 @@ impl MovementController {
         {
             return false;
         }
+        let Some(first_assets) = lock_recover(&probe.geometry)
+            .as_ref()
+            .and_then(|evidence| evidence.exact_assets.clone())
+        else {
+            return false;
+        };
+        // A corrected actual origin may touch an additional tile or model.
+        // Merge only the assets of its independently re-proved first leg.
+        let mut assets = horizon.assets.clone();
+        if !assets.collect(first_assets.assets) || !assets.current() {
+            return false;
+        }
         if actual.point != expected {
             let Some(surface) = segment.surfaces.first().copied().flatten() else {
                 return false;
@@ -2883,11 +3915,172 @@ impl MovementController {
             segment.points[0] = actual.point;
             segment.surfaces[0] = Some(RouteSurface { height, ..surface });
         }
-        segment.integrity_issue().is_none()
+        let valid = assets.current()
+            && navigation.checked_route_assets_current(
+                segment.map,
+                &segment.points,
+                &segment.surfaces,
+            )
+            && segment.integrity_issue().is_none()
             && RouteCursor::tracks_connector(segment)
             && segment
                 .measurements(actual)
-                .is_some_and(|measurement| measurement.planned_polyline.three_d_yards <= 10.)
+                .is_some_and(|measurement| measurement.planned_polyline.three_d_yards <= 10.);
+        if valid {
+            horizon.assets = assets;
+            horizon.observation.request.current = actual;
+            if let Some(support) = horizon.observation.directed_support.as_mut()
+                && let Some(first) = Arc::make_mut(support).first_mut()
+            {
+                *first = lock_recover(&probe.geometry).as_ref().and_then(|geometry| {
+                    let probes = geometry.probes.clone()?;
+                    let surfaces = geometry
+                        .sample
+                        .as_ref()?
+                        .exact_surfaces
+                        .iter()
+                        .copied()
+                        .collect::<Option<Vec<_>>>()?;
+                    (probes.len() == surfaces.len())
+                        .then_some(ExactGroundStepSupport { probes, surfaces })
+                });
+            }
+        }
+        valid
+    }
+
+    /// Narrow current proof check for an already observed arrival or exact
+    /// static/separating terminal. No new route search. The caller's original
+    /// worker deadline and actual lane adoption remain authoritative.
+    pub fn revalidate_candidate_continuation(
+        &self,
+        request: GroundStaticJoinRequest,
+        first: &mut CheckedGroundHorizon,
+        expected: GroundObservedContinuation,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        if stop()
+            || !matches!(
+                expected,
+                GroundObservedContinuation::Arrived | GroundObservedContinuation::KnownNegative(_)
+            )
+            || GroundCandidateObservation::from_checked(request, Some(first), None, false)
+                .continuation
+                != expected
+            || !self.rebase_checked_ground_horizon(first, request.current)
+            || stop()
+        {
+            return false;
+        }
+        if !self.candidate_continuation_assets_current(request, first, expected) || stop() {
+            return false;
+        }
+        if let GroundObservedContinuation::KnownNegative(key) = expected {
+            let mut leg = &*first;
+            for _ in 0..3 {
+                if let Some(next) = leg.prepared.as_deref() {
+                    leg = next;
+                } else {
+                    break;
+                }
+            }
+            let Some(negative) = leg.observation.negative.as_ref().filter(|negative| {
+                negative.key == key
+                    && negative.matches(request, leg.endpoint)
+                    && negative.assets.current()
+            }) else {
+                return false;
+            };
+            let Some(nav) = self.navigation.as_ref() else {
+                return false;
+            };
+            let mut probe = self.isolated_probe(negative.request.maximum_step);
+            probe.capture_exact_assets = true;
+            let outcome = probe.validate_local_geometry(
+                nav,
+                key.from,
+                MovementStep {
+                    next: key.to,
+                    ground_heights: None,
+                    remaining: 0.,
+                    remaining_basis: RouteDistanceBasis::ThreeD,
+                    remaining_target: key.to,
+                },
+            );
+            if stop() {
+                return false;
+            }
+            let exact = match key.kind {
+                GroundKnownNegativeKind::StaticBlocked => {
+                    outcome == Err(NavigationError::LocalGeometryBlocked)
+                        && probe.current_static_obstruction_segment(key.from)
+                            == Some((key.from, key.to))
+                }
+                GroundKnownNegativeKind::LoadedSupportHole => {
+                    outcome == Err(NavigationError::LocalGeometryBlocked)
+                        && lock_recover(&probe.geometry)
+                            .as_ref()
+                            .and_then(|e| e.loaded_support_hole(key.from))
+                            .is_some_and(|(to, pair)| {
+                                to == key.to && Some(pair) == negative.hole_support
+                            })
+                }
+                GroundKnownNegativeKind::SeparationOnly => {
+                    outcome.is_ok()
+                        && probe.positively_checked_ground_step(key.from, key.to)
+                        && lock_recover(&probe.geometry).as_ref().is_some_and(|e| {
+                            e.static_clearance == Some(StaticClearance::Separating)
+                        })
+                }
+            };
+            if !exact
+                || !lock_recover(&probe.geometry)
+                    .as_ref()
+                    .and_then(|e| e.exact_assets.as_ref())
+                    .is_some_and(|assets| assets == &negative.assets && assets.current())
+            {
+                return false;
+            }
+        }
+        !stop() && self.candidate_continuation_assets_current(request, first, expected)
+    }
+
+    /// Recheck captured tokens only, after independently validating both
+    /// candidates. This does not grant movement authority or query geometry.
+    pub fn candidate_continuation_assets_current(
+        &self,
+        request: GroundStaticJoinRequest,
+        first: &CheckedGroundHorizon,
+        expected: GroundObservedContinuation,
+    ) -> bool {
+        if GroundCandidateObservation::from_checked(request, Some(first), None, false).continuation
+            != expected
+        {
+            return false;
+        }
+        let mut leg = first;
+        for _ in 0..4 {
+            if !leg.captured_assets_current() {
+                return false;
+            }
+            if let Some(next) = leg.prepared.as_deref() {
+                leg = next;
+            } else {
+                return match expected {
+                    GroundObservedContinuation::Arrived
+                    | GroundObservedContinuation::PositiveTail => true,
+                    GroundObservedContinuation::KnownNegative(key) => {
+                        leg.observation.negative.as_ref().is_some_and(|negative| {
+                            negative.key == key
+                                && negative.matches(request, leg.endpoint)
+                                && negative.assets.current()
+                        })
+                    }
+                    _ => false,
+                };
+            }
+        }
+        false
     }
 
     /// Check beyond the ordinary ten-yard preview. A small sideways
@@ -2948,6 +4141,59 @@ impl MovementController {
         allow_route: impl Fn(&PlannedRoute) -> bool,
         admit_candidate: impl Fn(&PlannedRoute) -> bool,
     ) -> Result<Option<CheckedLocalBypass>, NavigationError> {
+        self.plan_local_bypass_admitted_profile(
+            blocked,
+            (deadline, LocalConnectorSearchProfile::Legacy),
+            cancelled,
+            allow_step,
+            allow_route,
+            admit_candidate,
+        )
+    }
+
+    /// Existing positive static bypass, from an exact checked future seam.
+    /// Expanded finite probe profile is scoped to zero-positive static proof;
+    /// the caller retains the unchanged absolute walking deadline.
+    pub fn plan_ahead_static_bypass_admitted(
+        &self,
+        blocked: &BlockedGroundCandidate,
+        deadline: Instant,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        allow_route: impl Fn(&PlannedRoute) -> bool,
+        admit_candidate: impl Fn(&PlannedRoute) -> bool,
+    ) -> Result<Option<CheckedLocalBypass>, NavigationError> {
+        if !blocked.failure.static_obstruction
+            || blocked
+                .failure
+                .measurement
+                .is_none_or(|m| m.checked_steps != 0 || m.checked_arc_yards != 0.)
+            || blocked
+                .failure
+                .segment
+                .is_none_or(|(from, _)| from != blocked.request.current)
+        {
+            return Ok(None);
+        }
+        self.plan_local_bypass_admitted_profile(
+            blocked,
+            (deadline, LocalConnectorSearchProfile::AheadExactStatic),
+            cancelled,
+            allow_step,
+            allow_route,
+            admit_candidate,
+        )
+    }
+
+    fn plan_local_bypass_admitted_profile(
+        &self,
+        blocked: &BlockedGroundCandidate,
+        (deadline, profile): (Instant, LocalConnectorSearchProfile),
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        allow_route: impl Fn(&PlannedRoute) -> bool,
+        admit_candidate: impl Fn(&PlannedRoute) -> bool,
+    ) -> Result<Option<CheckedLocalBypass>, NavigationError> {
         const FINAL_MARGIN: Duration = Duration::from_millis(350);
         const BYPASS_OFFSETS: [(f32, f32); 8] = [
             (6., 4.),
@@ -2987,8 +4233,9 @@ impl MovementController {
         // Only final positive candidates enter this bounded exact-identity
         // cache; no full horizon checks on arbitrary explored grid nodes.
         let candidate_results = std::cell::RefCell::new(Vec::<(PlannedRoute, bool)>::new());
-        let best_candidate =
-            std::cell::RefCell::new(None::<(crate::route::GroundCandidateScore, CheckedLocalBypass)>);
+        let best_candidate = std::cell::RefCell::new(
+            None::<(crate::route::GroundCandidateScore, CheckedLocalBypass)>,
+        );
         let mut tie_index = 0_usize;
         let record_candidate = |candidate: CheckedLocalBypass, tie: usize| -> bool {
             let score = crate::route::GroundCandidateScore::from_points(
@@ -3197,7 +4444,7 @@ impl MovementController {
         let hard_stopped = || interruption().is_err();
         let plan = self.plan_local_connector_from_blocked(
             blocked,
-            Instant::now(),
+            (Instant::now(), profile),
             &hard_stopped,
             &connector_cutoff,
             &allow_step,
@@ -3368,6 +4615,7 @@ impl MovementController {
                 ) && end.point.distance(request.destination) + 1.5 < distance
                 {
                     plan.destination = request.destination;
+                    plan.corridor = None;
                     plan.replan_at_end = true;
                     plan.connector_prefix_len = plan.points.len();
                     if plan.integrity_issue().is_none()
@@ -3755,7 +5003,7 @@ impl MovementController {
             self.preview_ground_bypass_candidate(&base, request, false, &primary_stopped);
         self.plan_local_connector_from_blocked(
             &blocked?,
-            started,
+            (started, LocalConnectorSearchProfile::Legacy),
             cancelled,
             optional_cutoff,
             &allowed,
@@ -3766,7 +5014,7 @@ impl MovementController {
     fn plan_local_connector_from_blocked(
         &self,
         candidate: &BlockedGroundCandidate,
-        started: Instant,
+        (started, profile): (Instant, LocalConnectorSearchProfile),
         cancelled: &(dyn Fn() -> bool + Sync),
         optional_cutoff: &(dyn Fn() -> bool + Sync),
         allowed: &impl Fn(WorldPosition, Vec3) -> bool,
@@ -3869,6 +5117,7 @@ impl MovementController {
                 &geometry,
                 seed,
                 LocalConnectorSearchControl {
+                    profile,
                     cancelled,
                     expired: &primary_expired,
                     admit,
@@ -4087,6 +5336,7 @@ impl MovementController {
                         &fallback_geometry,
                         Some(seed),
                         LocalConnectorSearchControl {
+                            profile,
                             cancelled,
                             expired: &expired,
                             admit,
@@ -4188,6 +5438,22 @@ impl MovementController {
             stopped,
         )?;
         plan.connector_prefix_len = plan.points.len();
+        // This seed came from the exact original raw base cursor. Preserve
+        // only its original advisory, not a claim that the remainder is
+        // Clear or that the actor reached the future endpoint.
+        if base.map == request.current.map
+            && base.destination == request.destination
+            && plan.points.first() == Some(&request.current.point)
+            && base.directed_corridor().is_some_and(|legs| {
+                legs.first().is_some_and(|leg| {
+                    leg.requested_origin == request.current.point && leg.map == request.current.map
+                }) && legs
+                    .last()
+                    .is_some_and(|leg| leg.requested_goal == request.destination)
+            })
+        {
+            plan.corridor = base.corridor.clone();
+        }
         Some((end, plan))
     }
 
@@ -4656,6 +5922,7 @@ impl MovementController {
             return Some(partial);
         }
         let mut joined = prefix.clone();
+        joined.corridor = None;
         *joined.surfaces.last_mut()? = *rest.surfaces.first()?;
         joined.points.extend(rest.points.into_iter().skip(1));
         joined.surfaces.extend(rest.surfaces.into_iter().skip(1));
@@ -4691,8 +5958,10 @@ impl MovementController {
         let StaticJoinCapture {
             mut diagnostic,
             support: mut exact_support,
+            assets: mut exact_assets,
         } = capture;
-        let probe = self.isolated_probe(request.maximum_step);
+        let mut probe = self.isolated_probe(request.maximum_step);
+        probe.capture_exact_assets = exact_assets.is_some();
         probe.install_route(plan.clone(), request.current.point);
         let mut pose = request.current;
         let mut points = Vec::with_capacity(limits.preferred + 1);
@@ -4727,6 +5996,46 @@ impl MovementController {
                     diagnostic.step_geometry = probe.geometry_snapshot();
                 }
                 *blocked = probe.current_static_obstruction_segment(pose);
+                let negative = blocked
+                    .map(|(from, to)| {
+                        (
+                            GroundKnownNegativeKey {
+                                kind: GroundKnownNegativeKind::StaticBlocked,
+                                from,
+                                to,
+                            },
+                            None,
+                        )
+                    })
+                    .or_else(|| {
+                        lock_recover(&probe.geometry)
+                            .as_ref()?
+                            .loaded_support_hole(pose)
+                            .map(|(to, pair)| {
+                                (
+                                    GroundKnownNegativeKey {
+                                        kind: GroundKnownNegativeKind::LoadedSupportHole,
+                                        from: pose,
+                                        to,
+                                    },
+                                    Some(pair),
+                                )
+                            })
+                    });
+                if let Some((key, hole_support)) = negative
+                    && let Some(diagnostic) = diagnostic.as_deref_mut()
+                    && let Some(assets) = lock_recover(&probe.geometry)
+                        .as_ref()
+                        .and_then(|e| e.exact_assets.clone())
+                    && assets.current()
+                {
+                    diagnostic.observed_negative = Some(Box::new(GroundKnownNegative {
+                        request,
+                        key,
+                        assets,
+                        hole_support,
+                    }));
+                }
                 // Unavailable optional geometry is not positive evidence,
                 // but does not erase an already checked mandatory prefix.
                 break;
@@ -4775,14 +6084,31 @@ impl MovementController {
                     diagnostic.rejected_step = Some(step.next);
                     diagnostic.rejected_step_exact_positive = Some(exact_positive);
                     diagnostic.step_geometry = probe.geometry_snapshot();
-                    if segments.is_empty()
-                        && limits.require_clear
+                    if limits.require_clear
                         && exact_positive
                         && lock_recover(&probe.geometry).as_ref().is_some_and(|e| {
                             e.static_clearance == Some(StaticClearance::Separating)
                         })
                     {
-                        diagnostic.separation = Some(GroundSeparationWitness { request, step });
+                        if segments.is_empty() {
+                            diagnostic.separation = Some(GroundSeparationWitness { request, step });
+                        }
+                        if let Some(assets) = lock_recover(&probe.geometry)
+                            .as_ref()
+                            .and_then(|e| e.exact_assets.clone())
+                            && !assets.assets.is_empty()
+                        {
+                            diagnostic.observed_negative = Some(Box::new(GroundKnownNegative {
+                                request,
+                                key: GroundKnownNegativeKey {
+                                    kind: GroundKnownNegativeKind::SeparationOnly,
+                                    from: pose,
+                                    to: step.next,
+                                },
+                                assets,
+                                hole_support: None,
+                            }));
+                        }
                     }
                 }
                 break;
@@ -4824,6 +6150,13 @@ impl MovementController {
                     None
                 };
                 chain.push(exact);
+            }
+            if let Some(assets) = exact_assets.as_deref_mut() {
+                let token = lock_recover(&probe.geometry)
+                    .as_ref()?
+                    .exact_assets
+                    .clone()?;
+                assets.push(token);
             }
             tracing::trace!(connector_failure="proof_positive_step", ?pose,
                 next=?step.next, goal=?request.destination, strictly_clear=probe.strictly_clear_ground_step(pose,step.next),
@@ -6375,6 +7708,531 @@ impl MovementController {
         ranked
     }
 
+    /// Prospective strict support proof for a later common directed suffix.
+    /// No actor receipt/progress or route permission. The caller separately
+    /// establishes the concrete incumbent blocker and current risk/history.
+    pub fn projected_suffix_rejoin(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        next: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<DirectedSuffixJoinProof> {
+        self.projected_suffix_rejoin_inner(request, old, next, stop, true)
+    }
+
+    fn projected_suffix_rejoin_inner(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        next: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+        physical: bool,
+    ) -> Option<DirectedSuffixJoinProof> {
+        let nav = self.navigation.as_ref()?;
+        let old_request = old.observation.request;
+        if !same_ground_candidate_request(old_request, request) {
+            return None;
+        }
+        let old_observed =
+            GroundCandidateObservation::from_checked(old_request, Some(old), None, false);
+        let next_observed =
+            GroundCandidateObservation::from_checked(request, Some(next), None, false);
+        if stop()
+            || old_observed.checked_strips == 0
+            || next_observed.checked_strips < 2
+            || !matches!(
+                next_observed.continuation,
+                GroundObservedContinuation::PositiveTail | GroundObservedContinuation::Arrived
+            )
+        {
+            return None;
+        }
+        let old_legs = old.segment.directed_corridor()?;
+        let next_legs = next.segment.directed_corridor()?;
+        if old_legs.last()?.goal != next_legs.last()?.goal
+            || old_legs.last()?.requested_goal != request.destination
+            || next_legs.last()?.requested_goal != request.destination
+            || !old_legs.iter().chain(next_legs).all(|c| c.assets_current())
+        {
+            return None;
+        }
+        let a = old_legs.iter().flat_map(|l| &l.edges).collect::<Vec<_>>();
+        let b = next_legs.iter().flat_map(|l| &l.edges).collect::<Vec<_>>();
+        let common = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(a, b)| {
+                a.from == b.from
+                    && a.to == b.to
+                    && a.boundary == b.boundary
+                    && a.estimated_weighted_cost == b.estimated_weighted_cost
+            })
+            .count();
+        if common == 0 {
+            return None;
+        }
+        let mut terminal = old;
+        for _ in 1..old_observed.checked_strips {
+            if !terminal.captured_assets_current() {
+                return None;
+            }
+            terminal = terminal.prepared.as_deref()?;
+        }
+        if !terminal.captured_assets_current() {
+            return None;
+        }
+        let support = terminal
+            .observation
+            .directed_support
+            .as_ref()?
+            .last()?
+            .as_ref()?;
+        if support.probes.last()
+            != Some(&[
+                terminal.endpoint.point.x,
+                terminal.endpoint.point.y,
+                terminal.endpoint.point.z,
+            ])
+        {
+            return None;
+        }
+        let old_support = *support.surfaces.last()?;
+        if physical
+            && !nav.exact_ground_support_current(
+                request.current.map,
+                &[*support.probes.last()?],
+                &[old_support],
+                &|| stop(),
+            )
+        {
+            return None;
+        }
+        let old_occurrences = a
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| edge.from.matches_checked(old_support))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let [old_occurrence] = old_occurrences.as_slice() else {
+            return None;
+        };
+        let mut current = next;
+        for strip in 0..next_observed.checked_strips {
+            if stop() || !current.captured_assets_current() {
+                return None;
+            }
+            let supports = current.observation.directed_support.as_ref()?;
+            if supports.len() != current.segment.points.len().saturating_sub(1) {
+                return None;
+            }
+            if strip + 1 == next_observed.checked_strips {
+                break;
+            }
+            for (step, support) in supports.iter().enumerate() {
+                if stop() {
+                    return None;
+                }
+                let Some(support) = support else { continue };
+                let [from, to] = [
+                    current.segment.points[step],
+                    current.segment.points[step + 1],
+                ];
+                if support.probes.first() != Some(&[from.x, from.y, from.z])
+                    || support.probes.last() != Some(&[to.x, to.y, to.z])
+                {
+                    continue;
+                }
+                let (Some(first), Some(last)) = (
+                    support.surfaces.first().copied(),
+                    support.surfaces.last().copied(),
+                ) else {
+                    continue;
+                };
+                let occurrences = b
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, edge)| {
+                        edge.from.matches_checked(first) && edge.to.matches_checked(last)
+                    })
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                let [index] = occurrences.as_slice() else {
+                    continue;
+                };
+                if *index < b.len() - common {
+                    continue;
+                }
+                let original = a.len() - common + (*index - (b.len() - common));
+                if original <= *old_occurrence {
+                    continue;
+                }
+                let edge = b[*index];
+                let Some(boundary) = edge.boundary else {
+                    continue;
+                };
+                let mut entered = false;
+                if !support.surfaces.iter().all(|s| {
+                    if edge.to.matches_checked(*s) {
+                        entered = true;
+                        true
+                    } else {
+                        !entered && edge.from.matches_checked(*s)
+                    }
+                }) {
+                    continue;
+                }
+                let [p, q] = boundary;
+                let side = |r: Vec3| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+                if (side(from) * side(to)).partial_cmp(&0.) != Some(std::cmp::Ordering::Less)
+                    || !crosses_exact_ground_portal(
+                        &[
+                            WorldPosition {
+                                point: from,
+                                ..request.current
+                            },
+                            WorldPosition {
+                                point: to,
+                                ..request.current
+                            },
+                        ],
+                        boundary,
+                    )
+                    || (physical
+                        && !nav.exact_ground_support_current(
+                            request.current.map,
+                            &[[from.x, from.y, from.z], [to.x, to.y, to.z]],
+                            &[first, last],
+                            &|| stop(),
+                        ))
+                {
+                    continue;
+                }
+                // The next independent strictly positive strip must stay
+                // on the same directed suffix. Match actual captured support
+                // step order, not the raw path's expected polygon.
+                let onward = (|| {
+                    let mut occurrence = *index + 1;
+                    let successor = current.prepared.as_deref()?;
+                    for (leg, begin) in [(current, step + 1), (successor, 0)] {
+                        let chain = leg.observation.directed_support.as_ref()?;
+                        if chain.len() != leg.segment.points.len().saturating_sub(1) {
+                            return None;
+                        }
+                        if begin == 0
+                            && (chain.is_empty()
+                                || leg.segment.points.first() != Some(&current.endpoint.point))
+                        {
+                            return None;
+                        }
+                        for (i, sample) in chain.iter().enumerate().skip(begin) {
+                            if stop() {
+                                return None;
+                            }
+                            let sample = sample.as_ref()?;
+                            let (from, to) = (leg.segment.points[i], leg.segment.points[i + 1]);
+                            if sample.probes.first() != Some(&[from.x, from.y, from.z])
+                                || sample.probes.last() != Some(&[to.x, to.y, to.z])
+                            {
+                                return None;
+                            }
+                            let first = *sample.surfaces.first()?;
+                            let last = *sample.surfaces.last()?;
+                            let surface = b
+                                .get(occurrence)
+                                .map(|e| &e.from)
+                                .unwrap_or(&next_legs.last()?.goal);
+                            if !surface.matches_checked(first) {
+                                return None;
+                            }
+                            if surface.matches_checked(last) {
+                                if !sample.surfaces.iter().all(|s| surface.matches_checked(*s)) {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            let next_edge = b.get(occurrence)?;
+                            let boundary = next_edge.boundary?;
+                            let mut entered = false;
+                            if !next_edge.to.matches_checked(last)
+                                || !sample.surfaces.iter().all(|s| {
+                                    if next_edge.to.matches_checked(*s) {
+                                        entered = true;
+                                        true
+                                    } else {
+                                        !entered && next_edge.from.matches_checked(*s)
+                                    }
+                                })
+                            {
+                                return None;
+                            }
+                            let [p, q] = boundary;
+                            let side =
+                                |r: Vec3| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+                            if (side(from) * side(to)).partial_cmp(&0.)
+                                != Some(std::cmp::Ordering::Less)
+                                || !crosses_exact_ground_portal(
+                                    &[
+                                        WorldPosition {
+                                            point: from,
+                                            ..request.current
+                                        },
+                                        WorldPosition {
+                                            point: to,
+                                            ..request.current
+                                        },
+                                    ],
+                                    boundary,
+                                )
+                                || (physical
+                                    && !nav.exact_ground_support_current(
+                                        request.current.map,
+                                        &[[from.x, from.y, from.z], [to.x, to.y, to.z]],
+                                        &[first, last],
+                                        &|| stop(),
+                                    ))
+                            {
+                                return None;
+                            }
+                            occurrence += 1;
+                        }
+                    }
+                    Some((occurrence, successor.endpoint.point))
+                })();
+                let Some((onward_occurrence, onward_endpoint)) = onward else {
+                    continue;
+                };
+                let mut successor = current.prepared.as_deref()?;
+                for i in strip + 1..next_observed.checked_strips {
+                    if stop() || !successor.captured_assets_current() {
+                        return None;
+                    }
+                    if i + 1 < next_observed.checked_strips {
+                        successor = successor.prepared.as_deref()?;
+                    }
+                }
+                let remaining = a[original + 1..]
+                    .iter()
+                    .try_fold(0.0f32, |sum, e| Some(sum + e.estimated_weighted_cost?))?;
+                if !remaining.is_finite()
+                    || !old_legs.iter().chain(next_legs).all(|c| c.assets_current())
+                {
+                    return None;
+                }
+                return Some(DirectedSuffixJoinProof {
+                    incumbent_terminal_occurrence: *old_occurrence,
+                    incumbent_rejoin_occurrence: original,
+                    candidate_rejoin_occurrence: *index,
+                    common_suffix_edges: common,
+                    edge: edge.clone(),
+                    crossing: [from, to],
+                    strip,
+                    step,
+                    onward_occurrence,
+                    onward_endpoint,
+                    independent_successor_strips: next_observed.checked_strips - strip - 1,
+                    remaining_graph_cost: remaining,
+                });
+            }
+            current = current.prepared.as_deref()?;
+        }
+        None
+    }
+
+    pub fn diagnostic_projected_suffix_rejoin(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        next: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<serde_json::Value> {
+        self.projected_suffix_rejoin(request, old, next, stop)
+            .map(|proof| proof.summary())
+    }
+
+    pub fn revalidate_directed_admission(
+        &self,
+        horizon: &CheckedGroundHorizon,
+        context: GroundPreviewContext,
+        actual: WorldPosition,
+    ) -> bool {
+        let Some(admission) = horizon.observation.directed_admission.as_ref() else {
+            return true;
+        };
+        let request = GroundStaticJoinRequest {
+            context,
+            current: actual,
+            ..horizon.observation.request
+        };
+        let incumbent = &*admission.incumbent;
+        let old_request = incumbent.observation.request;
+        let old =
+            GroundCandidateObservation::from_checked(old_request, Some(incumbent), None, false)
+                .continuation;
+        if !matches!(old,GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)
+            || !same_ground_candidate_request(old_request, request)
+        {
+            return false;
+        }
+        let next = GroundCandidateObservation::from_checked(request, Some(horizon), None, false)
+            .continuation;
+        // Worker already independently revalidated the exact physical
+        // terminal chord and crossing under current tokens. Existing lane
+        // actual first rebase recaptured its support. Do not run future
+        // physical sweeps synchronously at the reached seam.
+        self.candidate_continuation_assets_current(old_request, incumbent, old)
+            && self.candidate_continuation_assets_current(request, horizon, next)
+            && self.projected_suffix_rejoin_inner(request, incumbent, horizon, &|| false, false)
+                == Some(admission.relation.clone())
+            && self.candidate_continuation_assets_current(old_request, incumbent, old)
+            && self.candidate_continuation_assets_current(request, horizon, next)
+    }
+
+    // Diagnostic only: no production selection caller. Current exact loaded
+    // support hole and bounded ordered later portal contacts. The contacts
+    // are advisory and must receive independent strict approach proof.
+    pub fn diagnostic_later_portal_contacts_after_loaded_hole(
+        &self,
+        corridor: &crate::detour::DirectedCorridor,
+        from: WorldPosition,
+        to: Vec3,
+        maximum_step: f32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<(usize, WorldPosition)>> {
+        let nav = self.navigation.as_ref()?;
+        if stop() || !corridor.assets_current() || from.map != corridor.map {
+            return None;
+        }
+        let mut assets = VisionAssetEvidence {
+            origin_surface: None,
+            assets: Default::default(),
+        };
+        let probe = self.isolated_probe(maximum_step);
+        if probe.validate_local_geometry_capture(
+            nav,
+            from,
+            MovementStep {
+                next: to,
+                ground_heights: None,
+                remaining: 0.,
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: to,
+            },
+            Some(&mut assets),
+        ) != Err(NavigationError::LocalGeometryBlocked)
+        {
+            return None;
+        }
+        let (failed, pair) = lock_recover(&probe.geometry)
+            .as_ref()?
+            .loaded_support_hole(from)?;
+        if failed != to || !assets.current() || stop() {
+            return None;
+        }
+        self.later_portal_contacts(corridor, pair, &assets, stop)
+    }
+
+    pub fn directed_loaded_hole_portals(
+        &self,
+        old: &CheckedGroundHorizon,
+        request: GroundStaticJoinRequest,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<(usize, WorldPosition)>> {
+        let observation = GroundCandidateObservation::from_checked(request, Some(old), None, false);
+        if !matches!(observation.continuation,GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)
+            || !self.candidate_continuation_assets_current(request, old, observation.continuation)
+        {
+            return None;
+        }
+        let mut terminal = old;
+        for _ in 1..observation.checked_strips {
+            terminal = terminal.prepared.as_deref()?;
+        }
+        let negative = terminal.observation.negative.as_ref()?;
+        let pair = negative.hole_support?;
+        let legs = old.segment.directed_corridor()?;
+        // Require one exact occurrence across all original route legs.
+        let mut matches = legs.iter().filter(|leg| {
+            leg.edges
+                .iter()
+                .any(|e| e.from.matches_checked(pair[0]) && e.to.matches_checked(pair[1]))
+        });
+        let corridor = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.later_portal_contacts(corridor, pair, &negative.assets, stop)
+    }
+
+    fn later_portal_contacts(
+        &self,
+        corridor: &crate::detour::DirectedCorridor,
+        [a, b]: [RouteSurface; 2],
+        assets: &VisionAssetEvidence,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<(usize, WorldPosition)>> {
+        let nav = self.navigation.as_ref()?;
+        if stop() || !assets.current() || !corridor.assets_current() {
+            return None;
+        }
+        let matches = corridor
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.from.matches_checked(a) && e.to.matches_checked(b))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let [blocker] = matches.as_slice() else {
+            return Some(Vec::new());
+        };
+        let indexed_pairs = corridor
+            .edges
+            .iter()
+            .enumerate()
+            .skip(blocker + 1)
+            .take(4)
+            .filter_map(|(index, edge)| {
+                let points = edge.boundary?;
+                Some((
+                    index,
+                    [
+                        edge.from.diagnostic_route_reference(points[0].z),
+                        edge.to.diagnostic_route_reference(points[1].z),
+                    ],
+                ))
+            })
+            .collect::<Vec<_>>();
+        let pairs = indexed_pairs.iter().map(|(_, p)| *p).collect::<Vec<_>>();
+        let mut contacts = Vec::new();
+        for (relative, portal) in nav.cached_corridor_portals(corridor.map, &pairs, stop) {
+            if stop() || !assets.current() || !corridor.assets_current() {
+                break;
+            }
+            let index = indexed_pairs[relative].0;
+            let Some(expected) = corridor.edges.get(index).and_then(|e| e.boundary) else {
+                continue;
+            };
+            if expected != portal.boundary && expected != [portal.boundary[1], portal.boundary[0]] {
+                continue;
+            }
+            let pair = pairs[relative];
+            let point = portal.sides[1];
+            let [x, y, z] = [point.point.x, point.point.y, point.point.z];
+            if nav
+                .exact_own_ground_surface_current(pair[1], [x, y, z])
+                .is_some()
+                && portal
+                    .assets
+                    .iter()
+                    .all(|(path, identity)| crate::terrain::asset_identity(path) == Some(*identity))
+            {
+                contacts.push((index, point));
+            }
+        }
+        Some(contacts)
+    }
+
     pub fn ground_surface_identity(
         &self,
         position: WorldPosition,
@@ -6499,7 +8357,7 @@ impl MovementController {
                     }
                 }
             }
-            let route_points = navigation.route_cancellable(
+            let (route_points, corridor) = navigation.route_cancellable_with_corridor(
                 current.map,
                 (current.point.x, current.point.y, current.point.z),
                 (destination.x, destination.y, destination.z),
@@ -6515,7 +8373,9 @@ impl MovementController {
                 .into_iter()
                 .map(|point| Vec3::new(point[0], point[1], point[2]))
                 .collect();
-            planned_route(current.map, destination, points, surfaces)
+            let mut planned = planned_route(current.map, destination, points, surfaces)?;
+            planned.corridor = corridor.map(|leg| Arc::from(vec![leg]));
+            Ok(planned)
         })
     }
 
@@ -6602,14 +8462,32 @@ impl MovementController {
             .ok_or(NavigationError::MissingNavigationData)?;
         let as_xyz = |v: Vec3| (v.x, v.y, v.z);
         let mut points: Vec<[f32; 3]> = Vec::new();
+        let mut corridor = Some(Vec::<crate::detour::DirectedCorridor>::new());
         let mut leg_start = as_xyz(current.point);
         for target in waypoints
             .iter()
             .copied()
             .chain(std::iter::once(destination))
         {
-            let leg =
-                nav.route_cancellable(current.map, leg_start, as_xyz(target), false, cancelled)?;
+            let (leg, observed) = nav.route_cancellable_with_corridor(
+                current.map,
+                leg_start,
+                as_xyz(target),
+                false,
+                cancelled,
+            )?;
+            if let Some(previous) = corridor.as_mut() {
+                match observed {
+                    Some(next)
+                        if previous.last().is_none_or(|last| {
+                            last.projected_goal == next.projected_origin && last.goal == next.start
+                        }) =>
+                    {
+                        previous.push(next)
+                    }
+                    _ => corridor = None,
+                }
+            }
             let first = *leg.first().ok_or(NavigationError::EmptyRoute)?;
             if let Some(&prev_end) = points.last()
                 && route_length(&[prev_end, first]) > 0.25
@@ -6634,7 +8512,9 @@ impl MovementController {
             .into_iter()
             .map(|[x, y, z]| Vec3::new(x, y, z))
             .collect();
-        planned_route(current.map, destination, points, surfaces)
+        let mut planned = planned_route(current.map, destination, points, surfaces)?;
+        planned.corridor = corridor.map(Arc::from);
+        Ok(planned)
     }
 
     /// Limit route planning to one active job per shared controller.
@@ -6658,13 +8538,40 @@ impl MovementController {
     }
 
     pub fn install_route(&self, plan: PlannedRoute, current: Vec3) {
-        self.install_route_with_end_policy(plan, current, ConnectorEndPolicy::LegacyRange);
+        self.install_route_with_end_policy(plan, current, ConnectorEndPolicy::LegacyRange, None);
     }
 
     /// Only an ordinary checked-horizon admission may select exact terminal
     /// contact. Legacy connector/search callers keep their existing range.
     pub fn install_checked_horizon_route(&self, plan: PlannedRoute, current: Vec3) {
-        self.install_route_with_end_policy(plan, current, ConnectorEndPolicy::CheckedEndpoint);
+        self.install_route_with_end_policy(
+            plan,
+            current,
+            ConnectorEndPolicy::CheckedEndpoint,
+            None,
+        );
+    }
+
+    /// Install the same checked route, retaining only its exact proof token
+    /// for optional future cursor stitches. Legacy installs never acquire it.
+    pub fn install_checked_horizon_route_with_proof(
+        &self,
+        plan: PlannedRoute,
+        current: Vec3,
+        proof: Option<CheckedHorizonInstallProof>,
+    ) {
+        let proof = proof.filter(|proof| {
+            proof.request.current.point == current
+                && proof.request.current.map == plan.map
+                && proof.request.destination == plan.destination
+                && plan.rejection_identity()["identity"].as_u64() == Some(proof.segment_identity)
+        });
+        self.install_route_with_end_policy(
+            plan,
+            current,
+            ConnectorEndPolicy::CheckedEndpoint,
+            proof,
+        );
     }
 
     fn install_route_with_end_policy(
@@ -6672,6 +8579,7 @@ impl MovementController {
         plan: PlannedRoute,
         current: Vec3,
         policy: ConnectorEndPolicy,
+        checked_install_proof: Option<CheckedHorizonInstallProof>,
     ) {
         *lock_recover(&self.geometry) = None;
         let revision = self
@@ -6680,6 +8588,7 @@ impl MovementController {
             .wrapping_add(1);
         let mut route = RouteCursor::new(plan, current, revision);
         route.connector_end_policy = policy;
+        route.checked_install_proof = checked_install_proof;
         *lock_recover(&self.route) = Some(route);
         self.advance_route_cursor(current);
     }
@@ -6857,7 +8766,39 @@ impl MovementController {
         current: WorldPosition,
         step: MovementStep,
     ) -> Result<(), NavigationError> {
-        self.validate_local_geometry_capture(navigation, current, step, None)
+        if !self.capture_exact_assets {
+            return self.validate_local_geometry_capture(navigation, current, step, None);
+        }
+        let mut assets = VisionAssetEvidence {
+            origin_surface: None,
+            assets: Default::default(),
+        };
+        let result =
+            self.validate_local_geometry_capture(navigation, current, step, Some(&mut assets));
+        if result == Err(NavigationError::LocalGeometryBlocked)
+            && !assets.assets.is_empty()
+            && (self.local_geometry_failure(current)
+                == Some(LocalGeometryFailureKind::StaticObstruction)
+                || lock_recover(&self.geometry)
+                    .as_ref()
+                    .and_then(|e| e.loaded_support_hole(current))
+                    .is_some())
+        {
+            if let Some(evidence) = lock_recover(&self.geometry).as_mut() {
+                evidence.exact_assets = Some(assets);
+            }
+            return result;
+        }
+        result?;
+        if assets.assets.is_empty() {
+            return Err(NavigationError::LocalGeometryUnavailable);
+        }
+        let mut geometry = lock_recover(&self.geometry);
+        geometry
+            .as_mut()
+            .ok_or(NavigationError::LocalGeometryUnavailable)?
+            .exact_assets = Some(assets);
+        Ok(())
     }
 
     fn validate_local_geometry_capture(
@@ -6868,26 +8809,24 @@ impl MovementController {
         mut assets: Option<&mut VisionAssetEvidence>,
     ) -> Result<(), NavigationError> {
         let probes = local_segment_points(current.point, step.next);
-        if let Some(token) = assets.as_deref_mut() {
-            let mesh_probes: Vec<_> = probes
-                .as_ref()
-                .ok_or(NavigationError::LocalGeometryUnavailable)?
-                .iter()
-                .map(|&point| SurfaceProbe {
-                    point,
-                    raw_terrain_height: None,
-                    route_height: None,
-                    previous: None,
-                })
-                .collect();
-            let (_, used) = navigation.surface_candidates_with_assets(current.map, &mesh_probes);
-            if !used.is_some_and(|used| token.collect(used)) {
+        let sample = if let Some(token) = assets.as_deref_mut() {
+            let (sample, used) = navigation
+                .local_geometry_sample_with_assets(
+                    current.map,
+                    probes
+                        .as_ref()
+                        .ok_or(NavigationError::LocalGeometryUnavailable)?,
+                )
+                .ok_or(NavigationError::LocalGeometryUnavailable)?;
+            if !token.collect(used) {
                 return Err(NavigationError::LocalGeometryUnavailable);
             }
-        }
-        let sample = probes
-            .as_ref()
-            .and_then(|probes| navigation.local_geometry_sample(current.map, probes));
+            Some(sample)
+        } else {
+            probes
+                .as_ref()
+                .and_then(|probes| navigation.local_geometry_sample(current.map, probes))
+        };
         let mut assessment = sample.as_ref().map(|s| {
             s.assess(
                 Instant::now(),
@@ -6908,8 +8847,7 @@ impl MovementController {
                 // only an already-approved single interior polygon seam.
                 let mut previous_supported = None::<Vec3>;
                 let mut grade_ok = agent.supports_grade(current.point, step.next);
-                for (index, (probe, height)) in
-                    probes.iter().zip(sample.points.iter()).enumerate()
+                for (index, (probe, height)) in probes.iter().zip(sample.points.iter()).enumerate()
                 {
                     if !grade_ok {
                         break;
@@ -6931,10 +8869,13 @@ impl MovementController {
                 }
                 if grade_ok {
                     let (clearance, blocker) = if let Some(token) = assets {
-                        let mut floors = self
-                            .floors
-                            .try_lock()
-                            .map_err(|_| NavigationError::LocalGeometryUnavailable)?;
+                        let mut floors = if self.capture_exact_assets {
+                            lock_recover(&self.floors)
+                        } else {
+                            self.floors
+                                .try_lock()
+                                .map_err(|_| NavigationError::LocalGeometryUnavailable)?
+                        };
                         let (evidence, used) = floors.with_asset_evidence(|floors| {
                             floors.clearance_evidence(
                                 &self.vmaps_dir,
@@ -6982,6 +8923,7 @@ impl MovementController {
             static_blocker,
             shortened_for_static_obstruction: false,
             ground_contact_failure: None,
+            exact_assets: None,
         });
         Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)?;
         match static_clearance.unwrap_or(StaticClearance::Unknown) {
@@ -7102,6 +9044,7 @@ impl MovementController {
             static_clearance: None,
             static_blocker: None,
             shortened_for_static_obstruction: false,
+            exact_assets: None,
             ground_contact_failure: Some(GroundContactFailure {
                 observed_z: current.point.z,
                 destination: requested,
@@ -7254,6 +9197,7 @@ impl MovementController {
                 replan_at_end: false,
                 connector_prefix_len: 0,
                 connector_end_policy: ConnectorEndPolicy::LegacyRange,
+                checked_install_proof: None,
                 index,
             });
         }
@@ -7289,20 +9233,12 @@ impl MovementController {
             return;
         };
         route.last_position = current;
+        route.advance_checked_contact_index(current);
         while route.index + 1 < route.points.len() {
-            let point = route.points[route.index];
             if route.index < route.connector_prefix_len {
-                let reached = if route.exact_intermediate_contact_required() {
-                    checked_horizon_contact_matches(current, point)
-                } else {
-                    checked_ground_waypoint_reached(current, point)
-                };
-                if reached {
-                    route.index += 1;
-                    continue;
-                }
                 break;
             }
+            let point = route.points[route.index];
             // Compare against the same collision floor used to execute the step.
             let on_waypoint = current.distance(point) <= INTERMEDIATE_WAYPOINT_RANGE;
             let near =
@@ -7603,6 +9539,193 @@ pub fn crosses_exact_ground_portal(path: &[WorldPosition], portal: [Vec3; 2]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn candidate_observation_only_counts_exact_contiguous_checked_strips() {
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: WorldPosition {
+                map: 0,
+                point: Vec3::new(1., 2., 3.),
+                orientation: 0.,
+            },
+            destination: Vec3::new(5., 2., 3.),
+            maximum_step: 0.7,
+            acceptable_range: 0.6,
+            use_3d_arrival: true,
+        };
+        // This constructs metadata shapes, not a physical movement proof.
+        // The real MMAP/VMAP test below exercises actual queried evidence.
+        let file =
+            std::env::temp_dir().join(format!("wow-candidate-observation-{}", std::process::id()));
+        std::fs::write(&file, b"fixture identity").unwrap();
+        let assets = VisionAssetEvidence {
+            origin_surface: None,
+            assets: [(file.clone(), crate::terrain::asset_identity(&file).unwrap())]
+                .into_iter()
+                .collect(),
+        };
+        let make = |from: WorldPosition, to: Vec3, arrived: bool| {
+            let mut route = planned_route(
+                from.map,
+                request.destination,
+                vec![from.point, to],
+                vec![None; 2],
+            )
+            .unwrap();
+            route.connector_prefix_len = 2;
+            route.replan_at_end = !arrived;
+            CheckedGroundHorizon {
+                prepared: None,
+                segment: route,
+                endpoint: WorldPosition { point: to, ..from },
+                continuation_hint: None,
+                full_hint_cost: 4.,
+                assets: assets.clone(),
+                observation: Box::new(GroundProofObservation {
+                    request: GroundStaticJoinRequest {
+                        current: from,
+                        ..request
+                    },
+                    negative: None,
+                    directed_support: None,
+                    directed_admission: None,
+                }),
+            }
+        };
+        let mut first = make(request.current, Vec3::new(1.5, 2., 3.), false);
+        let o = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        assert_eq!(o.checked_strips, 1);
+        assert_eq!(
+            o.continuation,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined)
+        );
+        let negative = GroundKnownNegative {
+            request,
+            key: GroundKnownNegativeKey {
+                kind: GroundKnownNegativeKind::StaticBlocked,
+                from: first.endpoint,
+                to: Vec3::new(2., 2., 3.),
+            },
+            hole_support: None,
+            assets: assets.clone(),
+        };
+        first.observation.negative = Some(Box::new(negative.clone()));
+        let o = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        assert_eq!(
+            o.continuation,
+            GroundObservedContinuation::KnownNegative(negative.key)
+        );
+        // A distinct independently checked successor is stronger than the
+        // discarded raw chord's old observation, but not global arrival.
+        let second = make(first.endpoint, Vec3::new(2., 2.5, 3.), false);
+        first.prepared = Some(Box::new(second));
+        let o = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        assert_eq!(o.checked_strips, 2);
+        assert_eq!(o.continuation, GroundObservedContinuation::PositiveTail);
+        first.prepared = Some(Box::new(make(first.endpoint, request.destination, true)));
+        assert_eq!(
+            GroundCandidateObservation::from_checked(request, Some(&first), None, false)
+                .continuation,
+            GroundObservedContinuation::Arrived
+        );
+        let mut wrong = request;
+        wrong.current.point.z += 3.;
+        assert_eq!(
+            GroundCandidateObservation::from_checked(wrong, Some(&first), None, false).continuation,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+        );
+        wrong = request;
+        wrong.context.character = 2;
+        assert_eq!(
+            GroundCandidateObservation::from_checked(wrong, Some(&first), None, false)
+                .checked_strips,
+            0
+        );
+        first
+            .prepared
+            .as_mut()
+            .unwrap()
+            .observation
+            .request
+            .current
+            .point
+            .x += 0.1;
+        assert_eq!(
+            GroundCandidateObservation::from_checked(request, Some(&first), None, false)
+                .continuation,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+        );
+        let diagnostic = GroundHorizonDiagnostic::default();
+        assert_eq!(
+            GroundCandidateObservation::from_checked(request, None, Some(&diagnostic), false)
+                .continuation,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete)
+        );
+        assert_eq!(
+            GroundCandidateObservation::from_checked(request, Some(&first), None, true)
+                .continuation,
+            GroundObservedContinuation::Cancelled
+        );
+        let failed = GroundHorizonDiagnostic {
+            observed_negative: Some(Box::new(GroundKnownNegative {
+                request,
+                key: GroundKnownNegativeKey {
+                    kind: GroundKnownNegativeKind::StaticBlocked,
+                    from: request.current,
+                    to: Vec3::new(1.5, 2., 3.),
+                },
+                hole_support: None,
+                assets: assets.clone(),
+            })),
+            ..Default::default()
+        };
+        let zero = GroundCandidateObservation::from_checked(request, None, Some(&failed), false);
+        assert_eq!(zero.checked_strips, 0);
+        assert!(matches!(
+            zero.continuation,
+            GroundObservedContinuation::KnownNegative(_)
+        ));
+        assert_eq!(
+            GroundCandidateObservation::from_checked(wrong, None, Some(&failed), false)
+                .continuation,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete)
+        );
+        let mut conflicting = assets.clone();
+        let (size, modified) = crate::terrain::asset_identity(&file).unwrap();
+        assert!(!conflicting.collect([(file.clone(), (size + 1, modified))]));
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            !assets.current(),
+            "captured evidence is not current permission"
+        );
+        let historical =
+            GroundCandidateObservation::from_checked(request, None, Some(&failed), false);
+        assert_eq!(
+            historical.asset_current_at_comparison,
+            GroundCandidateAssetObservation::CapturedAtProofNotRevalidated
+        );
+        assert!(matches!(
+            historical.continuation,
+            GroundObservedContinuation::KnownNegative(_)
+        ));
+        assert_eq!(
+            GroundCandidateObservation::from_checked(request, None, None, false)
+                .asset_current_at_comparison,
+            GroundCandidateAssetObservation::NotCaptured
+        );
+    }
+
+    #[test]
+    fn connector_search_profiles_preserve_legacy_and_finite_ahead_bounds() {
+        assert_eq!(LocalConnectorSearchProfile::Legacy.limits(), (64, 128));
+        assert_eq!(
+            LocalConnectorSearchProfile::AheadExactStatic.limits(),
+            (160, 320)
+        );
+    }
     #[test]
     fn necessary_retreat_shoulder_rank_is_mirrored_and_recedes_blocker() {
         let origin = Vec3::new(0., 0., 0.);
@@ -9098,6 +11221,7 @@ mod tests {
             static_blocker: None,
             shortened_for_static_obstruction: false,
             ground_contact_failure: None,
+            exact_assets: None,
         });
         let geometry = controller.geometry_snapshot().unwrap();
         assert!(geometry["record_age_ms"].as_u64().unwrap() >= 1000);
@@ -11918,6 +14042,40 @@ mod tests {
             stamp: ValidityStamp::default(),
             character: 1,
         };
+        let request = GroundStaticJoinRequest {
+            context,
+            current: pose,
+            destination: goal,
+            maximum_step: 0.693_908,
+            acceptable_range: 5.,
+            use_3d_arrival: true,
+        };
+        let mut diagnostic = GroundHorizonDiagnostic::default();
+        let checked = c.checked_ground_horizon_observed(
+            &fresh,
+            request,
+            &|| false,
+            |_, _| true,
+            &mut diagnostic,
+        );
+        let observed = GroundCandidateObservation::from_checked(
+            request,
+            checked.as_ref(),
+            Some(&diagnostic),
+            false,
+        );
+        assert!(matches!(
+            observed.continuation,
+            GroundObservedContinuation::KnownNegative(GroundKnownNegativeKey {
+                kind: GroundKnownNegativeKind::StaticBlocked,
+                ..
+            })
+        ));
+        let negative = diagnostic
+            .observed_negative
+            .as_ref()
+            .expect("same existing actual blocked sweep token");
+        assert!(negative.assets.current());
         let _ = c.remember_ground_obstruction(context, pose, &failure);
         assert!(c.recent_ground_obstruction(context, pose));
         assert!(!c.recent_ground_obstruction(
@@ -13311,7 +15469,10 @@ mod tests {
         std::fs::write(&other, b"other").unwrap();
         let mut second = proof.clone();
         second.assets.clear();
-        assert!(second.collect([(other.clone(), crate::terrain::asset_identity(&other).unwrap())]));
+        assert!(second.collect([(
+            other.clone(),
+            crate::terrain::asset_identity(&other).unwrap()
+        )]));
         assert!(!retained.include_current_survey(&second));
         assert!(second.collect([(path.clone(), first)]));
         assert!(retained.include_current_survey(&second));
@@ -13991,6 +16152,7 @@ mod tests {
                 &first_geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| false,
                     expired: &|| expired.get(),
                     admit: &|_| true,
@@ -14021,6 +16183,7 @@ mod tests {
                 &second_geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| false,
                     expired: &|| false,
                     admit: &|_| true,
@@ -14059,6 +16222,7 @@ mod tests {
                 &geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| cancelled.get(),
                     expired,
                     admit,
@@ -14120,6 +16284,7 @@ mod tests {
                 &geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| false,
                     expired: &|| true,
                     admit: &|_| true
@@ -14136,6 +16301,7 @@ mod tests {
                 &geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| false,
                     expired: &|| false,
                     admit: &|_| true
@@ -14152,6 +16318,7 @@ mod tests {
                 &geometry,
                 None,
                 LocalConnectorSearchControl {
+                    profile: LocalConnectorSearchProfile::Legacy,
                     cancelled: &|| cancelled.get(),
                     expired: &|| false,
                     admit: &|_| true

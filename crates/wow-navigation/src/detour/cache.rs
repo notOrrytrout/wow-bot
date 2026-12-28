@@ -723,17 +723,81 @@ impl NavigationData {
         map_id: u32,
         points: &[[f32; 3]],
     ) -> Option<super::vision::LocalGeometrySample> {
+        self.local_geometry_sample_capture(map_id, points, None)
+    }
+
+    // Capture the same actual queried tiles as the strict sample, without
+    // repeating geometry or observing a different asset generation.
+    pub(crate) fn local_geometry_sample_with_assets(
+        &self,
+        map_id: u32,
+        points: &[[f32; 3]],
+    ) -> Option<(
+        super::vision::LocalGeometrySample,
+        Vec<(PathBuf, AssetIdentity)>,
+    )> {
+        let mut assets = Vec::new();
+        let sample = self.local_geometry_sample_capture(map_id, points, Some(&mut assets))?;
+        (!assets.is_empty()).then_some((sample, assets))
+    }
+
+    fn local_geometry_sample_capture(
+        &self,
+        map_id: u32,
+        points: &[[f32; 3]],
+        assets: Option<&mut Vec<(PathBuf, AssetIdentity)>>,
+    ) -> Option<super::vision::LocalGeometrySample> {
         if points.is_empty() || points.len() > super::vision::MAX_LOCAL_VISION_POINTS {
             return None;
         }
         let started_at = Instant::now();
         let (samples, exact_surfaces) = self
-            .cached_surface_evidence(map_id, points)
+            .cached_surface_evidence(map_id, points, assets)
             .into_iter()
             .unzip();
         let mut evidence = super::vision::LocalGeometrySample::new(started_at, samples);
         evidence.exact_surfaces = exact_surfaces;
         Some(evidence)
+    }
+
+    /// Only named assets from this exact executable strip. No reprojection or
+    /// corridor graph rebuild, and a foreign tile cannot share another's ID.
+    pub(crate) fn checked_route_assets_current(
+        &self,
+        map_id: u32,
+        points: &[wow_domain::Vec3],
+        surfaces: &[Option<super::surface::RouteSurface>],
+    ) -> bool {
+        if points.len() != surfaces.len() || points.len() < 2 {
+            return false;
+        }
+        let mut batch = GeometryBatch::new(self, map_id);
+        for (i, (point, surface)) in points.iter().zip(surfaces).enumerate() {
+            let Some(surface) = surface else {
+                // Existing checked metadata fallback permits only an absent
+                // origin. The actual first-leg proof still owns this contact.
+                if i == 0 {
+                    continue;
+                }
+                return false;
+            };
+            if surface.identity.map_id != map_id
+                || surface.kind != SurfaceKind::Ground
+                || !batch
+                    .tile_at([point.x, point.y, point.z])
+                    .is_some_and(|tile| {
+                        tile.identity == surface.asset_identity
+                            && [
+                                tile.geometry.header.x,
+                                tile.geometry.header.y,
+                                tile.geometry.header.layer,
+                            ] == surface.identity.tile
+                    })
+            {
+                return false;
+            }
+        }
+        batch.is_current()
     }
 
     /// Sample route-local tiles. Missing or malformed tiles are unknown, not
@@ -744,7 +808,7 @@ impl NavigationData {
         map_id: u32,
         points: &[[f32; 3]],
     ) -> Vec<LocalSurfaceSample> {
-        self.cached_surface_evidence(map_id, points)
+        self.cached_surface_evidence(map_id, points, None)
             .into_iter()
             .map(|(sample, _)| sample)
             .collect()
@@ -754,6 +818,7 @@ impl NavigationData {
         &self,
         map_id: u32,
         points: &[[f32; 3]],
+        assets: Option<&mut Vec<(PathBuf, AssetIdentity)>>,
     ) -> Vec<(LocalSurfaceSample, Option<super::surface::RouteSurface>)> {
         let mut batch = GeometryBatch::new(self, map_id);
         let samples = points
@@ -807,6 +872,15 @@ impl NavigationData {
             })
             .collect();
         if batch.is_current() {
+            if let Some(assets) = assets {
+                assets.extend(
+                    batch
+                        .tiles
+                        .values()
+                        .flatten()
+                        .map(|tile| (tile.path.clone(), tile.identity)),
+                );
+            }
             samples
         } else {
             vec![(LocalSurfaceSample::unavailable(), None); points.len()]
@@ -1667,6 +1741,30 @@ impl NavigationData {
         allow_water: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<[f32; 3]>> {
+        self.route_cancellable_observed(map_id, start, end, allow_water, cancelled, false)
+            .map(|(points, _)| points)
+    }
+
+    pub(crate) fn route_cancellable_with_corridor(
+        &self,
+        map_id: u32,
+        start: (f32, f32, f32),
+        end: (f32, f32, f32),
+        allow_water: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Vec<[f32; 3]>, Option<super::DirectedCorridor>)> {
+        self.route_cancellable_observed(map_id, start, end, allow_water, cancelled, true)
+    }
+
+    fn route_cancellable_observed(
+        &self,
+        map_id: u32,
+        start: (f32, f32, f32),
+        end: (f32, f32, f32),
+        allow_water: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        capture: bool,
+    ) -> Result<(Vec<[f32; 3]>, Option<super::DirectedCorridor>)> {
         ensure_route_not_cancelled(cancelled)?;
         let route_started = std::time::Instant::now();
         let start = DetourPoint::from_wow(start.0, start.1, start.2)?;
@@ -1745,6 +1843,7 @@ impl NavigationData {
             metadata_calls_per_route = tile_cache_hits.saturating_add(tile_cache_misses),
             "navigation tiles ready"
         );
+        let capture_identity = capture.then(|| loaded_tile_identity.clone());
         let key = (map_id, allow_water, loaded_tile_identity);
         let cached = {
             let mut graphs = lock_recover(&self.graphs, "navigation graphs");
@@ -1804,7 +1903,8 @@ impl NavigationData {
             return Err(error.into());
         }
         let search_started = std::time::Instant::now();
-        let result = route_loaded_tiles_with_graph(
+        let mut trace = None;
+        let result = route_loaded_tiles_with_graph_observed(
             &tiles,
             start,
             end_probe,
@@ -1813,6 +1913,8 @@ impl NavigationData {
             &self.tuning,
             cancelled,
             Some(graph.as_ref()),
+            capture && !allow_water,
+            &mut trace,
         );
         ensure_route_not_cancelled(cancelled)?;
         if let Err(error) = &result
@@ -1858,7 +1960,27 @@ impl NavigationData {
                 );
                 error
             })
-            .map(|points| points.into_iter().map(DetourPoint::to_wow_array).collect())
+            .map(|points| {
+                let corridor = trace.zip(capture_identity).zip(params_identity).and_then(
+                    |((trace, identities), params)| {
+                        super::corridor::capture_corridor(
+                            trace,
+                            map_id,
+                            &tiles,
+                            &identities,
+                            &self.mmaps_dir,
+                            params,
+                            [start, end_probe],
+                            &points,
+                            cancelled,
+                        )
+                    },
+                );
+                (
+                    points.into_iter().map(DetourPoint::to_wow_array).collect(),
+                    corridor,
+                )
+            })
     }
 
     fn cached_negative_route(&self, key: NegativeRouteKey) -> Option<NavigationError> {
