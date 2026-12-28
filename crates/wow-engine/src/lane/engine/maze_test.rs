@@ -3340,3 +3340,356 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "exact captured revision16 retained/reverse comparison, diagnostic only"]
+async fn directed_rev16_reverse_incumbent_diagnostic() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let logs = fs::read_to_string(std::env::var_os("WOW_REV16_CAPTURE").unwrap()).unwrap();
+    let records = logs
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let record = |n: u64| records.iter().find(|r| r["sequence"] == n).unwrap();
+    let world = |n: u64, key: &str| {
+        serde_json::from_value::<WorldPosition>(record(n)[key].clone()).unwrap()
+    };
+    let source = world(366, "origin");
+    let future = world(388, "origin");
+    let goal: Vec3 = serde_json::from_value(record(388)["goal"].clone()).unwrap();
+    let (mut engine, mut output) = combat_engine();
+    engine.movement_controller = Some(controller.clone());
+    engine = engine.with_travel_data_source(&root.join("dbc"));
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(source);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.client_time = 100;
+    state.position.run_speed_yards_per_second = Some(7.);
+    state.transport.attached = Some(false);
+    state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+    state.entities.0.retain(|id, _| *id == EntityId(1));
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(source);
+    state.quests.active.clear();
+    state.quests.journal_authoritative = true;
+    state.quests.active.insert(
+        2160,
+        wow_state::quests::QuestProgress {
+            complete: true,
+            ..Default::default()
+        },
+    );
+    let work = engine.set_work(QuestWorkKey::TurnIn { quest: 2160 });
+    engine.queue_world_movement(
+        WorldPosition {
+            point: goal,
+            orientation: 0.,
+            ..source
+        },
+        3.75,
+        Some(GameplayCommand::QueryQuestGivers),
+        PlanOrigin::SystemPolicy,
+        work,
+        MovementPurpose::SearchArea,
+    );
+    let m = engine.pending_movement.as_ref().unwrap();
+    let context = engine
+        .ordinary_ground_prefix_context(m, wow_navigation::LocomotionMode::Ground)
+        .unwrap();
+    let risk = engine.ground_route_risk(m, wow_navigation::LocomotionMode::Ground);
+    let request = wow_navigation::GroundStaticJoinRequest {
+        context,
+        current: source,
+        destination: goal,
+        maximum_step: 0.7,
+        acceptable_range: 3.75,
+        use_3d_arrival: true,
+    };
+    let started = Instant::now();
+    let stop = || started.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let raw = controller
+        .local_ground_alternate(request, &stop, |p| {
+            p.rejection_identity()["identity"] == record(368)["raw"]["identity"]
+        })
+        .expect("exact old raw source");
+    let first = controller
+        .checked_ground_horizon(&raw, request, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    let next_raw = first.continuation_hint.unwrap();
+    let mut incoming = controller
+        .checked_ground_horizon(
+            &next_raw,
+            wow_navigation::GroundStaticJoinRequest {
+                current: first.endpoint,
+                ..request
+            },
+            &stop,
+            |a, b| risk.allows_step(a, b),
+        )
+        .unwrap();
+    assert_eq!(incoming.endpoint.point, future.point);
+    assert!(controller.rebase_checked_ground_horizon(&mut incoming, world(385, "from")));
+    let retained = incoming.continuation_hint.clone().unwrap();
+    assert_eq!(
+        retained.rejection_identity()["identity"],
+        record(388)["raw"]["identity"]
+    );
+    let req = wow_navigation::GroundStaticJoinRequest {
+        current: future,
+        ..request
+    };
+    let scope = ground_candidate::CandidateScope {
+        request: req,
+        movement: 1,
+        work: m.work.id.0,
+        installed_revision: Some(16),
+    };
+    let mut trail = ground_history::Trail::default();
+    for r in &records {
+        if r["sequence"].as_u64().unwrap_or(0) >= 410 {
+            break;
+        }
+        if r["record_type"] == "movement_step_selected" {
+            trail.observe(serde_json::from_value(r["from"].clone()).unwrap());
+            trail.observe(serde_json::from_value(r["to"].clone()).unwrap());
+        }
+    }
+    trail.observe(future.point);
+    let started = Instant::now();
+    let stop = || started.elapsed() >= Duration::from_millis(799);
+    let mut old = controller
+        .checked_ground_horizon(&retained, req, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    assert_eq!(
+        old.segment.rejection_identity()["identity"],
+        record(388)["checked"]["identity"]
+    );
+    let old_ready =
+        controller.prepare_ground_continuation(&mut old, req, &stop, |a, b| risk.allows_step(a, b));
+    let old_ev = ground_candidate::CandidateEvidence::observe(
+        scope,
+        ground_candidate::CandidateSource::RollingRetained,
+        Some(&old),
+        false,
+        &trail,
+        &risk,
+    );
+    eprintln!(
+        "REV16 OLD ready={old_ready} {} elapsed {:?}",
+        old_ev.summary(),
+        started.elapsed()
+    );
+    assert!(old_ev.admits_ordinary_incumbent());
+    let chosen = controller.local_ground_alternate(req, &stop, |p| {
+        p.rejection_identity()["identity"] == record(394)["raw"]["identity"]
+    });
+    let Some(chosen) = chosen else {
+        eprintln!("REV16 exact recovery not found in actual headroom");
+        return;
+    };
+    let mut next = controller
+        .checked_ground_horizon(&chosen, req, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    assert_eq!(
+        next.segment.rejection_identity()["identity"],
+        record(394)["checked"]["identity"]
+    );
+    let ready = controller
+        .prepare_ground_continuation(&mut next, req, &stop, |a, b| risk.allows_step(a, b));
+    let ev = ground_candidate::CandidateEvidence::observe(
+        scope,
+        ground_candidate::CandidateSource::RollingRecovery,
+        Some(&next),
+        false,
+        &trail,
+        &risk,
+    );
+    eprintln!(
+        "REV16 REVERSE ready={ready} {} compare {:?} elapsed {:?}",
+        ev.summary(),
+        ground_candidate::compare(&old_ev, &ev),
+        started.elapsed()
+    );
+    assert!(ready);
+    assert!(!ground_candidate::compare(&old_ev, &ev).challenger_preferred);
+    assert!(ground_candidate::keep_published_ordinary_over_reversal(
+        &controller,
+        scope,
+        &old,
+        &next,
+        &trail,
+        &risk
+    ));
+    let mut no_raw = old.clone();
+    no_raw.continuation_hint = None;
+    assert!(!ground_candidate::keep_published_ordinary_over_reversal(
+        &controller,
+        scope,
+        &no_raw,
+        &next,
+        &trail,
+        &risk
+    ));
+    let wrong_scope = ground_candidate::CandidateScope {
+        request: wow_navigation::GroundStaticJoinRequest {
+            acceptable_range: 9.0,
+            ..scope.request
+        },
+        ..scope
+    };
+    assert!(!ground_candidate::keep_published_ordinary_over_reversal(
+        &controller,
+        wrong_scope,
+        &old,
+        &next,
+        &trail,
+        &risk
+    ));
+    let Some(log_path) = std::env::var_os("WOW_REV16_LANE_LOG").map(PathBuf::from) else {
+        return;
+    };
+    let logger = DiagnosticLogger::new(
+        "rev16-actual-retained",
+        [(DiagnosticStream::Navigation, LaneId(1), log_path.clone())],
+    );
+    engine = engine.with_diagnostics(logger.clone());
+    let actual = world(385, "from");
+    controller.install_checked_horizon_route_with_proof(
+        incoming.segment.clone(),
+        actual.point,
+        incoming.checked_install_proof(),
+    );
+    let revision = controller.installed_route_revision().unwrap();
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(actual);
+    state.position.provenance = MovementProvenance::BotPrediction;
+    state.position.client_time = 100;
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(actual);
+    let mut movement = engine.pending_movement.take().unwrap();
+    movement.last_operational_pose = Some(actual);
+    movement.last_progress_position = Some(actual.point);
+    movement.last_player_client_time = Some(100);
+    movement.progress_provenance = MovementProvenance::BotPrediction;
+    movement.progress_source = Some("player");
+    movement.progress_revision = Some(engine.state.authoritative.revision);
+    movement.retry.operation_budget =
+        Duration::from_millis(record(370)["operation_budget_ms"].as_u64().unwrap());
+    let elapsed =
+        record(385)["unix_ms"].as_u64().unwrap() - records[0]["unix_ms"].as_u64().unwrap();
+    movement.retry.started_at = Instant::now() - Duration::from_millis(elapsed);
+    assert!(
+        movement.runtime.replace_route(
+            wow_navigation::Route {
+                points: incoming.segment.points().to_vec(),
+                cost: incoming
+                    .segment
+                    .measurements(actual)
+                    .unwrap()
+                    .planned_polyline
+                    .three_d_yards,
+            },
+            engine.state.movement_epoch
+        )
+    );
+    movement.installed_route_evidence = Some(InstalledRouteEvidence {
+        revision,
+        stamp: engine.state.stamp(),
+        character: engine.state.authoritative.session.character_guid,
+        mover: engine.state.authoritative.control.mover,
+    });
+    movement.horizon_route = true;
+    movement.rolling_horizon = Some(RollingHorizonState {
+        endpoint: incoming.endpoint,
+        revision,
+        requires_successor: true,
+        hint: Some(retained),
+        attempted_hint: false,
+        attempted_opening: false,
+        prepared: None,
+        incumbent: None,
+        protect_retained_turn: false,
+        residual_dispatch: None,
+        last_turn_residual_index: 0,
+    });
+    let mut past = ground_history::Trail::default();
+    for r in &records {
+        if r["sequence"].as_u64().unwrap_or(0) >= 385 {
+            break;
+        }
+        if r["record_type"] == "movement_step_selected" {
+            past.observe(serde_json::from_value(r["from"].clone()).unwrap());
+            past.observe(serde_json::from_value(r["to"].clone()).unwrap());
+        }
+    }
+    past.observe(actual.point);
+    *engine.ground_history.trail(&movement, context) = past;
+    engine.pending_movement = Some(movement);
+    engine.observe_vision_player_pose(actual, 100, true);
+    let mut interval = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let began = Instant::now();
+    let mut moves = 0;
+    let mut stops = 0;
+    let mut installed = false;
+    while began.elapsed() < Duration::from_secs(8) {
+        interval.tick().await;
+        let Some(m) = engine.pending_movement.as_ref() else {
+            break;
+        };
+        assert_eq!(m.requested_goal.point, goal);
+        assert!(Box::pin(engine.tick_movement()).await);
+        if let Some(r) = engine
+            .pending_movement
+            .as_ref()
+            .and_then(|m| m.rolling_horizon.as_ref())
+            && r.revision != revision
+        {
+            assert_eq!(
+                r.endpoint.point, old.endpoint.point,
+                "unexpected actual successor"
+            );
+            installed = true;
+        }
+        let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+            continue;
+        };
+        let current = engine.state.authoritative.position.player.unwrap();
+        match *action.command() {
+            GameplayCommand::FaceDirection { .. } => {
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            }
+            GameplayCommand::StopMovement => {
+                stops += 1;
+                settle_test_owned_stop(&mut engine, &action).await;
+                break;
+            }
+            GameplayCommand::MoveTo(point) => {
+                assert!(controller.strictly_clear_ground_step(current, point));
+                assert!(risk.allows_step(current, point));
+                moves += 1;
+                let next = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                assert_eq!(next.point, point);
+                if installed && next.point.distance(old.endpoint.point) <= 0.6 {
+                    break;
+                }
+            }
+            ref other => panic!("unexpected rev16 action {other:?}"),
+        }
+    }
+    engine.cancel_route_job();
+    logger.flush();
+    let logs = fs::read_to_string(log_path).unwrap();
+    eprintln!(
+        "REV16 ACTUAL installed{installed} moves{moves} stops{stops} comparison_retained={} actual={:?}",
+        logs.contains("retain_ordinary_over_incomparable_reversal"),
+        engine.state.authoritative.position.player
+    );
+    assert!(installed && moves > 0 && stops == 0);
+    assert!(logs.contains("retain_ordinary_over_incomparable_reversal"));
+}

@@ -15471,12 +15471,14 @@ impl LaneEngine {
                     {
                         // Leave the exact original positive checked proof and
                         // raw tail independently available before optional work.
-                        if let Some(sender) = incumbent_tx.take() {
-                            let _ = sender.send(PublishedHorizonIncumbent {
-                                proof: incumbent.clone(),
-                                kind: PublishedHorizonKind::OrdinaryDirected,
-                            });
-                        }
+                        let ordinary_published = incumbent_tx.take().is_some_and(|sender| {
+                            sender
+                                .send(PublishedHorizonIncumbent {
+                                    proof: incumbent.clone(),
+                                    kind: PublishedHorizonKind::OrdinaryDirected,
+                                })
+                                .is_ok()
+                        });
                         // Examine a concrete loaded-hole continuation before
                         // spending the optional budget on undirected recovery.
                         // No change to the published ordinary incumbent, and
@@ -15519,6 +15521,32 @@ impl LaneEngine {
                         // No stronger current directed proof: preserve the
                         // existing readiness and recovery policy and deadline.
                         if !legacy_ready && let Some(legacy) = recovery(stop, false) {
+                            if ordinary_published
+                                && !stop()
+                                && stitched
+                                    .as_ref()
+                                    .is_none_or(|(proof, _)| proof.assets_current())
+                                && ground_candidate::keep_published_ordinary_over_reversal(
+                                    &controller,
+                                    candidate_scope,
+                                    incumbent,
+                                    &legacy,
+                                    projected,
+                                    &risk,
+                                )
+                                && !stop()
+                            {
+                                if let Some(logger) = candidate_logger.as_ref() {
+                                    logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_shared_candidate_comparison_applied",serde_json::json!({
+                                        "movement_id":candidate_scope.movement,"future_seam":endpoint,
+                                        "reason":"retain_ordinary_over_incomparable_reversal",
+                                        "incumbent":observe_rolling(ordinary_family,next.as_ref(),false).map(|e| e.summary()),
+                                        "challenger":observe_rolling(RollingEvidenceSource::RollingRecovery,Some(&legacy),false).map(|e| e.summary()),
+                                        "decision_applied":true,"actual_install_required":true
+                                    }));
+                                }
+                                return next;
+                            }
                             log_rolling_pair(
                                 next.as_ref(),
                                 Some(&legacy),

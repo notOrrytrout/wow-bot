@@ -345,6 +345,50 @@ pub(super) fn compare(incumbent: &CandidateEvidence, challenger: &CandidateEvide
     keep(ComparisonReason::IncomparableKeepIncumbent)
 }
 
+/// Scoped preference for an already published ordinary rolling incumbent.
+/// A reversing generic recovery is not by itself stronger evidence; this is
+/// deliberately not a permission rule or a global reversal veto.
+pub(super) fn keep_published_ordinary_over_reversal(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    incumbent: &CheckedGroundHorizon,
+    challenger: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+) -> bool {
+    let old = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(incumbent),
+        false,
+        history,
+        risk,
+    );
+    let new = CandidateEvidence::observe(
+        scope,
+        CandidateSource::RollingRecovery,
+        Some(challenger),
+        false,
+        history,
+        risk,
+    );
+    incumbent.continuation_hint.is_some()
+        && old.admits_ordinary_incumbent()
+        && new.is_checked()
+        && new.reverses_checked_strip
+        && !compare(&old, &new).challenger_preferred
+        && controller.candidate_continuation_assets_current(
+            scope.request,
+            incumbent,
+            old.observation.continuation,
+        )
+        && controller.candidate_continuation_assets_current(
+            scope.request,
+            challenger,
+            new.observation.continuation,
+        )
+}
+
 /// Stable source+exact candidate identity for candidates without a current
 /// incumbent. No distance or point-count rank and no timing-dependent tie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
