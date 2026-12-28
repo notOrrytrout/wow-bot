@@ -29878,6 +29878,85 @@ mod tests {
         }
     }
 
+    async fn replay_ground_action(
+        engine: &mut LaneEngine,
+        action: &SendableAction,
+        paced: bool,
+    ) -> WorldPosition {
+        let current = engine.state.authoritative.position.player.unwrap();
+        let time = engine
+            .state
+            .authoritative
+            .position
+            .client_time
+            .wrapping_add(100);
+        match *action.command() {
+            GameplayCommand::FaceDirection { orientation } => {
+                let position = WorldPosition {
+                    orientation,
+                    ..current
+                };
+                Box::pin(engine.handle(local_prediction_message(
+                    engine,
+                    MovementProvenance::BotPrediction,
+                    EntityId(1),
+                    time,
+                    ProtocolObservation::FacingWritten {
+                        action: action.id(),
+                        mover: EntityId(1),
+                        position,
+                    },
+                )))
+                .await;
+            }
+            GameplayCommand::MoveTo(point) => {
+                let position = WorldPosition {
+                    point,
+                    orientation: if paced {
+                        (point.y - current.point.y).atan2(point.x - current.point.x)
+                    } else {
+                        current.orientation
+                    },
+                    ..current
+                };
+                Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                    action: action.id(),
+                    accepted: true,
+                }))
+                .await;
+                let observation = ProtocolObservation::PlayerPosition {
+                    position,
+                    moving: true,
+                    flags: 1,
+                    client_time: time,
+                };
+                let message = if paced {
+                    local_prediction_message(
+                        engine,
+                        MovementProvenance::BotPrediction,
+                        EntityId(1),
+                        time,
+                        observation,
+                    )
+                } else {
+                    LaneMessage::Observation(observation)
+                };
+                assert!(Box::pin(engine.handle(message)).await);
+                if paced {
+                    assert_eq!(engine.state.authoritative.position.player, Some(position));
+                    assert_eq!(engine.state.authoritative.position.client_time, time);
+                    assert_eq!(
+                        engine.state.authoritative.position.provenance,
+                        MovementProvenance::BotPrediction
+                    );
+                }
+            }
+            GameplayCommand::StopMovement => Box::pin(settle_test_owned_stop(engine, action)).await,
+            _ => panic!("unexpected {:?}", action.command()),
+        }
+        engine.state.authoritative.position.player.unwrap()
+    }
+
     async fn check_coldridge_route(
         origin: WorldPosition,
         goal: WorldPosition,
@@ -29937,65 +30016,62 @@ mod tests {
                 remembered: Vec::new(),
             });
         }
+        // A checked prefix belongs to the engine. Feed each write back to
+        // that owner so it can advance history and install the next prefix.
+        let target_distance = if require_arrival {
+            range
+        } else {
+            origin.point.distance(goal.point) - 65.
+        };
+        let controller = engine.movement_controller.clone().unwrap();
         let started = Instant::now();
-        while started.elapsed() < ROUTE_PLAN_DEADLINE {
-            assert!(Box::pin(engine.tick_movement()).await);
-            let movement = engine
-                .pending_movement
-                .as_ref()
-                .unwrap_or_else(|| panic!("quest {quest} retired {:?}", engine.last_wait_reason));
+        let mut steps = 0;
+        let mut cadence = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while started.elapsed() < Duration::from_secs(90) && steps < 360 {
+            cadence.tick().await;
+            assert!(
+                steps > 0 || started.elapsed() < ROUTE_PLAN_DEADLINE,
+                "quest {quest} missed its first movement deadline"
+            );
+            let movement = engine.pending_movement.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "quest {quest} retired after {steps} steps at {:?}, {:?}",
+                    engine.state.authoritative.position.player, engine.last_wait_reason
+                )
+            });
             assert_eq!(movement.destination, goal);
             assert_eq!(movement.runtime.destination, goal);
-            while let Ok(WorkerToProxy::Action(action)) = output.try_recv() {
-                match action.command() {
-                    GameplayCommand::MoveTo(point) => {
-                        assert!(origin.point.distance(*point) > 0.15);
-                        let controller = engine
-                            .movement_controller
-                            .as_ref()
-                            .unwrap()
-                            .clone()
-                            .with_maximum_step(0.7);
-                        let mut pose = WorldPosition {
-                            point: *point,
-                            ..origin
-                        };
-                        let target_distance = if require_arrival {
-                            range
-                        } else {
-                            origin.point.distance(goal.point) - 65.
-                        };
-                        for _ in 0..360 {
-                            let step = controller
-                                .next_step_with_3d_arrival(
-                                    pose,
-                                    goal.point,
-                                    range,
-                                    wow_navigation::LocomotionMode::Ground,
-                                    true,
-                                )
-                                .unwrap_or_else(|e| {
-                                    panic!("quest {quest} blocked at {pose:?}: {e:?}")
-                                })
-                                .expect("route ended early");
-                            pose.point = step.next;
-                            if pose.point.distance(goal.point) <= target_distance {
-                                break;
-                            }
-                        }
-                        assert!(
-                            pose.point.distance(goal.point) <= target_distance,
-                            "no progress beyond obstruction: {pose:?}"
-                        );
-                        return;
-                    }
-                    GameplayCommand::QueryQuestGivers => panic!("false arrival at recovery step"),
-                    _ => {}
+            let prior_step = movement.last_step;
+            Box::pin(engine.tick_movement()).await;
+            let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+                continue;
+            };
+            if let GameplayCommand::MoveTo(point) = *action.command() {
+                let current = engine.state.authoritative.position.player.unwrap();
+                assert_fixture_step_budget(
+                    &engine,
+                    prior_step,
+                    current.point.distance(point),
+                    true,
+                );
+                assert!(controller.positively_checked_ground_step(current, point));
+                if steps == 0 {
+                    assert!(origin.point.distance(point) > 0.15);
+                }
+                steps += 1;
+                if controller
+                    .local_connector_end_reached(WorldPosition { point, ..current }, goal.point)
+                {
+                    eprintln!("quest {quest} checked end {point:?} step {steps}");
                 }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let pose = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            if pose.point.distance(goal.point) <= target_distance {
+                return;
+            }
         }
-        panic!("no checked movement step dispatched");
+        panic!("quest {quest} did not reach required progress after {steps} steps");
     }
 
     #[tokio::test]
@@ -63041,6 +63117,7 @@ mod tests {
     }
 
     enum TurnInFixturePath {
+        ColdridgePass,
         Original,
         Paced,
         PacedBudgetDiagnostic,
@@ -63054,6 +63131,50 @@ mod tests {
         StageOnly,
         ContinueStage(Vec<Vec3>),
         ContinueStagePhysicalScreen(Vec<Vec3>),
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn coldridge_pass_420() {
+        drive_coldridge_pass(
+            420,
+            Vec3::new(-6216.4736, 119.71379, 431.66125),
+            Vec3::new(-5644.37, -499.163, 396.752),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn coldridge_pass_2160() {
+        drive_coldridge_pass(
+            2160,
+            Vec3::new(-6213.465, 118.51604, 431.66122),
+            Vec3::new(-5590.81, -523.344, 399.735),
+        )
+        .await;
+    }
+
+    async fn drive_coldridge_pass(quest: u32, point: Vec3, destination: Vec3) {
+        let start = WorldPosition {
+            map: 0,
+            point,
+            orientation: -0.42314,
+        };
+        let goal = WorldPosition {
+            point: destination,
+            ..start
+        };
+        Box::pin(drive_turn_in_case(
+            quest,
+            start,
+            Some((goal, 3.75)),
+            goal,
+            true,
+            true,
+            TurnInFixturePath::ColdridgePass,
+        ))
+        .await;
     }
 
     async fn drive_turn_in_case(
@@ -63081,15 +63202,18 @@ mod tests {
             TurnInFixturePath::DurnanSeamDiagnostic(point) => Some(*point),
             _ => None,
         };
+        let crossing = matches!(fixture_path, TurnInFixturePath::ColdridgePass);
         let paced_budget_diagnostic = seam_diagnostic
             || upper_diagnostic
             || south_diagnostic
             || generated_via
             || generated_stage
             || matches!(fixture_path, TurnInFixturePath::PacedBudgetDiagnostic);
-        let paced = paced_budget_diagnostic || matches!(fixture_path, TurnInFixturePath::Paced);
+        let paced =
+            crossing || paced_budget_diagnostic || matches!(fixture_path, TurnInFixturePath::Paced);
         let (stage_only, physical_screen, prior_stage) = match fixture_path {
             TurnInFixturePath::Original
+            | TurnInFixturePath::ColdridgePass
             | TurnInFixturePath::Paced
             | TurnInFixturePath::PacedBudgetDiagnostic
             | TurnInFixturePath::PacedSeamDiagnostic
@@ -63110,7 +63234,7 @@ mod tests {
             .unwrap_or(point);
         let (mut engine, mut out, fixture_giver) =
             turn_in_oscillation_fixture(quest, start, giver_position);
-        if quest == 3114 {
+        if quest == 3114 || crossing {
             engine.runtime_tuning.movement.path_straightness = 0.7;
             if paced {
                 // Captured live effective run speed, modeled for synthetic
@@ -63149,7 +63273,7 @@ mod tests {
         } else {
             fixture_giver
         };
-        if captured_destination.is_none() {
+        if captured_destination.is_none() || crossing {
             engine.state.authoritative.quests.active.clear();
             engine.state.authoritative.quests.active.insert(
                 quest,
@@ -63232,7 +63356,9 @@ mod tests {
         engine.movement_controller = Some(controller.clone());
         engine = engine.with_travel_data_source(&root.join("dbc"));
         let replay_logger = std::env::var_os("WOW_ENTRANCE_REPLAY_DIAGNOSTICS").map(|dir| {
-            let label = if quest == 3364 {
+            let label = if crossing {
+                "coldridge-pass"
+            } else if quest == 3364 {
                 "durnan"
             } else {
                 "abbey-upstairs"
@@ -63406,12 +63532,21 @@ mod tests {
                 travelled.push((pair[1], walked));
             }
         }
-        let check_path = matches!(quest, 3364 | 3114);
-        let descent = check_path && path_origin.z - original_destination.point.z > 1.5;
+        let mut crossings = 0;
+        let mut stops = 0;
+        let check_path = crossing || matches!(quest, 3364 | 3114);
+        let descent = !crossing && check_path && path_origin.z - original_destination.point.z > 1.5;
         let mut cadence = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let wall_limit = Duration::from_secs(if paced { 120 } else { 45 });
-        while start_time.elapsed() < wall_limit && steps < 500 {
+        let wall_limit = Duration::from_secs(if crossing {
+            240
+        } else if paced {
+            120
+        } else {
+            45
+        });
+        let step_limit = if crossing { 2200 } else { 500 };
+        while start_time.elapsed() < wall_limit && steps < step_limit {
             if paced {
                 cadence.tick().await;
             }
@@ -63430,30 +63565,9 @@ mod tests {
                 continue;
             };
             let current = engine.state.authoritative.position.player.unwrap();
-            let time = engine
-                .state
-                .authoritative
-                .position
-                .client_time
-                .wrapping_add(100);
             match *action.command() {
-                GameplayCommand::FaceDirection { orientation } => {
-                    let position = WorldPosition {
-                        orientation,
-                        ..current
-                    };
-                    Box::pin(engine.handle(local_prediction_message(
-                        &engine,
-                        MovementProvenance::BotPrediction,
-                        EntityId(1),
-                        time,
-                        ProtocolObservation::FacingWritten {
-                            action: action.id(),
-                            mover: EntityId(1),
-                            position,
-                        },
-                    )))
-                    .await;
+                GameplayCommand::FaceDirection { .. } => {
+                    Box::pin(replay_ground_action(&mut engine, &action, paced)).await;
                 }
                 GameplayCommand::MoveTo(point) => {
                     if revision != controller.installed_route_revision() {
@@ -63469,7 +63583,7 @@ mod tests {
                         &engine,
                         prior_step,
                         distance,
-                        paced_budget_diagnostic,
+                        paced_budget_diagnostic || crossing,
                     );
                     if strict || quest == 3364 {
                         assert!(
@@ -63517,53 +63631,20 @@ mod tests {
                                 "reversal {a:?} -> {b:?} -> {point:?}"
                             );
                         }
+                        if crossing && (current.point.x < -5960.) != (point.x < -5960.) {
+                            assert!((0.0..100.).contains(&point.y) && point.z < 410.);
+                            crossings += 1;
+                            assert_eq!(crossings, 1, "returned across Coldridge Pass");
+                        }
                         travelled.push((point, walked));
                         minimum_z = minimum_z.min(point.z);
                         if descent && path_origin.z - minimum_z > 1.5 {
                             assert!(point.z <= minimum_z + 0.6, "climbed back up at {point:?}");
                         }
                     }
-                    let position = WorldPosition {
-                        point,
-                        orientation: if paced {
-                            (point.y - current.point.y).atan2(point.x - current.point.x)
-                        } else {
-                            current.orientation
-                        },
-                        ..current
-                    };
                     steps += 1;
-                    Box::pin(engine.handle(LaneMessage::DebugTransportResult {
-                        action: action.id(),
-                        accepted: true,
-                    }))
-                    .await;
-                    let observation = ProtocolObservation::PlayerPosition {
-                        position,
-                        moving: true,
-                        flags: 1,
-                        client_time: time,
-                    };
-                    let message = if paced {
-                        local_prediction_message(
-                            &engine,
-                            MovementProvenance::BotPrediction,
-                            EntityId(1),
-                            time,
-                            observation,
-                        )
-                    } else {
-                        LaneMessage::Observation(observation)
-                    };
-                    assert!(Box::pin(engine.handle(message)).await);
-                    if paced {
-                        assert_eq!(engine.state.authoritative.position.player, Some(position));
-                        assert_eq!(engine.state.authoritative.position.client_time, time);
-                        assert_eq!(
-                            engine.state.authoritative.position.provenance,
-                            MovementProvenance::BotPrediction
-                        );
-                    }
+                    let position =
+                        Box::pin(replay_ground_action(&mut engine, &action, paced)).await;
                     if paced_budget_diagnostic
                         && std::env::var_os("WOW_DIAGNOSTIC_LOWER_SEAM_FRESH").is_some()
                         && point.distance(Vec3::new(-6068.9985, 386.0541, 393.6013)) < 0.1
@@ -63624,6 +63705,9 @@ mod tests {
                             next.retry.checked_prefix_endpoints = retry.checked_prefix_endpoints;
                             continue;
                         }
+                        if crossing {
+                            assert_eq!(crossings, 1);
+                        }
                         if descent {
                             assert!(path_origin.z - point.z > 1.5);
                             assert!(
@@ -63659,13 +63743,14 @@ mod tests {
                             );
                         }
                         eprintln!(
-                            "ARRIVAL stage_only={stage_only} quest {quest} {steps} walked {walked} max_z {maximum_z} {point:?} heading={}",
+                            "ARRIVAL stage_only={stage_only} quest {quest} {steps} walked {walked} stops={stops} crossings={crossings} max_z {maximum_z} {point:?} heading={}",
                             position.orientation
                         );
                         return;
                     }
                 }
                 GameplayCommand::StopMovement => {
+                    stops += 1;
                     eprintln!("STOP {steps} {:?}", current.point);
                     if strict
                         && let Some(geometry) = controller.geometry_snapshot()
@@ -63678,7 +63763,7 @@ mod tests {
                             "repeated exact failed turn-in edge"
                         );
                     }
-                    settle_test_owned_stop(&mut engine, &action).await;
+                    Box::pin(replay_ground_action(&mut engine, &action, paced)).await;
                     if south_diagnostic && current.point == Vec3::new(-6126.929, 381.9739, 395.5434)
                     {
                         diagnose_route_choice_at_seam(&mut engine, &controller, current, false);
@@ -63699,7 +63784,7 @@ mod tests {
             logger.flush();
         }
         panic!(
-            "Quest {quest} approach was not reached after {steps} steps and {walked} yards, max_z {maximum_z}, from {point:?}: {:?} {:?}",
+            "Quest {quest} approach was not reached after {steps} steps and {walked} yards, stops={stops} crossings={crossings} max_z {maximum_z}, from {point:?}: {:?} {:?}",
             engine.state.authoritative.position.player, engine.last_wait_reason
         );
     }
