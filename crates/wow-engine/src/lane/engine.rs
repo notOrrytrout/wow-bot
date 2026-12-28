@@ -878,6 +878,12 @@ impl HorizonPlanTiming {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollingHorizonOutcome {
+    Continue,
+    StopAtExhaustedSeam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedHorizonKind {
     LegacyTerminal,
     OrdinaryDirected,
@@ -14649,12 +14655,37 @@ impl LaneEngine {
         ground_risk: &ground_effect_route::GroundRouteRisk,
         use_3d_arrival: bool,
     ) {
+        let result = {
+            let preparation = Box::pin(self.prepare_rolling_horizon(
+                movement,
+                player,
+                locomotion,
+                ground_risk,
+                use_3d_arrival,
+            ));
+            preparation.await
+        };
+        // The preparation future and large poll frame have returned before
+        // the existing action validation/dispatch stack is entered.
+        if result == RollingHorizonOutcome::StopAtExhaustedSeam {
+            Box::pin(self.stop_owned_movement(movement, "checked_horizon_exhausted")).await;
+        }
+    }
+
+    async fn prepare_rolling_horizon(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        locomotion: wow_navigation::LocomotionMode,
+        ground_risk: &ground_effect_route::GroundRouteRisk,
+        use_3d_arrival: bool,
+    ) -> RollingHorizonOutcome {
         let Some(mut rolling) = movement.rolling_horizon.take() else {
-            return;
+            return RollingHorizonOutcome::Continue;
         };
         let Some(controller) = self.movement_controller.clone() else {
             self.cancel_route_job();
-            return;
+            return RollingHorizonOutcome::Continue;
         };
         let context = self.ordinary_ground_prefix_context(movement, locomotion);
         let valid = context.is_some()
@@ -14673,7 +14704,7 @@ impl LaneEngine {
             {
                 self.cancel_route_job();
             }
-            return;
+            return RollingHorizonOutcome::Continue;
         }
         if !rolling.requires_successor {
             // Retain the same revision-scoped receipt state through semantic
@@ -14686,7 +14717,7 @@ impl LaneEngine {
                 self.cancel_route_job();
             }
             movement.rolling_horizon = Some(rolling);
-            return;
+            return RollingHorizonOutcome::Continue;
         }
         let context = context.expect("checked ordinary scope");
         let token = crate::movement::ReplanToken {
@@ -14922,7 +14953,7 @@ impl LaneEngine {
                     self.diagnostic(DiagnosticStream::Navigation, "movement_horizon_rollover",
                         serde_json::json!({"movement_id":movement.runtime.id.0,"from":player,"endpoint":next.endpoint,"destination":movement.destination,
                             "directed_rejoin":directed_rejoin,"actual_rebase_admitted":true}));
-                    return;
+                    return RollingHorizonOutcome::Continue;
                 }
             }
             // No compatible positive result at this reached seam. Keep the
@@ -14932,8 +14963,7 @@ impl LaneEngine {
                 controller.clear_route();
                 movement.reset_route_progress();
             }
-            Box::pin(self.stop_owned_movement(movement, "checked_horizon_exhausted")).await;
-            return;
+            return RollingHorizonOutcome::StopAtExhaustedSeam;
         }
         // Start early enough to finish before the current ten-yard proof is
         // consumed. No mandatory one-second wait and no repeated unchanged
@@ -14968,7 +14998,7 @@ impl LaneEngine {
                 });
             let Some(candidate) = rolling.next_candidate(vision_opening.is_some()) else {
                 movement.rolling_horizon = Some(rolling);
-                return;
+                return RollingHorizonOutcome::Continue;
             };
             if let Ok(permit) = controller.try_acquire_route_planning_slot() {
                 rolling.mark_admitted(candidate);
@@ -15775,6 +15805,7 @@ impl LaneEngine {
             }
         }
         movement.rolling_horizon = Some(rolling);
+        RollingHorizonOutcome::Continue
     }
 
     /// Commit only a current stationary worker's exact negative-only attempt.
