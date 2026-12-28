@@ -678,18 +678,25 @@ impl LaneEngine {
                 .take(4)
                 .collect()
         };
-        candidates.into_iter().find_map(|point| {
-            let key = self.repair_key(context, frame, blocked, mode, Some(point));
-            // A missing source is not equivalent to a completed attempt.
-            // Ordinary independent repair requires actual current evidence.
-            if context.independent && key.is_none() {
-                return None;
-            }
-            (!key
-                .as_ref()
-                .is_some_and(|key| self.ground_history.repeated_repair(key)))
-            .then_some((point, key))
-        })
+        let mut eligible = candidates
+            .into_iter()
+            .filter_map(|point| {
+                let key = self.repair_key(context, frame, blocked, mode, Some(point));
+                // A missing source is not equivalent to a completed attempt.
+                // Ordinary independent repair requires actual current evidence.
+                if context.independent && key.is_none() {
+                    return None;
+                }
+                (!key
+                    .as_ref()
+                    .is_some_and(|key| self.ground_history.repeated_repair(key)))
+                .then_some((point, key))
+            })
+            .collect::<Vec<_>>();
+        self.local_vision
+            .static_blocks
+            .filter(context.origin, &mut eligible, |(point, _)| *point);
+        eligible.into_iter().next()
     }
 
     pub(super) async fn try_vision_route_repair(
@@ -829,7 +836,7 @@ impl LaneEngine {
             // no whole-tile blacklist or persistent geometry mutation.
             controller.invalidate_matching_route(player, movement.route_target());
         }
-        self.local_vision.clear();
+        self.local_vision.discard_frames();
         movement.reset_route_progress();
         movement.retry.vision_blocked_since = None;
         movement.retry.recovery_started = true;

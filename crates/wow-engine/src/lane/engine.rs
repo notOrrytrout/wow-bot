@@ -12448,7 +12448,10 @@ impl LaneEngine {
         let (destination, map_known) = destination;
         let now = Instant::now();
         self.clear_travel_preparation();
-        self.local_vision.clear();
+        self.local_vision
+            .static_blocks
+            .select_objective(destination.map, destination.point);
+        self.local_vision.discard_frames();
         if let Some(job) = &self.route_job {
             job.cancellation.cancel();
         }
@@ -12951,7 +12954,7 @@ impl LaneEngine {
                     correction_outcome = Some(corrected);
                     match corrected {
                         wow_navigation::RouteCorrectionOutcome::Rebased => {
-                            self.local_vision.clear();
+                            self.local_vision.discard_frames();
                             movement.awaiting_progress = false;
                             arc =
                                 controller.route_arc_position(position, target, evidence.revision);
@@ -12961,7 +12964,7 @@ impl LaneEngine {
                             if let Some(job) = &self.route_job {
                                 job.cancellation.cancel();
                             }
-                            self.local_vision.clear();
+                            self.local_vision.discard_frames();
                             movement.reset_route_progress();
                             arc = None;
                         }
@@ -13037,7 +13040,7 @@ impl LaneEngine {
                             && !server_disagrees_with_prediction,
                     );
                     if repeated && controller.invalidate_route_revision(evidence.revision, target) {
-                        self.local_vision.clear();
+                        self.local_vision.discard_frames();
                         movement.reset_route_progress();
                     }
                 } else {
@@ -13314,7 +13317,7 @@ impl LaneEngine {
             if let Some(controller) = &self.movement_controller {
                 controller.clear_route();
             }
-            self.local_vision.clear();
+            self.local_vision.discard_frames();
             movement.reset_route_progress();
             movement.retry.recovery_started = true;
             movement.short_recovery = Some(ShortRecovery {
@@ -13870,7 +13873,7 @@ impl LaneEngine {
                         controller.clear_route();
                     }
                     movement.reset_route_progress();
-                    self.local_vision.clear();
+                    self.local_vision.discard_frames();
                     if self.state.authoritative.position.moving {
                         Box::pin(self.stop_owned_movement(&movement, "floor_transition_stale"))
                             .await;
@@ -14014,7 +14017,7 @@ impl LaneEngine {
                     if let Some(c) = &self.movement_controller {
                         c.clear_route();
                     }
-                    self.local_vision.clear();
+                    self.local_vision.discard_frames();
                     let repair_origin = recovery.origin;
                     movement.short_recovery = None;
                     if let Some(attempt) = movement.vision_repair.take()
@@ -14163,7 +14166,7 @@ impl LaneEngine {
             .navigation_vision_context(&movement, player, locomotion)
             .is_none()
         {
-            self.local_vision.clear();
+            self.local_vision.discard_frames();
         }
         let movement_failure = movement.retry.failure(
             Instant::now(),
@@ -14719,12 +14722,17 @@ impl LaneEngine {
                 .then(|| self.fresh_vision_route_frame(movement, player))
                 .flatten()
                 .and_then(|(frame, facing)| {
-                    let candidates = frame.covered_route_opening_candidates(
+                    let mut candidates = frame.covered_route_opening_candidates(
                         Instant::now(),
                         player,
                         facing,
                         rolling.endpoint,
                         rolling.hint.as_ref()?.points(),
+                    );
+                    self.local_vision.static_blocks.filter(
+                        rolling.endpoint,
+                        &mut candidates,
+                        |(point, _)| *point,
                     );
                     (!candidates.is_empty()).then_some((candidates, frame, facing))
                 });
@@ -15433,7 +15441,7 @@ impl LaneEngine {
                                 recovery.target = Some(departure.landing());
                                 recovery.departure = Some(departure);
                                 controller.clear_route();
-                                self.local_vision.clear();
+                                self.local_vision.discard_frames();
                                 movement.route_turn = route_turn::RouteTurn::Obstruction;
                                 self.diagnostic(DiagnosticStream::Navigation,"structural_departure_selected",serde_json::json!({"movement_id":movement.runtime.id.0,"landing":departure.landing(),"goal":movement.destination}));
                                 self.pending_movement = Some(movement);
@@ -15770,7 +15778,7 @@ impl LaneEngine {
                                 if ordinary_retry {
                                     self.local_vision.retain_independent();
                                 } else {
-                                    self.local_vision.clear();
+                                    self.local_vision.discard_frames();
                                 }
                                 let installation_us = install_start.elapsed().as_micros();
                                 if !field_move
@@ -16237,6 +16245,9 @@ impl LaneEngine {
                 })
             });
             let vision_goal = movement.route_target();
+            let static_blocks = vision_frame
+                .as_ref()
+                .map(|_| self.local_vision.static_blocks.clone());
             let entrance_tables = self
                 .travel_source_proof
                 .as_ref()
@@ -16561,12 +16572,16 @@ impl LaneEngine {
                             if candidates.is_empty() {
                                 return None;
                             }
+                            let mut candidates = candidates.to_vec();
+                            if let Some(memory) = &static_blocks {
+                                memory.filter(route_start, &mut candidates, |point| *point);
+                            }
                             let ranked = worker_controller.rank_goal_openings(
                                 route_start,
                                 destination,
                                 acceptable_range,
                                 route,
-                                candidates,
+                                &candidates,
                                 &optional_cancelled,
                             );
                             if optional_cancelled() {

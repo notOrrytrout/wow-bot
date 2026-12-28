@@ -1516,6 +1516,15 @@ impl VisionAssetEvidence {
         self.origin_surface
     }
 
+    /// Retain the bounded union of the static inputs used by nearby surveys.
+    /// A changed file, disjoint asset set or exceeded bound invalidates the
+    /// older advisory history. The caller discards it on failure.
+    pub fn include_current_survey(&mut self, next: &Self) -> bool {
+        self.current()
+            && self.assets.keys().any(|path| next.assets.contains_key(path))
+            && self.collect(next.assets.iter().map(|(path, id)| (path.clone(), *id)))
+    }
+
     const MAX_ASSETS: usize = 64;
     fn collect(
         &mut self,
@@ -13296,6 +13305,19 @@ mod tests {
         };
         assert!(proof.collect([(path.clone(), first)]));
         assert!(proof.current());
+        let mut retained = proof.clone();
+        assert!(retained.include_current_survey(&proof));
+        let other = path.with_extension("other");
+        std::fs::write(&other, b"other").unwrap();
+        let mut second = proof.clone();
+        second.assets.clear();
+        assert!(second.collect([(other.clone(), crate::terrain::asset_identity(&other).unwrap())]));
+        assert!(!retained.include_current_survey(&second));
+        assert!(second.collect([(path.clone(), first)]));
+        assert!(retained.include_current_survey(&second));
+        std::fs::remove_file(other).unwrap();
+        assert!(!retained.current());
+        assert!(!retained.include_current_survey(&proof));
         std::fs::write(&path, b"replacement").unwrap();
         assert!(!proof.current());
         assert!(!proof.collect([(path.clone(), crate::terrain::asset_identity(&path).unwrap())]));

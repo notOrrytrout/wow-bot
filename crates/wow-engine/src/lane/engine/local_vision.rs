@@ -1,6 +1,6 @@
 //! Bounded, advisory local-geometry history for ordinary grounded travel.
 //! The sensor never owns movement, searches for routes, or authorizes a step.
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 use tokio::task::JoinHandle;
 use wow_domain::{
     EntityId, MissionRevision, MovementEpoch, MovementId, OwnershipGeneration, PermissionRevision,
@@ -12,12 +12,193 @@ use wow_navigation::{
     detour::{
         LocalVisionFrame, VISION_MAX_AGE as MAX_AGE, VISION_MAX_FACING_DELTA as MAX_FACING_DELTA,
         VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
+        VisionDirectionalReason,
     },
 };
 use wow_policy::questing::tasks::QuestWorkId;
 use wow_state::position::MovementProvenance;
 
 const HISTORY_CAPACITY: usize = 10;
+const STATIC_BLOCK_MEMORY_CAPACITY: usize = 32;
+// Match one near-field ray, never a whole side of the fan. Compare in
+// world space so a turn does not move the obstruction with the camera.
+const BLOCK_HEADING_COS: f32 = 0.996_194_7; // cos(5 degrees)
+const BLOCK_LATERAL_YARDS: f32 = 0.25;
+const BLOCK_FLOOR_YARDS: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug)]
+struct StaticBlock {
+    start: Vec3,
+    end: Vec3,
+    heading: f32,
+}
+
+impl StaticBlock {
+    // The whole blocked sample interval must be covered. A short clear
+    // approach or a parallel passage cannot disprove a distant obstruction.
+    fn covered_by(self, origin: Vec3, heading: f32, reach: f32) -> bool {
+        if (heading - self.heading).cos() < BLOCK_HEADING_COS
+            || (origin.z - self.start.z).abs() > BLOCK_FLOOR_YARDS
+        {
+            return false;
+        }
+        let (sin, cos) = heading.sin_cos();
+        let along = |point: Vec3| (point.x - origin.x) * cos + (point.y - origin.y) * sin;
+        let across = |point: Vec3| ((point.y - origin.y) * cos - (point.x - origin.x) * sin).abs();
+        along(self.start) >= -0.01
+            && along(self.end) <= reach + 0.01
+            && across(self.start) <= BLOCK_LATERAL_YARDS
+            && across(self.end) <= BLOCK_LATERAL_YARDS
+    }
+
+    fn blocks(self, origin: Vec3, point: Vec3) -> bool {
+        let dx = point.x - origin.x;
+        let dy = point.y - origin.y;
+        self.covered_by(origin, dy.atan2(dx), dx.hypot(dy))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct StaticBlocks {
+    // Oldest proof first. Re-observation moves a segment to the back.
+    segments: VecDeque<StaticBlock>,
+    source: Option<(u32, Vec3, Arc<VisionAssetEvidence>)>,
+}
+
+impl StaticBlocks {
+    pub(super) fn select_objective(&mut self, map: u32, destination: Vec3) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|(m, goal, _)| *m != map || *goal != destination)
+        {
+            *self = Self::default();
+        }
+    }
+
+    fn record(
+        &mut self,
+        frame: &LocalVisionFrame,
+        destination: Vec3,
+        assets: &VisionAssetEvidence,
+    ) {
+        self.select_objective(frame.origin.map, destination);
+        if !assets.current() {
+            *self = Self::default();
+            return;
+        }
+        if assets.origin_surface().is_none() {
+            return;
+        }
+        if let Some((_, _, prior)) = &mut self.source
+            && !Arc::make_mut(prior).include_current_survey(assets)
+        {
+            *self = Self::default();
+        }
+        self.observe(frame);
+        if self.segments.is_empty() {
+            self.source = None;
+        } else {
+            self.source
+                .get_or_insert_with(|| (frame.origin.map, destination, Arc::new(assets.clone())));
+        }
+    }
+
+    fn observe(&mut self, frame: &LocalVisionFrame) {
+        use wow_navigation::detour::{VISION_NEAR_RADII, VisionCell};
+        let origin = frame.origin.point;
+        let rays = frame.directional_evidence();
+        // Clear only old evidence, before inserting this scan's obstructions.
+        // checked_depth_yards ends at the last contiguous verified clear cell.
+        self.segments.retain(|block| {
+            !rays.iter().any(|ray| {
+                ray.checked_depth_yards > 0.
+                    && block.covered_by(origin, ray.heading, ray.checked_depth_yards)
+            })
+        });
+        for (column, ray) in rays.iter().enumerate() {
+            if !matches!(
+                ray.reason,
+                VisionDirectionalReason::StaticObstruction
+                    | VisionDirectionalReason::UnsupportedGround
+                    | VisionDirectionalReason::UnsafeElevation
+            ) {
+                continue;
+            }
+            let row = VISION_NEAR_RADII.partition_point(|r| *r <= ray.checked_depth_yards);
+            let Some(&depth) = VISION_NEAR_RADII.get(row) else {
+                continue;
+            };
+            if matches!(
+                frame.cells[row][column],
+                VisionCell::Unknown | VisionCell::Occluded
+            ) {
+                continue;
+            }
+            let (sin, cos) = ray.heading.sin_cos();
+            let at = |r: f32| Vec3::new(origin.x + cos * r, origin.y + sin * r, origin.z);
+            let block = StaticBlock {
+                start: at(ray.checked_depth_yards),
+                end: at(depth),
+                heading: ray.heading,
+            };
+            self.segments.retain(|old| {
+                !(old.end.distance(block.end) <= BLOCK_LATERAL_YARDS
+                    && (old.heading - block.heading).cos() >= BLOCK_HEADING_COS)
+            });
+            if self.segments.len() == STATIC_BLOCK_MEMORY_CAPACITY {
+                self.segments.pop_front();
+            }
+            self.segments.push_back(block);
+        }
+    }
+
+    /// Only narrow the planner's existing choices. If all are remembered,
+    /// offer one oldest matching direction for normal validation.
+    pub(super) fn filter<T>(
+        &self,
+        origin: WorldPosition,
+        candidates: &mut Vec<T>,
+        point: impl Fn(&T) -> Vec3,
+    ) {
+        let Some((map, _, assets)) = &self.source else {
+            return;
+        };
+        if *map != origin.map || candidates.len() < 2 || !assets.current() {
+            return;
+        }
+        self.retain_candidates(origin.point, candidates, point);
+    }
+
+    fn retain_candidates<T>(
+        &self,
+        origin: Vec3,
+        candidates: &mut Vec<T>,
+        point: impl Fn(&T) -> Vec3,
+    ) {
+        let matched = |item: &T| {
+            self.segments
+                .iter()
+                .position(|block| block.blocks(origin, point(item)))
+        };
+        // None sorts before Some. If even one candidate is clear, retain
+        // all such candidates in the planner's original priority order.
+        let oldest = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (matched(item), index))
+            .min();
+        let mut index = 0;
+        candidates.retain(|item| {
+            let keep = match oldest {
+                Some((Some(_), retry)) => retry == index,
+                _ => matched(item).is_none(),
+            };
+            index += 1;
+            keep
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VisionOwner {
@@ -196,6 +377,7 @@ impl VisionSampleStatus {
 pub(super) struct LocalVisionHistory {
     context: Option<VisionContext>,
     frames: VecDeque<VisionRecord>,
+    pub(super) static_blocks: StaticBlocks,
     next_sequence: u64,
     last_requested_at: Option<Instant>,
     pending: Option<VisionRequest>,
@@ -209,6 +391,7 @@ impl Default for LocalVisionHistory {
         Self {
             context: None,
             frames: VecDeque::with_capacity(HISTORY_CAPACITY),
+            static_blocks: StaticBlocks::default(),
             next_sequence: 1,
             last_requested_at: None,
             pending: None,
@@ -224,6 +407,11 @@ impl LocalVisionHistory {
     /// until drained and retain the rate limits across route/ownership changes.
     /// A running blocking task cannot be reliably interrupted by abort().
     pub(super) fn clear(&mut self) {
+        self.static_blocks = StaticBlocks::default();
+        self.discard_frames();
+    }
+
+    pub(super) fn discard_frames(&mut self) {
         self.clear_with_reason("explicit_invalidation");
     }
 
@@ -323,11 +511,13 @@ impl LocalVisionHistory {
     /// interpretations, never compatible source independent geometry.
     pub(super) fn retain_independent(&mut self) {
         if self.context.is_none_or(|context| !context.independent) {
-            self.clear();
+            self.discard_frames();
         }
     }
 
     fn refresh_context(&mut self, context: VisionContext, now: Instant) -> bool {
+        self.static_blocks
+            .select_objective(context.origin.map, context.semantic_destination.point);
         if !context_valid(context, now) {
             self.clear_with_reason("invalid_or_expired_pose");
             return false;
@@ -524,6 +714,10 @@ impl LocalVisionHistory {
             independent = request.context.independent,
             "local vision scan completed"
         );
+        if let (Some(frame), Some(assets)) = (&frame, &assets) {
+            self.static_blocks
+                .record(frame, current.semantic_destination.point, assets);
+        }
         self.frames.push_back(VisionRecord {
             request,
             frame,
@@ -1172,6 +1366,27 @@ mod tests {
             !h.should_replan_exact_obstruction(third, done, now),
             "prior route scan cannot actuate repair"
         );
+        // Use the copied real mesh evidence with a controlled obstruction.
+        let mut blocked = h.latest().unwrap().clone();
+        blocked.cells[0][VISION_COLUMNS / 2] = VisionCell::Blocked;
+        let assets = h.frames.back().unwrap().assets.as_ref().unwrap().clone();
+        h.static_blocks
+            .record(&blocked, original.semantic_destination.point, &assets);
+        assert!(!h.static_blocks.segments.is_empty());
+        let east = Vec3::new(origin.point.x + 1., origin.point.y, origin.point.z);
+        let west = Vec3::new(origin.point.x - 1., origin.point.y, origin.point.z);
+        let mut choices = vec![east, west];
+        h.static_blocks.filter(origin, &mut choices, |p| *p);
+        assert_eq!(choices, vec![west]);
+        let mut other = h.static_blocks.clone();
+        other.select_objective(origin.map, Vec3::default());
+        assert!(other.segments.is_empty());
+        other = h.static_blocks.clone();
+        other.select_objective(1, original.semantic_destination.point);
+        assert!(other.segments.is_empty());
+        h.static_blocks
+            .select_objective(origin.map, original.semantic_destination.point);
+        assert!(!h.static_blocks.segments.is_empty());
         // Change only the copied source after the third revision was admitted.
         use std::io::Write;
         std::fs::OpenOptions::new()
@@ -1181,6 +1396,12 @@ mod tests {
             .write_all(b"changed")
             .unwrap();
         assert!(h.latest_fresh(third, done).is_none());
+        let mut choices = vec![east, west];
+        h.static_blocks.filter(origin, &mut choices, |p| *p);
+        assert_eq!(choices, vec![east, west]);
+        h.static_blocks
+            .record(&blocked, original.semantic_destination.point, &assets);
+        assert!(h.static_blocks.segments.is_empty());
         assert_eq!(
             h.sample_status(third, done).0,
             VisionSampleStatus::AssetChanged
@@ -1828,5 +2049,87 @@ mod tests {
             );
             assert!(fresh);
         }
+    }
+
+    #[test]
+    fn static_block_memory_persists_in_world_space_and_clears_on_contradiction() {
+        use wow_navigation::vmap::StaticClearance;
+        let now = Instant::now();
+        let ctx = context(now);
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(ctx, now).unwrap();
+        let mut scan = frame(request, VisionCell::Clear);
+        let center = VISION_COLUMNS / 2;
+        let east = Vec3::new(4., 0., 0.);
+        let north = Vec3::new(0., 4., 0.);
+        for row in &mut scan.static_clearance {
+            row.fill(StaticClearance::Clear);
+        }
+        // The adjacent rays are clear. Only the 2..3 yard segment is blocked.
+        scan.static_clearance[5][center] = StaticClearance::Blocked;
+        history.static_blocks.observe(&scan);
+        history.discard_frames();
+        let memory = &mut history.static_blocks;
+        assert_eq!(memory.segments.len(), 1);
+        let short = Vec3::new(1., 0., 0.);
+        let mut choices = vec![east, north, short];
+        memory.retain_candidates(Vec3::new(0.5, 0., 0.), &mut choices, |p| *p);
+        assert_eq!(choices, vec![north, short]);
+        // A parallel path and another floor are separate approaches.
+        for origin in [Vec3::new(0., 1., 0.), Vec3::new(0., 0., 2.)] {
+            let mut choices = vec![Vec3::new(4., origin.y, origin.z), north];
+            memory.retain_candidates(origin, &mut choices, |p| *p);
+            assert_eq!(choices.len(), 2);
+        }
+        scan.facing = std::f32::consts::FRAC_PI_2;
+        scan.static_clearance[5][center] = StaticClearance::Clear;
+        scan.static_clearance[5][0] = StaticClearance::Unknown;
+        memory.observe(&scan);
+        assert_eq!(
+            memory.segments.len(),
+            1,
+            "partial clear ray cannot erase the block"
+        );
+        scan.static_clearance[5][0] = StaticClearance::Clear;
+        memory.observe(&scan);
+        assert!(memory.segments.is_empty());
+    }
+
+    #[test]
+    fn static_block_memory_ignores_unknown_and_rechecks_only_oldest_matching_choice() {
+        let now = Instant::now();
+        let mut h = LocalVisionHistory::default();
+        let req = h.begin_sample(context(now), now).unwrap();
+        let mut memory = StaticBlocks::default();
+        for cell in [VisionCell::Unknown, VisionCell::Occluded, VisionCell::Clear] {
+            memory.observe(&frame(req, cell));
+        }
+        assert!(memory.segments.is_empty());
+        let east = Vec3::new(4., 0., 0.);
+        let north = Vec3::new(0., 4., 0.);
+        let blocked = frame(req, VisionCell::Blocked);
+        let mut lip = frame(req, VisionCell::UnsafeDrop);
+        lip.facing = std::f32::consts::FRAC_PI_2;
+        // A frame without asset proof remains usable for its original
+        // advisory purpose, but cannot seed persistent obstruction history.
+        assert!(h.record(req, context(now), now, Some(blocked.clone())));
+        assert!(h.static_blocks.segments.is_empty());
+        memory.observe(&blocked);
+        memory.observe(&lip);
+        let mut choices = vec![north, east];
+        memory.retain_candidates(Vec3::default(), &mut choices, |p| *p);
+        assert_eq!(choices, vec![east]);
+        memory.observe(&blocked);
+        assert_eq!(memory.segments.len(), 2);
+        let mut choices = vec![east, north];
+        memory.retain_candidates(Vec3::default(), &mut choices, |p| *p);
+        assert_eq!(choices, vec![north]);
+        let mut scan = blocked;
+        for n in 1..=STATIC_BLOCK_MEMORY_CAPACITY {
+            scan.origin.point.x = n as f32;
+            memory.observe(&scan);
+        }
+        assert_eq!(memory.segments.len(), STATIC_BLOCK_MEMORY_CAPACITY);
+        assert_eq!(memory.segments.front().unwrap().start.x, 1.);
     }
 }
