@@ -369,13 +369,17 @@ enum DirectedReceiptFault {
 }
 
 async fn drive(maze: &Maze, take_over: bool, limit: Duration) -> Metrics {
-    Box::pin(drive_with_directed_fault(maze, take_over, limit, None)).await
+    Box::pin(drive_with_directed_fault(
+        maze, take_over, limit, None, None,
+    ))
+    .await
 }
 async fn drive_with_directed_fault(
     maze: &Maze,
     take_over: bool,
     limit: Duration,
     fault: Option<DirectedReceiptFault>,
+    via: Option<Vec3>,
 ) -> Metrics {
     let controller = maze.controller();
     let mut state = wow_state::AuthoritativeState::default();
@@ -430,6 +434,70 @@ async fn drive_with_directed_fault(
         work,
         MovementPurpose::SearchArea,
     );
+    if let Some(via) = via {
+        // Test-only exact initial actual proof, subsequent steps and receipts
+        // still go through the ordinary lane. No raw-tail actuation.
+        let raw = controller
+            .plan_ground_route_via(maze.start, via, maze.goal.point, &|| false)
+            .unwrap();
+        let mut movement = engine.pending_movement.take().unwrap();
+        let context = engine
+            .ordinary_ground_prefix_context(&movement, wow_navigation::LocomotionMode::Ground)
+            .unwrap();
+        let request = wow_navigation::GroundStaticJoinRequest {
+            context,
+            current: maze.start,
+            destination: maze.goal.point,
+            maximum_step: 0.7,
+            acceptable_range: 0.6,
+            use_3d_arrival: true,
+        };
+        let risk = engine.ground_route_risk(&movement, wow_navigation::LocomotionMode::Ground);
+        let proof = controller
+            .checked_ground_horizon(&raw, request, &|| false, |a, b| risk.allows_step(a, b))
+            .unwrap();
+        let tracker = wow_navigation::DirectedCorridorTrack::from_horizon(&proof)
+            .expect("actual source legs tracked");
+        assert!(
+            movement.runtime.replace_route(
+                wow_navigation::Route {
+                    points: proof.segment.points().to_vec(),
+                    cost: proof
+                        .segment
+                        .measurements(maze.start)
+                        .unwrap()
+                        .planned_polyline
+                        .three_d_yards
+                },
+                engine.state.movement_epoch
+            )
+        );
+        let token = proof.checked_install_proof();
+        controller.install_checked_horizon_route_with_proof(proof.segment, maze.start.point, token);
+        let revision = controller.installed_route_revision().unwrap();
+        movement.bind_directed_corridor(Some(tracker), Some(revision));
+        movement.installed_route_evidence = Some(InstalledRouteEvidence {
+            revision,
+            stamp: engine.state.stamp(),
+            character: engine.state.authoritative.session.character_guid,
+            mover: engine.state.authoritative.control.mover,
+        });
+        movement.horizon_route = true;
+        movement.rolling_horizon = Some(RollingHorizonState {
+            endpoint: proof.endpoint,
+            revision,
+            requires_successor: true,
+            hint: proof.continuation_hint,
+            attempted_hint: false,
+            attempted_opening: false,
+            prepared: None,
+            incumbent: None,
+            protect_retained_turn: false,
+            residual_dispatch: None,
+            last_turn_residual_index: 0,
+        });
+        engine.pending_movement = Some(movement);
+    }
     if maze.prewarm_real_vision {
         // Test setup only: wait for the real existing worker's sampled
         // MMAP/VMAP frame before the first scheduler tick, not a fake frame.
@@ -1827,6 +1895,123 @@ async fn directed_corridor_receipts_advance_only_actual_owned_crossings_across_r
 }
 
 #[tokio::test]
+async fn directed_multileg_actual_receipts_keep_independent_graph_scope() {
+    let maze = straight_directed_corridor_fixture();
+    // A short exact contact inside the first named support, rather than
+    // relying on a near-waypoint skipped by normal movement.
+    let via = Vec3::new(
+        maze.start.point.x + 0.7,
+        maze.start.point.y,
+        maze.start.point.z,
+    );
+    let raw = maze
+        .controller()
+        .plan_ground_route_via(maze.start, via, maze.goal.point, &|| false)
+        .unwrap();
+    eprintln!(
+        "MULTILEG capture connected {:?} independent {}",
+        raw.directed_corridor().map(|x| x.len()),
+        raw.independent_directed_legs_summary()
+    );
+    let metric = Box::pin(drive_with_directed_fault(
+        &maze,
+        false,
+        Duration::from_secs(12),
+        None,
+        Some(via),
+    ))
+    .await;
+    eprintln!("MULTILEG actual {metric:?}");
+    assert!(metric.arrived && metric.stops_before_exit == 0);
+    assert!(metric.directed_max >= 2);
+}
+#[tokio::test]
+async fn directed_multileg_skipped_join_never_claims_actual_receipt() {
+    let maze = straight_directed_corridor_fixture();
+    let via = Vec3::new(
+        maze.start.point.x + 0.35,
+        maze.start.point.y,
+        maze.start.point.z,
+    );
+    let metric = Box::pin(drive_with_directed_fault(
+        &maze,
+        false,
+        Duration::from_secs(12),
+        None,
+        Some(via),
+    ))
+    .await;
+    assert!(metric.arrived && metric.stops_before_exit == 0);
+    assert_eq!(
+        metric.directed_max, 0,
+        "normal checked .7 step skipped exact join; no graph occurrence credit"
+    );
+}
+
+#[test]
+#[ignore = "deployed assets; exact captured unequal via projection"]
+fn directed_independent_via_capture_preserves_unverified_join() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap();
+    let origin = WorldPosition {
+        map: 0,
+        point: Vec3::new(
+            f32::from_bits(0xc5c22bb8),
+            f32::from_bits(0x42ed0836),
+            f32::from_bits(0x43d7d4a3),
+        ),
+        orientation: f32::from_bits(0xbed8a5ec),
+    };
+    let via = Vec3::new(
+        f32::from_bits(0xc5c20b54),
+        f32::from_bits(0x42d37348),
+        f32::from_bits(0x43d7d4a3),
+    );
+    let goal = Vec3::new(
+        f32::from_bits(0xc5aeb67b),
+        f32::from_bits(0xc402d604),
+        f32::from_bits(0x43c7de14),
+    );
+    let raw = controller
+        .plan_ground_route_via(origin, via, goal, &|| false)
+        .unwrap();
+    let independent = raw.independent_directed_legs_summary();
+    eprintln!(
+        "ACTUAL UNEQUAL VIA {} points {}",
+        independent,
+        raw.points().len()
+    );
+    assert!(raw.directed_corridor().is_none());
+    assert_eq!(independent["join"], "unknown");
+    assert_eq!(independent["legs"].as_array().unwrap().len(), 2);
+    let request = wow_navigation::GroundStaticJoinRequest {
+        context: wow_navigation::GroundPreviewContext {
+            stamp: ValidityStamp::default(),
+            character: 1,
+        },
+        current: origin,
+        destination: goal,
+        maximum_step: 0.7,
+        acceptable_range: 3.75,
+        use_3d_arrival: true,
+    };
+    let horizon = controller
+        .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+        .unwrap();
+    assert!(horizon.segment.directed_corridor().is_none());
+    assert_eq!(
+        horizon.segment.independent_directed_legs_summary(),
+        independent
+    );
+    let track = wow_navigation::DirectedCorridorTrack::from_horizon(&horizon).unwrap();
+    assert!(track.observed_occurrence().is_none());
+}
+#[tokio::test]
 async fn directed_corridor_receipts_reject_actual_faulted_crossing_actions() {
     for fault in [
         DirectedReceiptFault::AssetChanged,
@@ -1840,6 +2025,7 @@ async fn directed_corridor_receipts_reject_actual_faulted_crossing_actions() {
             false,
             Duration::from_secs(8),
             Some(fault),
+            None,
         ))
         .await;
         assert!(
@@ -1854,6 +2040,38 @@ async fn directed_corridor_receipts_reject_actual_faulted_crossing_actions() {
     }
 }
 
+#[tokio::test]
+async fn directed_multileg_join_receipt_rejects_actual_faults() {
+    for fault in [
+        DirectedReceiptFault::AssetChanged,
+        DirectedReceiptFault::OwnerChanged,
+        DirectedReceiptFault::IndependentServer,
+        DirectedReceiptFault::TransportRejected,
+    ] {
+        let maze = straight_directed_corridor_fixture();
+        let via = Vec3::new(
+            maze.start.point.x + 0.7,
+            maze.start.point.y,
+            maze.start.point.z,
+        );
+        let metric = Box::pin(drive_with_directed_fault(
+            &maze,
+            false,
+            Duration::from_secs(8),
+            Some(fault),
+            Some(via),
+        ))
+        .await;
+        assert!(
+            metric.directed_fault_tested,
+            "pending exact join receipt required: {fault:?}"
+        );
+        assert_eq!(
+            metric.directed_max, 0,
+            "faulted join must not advance: {fault:?}"
+        );
+    }
+}
 #[test]
 #[ignore = "requires deployed geometry; bounded projected earlier-seam diagnostic, no route adoption"]
 fn directed_coldridge_earlier_seam_pair_diagnostic() {

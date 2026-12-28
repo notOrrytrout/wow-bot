@@ -15270,7 +15270,7 @@ impl LaneEngine {
                                     "origin":endpoint,"goal":request.destination,"range":request.acceptable_range,"use_3d_arrival":request.use_3d_arrival,
                                     "revision":candidate_scope.installed_revision,"stamp":request.context.stamp,"character":request.context.character,
                                     "raw":plan.rejection_identity(),"checked":proof.as_ref().map(|p|p.segment.rejection_identity()),
-                                    "directed_corridor":plan.directed_corridor_summary(),"decision_applied":false,
+                                    "directed_corridor":plan.directed_corridor_summary(),"independent_directed_legs":plan.independent_directed_legs_summary(),"decision_applied":false,
                                     "observed_continuation":wow_navigation::GroundCandidateObservation::from_checked(request,proof.as_ref(),None,stop()),
                                     "shared_evidence":observe_rolling(source,proof.as_ref(),stop()).map(|e|e.summary())
                                 }));
@@ -17658,7 +17658,7 @@ impl LaneEngine {
                                         serde_json::json!({"movement_id":movement_id,"work_id":candidate_work_id,
                                             "origin":route_start,"goal":destination,"observation":observation,"shared_evidence":shared,
                                             "raw":plan.rejection_identity(),"checked":proof.as_ref().map(|a|a.proof.segment.rejection_identity()),
-                                            "directed_corridor":plan.directed_corridor_summary(),"decision_applied":false}));
+                                            "directed_corridor":plan.directed_corridor_summary(),"independent_directed_legs":plan.independent_directed_legs_summary(),"decision_applied":false}));
                                 }
                             }
                             if cancel() {
@@ -17704,7 +17704,7 @@ impl LaneEngine {
                                 "origin":route_start,"goal":destination,"range":acceptable_range,"use_3d_arrival":use_3d_arrival,
                                 "context":ordinary_preview_context.map(|c|serde_json::json!({"character":c.character,"stamp":c.stamp})),
                                 "revision":worker_controller.installed_route_revision(),"raw":plan.rejection_identity(),
-                                "directed_corridor":plan.directed_corridor_summary(),"decision_applied":false
+                                "directed_corridor":plan.directed_corridor_summary(),"independent_directed_legs":plan.independent_directed_legs_summary(),"decision_applied":false
                             }));
                         }
                         validate_route_candidate(
@@ -19011,7 +19011,7 @@ impl LaneEngine {
                                     "via": candidate_via,
                                     "selection_reason": selection_reason,
                                     "raw":plan.rejection_identity(),
-                                    "directed_corridor":plan.directed_corridor_summary(),
+                                    "directed_corridor":plan.directed_corridor_summary(),"independent_directed_legs":plan.independent_directed_legs_summary(),
                                     "measurements":plan.measurements(route_start),
                                     "validation_scope":if preview_context.is_some(){"integrity_risk_and_bounded_ground_prefix_not_whole_route"}else{"existing_specialized_policy"},
                                     "physical_necessity_vs_straight_chord":"unknown",
@@ -64335,7 +64335,7 @@ mod tests {
             giver_position,
             true,
             true,
-            TurnInFixturePath::Original,
+            TurnInFixturePath::Paced,
         )
         .await;
     }
@@ -64352,7 +64352,7 @@ mod tests {
             exterior,
             true,
             false,
-            TurnInFixturePath::Original,
+            TurnInFixturePath::Paced,
         )
         .await;
     }
@@ -64945,7 +64945,7 @@ mod tests {
                         &engine,
                         prior_step,
                         distance,
-                        paced_budget_diagnostic || crossing,
+                        paced_budget_diagnostic || crossing || (quest == 3905 && paced),
                     );
                     if strict || quest == 3364 {
                         assert!(

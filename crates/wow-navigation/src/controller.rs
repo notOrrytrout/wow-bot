@@ -829,6 +829,7 @@ pub struct PlannedRoute {
     connector_prefix_len: usize,
     // Advisory original generation (not the checked segment or cursor).
     corridor: Option<Arc<[crate::detour::DirectedCorridor]>>,
+    independent_legs: Option<Arc<[crate::detour::DirectedCorridor]>>,
     // Only edges shared with the original blocked graph can restore it.
     // Never expose this through directed_corridor() or candidate scoring.
     pending_suffix: Option<Arc<PendingSuffix>>,
@@ -1204,6 +1205,7 @@ pub struct DirectedCorridorTrack {
     assets: VisionAssetEvidence,
     request: GroundStaticJoinRequest,
     occurrence: usize,
+    leg_index: usize,
     seeded: bool,
     awaiting_suffix: bool,
     suffix: Option<Arc<PendingSuffix>>,
@@ -1212,6 +1214,8 @@ pub struct DirectedCorridorTrack {
 #[derive(Clone, Copy, Debug)]
 pub struct DirectedCorridorCrossing {
     occurrence: usize,
+    leg_index: usize,
+    join: bool,
     route_revision: u64,
     cursor_index: usize,
     from: WorldPosition,
@@ -1227,23 +1231,23 @@ pub enum DirectedCorridorStep {
 
 impl DirectedCorridorTrack {
     fn leg(&self) -> &crate::detour::DirectedCorridor {
-        &self.corridor[0]
+        &self.corridor[self.leg_index]
     }
     pub fn from_horizon(horizon: &CheckedGroundHorizon) -> Option<Self> {
         let segment = &horizon.segment;
-        let awaiting_suffix = segment.corridor.is_none();
+        let awaiting_suffix = segment.corridor.is_none() && segment.pending_suffix.is_some();
         let corridor = segment
             .corridor
             .as_ref()
+            .or(segment.independent_legs.as_ref())
             .or_else(|| segment.pending_suffix.as_ref().map(|s| &s.graph))?
             .clone();
-        // Multi-leg exact joins are captured, but not an accepted contact
-        // cursor until their intermediate receipts are independently modeled.
-        let [leg] = corridor.as_ref() else {
-            return None;
-        };
         let request = horizon.observation.request;
-        if leg.map != request.current.map || leg.requested_goal != request.destination {
+        if corridor.is_empty()
+            || corridor.iter().any(|leg| leg.map != request.current.map)
+            || corridor.last()?.requested_goal != request.destination
+            || (awaiting_suffix && corridor.len() != 1)
+        {
             return None;
         }
         Some(Self {
@@ -1251,6 +1255,7 @@ impl DirectedCorridorTrack {
             assets: horizon.assets.clone(),
             request,
             occurrence: 0,
+            leg_index: 0,
             seeded: false,
             awaiting_suffix,
             suffix: segment.pending_suffix.clone(),
@@ -1270,7 +1275,7 @@ impl DirectedCorridorTrack {
         if Arc::ptr_eq(&self.corridor, &next.corridor)
             && same_ground_candidate_request(self.request, next.request)
             && next.assets.current()
-            && next.leg().assets_current()
+            && next.corridor.iter().all(|leg| leg.assets_current())
         {
             self.assets = next.assets.clone();
             true
@@ -1291,7 +1296,8 @@ impl DirectedCorridorTrack {
         hint: &mut PlannedRoute,
         request: GroundStaticJoinRequest,
     ) -> bool {
-        if self.observed_occurrence().is_none_or(|index| index == 0)
+        if self.corridor.len() != 1
+            || self.observed_occurrence().is_none_or(|index| index == 0)
             || !same_ground_candidate_request(self.request, request)
             || hint.map != request.current.map
             || hint.destination != request.destination
@@ -1311,17 +1317,23 @@ impl DirectedCorridorTrack {
         true
     }
     pub fn observed_occurrence(&self) -> Option<usize> {
-        (self.seeded && !self.awaiting_suffix).then_some(self.occurrence)
+        (self.seeded && !self.awaiting_suffix).then(|| {
+            self.corridor[..self.leg_index]
+                .iter()
+                .map(|leg| leg.edges.len() + 1)
+                .sum::<usize>()
+                + self.occurrence
+        })
     }
     pub fn summary(&self) -> serde_json::Value {
         if self.awaiting_suffix {
             return serde_json::json!({"occurrence":null, "awaiting_suffix":true,"arrival_authority":false});
         }
         serde_json::json!({"seeded_at_actual_origin":self.seeded,"occurrence":self.observed_occurrence(),
-            "corridor":self.leg().occurrence_summary(self.occurrence),"arrival_authority":false})
+            "leg_index":self.leg_index,"leg_count":self.corridor.len(),"corridor":self.leg().occurrence_summary(self.occurrence),"arrival_authority":false})
     }
     fn current_assets(&self) -> bool {
-        self.assets.current() && self.leg().assets_current()
+        self.assets.current() && self.corridor.iter().all(|leg| leg.assets_current())
     }
     fn current_surface(&self) -> &crate::detour::DirectedCorridorSurface {
         self.leg()
@@ -1423,6 +1435,37 @@ impl DirectedCorridorTrack {
                     self.seeded = true;
                 }
                 if self.current_surface().matches_checked(b) {
+                    if self.occurrence == self.leg().edges.len()
+                        && let Some(next) = self.corridor.get(self.leg_index + 1)
+                        && self.leg().goal == next.start
+                        && (self.leg().projected_goal == next.projected_origin
+                            || from.point == self.leg().projected_goal)
+                        && to.point == next.projected_origin
+                        && supports
+                            .iter()
+                            .all(|p| self.current_surface().matches_checked(*p))
+                        && self.current_assets()
+                        && navigation.exact_ground_support_current(
+                            from.map,
+                            &[
+                                [from.point.x, from.point.y, from.point.z],
+                                [to.point.x, to.point.y, to.point.z],
+                            ],
+                            &[a, b],
+                            &|| false,
+                        )
+                    {
+                        return Some(DirectedCorridorStep::Crossing(DirectedCorridorCrossing {
+                            occurrence: self.occurrence,
+                            leg_index: self.leg_index,
+                            join: true,
+                            route_revision: revision,
+                            cursor_index,
+                            from,
+                            to,
+                            supports: [a, b],
+                        }));
+                    }
                     return supports
                         .iter()
                         .all(|p| self.current_surface().matches_checked(*p))
@@ -1470,6 +1513,8 @@ impl DirectedCorridorTrack {
         }
         Some(DirectedCorridorStep::Crossing(DirectedCorridorCrossing {
             occurrence,
+            leg_index: self.leg_index,
+            join: false,
             route_revision: revision,
             cursor_index,
             from,
@@ -1486,10 +1531,11 @@ impl DirectedCorridorTrack {
         crossing: DirectedCorridorCrossing,
         actual: WorldPosition,
     ) -> bool {
-        if self
-            .suffix
-            .as_ref()
-            .is_some_and(|suffix| crossing.occurrence < suffix.first)
+        if crossing.leg_index != self.leg_index
+            || self
+                .suffix
+                .as_ref()
+                .is_some_and(|suffix| crossing.occurrence < suffix.first)
             || (!self.awaiting_suffix && (!self.seeded || crossing.occurrence != self.occurrence))
             || actual.map != crossing.to.map
             || actual.point != crossing.to.point
@@ -1508,6 +1554,43 @@ impl DirectedCorridorTrack {
             });
         if !owned {
             return false;
+        }
+        if crossing.join {
+            let Some(next) = self.corridor.get(self.leg_index + 1) else {
+                return false;
+            };
+            if self.awaiting_suffix
+                || !self.seeded
+                || self.occurrence != self.leg().edges.len()
+                || self.leg().goal != next.start
+                || (self.leg().projected_goal != next.projected_origin
+                    && crossing.from.point != self.leg().projected_goal)
+                || actual.point != next.projected_origin
+                || !crossing
+                    .supports
+                    .iter()
+                    .all(|s| self.leg().goal.matches_checked(*s))
+                || !controller.navigation.as_ref().is_some_and(|nav| {
+                    nav.exact_ground_support_current(
+                        actual.map,
+                        &[
+                            [
+                                crossing.from.point.x,
+                                crossing.from.point.y,
+                                crossing.from.point.z,
+                            ],
+                            [actual.point.x, actual.point.y, actual.point.z],
+                        ],
+                        &crossing.supports,
+                        &|| false,
+                    )
+                })
+            {
+                return false;
+            }
+            self.leg_index += 1;
+            self.occurrence = 0;
+            return true;
         }
         let Some(edge) = self.leg().edges.get(crossing.occurrence) else {
             return false;
@@ -1537,6 +1620,15 @@ impl DirectedCorridorTrack {
         self.awaiting_suffix = false;
         self.seeded = true;
         self.occurrence = crossing.occurrence + 1;
+        if self.occurrence == self.leg().edges.len()
+            && let Some(next) = self.corridor.get(self.leg_index + 1)
+            && self.leg().goal == next.start
+            && self.leg().projected_goal == next.projected_origin
+            && actual.point == next.projected_origin
+        {
+            self.leg_index += 1;
+            self.occurrence = 0;
+        }
         true
     }
 }
@@ -1758,6 +1850,7 @@ fn planned_route(
         replan_at_end: false,
         connector_prefix_len: 0,
         corridor: None,
+        independent_legs: None,
         pending_suffix: None,
     })
 }
@@ -1775,6 +1868,7 @@ impl PlannedRoute {
         }
         self == other
             && same_graph(&self.corridor, &other.corridor)
+            && same_graph(&self.independent_legs, &other.independent_legs)
             && same_graph(&self.pending_suffix, &other.pending_suffix)
     }
 
@@ -1787,6 +1881,12 @@ impl PlannedRoute {
         self.directed_corridor()
             .map(|legs| serde_json::Value::Array(legs.iter().map(|leg| leg.summary()).collect()))
             .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Independently captured graph legs at an unverified waypoint join.
+    /// Never a connected route or a restored suffix.
+    pub fn independent_directed_legs_summary(&self) -> serde_json::Value {
+        self.independent_legs.as_ref().map(|legs|serde_json::json!({"join":"unknown","legs":legs.iter().map(|leg|leg.summary()).collect::<Vec<_>>(),"movement_authority":false})).unwrap_or(serde_json::Value::Null)
     }
 
     /// Bounded rejection identity; the hash includes every execution point
@@ -2074,6 +2174,7 @@ fn append_local_connector_leg(prefix: &PlannedRoute, leg: PlannedRoute) -> Optio
     }
     let mut joined = prefix.clone();
     joined.corridor = None;
+    joined.independent_legs = None;
     joined.pending_suffix = None;
     *joined.surfaces.last_mut()? = *leg.surfaces.first()?;
     joined.points.extend(leg.points.into_iter().skip(1));
@@ -3796,6 +3897,7 @@ impl MovementController {
         segment.connector_prefix_len = segment.points.len();
         segment.replan_at_end = !arrived;
         segment.corridor = hint.corridor.clone();
+        segment.independent_legs = hint.independent_legs.clone();
         segment.pending_suffix = hint.pending_suffix.clone();
         let build_tail = |segment: &PlannedRoute,
                           endpoint: WorldPosition,
@@ -3826,6 +3928,7 @@ impl MovementController {
                 let mut tail = planned_route(hint.map, hint.destination, points, surfaces).ok()?;
                 tail.replan_at_end = hint.replan_at_end;
                 tail.corridor = hint.corridor.clone();
+                tail.independent_legs = hint.independent_legs.clone();
                 tail.pending_suffix = hint.pending_suffix.clone();
                 if hint.connector_prefix_len > start_index {
                     tail.connector_prefix_len =
@@ -4788,6 +4891,7 @@ impl MovementController {
                 {
                     plan.destination = request.destination;
                     plan.corridor = None;
+                    plan.independent_legs = None;
                     plan.pending_suffix = None;
                     plan.replan_at_end = true;
                     plan.connector_prefix_len = plan.points.len();
@@ -6066,6 +6170,7 @@ impl MovementController {
         }
         let mut joined = prefix.clone();
         joined.corridor = None;
+        joined.independent_legs = None;
         joined.pending_suffix = geometry.graph.as_ref().and_then(|graph| {
             let rest_graph = rest.corridor.as_deref()?;
             let [leg] = rest_graph else { return None };
@@ -8618,6 +8723,7 @@ impl MovementController {
         let as_xyz = |v: Vec3| (v.x, v.y, v.z);
         let mut points: Vec<[f32; 3]> = Vec::new();
         let mut corridor = Some(Vec::<crate::detour::DirectedCorridor>::new());
+        let mut independent = Some(Vec::<crate::detour::DirectedCorridor>::new());
         let mut leg_start = as_xyz(current.point);
         for target in waypoints
             .iter()
@@ -8631,6 +8737,13 @@ impl MovementController {
                 false,
                 cancelled,
             )?;
+            if let Some(legs) = independent.as_mut() {
+                if let Some(next) = observed.as_ref() {
+                    legs.push(next.clone());
+                } else {
+                    independent = None;
+                }
+            }
             if let Some(previous) = corridor.as_mut() {
                 match observed {
                     Some(next)
@@ -8668,6 +8781,9 @@ impl MovementController {
             .map(|[x, y, z]| Vec3::new(x, y, z))
             .collect();
         let mut planned = planned_route(current.map, destination, points, surfaces)?;
+        if corridor.is_none() {
+            planned.independent_legs = independent.map(Arc::from);
+        }
         planned.corridor = corridor.map(Arc::from);
         Ok(planned)
     }
