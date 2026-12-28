@@ -3693,3 +3693,705 @@ async fn directed_rev16_reverse_incumbent_diagnostic() {
     assert!(installed && moves > 0 && stops == 0);
     assert!(logs.contains("retain_ordinary_over_incomparable_reversal"));
 }
+
+#[tokio::test]
+#[ignore = "deployed Abbey actual static bypass and captured receipt order"]
+async fn directed_pending_suffix_actual_worker_and_receipt_order() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let logs = fs::read_to_string(std::env::var_os("WOW_PENDING_CAPTURE").unwrap()).unwrap();
+    let records = logs
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let record = |n: u64| records.iter().find(|r| r["sequence"] == n).unwrap();
+    let start: WorldPosition = serde_json::from_value(record(105)["from"].clone()).unwrap();
+    let goal: WorldPosition = serde_json::from_value(record(105)["destination"].clone()).unwrap();
+    let (mut engine, mut output) = combat_engine();
+    engine.movement_controller = Some(controller.clone());
+    engine = engine.with_travel_data_source(&root.join("dbc"));
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(start);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.client_time = 100;
+    state.position.run_speed_yards_per_second = Some(7.);
+    state.transport.attached = Some(false);
+    state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+    state.entities.0.retain(|id, _| *id == EntityId(1));
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(start);
+    state.quests.active.clear();
+    state.quests.journal_authoritative = true;
+    let work = engine.set_work(QuestWorkKey::TurnIn { quest: 3905 });
+    engine.queue_world_movement(
+        goal,
+        0.6,
+        None,
+        PlanOrigin::SystemPolicy,
+        work,
+        MovementPurpose::SearchArea,
+    );
+    let mut movement = engine.pending_movement.take().unwrap();
+    let context = engine
+        .ordinary_ground_prefix_context(&movement, wow_navigation::LocomotionMode::Ground)
+        .unwrap();
+    let risk = engine.ground_route_risk(&movement, wow_navigation::LocomotionMode::Ground);
+    let request = wow_navigation::GroundStaticJoinRequest {
+        context,
+        current: start,
+        destination: goal.point,
+        maximum_step: 0.7,
+        acceptable_range: 0.6,
+        use_3d_arrival: true,
+    };
+    let began = Instant::now();
+    let stop = || began.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let base = controller
+        .plan_ordinary_route_candidate(
+            start,
+            goal.point,
+            wow_navigation::OrdinaryRouteCandidate::Direct,
+            &stop,
+        )
+        .unwrap();
+    assert_eq!(
+        base.rejection_identity()["identity"],
+        record(106)["raw"]["identity"]
+    );
+    let (_, blocked) = controller.preview_ground_bypass_candidate(&base, request, false, &stop);
+    let raw = controller
+        .plan_local_bypass_admitted(
+            &blocked.unwrap(),
+            began + ROUTE_PLAN_DEADLINE,
+            &stop,
+            |a, b| risk.allows_step(a, b),
+            |r| risk.allows_route(start, r.points()),
+            |r| r.rejection_identity()["identity"] == record(115)["raw"]["identity"],
+        )
+        .unwrap()
+        .expect("actual captured local rejoin")
+        .plan;
+    assert!(raw.directed_corridor().is_none());
+    let mut first = controller
+        .checked_ground_horizon(&raw, request, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    assert!(
+        controller
+            .prepare_ground_continuation(&mut first, request, &stop, |a, b| risk.allows_step(a, b))
+    );
+    let tracker =
+        wow_navigation::DirectedCorridorTrack::from_horizon(&first).expect("actual pending suffix");
+    assert_eq!(tracker.summary()["awaiting_suffix"], true);
+    let token = first.checked_install_proof();
+    assert!(
+        movement.runtime.replace_route(
+            wow_navigation::Route {
+                points: first.segment.points().to_vec(),
+                cost: first
+                    .segment
+                    .measurements(start)
+                    .unwrap()
+                    .planned_polyline
+                    .three_d_yards
+            },
+            engine.state.movement_epoch
+        )
+    );
+    controller.install_checked_horizon_route_with_proof(first.segment, start.point, token);
+    let revision = controller.installed_route_revision().unwrap();
+    movement.bind_directed_corridor(Some(tracker), Some(revision));
+    movement.installed_route_evidence = Some(InstalledRouteEvidence {
+        revision,
+        stamp: engine.state.stamp(),
+        character: engine.state.authoritative.session.character_guid,
+        mover: engine.state.authoritative.control.mover,
+    });
+    movement.horizon_route = true;
+    movement.rolling_horizon = Some(RollingHorizonState {
+        endpoint: first.endpoint,
+        revision,
+        requires_successor: true,
+        hint: first.continuation_hint,
+        attempted_hint: false,
+        attempted_opening: false,
+        prepared: first.prepared.map(|p| *p),
+        incumbent: None,
+        protect_retained_turn: false,
+        residual_dispatch: None,
+        last_turn_residual_index: 0,
+    });
+    engine.pending_movement = Some(movement);
+    engine.observe_vision_player_pose(start, 100, true);
+    let mut interval = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let began = Instant::now();
+    let mut moves = 0;
+    let mut tested = false;
+    while began.elapsed() < Duration::from_secs(15) {
+        interval.tick().await;
+        assert!(Box::pin(engine.tick_movement()).await);
+        let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+            continue;
+        };
+        match *action.command() {
+            GameplayCommand::FaceDirection { .. } => {
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            }
+            GameplayCommand::MoveTo(point) => {
+                let actual = engine.state.authoritative.position.player.unwrap();
+                assert!(controller.strictly_clear_ground_step(actual, point));
+                let pending = engine
+                    .pending_movement
+                    .as_ref()
+                    .and_then(|m| m.directed_corridor.as_ref())
+                    .is_some_and(|t| {
+                        t.pending.is_some() && t.track.summary()["awaiting_suffix"] == true
+                    });
+                if pending {
+                    let m = engine.pending_movement.as_ref().unwrap();
+                    let t = m.directed_corridor.as_ref().unwrap();
+                    let roll = m.rolling_horizon.as_ref().unwrap();
+                    let req = wow_navigation::GroundStaticJoinRequest {
+                        current: roll.endpoint,
+                        ..request
+                    };
+                    let retained = roll.hint.clone().expect("retained exact pending Arc");
+                    let mut before = retained.clone();
+                    assert!(!t.track.restore_received_suffix(&mut before, req));
+                    assert!(before.same_admission_candidate(&retained));
+                    let prepared = controller
+                        .checked_ground_horizon(&before, req, &|| false, |a, b| {
+                            risk.allows_step(a, b)
+                        })
+                        .unwrap();
+                    assert!(prepared.segment.directed_corridor().is_none());
+                    let prepared_track =
+                        wow_navigation::DirectedCorridorTrack::from_horizon(&prepared).unwrap();
+                    assert_eq!(prepared_track.summary()["awaiting_suffix"], true);
+                    let accepted = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                    assert_eq!(accepted.point, point);
+                    moves += 1;
+                    let mut m = engine.pending_movement.take().unwrap();
+                    engine.service_directed_corridor_receipt(
+                        &mut m,
+                        accepted,
+                        wow_navigation::LocomotionMode::Ground,
+                    );
+                    let t = m.directed_corridor.as_ref().unwrap();
+                    assert!(t.pending.is_none());
+                    let occurrence = t
+                        .track
+                        .observed_occurrence()
+                        .expect("exact crossing accepted");
+                    let mut after = retained.clone();
+                    assert!(t.track.restore_received_suffix(&mut after, req));
+                    assert!(after.directed_corridor().is_some());
+                    assert!(!after.same_admission_candidate(&retained));
+                    assert_eq!(
+                        prepared_track.summary()["awaiting_suffix"],
+                        true,
+                        "worker proof unchanged"
+                    );
+                    let mut rebound = t.track.clone();
+                    assert!(rebound.rebind(&prepared_track));
+                    assert_eq!(rebound.observed_occurrence(), Some(occurrence));
+                    let mut later = retained.clone();
+                    assert!(rebound.restore_received_suffix(&mut later, req));
+                    assert!(later.same_admission_candidate(&after));
+                    let mut wrong = retained.clone();
+                    let mut stale = req;
+                    stale.context.stamp.ownership =
+                        OwnershipGeneration(stale.context.stamp.ownership.get() + 1);
+                    assert!(!rebound.restore_received_suffix(&mut wrong, stale));
+                    assert!(wrong.same_admission_candidate(&retained));
+                    let mut duplicate = after.clone();
+                    assert!(!rebound.restore_received_suffix(&mut duplicate, req));
+                    engine.pending_movement = Some(m);
+                    tested = true;
+                    eprintln!(
+                        "PENDING ORDER actual moves={moves} occurrence={occurrence} worker_before=true receipt_before=true unchanged_prepared=true"
+                    );
+                    break;
+                }
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                moves += 1;
+            }
+            ref other => panic!("unexpected pending order action {other:?}"),
+        }
+    }
+    engine.cancel_route_job();
+    assert!(tested);
+}
+
+#[test]
+#[ignore = "deployed actual serial11 separation origin and prior trail"]
+fn directed_serial11_separation_alternatives_diagnostic() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let records = fs::read_to_string(std::env::var_os("WOW_SEPARATION_CAPTURE").unwrap())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let record = |n| records.iter().find(|r| r["sequence"] == n).unwrap();
+    let origin: WorldPosition = serde_json::from_value(record(771)["origin"].clone()).unwrap();
+    let goal: WorldPosition = serde_json::from_value(record(771)["goal"].clone()).unwrap();
+    let (mut engine, _) = combat_engine();
+    engine.movement_controller = Some(controller.clone());
+    engine = engine.with_travel_data_source(&root.join("dbc"));
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(origin);
+    state.position.provenance = MovementProvenance::BotPrediction;
+    state.position.client_time = 100;
+    state.position.run_speed_yards_per_second = Some(7.);
+    state.transport.attached = Some(false);
+    state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+    state.entities.0.retain(|id, _| *id == EntityId(1));
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(origin);
+    let work = engine.set_work(QuestWorkKey::TurnIn { quest: 2160 });
+    engine.queue_world_movement(
+        goal,
+        3.75,
+        None,
+        PlanOrigin::SystemPolicy,
+        work,
+        MovementPurpose::SearchArea,
+    );
+    let movement = engine.pending_movement.as_ref().unwrap();
+    let context = engine
+        .ordinary_ground_prefix_context(movement, wow_navigation::LocomotionMode::Ground)
+        .unwrap();
+    let risk = engine.ground_route_risk(movement, wow_navigation::LocomotionMode::Ground);
+    let req = wow_navigation::GroundStaticJoinRequest {
+        context,
+        current: origin,
+        destination: goal.point,
+        maximum_step: 0.7,
+        acceptable_range: 3.75,
+        use_3d_arrival: true,
+    };
+    let mut trail = ground_history::Trail::default();
+    for r in &records {
+        if r["sequence"].as_u64().unwrap_or(0) >= 771 {
+            break;
+        }
+        if r["record_type"] == "movement_step_selected" {
+            trail.observe(serde_json::from_value(r["from"].clone()).unwrap());
+            trail.observe(serde_json::from_value(r["to"].clone()).unwrap());
+        }
+    }
+    trail.observe(origin.point);
+    assert!(trail.reserve_separation(origin.point));
+    let raw = controller
+        .plan_ordinary_route_candidate(
+            origin,
+            goal.point,
+            wow_navigation::OrdinaryRouteCandidate::Direct,
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(
+        raw.rejection_identity()["identity"],
+        record(740)["candidate"]["identity"]
+    );
+    let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
+    assert!(
+        controller
+            .checked_ground_horizon_observed(
+                &raw,
+                req,
+                &|| false,
+                |a, b| risk.allows_step(a, b),
+                &mut diagnostic
+            )
+            .is_none()
+    );
+    let witness = diagnostic
+        .separation
+        .expect("actual direct separating witness");
+    let allowed = |p: &wow_navigation::PlannedRoute, n| {
+        validate_route_candidate(p, origin, &risk, MovementPurpose::SearchArea, None).is_ok()
+            && risk.allows_step(origin, n)
+            && trail.allows_separation_step(origin.point, n)
+    };
+    let legacy = controller
+        .plan_separation_recovery(witness, context, origin, goal.point, &|| false, allowed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        legacy.1.rejection_identity()["identity"],
+        record(773)["raw"]["identity"]
+    );
+    let choices = std::cell::RefCell::new(Vec::new());
+    let began = Instant::now();
+    let _ = controller
+        .plan_separation_recovery(witness, context, origin, goal.point, &|| false, |p, n| {
+            if allowed(p, n) {
+                choices.borrow_mut().push((p.clone(), n));
+            }
+            false
+        })
+        .unwrap();
+    let enumeration = began.elapsed();
+    let choices = choices.into_inner();
+    eprintln!(
+        "SERIAL11 separation existing allowed candidate count={} enum={enumeration:?}",
+        choices.len()
+    );
+    let mut positive = 0;
+    for (plan, next) in choices {
+        let short_goal: Vec3 =
+            serde_json::from_value(plan.rejection_identity()["goal"].clone()).unwrap();
+        controller.install_route(plan.clone(), origin.point);
+        let actual = controller
+            .next_step(
+                origin,
+                short_goal,
+                0.05,
+                wow_navigation::LocomotionMode::Ground,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.next, next);
+        let strict = controller.strictly_clear_ground_step(origin, next);
+        let reverse = trail.reverses_recent_departure(&[origin.point, next]);
+        eprintln!(
+            "SERIAL11 candidate {} next={next:?} strict={strict} reverse={reverse}",
+            plan.rejection_identity()["identity"]
+        );
+        if !strict || reverse {
+            continue;
+        }
+        let mut projected = trail.clone();
+        projected.observe(next);
+        let here = WorldPosition {
+            point: next,
+            ..origin
+        };
+        let req2 = wow_navigation::GroundStaticJoinRequest {
+            current: here,
+            ..req
+        };
+        let began = Instant::now();
+        let stopped = || began.elapsed() >= Duration::from_millis(350).saturating_sub(enumeration);
+        let allow_route = |p: &wow_navigation::PlannedRoute| {
+            risk.allows_route(here, p.points())
+                && !projected.returns_checked_horizon(p.points())
+                && !projected.reverses_recent_departure(p.points())
+        };
+        let direct = controller
+            .plan_ordinary_route_candidate(
+                here,
+                goal.point,
+                wow_navigation::OrdinaryRouteCandidate::Direct,
+                &stopped,
+            )
+            .ok()
+            .filter(allow_route);
+        let direct_proof = direct.as_ref().and_then(|p| {
+            controller.checked_ground_horizon(p, req2, &stopped, |a, b| risk.allows_step(a, b))
+        });
+        let selected = direct_proof.or_else(|| {
+            controller
+                .plan_progress_connector_with_history(
+                    req2,
+                    &stopped,
+                    |a, b| risk.allows_step(a, b),
+                    allow_route,
+                    |p| projected.reverses_recent_departure(p.points()),
+                )
+                .and_then(|p| {
+                    controller
+                        .checked_ground_horizon(&p, req2, &stopped, |a, b| risk.allows_step(a, b))
+                })
+        });
+        if let Some(mut proof) = selected {
+            let _ = controller.prepare_ground_continuation(&mut proof, req2, &stopped, |a, b| {
+                risk.allows_step(a, b)
+            });
+            let scope = ground_candidate::CandidateScope {
+                request: req2,
+                movement: movement.runtime.id.0,
+                work: movement.work.id.0,
+                installed_revision: None,
+            };
+            let ev = ground_candidate::CandidateEvidence::observe(
+                scope,
+                ground_candidate::CandidateSource::ProgressConnector,
+                Some(&proof),
+                false,
+                &projected,
+                &risk,
+            );
+            eprintln!(
+                "SERIAL11 onward elapsed={:?} {} useful={}",
+                began.elapsed(),
+                ev.summary(),
+                ev.admits_directed_rejoin()
+            );
+            positive += usize::from(ev.admits_directed_rejoin() && !stopped());
+        }
+    }
+    eprintln!(
+        "SERIAL11 independent nonreverse strict pairs within measured existing headroom={positive}"
+    );
+}
+
+#[test]
+#[ignore = "deployed cave exact passing and failing captured origins"]
+fn directed_cave_first_support_diagnostic() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    for (key, seq) in [
+        ("WOW_CAVE_PASS_CAPTURE", 508),
+        ("WOW_CAVE_FAIL_CAPTURE", 535),
+    ] {
+        let logs = fs::read_to_string(std::env::var_os(key).unwrap()).unwrap();
+        let records = logs
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        let record = |n| records.iter().find(|r| r["sequence"] == n).unwrap();
+        let current: WorldPosition = serde_json::from_value(record(seq)["from"].clone()).unwrap();
+        let dest: WorldPosition =
+            serde_json::from_value(record(seq)["destination"].clone()).unwrap();
+        let req = wow_navigation::GroundStaticJoinRequest {
+            context: wow_navigation::GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current,
+            destination: dest.point,
+            maximum_step: 0.7,
+            acceptable_range: 18.,
+            use_3d_arrival: true,
+        };
+        let raw = controller
+            .plan_ordinary_route_candidate(
+                current,
+                dest.point,
+                wow_navigation::OrdinaryRouteCandidate::Direct,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(
+            raw.rejection_identity()["identity"],
+            record(seq + 1)["raw"]["identity"]
+        );
+        let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
+        let checked = controller.checked_ground_horizon_observed(
+            &raw,
+            req,
+            &|| false,
+            |_, _| true,
+            &mut diagnostic,
+        );
+        eprintln!(
+            "CAVE FIRST {key} origin={:?} first_raw={:?} checked={:?} diagnostic={}",
+            current,
+            raw.points().get(..3),
+            checked.as_ref().map(|h| h.endpoint),
+            serde_json::to_string(&diagnostic).unwrap()
+        );
+        controller.install_route(raw.clone(), current.point);
+        let next = controller.next_step_with_3d_arrival(
+            current,
+            dest.point,
+            18.,
+            wow_navigation::LocomotionMode::Ground,
+            true,
+        );
+        eprintln!(
+            "CAVE FIRST ACTUAL DIRECT {key} {next:?} {:?}",
+            controller.geometry_snapshot()
+        );
+        if seq == 535 {
+            let (mut engine, _) = combat_engine();
+            engine.movement_controller = Some(controller.clone());
+            engine = engine.with_travel_data_source(&root.join("dbc"));
+            let state = &mut engine.state.authoritative;
+            state.position.player = Some(current);
+            state.position.provenance = MovementProvenance::BotPrediction;
+            state.position.client_time = 100;
+            state.position.run_speed_yards_per_second = Some(7.);
+            state.transport.attached = Some(false);
+            state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+            state.entities.0.retain(|id, _| *id == EntityId(1));
+            state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(current);
+            let work = engine.set_work(QuestWorkKey::CollectItem {
+                quest: 218,
+                item: 2004,
+            });
+            engine.queue_world_movement(
+                dest,
+                18.,
+                None,
+                PlanOrigin::SystemPolicy,
+                work,
+                MovementPurpose::SearchArea,
+            );
+            let m = engine.pending_movement.as_ref().unwrap();
+            let context = engine
+                .ordinary_ground_prefix_context(m, wow_navigation::LocomotionMode::Ground)
+                .unwrap();
+            let risk = engine.ground_route_risk(m, wow_navigation::LocomotionMode::Ground);
+            let req = wow_navigation::GroundStaticJoinRequest { context, ..req };
+            let mut trail = ground_history::Trail::default();
+            for r in &records {
+                if r["sequence"].as_u64().unwrap_or(0) >= 535 {
+                    break;
+                }
+                if r["record_type"] == "movement_step_selected" {
+                    trail.observe(serde_json::from_value(r["from"].clone()).unwrap());
+                    trail.observe(serde_json::from_value(r["to"].clone()).unwrap());
+                }
+            }
+            trail.observe(current.point);
+            // Exact already-observed local candidate, with original raw tail
+            // treated only as advisory. No production coordinate seed.
+            let began = Instant::now();
+            let stop = || began.elapsed() >= Duration::from_millis(900);
+            let target_id = record(561)["raw"]["identity"].clone();
+            let local = controller.local_ground_alternate(req, &stop, |p| {
+                p.rejection_identity()["identity"] == target_id
+            });
+            if let Some(local) = local {
+                let mut first = controller
+                    .checked_ground_horizon(&local, req, &stop, |a, b| risk.allows_step(a, b))
+                    .unwrap();
+                let checked_id = first.segment.rejection_identity()["identity"].clone();
+                assert_eq!(checked_id, record(561)["evidence"]["identity"]);
+                let ready =
+                    controller.prepare_ground_continuation(&mut first, req, &stop, |a, b| {
+                        risk.allows_step(a, b)
+                    });
+                let scope = ground_candidate::CandidateScope {
+                    request: req,
+                    movement: m.runtime.id.0,
+                    work: m.work.id.0,
+                    installed_revision: None,
+                };
+                let ev = ground_candidate::CandidateEvidence::observe(
+                    scope,
+                    ground_candidate::CandidateSource::LocalAlternate,
+                    Some(&first),
+                    false,
+                    &trail,
+                    &risk,
+                );
+                eprintln!(
+                    "CAVE ACTUAL ALTERNATE {} ready={ready} elapsed={:?}",
+                    ev.summary(),
+                    began.elapsed()
+                );
+                if ev.admits_ordinary_incumbent() && first.prepared.is_none() && !stop() {
+                    let projected = trail
+                        .projected_exact_suffix(
+                            first.segment.points(),
+                            current.point,
+                            first.endpoint.point,
+                        )
+                        .unwrap();
+                    let req2 = wow_navigation::GroundStaticJoinRequest {
+                        current: first.endpoint,
+                        ..req
+                    };
+                    let retained = first.continuation_hint.clone();
+                    for candidate in [true, false] {
+                        if stop() {
+                            break;
+                        }
+                        let next_raw = if candidate {
+                            retained.clone()
+                        } else {
+                            controller
+                                .plan_ordinary_route_candidate(
+                                    first.endpoint,
+                                    dest.point,
+                                    wow_navigation::OrdinaryRouteCandidate::Direct,
+                                    &stop,
+                                )
+                                .ok()
+                        };
+                        let Some(next_raw) = next_raw else {
+                            continue;
+                        };
+                        let mut detail = wow_navigation::GroundHorizonDiagnostic::default();
+                        let second = controller.checked_ground_horizon_observed(
+                            &next_raw,
+                            req2,
+                            &stop,
+                            |a, b| risk.allows_step(a, b),
+                            &mut detail,
+                        );
+                        eprintln!(
+                            "CAVE ONWARD retained={candidate} result={} diagnostic={}",
+                            second.is_some(),
+                            serde_json::to_string(&detail).unwrap()
+                        );
+                        let Some(second) = second else {
+                            continue;
+                        };
+                        let ev2 = ground_candidate::CandidateEvidence::observe(
+                            ground_candidate::CandidateScope {
+                                request: req2,
+                                ..scope
+                            },
+                            ground_candidate::CandidateSource::Ordinary,
+                            Some(&second),
+                            false,
+                            &projected,
+                            &risk,
+                        );
+                        eprintln!(
+                            "CAVE INDEPENDENT ONWARD {} elapsed={:?}",
+                            ev2.summary(),
+                            began.elapsed()
+                        );
+                        if ev2.admits_ordinary_incumbent() {
+                            first.prepared = Some(Box::new(second));
+                            break;
+                        }
+                    }
+                }
+                let combined = ground_candidate::CandidateEvidence::observe(
+                    scope,
+                    ground_candidate::CandidateSource::LocalAlternate,
+                    Some(&first),
+                    false,
+                    &trail,
+                    &risk,
+                );
+                eprintln!(
+                    "CAVE ACTUAL PAIR useful={} within_budget={} total={:?} {}",
+                    combined.admits_directed_rejoin(),
+                    !stop(),
+                    began.elapsed(),
+                    combined.summary()
+                );
+            } else {
+                eprintln!(
+                    "CAVE exact observed local alternative unavailable within captured budget {:?}",
+                    began.elapsed()
+                );
+            }
+        }
+    }
+}

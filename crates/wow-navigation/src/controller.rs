@@ -17188,6 +17188,15 @@ mod tests {
         let mut untracked = local.segment.clone();
         untracked.pending_suffix = None;
         assert!(!untracked.same_admission_candidate(&local.segment));
+        // Same execution points and surfaces do not identify a receipt graph.
+        let mut separately_generated = horizon.segment.clone();
+        separately_generated.corridor = Some(Arc::from(graph.as_ref().to_vec()));
+        assert_eq!(separately_generated, horizon.segment);
+        assert!(!separately_generated.same_admission_candidate(&horizon.segment));
+        let mut independent_pending = local.segment.clone();
+        independent_pending.pending_suffix = PendingSuffix::shared(&graph, &graph);
+        assert_eq!(independent_pending, local.segment);
+        assert!(!independent_pending.same_admission_candidate(&local.segment));
         let mut retained = local.continuation_hint.take().unwrap();
         retained.corridor = None;
         retained.pending_suffix = local.segment.pending_suffix.clone();
