@@ -8773,18 +8773,33 @@ impl MovementController {
         let mut corridor = Some(Vec::<crate::detour::DirectedCorridor>::new());
         let mut independent = Some(Vec::<crate::detour::DirectedCorridor>::new());
         let mut leg_start = as_xyz(current.point);
-        for target in waypoints
+        for (index, target) in waypoints
             .iter()
             .copied()
             .chain(std::iter::once(destination))
+            .enumerate()
         {
-            let (leg, observed) = nav.route_cancellable_with_corridor(
-                current.map,
-                leg_start,
-                as_xyz(target),
-                false,
-                cancelled,
-            )?;
+            let (leg, observed) = nav
+                .route_cancellable_with_corridor(
+                    current.map,
+                    leg_start,
+                    as_xyz(target),
+                    false,
+                    cancelled,
+                )
+                .map_err(|err| {
+                    use crate::detour::{NavigationEndpoint, NavigationError as Cause};
+                    let mut error = NavigationError::from(err);
+                    if let NavigationError::Detour(Cause::NoNearbyPolygon { endpoint, .. }) =
+                        &mut error
+                        && ((*endpoint == NavigationEndpoint::Destination
+                            && index < waypoints.len())
+                            || (*endpoint == NavigationEndpoint::Start && index > 0))
+                    {
+                        *endpoint = NavigationEndpoint::IntermediateWaypoint;
+                    }
+                    error
+                })?;
             if let Some(legs) = independent.as_mut() {
                 if let Some(next) = observed.as_ref() {
                     legs.push(next.clone());

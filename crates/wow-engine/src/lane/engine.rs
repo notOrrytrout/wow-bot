@@ -1010,6 +1010,47 @@ struct RouteCandidateRejection {
     error: RoutePlanError,
 }
 
+impl RouteCandidateRejection {
+    fn projection_endpoint(&self) -> Option<&'static str> {
+        use wow_navigation::detour::{NavigationEndpoint, NavigationError as Cause};
+        let RoutePlanError::Navigation(wow_navigation::NavigationError::Detour(
+            Cause::NoNearbyPolygon { endpoint, .. },
+        )) = &self.error
+        else {
+            return None;
+        };
+        Some(match endpoint {
+            NavigationEndpoint::Start => "start",
+            NavigationEndpoint::Destination => "destination",
+            NavigationEndpoint::IntermediateWaypoint => "intermediate_waypoint",
+            NavigationEndpoint::Position => "position",
+        })
+    }
+
+    fn priority(&self) -> i8 {
+        use wow_navigation::{
+            NavigationError as Error,
+            detour::{NavigationEndpoint, NavigationError as Cause},
+        };
+        match &self.error {
+            RoutePlanError::Navigation(Error::ObservedGroundEffect) => 3,
+            RoutePlanError::Navigation(Error::LocalGeometryBlocked)
+                if self.reason == "route_prefix_static_blocked" =>
+            {
+                2
+            }
+            RoutePlanError::Integrity(_) => 1,
+            // An optional waypoint outside the mesh says nothing about the
+            // start, goal, or the reason a generated route failed validation.
+            RoutePlanError::Navigation(Error::Detour(Cause::NoNearbyPolygon {
+                endpoint: NavigationEndpoint::IntermediateWaypoint,
+                ..
+            })) => -1,
+            _ => 0,
+        }
+    }
+}
+
 impl From<wow_navigation::NavigationError> for RouteCandidateRejection {
     fn from(error: wow_navigation::NavigationError) -> Self {
         Self {
@@ -30115,21 +30156,13 @@ fn compare_route_candidate_batch<C: Copy>(
                     return Err(rejected);
                 }
                 report(
-                    serde_json::json!({"phase":"candidate","candidate":candidate,"measurements":measured,"eligible":false,"reason":rejected.reason,"validation_scope":"not_cleared"}),
+                    serde_json::json!({"phase":"candidate","candidate":candidate,"measurements":measured,"eligible":false,"reason":rejected.reason,"projection_endpoint":rejected.projection_endpoint(),"validation_scope":"not_cleared"}),
                 );
-                let priority = |rejection: &RouteCandidateRejection| match &rejection.error {
-                    RoutePlanError::Navigation(
-                        wow_navigation::NavigationError::ObservedGroundEffect,
-                    ) => 3,
-                    RoutePlanError::Navigation(
-                        wow_navigation::NavigationError::LocalGeometryBlocked,
-                    ) if rejection.reason == "route_prefix_static_blocked" => 2,
-                    RoutePlanError::Integrity(_) => 1,
-                    _ => 0,
-                };
                 if last_rejection
                     .as_ref()
-                    .is_none_or(|prior| priority(&rejected) >= priority(prior))
+                    .is_none_or(|prior: &RouteCandidateRejection| {
+                        rejected.priority() >= prior.priority()
+                    })
                 {
                     last_rejection = Some(rejected);
                 }
@@ -31799,6 +31832,32 @@ mod tests {
                 .verified_bilateral_sites()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unavailable_intermediate_waypoint_preserves_direct_route_failure() {
+        use wow_navigation::{
+            NavigationError as Error,
+            detour::{NavigationEndpoint, NavigationError as Cause},
+        };
+        let via = RouteCandidateRejection::from(Error::Detour(Cause::NoNearbyPolygon {
+            endpoint: NavigationEndpoint::IntermediateWaypoint,
+            detail: None,
+        }));
+        assert_eq!(via.projection_endpoint(), Some("intermediate_waypoint"));
+        for direct in [
+            RouteCandidateRejection::from(Error::FloorDiscontinuity),
+            RouteCandidateRejection {
+                reason: "objective_route_cycle",
+                error: RoutePlanError::Cycle,
+            },
+            RouteCandidateRejection::from(Error::Detour(Cause::NoNearbyPolygon {
+                endpoint: NavigationEndpoint::Start,
+                detail: None,
+            })),
+        ] {
+            assert!(direct.priority() > via.priority());
+        }
     }
 
     #[test]
