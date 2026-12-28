@@ -311,6 +311,13 @@ pub struct GroundStaticJoinRequest {
     pub use_3d_arrival: bool,
 }
 
+/// Preference among steps that passed the caller's risk and history checks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecoveryDeparture {
+    Retreat,
+    Preferred,
+}
+
 /// The exact first route step had positive support and strict separating
 /// static geometry, not Clear. This allows only fresh short-recovery
 /// planning, never ordinary horizon admission.
@@ -3050,6 +3057,22 @@ impl MovementController {
         cancelled: &(dyn Fn() -> bool + Sync),
         allowed: impl Fn(&PlannedRoute, Vec3) -> bool,
     ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
+        self.plan_ranked_separation_recovery(witness, context, current, goal, cancelled, |p, n| {
+            allowed(p, n).then_some(RecoveryDeparture::Preferred)
+        })
+    }
+
+    /// None rejects the step. A permitted retreat remains available if the
+    /// search cannot prove a preferred step of equal or better clearance.
+    pub fn plan_ranked_separation_recovery(
+        &self,
+        witness: GroundSeparationWitness,
+        context: GroundPreviewContext,
+        current: WorldPosition,
+        goal: Vec3,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        classify: impl Fn(&PlannedRoute, Vec3) -> Option<RecoveryDeparture>,
+    ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
         if cancelled() || !witness.matches(context, current, goal) {
             return Ok(None);
         }
@@ -3069,7 +3092,7 @@ impl MovementController {
             return Ok(None);
         }
         let heading = (goal.y - current.point.y).atan2(goal.x - current.point.x);
-        self.plan_short_obstruction_recovery(current, heading, cancelled, allowed)
+        self.ranked_short_recovery(current, heading, cancelled, classify)
     }
 
     pub fn plan_short_obstruction_recovery(
@@ -3079,20 +3102,33 @@ impl MovementController {
         cancelled: &(dyn Fn() -> bool + Sync),
         allowed: impl Fn(&PlannedRoute, Vec3) -> bool,
     ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
+        self.ranked_short_recovery(current, heading, cancelled, |p, n| {
+            allowed(p, n).then_some(RecoveryDeparture::Preferred)
+        })
+    }
+
+    fn ranked_short_recovery(
+        &self,
+        current: WorldPosition,
+        heading: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        classify: impl Fn(&PlannedRoute, Vec3) -> Option<RecoveryDeparture>,
+    ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
         if !current.point.is_finite() || !heading.is_finite() {
             return Err(NavigationError::InvalidCoordinate);
         }
         let started = Instant::now();
         let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(350);
         let probe = self.isolated_probe(0.7);
-        let mut separating = None;
+        let mut best = None;
+        let mut best_rank = None;
         for distance in [0.7, 1.0] {
             for index in [0, 1, 7, 2, 6, 3, 5, 4] {
                 if cancelled() {
                     return Err(NavigationError::RoutePlanningCancelled);
                 }
                 if stopped() {
-                    return Ok(separating);
+                    return Ok(best);
                 }
                 let angle = heading + index as f32 * std::f32::consts::FRAC_PI_4;
                 let Some((goal, plan, step)) =
@@ -3100,29 +3136,36 @@ impl MovementController {
                 else {
                     continue;
                 };
-                if !allowed(&plan, step.next) {
+                let Some(departure) = classify(&plan, step.next) else {
                     continue;
-                }
+                };
                 if cancelled() {
                     return Err(NavigationError::RoutePlanningCancelled);
                 }
                 if stopped() {
-                    return Ok(separating);
+                    return Ok(best);
                 }
                 let evidence = lock_recover(&probe.geometry);
-                match evidence.as_ref().and_then(|e| e.static_clearance) {
-                    Some(StaticClearance::Clear) => return Ok(Some((goal, plan))),
-                    Some(StaticClearance::Separating) if separating.is_none() => {
-                        separating = Some((goal, plan))
-                    }
-                    _ => {}
+                let clear = match evidence.as_ref().and_then(|e| e.static_clearance) {
+                    Some(StaticClearance::Clear) => true,
+                    Some(StaticClearance::Separating) => false,
+                    _ => continue,
+                };
+                if clear && departure == RecoveryDeparture::Preferred {
+                    return Ok(Some((goal, plan)));
+                }
+                // Keep clearance primary and preserve probe order on ties.
+                let rank = (clear, departure);
+                if best_rank.is_none_or(|old| rank > old) {
+                    best_rank = Some(rank);
+                    best = Some((goal, plan));
                 }
             }
         }
         if cancelled() {
             return Err(NavigationError::RoutePlanningCancelled);
         }
-        Ok(separating)
+        Ok(best)
     }
 
     /// The same bounded local route and first exact ground step used by

@@ -4033,6 +4033,35 @@ fn directed_serial11_separation_alternatives_diagnostic() {
         legacy.1.rejection_identity()["identity"],
         record(773)["raw"]["identity"]
     );
+    let select = |only_retreat: bool| {
+        let (_, plan) = controller
+            .plan_ranked_separation_recovery(
+                witness,
+                context,
+                origin,
+                goal.point,
+                &|| false,
+                |p, next| {
+                    let departure = trail.recovery_departure(origin.point, next);
+                    (allowed(p, next)
+                        && (!only_retreat
+                            || departure == wow_navigation::RecoveryDeparture::Retreat))
+                        .then_some(departure)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        plan
+    };
+    let preferred = select(false);
+    assert_ne!(
+        preferred.rejection_identity(),
+        legacy.1.rejection_identity()
+    );
+    assert_eq!(
+        select(true).rejection_identity(),
+        legacy.1.rejection_identity()
+    );
     let choices = std::cell::RefCell::new(Vec::new());
     let began = Instant::now();
     let _ = controller
@@ -4050,6 +4079,7 @@ fn directed_serial11_separation_alternatives_diagnostic() {
         choices.len()
     );
     let mut positive = 0;
+    let mut matched_preferred = false;
     for (plan, next) in choices {
         let short_goal: Vec3 =
             serde_json::from_value(plan.rejection_identity()["goal"].clone()).unwrap();
@@ -4070,6 +4100,10 @@ fn directed_serial11_separation_alternatives_diagnostic() {
             "SERIAL11 candidate {} next={next:?} strict={strict} reverse={reverse}",
             plan.rejection_identity()["identity"]
         );
+        if plan.rejection_identity() == preferred.rejection_identity() {
+            assert!(strict && !reverse);
+            matched_preferred = true;
+        }
         if !strict || reverse {
             continue;
         }
@@ -4146,6 +4180,7 @@ fn directed_serial11_separation_alternatives_diagnostic() {
     eprintln!(
         "SERIAL11 independent nonreverse strict pairs within measured existing headroom={positive}"
     );
+    assert!(matched_preferred);
 }
 
 #[test]

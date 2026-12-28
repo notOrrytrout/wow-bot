@@ -17164,13 +17164,16 @@ impl LaneEngine {
                         let Some(context) = separation_context else {
                             return Err(wow_navigation::NavigationError::RetryExhausted.into());
                         };
-                        worker_controller.plan_separation_recovery(
+                        worker_controller.plan_ranked_separation_recovery(
                             witness,
                             context,
                             route_start,
                             center,
                             &cancelled,
-                            allowed,
+                            |plan, next| {
+                                allowed(plan, next)
+                                    .then(|| trail.recovery_departure(route_start.point, next))
+                            },
                         )?
                     } else {
                         worker_controller.plan_short_obstruction_recovery(

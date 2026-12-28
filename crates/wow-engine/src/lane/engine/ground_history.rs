@@ -531,6 +531,18 @@ impl Trail {
         true
     }
 
+    pub(super) fn recovery_departure(
+        &self,
+        origin: Vec3,
+        next: Vec3,
+    ) -> wow_navigation::RecoveryDeparture {
+        if self.reverses_recent_departure(&[origin, next]) {
+            wow_navigation::RecoveryDeparture::Retreat
+        } else {
+            wow_navigation::RecoveryDeparture::Preferred
+        }
+    }
+
     pub(super) fn allows_separation_step(&self, origin: Vec3, next: Vec3) -> bool {
         (next.x - origin.x).hypot(next.y - origin.y) >= 0.15
             && !self
