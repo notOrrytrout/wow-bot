@@ -30,6 +30,21 @@ fn identity(meta: &Metadata) -> FileIdentity {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Raw,
+    Movement,
+    Summary,
+}
+
+pub(crate) fn movement_scope(row: &Value) -> (Option<&str>, Option<u64>, Option<u64>) {
+    (
+        row["run_id"].as_str(),
+        row["lane"].as_u64(),
+        row["_summary_worker_epoch"].as_u64(),
+    )
+}
+
 #[derive(Default)]
 struct Cursor {
     identity: Option<FileIdentity>,
@@ -117,7 +132,16 @@ impl History {
     }
 
     pub fn read(&mut self, logs: &Path, lane: u64, run: Option<&str>) -> Result<Vec<Value>> {
-        self.read_window(logs, lane, run, false)
+        self.read_window(logs, lane, run, Window::Raw)
+    }
+
+    pub fn read_movement(
+        &mut self,
+        logs: &Path,
+        lane: u64,
+        run: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        self.read_window(logs, lane, run, Window::Movement)
     }
 
     pub fn read_summary(
@@ -126,7 +150,7 @@ impl History {
         lane: u64,
         run: Option<&str>,
     ) -> Result<Vec<Value>> {
-        self.read_window(logs, lane, run, true)
+        self.read_window(logs, lane, run, Window::Summary)
     }
 
     fn read_window(
@@ -134,8 +158,9 @@ impl History {
         logs: &Path,
         lane: u64,
         run: Option<&str>,
-        summary: bool,
+        mode: Window,
     ) -> Result<Vec<Value>> {
+        let summary = mode == Window::Summary;
         if let Some((previous_lane, previous_run)) = &self.selection
             && (*previous_lane != lane
                 || (previous_run.is_some() && previous_run.as_deref() != run))
@@ -171,7 +196,10 @@ impl History {
                 || cursor.offset > size
                 || !cursor.anchor_matches(&mut file)?
             {
-                *cursor = Cursor::default();
+                *cursor = Cursor {
+                    summary_worker_epoch: cursor.summary_worker_epoch + 1,
+                    ..Cursor::default()
+                };
                 self.resets += 1;
             }
             cursor.identity = Some(id);
@@ -183,6 +211,10 @@ impl History {
                 WINDOW
             };
             if size - cursor.offset > window {
+                cursor.sequence = None;
+                cursor.summary_worker_epoch += 1;
+                cursor.summary_started_run = None;
+                cursor.summary_worker_instance = None;
                 cursor.offset = size - window;
                 reader.seek(SeekFrom::Start(cursor.offset - 1))?;
                 let mut previous = [0];
@@ -241,6 +273,16 @@ impl History {
                     self.malformed += 1;
                     continue;
                 }
+                // Each producer starts its own sequence in the append-only file.
+                // Attribute steps before filtering or timestamp sorting.
+                if v["record_type"] == "run_started" {
+                    cursor.sequence = None;
+                    cursor.summary_worker_epoch += 1;
+                    cursor.summary_started_run = Some(record_run.to_owned());
+                    cursor.summary_worker_instance = v["process_id"]
+                        .as_u64()
+                        .zip(v["worker_generation"].as_u64());
+                }
                 if run.is_some_and(|r| r != record_run) {
                     continue;
                 }
@@ -255,22 +297,24 @@ impl History {
                     }
                     _ => cursor.sequence = Some((record_run.to_owned(), seq)),
                 }
-                if summary {
-                    if matches!(
+                if summary
+                    && matches!(
                         v["record_type"].as_str(),
                         Some("authoritative_state_changed" | "movement_prediction_reduced")
-                    ) {
-                        continue;
-                    }
-                    // Annotate in file order, before wall-clock sorting. Clipped
-                    // data before a retained start is explicitly unscoped.
-                    if v["record_type"] == "run_started" {
-                        cursor.summary_worker_epoch += 1;
-                        cursor.summary_started_run = Some(record_run.to_owned());
-                        cursor.summary_worker_instance = v["process_id"]
-                            .as_u64()
-                            .zip(v["worker_generation"].as_u64());
-                    }
+                    )
+                {
+                    continue;
+                }
+                // Keep file-local epochs internal to aggregate views. A clipped
+                // prefix cannot inherit the identity of a subsequent start.
+                if mode == Window::Movement
+                    && matches!(
+                        v["record_type"].as_str(),
+                        Some("movement_step_selected" | "movement_step_rejected")
+                    )
+                {
+                    v["_summary_worker_epoch"] = json!(cursor.summary_worker_epoch);
+                } else if summary {
                     let epoch = (cursor.summary_started_run.as_deref() == Some(record_run))
                         .then_some(cursor.summary_worker_epoch);
                     v["_summary_worker_epoch"] = json!(epoch);
@@ -344,7 +388,7 @@ pub fn summary(rows: &[Value]) -> Value {
         }
         let movement = v["movement_id"].as_u64().map(|movement_id| {
             movements
-                .entry((v["run_id"].as_str(), v["lane"].as_u64(), movement_id))
+                .entry((movement_scope(v), movement_id))
                 .or_default()
         });
         if kind == "movement_step_rejected" {
@@ -384,7 +428,11 @@ pub fn summary(rows: &[Value]) -> Value {
     }) {
         findings.push("LOW_NET_DISPLACEMENT")
     }
-    json!({"counts":counts,"selected_distance_yards":distance,"selected_net_yards":net,"findings":findings,"last_failure":rows.iter().rev().find(|v|failure(v))})
+    let mut last_failure = rows.iter().rev().find(|v| failure(v)).cloned();
+    if let Some(Value::Object(fields)) = &mut last_failure {
+        fields.remove("_summary_worker_epoch");
+    }
+    json!({"counts":counts,"selected_distance_yards":distance,"selected_net_yards":net,"findings":findings,"last_failure":last_failure})
 }
 
 /// Historical evidence, never an inferred list of alternative work.
@@ -500,6 +548,7 @@ pub fn matches_operational_evidence(row: &Value, group: &str, op: &str, id: Opti
                                     | "movement_route_requested"
                                     | "movement_route_installed"
                                     | "movement_route_rejected"
+                                    | "movement_route_discarded_stale"
                                     | "movement_step_selected"
                                     | "movement_step_rejected"
                             ),

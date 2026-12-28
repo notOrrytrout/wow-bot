@@ -1497,7 +1497,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
     loop {
         let deadline_read = capture && start.elapsed() >= Duration::from_secs(timeout);
         polls += 1;
-        let mut batch = history.read(&paths.logs, lane, selected_run.as_deref())?;
+        let mut batch = if matches!(
+            (group, op),
+            (
+                "movement",
+                "stuck" | "progress" | "quality" | "turns" | "transitions"
+            ) | ("metrics" | "performance" | "why", _)
+                | ("events", "count")
+                | (_, "explain")
+        ) {
+            history.read_movement(&paths.logs, lane, selected_run.as_deref())?
+        } else {
+            history.read(&paths.logs, lane, selected_run.as_deref())?
+        };
         if selected_run.is_none() {
             selected_run = batch
                 .last()

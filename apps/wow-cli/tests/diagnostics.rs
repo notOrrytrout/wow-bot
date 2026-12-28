@@ -2661,3 +2661,115 @@ fn talent_history_uses_bounded_attributed_progression_events() {
     assert_eq!(rows[0]["status"], "confirmed");
     assert_eq!(rows[0]["run_id"], "mine");
 }
+
+#[test]
+fn movement_reports_isolate_appended_workers_before_filtering_and_sorting() {
+    let fixture = Fixture::new();
+    let path = diagnostic_path(
+        &fixture.0.join("logs"),
+        DiagnosticStream::Navigation,
+        LaneId(1),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let read = |group, op| {
+        let report = success(
+            fixture
+                .cli()
+                .args(["--offline", "--lane", "1", group, op, "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!report.to_string().contains("_summary_worker"));
+        report
+    };
+    let start = "run_started";
+    let step = "movement_step_selected";
+    let reject = "movement_step_rejected";
+    let stale = "movement_route_discarded_stale";
+    let write = |rows: &[(u64, u64, &str, u64, i32)]| {
+        let lines = rows
+            .iter()
+            .map(|&(seq, time, kind, id, x)| {
+                let row = json!({"format_version":1,"lane":1,"run_id":"audit","unix_ms":time,
+                "sequence":seq,"record_type":kind,"movement_id":id,"reason":"fixture",
+                "from":{"x":0,"y":0,"z":0},"to":{"x":x,"y":0,"z":0}});
+                format!("{row}\n")
+            })
+            .collect::<String>();
+        fs::write(&path, lines).unwrap();
+    };
+    write(&[
+        (1, 1, start, 1, 0),
+        (2, 2, step, 1, 3),
+        (3, 3, reject, 1, 0),
+        (4, 4, reject, 1, 0),
+        (5, 5, stale, 1, 0),
+        (1, 60001, start, 1, 0),
+        (2, 60002, step, 1, -3),
+        (3, 60003, reject, 1, 0),
+        (4, 60004, reject, 1, 0),
+    ]);
+    let stuck = read("movement", "stuck");
+    assert_eq!(stuck["quality"]["sequence_regressions"], 0);
+    assert_eq!(stuck["metrics"]["selected_net_yards"], 6.0);
+    assert_eq!(stuck["metrics"]["findings"], json!([]));
+    let q = read("movement", "quality");
+    let p = read("performance", "movement");
+    assert!(q["data"]["max_abs_planned_heading_change_deg"].is_null());
+    for stats in [&q["data"]["timing"], &p["performance"]] {
+        assert_eq!(
+            stats["recorded_route_cancellations_or_rejections"]["fixture"],
+            1
+        );
+        let intervals = &stats["within_route_step_interval_ms"];
+        assert_eq!(intervals["count"], 0);
+        assert!(intervals["median_ms"].is_null() && intervals["p95_ms"].is_null());
+    }
+    assert_eq!(
+        read("movement", "interruptions")["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"] == stale)
+            .count(),
+        1
+    );
+    write(&[
+        (1, 1, start, 1, 0),
+        (2, 2, step, 1, 3),
+        (3, 9, step, 1, -3),
+        (4, 10, reject, 1, 0),
+        (5, 11, reject, 1, 0),
+        (6, 12, reject, 1, 0),
+        (7, 13, step, 2, 3),
+        (8, 14, stale, 1, 0),
+    ]);
+    let q = read("movement", "quality");
+    assert_eq!(q["data"]["max_abs_planned_heading_change_deg"], 180.0);
+    assert_eq!(
+        q["data"]["timing"]["within_route_step_interval_ms"]["median_ms"],
+        7
+    );
+    assert_eq!(
+        q["data"]["timing"]["recorded_route_cancellations_or_rejections"]["fixture"],
+        1
+    );
+    assert_eq!(
+        read("movement", "transitions")["data"][0]["previous_movement_id"],
+        1
+    );
+    assert_eq!(
+        read("movement", "stuck")["metrics"]["findings"][0],
+        "NAV_REPEATED_REJECTION"
+    );
+    write(&[
+        (1, 2, step, 1, 3),
+        (1, 4, start, 1, 0),
+        (3, 1, step, 1, -3),
+        (3, 5, reject, 1, 0),
+    ]);
+    let q = read("movement", "quality");
+    assert_eq!(q["quality"]["sequence_gaps"], 1);
+    assert_eq!(q["quality"]["sequence_regressions"], 1);
+    assert!(q["data"]["max_abs_planned_heading_change_deg"].is_null());
+}

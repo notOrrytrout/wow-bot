@@ -111,7 +111,7 @@ pub(crate) fn read(rows: &[Value], topic: &str) -> Value {
                 if let (Some(id), Some(time)) =
                     (row["movement_id"].as_u64(), row["unix_ms"].as_u64())
                 {
-                    let key = (row["run_id"].as_str(), row["lane"].as_u64(), id);
+                    let key = (crate::events::movement_scope(row), id);
                     if let Some(previous) = last_steps.insert(key, time)
                         && let Some(interval) = time.checked_sub(previous)
                     {

@@ -18,7 +18,7 @@ pub(crate) fn report(rows: &[Value], op: &str) -> Value {
         return Value::Null;
     }
     let mut stops = 0;
-    let mut previous: Option<&Value> = None;
+    let mut previous = std::collections::BTreeMap::new();
     let mut details = Vec::new();
     let (mut selected, mut installs, mut arrivals, mut stalls, mut changes) = (0, 0, 0, 0, 0);
     let mut peak_z: Option<f64> = None;
@@ -72,13 +72,10 @@ pub(crate) fn report(rows: &[Value], op: &str) -> Value {
                 if let Some(z) = dz {
                     peak_z = Some(peak_z.unwrap_or_default().max(z.abs()));
                 }
-                if let Some(prev) = previous.replace(row).filter(|p| {
-                    p["run_id"].is_string()
-                        && p["run_id"] == row["run_id"]
-                        && p["lane"] == row["lane"]
-                        && id.is_u64()
-                        && p["movement_id"].is_u64()
-                }) {
+                if row["run_id"].is_string()
+                    && id.is_u64()
+                    && let Some(prev) = previous.insert(crate::events::movement_scope(row), row)
+                {
                     let gap = row["unix_ms"]
                         .as_u64()
                         .zip(prev["unix_ms"].as_u64())
