@@ -829,6 +829,53 @@ pub struct PlannedRoute {
     connector_prefix_len: usize,
     // Advisory original generation (not the checked segment or cursor).
     corridor: Option<Arc<[crate::detour::DirectedCorridor]>>,
+    // Only edges shared with the original blocked graph can restore it.
+    // Never expose this through directed_corridor() or candidate scoring.
+    pending_suffix: Option<Arc<PendingSuffix>>,
+}
+
+#[derive(Debug)]
+struct PendingSuffix {
+    graph: Arc<[crate::detour::DirectedCorridor]>,
+    first: usize,
+}
+
+impl PendingSuffix {
+    fn shared(
+        graph: &Arc<[crate::detour::DirectedCorridor]>,
+        rest: &[crate::detour::DirectedCorridor],
+    ) -> Option<Arc<Self>> {
+        let ([original], [continuation]) = (graph.as_ref(), rest) else {
+            return None;
+        };
+        if original.map != continuation.map
+            || original.requested_goal != continuation.requested_goal
+            || original.goal != continuation.goal
+            || !original.assets_current()
+            || !continuation.assets_current()
+        {
+            return None;
+        }
+        // Different origins can change the samples and costs. Compare the
+        // actual directed surfaces and finite boundaries back from the goal.
+        let count = original
+            .edges
+            .iter()
+            .rev()
+            .zip(continuation.edges.iter().rev())
+            .take_while(|(a, b)| a.from == b.from && a.to == b.to && a.boundary == b.boundary)
+            .count();
+        let first = original.edges.len() - count;
+        original.edges[first..]
+            .iter()
+            .any(|e| e.boundary.is_some())
+            .then(|| {
+                Arc::new(Self {
+                    graph: graph.clone(),
+                    first,
+                })
+            })
+    }
 }
 
 impl PartialEq for PlannedRoute {
@@ -1158,6 +1205,8 @@ pub struct DirectedCorridorTrack {
     request: GroundStaticJoinRequest,
     occurrence: usize,
     seeded: bool,
+    awaiting_suffix: bool,
+    suffix: Option<Arc<PendingSuffix>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1181,7 +1230,13 @@ impl DirectedCorridorTrack {
         &self.corridor[0]
     }
     pub fn from_horizon(horizon: &CheckedGroundHorizon) -> Option<Self> {
-        let corridor = horizon.segment.corridor.clone()?;
+        let segment = &horizon.segment;
+        let awaiting_suffix = segment.corridor.is_none();
+        let corridor = segment
+            .corridor
+            .as_ref()
+            .or_else(|| segment.pending_suffix.as_ref().map(|s| &s.graph))?
+            .clone();
         // Multi-leg exact joins are captured, but not an accepted contact
         // cursor until their intermediate receipts are independently modeled.
         let [leg] = corridor.as_ref() else {
@@ -1197,9 +1252,21 @@ impl DirectedCorridorTrack {
             request,
             occurrence: 0,
             seeded: false,
+            awaiting_suffix,
+            suffix: segment.pending_suffix.clone(),
         })
     }
     pub fn rebind(&mut self, next: &Self) -> bool {
+        // A newly negotiated connector must earn its own receipt even
+        // when both attempts kept the same original graph.
+        if next.suffix.as_ref().is_some_and(|next| {
+            self.suffix
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, next))
+        }) || (self.awaiting_suffix && next.suffix.is_none())
+        {
+            return false;
+        }
         if Arc::ptr_eq(&self.corridor, &next.corridor)
             && same_ground_candidate_request(self.request, next.request)
             && next.assets.current()
@@ -1217,11 +1284,40 @@ impl DirectedCorridorTrack {
             && self.request.destination == goal
             && self.request.acceptable_range == range
     }
+    /// Restore only the identical retained graph after an actual portal receipt.
+    /// The worker still has to prepare and validate the physical continuation.
+    pub fn restore_received_suffix(
+        &self,
+        hint: &mut PlannedRoute,
+        request: GroundStaticJoinRequest,
+    ) -> bool {
+        if self.observed_occurrence().is_none_or(|index| index == 0)
+            || !same_ground_candidate_request(self.request, request)
+            || hint.map != request.current.map
+            || hint.destination != request.destination
+            || hint.points.first() != Some(&request.current.point)
+            || hint.corridor.is_some()
+            || !hint.pending_suffix.as_ref().is_some_and(|suffix| {
+                self.suffix
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, suffix))
+                    && self.occurrence > suffix.first
+            })
+            || !self.current_assets()
+        {
+            return false;
+        }
+        hint.corridor = hint.pending_suffix.take().map(|s| s.graph.clone());
+        true
+    }
     pub fn observed_occurrence(&self) -> Option<usize> {
-        self.seeded.then_some(self.occurrence)
+        (self.seeded && !self.awaiting_suffix).then_some(self.occurrence)
     }
     pub fn summary(&self) -> serde_json::Value {
-        serde_json::json!({"seeded_at_actual_origin":self.seeded,"occurrence":self.occurrence,
+        if self.awaiting_suffix {
+            return serde_json::json!({"occurrence":null, "awaiting_suffix":true,"arrival_authority":false});
+        }
+        serde_json::json!({"seeded_at_actual_origin":self.seeded,"occurrence":self.observed_occurrence(),
             "corridor":self.leg().occurrence_summary(self.occurrence),"arrival_authority":false})
     }
     fn current_assets(&self) -> bool {
@@ -1282,34 +1378,59 @@ impl DirectedCorridorTrack {
         let a = *supports.first()?;
         let b = *supports.last()?;
         let navigation = controller.navigation.as_ref()?;
-        if !self.current_surface().matches_checked(a) {
-            return None;
-        }
-        if !self.seeded {
-            // A freshly generated graph starts only at its actual request
-            // origin, never at a projected future seam or nearest polygon.
-            if self.occurrence != 0
-                || from.point != self.leg().requested_origin
-                || !self.current_assets()
-                || !owned_start.same_ground_identity(a)
-                || !navigation.exact_ground_support_current(
-                    from.map,
-                    &[[from.point.x, from.point.y, from.point.z]],
-                    &[a],
-                    &|| false,
-                )
-            {
-                return None;
-            }
-            self.seeded = true;
-        }
-        if self.current_surface().matches_checked(b) {
-            return supports
-                .iter()
-                .all(|p| self.current_surface().matches_checked(*p))
-                .then_some(DirectedCorridorStep::Within);
-        }
-        let edge = self.leg().edges.get(self.occurrence)?;
+        // Local travel can reach any part of this exact generated suffix.
+        // Match a unique directed transition, never a nearby polygon. Do
+        // not move the receipt cursor until the actual crossing is accepted.
+        let occurrence =
+            if self.awaiting_suffix {
+                if !self.current_assets() {
+                    return None;
+                }
+                let mut matches =
+                    self.leg().edges.iter().enumerate().filter(|(_, edge)| {
+                        edge.from.matches_checked(a) && edge.to.matches_checked(b)
+                    });
+                let Some((index, _)) = matches.next() else {
+                    return Some(DirectedCorridorStep::Within);
+                };
+                if index < self.suffix.as_ref()?.first {
+                    return Some(DirectedCorridorStep::Within);
+                }
+                if matches.next().is_some() || !owned_start.same_ground_identity(a) {
+                    return None;
+                }
+                index
+            } else {
+                if !self.current_surface().matches_checked(a) {
+                    return None;
+                }
+                if !self.seeded {
+                    // A freshly generated graph starts only at its actual request
+                    // origin, never at a projected future seam or nearest polygon.
+                    if self.occurrence != 0
+                        || from.point != self.leg().requested_origin
+                        || !self.current_assets()
+                        || !owned_start.same_ground_identity(a)
+                        || !navigation.exact_ground_support_current(
+                            from.map,
+                            &[[from.point.x, from.point.y, from.point.z]],
+                            &[a],
+                            &|| false,
+                        )
+                    {
+                        return None;
+                    }
+                    self.seeded = true;
+                }
+                if self.current_surface().matches_checked(b) {
+                    return supports
+                        .iter()
+                        .all(|p| self.current_surface().matches_checked(*p))
+                        .then_some(DirectedCorridorStep::Within);
+                }
+                self.occurrence
+            };
+        let edge = self.leg().edges.get(occurrence)?;
         let boundary = edge.boundary?;
 
         // Projected installed metadata can name the adjacent overlapping
@@ -1348,7 +1469,7 @@ impl DirectedCorridorTrack {
             return None;
         }
         Some(DirectedCorridorStep::Crossing(DirectedCorridorCrossing {
-            occurrence: self.occurrence,
+            occurrence,
             route_revision: revision,
             cursor_index,
             from,
@@ -1365,8 +1486,11 @@ impl DirectedCorridorTrack {
         crossing: DirectedCorridorCrossing,
         actual: WorldPosition,
     ) -> bool {
-        if !self.seeded
-            || crossing.occurrence != self.occurrence
+        if self
+            .suffix
+            .as_ref()
+            .is_some_and(|suffix| crossing.occurrence < suffix.first)
+            || (!self.awaiting_suffix && (!self.seeded || crossing.occurrence != self.occurrence))
             || actual.map != crossing.to.map
             || actual.point != crossing.to.point
             || !self.current_assets()
@@ -1385,7 +1509,7 @@ impl DirectedCorridorTrack {
         if !owned {
             return false;
         }
-        let Some(edge) = self.leg().edges.get(self.occurrence) else {
+        let Some(edge) = self.leg().edges.get(crossing.occurrence) else {
             return false;
         };
         if !edge.from.matches_checked(crossing.supports[0])
@@ -1410,7 +1534,9 @@ impl DirectedCorridorTrack {
         }) {
             return false;
         }
-        self.occurrence += 1;
+        self.awaiting_suffix = false;
+        self.seeded = true;
+        self.occurrence = crossing.occurrence + 1;
         true
     }
 }
@@ -1632,10 +1758,26 @@ fn planned_route(
         replan_at_end: false,
         connector_prefix_len: 0,
         corridor: None,
+        pending_suffix: None,
     })
 }
 
 impl PlannedRoute {
+    /// Equal physical paths can have different receipt histories. Only clones
+    /// of the same graph may share an admission result.
+    pub fn same_admission_candidate(&self, other: &Self) -> bool {
+        fn same_graph<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        self == other
+            && same_graph(&self.corridor, &other.corridor)
+            && same_graph(&self.pending_suffix, &other.pending_suffix)
+    }
+
     /// Original advisory directed graph data; not execution authority.
     pub fn directed_corridor(&self) -> Option<&[crate::detour::DirectedCorridor]> {
         self.corridor.as_deref()
@@ -1865,6 +2007,7 @@ fn local_connector_route_arc(
 }
 
 struct LocalConnectorGeometry {
+    graph: Option<Arc<[crate::detour::DirectedCorridor]>>,
     start: WorldPosition,
     destination: Vec3,
     targets: Vec<Vec3>,
@@ -1931,6 +2074,7 @@ fn append_local_connector_leg(prefix: &PlannedRoute, leg: PlannedRoute) -> Optio
     }
     let mut joined = prefix.clone();
     joined.corridor = None;
+    joined.pending_suffix = None;
     *joined.surfaces.last_mut()? = *leg.surfaces.first()?;
     joined.points.extend(leg.points.into_iter().skip(1));
     joined.surfaces.extend(leg.surfaces.into_iter().skip(1));
@@ -3652,6 +3796,7 @@ impl MovementController {
         segment.connector_prefix_len = segment.points.len();
         segment.replan_at_end = !arrived;
         segment.corridor = hint.corridor.clone();
+        segment.pending_suffix = hint.pending_suffix.clone();
         let build_tail = |segment: &PlannedRoute,
                           endpoint: WorldPosition,
                           arrived: bool,
@@ -3681,6 +3826,7 @@ impl MovementController {
                 let mut tail = planned_route(hint.map, hint.destination, points, surfaces).ok()?;
                 tail.replan_at_end = hint.replan_at_end;
                 tail.corridor = hint.corridor.clone();
+                tail.pending_suffix = hint.pending_suffix.clone();
                 if hint.connector_prefix_len > start_index {
                     tail.connector_prefix_len =
                         (hint.connector_prefix_len - start_index + 1).min(tail.points.len());
@@ -4265,7 +4411,7 @@ impl MovementController {
             if let Some((_, accepted)) = candidate_results
                 .borrow()
                 .iter()
-                .find(|(prior, _)| prior == plan)
+                .find(|(prior, _)| prior.same_admission_candidate(plan))
             {
                 return *accepted;
             }
@@ -4577,6 +4723,19 @@ impl MovementController {
         allow_step: impl Fn(WorldPosition, Vec3) -> bool,
         allow_route: impl Fn(&PlannedRoute) -> bool,
     ) -> Option<PlannedRoute> {
+        self.plan_progress_connector_with_history(request, stopped, allow_step, allow_route, |_| {
+            false
+        })
+    }
+
+    pub fn plan_progress_connector_with_history(
+        &self,
+        request: GroundStaticJoinRequest,
+        stopped: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        allow_route: impl Fn(&PlannedRoute) -> bool,
+        reverses: impl Fn(&PlannedRoute) -> bool,
+    ) -> Option<PlannedRoute> {
         if stopped() || !request.maximum_step.is_finite() || request.maximum_step <= 0. {
             return None;
         }
@@ -4590,7 +4749,20 @@ impl MovementController {
             if reach >= distance {
                 continue;
             }
-            for angle in [0_f32, -15., 15., -30., 30., -45., 45., -60., 60.] {
+            // If every admitted departure turns back, probe the flanks
+            // before shortening the stride. Keep the checked retreat as fallback.
+            for angle in [
+                0_f32, -15., 15., -30., 30., -45., 45., -60., 60., -75., 75., -90., 90., -105.,
+                105.,
+            ] {
+                let flank = angle.abs() > 60.;
+                if flank
+                    && !best
+                        .as_ref()
+                        .is_some_and(|(score, _)| score.reverses_travel)
+                {
+                    break;
+                }
                 if stopped() {
                     return best.map(|(_, plan)| plan);
                 }
@@ -4612,10 +4784,11 @@ impl MovementController {
                     reach * 1.35,
                     stopped,
                     &allow_step,
-                ) && end.point.distance(request.destination) + 1.5 < distance
+                ) && (flank || end.point.distance(request.destination) + 1.5 < distance)
                 {
                     plan.destination = request.destination;
                     plan.corridor = None;
+                    plan.pending_suffix = None;
                     plan.replan_at_end = true;
                     plan.connector_prefix_len = plan.points.len();
                     if plan.integrity_issue().is_none()
@@ -4629,7 +4802,7 @@ impl MovementController {
                             request.destination,
                             true,
                             false,
-                            false,
+                            reverses(&plan),
                             tie_index,
                         );
                         tie_index += 1;
@@ -4639,13 +4812,16 @@ impl MovementController {
                         {
                             best = Some((score, plan));
                         }
-                        if angle == 0. {
+                        if angle == 0. && !score.reverses_travel {
                             return best.map(|(_, plan)| plan);
                         }
                     }
                 }
             }
-            if best.is_some() {
+            if best
+                .as_ref()
+                .is_some_and(|(score, _)| !score.reverses_travel)
+            {
                 return best.map(|(_, plan)| plan);
             }
         }
@@ -5025,15 +5201,8 @@ impl MovementController {
         let primary_expired = || started.elapsed() >= LOCAL_CONNECTOR_PRIMARY_BUDGET || expired();
         let primary_stopped = || cancelled() || primary_expired();
         let mut stats = LocalConnectorStats::default();
-        let failed_rejoin_cells =
-            std::cell::RefCell::new(std::collections::HashSet::<(i32, i32, i32)>::new());
-        let rejoin_cell = |pose: WorldPosition| {
-            (
-                pose.point.x.round() as i32,
-                pose.point.y.round() as i32,
-                (pose.point.z * 0.5).round() as i32,
-            )
-        };
+        // A failed join depends on the exact support, incoming prefix and
+        // remaining budget. It cannot veto a different pose in the same cell.
         let result = (|| {
             let request = candidate.request;
             let start = request.current;
@@ -5106,6 +5275,7 @@ impl MovementController {
                 other => other,
             };
             let geometry = LocalConnectorGeometry {
+                graph: base.corridor.clone(),
                 start,
                 destination: request.destination,
                 targets,
@@ -5133,23 +5303,14 @@ impl MovementController {
                     )
                 },
                 |pose, prefix| {
-                    let cell = rejoin_cell(pose);
-                    if failed_rejoin_cells.borrow().contains(&cell) {
-                        tracing::trace!(connector_failure = "rejoin_cache", ?pose, ?cell);
-                        return None;
-                    }
-                    let joined = self.prove_local_connector_rejoin(
+                    self.prove_local_connector_rejoin(
                         request,
                         pose,
                         prefix,
                         &geometry,
                         &primary_stopped,
                         allowed,
-                    );
-                    if joined.is_none() && !primary_stopped() {
-                        failed_rejoin_cells.borrow_mut().insert(cell);
-                    }
-                    joined
+                    )
                 },
                 &mut stats,
             );
@@ -5347,23 +5508,14 @@ impl MovementController {
                             )
                         },
                         |from, prefix| {
-                            let cell = rejoin_cell(from);
-                            if failed_rejoin_cells.borrow().contains(&cell) {
-                                tracing::trace!(connector_failure = "rejoin_cache", ?from, ?cell);
-                                return None;
-                            }
-                            let joined = self.prove_local_connector_rejoin(
+                            self.prove_local_connector_rejoin(
                                 request,
                                 from,
                                 prefix,
                                 &fallback_geometry,
                                 &stopped,
                                 allowed,
-                            );
-                            if joined.is_none() && !stopped() {
-                                failed_rejoin_cells.borrow_mut().insert(cell);
-                            }
-                            joined
+                            )
                         },
                         &mut stats,
                     );
@@ -5868,15 +6020,6 @@ impl MovementController {
             );
             return None;
         }
-        // A long preview that goes back behind the join is not an
-        // onward connection. Continue searching the other branches.
-        if !arrived
-            && arc >= GROUND_PREVIEW_HORIZON_YARDS
-            && end.point.distance(request.destination) >= pose.point.distance(request.destination)
-        {
-            tracing::trace!(connector_failure = "rejoin_goal_chord", ?pose, ?end, arc);
-            return None;
-        }
         if !arrived && arc < GROUND_PREVIEW_HORIZON_YARDS {
             // Another positively identified obstruction downstream does not
             // erase the first connector. Preserve only its proven geometry,
@@ -5923,6 +6066,18 @@ impl MovementController {
         }
         let mut joined = prefix.clone();
         joined.corridor = None;
+        joined.pending_suffix = geometry.graph.as_ref().and_then(|graph| {
+            let rest_graph = rest.corridor.as_deref()?;
+            let [leg] = rest_graph else { return None };
+            if prefix.points.last() != Some(&pose.point)
+                || leg.requested_origin != pose.point
+                || leg.requested_goal != request.destination
+                || leg.map != pose.map
+            {
+                return None;
+            }
+            PendingSuffix::shared(graph, rest_graph)
+        });
         *joined.surfaces.last_mut()? = *rest.surfaces.first()?;
         joined.points.extend(rest.points.into_iter().skip(1));
         joined.surfaces.extend(rest.surfaces.into_iter().skip(1));
@@ -16049,6 +16204,7 @@ mod tests {
             vec![corner]
         );
         let geometry = LocalConnectorGeometry {
+            graph: None,
             start: WorldPosition {
                 map: 0,
                 point: start,
@@ -16080,6 +16236,7 @@ mod tests {
     ) -> LocalConnectorGeometry {
         let blocked = Vec3::new(obstacle_x, start.point.y, start.point.z);
         LocalConnectorGeometry {
+            graph: None,
             start,
             destination,
             targets: local_connector_targets(start.point, &[start.point, destination], blocked)
@@ -16847,10 +17004,12 @@ mod tests {
                 .checked_ground_horizon(&hint, request(pose), &|| false, |_, _| false)
                 .is_none()
         );
+        let mut received = false;
         for _ in 0..2 {
             let horizon = controller
                 .checked_ground_horizon(&hint, request(pose), &|| false, |_, _| true)
                 .expect("positive open horizon");
+            received |= check_local_suffix_receipt(&controller, &horizon, request(pose));
             assert!(horizon.full_hint_cost > 10.);
             assert_eq!(horizon.segment.destination, destination);
             assert!(horizon.segment.requires_replan_at_end());
@@ -16888,6 +17047,87 @@ mod tests {
             pose.point = horizon.endpoint.point;
             hint = tail;
         }
+        assert!(
+            received,
+            "expected an exact physical portal on the open route"
+        );
+    }
+
+    fn check_local_suffix_receipt(
+        controller: &MovementController,
+        horizon: &CheckedGroundHorizon,
+        request: GroundStaticJoinRequest,
+    ) -> bool {
+        let mut local = horizon.clone();
+        let graph = local.segment.corridor.take().unwrap();
+        local.segment.pending_suffix = PendingSuffix::shared(&graph, &graph);
+        assert!(PendingSuffix::shared(&graph, &[]).is_none());
+        assert_eq!(local.segment, horizon.segment);
+        assert!(!local.segment.same_admission_candidate(&horizon.segment));
+        assert!(
+            local
+                .segment
+                .same_admission_candidate(&local.segment.clone())
+        );
+        let mut untracked = local.segment.clone();
+        untracked.pending_suffix = None;
+        assert!(!untracked.same_admission_candidate(&local.segment));
+        let mut retained = local.continuation_hint.take().unwrap();
+        retained.corridor = None;
+        retained.pending_suffix = local.segment.pending_suffix.clone();
+        let next_request = GroundStaticJoinRequest {
+            current: local.endpoint,
+            ..request
+        };
+        let mut tracker = DirectedCorridorTrack::from_horizon(&local).unwrap();
+        assert!(!tracker.restore_received_suffix(&mut retained, next_request));
+        assert!(retained.directed_corridor().is_none());
+        let mut pose = request.current;
+        controller.install_checked_horizon_route(local.segment, pose.point);
+        let revision = controller.installed_route_revision().unwrap();
+        for _ in 0..32 {
+            if controller.local_connector_end_reached(pose, request.destination) {
+                break;
+            }
+            let next = controller
+                .next_step_with_3d_arrival(
+                    pose,
+                    request.destination,
+                    request.acceptable_range,
+                    LocomotionMode::Ground,
+                    true,
+                )
+                .unwrap()
+                .unwrap()
+                .next;
+            let to = WorldPosition {
+                point: next,
+                ..pose
+            };
+            if let Some(DirectedCorridorStep::Crossing(proof)) =
+                tracker.checked_step(controller, revision, pose, to)
+            {
+                assert!(tracker.observed_occurrence().is_none());
+                assert!(!tracker.restore_received_suffix(&mut retained, next_request));
+                assert!(!tracker.accept_crossing(controller, proof, pose));
+                assert!(tracker.accept_crossing(controller, proof, to));
+                assert!(!tracker.accept_crossing(controller, proof, to));
+                let mut wrong = next_request;
+                wrong.context.character += 1;
+                assert!(!tracker.restore_received_suffix(&mut retained, wrong));
+                let mut different = retained.clone();
+                different.pending_suffix = PendingSuffix::shared(&graph, &graph);
+                assert!(!tracker.restore_received_suffix(&mut different, next_request));
+                let mut competing = tracker.clone();
+                competing.suffix = different.pending_suffix;
+                assert!(!tracker.rebind(&competing));
+                assert!(tracker.restore_received_suffix(&mut retained, next_request));
+                assert!(retained.directed_corridor().is_some());
+                return true;
+            }
+            joined_replay_advance_pose(&mut pose, next);
+        }
+        false
     }
 
     #[test]

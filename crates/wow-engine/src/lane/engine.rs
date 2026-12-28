@@ -14972,7 +14972,7 @@ impl LaneEngine {
             };
             if let Ok(permit) = controller.try_acquire_route_planning_slot() {
                 rolling.mark_admitted(candidate);
-                let hint = if terminal_transition.is_some() {
+                let mut hint = if terminal_transition.is_some() {
                     None
                 } else {
                     rolling.hint.clone()
@@ -15046,6 +15046,22 @@ impl LaneEngine {
                     && movement.route_target() == movement.destination.point
                     && movement.horizon_route
                     && accepted;
+                if accepted
+                    && candidate == HorizonCandidateKind::RetainedHint
+                    && let Some(retained) = hint.as_mut()
+                    && let Some(tracker) = movement.directed_corridor.as_ref()
+                    && tracker.pending.is_none()
+                    && tracker.matches_movement(movement)
+                    && controller.installed_route_revision() == Some(tracker.revision)
+                    && movement
+                        .installed_route_evidence
+                        .is_some_and(|e| e.revision == tracker.revision && e.matches(&self.state))
+                    && tracker.track.restore_received_suffix(retained, request)
+                    && let Some(logger) = &self.diagnostics
+                {
+                    logger.record(DiagnosticStream::Navigation, self.state.lane, "movement_received_suffix_restored",
+                        serde_json::json!({"revision": tracker.revision, "progress":tracker.track.summary()}));
+                }
                 let directed_scope = candidate == HorizonCandidateKind::RetainedHint
                     && hint
                         .as_ref()
@@ -15296,10 +15312,10 @@ impl LaneEngine {
                             })) {
                                 return false;
                             }
-                            let reverses = trail.reverses_recent_departure(next.segment.points())
-                                || (retained_partial && projected.as_ref().is_some_and(|trail| {
-                                    trail.reverses_recent_departure(next.segment.points())
-                                }));
+                            // The incoming heading at the future seam also applies
+                            // to a full retained hint. Keep a checked retreat as fallback.
+                            let reverses = projected.as_ref().unwrap_or(&trail)
+                                .reverses_recent_departure(next.segment.points());
                             if reverses {
                                 let score = wow_navigation::GroundCandidateScore::from_points(
                                     next.segment.points(),
@@ -17467,7 +17483,7 @@ impl LaneEngine {
                             let admitted = cached
                                 .iter()
                                 .find(|(candidate, crossing, proof)| {
-                                    candidate == plan
+                                    candidate.same_admission_candidate(plan)
                                         && allow_crossing.is_none_or(|want| want == *crossing)
                                         && proof.is_some()
                                 })
@@ -17516,7 +17532,8 @@ impl LaneEngine {
                             };
                             if let Some((_, _, proof)) = candidate_horizons.borrow().iter().find(
                                 |(candidate, crossing, _)| {
-                                    candidate == plan && *crossing == allow_crossing
+                                    candidate.same_admission_candidate(plan)
+                                        && *crossing == allow_crossing
                                 },
                             ) {
                                 if let Some(logger) = &diagnostics {
@@ -18032,7 +18049,8 @@ impl LaneEngine {
                                         let admitted = cached
                                             .iter()
                                             .find(|(candidate, crossing, _)| {
-                                                candidate == plan && !*crossing
+                                                candidate.same_admission_candidate(plan)
+                                                    && !*crossing
                                             })
                                             .and_then(|(_, _, admitted)| admitted.as_ref());
                                         ground_candidate::CandidateEvidence::observe(
@@ -18092,7 +18110,8 @@ impl LaneEngine {
                                         cached
                                             .iter()
                                             .find(|(candidate, crossing, _)| {
-                                                candidate == plan && !*crossing
+                                                candidate.same_admission_candidate(plan)
+                                                    && !*crossing
                                             })
                                             .and_then(|(_, _, admitted)| admitted.as_ref())
                                             .filter(|a| {
@@ -18173,7 +18192,9 @@ impl LaneEngine {
                                     let cache = candidate_horizons.borrow();
                                     let proof = cache
                                         .iter()
-                                        .find(|(candidate, _, _)| candidate == &plan)
+                                        .find(|(candidate, _, _)| {
+                                            candidate.same_admission_candidate(&plan)
+                                        })
                                         .and_then(|(_, _, admitted)| admitted.as_ref())
                                         .map(|a| &a.proof);
                                     eprintln!(
@@ -18301,7 +18322,7 @@ impl LaneEngine {
                                     .borrow_mut()
                                     .iter_mut()
                                     .find(|(candidate, crossing, _)| {
-                                        candidate == &winner && !*crossing
+                                        candidate.same_admission_candidate(&winner) && !*crossing
                                     })
                                 {
                                     admitted.proof = staged.verified.proof;
@@ -18330,14 +18351,18 @@ impl LaneEngine {
                                 let ready = candidate_horizons
                                     .borrow_mut()
                                     .iter_mut()
-                                    .find(|(p, _, _)| p == plan)
+                                    .find(|(p, crossing, _)| {
+                                        !*crossing && p.same_admission_candidate(plan)
+                                    })
                                     .and_then(|(_, _, a)| a.as_mut())
                                     .is_some_and(|a| {
                                         // This exact candidate already has its current independently
                                         // checked arrival chain. Legacy readiness must not replace it
                                         // on the basis of advisory raw-tail length.
                                         if !cancelled()
-                                            && verified_arrival_plan.as_ref() == Some(plan)
+                                            && verified_arrival_plan
+                                                .as_ref()
+                                                .is_some_and(|p| p.same_admission_candidate(plan))
                                         {
                                             true
                                         } else {
@@ -18386,8 +18411,9 @@ impl LaneEngine {
                                 }
                                 let reverses = trail.reverses_recent_departure(plan.points())
                                     || candidate_horizons.borrow().iter().any(
-                                        |(candidate, _, admitted)| {
-                                            candidate == plan
+                                        |(candidate, crossing, admitted)| {
+                                            !*crossing
+                                                && candidate.same_admission_candidate(plan)
                                                 && admitted.as_ref().is_some_and(|admitted| {
                                                     trail.reverses_recent_departure(
                                                         admitted.proof.segment.points(),
@@ -18472,11 +18498,14 @@ impl LaneEngine {
                             safe_route,
                             |plan| {
                                 let raw_returns = trail.returns(plan.points());
+                                // Prepare before reading the cache. The checked departure
+                                // can differ from the raw connector on the first visit.
+                                let rejected = ensure_horizon(plan, &cancelled, true, EvidenceSource::StaticBypass).is_err();
                                 let reverses_departure =
                                     trail.reverses_recent_departure(plan.points())
                                         || candidate_horizons.borrow().iter().any(
                                             |(candidate, allow_crossing, admitted)| {
-                                                candidate == plan
+                                                candidate.same_admission_candidate(plan)
                                                     && *allow_crossing
                                                     && admitted.as_ref().is_some_and(|admitted| {
                                                         admitted.crossing.is_none()
@@ -18486,7 +18515,7 @@ impl LaneEngine {
                                                     })
                                             },
                                         );
-                                let reason = if ensure_horizon(plan, &cancelled, true,EvidenceSource::StaticBypass).is_err() {
+                                let reason = if rejected {
                                     if raw_returns {
                                         cycle.set(true);
                                         reroute.set(true);
@@ -18575,7 +18604,7 @@ impl LaneEngine {
                         && matches!(search_detour, SearchDetour::Direct)
                         && reroute.get()
                         && let Some(context) = ordinary_preview_context
-                        && let Some(plan) = worker_controller.plan_progress_connector(
+                        && let Some(plan) = worker_controller.plan_progress_connector_with_history(
                             wow_navigation::GroundStaticJoinRequest {
                                 context,
                                 current: route_start,
@@ -18596,6 +18625,18 @@ impl LaneEngine {
                                         EvidenceSource::ProgressConnector,
                                     )
                                     .is_ok()
+                            },
+                            |plan| {
+                                let cache = candidate_horizons.borrow();
+                                let checked = cache.iter().find(|(p, crossing, _)| !*crossing && p.same_admission_candidate(plan))
+                                    .and_then(|(_, _, a)| a.as_ref());
+                                let reverses = trail.reverses_recent_departure(plan.points()) ||
+                                    checked.is_some_and(|a| trail.reverses_recent_departure(a.proof.segment.points()));
+                                if let Some(logger) = &diagnostics {
+                                    logger.record(DiagnosticStream::Navigation, lane, "movement_progress_departure",
+                                        serde_json::json!({"movement_id":movement_id,"raw":plan.rejection_identity(),"reverses":reverses,"checked":checked.is_some()}));
+                                }
+                                reverses
                             },
                         )
                     {
@@ -18841,7 +18882,7 @@ impl LaneEngine {
                                         .borrow_mut()
                                         .iter_mut()
                                         .find(|(candidate, crossing, _)| {
-                                            candidate == &plan && !*crossing
+                                            candidate.same_admission_candidate(&plan) && !*crossing
                                         })
                                     {
                                         if let Some(logger) = &diagnostics {
@@ -18890,7 +18931,7 @@ impl LaneEngine {
                                 .borrow()
                                 .iter()
                                 .any(|(candidate, _, proof)| {
-                                    candidate == &plan
+                                    candidate.same_admission_candidate(&plan)
                                         && proof
                                             .as_ref()
                                             .is_some_and(|proof| proof.floor_transition.is_some())
@@ -18981,7 +19022,14 @@ impl LaneEngine {
                             let mut candidates = candidate_horizons.borrow_mut();
                             let proof = candidates
                                 .iter_mut()
-                                .find(|(candidate, _, proof)| candidate == &plan && proof.is_some())
+                                // Specialized admissions can supersede an ordinary proof.
+                                .rev()
+                                .find(|(candidate, crossing, proof)| {
+                                    *crossing
+                                        == matches!(selected_family, EvidenceSource::StaticBypass)
+                                        && candidate.same_admission_candidate(&plan)
+                                        && proof.is_some()
+                                })
                                 .and_then(|(_, _, proof)| proof.take());
                             Some(proof.ok_or(RoutePlanError::NoCheckedHorizon)?)
                         } else {
@@ -64279,6 +64327,37 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires deployed extracted MMAP, VMAP and terrain assets"]
     async fn abbey_automatic_catalog_brother_neals_upstairs() {
+        let (start, giver_position) = abbey_replay_endpoints();
+        drive_turn_in_case(
+            3905,
+            start,
+            None,
+            giver_position,
+            true,
+            true,
+            TurnInFixturePath::Original,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA maps, mmaps and vmaps"]
+    async fn abbey_return_from_catalog_upstairs_to_exterior() {
+        let (exterior, upstairs) = abbey_replay_endpoints();
+        // Independent movement replay. No quest completion is inferred.
+        drive_turn_in_case(
+            3905,
+            upstairs,
+            Some((exterior, 0.6)),
+            exterior,
+            true,
+            false,
+            TurnInFixturePath::Original,
+        )
+        .await;
+    }
+
+    fn abbey_replay_endpoints() -> (WorldPosition, WorldPosition) {
         // Recorded Abbey exterior contact; destination comes only from the
         // static world catalog, not a recorded route or injected waypoint.
         let start = WorldPosition {
@@ -64304,16 +64383,7 @@ mod tests {
             orientation: spawn.orientation,
         };
         assert!(giver_position.point.z - start.point.z > 25.);
-        drive_turn_in_case(
-            3905,
-            start,
-            None,
-            giver_position,
-            true,
-            true,
-            TurnInFixturePath::Original,
-        )
-        .await;
+        (start, giver_position)
     }
 
     // Replay only the approach. Supply synthetic observations at the positions
