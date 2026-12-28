@@ -532,16 +532,13 @@ pub(super) fn search_corridor(
             let neighbor_center = loaded_polygon_center(tiles, edge.to)?;
             let from = current_center.world_point();
             let to = neighbor_center.world_point();
+            // A center-to-center average can hide a steep rise at the seam.
+            // Share the portal-midpoint GroundCost across both ordinary and
+            // gentle searches so A* naturally prefers flat seams/doorways.
+            let mid = portal_midpoint(edge.portal).world_point();
             let next = costs[&node.polygon]
-                + match search {
-                    CorridorSearch::Exclude(_) => crate::route::GroundCost::segment(from, to),
-                    CorridorSearch::Gentle => {
-                        // A center-to-center average can hide a steep rise at the seam.
-                        let mid = portal_midpoint(edge.portal).world_point();
-                        crate::route::GroundCost::segment(from, mid)
-                            + crate::route::GroundCost::segment(mid, to)
-                    }
-                };
+                + crate::route::GroundCost::segment(from, mid)
+                + crate::route::GroundCost::segment(mid, to);
             if next < *costs.get(&edge.to).unwrap_or(&f32::INFINITY) {
                 costs.insert(edge.to, next);
                 previous.insert(edge.to, node.polygon);
