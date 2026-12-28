@@ -202,6 +202,18 @@ pub(super) struct Trail {
     active_crossing: Option<Box<ActiveCrossing>>,
 }
 
+/// Advisory heading only. A repeated seam has no unique incoming occurrence.
+pub(super) fn terminal_edge_heading(points: &[Vec3], seam: Vec3) -> Option<(f32, f32)> {
+    let [prefix @ .., previous, last] = points else {
+        return None;
+    };
+    if *last != seam || prefix.contains(&seam) || !previous.is_finite() || !last.is_finite() {
+        return None;
+    }
+    let delta = (last.x - previous.x, last.y - previous.y);
+    (delta.0.hypot(delta.1) > 0.).then_some(delta)
+}
+
 impl Trail {
     fn matches_revisit(prior: &ObservedTrailPoint, point: Vec3, arc: f32) -> bool {
         arc - prior.arc >= REVISIT_ARC
@@ -1057,6 +1069,23 @@ mod tests {
         for dx in [0., 0.001, -0.001] {
             assert!(!trail.returns_checked_horizon(&[p(0.35 - dx, -0.3), p(0.35 + dx, 0.3)]));
         }
+    }
+
+    #[test]
+    fn terminal_heading_is_only_available_for_a_unique_installed_seam() {
+        let a = Vec3::new(0., 0., 0.);
+        let b = Vec3::new(1., 0., 0.);
+        let seam = Vec3::new(1., 1., 0.);
+        let heading = terminal_edge_heading(&[a, b, seam], seam).unwrap();
+        assert!(wow_navigation::route_reverses_heading(&[seam, b], heading));
+        assert!(!wow_navigation::route_reverses_heading(
+            &[seam, Vec3::new(2., 1., 0.)],
+            heading
+        ));
+        assert!(terminal_edge_heading(&[a, b], seam).is_none());
+        assert!(terminal_edge_heading(&[seam, b, seam], seam).is_none());
+        assert!(terminal_edge_heading(&[seam, seam], seam).is_none());
+        assert!(terminal_edge_heading(&[seam], seam).is_none());
     }
 
     #[test]

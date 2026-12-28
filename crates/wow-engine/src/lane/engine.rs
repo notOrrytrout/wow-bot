@@ -15115,6 +15115,22 @@ impl LaneEngine {
                         )
                     })
                     .flatten();
+                // At a mid-leg pose there may be no exact projected history.
+                // Use the last installed edge only to order recovery probes.
+                // This never seeds history, certifies a seam, or admits a route.
+                let incoming_edge = if directed_scope
+                    && projected.is_none()
+                    && controller.installed_route_revision() == Some(rolling.revision)
+                    && movement
+                        .installed_route_evidence
+                        .is_some_and(|e| e.revision == rolling.revision && e.matches(&self.state))
+                {
+                    movement.runtime.route.as_ref().and_then(|route| {
+                        ground_history::terminal_edge_heading(&route.points, endpoint.point)
+                    })
+                } else {
+                    None
+                };
                 let cursor_stitch = if directed_scope
                     && projected.is_none()
                     && canonical.provenance == MovementProvenance::BotPrediction
@@ -15344,8 +15360,20 @@ impl LaneEngine {
                             }
                             // The incoming heading at the future seam also applies
                             // to a full retained hint. Keep a checked retreat as fallback.
-                            let reverses = projected.as_ref().unwrap_or(&trail)
-                                .reverses_recent_departure(next.segment.points());
+                            let points = next.segment.points();
+                            let reverses = directed_projected.unwrap_or(&trail)
+                                .reverses_recent_departure(points)
+                                || (directed_projected.is_none()
+                                    && points.first() == Some(&endpoint.point)
+                                    && incoming_edge.is_some_and(|delta| wow_navigation::route_reverses_heading(points, delta)));
+                            if let Some(logger) = candidate_logger.as_ref() {
+                                logger.record(DiagnosticStream::Navigation, candidate_lane, "movement_recovery_departure", serde_json::json!({
+                                    "movement_id": candidate_scope.movement, "future_seam": endpoint,
+                                    "checked_projection": directed_projected.is_some(),
+                                    "edge_preference": directed_projected.is_none() && incoming_edge.is_some(),
+                                    "reverses": reverses
+                                }));
+                            }
                             if reverses {
                                 let score = wow_navigation::GroundCandidateScore::from_points(
                                     next.segment.points(),
