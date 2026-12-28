@@ -4034,7 +4034,7 @@ fn directed_serial11_separation_alternatives_diagnostic() {
         record(773)["raw"]["identity"]
     );
     let select = |only_retreat: bool| {
-        let (_, plan) = controller
+        let (short_goal, plan) = controller
             .plan_ranked_separation_recovery(
                 witness,
                 context,
@@ -4051,6 +4051,22 @@ fn directed_serial11_separation_alternatives_diagnostic() {
             )
             .unwrap()
             .unwrap();
+        controller.install_route(plan.clone(), origin.point);
+        let step = controller
+            .next_step(
+                origin,
+                short_goal,
+                0.05,
+                wow_navigation::LocomotionMode::Ground,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(allowed(&plan, step.next));
+        assert!(controller.strictly_clear_ground_step(origin, step.next));
+        assert_eq!(
+            trail.reverses_recent_departure(&[origin.point, step.next]),
+            only_retreat
+        );
         plan
     };
     let preferred = select(false);
@@ -4079,7 +4095,6 @@ fn directed_serial11_separation_alternatives_diagnostic() {
         choices.len()
     );
     let mut positive = 0;
-    let mut matched_preferred = false;
     for (plan, next) in choices {
         let short_goal: Vec3 =
             serde_json::from_value(plan.rejection_identity()["goal"].clone()).unwrap();
@@ -4100,10 +4115,6 @@ fn directed_serial11_separation_alternatives_diagnostic() {
             "SERIAL11 candidate {} next={next:?} strict={strict} reverse={reverse}",
             plan.rejection_identity()["identity"]
         );
-        if plan.rejection_identity() == preferred.rejection_identity() {
-            assert!(strict && !reverse);
-            matched_preferred = true;
-        }
         if !strict || reverse {
             continue;
         }
@@ -4180,7 +4191,6 @@ fn directed_serial11_separation_alternatives_diagnostic() {
     eprintln!(
         "SERIAL11 independent nonreverse strict pairs within measured existing headroom={positive}"
     );
-    assert!(matched_preferred);
 }
 
 #[test]

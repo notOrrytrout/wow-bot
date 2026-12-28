@@ -3122,7 +3122,12 @@ impl MovementController {
         let probe = self.isolated_probe(0.7);
         let mut best = None;
         let mut best_rank = None;
-        for distance in [0.7, 1.0] {
+        for (distance, offset) in [(0.7, 0.), (0.7, 0.5), (1.0, 0.)] {
+            // Refine the angular grid only when every clear option so far
+            // requires retreat. Keep the original deadline and fallback.
+            if offset != 0. && best_rank != Some((true, RecoveryDeparture::Retreat)) {
+                continue;
+            }
             for index in [0, 1, 7, 2, 6, 3, 5, 4] {
                 if cancelled() {
                     return Err(NavigationError::RoutePlanningCancelled);
@@ -3130,7 +3135,7 @@ impl MovementController {
                 if stopped() {
                     return Ok(best);
                 }
-                let angle = heading + index as f32 * std::f32::consts::FRAC_PI_4;
+                let angle = heading + (index as f32 + offset) * std::f32::consts::FRAC_PI_4;
                 let Some((goal, plan, step)) =
                     self.short_ground_candidate(&probe, current, angle, distance, true, &stopped)
                 else {
