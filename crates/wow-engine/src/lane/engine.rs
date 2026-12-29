@@ -109,16 +109,58 @@ struct MovementLifecycleEvidence {
     observed: Option<StateRevision>,
     projected: Option<StateRevision>,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SeparationRecoveryEvidence {
     witness: wow_navigation::GroundSeparationWitness,
     pose: vision_travel::SeparationPoseEvidence,
+    blocker: Option<wow_navigation::SeparationEpisodeBlocker>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SeparationCandidateEvidence {
     witness: wow_navigation::GroundSeparationWitness,
     origin: vision_travel::SeparationOriginEvidence,
+    blocker: Option<wow_navigation::SeparationEpisodeBlocker>,
+}
+
+/// The actual first separating receipt, retained across ordinary local
+/// contacts. This is observation-only; no candidate admission is granted.
+#[derive(Clone, Debug)]
+struct SeparationEpisode {
+    blocker: wow_navigation::SeparationEpisodeBlocker,
+    origin: WorldPosition,
+    accepted: WorldPosition,
+    goal: WorldPosition,
+    range: f32,
+    movement_id: u64,
+    work_id: u64,
+    action: ActionId,
+}
+
+impl SeparationEpisode {
+    fn current(
+        &self,
+        movement: &PendingMovement,
+        context: wow_navigation::GroundPreviewContext,
+    ) -> bool {
+        self.movement_id == movement.runtime.id.0
+            && self.work_id == movement.work.id.0
+            && self.goal == movement.destination
+            && self.range == movement.acceptable_range
+            && self
+                .blocker
+                .current(context, self.origin, self.goal.point, self.range)
+    }
+
+    fn reverses(&self, origin: Vec3, next: Vec3) -> bool {
+        wow_navigation::route_reverses_heading(
+            &[origin, next],
+            (
+                self.accepted.point.x - self.origin.point.x,
+                self.accepted.point.y - self.origin.point.y,
+            ),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -637,6 +679,7 @@ struct PendingMovement {
     arrival_stop_issued: bool,
     abbey_ingress: Option<abbey_ingress::AbbeyIngress>,
     short_recovery: Option<ShortRecovery>,
+    separation_episode: Option<Box<SeparationEpisode>>,
     static_route_join: survival::StaticRouteJoin,
     travel_preparation_attempts: [Option<u32>; 2],
     travel_preparation_done: bool,
@@ -12619,6 +12662,7 @@ impl LaneEngine {
             arrival_stop_issued: false,
             abbey_ingress: None,
             short_recovery: None,
+            separation_episode: None,
             static_route_join: Default::default(),
             travel_preparation_attempts: [None; 2],
             travel_preparation_done: false,
@@ -12963,6 +13007,9 @@ impl LaneEngine {
             && let Some(recovery) = movement.short_recovery.as_mut()
         {
             recovery.note_server_position(position, revision);
+        }
+        if source == "player" && provenance.is_server() {
+            movement.separation_episode = None;
         }
         if source == "player"
             && provenance.is_server()
@@ -13453,6 +13500,7 @@ impl LaneEngine {
                 separation: Some(Box::new(SeparationRecoveryEvidence {
                     witness,
                     pose: settled_pose.expect("checked stationary origin"),
+                    blocker: candidate.blocker,
                 })),
             });
             self.diagnostic(DiagnosticStream::Navigation,"separation_recovery_admitted",
@@ -14215,6 +14263,37 @@ impl LaneEngine {
                     }
                     self.local_vision.discard_frames();
                     let repair_origin = recovery.origin;
+                    if provenance == MovementProvenance::BotPrediction
+                        && let Some(blocker) =
+                            recovery.separation.as_ref().and_then(|e| e.blocker.clone())
+                        && let Some(character) = self.state.authoritative.session.character_guid
+                    {
+                        let context = wow_navigation::GroundPreviewContext {
+                            stamp: self.state.stamp(),
+                            character,
+                        };
+                        if blocker.current(
+                            context,
+                            recovery.origin,
+                            movement.destination.point,
+                            movement.acceptable_range,
+                        ) && movement
+                            .separation_episode
+                            .as_ref()
+                            .is_none_or(|e| !e.current(&movement, context))
+                        {
+                            movement.separation_episode = Some(Box::new(SeparationEpisode {
+                                blocker,
+                                origin: recovery.origin,
+                                accepted: player,
+                                goal: movement.destination,
+                                range: movement.acceptable_range,
+                                movement_id: movement.runtime.id.0,
+                                work_id: movement.work.id.0,
+                                action: sent.action,
+                            }));
+                        }
+                    }
                     movement.short_recovery = None;
                     if let Some(attempt) = movement.vision_repair.take()
                         && attempt.key.opening.is_none()
@@ -17023,6 +17102,14 @@ impl LaneEngine {
                     character: self.state.authoritative.session.character_guid?,
                 })
             });
+            let episode = movement.separation_episode.take().filter(|episode| {
+                ordinary_preview_context
+                    .or(separation_context)
+                    .is_some_and(|context| {
+                        route_start.map == episode.origin.map && episode.current(&movement, context)
+                    })
+            });
+            movement.separation_episode = episode.clone();
             let trail = ordinary_preview_context
                 .or(separation_context)
                 .filter(|_| !ingress_active && matches!(search_detour, SearchDetour::Direct))
@@ -17240,8 +17327,22 @@ impl LaneEngine {
                             center,
                             &cancelled,
                             |plan, next| {
-                                allowed(plan, next)
-                                    .then(|| trail.recovery_departure(route_start.point, next))
+                                allowed(plan, next).then(|| {
+                                    let legacy = trail.recovery_departure(route_start.point, next);
+                                    if let (Some(episode), Some(logger)) = (&episode, &diagnostics) {
+                                        logger.record(DiagnosticStream::Navigation,lane,"separation_episode_candidate",serde_json::json!({
+                                            "movement_id":movement_id,"work_id":candidate_work_id,
+                                            "original_blocker":episode.blocker.key(),"original_origin":episode.origin,
+                                            "original_accepted":episode.accepted,"original_action":episode.action.get(),
+                                            "current":route_start,"next":next,
+                                            "legacy_retreat":legacy == wow_navigation::RecoveryDeparture::Retreat,
+                                            "episode_reverse":episode.reverses(route_start.point,next),
+                                            "episode_scope":"historical_first_departure","current_obstacle_equivalence":"not_proved",
+                                            "continuation":"not_proved","decision_applied":false
+                                        }));
+                                    }
+                                    legacy
+                                })
                             },
                         )?
                     } else {
@@ -17382,6 +17483,8 @@ impl LaneEngine {
                 let mut no_checked_horizon = false;
                 let separation_candidate =
                     std::cell::Cell::new(None::<wow_navigation::GroundSeparationWitness>);
+                let separation_blocker =
+                    std::cell::RefCell::new(None::<wow_navigation::SeparationEpisodeBlocker>);
                 let mut invalid_route = None;
                 let cycle = std::cell::Cell::new(false);
                 let mut ground_effect_blocked = false;
@@ -17807,6 +17910,8 @@ impl LaneEngine {
                                 && let Some(witness) = horizon_diagnostic.separation
                             {
                                 separation_candidate.set(Some(witness));
+                                *separation_blocker.borrow_mut() =
+                                    horizon_diagnostic.separation_episode_blocker();
                             }
                             candidate_horizons.borrow_mut().push((
                                 plan.clone(),
@@ -19253,6 +19358,7 @@ impl LaneEngine {
                         SeparationCandidateEvidence {
                             witness,
                             origin: *pose,
+                            blocker: separation_blocker.into_inner(),
                         },
                     )));
                 }

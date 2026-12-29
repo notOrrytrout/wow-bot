@@ -1055,6 +1055,35 @@ struct GroundKnownNegative {
     hole_support: Option<[RouteSurface; 2]>,
 }
 
+/// Captured exact static separation rejection. This token is advisory only:
+/// it cannot authorize a recovery step or establish current clearance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeparationEpisodeBlocker {
+    request: GroundStaticJoinRequest,
+    key: GroundKnownNegativeKey,
+    assets: std::sync::Arc<VisionAssetEvidence>,
+}
+
+impl SeparationEpisodeBlocker {
+    pub fn current(
+        &self,
+        context: GroundPreviewContext,
+        origin: WorldPosition,
+        goal: Vec3,
+        range: f32,
+    ) -> bool {
+        self.request.context.matches(context)
+            && self.key.from == origin
+            && self.request.destination == goal
+            && self.request.acceptable_range == range
+            && self.assets.current()
+    }
+
+    pub fn key(&self) -> GroundKnownNegativeKey {
+        self.key
+    }
+}
+
 impl GroundKnownNegative {
     fn matches(&self, request: GroundStaticJoinRequest, endpoint: WorldPosition) -> bool {
         same_ground_candidate_request(self.request, request)
@@ -1771,6 +1800,27 @@ pub struct GroundHorizonDiagnostic {
     observed_negative: Option<Box<GroundKnownNegative>>,
     #[serde(skip)]
     cursor_indices: Vec<Option<usize>>,
+}
+
+impl GroundHorizonDiagnostic {
+    /// Only the same zero-positive strict Separating witness, with its
+    /// captured asset identity, can seed an advisory recovery episode.
+    pub fn separation_episode_blocker(&self) -> Option<SeparationEpisodeBlocker> {
+        let witness = self.separation?;
+        let negative = self.observed_negative.as_deref()?;
+        (self.checked_steps == 0
+            && self.positive_arc_yards == 0.
+            && negative.key.kind == GroundKnownNegativeKind::SeparationOnly
+            && negative.request == witness.request
+            && negative.key.from == witness.request.current
+            && negative.key.to == witness.step.next
+            && !negative.assets.assets.is_empty())
+        .then(|| SeparationEpisodeBlocker {
+            request: negative.request,
+            key: negative.key,
+            assets: std::sync::Arc::new(negative.assets.clone()),
+        })
+    }
 }
 
 fn route_length(points: &[[f32; 3]]) -> f32 {
@@ -9873,6 +9923,75 @@ pub fn crosses_exact_ground_portal(path: &[WorldPosition], portal: [Vec3; 2]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn separation_episode_blocker_is_exact_captured_advisory() {
+        let file =
+            std::env::temp_dir().join(format!("wow-separation-episode-{}", std::process::id()));
+        std::fs::write(&file, b"exact asset").unwrap();
+        let assets = VisionAssetEvidence::from_exact_assets([(
+            file.clone(),
+            crate::terrain::asset_identity(&file).unwrap(),
+        )])
+        .unwrap();
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: WorldPosition {
+                map: 0,
+                point: Vec3::new(0., 0., 0.),
+                orientation: 0.,
+            },
+            destination: Vec3::new(5., 0., 0.),
+            maximum_step: 0.7,
+            acceptable_range: 0.6,
+            use_3d_arrival: true,
+        };
+        let step = MovementStep {
+            next: Vec3::new(0.7, 0., 0.),
+            ground_heights: None,
+            remaining: 5.,
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: request.destination,
+        };
+        let mut diagnostic = GroundHorizonDiagnostic {
+            separation: Some(GroundSeparationWitness { request, step }),
+            observed_negative: Some(Box::new(GroundKnownNegative {
+                request,
+                key: GroundKnownNegativeKey {
+                    kind: GroundKnownNegativeKind::SeparationOnly,
+                    from: request.current,
+                    to: step.next,
+                },
+                assets,
+                hole_support: None,
+            })),
+            ..Default::default()
+        };
+        let token = diagnostic.separation_episode_blocker().unwrap();
+        assert!(token.current(
+            request.context,
+            request.current,
+            request.destination,
+            request.acceptable_range
+        ));
+        assert!(!token.current(request.context, request.current, request.destination, 1.));
+        diagnostic.checked_steps = 1;
+        assert!(diagnostic.separation_episode_blocker().is_none());
+        diagnostic.checked_steps = 0;
+        diagnostic.observed_negative.as_mut().unwrap().key.kind =
+            GroundKnownNegativeKind::StaticBlocked;
+        assert!(diagnostic.separation_episode_blocker().is_none());
+        std::fs::remove_file(file).unwrap();
+        assert!(!token.current(
+            request.context,
+            request.current,
+            request.destination,
+            request.acceptable_range
+        ));
+    }
+
     #[test]
     fn candidate_observation_only_counts_exact_contiguous_checked_strips() {
         let request = GroundStaticJoinRequest {
