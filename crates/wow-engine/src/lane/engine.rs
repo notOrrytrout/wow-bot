@@ -15453,7 +15453,92 @@ impl LaneEngine {
                             }
                             proof
                         };
-                    let recovery = |stop: &(dyn Fn() -> bool + Sync), extended: bool| {
+                    let try_rejoin = |source: ground_candidate::ObstructionSource<'_>,
+                                      allow_openings: bool| {
+                        let projected = directed_projected?;
+                        let (family, origin, recovery_source) = match source {
+                            ground_candidate::ObstructionSource::Retained(h) => {
+                                ("retained", h, false)
+                            }
+                            ground_candidate::ObstructionSource::Recovery(h) => {
+                                ("recovery", h, true)
+                            }
+                        };
+
+                        if !directed_stop()
+                            && let Some((mut preferred, evidence)) =
+                                ground_candidate::prove_directed_obstruction_rejoin(
+                                    &controller,
+                                    candidate_scope,
+                                    source,
+                                    projected,
+                                    &risk,
+                                    |key, strips| {
+                                        let Some(blocks) = feedback.as_ref() else {
+                                            return Vec::new();
+                                        };
+                                        if !allow_openings || directed_stop() {
+                                            return Vec::new();
+                                        }
+                                        let (mut vias, resurveyed) = controller
+                                            .separation_openings(
+                                                key,
+                                                endpoint,
+                                                player,
+                                                survey.as_deref(),
+                                                &directed_stop,
+                                            );
+                                        let surveyed = vias.len();
+                                        for point in
+                                            wow_navigation::MovementController::separation_flanks(
+                                                key,
+                                            )
+                                        {
+                                            if !vias.contains(&point) {
+                                                vias.push(point);
+                                            }
+                                        }
+                                        blocks.filter(endpoint, &mut vias, |p| *p);
+                                        // A recovery search shares the legacy enumeration budget.
+                                        // Try one independent opening and resume on failure.
+                                        if recovery_source {
+                                            vias.truncate(1);
+                                        }
+                                        if let Some(logger) = candidate_logger.as_ref() {
+                                            logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_separation_openings",serde_json::json!({
+                                                "movement_id":candidate_scope.movement,"revision":candidate_scope.installed_revision,"obstruction":key,"origin_family":family,"source_segment":origin.segment.rejection_identity(),"checked_strips":strips,"surveyed":surveyed,"resurveyed":resurveyed,"proposals":vias.len(),"remaining_us":directed_optional_budget.saturating_sub(started_at.elapsed()).as_micros()
+                                            }));
+                                        }
+                                        vias
+                                    },
+                                    &directed_stop,
+                                )
+                            && stitched
+                                .as_ref()
+                                .is_none_or(|(proof, _)| proof.assets_current())
+                            && !directed_stop()
+                        {
+                            if let Some((proof, _)) = stitched.as_ref() {
+                                preferred.bind_directed_rejoin_stitch(
+                                    proof,
+                                    speed.expect("captured finite stitch speed"),
+                                );
+                            }
+                            if let Some(logger) = candidate_logger.as_ref() {
+                                logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_directed_suffix_rejoin_prepared",
+                                    serde_json::json!({"movement_id":candidate_scope.movement,"work_id":candidate_scope.work,
+                                        "future_seam":endpoint,"goal":request.destination,"revision":candidate_scope.installed_revision,
+                                        "proof":evidence,"elapsed_us":started_at.elapsed().as_micros(),
+                                        "headroom_ms":directed_optional_budget.as_millis(),"actual_install_required":true}));
+                            }
+                            return Some(preferred);
+                        }
+                        None
+                    };
+                    let recovery = |stop: &(dyn Fn() -> bool + Sync),
+                                    extended: bool,
+                                    has_incumbent: bool| {
+                        let mut tried_feedback = false;
                         let mut proof = None;
                         let mut reverse_fallback: Option<(
                             wow_navigation::GroundCandidateScore,
@@ -15482,6 +15567,28 @@ impl LaneEngine {
                                     "evidence":observe_rolling(RollingEvidenceSource::RollingRecovery,Some(&next),stop()).map(|e|e.summary()),
                                     "legacy_ready":promising,"decision_applied":false
                                 }));
+                            }
+                            // Only the recovery proof owns this obstruction. A verified
+                            // replacement cannot displace a retained ordinary incumbent.
+                            if !promising && !extended && directed_scope && !tried_feedback
+                                && !directed_stop() && !stop() && directed_projected.is_some()
+                                && next.segment.directed_corridor().is_some()
+                                && matches!(wow_navigation::GroundCandidateObservation::from_checked(request,Some(&next),None,false).continuation,
+                                    wow_navigation::GroundObservedContinuation::KnownNegative(key) if key.kind==wow_navigation::GroundKnownNegativeKind::SeparationOnly)
+                            {
+                                tried_feedback = true;
+                                let generated = try_rejoin(ground_candidate::ObstructionSource::Recovery(&next), true);
+                                if let Some(logger)=candidate_logger.as_ref() {
+                                    logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_recovery_obstruction_search",serde_json::json!({
+                                        "movement_id":candidate_scope.movement,"revision":candidate_scope.installed_revision,
+                                        "source_segment":next.segment.rejection_identity(),"verified":generated.is_some(),
+                                        "has_incumbent":has_incumbent,"remaining_us":directed_optional_budget.saturating_sub(started_at.elapsed()).as_micros()
+                                    }));
+                                }
+                                if !has_incumbent && !stop() && let Some(verified) = generated {
+                                    proof = Some(verified);
+                                    return true;
+                                }
                             }
                             if !promising || (extended && projected.as_ref().is_none_or(|trail| {
                                 !prepared_horizon_chain_reaches_goal(&next, request, trail, &risk)
@@ -15677,72 +15784,15 @@ impl LaneEngine {
                                 serde_json::json!({"movement_id":candidate_scope.movement,"future_seam":endpoint,
                                 "elapsed_us":started_at.elapsed().as_micros(),"soft_stopped":directed_stop()}));
                         }
-                        if !directed_stop()
-                            && let Some((mut preferred, evidence)) =
-                                ground_candidate::prove_directed_obstruction_rejoin(
-                                    &controller,
-                                    candidate_scope,
-                                    incumbent,
-                                    projected,
-                                    &risk,
-                                    |key, strips| {
-                                        let Some(blocks) = feedback.as_ref() else {
-                                            return Vec::new();
-                                        };
-                                        if legacy_ready || directed_stop() {
-                                            return Vec::new();
-                                        }
-                                        let (mut vias, resurveyed) = controller
-                                            .separation_openings(
-                                                key,
-                                                endpoint,
-                                                player,
-                                                survey.as_deref(),
-                                                &directed_stop,
-                                            );
-                                        let surveyed = vias.len();
-                                        for point in
-                                            wow_navigation::MovementController::separation_flanks(
-                                                key,
-                                            )
-                                        {
-                                            if !vias.contains(&point) {
-                                                vias.push(point);
-                                            }
-                                        }
-                                        blocks.filter(endpoint, &mut vias, |p| *p);
-                                        if let Some(logger) = candidate_logger.as_ref() {
-                                            logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_separation_openings",serde_json::json!({
-                                                "movement_id":candidate_scope.movement,"revision":candidate_scope.installed_revision,"obstruction":key,"checked_strips":strips,"surveyed":surveyed,"resurveyed":resurveyed,"proposals":vias.len(),"remaining_us":directed_optional_budget.saturating_sub(started_at.elapsed()).as_micros()
-                                            }));
-                                        }
-                                        vias
-                                    },
-                                    &directed_stop,
-                                )
-                            && stitched
-                                .as_ref()
-                                .is_none_or(|(proof, _)| proof.assets_current())
-                            && !directed_stop()
-                        {
-                            if let Some((proof, _)) = stitched.as_ref() {
-                                preferred.bind_directed_rejoin_stitch(
-                                    proof,
-                                    speed.expect("captured finite stitch speed"),
-                                );
-                            }
-                            if let Some(logger) = candidate_logger.as_ref() {
-                                logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_directed_suffix_rejoin_prepared",
-                                    serde_json::json!({"movement_id":candidate_scope.movement,"work_id":candidate_scope.work,
-                                        "future_seam":endpoint,"goal":request.destination,"revision":candidate_scope.installed_revision,
-                                        "proof":evidence,"elapsed_us":started_at.elapsed().as_micros(),
-                                        "headroom_ms":directed_optional_budget.as_millis(),"actual_install_required":true}));
-                            }
+                        if let Some(preferred) = try_rejoin(
+                            ground_candidate::ObstructionSource::Retained(incumbent),
+                            !legacy_ready,
+                        ) {
                             return Some(preferred);
                         }
                         // No stronger current directed proof: preserve the
                         // existing readiness and recovery policy and deadline.
-                        if !legacy_ready && let Some(legacy) = recovery(stop, false) {
+                        if !legacy_ready && let Some(legacy) = recovery(stop, false, true) {
                             if ordinary_published
                                 && !stop()
                                 && stitched
@@ -15913,7 +15963,7 @@ impl LaneEngine {
                         }
                         (!bypass_stopped()).then_some(proof)
                     };
-                    let legacy_recovery = recovery(stop, extended);
+                    let legacy_recovery = recovery(stop, extended, next.is_some());
                     #[cfg(test)]
                     if std::env::var_os("WOW_SYNTHETIC_MAZE_DIAGNOSTICS").is_some()
                         && terminal_static_fallback

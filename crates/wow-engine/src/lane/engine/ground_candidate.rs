@@ -495,7 +495,13 @@ fn extend_existing_candidate(
                 && !stop()
                 && let Some(last) = chain.last_mut()
             {
-                last.retain_zero_directed_obstruction(next_request, &diagnostic);
+                let retained = last.retain_zero_directed_obstruction(next_request, &diagnostic);
+                tracing::trace!(?here, ?diagnostic.stage, ?diagnostic.step_reason, retained, "checked chain extension ended");
+                #[cfg(test)]
+                eprintln!(
+                    "chain extension ended at {:?} stage={:?} reason={:?} checked_steps={} typed={retained}",
+                    here.point, diagnostic.stage, diagnostic.step_reason, diagnostic.checked_steps
+                );
             }
             break;
         };
@@ -707,33 +713,44 @@ pub(super) fn verify_existing_arrival_preference(
     })
 }
 
+/// The physical evidence belongs to the generating path. A recovery
+/// witness must never be attached to the retained ordinary horizon.
+#[derive(Clone, Copy)]
+pub(super) enum ObstructionSource<'a> {
+    Retained(&'a CheckedGroundHorizon),
+    Recovery(&'a CheckedGroundHorizon),
+}
+
 /// An opening is only a proposal. Both witness types require the same
 /// independent later portal crossing and checked onward continuation.
 pub(super) fn prove_directed_obstruction_rejoin(
     controller: &wow_navigation::MovementController,
     scope: CandidateScope,
-    incumbent: &CheckedGroundHorizon,
+    source: ObstructionSource<'_>,
     history: &Trail,
     risk: &GroundRouteRisk,
     openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
-    let mut old =
-        extend_existing_candidate(controller, scope, incumbent, history, risk, stop, true)?;
-    let ordinary = CandidateEvidence::observe(
-        scope,
-        CandidateSource::Ordinary,
-        Some(&old),
-        false,
-        history,
-        risk,
-    );
-    let known = ordinary.observation.continuation;
+    let (mut old, family) = match source {
+        ObstructionSource::Retained(first) => (
+            extend_existing_candidate(controller, scope, first, history, risk, stop, true)?,
+            CandidateSource::Ordinary,
+        ),
+        ObstructionSource::Recovery(first) => (first.clone(), CandidateSource::RollingRecovery),
+    };
+    let witness = CandidateEvidence::observe(scope, family, Some(&old), false, history, risk);
+    let known = witness.observation.continuation;
     let GroundObservedContinuation::KnownNegative(key) = known else {
         return None;
     };
-    if !ordinary.is_checked()
-        || ordinary.reverses_checked_strip
+    if matches!(source, ObstructionSource::Recovery(_))
+        && key.kind != GroundKnownNegativeKind::SeparationOnly
+    {
+        return None;
+    }
+    if !witness.is_checked()
+        || witness.reverses_checked_strip
         || !matches!(
             key.kind,
             GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly
@@ -749,7 +766,7 @@ pub(super) fn prove_directed_obstruction_rejoin(
             .map(|(index, pose)| (Some(index), pose.point))
             .collect(),
         GroundKnownNegativeKind::SeparationOnly => {
-            openings(key, ordinary.observation.checked_strips)
+            openings(key, witness.observation.checked_strips)
                 .into_iter()
                 .map(|point| (None, point))
                 .collect()
@@ -872,7 +889,7 @@ pub(super) fn prove_directed_obstruction_rejoin(
             reject("current");
             continue;
         }
-        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"old":ordinary.summary(),"candidate":current.summary(),"relation":relation.summary()});
+        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"source":format!("{family:?}"),"old":witness.summary(),"candidate":current.summary(),"relation":relation.summary()});
         candidate.mark_directed_rejoin(old, relation);
         return Some((candidate, summary));
     }

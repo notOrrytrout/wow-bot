@@ -2590,11 +2590,33 @@ async fn directed_coldridge_late_seam_exact_retained_diagnostic() {
         let check = ground_candidate::prove_directed_obstruction_rejoin(
             &controller,
             scope,
-            old,
+            ground_candidate::ObstructionSource::Retained(old),
             &projected,
             &risk,
             |_, _| Vec::new(),
             &stop,
+        );
+        let (candidate, summary) = check
+            .as_ref()
+            .expect("later crossing with an independent onward strip");
+        let relation = &summary["relation"];
+        assert_eq!(relation["strict_strip"], 2);
+        assert_eq!(relation["independent_successor_strips"], 1);
+        assert_eq!(relation["actor_receipt"], false);
+        assert_eq!(relation["movement_authority"], false);
+        let mut truncated = candidate.clone();
+        let crossing = truncated
+            .prepared
+            .as_deref_mut()
+            .unwrap()
+            .prepared
+            .as_deref_mut()
+            .unwrap();
+        crossing.prepared = None;
+        assert!(
+            controller
+                .projected_suffix_rejoin(request, old, &truncated, &|| false)
+                .is_none()
         );
         eprintln!(
             "LATE SEAM ACTUAL SHARED CANDIDATE PROOF {:?} elapsed {:?}",
@@ -3077,7 +3099,7 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
     let result = ground_candidate::prove_directed_obstruction_rejoin(
         &controller,
         scope,
-        &incumbent,
+        ground_candidate::ObstructionSource::Retained(&incumbent),
         &projected,
         &risk,
         |_, _| Vec::new(),
@@ -5243,11 +5265,154 @@ async fn directed_separation_alternate_actual_predecessor() {
         record(464)["observed_continuation"]["continuation"]["known_negative"]
     );
     assert!(feedback["remaining_us"].as_u64().unwrap() > 0);
+    assert_eq!(feedback["origin_family"], "retained");
     assert!(feedback["proposals"].as_u64().unwrap() > 0);
     assert!(moves > 0);
     let captured = feedback;
     eprintln!(
         "SEP_ALTERNATE_FOCUSED actual moves{moves} stops{stops} current{:?} scope{captured:?}",
         engine.state.authoritative.position.player
+    );
+}
+
+#[test]
+#[ignore = "requires the archived preview6 2160 recovery trace and deployed offline geometry"]
+fn directed_recovery_obstruction_generation() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let controller = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let records = fs::read_to_string(std::env::var_os("WOW_RECOVERY_CAPTURE").unwrap())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let index = records
+        .iter()
+        .position(|r| {
+            r["record_type"] == "movement_directed_candidate_observed"
+                && r["source"] == "RollingRecovery"
+                && r["observed_continuation"]["continuation"]["known_negative"]["kind"]
+                    == "separation_only"
+                && r["shared_evidence"]["meaningful_reverse"] == false
+        })
+        .unwrap();
+    let capture = &records[index];
+    let previous = |kind: &str| {
+        records[..index]
+            .iter()
+            .rev()
+            .find(|r| {
+                r["record_type"] == kind
+                    && r["movement_id"] == capture["movement_id"]
+                    && r["work_id"] == capture["work_id"]
+                    && if kind == "movement_directed_candidate_observed" {
+                        r["source"] == "RollingRetained"
+                            && r["revision"] == capture["revision"]
+                            && r["origin"] == capture["origin"]
+                    } else {
+                        r["future_seam"] == capture["origin"]
+                    }
+            })
+            .unwrap()
+    };
+    let timing = previous("movement_directed_comparison_scope");
+    let retained = previous("movement_directed_candidate_observed");
+    assert_ne!(
+        capture["checked"]["identity"],
+        retained["checked"]["identity"]
+    );
+    let request = wow_navigation::GroundStaticJoinRequest {
+        current: serde_json::from_value(capture["origin"].clone()).unwrap(),
+        context: wow_navigation::GroundPreviewContext {
+            stamp: serde_json::from_value(capture["stamp"].clone()).unwrap(),
+            character: capture["character"].as_u64().unwrap(),
+        },
+        destination: serde_json::from_value(capture["goal"].clone()).unwrap(),
+        maximum_step: 0.7,
+        acceptable_range: capture["range"].as_f64().unwrap() as f32,
+        use_3d_arrival: capture["use_3d_arrival"].as_bool().unwrap(),
+    };
+    let scope = ground_candidate::CandidateScope {
+        request,
+        movement: capture["movement_id"].as_u64().unwrap(),
+        work: capture["work_id"].as_u64().unwrap(),
+        installed_revision: capture["revision"].as_u64(),
+    };
+    let risk = ground_effect_route::GroundRouteRisk::default();
+    let mut history = ground_history::Trail::default();
+    for r in records
+        .iter()
+        .take(index)
+        .filter(|r| r["record_type"] == "movement_step_selected")
+    {
+        history.observe(serde_json::from_value(r["from"].clone()).unwrap());
+        history.observe(serde_json::from_value(r["to"].clone()).unwrap());
+    }
+    history.observe(request.current.point);
+    let start = Instant::now();
+    let reconstruct = || start.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let raw = controller
+        .local_ground_alternate(request, &reconstruct, |p| {
+            p.rejection_identity()["identity"] == capture["raw"]["identity"]
+        })
+        .expect("exact recovery route");
+    let source = controller
+        .checked_ground_horizon(&raw, request, &reconstruct, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    assert_eq!(
+        source.segment.rejection_identity()["identity"],
+        capture["checked"]["identity"]
+    );
+    let budget = Duration::from_millis(timing["optional_ms"].as_u64().unwrap()).saturating_sub(
+        Duration::from_millis(
+            timing["elapsed_ms"].as_u64().unwrap() + capture["unix_ms"].as_u64().unwrap()
+                - timing["unix_ms"].as_u64().unwrap(),
+        ),
+    );
+    let start = Instant::now();
+    let mut generated = false;
+    let stop = || start.elapsed() >= budget;
+    let result = ground_candidate::prove_directed_obstruction_rejoin(
+        &controller,
+        scope,
+        ground_candidate::ObstructionSource::Recovery(&source),
+        &history,
+        &risk,
+        |key, _| {
+            assert_eq!(
+                serde_json::to_value(key).unwrap(),
+                capture["observed_continuation"]["continuation"]["known_negative"]
+            );
+            let (mut points, _) =
+                controller.separation_openings(key, request.current, request.current, None, &stop);
+            points.extend(wow_navigation::MovementController::separation_flanks(key));
+            points.truncate(1);
+            generated = !stop() && !points.is_empty();
+            points
+        },
+        &stop,
+    );
+    assert!(generated);
+    eprintln!(
+        "recovery feedback budget {budget:?} elapsed {:?} verified {}",
+        start.elapsed(),
+        result.is_some()
+    );
+    assert!(
+        ground_candidate::prove_directed_obstruction_rejoin(
+            &controller,
+            scope,
+            ground_candidate::ObstructionSource::Recovery(&source),
+            &history,
+            &risk,
+            |_, _| panic!("expired search"),
+            &|| true
+        )
+        .is_none()
     );
 }

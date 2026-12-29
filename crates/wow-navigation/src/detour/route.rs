@@ -952,9 +952,18 @@ pub(super) fn corridor_surface_route(
     sample_spacing: f32,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<DetourPoint>> {
-    match funnel_corridor_surface_route(tiles, graph, corridor, start, end, sample_spacing, true) {
+    match funnel_corridor_surface_route(
+        tiles,
+        graph,
+        corridor,
+        [start, end],
+        sample_spacing,
+        true,
+        cancelled,
+    ) {
         Ok(route) => Ok(route),
         Err(rounded_error) => {
+            ensure_route_not_cancelled(cancelled)?;
             tracing::debug!(
                 %rounded_error,
                 corridor_polygons = corridor.len(),
@@ -964,13 +973,14 @@ pub(super) fn corridor_surface_route(
                 tiles,
                 graph,
                 corridor,
-                start,
-                end,
+                [start, end],
                 sample_spacing,
                 false,
+                cancelled,
             ) {
                 Ok(route) => Ok(route),
                 Err(error) => {
+                    ensure_route_not_cancelled(cancelled)?;
                     if corridor.len() >= 8
                         && let Ok(segmented) = segmented_funnel_corridor_surface_route(
                             tiles,
@@ -992,6 +1002,7 @@ pub(super) fn corridor_surface_route(
                         );
                         return Ok(segmented);
                     }
+                    ensure_route_not_cancelled(cancelled)?;
                     let fallback = corridor_midpoint_surface_route(
                         tiles,
                         graph,
@@ -1025,11 +1036,12 @@ pub(super) fn funnel_corridor_surface_route(
     tiles: &[DetourTile],
     graph: &HashMap<PolygonRef, Vec<GraphEdge>>,
     corridor: &[PolygonRef],
-    start: DetourPoint,
-    end: DetourPoint,
+    [start, end]: [DetourPoint; 2],
     sample_spacing: f32,
     round_corners: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<DetourPoint>> {
+    ensure_route_not_cancelled(cancelled)?;
     let first = *corridor.first().context("navigation corridor is empty")?;
     let last = *corridor.last().context("navigation corridor is empty")?;
     let start = surface_point_in_polygon(tiles, first, start)?;
@@ -1080,7 +1092,9 @@ pub(super) fn funnel_corridor_surface_route(
     route.push(first_surface);
 
     for pair in steering_points.windows(2) {
-        append_corridor_surface_segment(tiles, corridor, pair[0], pair[1], spacing, &mut route)?;
+        append_corridor_surface_segment(
+            tiles, corridor, pair[0], pair[1], spacing, &mut route, cancelled,
+        )?;
     }
     validate_corridor_order(tiles, graph, corridor, &route)?;
 
@@ -1318,11 +1332,19 @@ fn segmented_funnel_corridor_surface_route(
 ) -> Result<Vec<DetourPoint>> {
     ensure_route_not_cancelled(cancelled)?;
     if depth > 0
-        && let Ok(route) =
-            funnel_corridor_surface_route(tiles, graph, corridor, start, end, sample_spacing, false)
+        && let Ok(route) = funnel_corridor_surface_route(
+            tiles,
+            graph,
+            corridor,
+            [start, end],
+            sample_spacing,
+            false,
+            cancelled,
+        )
     {
         return Ok(route);
     }
+    ensure_route_not_cancelled(cancelled)?;
     if corridor.len() < 8 || depth >= 4 {
         return corridor_midpoint_surface_route(
             tiles,
@@ -1535,7 +1557,9 @@ pub(super) fn corridor_midpoint_surface_route(
                     pair[1],
                     spacing,
                     &mut smoothed,
+                    cancelled,
                 ) {
+                    ensure_route_not_cancelled(cancelled)?;
                     tracing::debug!(
                         %error,
                         corridor_polygons = corridor.len(),
@@ -1663,9 +1687,11 @@ fn smooth_local_corridor_zigzags(
                     end,
                     PROBE_SPACING_YARDS,
                     &mut piece,
+                    cancelled,
                 )
                 .is_err()
                 {
+                    ensure_route_not_cancelled(cancelled)?;
                     continue;
                 }
                 let Some(projected_end) = piece.last_mut() else {
@@ -2140,11 +2166,13 @@ pub(super) fn append_corridor_surface_segment(
     end: DetourPoint,
     sample_spacing: f32,
     route: &mut Vec<DetourPoint>,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<()> {
     crate::timing::measure(
         |t| &mut t.collision_validation_us,
         || {
             append_sampled_surface_segment(start, end, sample_spacing, route, |point| {
+                ensure_route_not_cancelled(cancelled)?;
                 corridor_surface_with_grade(tiles, corridor, point)
                     .context("funnel shortcut leaves the walkable navigation corridor")
             })
@@ -2475,6 +2503,40 @@ mod tests {
             };
             assert!(length(&selected) <= 1.25 * length(&direct));
         }
+    }
+
+    #[test]
+    fn cancelled_funnel_sampling_cannot_fall_back_to_an_execution_route() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tiles = [ordinary_surface_grid(
+            &[(0, 0, 0), (1, 0, 0), (2, 0, 0)],
+            0.,
+        )];
+        let graph = build_graph(&tiles, false, &|| false).unwrap();
+        let corridor = [0, 1, 2].map(|polygon| PolygonRef { tile: 0, polygon });
+        let start = DetourPoint {
+            x: 1.,
+            y: 0.,
+            z: 2.,
+        };
+        let end = DetourPoint {
+            x: 11.,
+            y: 0.,
+            z: 2.,
+        };
+        let calls = AtomicUsize::new(0);
+        let result =
+            corridor_surface_route(&tiles, graph.edges(), &corridor, start, end, 0.5, &|| {
+                calls.fetch_add(1, Ordering::Relaxed) >= 4
+            });
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<NavigationError>(),
+            Some(NavigationError::Cancelled)
+        ));
+        let clear =
+            corridor_surface_route(&tiles, graph.edges(), &corridor, start, end, 0.5, &|| false)
+                .unwrap();
+        assert_eq!(clear.last(), Some(&end));
     }
 
     #[test]
