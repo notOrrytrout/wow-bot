@@ -6134,3 +6134,541 @@ async fn coldridge_q2160_later_normal_portal_actual_lane() {
         engine.state.authoritative.position.player, selected["elapsed_us"]
     );
 }
+
+// Separate synthetic AoE trap. Geometry and movement receipts use actual
+// navigation/lane code; the bounded damage model below is test-only and is
+// never installed in the production risk gate.
+mod aoe_trapdoor {
+    use super::*;
+    use wow_policy::risk::ground_effects::{
+        GroundEffectRisk, GroundEffects, observed_hostile_ground_effects_from_state,
+    };
+    use wow_state::{
+        entities::{EntityKind, EntityState},
+        ground_effects::GroundEffectObservation,
+    };
+
+    const EFFECT: EntityId = EntityId(3);
+    const CASTER: EntityId = EntityId(2);
+    fn corridor(closed: bool, alternative: bool) -> Maze {
+        let mut cells: Vec<_> = (0..12).map(|x| (x, 0)).collect();
+        if alternative {
+            cells.extend((0..12).flat_map(|x| (1..=3).map(move |y| (x, y))));
+        }
+        let mut walls = Vec::new();
+        for &(cx, cy) in &cells {
+            let x = X + cx as f32 * CELL;
+            let y = Y + cy as f32 * CELL;
+            for (dx, dy, a, b) in [
+                (0, -1, [x - 0.75, y - 0.75], [x + CELL + 0.75, y - 0.75]),
+                (
+                    1,
+                    0,
+                    [x + CELL + 0.75, y - 0.75],
+                    [x + CELL + 0.75, y + CELL + 0.75],
+                ),
+                (
+                    0,
+                    1,
+                    [x - 0.75, y + CELL + 0.75],
+                    [x + CELL + 0.75, y + CELL + 0.75],
+                ),
+                (-1, 0, [x - 0.75, y - 0.75], [x - 0.75, y + CELL + 0.75]),
+            ] {
+                if !cells.contains(&(cx + dx, cy + dy)) {
+                    walls.push((a, b));
+                }
+            }
+        }
+        if closed {
+            walls.push((
+                [X + 8., Y - 0.75],
+                [X + 8., Y + if alternative { 16. } else { CELL } + 0.75],
+            ));
+        }
+        Maze::write_fixture(
+            Maze::fixture_root(),
+            cells,
+            walls,
+            center((0, 0)),
+            center((11, 0)),
+        )
+    }
+    fn effect() -> EntityState {
+        EntityState {
+            id: EFFECT,
+            position: Some(place(Vec3::new(X + 22., Y + 2., 0.))),
+            ground_effect: Some(Box::new(GroundEffectObservation {
+                caster: CASTER,
+                spell_id: 5740,
+                position: place(Vec3::new(X + 22., Y + 2., 0.)),
+                radius_yards: 4.,
+                server_cast_time_ms: Some(1),
+                observed_at_ms: Millis::wall_clock_now().0,
+                expires_at_ms: None,
+            })),
+            ..Default::default()
+        }
+    }
+    fn initial_state(start: WorldPosition) -> wow_state::AuthoritativeState {
+        let mut s = wow_state::AuthoritativeState::default();
+        s.session.in_world = true;
+        s.session.character_guid = Some(1);
+        s.session.world_entry_revision = Some(StateRevision(0));
+        s.position.player = Some(start);
+        s.position.client_time = 100;
+        s.position.run_speed_yards_per_second = Some(7.);
+        s.position.provenance = MovementProvenance::Server;
+        s.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        s.transport.attached = Some(false);
+        s.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                kind: EntityKind::Player,
+                position: Some(start),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        s.entities.0.insert(
+            CASTER,
+            EntityState {
+                id: CASTER,
+                kind: EntityKind::Unit,
+                hostile: true,
+                ..Default::default()
+            },
+        );
+        s
+    }
+    fn observed(s: &wow_state::AuthoritativeState) -> GroundEffects {
+        observed_hostile_ground_effects_from_state(s, Millis::wall_clock_now().0)
+    }
+
+    // Independent full physical proof from exact accepted entry. Each next
+    // horizon starts at prior proof endpoint, not a credited player position.
+    fn strict_chain(maze: &Maze, start: WorldPosition, via: Option<Vec3>) -> Option<Vec<Vec3>> {
+        let c = maze.controller();
+        let mut raw = if let Some(via) = via {
+            c.plan_ground_route_via(start, via, maze.goal.point, &|| false)
+                .ok()?
+        } else {
+            c.plan_route_cancellable(start, maze.goal.point, &|| false)
+                .ok()?
+        };
+        let mut from = start;
+        let mut result = Vec::new();
+        for _ in 0..10 {
+            let req = wow_navigation::GroundStaticJoinRequest {
+                context: wow_navigation::GroundPreviewContext {
+                    stamp: ValidityStamp::default(),
+                    character: 1,
+                },
+                current: from,
+                destination: maze.goal.point,
+                maximum_step: 0.7,
+                acceptable_range: 0.6,
+                use_3d_arrival: true,
+            };
+            let proof =
+                c.checked_ground_horizon(&raw, req, &|| false, |f, t| maze.step_clear(f.point, t))?;
+            let mut last = from.point;
+            for &p in proof.segment.points() {
+                if p == last {
+                    continue;
+                }
+                if last.distance(p) > 0.701 || !maze.step_clear(last, p) {
+                    return None;
+                }
+                result.push(p);
+                last = p;
+            }
+            if from == proof.endpoint {
+                return None;
+            }
+            from = proof.endpoint;
+            if from.point.distance(maze.goal.point) <= 0.6 {
+                return Some(result);
+            }
+            raw = proof.continuation_hint?;
+        }
+        None
+    }
+
+    // Actual unmodified engine enters the corridor. After a correlated
+    // accepted ground receipt, atomically change the synthetic collision
+    // model to close the rear door, then publish the hostile observation.
+    async fn baseline(known_hazard: bool) -> (WorldPosition, bool, usize) {
+        let open = corridor(false, false);
+        let closed = corridor(true, false);
+        let controller = open.controller();
+        let (mut engine, mut output) = test_engine(
+            Mission::goal(MissionId(1), "walk through synthetic AoE trap"),
+            initial_state(open.start),
+        );
+        engine.movement_controller = Some(controller.clone());
+        engine.observe_vision_player_pose(open.start, 100, true);
+        let work = engine.set_work(QuestWorkKey::TravelToObjective {
+            quest: 0,
+            objective: 0,
+            destination: open.goal,
+        });
+        engine.queue_world_movement(
+            open.goal,
+            0.6,
+            None,
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::SearchArea,
+        );
+        let mut trapped = None;
+        let mut moves = 0;
+        let began = Instant::now();
+        let mut stopped = 0;
+        while began.elapsed() < Duration::from_secs(18)
+            && moves < 150
+            && engine.pending_movement.is_some()
+        {
+            assert!(Box::pin(engine.tick_movement()).await);
+            let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
+            let current = engine.state.authoritative.position.player.unwrap();
+            let time = engine
+                .state
+                .authoritative
+                .position
+                .client_time
+                .wrapping_add(100);
+            match *action.command() {
+                GameplayCommand::MoveTo(point) => {
+                    assert!(controller.strictly_clear_ground_step(current, point));
+                    assert!(if trapped.is_some() {
+                        closed.step_clear(current.point, point)
+                    } else {
+                        open.step_clear(current.point, point)
+                    });
+                    if trapped.is_some() && known_hazard {
+                        assert_ne!(
+                            observed(&engine.state.authoritative).route_risk(current, &[point]),
+                            GroundEffectRisk::Intersects,
+                            "unmodified production must not authorize outside entry"
+                        );
+                    }
+                    let position = WorldPosition {
+                        point,
+                        orientation: (point.y - current.point.y).atan2(point.x - current.point.x),
+                        ..current
+                    };
+                    assert!(
+                        Box::pin(engine.handle(LaneMessage::DebugTransportResult {
+                            action: action.id(),
+                            accepted: true
+                        }))
+                        .await
+                    );
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            &engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(1),
+                            time,
+                            ProtocolObservation::PlayerPosition {
+                                position,
+                                moving: true,
+                                flags: 1,
+                                client_time: time
+                            }
+                        )))
+                        .await
+                    );
+                    assert_eq!(engine.state.authoritative.position.player, Some(position));
+                    moves += 1;
+                    if trapped.is_none() && point.x >= X + 10. {
+                        let model = open.root.join("vmaps/fixture.m2.vmo");
+                        let temp = model.with_extension("replacement");
+                        fs::copy(closed.root.join("vmaps/fixture.m2.vmo"), &temp).unwrap();
+                        fs::rename(temp, model).unwrap();
+                        trapped = Some(position);
+                        assert!(
+                            !closed.step_clear(
+                                Vec3::new(X + 8.7, Y + 2., 0.),
+                                Vec3::new(X + 7.7, Y + 2., 0.)
+                            ),
+                            "rear door closed"
+                        );
+                        if known_hazard {
+                            assert!(
+                                Box::pin(engine.handle(LaneMessage::Observation(
+                                    ProtocolObservation::EntityUpsert { entity: effect() }
+                                )))
+                                .await
+                            );
+                            assert_eq!(
+                                observed(&engine.state.authoritative).position_risk(position),
+                                GroundEffectRisk::ClearOfObserved
+                            );
+                        }
+                    }
+                }
+                GameplayCommand::FaceDirection { orientation } => {
+                    assert!(
+                        Box::pin(engine.handle(local_prediction_message(
+                            &engine,
+                            MovementProvenance::BotPrediction,
+                            EntityId(1),
+                            time,
+                            ProtocolObservation::FacingWritten {
+                                action: action.id(),
+                                mover: EntityId(1),
+                                position: WorldPosition {
+                                    orientation,
+                                    ..current
+                                }
+                            }
+                        )))
+                        .await
+                    );
+                }
+                GameplayCommand::StopMovement => {
+                    if trapped.is_some() && current.point.distance(open.goal.point) > 0.6 {
+                        stopped += 1;
+                    }
+                    settle_test_owned_stop(&mut engine, &action).await;
+                }
+                _ => panic!("unexpected action in fixture"),
+            }
+        }
+        engine.cancel_route_job();
+        let arrived = engine
+            .state
+            .authoritative
+            .position
+            .player
+            .unwrap()
+            .point
+            .distance(open.goal.point)
+            <= 0.6;
+        (
+            trapped.expect("actual accepted entry before closure"),
+            arrived,
+            stopped,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    struct DamageModel {
+        upper_per_tick: u32,
+        interval_ms: u64,
+        step_with_receipt_ms: u64,
+        reserve: u32,
+    }
+    #[derive(Clone, Copy)]
+    struct ModelReceipt {
+        index: usize,
+        position: Vec3,
+        owner: u64,
+        source: EntityId,
+        elapsed_ms: u64,
+        accepted: bool,
+    }
+    // Test-only conservative damage budget: charge every intersecting step
+    // including its full receipt-time bound; first tick may happen immediately.
+    // No heal, resist, immunity, expiry, or other favorable assumptions.
+    fn model_crossing(
+        start: WorldPosition,
+        path: &[Vec3],
+        effects: &GroundEffects,
+        model: Option<DamageModel>,
+        mut health: u32,
+        receipts: &[ModelReceipt],
+    ) -> Option<u32> {
+        let model = model?;
+        if model.interval_ms == 0
+            || model.step_with_receipt_ms == 0
+            || model.upper_per_tick == 0
+            || health <= model.reserve
+        {
+            return None;
+        }
+        // The fixture is one exact observed source, fresh for this modeled
+        // operation, and both departure and terminal are clear.
+        if effects.areas.len() != 1
+            || effects.areas[0].id != EFFECT
+            || effects.position_risk(start) != GroundEffectRisk::ClearOfObserved
+            || effects.position_risk(WorldPosition {
+                point: *path.last()?,
+                ..start
+            }) != GroundEffectRisk::ClearOfObserved
+            || receipts.len() != path.len()
+        {
+            return None;
+        }
+        let mut from = start;
+        let mut exposed = 0_u64;
+        let mut was_inside = false;
+        let mut exited = false;
+        for &point in path {
+            match effects.route_risk(from, &[point]) {
+                GroundEffectRisk::Unknown => return None,
+                GroundEffectRisk::Intersects => {
+                    if exited {
+                        return None;
+                    }
+                    was_inside = true;
+                    exposed = exposed.checked_add(model.step_with_receipt_ms)?;
+                }
+                GroundEffectRisk::ClearOfObserved => {
+                    if was_inside {
+                        exited = true;
+                    }
+                }
+            }
+            from.point = point;
+        }
+        if !was_inside {
+            return None;
+        }
+        let ticks = 1_u64.checked_add(exposed.div_ceil(model.interval_ms))?;
+        let budget = u32::try_from(ticks.checked_mul(u64::from(model.upper_per_tick))?).ok()?;
+        if health.checked_sub(budget)? < model.reserve {
+            return None;
+        }
+        // Model receipt fencing independently of the real engine; a failed,
+        // wrong-owner, out-of-order or corrected receipt retires the model.
+        from = start;
+        let mut charged = 0_u64;
+        let mut spent_ms = 0_u64;
+        for (index, (&point, receipt)) in path.iter().zip(receipts).enumerate() {
+            if !receipt.accepted
+                || receipt.index != index
+                || receipt.owner != 1
+                || receipt.source != EFFECT
+                || receipt.elapsed_ms > model.step_with_receipt_ms
+                || receipt.position != point
+            {
+                return None;
+            }
+            if effects.route_risk(from, &[point]) == GroundEffectRisk::Intersects {
+                spent_ms += model.step_with_receipt_ms;
+                let due = 1 + spent_ms.div_ceil(model.interval_ms);
+                let added =
+                    u32::try_from((due - charged) * u64::from(model.upper_per_tick)).ok()?;
+                health = health.checked_sub(added)?;
+                charged = due;
+                if health < model.reserve {
+                    return None;
+                }
+            }
+            from.point = point;
+        }
+        Some(health)
+    }
+
+    #[tokio::test]
+    async fn synthetic_aoe_trapdoor_known_lethal_unknown_and_safe_alternative() {
+        let (start, arrived, stops) = Box::pin(baseline(true)).await;
+        assert!(
+            !arrived && stops >= 1,
+            "current production known outside entry remains denied"
+        );
+        let (_, clear_arrived, _) = Box::pin(baseline(false)).await;
+        assert!(
+            clear_arrived,
+            "same physically walkable door trap without hazard"
+        );
+        let closed = corridor(true, false);
+        let mut state = initial_state(start);
+        state.entities.0.insert(EFFECT, effect());
+        let risks = observed(&state);
+        let path = strict_chain(&closed, start, None).expect("actual strict flat exit geometry");
+        assert_eq!(risks.route_risk(start, &path), GroundEffectRisk::Intersects);
+        assert!(!risks.allows_ground_route(start, &path, false));
+        assert!(!risks.allows_ground_route(start, &path, true));
+        // The only corridor row is four yards wide and the observed radius
+        // four yards covers its full transverse section at the center plane.
+        assert!(closed.cells.iter().all(|&(_, y)| y == 0));
+        let receipts: Vec<_> = path
+            .iter()
+            .enumerate()
+            .map(|(index, &position)| ModelReceipt {
+                index,
+                position,
+                owner: 1,
+                source: EFFECT,
+                elapsed_ms: 200,
+                accepted: true,
+            })
+            .collect();
+        let survivable = DamageModel {
+            upper_per_tick: 5,
+            interval_ms: 500,
+            step_with_receipt_ms: 200,
+            reserve: 20,
+        };
+        let remaining = model_crossing(start, &path, &risks, Some(survivable), 100, &receipts)
+            .expect("bounded synthetic model only, not production authority");
+        assert!((20..100).contains(&remaining));
+        assert!(model_crossing(start, &path, &risks, None, 100, &receipts).is_none());
+        assert!(
+            model_crossing(
+                start,
+                &path,
+                &risks,
+                Some(DamageModel {
+                    upper_per_tick: 80,
+                    ..survivable
+                }),
+                100,
+                &receipts
+            )
+            .is_none()
+        );
+        assert!(model_crossing(start, &path, &risks, Some(survivable), 20, &receipts).is_none());
+        let mut bad = receipts.clone();
+        bad[0].accepted = false;
+        assert!(model_crossing(start, &path, &risks, Some(survivable), 100, &bad).is_none());
+        bad[0].accepted = true;
+        bad[0].owner = 2;
+        assert!(model_crossing(start, &path, &risks, Some(survivable), 100, &bad).is_none());
+        let alternate = corridor(true, true);
+        let safe = strict_chain(&alternate, start, Some(Vec3::new(X + 22., Y + 13., 0.)))
+            .expect("actual clear alternate");
+        assert_eq!(
+            risks.route_risk(start, &safe),
+            GroundEffectRisk::ClearOfObserved
+        );
+        // Safe physical alternative always takes precedence even when the
+        // fixture damage budget would also permit the hazardous candidate.
+        let select = |safe_candidate: Option<&[Vec3]>| {
+            if safe_candidate.is_some_and(|points| {
+                risks.route_risk(start, points) == GroundEffectRisk::ClearOfObserved
+            }) {
+                Some("safe")
+            } else if model_crossing(start, &path, &risks, Some(survivable), 100, &receipts)
+                .is_some()
+            {
+                Some("modeled crossing")
+            } else {
+                None
+            }
+        };
+        assert!(risks.allows_ground_route(start, &safe, false));
+        assert_eq!(select(Some(&safe)), Some("safe"));
+        assert_eq!(select(None), Some("modeled crossing"));
+        bad[0].owner = 1;
+        bad[0].elapsed_ms = 201;
+        assert!(model_crossing(start, &path, &risks, Some(survivable), 100, &bad).is_none());
+        bad[0].elapsed_ms = 200;
+        bad[0].source = EntityId(99);
+        assert!(model_crossing(start, &path, &risks, Some(survivable), 100, &bad).is_none());
+        eprintln!(
+            "synthetic only: strict crossing {} steps, modeled health remaining {}, safe alternative {} steps",
+            path.len(),
+            remaining,
+            safe.len()
+        );
+    }
+}
