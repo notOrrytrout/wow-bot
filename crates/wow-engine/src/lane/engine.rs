@@ -1048,8 +1048,26 @@ struct PublishedHorizonIncumbent {
     kind: PublishedHorizonKind,
 }
 
+struct CompletedHorizon {
+    completed_at: Instant,
+    proof: wow_navigation::CheckedGroundHorizon,
+}
+
+impl CompletedHorizon {
+    fn spawn(
+        plan: impl FnOnce() -> Option<wow_navigation::CheckedGroundHorizon> + Send + 'static,
+    ) -> JoinHandle<Option<Self>> {
+        tokio::task::spawn_blocking(move || {
+            plan().map(|proof| Self {
+                completed_at: Instant::now(),
+                proof,
+            })
+        })
+    }
+}
+
 struct HorizonPlanTask {
-    task: JoinHandle<Option<wow_navigation::CheckedGroundHorizon>>,
+    task: JoinHandle<Option<CompletedHorizon>>,
     incumbent: Option<tokio::sync::oneshot::Receiver<PublishedHorizonIncumbent>>,
     timing: HorizonPlanTiming,
     directed_timing_cancelled: bool,
@@ -15046,11 +15064,37 @@ impl LaneEngine {
                     ..job.stamped.stamp
                 } == stamp
                 && job.stamped.value == rolling.endpoint;
+            // Polling is paced by movement. Only a finished, positive worker
+            // result carries its own completion time. Pending work, stage
+            // messages and empty results still expire on the lane clock.
+            let finished = horizon_job.task.is_finished();
+            let result = if finished {
+                (&mut horizon_job.task).await.ok().flatten()
+            } else {
+                None
+            };
+            let elapsed = result.as_ref().map_or_else(
+                || job.started_at.elapsed(),
+                |result| {
+                    result
+                        .completed_at
+                        .saturating_duration_since(job.started_at)
+                },
+            );
             let prior_cancelled = job.cancellation.is_cancelled();
             let timing_expired = !horizon_job
                 .timing
                 .speed_matches(self.state.authoritative.position.run_speed_yards_per_second)
-                || job.started_at.elapsed() > horizon_job.timing.hard;
+                || elapsed > horizon_job.timing.hard;
+            if (finished || endpoint_reached || timing_expired)
+                && let Some(logger) = &self.diagnostics
+            {
+                logger.record(DiagnosticStream::Navigation, self.state.lane, "movement_horizon_poll",
+                    serde_json::json!({"revision":rolling.revision,"finished":finished,
+                        "completed_us":result.as_ref().map(|_|elapsed.as_micros()),
+                        "poll_us":job.started_at.elapsed().as_micros(),"hard_us":horizon_job.timing.hard.as_micros(),
+                        "current":current,"cancelled":prior_cancelled,"expired":timing_expired,"at_seam":endpoint_reached}));
+            }
             if current && !prior_cancelled && timing_expired {
                 horizon_job.directed_timing_cancelled = true;
             }
@@ -15098,12 +15142,12 @@ impl LaneEngine {
                     }
                 }
             }
-            if horizon_job.task.is_finished() {
+            if finished {
                 let job = self.route_job.take().expect("finished horizon job");
                 let RoutePlanTask::Horizon(mut job_task) = job.task else {
                     unreachable!();
                 };
-                let prepared = job_task.task.await.ok().flatten();
+                let prepared = result.map(|result| result.proof);
                 if current && !job.cancellation.is_cancelled() {
                     if let Some(mut receiver) = job_task.stage_result.take() {
                         if let Ok(prepared) = receiver.try_recv()
@@ -15848,7 +15892,7 @@ impl LaneEngine {
                         projected.is_some()
                     );
                 }
-                let task = tokio::task::spawn_blocking(move || {
+                let task = CompletedHorizon::spawn(move || {
                     let _permit = permit;
                     let mut incumbent_tx = Some(incumbent_tx);
                     let cancelled =
@@ -16064,7 +16108,11 @@ impl LaneEngine {
                             wow_navigation::CheckedGroundHorizon,
                         )> = None;
                         let mut tie = 0_usize;
+                        let mut generated = 0usize;
+                        let mut checked_count = 0usize;
+                        let began = started_at.elapsed();
                         let _ = controller.local_ground_alternate(request, stop, |plan| {
+                            generated += 1;
                             let Some(mut next) = checked(plan, stop,RollingEvidenceSource::RollingRecovery) else {
                                 #[cfg(test)]
                                 if seam_diagnostic { eprintln!("LOWER SEAM ALTERNATE rejected raw={} elapsed_ms={} stop={}",plan.rejection_identity(),started_at.elapsed().as_millis(),stop()); }
@@ -16072,6 +16120,7 @@ impl LaneEngine {
                             };
                             #[cfg(test)]
                             if seam_diagnostic { eprintln!("LOWER SEAM ALTERNATE strict raw={} first={:?} points={:?} projected_return={:?} projected_reverse={:?} elapsed_ms={}",plan.rejection_identity(),next.endpoint,next.segment.points(),projected.as_ref().map(|trail|trail.returns_checked_horizon(next.segment.points())),projected.as_ref().map(|trail|trail.reverses_recent_departure(next.segment.points())),started_at.elapsed().as_millis()); }
+                            checked_count += 1;
                             let promising = controller.prepare_ground_continuation(
                                 &mut next,
                                 request,
@@ -16152,6 +16201,14 @@ impl LaneEngine {
                             proof = Some(next);
                             true
                         });
+                        if let Some(logger) = candidate_logger.as_ref() {
+                            logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_horizon_recovery_search",
+                                serde_json::json!({"revision":candidate_scope.installed_revision,"generated":generated,
+                                    "checked":checked_count,"prepared":proof.is_some(),"retreat":reverse_fallback.is_some(),
+                                    "started_us":began.as_micros(),"ended_us":started_at.elapsed().as_micros(),
+                                    "stopped":stop(),"cancelled":worker_token.is_cancelled(),"extended":extended,
+                                    "directed":directed_scope,"projected":directed_projected.is_some()}));
+                        }
                         proof.or_else(|| reverse_fallback.map(|(_, next)| next))
                     };
                     let ordinary = || {
@@ -71305,6 +71362,11 @@ mod tests {
     async fn rolling_horizon_anytime_incumbent_survives_pending_none_and_bad_preferred() {
         for scenario in [
             "pending",
+            "completed_on_deadline",
+            "completed_late",
+            "completed_cancelled",
+            "completed_stale",
+            "extended_completed_speed_changed",
             "none",
             "bad_preferred",
             "cancelled",
@@ -71351,7 +71413,11 @@ mod tests {
             incumbent.continuation_hint = None;
             incumbent.prepared = None;
             let expected = incumbent.endpoint;
-            let wrong = if scenario == "bad_preferred" {
+            let completed = scenario.contains("completed");
+            let started_at = Instant::now() - Duration::from_secs(2);
+            let result = if completed {
+                Some(incumbent.clone())
+            } else if scenario == "bad_preferred" {
                 let original = controller
                     .plan_route_cancellable(player, destination.point, &|| false)
                     .unwrap();
@@ -71372,12 +71438,14 @@ mod tests {
                 None
             };
             let (early_tx, early_rx) = tokio::sync::oneshot::channel();
-            early_tx
-                .send(PublishedHorizonIncumbent {
-                    proof: incumbent,
-                    kind: PublishedHorizonKind::LegacyTerminal,
-                })
-                .unwrap();
+            if !completed {
+                early_tx
+                    .send(PublishedHorizonIncumbent {
+                        proof: incumbent,
+                        kind: PublishedHorizonKind::LegacyTerminal,
+                    })
+                    .unwrap();
+            }
             let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
             let cancellation = crate::runtime::CancellationToken::new();
             let held = cancellation.clone();
@@ -71385,8 +71453,20 @@ mod tests {
                 tokio::select! { result=finish_rx=>result.ok().flatten(), _=held.cancelled()=>None }
             });
             let mut sender = Some(finish_tx);
-            if matches!(scenario, "none" | "bad_preferred") {
-                sender.take().unwrap().send(wrong).unwrap();
+            if completed || matches!(scenario, "none" | "bad_preferred") {
+                let completed_at = started_at
+                    + LEGACY_HORIZON_BUDGET
+                    + Duration::from_nanos(u64::from(scenario == "completed_late"));
+                assert!(
+                    sender
+                        .take()
+                        .unwrap()
+                        .send(result.map(|proof| CompletedHorizon {
+                            completed_at,
+                            proof
+                        }))
+                        .is_ok()
+                );
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !task.is_finished() {
                         tokio::task::yield_now().await;
@@ -71396,10 +71476,10 @@ mod tests {
                 .unwrap();
             }
             let mut stamp = engine.state.stamp();
-            if scenario == "stale" {
+            if scenario.ends_with("stale") {
                 stamp.ownership = stamp.ownership.next();
             }
-            if scenario == "cancelled" {
+            if scenario.ends_with("cancelled") {
                 cancellation.cancel();
             }
             let extended = scenario.starts_with("extended_");
@@ -71418,7 +71498,7 @@ mod tests {
                     .state
                     .authoritative
                     .position
-                    .run_speed_yards_per_second = Some(if scenario == "extended_speed_changed" {
+                    .run_speed_yards_per_second = Some(if scenario.ends_with("speed_changed") {
                     8.
                 } else {
                     7.
@@ -71441,7 +71521,11 @@ mod tests {
                     value: endpoint,
                 },
                 cancellation: cancellation.clone(),
-                started_at: Instant::now() - elapsed,
+                started_at: if completed {
+                    started_at
+                } else {
+                    Instant::now() - elapsed
+                },
                 deadline_exceeded: false,
                 turning_departure: None,
                 task: RoutePlanTask::Horizon(HorizonPlanTask {
@@ -71457,9 +71541,28 @@ mod tests {
                 .service_rolling_horizon(&mut movement, player, locomotion, &risk, true)
                 .await;
             assert_eq!(controller.installed_route_revision(), Some(revision));
+            if completed {
+                assert_eq!(
+                    movement
+                        .rolling_horizon
+                        .as_ref()
+                        .unwrap()
+                        .prepared
+                        .is_some(),
+                    scenario == "completed_on_deadline",
+                    "{scenario}"
+                );
+            }
             if matches!(
                 scenario,
-                "cancelled" | "stale" | "extended_speed_changed" | "extended_late"
+                "completed_cancelled"
+                    | "completed_late"
+                    | "completed_stale"
+                    | "extended_completed_speed_changed"
+                    | "cancelled"
+                    | "stale"
+                    | "extended_speed_changed"
+                    | "extended_late"
             ) {
                 assert!(
                     movement
@@ -71473,12 +71576,13 @@ mod tests {
                 continue;
             }
             assert!(
-                movement
-                    .rolling_horizon
-                    .as_ref()
-                    .unwrap()
-                    .incumbent
-                    .is_some(),
+                completed
+                    || movement
+                        .rolling_horizon
+                        .as_ref()
+                        .unwrap()
+                        .incumbent
+                        .is_some(),
                 "{scenario} incumbent survives"
             );
             for _ in 0..128 {
@@ -71608,7 +71712,16 @@ mod tests {
             });
             let mut sender = Some(finish_tx);
             if matches!(scenario, "none" | "bad_preferred") {
-                sender.take().unwrap().send(wrong).unwrap();
+                assert!(
+                    sender
+                        .take()
+                        .unwrap()
+                        .send(wrong.map(|proof| CompletedHorizon {
+                            completed_at: Instant::now(),
+                            proof
+                        }))
+                        .is_ok()
+                );
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !task.is_finished() {
                         tokio::task::yield_now().await;
