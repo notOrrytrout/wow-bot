@@ -14979,6 +14979,10 @@ impl LaneEngine {
                         installed_revision: Some(rolling.revision),
                     };
                     if !controller.localized_body_avoidance_current(&next, context, player)
+                        || !next.directed_rejoin_stitch_current(
+                            rolling.revision,
+                            self.state.authoritative.position.run_speed_yards_per_second,
+                        )
                         || !ground_candidate::CandidateEvidence::observe(
                             scope,
                             ground_candidate::CandidateSource::VisionVia,
@@ -15536,7 +15540,7 @@ impl LaneEngine {
                                         vias
                                     },
                                     &directed_stop,
-                                    (ordinary_published&&stitched.is_none()).then_some(started_at+directed_optional_budget),
+                                    (ordinary_published && stitched.as_ref().is_none_or(|(proof,_)| proof.assets_current())).then_some(started_at+directed_optional_budget),
                                 )
                             && stitched
                                 .as_ref()
@@ -15770,7 +15774,7 @@ impl LaneEngine {
                     if directed_scope && let Some(logger) = candidate_logger.as_ref() {
                         logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_directed_comparison_scope",
                             serde_json::json!({"movement_id":candidate_scope.movement,"work_id":candidate_scope.work,
-                            "future_seam":endpoint,"projected":directed_projected.is_some(),"stitched":stitched.is_some(),"legacy_ready":legacy_ready,"positive":next.is_some(),
+                            "future_seam":endpoint,"revision":candidate_scope.installed_revision,"projected":directed_projected.is_some(),"stitched":stitched.is_some(),"legacy_ready":legacy_ready,"positive":next.is_some(),
                             "raw_tail":next.as_ref().is_some_and(|n|n.continuation_hint.is_some()),"published_legacy":publish,
                             "optional_ms":directed_optional_budget.as_millis(),"elapsed_ms":started_at.elapsed().as_millis()}));
                     }

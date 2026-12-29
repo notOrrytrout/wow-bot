@@ -5036,6 +5036,16 @@ fn directed_repeat_separation_earlier_seam_alternatives() {
 #[tokio::test]
 #[ignore = "requires captured ancestor lane and deployed offline geometry"]
 async fn directed_separation_alternate_actual_predecessor() {
+    Box::pin(drive_localized_body_avoidance_predecessor(false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires captured actual stitched ancestor lane and deployed offline geometry"]
+async fn directed_separation_alternate_actual_stitched_predecessor() {
+    Box::pin(drive_localized_body_avoidance_predecessor(true)).await;
+}
+
+async fn drive_localized_body_avoidance_predecessor(stitched: bool) {
     let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
     let records = fs::read_to_string(std::env::var_os("WOW_ALTERNATE_CAPTURE").unwrap())
         .unwrap()
@@ -5044,10 +5054,18 @@ async fn directed_separation_alternate_actual_predecessor() {
         .collect::<Vec<_>>();
     let record = |n: u64| records.iter().find(|r| r["sequence"] == n).unwrap();
     let world = |n, key| serde_json::from_value::<WorldPosition>(record(n)[key].clone()).unwrap();
-    let source = world(428, "origin");
-    let actual_origin = world(461, "from");
-    let future = world(461, "endpoint");
-    let destination = world(461, "destination");
+    // Both traces use actual modeled lane records. The stitched case starts
+    // with its exact installed incoming strip, then issues fresh movements
+    // and consumes correlated modeled receipts before the optional worker.
+    let (raw_seq, incoming_seq, retained_seq, budget_seq, trail_cutoff) = if stitched {
+        (423, 459, 462, 13, 459)
+    } else {
+        (428, 461, 464, 213, 446)
+    };
+    let source = world(raw_seq, "origin");
+    let actual_origin = world(incoming_seq, "from");
+    let future = world(incoming_seq, "endpoint");
+    let destination = world(incoming_seq, "destination");
     let c = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
         wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
         root.join("mmaps"),
@@ -5102,7 +5120,7 @@ async fn directed_separation_alternate_actual_predecessor() {
     let stop = || reconstruction.elapsed() >= ROUTE_PLAN_DEADLINE;
     let raw = c
         .local_ground_alternate(request, &stop, |raw| {
-            raw.rejection_identity()["identity"] == record(428)["raw"]["identity"]
+            raw.rejection_identity()["identity"] == record(raw_seq)["raw"]["identity"]
         })
         .expect("exact generated original raw");
     let first = c
@@ -5110,7 +5128,7 @@ async fn directed_separation_alternate_actual_predecessor() {
         .expect("strict original first");
     assert_eq!(
         first.segment.rejection_identity()["identity"],
-        record(428)["checked"]["identity"]
+        record(raw_seq)["checked"]["identity"]
     );
     assert_eq!(first.endpoint.point, actual_origin.point);
     let mut incoming = c
@@ -5129,11 +5147,11 @@ async fn directed_separation_alternate_actual_predecessor() {
     let retained = incoming.continuation_hint.clone().unwrap();
     assert_eq!(
         retained.rejection_identity()["identity"],
-        record(464)["raw"]["identity"]
+        record(retained_seq)["raw"]["identity"]
     );
     let mut trail = ground_history::Trail::default();
     for r in &records {
-        if r["sequence"].as_u64().unwrap_or(0) >= 446 {
+        if r["sequence"].as_u64().unwrap_or(0) >= trail_cutoff {
             break;
         }
         if r["record_type"] == "movement_step_selected" {
@@ -5162,10 +5180,11 @@ async fn directed_separation_alternate_actual_predecessor() {
     movement.progress_source = Some("player");
     movement.progress_revision = Some(engine.state.authoritative.revision);
     movement.retry.operation_budget =
-        Duration::from_millis(record(213)["operation_budget_ms"].as_u64().unwrap());
+        Duration::from_millis(record(budget_seq)["operation_budget_ms"].as_u64().unwrap());
     movement.retry.started_at = Instant::now()
         - Duration::from_millis(
-            record(461)["unix_ms"].as_u64().unwrap() - records[0]["unix_ms"].as_u64().unwrap(),
+            record(incoming_seq)["unix_ms"].as_u64().unwrap()
+                - records[0]["unix_ms"].as_u64().unwrap(),
         );
     assert!(
         movement.runtime.replace_route(
@@ -5181,7 +5200,15 @@ async fn directed_separation_alternate_actual_predecessor() {
             engine.state.movement_epoch
         )
     );
-    c.install_checked_horizon_route(incoming.segment, actual_origin.point);
+    if stitched {
+        c.install_checked_horizon_route_with_proof(
+            incoming.segment.clone(),
+            actual_origin.point,
+            incoming.checked_install_proof(),
+        );
+    } else {
+        c.install_checked_horizon_route(incoming.segment, actual_origin.point);
+    }
     let revision = c.installed_route_revision().unwrap();
     movement.installed_route_evidence = Some(InstalledRouteEvidence {
         revision,
@@ -5192,7 +5219,8 @@ async fn directed_separation_alternate_actual_predecessor() {
     movement.horizon_route = true;
     let graphs = retained.clone();
     let old_from: WorldPosition = serde_json::from_value(
-        record(464)["observed_continuation"]["continuation"]["known_negative"]["from"].clone(),
+        record(retained_seq)["observed_continuation"]["continuation"]["known_negative"]["from"]
+            .clone(),
     )
     .unwrap();
     let owner = c.ground_surface_identity(old_from).unwrap();
@@ -5215,7 +5243,7 @@ async fn directed_separation_alternate_actual_predecessor() {
     let graph = &graphs.directed_corridor().unwrap()[*expected_graph];
     let edge = &graph.edges[*expected_edge];
     let boundary = edge.boundary.unwrap();
-    movement.rolling_horizon = Some(RollingHorizonState {
+    let mut rolling = Some(RollingHorizonState {
         endpoint: future,
         revision,
         requires_successor: true,
@@ -5228,6 +5256,9 @@ async fn directed_separation_alternate_actual_predecessor() {
         residual_dispatch: None,
         last_turn_residual_index: 0,
     });
+    if !stitched {
+        movement.rolling_horizon = rolling.take();
+    }
     *engine.ground_history.trail(&movement, context) = trail;
     engine.pending_movement = Some(movement);
     engine.observe_vision_player_pose(actual_origin, 100, true);
@@ -5240,6 +5271,78 @@ async fn directed_separation_alternate_actual_predecessor() {
     let mut reached_revision = None;
     let mut previous_support = None;
     let mut actual_crossed = false;
+    // Replay normal owned commands from this exact installed route until the
+    // first genuine mid-leg receipt, before releasing the rolling hint. The
+    // second captured command can land on an exact waypoint; only actual
+    // positive mid-leg cursor evidence is eligible.
+    if stitched {
+        while moves < 2 && began.elapsed() < Duration::from_secs(3) {
+            cadence.tick().await;
+            if moves == 0 {
+                // Recorded previous dispatch cadence is an input to the normal
+                // step budget, not a fabricated mover receipt or cursor.
+                let cap = record(460)["maximum_step"].as_f64().unwrap() as f32;
+                engine.pending_movement.as_mut().unwrap().last_step =
+                    Some(Instant::now() - Duration::from_secs_f32(cap / 7.));
+            }
+            assert!(Box::pin(engine.tick_movement()).await);
+            let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+                continue;
+            };
+            let actual = engine.state.authoritative.position.player.unwrap();
+            match *action.command() {
+                GameplayCommand::MoveTo(next) => {
+                    assert!(c.strictly_clear_ground_step(actual, next));
+                    assert!(
+                        engine
+                            .ground_route_risk(
+                                engine.pending_movement.as_ref().unwrap(),
+                                wow_navigation::LocomotionMode::Ground
+                            )
+                            .allows_step(actual, next)
+                    );
+                    let receipt = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                    assert_eq!(receipt.point, next);
+                    moves += 1;
+                    if c.capture_ground_cursor_stitch(
+                        receipt,
+                        revision,
+                        wow_navigation::GroundStaticJoinRequest {
+                            current: future,
+                            ..request
+                        },
+                    )
+                    .is_some()
+                    {
+                        break;
+                    }
+                }
+                GameplayCommand::FaceDirection { .. } => {
+                    Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                }
+                _ => panic!("unexpected pre-stitch action {:?}", action.command()),
+            }
+        }
+        assert!((1..=2).contains(&moves));
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::BotPrediction
+        );
+        let actual = engine.state.authoritative.position.player.unwrap();
+        assert!(
+            c.capture_ground_cursor_stitch(
+                actual,
+                revision,
+                wow_navigation::GroundStaticJoinRequest {
+                    current: future,
+                    ..request
+                }
+            )
+            .is_some(),
+            "actual owned receipt must provide a cursor stitch"
+        );
+        engine.pending_movement.as_mut().unwrap().rolling_horizon = rolling.take();
+    }
     while began.elapsed() < Duration::from_secs(20) && moves < 100 {
         cadence.tick().await;
         let Some(m) = engine.pending_movement.as_ref() else {
@@ -5259,6 +5362,12 @@ async fn directed_separation_alternate_actual_predecessor() {
             let mut wrong_pose = rolling.endpoint;
             wrong_pose.point.z += 3.;
             assert!(!c.localized_body_avoidance_current(prepared, context, wrong_pose));
+            if stitched {
+                assert!(prepared.directed_rejoin_stitch_current(revision, Some(7.)));
+                assert!(!prepared.directed_rejoin_stitch_current(revision, Some(7.01)));
+                assert!(!prepared.directed_rejoin_stitch_current(revision + 1, Some(7.)));
+                assert!(!prepared.directed_rejoin_stitch_current(revision, None));
+            }
             accepted_target =
                 serde_json::from_value::<Vec3>(summary["candidate_endpoint"].clone()).ok();
         }
@@ -5348,6 +5457,20 @@ async fn directed_separation_alternate_actual_predecessor() {
         .iter()
         .find(|r| r["record_type"] == "movement_localized_body_avoidance_prepared")
         .expect("normal worker generated localized body avoidance");
+    assert!(
+        accepted_target.is_some(),
+        "actual prepared marker must be observed"
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|r| r["record_type"] == "movement_directed_comparison_scope"
+                && r["stitched"] == stitched
+                && r["movement_id"] == selected["movement_id"]
+                && r["revision"] == selected["revision"]
+                && r["future_seam"] == selected["future_seam"]
+                && r["sequence"].as_u64().unwrap() < selected["sequence"].as_u64().unwrap())
+    );
     assert_eq!(
         selected["proof"]["graph_leg"].as_u64(),
         Some(*expected_graph as u64)
@@ -5378,7 +5501,7 @@ async fn directed_separation_alternate_actual_predecessor() {
         .expect("proactive feedback before separation");
     assert_eq!(
         feedback["obstruction"],
-        record(464)["observed_continuation"]["continuation"]["known_negative"]
+        record(retained_seq)["observed_continuation"]["continuation"]["known_negative"]
     );
     assert!(feedback["remaining_us"].as_u64().unwrap() > 0);
     assert_eq!(feedback["origin_family"], "retained");

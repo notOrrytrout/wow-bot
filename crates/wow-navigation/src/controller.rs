@@ -1251,6 +1251,7 @@ struct LocalizedBodyAvoidanceAdmission {
     graph_index: usize,
     occurrence: usize,
     crossing: [Vec3; 2],
+    stitch: Option<DirectedStitchAdmission>,
 }
 
 impl GroundKnownNegative {
@@ -1954,25 +1955,33 @@ impl CheckedGroundHorizon {
     /// A changed incoming asset or speed rejects only that optional
     /// preference at the actual seam; it cannot erase the old incumbent.
     pub fn bind_directed_rejoin_stitch(&mut self, proof: &GroundCursorStitchProof, speed: f32) {
+        let stitch = DirectedStitchAdmission {
+            assets: proof.assets.clone(),
+            revision: proof.revision,
+            speed,
+        };
         if let Some(marker) = self.observation.directed_admission.as_mut() {
-            marker.stitch = Some(DirectedStitchAdmission {
-                assets: proof.assets.clone(),
-                revision: proof.revision,
-                speed,
-            });
+            marker.stitch = Some(stitch.clone());
+        }
+        if let Some(marker) = self.observation.body_avoidance.as_mut() {
+            marker.stitch = Some(stitch);
         }
     }
     pub fn directed_rejoin_stitch_current(&self, revision: u64, speed: Option<f32>) -> bool {
+        let current = |stitch: &DirectedStitchAdmission| {
+            stitch.revision == revision && speed == Some(stitch.speed) && stitch.assets.current()
+        };
         self.observation
             .directed_admission
             .as_ref()
-            .is_none_or(|marker| {
-                marker.stitch.as_ref().is_none_or(|stitch| {
-                    stitch.revision == revision
-                        && speed == Some(stitch.speed)
-                        && stitch.assets.current()
-                })
-            })
+            .and_then(|marker| marker.stitch.as_ref())
+            .is_none_or(current)
+            && self
+                .observation
+                .body_avoidance
+                .as_ref()
+                .and_then(|marker| marker.stitch.as_ref())
+                .is_none_or(current)
     }
 
     pub fn directed_rejoin_request(
@@ -9698,6 +9707,7 @@ impl MovementController {
             graph_index: strip.graph_index,
             occurrence: strip.occurrence,
             crossing: strip.crossing,
+            stitch: None,
         }));
         true
     }
@@ -11602,6 +11612,7 @@ mod tests {
             graph_index: 1,
             occurrence: 2,
             crossing: [request.current.point, localized.endpoint.point],
+            stitch: None,
         }));
         assert_eq!(
             localized.localized_body_avoidance_request(request.context, request.current),
@@ -11646,6 +11657,37 @@ mod tests {
                 )
                 .is_none()
         );
+        // Separate incoming proof identity: stale stitch rejects the
+        // optional localized candidate even while its own token remains current.
+        let incoming_file =
+            std::env::temp_dir().join(format!("wow-body-stitch-token-{}", std::process::id()));
+        std::fs::write(&incoming_file, b"incoming exact identity").unwrap();
+        let incoming = GroundCursorStitchProof {
+            points: vec![request.current.point, localized.endpoint.point],
+            assets: Arc::new(VisionAssetEvidence {
+                origin_surface: None,
+                assets: [(
+                    incoming_file.clone(),
+                    crate::terrain::asset_identity(&incoming_file).unwrap(),
+                )]
+                .into_iter()
+                .collect(),
+            }),
+            revision: 7,
+        };
+        localized.bind_directed_rejoin_stitch(&incoming, 7.);
+        assert!(!localized.has_directed_rejoin());
+        assert!(localized.directed_rejoin_stitch_current(7, Some(7.)));
+        assert!(!localized.directed_rejoin_stitch_current(8, Some(7.)));
+        assert!(!localized.directed_rejoin_stitch_current(7, Some(7.01)));
+        assert!(!localized.directed_rejoin_stitch_current(7, None));
+        std::fs::remove_file(&incoming_file).unwrap();
+        assert!(
+            localized
+                .localized_body_avoidance_request(request.context, request.current)
+                .is_some()
+        );
+        assert!(!localized.directed_rejoin_stitch_current(7, Some(7.)));
         std::fs::remove_file(&file).unwrap();
         assert!(
             localized
