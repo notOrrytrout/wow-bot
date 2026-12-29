@@ -401,7 +401,47 @@ impl MovementController {
         allow_step: impl Fn(WorldPosition, Vec3) -> bool,
         eligibility: (impl Fn(f32, f32) -> bool, impl Fn(&[Vec3]) -> bool),
     ) -> Option<FloorTransitionSelection> {
-        let (allow_cost, allow_projected_path) = eligibility;
+        self.plan_floor_transition_inner(
+            raw,
+            request,
+            stopped,
+            allow_route,
+            allow_step,
+            (eligibility, false),
+        )
+    }
+
+    /// Late search recovery must also prove the crossing from the projected
+    /// arrival pose and an independent checked leg on the far side.
+    pub fn plan_late_floor_transition(
+        &self,
+        raw: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        stopped: &(dyn Fn() -> bool + Sync),
+        allow_route: impl Fn(WorldPosition, &PlannedRoute) -> bool,
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        eligibility: (impl Fn(f32, f32) -> bool, impl Fn(&[Vec3]) -> bool),
+    ) -> Option<FloorTransitionSelection> {
+        self.plan_floor_transition_inner(
+            raw,
+            request,
+            stopped,
+            allow_route,
+            allow_step,
+            (eligibility, true),
+        )
+    }
+
+    fn plan_floor_transition_inner(
+        &self,
+        raw: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        stopped: &(dyn Fn() -> bool + Sync),
+        allow_route: impl Fn(WorldPosition, &PlannedRoute) -> bool,
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        eligibility: ((impl Fn(f32, f32) -> bool, impl Fn(&[Vec3]) -> bool), bool),
+    ) -> Option<FloorTransitionSelection> {
+        let ((allow_cost, allow_projected_path), late) = eligibility;
         if stopped()
             || raw.integrity_issue().is_some()
             || raw.destination != request.destination
@@ -837,6 +877,175 @@ impl MovementController {
                 lower_agent: candidate.lower_agent,
                 assets: candidate.assets,
             };
+            if late && hint.proactive {
+                let mut proof_assets = hint.assets.clone();
+                let mut approach_path = vec![request.current.point];
+                let mut approach_leg = first.clone();
+                let mut reached = None;
+                let contact_request = GroundStaticJoinRequest {
+                    destination: hint.contact.point,
+                    acceptable_range: FLOOR_TRANSITION_CONTACT_RANGE,
+                    use_3d_arrival: true,
+                    ..request
+                };
+                for _ in 0..4 {
+                    if stopped()
+                        || !approach_leg.captured_assets_current()
+                        || approach_leg.segment.points().first() != approach_path.last()
+                    {
+                        break;
+                    }
+                    approach_path.extend(approach_leg.segment.points().iter().skip(1).copied());
+                    if !allow_projected_path(&approach_path) {
+                        break;
+                    }
+                    if self.reached_floor_transition_contact(&hint, approach_leg.endpoint) {
+                        reached = Some(approach_leg.endpoint);
+                        break;
+                    }
+                    let Some(tail) = approach_leg.continuation_hint.as_ref() else {
+                        break;
+                    };
+                    let Some(next) = self.checked_ground_horizon(
+                        tail,
+                        GroundStaticJoinRequest {
+                            current: approach_leg.endpoint,
+                            ..contact_request
+                        },
+                        stopped,
+                        &allow_step,
+                    ) else {
+                        break;
+                    };
+                    approach_leg = next;
+                }
+                let Some(reached) = reached else {
+                    continue;
+                };
+                if !approach_path.windows(2).all(|pair| {
+                    self.capture_transition_leg(
+                        WorldPosition {
+                            point: pair[0],
+                            ..request.current
+                        },
+                        pair[1],
+                        &mut proof_assets,
+                    )
+                }) {
+                    continue;
+                }
+                let Some((_, area, placement, assets, agent)) = self
+                    .transition_contact_with_surface(
+                        reached.map,
+                        reached.point,
+                        reached.orientation,
+                        hint.upper,
+                        Some(hint.surfaces[0]),
+                        stopped,
+                    )
+                else {
+                    continue;
+                };
+                if area != hint.upper_area
+                    || placement != hint.placement
+                    || agent != hint.upper_agent
+                    || !proof_assets.collect(assets.assets)
+                    || !proof_assets.current()
+                {
+                    continue;
+                }
+                let Ok(onward) = self.plan_route_cancellable(reached, request.destination, stopped)
+                else {
+                    continue;
+                };
+                if !allow_route(reached, &onward) || onward.integrity_issue().is_some() {
+                    continue;
+                }
+                let mut pending = self.checked_ground_horizon(
+                    &onward,
+                    GroundStaticJoinRequest {
+                        current: reached,
+                        ..request
+                    },
+                    stopped,
+                    &allow_step,
+                );
+                let mut projected = approach_path;
+                let mut crossed = false;
+                let mut independent = false;
+                let mut endpoint = reached;
+                for _ in 0..4 {
+                    let Some(leg) = pending.take() else {
+                        break;
+                    };
+                    if stopped()
+                        || !leg.captured_assets_current()
+                        || !allow_route(endpoint, &leg.segment)
+                        || leg.segment.points().first() != projected.last()
+                        || !leg.segment.points().windows(2).all(|pair| {
+                            self.capture_transition_leg(
+                                WorldPosition {
+                                    point: pair[0],
+                                    ..endpoint
+                                },
+                                pair[1],
+                                &mut proof_assets,
+                            )
+                        })
+                    {
+                        break;
+                    }
+                    let before_crossed = crossed;
+                    for pair in leg.segment.points().windows(2) {
+                        let from = WorldPosition {
+                            point: pair[0],
+                            ..endpoint
+                        };
+                        let to = WorldPosition {
+                            point: pair[1],
+                            ..endpoint
+                        };
+                        if self.confirms_floor_transition_crossing(&hint, from, to) {
+                            crossed = true;
+                        }
+                    }
+                    projected.extend(leg.segment.points().iter().skip(1).copied());
+                    if !allow_projected_path(&projected) {
+                        break;
+                    }
+                    endpoint = leg.endpoint;
+                    if before_crossed && leg.segment.points().len() > 1 {
+                        independent = true;
+                        break;
+                    }
+                    let request = GroundStaticJoinRequest {
+                        current: endpoint,
+                        ..request
+                    };
+                    pending = leg.continuation_hint.as_ref().and_then(|tail| {
+                        self.checked_ground_horizon(tail, request, stopped, &allow_step)
+                    });
+                    if pending.is_none() && !stopped() {
+                        pending = self
+                            .plan_route_cancellable(endpoint, request.destination, stopped)
+                            .ok()
+                            .filter(|raw| {
+                                raw.integrity_issue().is_none() && allow_route(endpoint, raw)
+                            })
+                            .and_then(|raw| {
+                                self.checked_ground_horizon(&raw, request, stopped, &allow_step)
+                            });
+                    }
+                }
+                let accepted = crossed
+                    && independent
+                    && proof_assets.current()
+                    && hint.assets.current()
+                    && !stopped();
+                if !accepted {
+                    continue;
+                }
+            }
             if hint.matches(
                 request.context,
                 request.current.map,

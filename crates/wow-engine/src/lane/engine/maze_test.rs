@@ -587,6 +587,10 @@ async fn drive_case(
             protect_retained_turn: false,
             residual_dispatch: None,
             last_turn_residual_index: 0,
+            contact_split_index: 0,
+            contact_split: None,
+            stage_handoff: None,
+            stage_prepared: None,
         });
         engine.pending_movement = Some(movement);
     }
@@ -2945,6 +2949,10 @@ async fn directed_coldridge_late_seam_exact_retained_diagnostic() {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     *engine.ground_history.trail(&movement, context) = trail;
     engine.pending_movement = Some(movement);
@@ -3388,6 +3396,10 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     *engine.ground_history.trail(&movement, context) = trail;
     engine.pending_movement = Some(movement);
@@ -3782,6 +3794,10 @@ async fn directed_rev16_reverse_incumbent_diagnostic() {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     let mut past = ground_history::Trail::default();
     for r in &records {
@@ -3990,6 +4006,10 @@ async fn directed_pending_suffix_actual_worker_and_receipt_order() {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     engine.pending_movement = Some(movement);
     engine.observe_vision_player_pose(start, 100, true);
@@ -5397,6 +5417,10 @@ async fn drive_localized_body_avoidance_predecessor(stitched: bool) {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     if !stitched {
         movement.rolling_horizon = rolling.take();
@@ -6112,6 +6136,10 @@ async fn coldridge_q2160_later_normal_portal_actual_lane() {
         protect_retained_turn: false,
         residual_dispatch: None,
         last_turn_residual_index: 0,
+        contact_split_index: 0,
+        contact_split: None,
+        stage_handoff: None,
+        stage_prepared: None,
     });
     let graph = raw.directed_corridor().unwrap();
     let matches = graph

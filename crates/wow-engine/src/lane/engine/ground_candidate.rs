@@ -1901,3 +1901,379 @@ mod tests {
         assert_eq!(choose_initial(&[invalid], scope()), None);
     }
 }
+
+// bounded current-only advisory set. Named support groups are distinct
+// physical endpoints, not graph progression or actor observation.
+#[derive(Clone, Debug)]
+pub(super) struct StageAdvisoryCandidate {
+    pub proof: CheckedGroundHorizon,
+    pub token: wow_navigation::VisionAssetEvidence,
+    pub support: wow_navigation::detour::SurfaceIdentity,
+}
+pub(super) fn stage_advisory(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    incumbent: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<StageAdvisoryCandidate>> {
+    let old = extend_existing_candidate(controller, scope, incumbent, history, risk, stop, true)?;
+    let e = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(&old),
+        false,
+        history,
+        risk,
+    );
+    if !e.is_checked()
+        || e.reverses_checked_strip
+        || !matches!(e.observation.continuation,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::SeparationOnly)
+    {
+        return None;
+    }
+    let contacts = controller.separation_portal_normal_contacts(scope.request, &old, stop)?;
+    let mut set = Vec::<StageAdvisoryCandidate>::new();
+    for contact in contacts {
+        if stop() {
+            break;
+        }
+        let Ok(raw) = controller.plan_ground_route_via(
+            scope.request.current,
+            contact,
+            scope.request.destination,
+            stop,
+        ) else {
+            continue;
+        };
+        if history.returns(raw.points()) || !risk.allows_route(scope.request.current, raw.points())
+        {
+            continue;
+        }
+        let Some(first) = controller
+            .checked_ground_horizon(&raw, scope.request, stop, |a, b| risk.allows_step(a, b))
+        else {
+            continue;
+        };
+        let Some(candidate) =
+            extend_existing_candidate(controller, scope, &first, history, risk, stop, true)
+        else {
+            continue;
+        };
+        let proof = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&candidate),
+            false,
+            history,
+            risk,
+        );
+        if !proof.is_checked() || proof.reverses_checked_strip {
+            continue;
+        }
+        let relation = controller.stage_distinct_separation(scope.request, &old, &candidate, stop);
+        if let Some((token, _, support)) = relation {
+            let current = proof.observation.continuation;
+            if set.iter().any(|old| {
+                old.support == support
+                    && old.proof.endpoint == candidate.endpoint
+                    && GroundCandidateObservation::from_checked(
+                        scope.request,
+                        Some(&old.proof),
+                        None,
+                        false,
+                    )
+                    .continuation
+                        == current
+            }) {
+                continue;
+            }
+            if set.len() >= 6 {
+                break;
+            }
+            set.push(StageAdvisoryCandidate {
+                proof: candidate,
+                token,
+                support,
+            });
+        }
+    }
+    (!stop()
+        && !set.is_empty()
+        && set.iter().all(|a| {
+            a.token.current()
+                && controller.candidate_continuation_assets_current(
+                    scope.request,
+                    &a.proof,
+                    GroundCandidateObservation::from_checked(
+                        scope.request,
+                        Some(&a.proof),
+                        None,
+                        false,
+                    )
+                    .continuation,
+                )
+        }))
+    .then_some(set)
+}
+
+// post-actual-crossing worker: independent current normal checked contact
+// proof, fair first attempt per distinct named current support group.
+pub(super) fn finish_stage_advisory(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    set: Vec<StageAdvisoryCandidate>,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(CheckedGroundHorizon, wow_navigation::VisionAssetEvidence)> {
+    use wow_domain::{Vec3, WorldPosition};
+    use wow_navigation::{VisionAssetEvidence, detour::RouteSurface};
+    #[derive(Clone)]
+    struct Node {
+        pose: WorldPosition,
+        trail: Trail,
+        points: Vec<Vec3>,
+        surfaces: Vec<Option<RouteSurface>>,
+        assets: Option<VisionAssetEvidence>,
+    }
+
+    let mut groups = Vec::<Vec<StageAdvisoryCandidate>>::new();
+    for candidate in set {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g[0].support == candidate.support)
+        {
+            g.push(candidate);
+        } else {
+            groups.push(vec![candidate]);
+        }
+    }
+    // First actual distinct support group before revisiting same-support contacts.
+    let mut order = Vec::new();
+    while groups.iter().any(|g| !g.is_empty()) {
+        for g in &mut groups {
+            if !g.is_empty() {
+                order.push(g.remove(0));
+            }
+        }
+    }
+    for mut item in order {
+        if stop() {
+            return None;
+        }
+        let original =
+            GroundCandidateObservation::from_checked(scope.request, Some(&item.proof), None, false);
+        let GroundObservedContinuation::KnownNegative(blocker) = original.continuation else {
+            continue;
+        };
+        if !item.token.current()
+            || !controller.candidate_continuation_assets_current(
+                scope.request,
+                &item.proof,
+                original.continuation,
+            )
+            || !controller.rebase_checked_ground_horizon(&mut item.proof, scope.request.current)
+        {
+            continue;
+        }
+        let e = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&item.proof),
+            false,
+            history,
+            risk,
+        );
+        if !e.is_checked()
+            || e.reverses_checked_strip
+            || e.observation.continuation != original.continuation
+        {
+            continue;
+        }
+        let mut projected = history.clone();
+        let mut here = scope.request.current;
+        let mut leg = &item.proof;
+        while let Some(next) =
+            projected.projected_exact_suffix(leg.segment.points(), here.point, leg.endpoint.point)
+        {
+            projected = next;
+            here = leg.endpoint;
+            if let Some(next) = leg.prepared.as_deref() {
+                leg = next;
+            } else {
+                break;
+            }
+        }
+        if here != blocker.from {
+            continue;
+        }
+        let next_request = GroundStaticJoinRequest {
+            current: here,
+            ..scope.request
+        };
+        let root = Node {
+            pose: here,
+            trail: projected,
+            points: vec![here.point],
+            surfaces: vec![None],
+            assets: None,
+        };
+        let extend = |node: &Node, bearing: f32, reach: f32| -> Option<Node> {
+            if stop() {
+                return None;
+            }
+            let (sin, cos) = bearing.sin_cos();
+            let target = Vec3::new(
+                node.pose.point.x + cos * reach,
+                node.pose.point.y + sin * reach,
+                node.pose.point.z,
+            );
+            let (next, token, _, before, after) =
+                controller.checked_surface_contact(node.pose, target, 0.7, stop)?;
+            let points = [node.pose.point, next.point];
+            if !risk.allows_step(node.pose, next.point)
+                || node.trail.returns_checked_horizon(&points)
+                || node.trail.reverses_recent_departure(&points)
+            {
+                return None;
+            }
+            let trail = node
+                .trail
+                .projected_exact_suffix(&points, node.pose.point, next.point)?;
+            let mut assets = node.assets.clone().unwrap_or_else(|| token.clone());
+            if !assets.include_current_survey(&token) || !assets.current() {
+                return None;
+            }
+            let mut points = node.points.clone();
+            points.push(next.point);
+            let mut surfaces = node.surfaces.clone();
+            if let Some(current) = surfaces.last_mut() {
+                if let Some(current) = *current {
+                    if !current.same_ground_identity(before) {
+                        return None;
+                    }
+                } else {
+                    *current = Some(before);
+                }
+            }
+            surfaces.push(Some(after));
+            Some(Node {
+                pose: next,
+                trail,
+                points,
+                surfaces,
+                assets: Some(assets),
+            })
+        };
+        let heading = (blocker.to.y - here.point.y).atan2(blocker.to.x - here.point.x);
+        let mut arrival = None;
+        // Fair first proof per support group. No coordinate rank or known winner.
+        for angle in [90_f32, -90., 75., -75., 105., -105.] {
+            if stop() {
+                return None;
+            }
+            let Some(first) = extend(&root, heading + angle.to_radians(), 0.7) else {
+                continue;
+            };
+            if first.pose.point.distance(scope.request.destination)
+                <= scope.request.acceptable_range
+            {
+                arrival = Some(first);
+                break;
+            }
+            let h = (scope.request.destination.y - first.pose.point.y)
+                .atan2(scope.request.destination.x - first.pose.point.x);
+            if let Some(next) = extend(&first, h, 0.7) {
+                if next.pose.point.distance(scope.request.destination)
+                    <= scope.request.acceptable_range
+                {
+                    arrival = Some(next);
+                    break;
+                }
+                let h = (scope.request.destination.y - next.pose.point.y)
+                    .atan2(scope.request.destination.x - next.pose.point.x);
+                if let Some(last) = extend(&next, h, 2.)
+                    && last.pose.point.distance(scope.request.destination)
+                        <= scope.request.acceptable_range
+                {
+                    arrival = Some(last);
+                    break;
+                }
+            }
+            // The first current independent shoulder opportunity was evaluated.
+            // Give the next distinct support group its opportunity before optional variants.
+            break;
+        }
+        let Some(arrival) = arrival else {
+            continue;
+        };
+        let Some(assets) = arrival.assets else {
+            continue;
+        };
+        let Some(next) = controller.stage_local_arrival(
+            next_request,
+            arrival.points,
+            arrival.surfaces,
+            assets,
+            stop,
+            |a, b| risk.allows_step(a, b),
+        ) else {
+            continue;
+        };
+        let mut terminal = &mut item.proof;
+        while terminal.prepared.is_some() {
+            terminal = terminal.prepared.as_deref_mut().unwrap();
+        }
+        terminal.prepared = Some(Box::new(next));
+        let final_e = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&item.proof),
+            false,
+            history,
+            risk,
+        );
+        if final_e.is_checked()
+            && !final_e.reverses_checked_strip
+            && final_e.observation.continuation == GroundObservedContinuation::Arrived
+            && final_e.observation.checked_strips <= 4
+            && item.token.current()
+            && controller.candidate_continuation_assets_current(
+                scope.request,
+                &item.proof,
+                GroundObservedContinuation::Arrived,
+            )
+            && !stop()
+        {
+            return Some((item.proof, item.token));
+        }
+    }
+    None
+}
+
+pub(super) fn stage_arrival_current(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    proof: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+) -> bool {
+    let e = CandidateEvidence::observe(
+        scope,
+        CandidateSource::VisionVia,
+        Some(proof),
+        false,
+        history,
+        risk,
+    );
+    e.is_checked()
+        && !e.reverses_checked_strip
+        && e.observation.continuation == GroundObservedContinuation::Arrived
+        && controller.candidate_continuation_assets_current(
+            scope.request,
+            proof,
+            GroundObservedContinuation::Arrived,
+        )
+}

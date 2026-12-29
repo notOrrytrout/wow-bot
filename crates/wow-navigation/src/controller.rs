@@ -107,6 +107,19 @@ pub struct MovementStep {
     pub remaining_target: Vec3,
 }
 
+// exact ordinary capped-contact trap proof. No contact receipt.
+#[derive(Clone, Debug)]
+pub struct CheckedContactSplit {
+    successor: Option<(Arc<()>, Vec<Vec3>)>,
+    request: GroundStaticJoinRequest,
+    pub revision: u64,
+    pub index: usize,
+    pub contact: Vec3,
+    pub onward: Vec3,
+    pub short: MovementStep,
+    pub assets: VisionAssetEvidence,
+}
+
 /// One exact skipped checked contact, bound to the installed route cursor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CheckedTurnResidual {
@@ -924,6 +937,7 @@ pub type GroundDepartureAdmission<'a> =
 /// actor pose accepted as actual movement.
 #[derive(Clone, Debug)]
 pub struct CheckedGroundHorizon {
+    generation: Arc<()>,
     /// Advisory only. The engine must rebase and revalidate at each seam.
     pub prepared: Option<Box<Self>>,
     pub segment: PlannedRoute,
@@ -3002,6 +3016,35 @@ impl MovementController {
 
     /// Read-only exact snapshot, no geometry query or movement authority.
     /// The lane has already validated accepted pose and installed ownership.
+    // exact incoming installed proof token, read-only; no cursor advance.
+    pub fn stage_install_assets(
+        &self,
+        current: WorldPosition,
+        revision: u64,
+        request: GroundStaticJoinRequest,
+    ) -> Option<VisionAssetEvidence> {
+        let route = lock_recover(&self.route);
+        let route = route.as_ref()?;
+        let token = route.checked_install_proof.as_ref()?;
+        if route.revision != revision
+            || route.map != current.map
+            || route.destination != request.destination
+            || route.points.last() != Some(&request.current.point)
+            || !route.matches(current, request.destination)
+            || route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+            || route.connector_prefix_len != route.points.len()
+            || !route.replan_at_end
+            || !token.request.context.matches(request.context)
+            || token.request.destination != request.destination
+            || token.request.acceptable_range != request.acceptable_range
+            || token.request.use_3d_arrival != request.use_3d_arrival
+            || !token.assets.current()
+        {
+            return None;
+        }
+        Some(token.assets.as_ref().clone())
+    }
+
     pub fn capture_ground_cursor_stitch(
         &self,
         current: WorldPosition,
@@ -3858,6 +3901,364 @@ impl MovementController {
         (measurement, continuation)
     }
 
+    fn split_successor(
+        &self,
+        request: GroundStaticJoinRequest,
+        contact: Vec3,
+        prepared: &CheckedGroundHorizon,
+    ) -> Option<CheckedGroundHorizon> {
+        let r = prepared.observation.request;
+        let pose = WorldPosition {
+            point: contact,
+            ..request.current
+        };
+        if !r.context.matches(request.context)
+            || r.current.map != pose.map
+            || r.current.point != contact
+            || r.destination != request.destination
+            || r.acceptable_range != request.acceptable_range
+            || r.use_3d_arrival != request.use_3d_arrival
+            || !prepared.segment.targets(request.destination)
+            || prepared.segment.points().first() != Some(&contact)
+            || !prepared.captured_assets_current()
+        {
+            return None;
+        }
+        let mut successor = prepared.clone();
+        self.rebase_checked_ground_horizon(&mut successor, pose)
+            .then_some(successor)
+    }
+    pub fn split_successor_current(
+        &self,
+        split: &CheckedContactSplit,
+        request: GroundStaticJoinRequest,
+        prepared: Option<&CheckedGroundHorizon>,
+    ) -> bool {
+        split.successor.as_ref().is_none_or(|(id, points)| {
+            prepared.is_some_and(|p| {
+                Arc::ptr_eq(&p.generation, id)
+                    && p.segment.points() == points
+                    && self.split_successor(request, split.contact, p).is_some()
+            })
+        })
+    }
+    /// Prove a shorter departure only when the ordinary clipped step leaves a separating residual.
+    pub fn checked_contact_split(
+        &self,
+        request: GroundStaticJoinRequest,
+        original: MovementStep,
+        attempted: usize,
+        prepared: Option<&CheckedGroundHorizon>,
+        allowed: impl Fn(&[Vec3]) -> bool,
+    ) -> Option<CheckedContactSplit> {
+        let route = lock_recover(&self.route).as_ref()?.clone();
+        let contact = *route.points.get(route.index)?;
+        let local = route.points.get(route.index + 1).copied();
+        let token = route.checked_install_proof.as_ref()?;
+        if !request.maximum_step.is_finite()
+            || request.maximum_step <= 0.
+            || route.index <= attempted
+            || route.last_position != request.current.point
+            || route.connector_end_policy != ConnectorEndPolicy::CheckedEndpoint
+            || !route.matches(request.current, request.destination)
+            || !token.request.context.matches(request.context)
+            || token.request.destination != request.destination
+            || token.request.acceptable_range != request.acceptable_range
+            || token.request.use_3d_arrival != request.use_3d_arrival
+            || original.remaining_target != contact
+            || original.next == contact
+            || !self.strictly_clear_ground_step(request.current, original.next)
+            || !token.assets.current()
+        {
+            return None;
+        }
+        let make = |cap: f32| {
+            let mut probe = self.isolated_probe(cap);
+            probe.capture_exact_assets = true;
+            *lock_recover(&probe.route) = Some(route.clone());
+            probe
+        };
+        let step = |probe: &MovementController, pose: WorldPosition| {
+            probe
+                .next_step_with_3d_arrival(
+                    pose,
+                    request.destination,
+                    request.acceptable_range,
+                    LocomotionMode::Ground,
+                    request.use_3d_arrival,
+                )
+                .ok()
+                .flatten()
+        };
+        let original_probe = make(request.maximum_step);
+        let first = step(&original_probe, request.current)?;
+        if first.next != original.next
+            || !original_probe.strictly_clear_ground_step(request.current, first.next)
+        {
+            return None;
+        }
+        let first_assets = lock_recover(&original_probe.geometry)
+            .as_ref()?
+            .exact_assets
+            .clone()?;
+        let clipped_pose = WorldPosition {
+            point: first.next,
+            ..request.current
+        };
+        if local.is_none()
+            && original_probe.checked_horizon_endpoint_residual(clipped_pose, request.destination)
+                != Some(contact)
+        {
+            return None;
+        }
+        let next = step(&original_probe, clipped_pose)?;
+        if local.is_none() && next.next != contact {
+            return None;
+        }
+        if !original_probe.positively_checked_ground_step(clipped_pose, next.next) {
+            return None;
+        }
+        let trap_assets = {
+            let guard = lock_recover(&original_probe.geometry);
+            let e = guard.as_ref()?;
+            if e.static_clearance != Some(StaticClearance::Separating) {
+                return None;
+            }
+            e.exact_assets.clone()?
+        };
+        let mut base = token.assets.as_ref().clone();
+        if !base.include_current_survey(&first_assets) || !base.include_current_survey(&trap_assets)
+        {
+            return None;
+        }
+        let mut successor = None;
+        let onward = if let Some(p) = local {
+            p
+        } else {
+            let p = self.split_successor(request, contact, prepared?)?;
+            if !base.include_current_survey(&p.assets) {
+                return None;
+            }
+            successor = Some((p.generation.clone(), p.segment.points().to_vec()));
+            *p.segment.points().get(1)?
+        };
+        for fraction in [0.25_f32, 1. / 3.] {
+            let mut assets = base.clone();
+            let probe = make(request.maximum_step * fraction);
+            let Some(short) = step(&probe, request.current) else {
+                continue;
+            };
+            if request.current.point.distance(short.next) > request.maximum_step * fraction
+                || short.next == request.current.point
+                || short.next == contact
+                || short.remaining_target != contact
+                || !probe.strictly_clear_ground_step(request.current, short.next)
+            {
+                continue;
+            }
+            let Some(a) = lock_recover(&probe.geometry)
+                .as_ref()
+                .and_then(|e| e.exact_assets.as_ref())
+                .cloned()
+            else {
+                continue;
+            };
+            if !assets.include_current_survey(&a) {
+                continue;
+            }
+            let next_probe = probe.with_maximum_step(request.maximum_step);
+            let short_pose = WorldPosition {
+                point: short.next,
+                ..request.current
+            };
+            let Some(exact) = step(&next_probe, short_pose) else {
+                continue;
+            };
+            if exact.next != contact || !next_probe.strictly_clear_ground_step(short_pose, contact)
+            {
+                continue;
+            }
+            let Some(a) = lock_recover(&next_probe.geometry)
+                .as_ref()
+                .and_then(|e| e.exact_assets.as_ref())
+                .cloned()
+            else {
+                continue;
+            };
+            if !assets.include_current_survey(&a) {
+                continue;
+            }
+            let contact_pose = WorldPosition {
+                point: contact,
+                ..request.current
+            };
+            if successor.is_some() {
+                next_probe.install_checked_horizon_route(prepared?.segment.clone(), contact);
+            }
+            let Some(next) = step(&next_probe, contact_pose) else {
+                continue;
+            };
+            if next.remaining_target != onward
+                || !next_probe.strictly_clear_ground_step(contact_pose, next.next)
+            {
+                continue;
+            }
+            let Some(a) = lock_recover(&next_probe.geometry)
+                .as_ref()
+                .and_then(|e| e.exact_assets.as_ref())
+                .cloned()
+            else {
+                continue;
+            };
+            if !assets.include_current_survey(&a)
+                || !assets.current()
+                || !allowed(&[request.current.point, short.next, contact, next.next])
+            {
+                continue;
+            }
+            // Revalidate actual first step only. Failure restores original exact evidence.
+            let nav = self.navigation.as_ref()?;
+            let old = lock_recover(&self.geometry).clone();
+            let valid = self
+                .validate_local_geometry(nav, request.current, short)
+                .is_ok()
+                && self.strictly_clear_ground_step(request.current, short.next)
+                && assets.current()
+                && lock_recover(&self.route).as_ref().is_some_and(|r| {
+                    r.revision == route.revision
+                        && r.index == route.index
+                        && r.last_position == route.last_position
+                        && r.points == route.points
+                });
+            if valid {
+                return Some(CheckedContactSplit {
+                    successor,
+                    request,
+                    revision: route.revision,
+                    index: route.index,
+                    contact,
+                    onward,
+                    short,
+                    assets,
+                });
+            }
+            *lock_recover(&self.geometry) = old;
+        }
+        None
+    }
+    pub fn checked_contact_scope_current(
+        &self,
+        split: &CheckedContactSplit,
+        request: GroundStaticJoinRequest,
+    ) -> bool {
+        split.request.context.matches(request.context)
+            && split.request.current.map == request.current.map
+            && split.request.destination == request.destination
+            && split.request.acceptable_range == request.acceptable_range
+            && split.request.use_3d_arrival == request.use_3d_arrival
+            && split.assets.current()
+            && lock_recover(&self.route).as_ref().is_some_and(|route| {
+                route.revision == split.revision
+                    && route.index == split.index
+                    && route.destination == request.destination
+                    && route.map == request.current.map
+                    && route.points.get(split.index) == Some(&split.contact)
+                    && route.points.get(split.index + 1)
+                        == split.successor.is_none().then_some(&split.onward)
+            })
+    }
+    pub fn checked_contact_after_receipt(
+        &self,
+        request: GroundStaticJoinRequest,
+        split: &CheckedContactSplit,
+        actual: MovementStep,
+        prepared: Option<&CheckedGroundHorizon>,
+        allowed: impl Fn(&[Vec3]) -> bool,
+    ) -> bool {
+        if !request.maximum_step.is_finite()
+            || request.current.point.distance(split.contact) > request.maximum_step
+            || !self.split_successor_current(split, request, prepared)
+            || request.current.point != split.short.next
+            || actual.next != split.contact
+            || !self.checked_contact_scope_current(split, request)
+            || !self.strictly_clear_ground_step(request.current, actual.next)
+            || !split.assets.current()
+        {
+            return false;
+        }
+        let Some(route) = lock_recover(&self.route).as_ref().cloned() else {
+            return false;
+        };
+        if route.revision != split.revision
+            || route.index != split.index
+            || route.last_position != request.current.point
+            || route.points.get(split.index) != Some(&split.contact)
+            || route.points.get(split.index + 1)
+                != split.successor.is_none().then_some(&split.onward)
+            || !route.matches(request.current, request.destination)
+        {
+            return false;
+        }
+        let mut probe = self.isolated_probe(request.maximum_step);
+        probe.capture_exact_assets = true;
+        *lock_recover(&probe.route) = Some(route);
+        let Ok(Some(exact)) = probe.next_step_with_3d_arrival(
+            request.current,
+            request.destination,
+            request.acceptable_range,
+            LocomotionMode::Ground,
+            request.use_3d_arrival,
+        ) else {
+            return false;
+        };
+        if exact.next != split.contact
+            || !probe.strictly_clear_ground_step(request.current, exact.next)
+        {
+            return false;
+        }
+        let Some(a) = lock_recover(&probe.geometry)
+            .as_ref()
+            .and_then(|e| e.exact_assets.as_ref())
+            .cloned()
+        else {
+            return false;
+        };
+        let mut assets = split.assets.clone();
+        if !assets.include_current_survey(&a) {
+            return false;
+        }
+        let pose = WorldPosition {
+            point: split.contact,
+            ..request.current
+        };
+        if split.successor.is_some() {
+            let Some(p) = prepared else {
+                return false;
+            };
+            probe.install_checked_horizon_route(p.segment.clone(), split.contact);
+        }
+        let Ok(Some(next)) = probe.next_step_with_3d_arrival(
+            pose,
+            request.destination,
+            request.acceptable_range,
+            LocomotionMode::Ground,
+            request.use_3d_arrival,
+        ) else {
+            return false;
+        };
+        let Some(a) = lock_recover(&probe.geometry)
+            .as_ref()
+            .and_then(|e| e.exact_assets.as_ref())
+            .cloned()
+        else {
+            return false;
+        };
+        next.remaining_target == split.onward
+            && probe.strictly_clear_ground_step(pose, next.next)
+            && assets.include_current_survey(&a)
+            && assets.current()
+            && allowed(&[request.current.point, split.contact, next.next])
+    }
     pub fn rolling_ground_step_matches(
         &self,
         evidence: &RollingGroundContinuation,
@@ -4572,6 +4973,7 @@ impl MovementController {
             (segment.corridor.is_some() || retain_support).then(|| Arc::from(exact_support));
         diagnostic.stage = GroundHorizonStage::Accepted;
         Some(CheckedGroundHorizon {
+            generation: Arc::new(()),
             prepared: None,
             segment,
             endpoint,
@@ -9980,6 +10382,324 @@ impl MovementController {
             .is_some_and(|p| p.assets.current())
     }
 
+    // exact advisory relation only. Both complete strict first proofs
+    // remain under the original request; no actor occurrence/admission.
+    pub fn stage_distinct_separation(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        candidate: &CheckedGroundHorizon,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(
+        VisionAssetEvidence,
+        Vec<usize>,
+        crate::detour::SurfaceIdentity,
+    )> {
+        let a = GroundCandidateObservation::from_checked(request, Some(old), None, false);
+        let b = GroundCandidateObservation::from_checked(request, Some(candidate), None, false);
+        let (
+            GroundObservedContinuation::KnownNegative(old_key),
+            GroundObservedContinuation::KnownNegative(new_key),
+        ) = (a.continuation, b.continuation)
+        else {
+            return None;
+        };
+        if stopped()
+            || old_key.kind != GroundKnownNegativeKind::SeparationOnly
+            || new_key.kind != GroundKnownNegativeKind::SeparationOnly
+            || old_key.from == new_key.from
+            || !self.candidate_continuation_assets_current(request, old, a.continuation)
+            || !self.candidate_continuation_assets_current(request, candidate, b.continuation)
+        {
+            return None;
+        }
+        let mut old_terminal = old;
+        for _ in 1..a.checked_strips {
+            old_terminal = old_terminal.prepared.as_deref()?;
+        }
+        let old_support = old_terminal
+            .observation
+            .directed_support
+            .as_ref()?
+            .last()?
+            .as_ref()?;
+        let owner = *old_support.surfaces.last()?;
+        if old_support.probes.last()
+            != Some(&[
+                old_key.from.point.x,
+                old_key.from.point.y,
+                old_key.from.point.z,
+            ])
+        {
+            return None;
+        }
+        let mut candidate_terminal = candidate;
+        for _ in 1..b.checked_strips {
+            candidate_terminal = candidate_terminal.prepared.as_deref()?;
+        }
+        let candidate_support = candidate_terminal
+            .observation
+            .directed_support
+            .as_ref()?
+            .last()?
+            .as_ref()?;
+        let terminal_owner = *candidate_support.surfaces.last()?;
+        if terminal_owner.identity == owner.identity
+            || candidate_support.probes.last()
+                != Some(&[
+                    new_key.from.point.x,
+                    new_key.from.point.y,
+                    new_key.from.point.z,
+                ])
+        {
+            return None;
+        }
+        let graphs = old.segment.directed_corridor()?;
+        let found = graphs
+            .iter()
+            .flat_map(|g| {
+                g.edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.from.matches_checked(owner))
+                    .map(move |(i, _)| (g, i))
+            })
+            .collect::<Vec<_>>();
+        let [(graph, index)] = found.as_slice() else {
+            return None;
+        };
+        if graph.requested_goal != request.destination || !graph.assets_current() {
+            return None;
+        }
+        let mut leg = candidate;
+        let mut entered: Option<VisionAssetEvidence> = None;
+        let mut observed_edges = Vec::new();
+        for _ in 0..b.checked_strips {
+            let exact = leg.observation.directed_support.as_ref()?;
+            for (i, support) in exact.iter().enumerate() {
+                if stopped() {
+                    return None;
+                }
+                let support = support.as_ref()?;
+                let from = WorldPosition {
+                    point: leg.segment.points[i],
+                    ..request.current
+                };
+                let to = WorldPosition {
+                    point: leg.segment.points[i + 1],
+                    ..request.current
+                };
+                if let Some((i, assets)) =
+                    self.body_portal_crossing(graph, from, to, &support.surfaces, stopped)
+                {
+                    if observed_edges.last().is_some_and(|old| *old >= i) {
+                        return None;
+                    }
+                    observed_edges.push(i);
+                    if i == *index {
+                        if entered.is_some() {
+                            return None;
+                        }
+                        entered = Some(assets);
+                    } else if i > *index
+                        && let Some(token) = entered.as_mut()
+                        && !token.include_current_survey(&assets)
+                    {
+                        return None;
+                    }
+                }
+            }
+            if let Some(next) = leg.prepared.as_deref() {
+                leg = next;
+            } else {
+                break;
+            }
+        }
+        let nav = self.navigation.as_ref()?;
+        nav.exact_own_ground_surface_current(
+            terminal_owner,
+            [
+                new_key.from.point.x,
+                new_key.from.point.y,
+                new_key.from.point.z,
+            ],
+        )?;
+        entered
+            .filter(|token| token.current() && !stopped())
+            .map(|token| (token, observed_edges, terminal_owner.identity))
+    }
+
+    // offline normal routed contact: no actor or installed route authority.
+    pub fn checked_surface_contact(
+        &self,
+        from: WorldPosition,
+        target: Vec3,
+        cap: f32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(
+        WorldPosition,
+        VisionAssetEvidence,
+        Vec<crate::detour::SurfaceIdentity>,
+        RouteSurface,
+        RouteSurface,
+    )> {
+        if stop() || !cap.is_finite() || cap <= 0. || cap > 0.7 {
+            return None;
+        }
+        let mut probe = self.isolated_probe(cap);
+        probe.capture_exact_assets = true;
+        let raw = probe.plan_route_cancellable(from, target, stop).ok()?;
+        if stop() || raw.integrity_issue().is_some() {
+            return None;
+        }
+        probe.install_route(raw, from.point);
+        let step = probe
+            .next_step_with_3d_arrival(from, target, 0.05, LocomotionMode::Ground, true)
+            .ok()??;
+        if stop()
+            || from.point.distance(step.next) > cap + 0.0001
+            || step.next == from.point
+            || !probe.strictly_clear_ground_step(from, step.next)
+        {
+            return None;
+        }
+        let nav = probe.navigation.as_ref()?;
+        let geometry = lock_recover(&probe.geometry);
+        let e = geometry.as_ref()?;
+        let mut assets = e.exact_assets.as_ref()?.clone();
+        let samples = &e.sample.as_ref()?.exact_surfaces;
+        let probes = e.probes.as_ref()?;
+        if samples.len() != probes.len() {
+            return None;
+        }
+        let own = samples
+            .iter()
+            .zip(probes)
+            .map(|(surface, p)| nav.exact_own_ground_surface_current((*surface)?, *p))
+            .collect::<Option<Vec<_>>>()?;
+        let mut names = Vec::new();
+        for (i, s) in own.iter().enumerate() {
+            if names.last() == Some(&s.identity) {
+                continue;
+            }
+            if i > 0 {
+                let prior = own[i - 1];
+                let a = Vec3::new(probes[i - 1][0], probes[i - 1][1], probes[i - 1][2]);
+                let b = Vec3::new(probes[i][0], probes[i][1], probes[i][2]);
+                let mut portals = nav
+                    .cached_corridor_portals(from.map, &[[prior, *s]], stop)
+                    .into_iter()
+                    .filter(|(_, p)| {
+                        let [u, v] = p.boundary;
+                        let signed =
+                            |p: Vec3| (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x);
+                        signed(a) * signed(b) < 0.
+                            && crosses_exact_ground_portal(
+                                &[
+                                    WorldPosition { point: a, ..from },
+                                    WorldPosition { point: b, ..from },
+                                ],
+                                p.boundary,
+                            )
+                    });
+                let (_, portal) = portals.next()?;
+                if portals.next().is_some() || !assets.collect(portal.assets) {
+                    return None;
+                }
+            }
+            names.push(s.identity);
+        }
+        if !assets.current() || stop() {
+            return None;
+        }
+        Some((
+            WorldPosition {
+                point: step.next,
+                orientation: (step.next.y - from.point.y).atan2(step.next.x - from.point.x),
+                ..from
+            },
+            assets,
+            names,
+            *own.first()?,
+            *own.last()?,
+        ))
+    }
+
+    pub fn stage_merge_assets(
+        &self,
+        first: &CheckedGroundHorizon,
+        relation: &VisionAssetEvidence,
+        install: &VisionAssetEvidence,
+        stitch: Option<&GroundCursorStitchProof>,
+    ) -> Option<VisionAssetEvidence> {
+        let mut merged = relation.clone();
+        if !install.current()
+            || !merged.collect(install.assets.iter().map(|(p, i)| (p.clone(), *i)))
+        {
+            return None;
+        }
+        if let Some(stitch) = stitch
+            && (!stitch.assets_current()
+                || !merged.collect(stitch.assets.assets.iter().map(|(p, i)| (p.clone(), *i))))
+        {
+            return None;
+        }
+        let mut leg = first;
+        for _ in 0..4 {
+            if !leg.captured_assets_current()
+                || !merged.collect(leg.assets.assets.iter().map(|(p, i)| (p.clone(), *i)))
+            {
+                return None;
+            }
+            if let Some(next) = leg.prepared.as_deref() {
+                leg = next;
+            } else {
+                return merged.current().then_some(merged);
+            }
+        }
+        None
+    }
+    pub fn stage_local_arrival(
+        &self,
+        request: GroundStaticJoinRequest,
+        points: Vec<Vec3>,
+        surfaces: Vec<Option<RouteSurface>>,
+        mut token: VisionAssetEvidence,
+        stop: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<CheckedGroundHorizon> {
+        if stop()
+            || points.first() != Some(&request.current.point)
+            || points.len() != surfaces.len()
+            || points.last()?.distance(request.destination) > request.acceptable_range
+            || !token.current()
+            || points
+                .windows(2)
+                .any(|pair| pair[0].distance(pair[1]) > request.maximum_step + 0.0001)
+        {
+            return None;
+        }
+        let target = *points.last()?;
+        let mut raw =
+            planned_route(request.current.map, request.destination, points, surfaces).ok()?;
+        raw.connector_prefix_len = raw.points.len();
+        raw.replan_at_end = false;
+        let mut diagnostic = GroundHorizonDiagnostic::default();
+        let proof =
+            self.checked_ground_horizon_observed(&raw, request, stop, allowed, &mut diagnostic)?;
+        if proof.endpoint.point != target
+            || GroundCandidateObservation::from_checked(request, Some(&proof), None, false)
+                .continuation
+                != GroundObservedContinuation::Arrived
+            || !token.collect(proof.assets.assets.iter().map(|(p, id)| (p.clone(), *id)))
+            || !token.current()
+            || stop()
+        {
+            return None;
+        }
+        Some(proof)
+    }
+
     pub fn ground_surface_identity(
         &self,
         position: WorldPosition,
@@ -11684,6 +12404,7 @@ mod tests {
             route.connector_prefix_len = 2;
             route.replan_at_end = !arrived;
             CheckedGroundHorizon {
+                generation: Arc::new(()),
                 prepared: None,
                 segment: route,
                 endpoint: WorldPosition { point: to, ..from },
