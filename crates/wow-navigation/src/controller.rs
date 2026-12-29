@@ -980,6 +980,37 @@ impl GroundCursorStitch {
     }
 }
 impl CheckedGroundHorizon {
+    pub fn localized_body_avoidance_request(
+        &self,
+        context: GroundPreviewContext,
+        actual: WorldPosition,
+    ) -> Option<GroundStaticJoinRequest> {
+        let admission = self.observation.body_avoidance.as_ref()?;
+        if !admission.request.context.matches(context)
+            || admission.request.current.map != actual.map
+            || !admission.assets.current()
+        {
+            return None;
+        }
+        Some(GroundStaticJoinRequest {
+            context,
+            current: actual,
+            ..admission.request
+        })
+    }
+    pub fn localized_body_avoidance_summary(&self) -> Option<serde_json::Value> {
+        let p = self.observation.body_avoidance.as_ref()?;
+        let mut last = self;
+        while let Some(next) = last.prepared.as_deref() {
+            last = next;
+        }
+        Some(
+            serde_json::json!({"candidate_endpoint":last.endpoint.point,"graph_leg":p.graph_index,"occurrence":p.occurrence,"crossing":p.crossing,"actor_crossing_evidence":false,"later_directed_suffix_rejoin":false}),
+        )
+    }
+    pub fn has_localized_body_avoidance(&self) -> bool {
+        self.observation.body_avoidance.is_some()
+    }
     pub fn checked_install_proof(&self) -> Option<CheckedHorizonInstallProof> {
         Some(CheckedHorizonInstallProof {
             request: self.observation.request,
@@ -996,6 +1027,7 @@ struct GroundProofObservation {
     supported_prefix_blocker: Option<Box<SupportedPrefixBlocker>>,
     directed_support: Option<Arc<[Option<ExactGroundStepSupport>]>>,
     directed_admission: Option<Box<DirectedRejoinAdmission>>,
+    body_avoidance: Option<Box<LocalizedBodyAvoidanceAdmission>>,
 }
 
 /// Projected strict rejoin evidence only; no actor receipt.
@@ -1133,6 +1165,92 @@ impl serde::Serialize for SupportedPrefixBlocker {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serde::Serialize::serialize(&self.summary(), serializer)
     }
+}
+
+/// Current original graph departure for a localized supported-body detour.
+/// Graph/portal identity guides candidate generation; it is not actor proof.
+#[derive(Clone, Debug)]
+pub struct BodyAvoidanceGuide {
+    request: GroundStaticJoinRequest,
+    blocker: SupportedPrefixBlocker,
+    owner: RouteSurface,
+    corridor: Arc<[crate::detour::DirectedCorridor]>,
+    graph_index: usize,
+    occurrence: usize,
+    contacts: Vec<[WorldPosition; 2]>,
+    next_contact: WorldPosition,
+}
+impl BodyAvoidanceGuide {
+    pub fn origin(&self) -> WorldPosition {
+        self.blocker.from
+    }
+    pub fn portal_contacts(&self) -> &[[WorldPosition; 2]] {
+        &self.contacts
+    }
+    pub fn onward_contact(&self) -> WorldPosition {
+        self.next_contact
+    }
+    pub fn owner(&self) -> RouteSurface {
+        self.owner
+    }
+    pub fn blocker_direction(&self) -> Vec3 {
+        self.blocker.prefix_to
+    }
+    pub fn occurrence(&self) -> usize {
+        self.occurrence
+    }
+    pub fn graph_index(&self) -> usize {
+        self.graph_index
+    }
+    fn graph(&self) -> Option<&crate::detour::DirectedCorridor> {
+        self.corridor.get(self.graph_index)
+    }
+    fn assets_current(&self) -> bool {
+        self.blocker.assets.current() && self.graph().is_some_and(|g| g.assets_current())
+    }
+}
+
+/// Positive normal local contact, with exact same-sweep support and assets.
+/// Only the normal checked horizon and actual lane may admit execution.
+#[derive(Clone, Debug)]
+pub struct BodyAvoidanceContact {
+    from: WorldPosition,
+    pub endpoint: WorldPosition,
+    first: RouteSurface,
+    pub surface: RouteSurface,
+    assets: VisionAssetEvidence,
+    pub crossed: Option<usize>,
+}
+impl BodyAvoidanceContact {
+    pub fn assets(&self) -> &VisionAssetEvidence {
+        &self.assets
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BodyAvoidanceStrip {
+    pub horizon: CheckedGroundHorizon,
+    assets: VisionAssetEvidence,
+    occurrence: usize,
+    graph_index: usize,
+    crossing: [Vec3; 2],
+}
+impl BodyAvoidanceStrip {
+    /// Exact local-strip and finite-crossing assets, for proof scheduling only.
+    pub fn assets(&self) -> &VisionAssetEvidence {
+        &self.assets
+    }
+}
+
+/// Localized proof of a different physical contact on the same finite
+/// outgoing portal. Not a later graph occurrence or actor crossing.
+#[derive(Clone, Debug)]
+struct LocalizedBodyAvoidanceAdmission {
+    request: GroundStaticJoinRequest,
+    assets: VisionAssetEvidence,
+    graph_index: usize,
+    occurrence: usize,
+    crossing: [Vec3; 2],
 }
 
 impl GroundKnownNegative {
@@ -4035,6 +4153,20 @@ impl MovementController {
         allowed: impl Fn(WorldPosition, Vec3) -> bool,
         diagnostic: &mut GroundHorizonDiagnostic,
     ) -> Option<CheckedGroundHorizon> {
+        self.checked_ground_horizon_observed_inner(
+            hint, request, cancelled, allowed, diagnostic, false,
+        )
+    }
+
+    fn checked_ground_horizon_observed_inner(
+        &self,
+        hint: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+        diagnostic: &mut GroundHorizonDiagnostic,
+        retain_support: bool,
+    ) -> Option<CheckedGroundHorizon> {
         *diagnostic = GroundHorizonDiagnostic::default();
         if hint.integrity_issue().is_some() {
             diagnostic.stage = GroundHorizonStage::Integrity;
@@ -4346,7 +4478,8 @@ impl MovementController {
         {
             return None;
         }
-        let directed_support = segment.corridor.as_ref().map(|_| Arc::from(exact_support));
+        let directed_support =
+            (segment.corridor.is_some() || retain_support).then(|| Arc::from(exact_support));
         diagnostic.stage = GroundHorizonStage::Accepted;
         Some(CheckedGroundHorizon {
             prepared: None,
@@ -4359,6 +4492,7 @@ impl MovementController {
                 request,
                 directed_support,
                 directed_admission: None,
+                body_avoidance: None,
                 negative: diagnostic
                     .observed_negative
                     .clone()
@@ -4380,7 +4514,16 @@ impl MovementController {
         horizon: &mut CheckedGroundHorizon,
         actual: WorldPosition,
     ) -> bool {
-        if !horizon.assets.current() {
+        if !horizon.assets.current()
+            || horizon
+                .observation
+                .body_avoidance
+                .as_ref()
+                .is_some_and(|p| {
+                    !p.assets.current()
+                        || !same_ground_candidate_request(p.request, horizon.observation.request)
+                })
+        {
             return false;
         }
         let segment = &mut horizon.segment;
@@ -4456,6 +4599,11 @@ impl MovementController {
             segment.surfaces[0] = Some(RouteSurface { height, ..surface });
         }
         let valid = assets.current()
+            && horizon
+                .observation
+                .body_avoidance
+                .as_ref()
+                .is_none_or(|p| p.assets.current())
             && navigation.checked_route_assets_current(
                 segment.map,
                 &segment.points,
@@ -9042,6 +9190,538 @@ impl MovementController {
         Some(contacts)
     }
 
+    /// Current supported-body obstruction and unique outgoing portal from
+    /// the published ordinary graph. Samples are own-floor advice only.
+    pub fn supported_prefix_body_guide(
+        &self,
+        request: GroundStaticJoinRequest,
+        incumbent: &CheckedGroundHorizon,
+        blocker: &SupportedPrefixBlocker,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<BodyAvoidanceGuide> {
+        if stop() || !self.revalidate_supported_prefix_blocker(request, blocker.from, blocker, stop)
+        {
+            return None;
+        }
+        let observed =
+            GroundCandidateObservation::from_checked(request, Some(incumbent), None, false);
+        let GroundObservedContinuation::KnownNegative(key) = observed.continuation else {
+            return None;
+        };
+        if key.kind != GroundKnownNegativeKind::SeparationOnly
+            || !self.candidate_continuation_assets_current(
+                request,
+                incumbent,
+                observed.continuation,
+            )
+        {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let owner = *blocker.support.first()?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        nav.exact_own_ground_surface_current(owner, xyz(blocker.from.point))?;
+        nav.exact_own_ground_surface_current(owner, xyz(key.from.point))?;
+        let corridor = incumbent.segment.corridor.clone()?;
+        let occurrences = corridor
+            .iter()
+            .enumerate()
+            .flat_map(|(g, c)| {
+                c.edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.from.matches_checked(owner))
+                    .map(move |(i, _)| (g, i))
+            })
+            .collect::<Vec<_>>();
+        let [(graph_index, occurrence)] = occurrences.as_slice() else {
+            return None;
+        };
+        let graph = corridor.get(*graph_index)?;
+        if !graph.assets_current()
+            || graph.requested_goal != request.destination
+            || graph.map != request.current.map
+        {
+            return None;
+        }
+        let edge = graph.edges.get(*occurrence)?;
+        let boundary = edge.boundary?;
+        let pair = [
+            edge.from.diagnostic_route_reference(boundary[0].z),
+            edge.to.diagnostic_route_reference(boundary[1].z),
+        ];
+        let mut contacts = Vec::new();
+        for fraction in [0.5, 0.25, 0.75, 0.125, 0.875] {
+            if stop() {
+                return None;
+            }
+            let candidate = nav
+                .cached_corridor_portals_at_fraction(graph.map, &[pair], fraction, stop)
+                .into_iter()
+                .find(|(_, p)| p.boundary == boundary || p.boundary == [boundary[1], boundary[0]]);
+            let Some((_, portal)) = candidate else {
+                continue;
+            };
+            if portal.sides.iter().zip(pair).all(|(pose, surface)| {
+                nav.exact_own_ground_surface_current(surface, xyz(pose.point))
+                    .is_some()
+            }) && portal
+                .assets
+                .iter()
+                .all(|(p, i)| crate::terrain::asset_identity(p) == Some(*i))
+                && !contacts.contains(&portal.sides)
+            {
+                contacts.push(portal.sides);
+            }
+        }
+        if contacts.is_empty() {
+            return None;
+        }
+        contacts.sort_by(|a, b| {
+            blocker
+                .from
+                .point
+                .distance(a[0].point)
+                .total_cmp(&blocker.from.point.distance(b[0].point))
+        });
+        let next = graph.edges.get(occurrence + 1)?;
+        let next_boundary = next.boundary?;
+        let next_pair = [
+            next.from.diagnostic_route_reference(next_boundary[0].z),
+            next.to.diagnostic_route_reference(next_boundary[1].z),
+        ];
+        let (_, next_portal) = nav
+            .cached_corridor_portals(graph.map, &[next_pair], stop)
+            .into_iter()
+            .find(|(_, p)| {
+                p.boundary == next_boundary || p.boundary == [next_boundary[1], next_boundary[0]]
+            })?;
+        let next_contact = next_portal.sides[1];
+        nav.exact_own_ground_surface_current(next_pair[1], xyz(next_contact.point))?;
+        if stop()
+            || !graph.assets_current()
+            || !blocker.assets.current()
+            || !next_portal
+                .assets
+                .iter()
+                .all(|(p, i)| crate::terrain::asset_identity(p) == Some(*i))
+        {
+            return None;
+        }
+        Some(BodyAvoidanceGuide {
+            request,
+            blocker: blocker.clone(),
+            owner,
+            corridor,
+            graph_index: *graph_index,
+            occurrence: *occurrence,
+            contacts,
+            next_contact,
+        })
+    }
+
+    // Validate an actual sampled finite directed transition in this exact
+    // original graph. No whole-polygon blocker or inferred actor crossing.
+    fn body_portal_crossing(
+        &self,
+        graph: &crate::detour::DirectedCorridor,
+        from: WorldPosition,
+        to: WorldPosition,
+        support: &[RouteSurface],
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(usize, VisionAssetEvidence)> {
+        if stopped() || !graph.assets_current() {
+            return None;
+        }
+        let a = *support.first()?;
+        let b = *support.last()?;
+        if a.identity == b.identity {
+            return None;
+        }
+        let matches = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.from.matches_checked(a) && e.to.matches_checked(b))
+            .collect::<Vec<_>>();
+        let [(index, edge)] = matches.as_slice() else {
+            return None;
+        };
+        let boundary = edge.boundary?;
+        let mut entered = false;
+        if !support.iter().all(|s| {
+            if edge.to.matches_checked(*s) {
+                entered = true;
+                true
+            } else {
+                !entered && edge.from.matches_checked(*s)
+            }
+        }) {
+            return None;
+        }
+        let [p, q] = boundary;
+        let side = |r: Vec3| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        if (side(from.point) * side(to.point)).partial_cmp(&0.) != Some(std::cmp::Ordering::Less)
+            || !crosses_exact_ground_portal(&[from, to], boundary)
+        {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let (_, portal) = nav
+            .cached_corridor_portals(graph.map, &[[a, b]], stopped)
+            .into_iter()
+            .find(|(_, p)| p.boundary == boundary || p.boundary == [boundary[1], boundary[0]])?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        nav.exact_own_ground_surface_current(a, xyz(from.point))?;
+        nav.exact_own_ground_surface_current(b, xyz(to.point))?;
+        let assets = VisionAssetEvidence::from_exact_assets(portal.assets)?;
+        (assets.current() && graph.assets_current() && !stopped()).then_some((*index, assets))
+    }
+
+    /// Generate one normal local routed step from current exact own support.
+    /// The raw two-point reference is only a local contact suggestion;
+    /// the existing full MMAP/VMAP/grade/body checker remains authority.
+    pub fn supported_prefix_body_contact(
+        &self,
+        guide: &BodyAvoidanceGuide,
+        from: WorldPosition,
+        source: RouteSurface,
+        target: Vec3,
+        maximum_step: f32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<BodyAvoidanceContact> {
+        if stop()
+            || !guide.assets_current()
+            || from.map != guide.request.current.map
+            || !maximum_step.is_finite()
+            || maximum_step <= 0.
+            || maximum_step > guide.request.maximum_step.min(0.7)
+        {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let graph = guide.graph()?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        let source = nav.exact_own_ground_surface_current(source, xyz(from.point))?;
+        let mut refs = vec![source];
+        for edge in &graph.edges {
+            if edge.from.matches_checked(source) && edge.boundary.is_some() {
+                let reference = edge.to.diagnostic_route_reference(target.z);
+                if !refs.iter().any(|r| r.identity == reference.identity) {
+                    refs.push(reference);
+                }
+            }
+        }
+        let refs = refs
+            .into_iter()
+            .filter_map(|r| nav.exact_own_ground_surface_current(r, xyz(target)))
+            .collect::<Vec<_>>();
+        let [destination] = refs.as_slice() else {
+            return None;
+        };
+        let waypoint = Vec3 {
+            z: destination.height,
+            ..target
+        };
+        let mut probe = self.isolated_probe(maximum_step);
+        probe.capture_exact_assets = true;
+        let plan = planned_route(
+            from.map,
+            waypoint,
+            vec![from.point, waypoint],
+            vec![Some(source), Some(*destination)],
+        )
+        .ok()?;
+        probe.install_route(plan, from.point);
+        let step = probe
+            .next_step_with_3d_arrival(from, waypoint, 0.05, LocomotionMode::Ground, true)
+            .ok()??;
+        if stop()
+            || !probe.strictly_clear_ground_step(from, step.next)
+            || from.point.distance(step.next) > maximum_step
+            || step.next == from.point
+        {
+            return None;
+        }
+        let next = WorldPosition {
+            point: step.next,
+            orientation: (step.next.y - from.point.y).atan2(step.next.x - from.point.x),
+            ..from
+        };
+        let geometry = lock_recover(&probe.geometry);
+        let e = geometry.as_ref()?;
+        let mut assets = e.exact_assets.as_ref()?.clone();
+        let samples = e
+            .sample
+            .as_ref()?
+            .exact_surfaces
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()?;
+        let first = nav.exact_own_ground_surface_current(*samples.first()?, xyz(from.point))?;
+        let last = nav.exact_own_ground_surface_current(*samples.last()?, xyz(next.point))?;
+        if first.identity != source.identity {
+            return None;
+        }
+        let crossed = if first.identity == last.identity {
+            if samples.iter().any(|s| s.identity != first.identity) {
+                return None;
+            }
+            None
+        } else {
+            let (index, portal) = self.body_portal_crossing(graph, from, next, &samples, stop)?;
+            if !assets.collect(portal.assets) {
+                return None;
+            }
+            Some(index)
+        };
+        if stop() || !assets.current() {
+            return None;
+        }
+        Some(BodyAvoidanceContact {
+            from,
+            endpoint: next,
+            first,
+            surface: last,
+            assets,
+            crossed,
+        })
+    }
+
+    /// Normal checked executable local strip from independent positive
+    /// contacts. Re-prove the actual normal strip and its finite crossing.
+    pub fn checked_supported_prefix_body_strip(
+        &self,
+        guide: &BodyAvoidanceGuide,
+        contacts: &[BodyAvoidanceContact],
+        stop: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<BodyAvoidanceStrip> {
+        if stop() || !guide.assets_current() || contacts.is_empty() {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let request = GroundStaticJoinRequest {
+            current: guide.origin(),
+            ..guide.request
+        };
+        let mut points = vec![request.current.point];
+        let mut surfaces = Vec::new();
+        let mut assets = guide.blocker.assets.clone();
+        let mut arc = 0.;
+        for contact in contacts {
+            if stop()
+                || points.last() != Some(&contact.from.point)
+                || contact.from.map != request.current.map
+                || !contact.assets.current()
+                || !allowed(contact.from, contact.endpoint.point)
+                || !assets.collect(contact.assets.assets.iter().map(|(p, i)| (p.clone(), *i)))
+            {
+                return None;
+            }
+            if surfaces.last().is_some_and(|s| *s != Some(contact.first)) {
+                return None;
+            }
+            if surfaces.is_empty() {
+                surfaces.push(Some(contact.first));
+            }
+            surfaces.push(Some(contact.surface));
+            points.push(contact.endpoint.point);
+            arc += contact.from.point.distance(contact.endpoint.point);
+            if !arc.is_finite() || arc > 10. {
+                return None;
+            }
+        }
+        let endpoint = *points.last()?;
+        let mut raw =
+            planned_route(request.current.map, request.destination, points, surfaces).ok()?;
+        raw.connector_prefix_len = raw.points.len();
+        raw.replan_at_end = true;
+        let mut diagnostic = GroundHorizonDiagnostic::default();
+        let horizon = self.checked_ground_horizon_observed_inner(
+            &raw,
+            request,
+            stop,
+            &allowed,
+            &mut diagnostic,
+            true,
+        )?;
+        if horizon.endpoint.point != endpoint
+            || horizon.continuation_hint.is_some()
+            || !horizon.captured_assets_current()
+            || !assets.collect(horizon.assets.assets.iter().map(|(p, i)| (p.clone(), *i)))
+        {
+            return None;
+        }
+        let support = horizon.observation.directed_support.as_ref()?;
+        if support.len() != horizon.segment.points.len().saturating_sub(1) {
+            return None;
+        }
+        let mut crossing = None;
+        for (i, exact) in support.iter().enumerate() {
+            if stop() {
+                return None;
+            }
+            let exact = exact.as_ref()?;
+            let from = horizon.segment.points[i];
+            let to = horizon.segment.points[i + 1];
+            if exact.probes.first() != Some(&[from.x, from.y, from.z])
+                || exact.probes.last() != Some(&[to.x, to.y, to.z])
+                || !nav.exact_ground_support_current(
+                    request.current.map,
+                    &exact.probes,
+                    &exact.surfaces,
+                    stop,
+                )
+            {
+                return None;
+            }
+            let from = WorldPosition {
+                point: from,
+                ..request.current
+            };
+            let to = WorldPosition {
+                point: to,
+                ..request.current
+            };
+            if let Some((index, portal)) =
+                self.body_portal_crossing(guide.graph()?, from, to, &exact.surfaces, stop)
+                && index == guide.occurrence
+            {
+                if crossing.is_some() || i + 1 >= support.len() || !assets.collect(portal.assets) {
+                    return None;
+                }
+                crossing = Some([from.point, to.point]);
+            }
+        }
+        let crossing = crossing?;
+        if !assets.current() || stop() {
+            return None;
+        }
+        Some(BodyAvoidanceStrip {
+            horizon,
+            assets,
+            occurrence: guide.occurrence,
+            graph_index: guide.graph_index,
+            crossing,
+        })
+    }
+
+    /// Bind the exact local avoidance to the normal prepared candidate.
+    /// Before actual adoption all captured evidence must still be current.
+    pub fn bind_localized_body_avoidance(
+        &self,
+        candidate: &mut CheckedGroundHorizon,
+        guide: &BodyAvoidanceGuide,
+        strip: &BodyAvoidanceStrip,
+        incumbent: &CheckedGroundHorizon,
+        onward: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let request = guide.request;
+        let current = || -> Option<VisionAssetEvidence> {
+            if stop()
+                || !guide.assets_current()
+                || strip.occurrence != guide.occurrence
+                || strip.graph_index != guide.graph_index
+                || !self.revalidate_supported_prefix_blocker(
+                    request,
+                    guide.origin(),
+                    &guide.blocker,
+                    stop,
+                )
+            {
+                return None;
+            }
+            let old =
+                GroundCandidateObservation::from_checked(request, Some(incumbent), None, false);
+            if !matches!(old.continuation,GroundObservedContinuation::KnownNegative(key) if key.kind==GroundKnownNegativeKind::SeparationOnly)
+                || !self.candidate_continuation_assets_current(request, incumbent, old.continuation)
+            {
+                return None;
+            }
+            let observed =
+                GroundCandidateObservation::from_checked(request, Some(candidate), None, false);
+            if observed.checked_strips < 3
+                || observed.checked_strips > 4
+                || observed.continuation != GroundObservedContinuation::PositiveTail
+                || !self.candidate_continuation_assets_current(
+                    request,
+                    candidate,
+                    observed.continuation,
+                )
+            {
+                return None;
+            }
+            let mut leg = &*candidate;
+            let mut matched = 0;
+            for i in 0..observed.checked_strips {
+                if leg.segment.same_admission_candidate(&strip.horizon.segment) {
+                    let next = leg.prepared.as_deref()?;
+                    if !next.segment.same_admission_candidate(&onward.segment) {
+                        return None;
+                    }
+                    matched += 1;
+                }
+                if i + 1 < observed.checked_strips {
+                    leg = leg.prepared.as_deref()?;
+                }
+            }
+            if matched != 1 {
+                return None;
+            }
+            let mut assets = strip.assets.clone();
+            for root in [&*candidate, incumbent, onward] {
+                let mut leg = root;
+                loop {
+                    if stop()
+                        || !leg.assets.current()
+                        || !assets.collect(leg.assets.assets.iter().map(|(p, i)| (p.clone(), *i)))
+                    {
+                        return None;
+                    }
+                    if let Some(next) = leg.prepared.as_deref() {
+                        leg = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (assets.current() && !stop()).then_some(assets)
+        };
+        let Some(assets) = current() else {
+            return false;
+        };
+        candidate.observation.body_avoidance = Some(Box::new(LocalizedBodyAvoidanceAdmission {
+            request,
+            assets,
+            graph_index: strip.graph_index,
+            occurrence: strip.occurrence,
+            crossing: strip.crossing,
+        }));
+        true
+    }
+
+    pub fn localized_body_avoidance_current(
+        &self,
+        horizon: &CheckedGroundHorizon,
+        context: GroundPreviewContext,
+        actual: WorldPosition,
+    ) -> bool {
+        let Some(request) = horizon.localized_body_avoidance_request(context, actual) else {
+            return false;
+        };
+        self.candidate_continuation_assets_current(
+            request,
+            horizon,
+            GroundObservedContinuation::PositiveTail,
+        ) && horizon
+            .observation
+            .body_avoidance
+            .as_ref()
+            .is_some_and(|p| p.assets.current())
+    }
+
     pub fn ground_surface_identity(
         &self,
         position: WorldPosition,
@@ -10760,6 +11440,7 @@ mod tests {
                     negative: None,
                     directed_support: None,
                     directed_admission: None,
+                    body_avoidance: None,
                     supported_prefix_blocker: None,
                 }),
             }
@@ -10912,7 +11593,65 @@ mod tests {
         let mut conflicting = assets.clone();
         let (size, modified) = crate::terrain::asset_identity(&file).unwrap();
         assert!(!conflicting.collect([(file.clone(), (size + 1, modified))]));
+        // Metadata-only localized admission token fence; the actual paced
+        // fixture supplies independent physical and receipt evidence.
+        let mut localized = make(request.current, Vec3::new(1.5, 2., 3.), false);
+        localized.observation.body_avoidance = Some(Box::new(LocalizedBodyAvoidanceAdmission {
+            request,
+            assets: assets.clone(),
+            graph_index: 1,
+            occurrence: 2,
+            crossing: [request.current.point, localized.endpoint.point],
+        }));
+        assert_eq!(
+            localized.localized_body_avoidance_request(request.context, request.current),
+            Some(request)
+        );
+        let mut different = request.context;
+        different.stamp.ownership = different.stamp.ownership.next();
+        assert!(
+            localized
+                .localized_body_avoidance_request(different, request.current)
+                .is_none()
+        );
+        different = request.context;
+        different.stamp.permission = different.stamp.permission.next();
+        assert!(
+            localized
+                .localized_body_avoidance_request(different, request.current)
+                .is_none()
+        );
+        different = request.context;
+        different.stamp.movement = different.stamp.movement.next();
+        assert!(
+            localized
+                .localized_body_avoidance_request(different, request.current)
+                .is_none()
+        );
+        different = request.context;
+        different.character += 1;
+        assert!(
+            localized
+                .localized_body_avoidance_request(different, request.current)
+                .is_none()
+        );
+        assert!(
+            localized
+                .localized_body_avoidance_request(
+                    request.context,
+                    WorldPosition {
+                        map: 1,
+                        ..request.current
+                    }
+                )
+                .is_none()
+        );
         std::fs::remove_file(&file).unwrap();
+        assert!(
+            localized
+                .localized_body_avoidance_request(request.context, request.current)
+                .is_none()
+        );
         assert!(
             !assets.current(),
             "captured evidence is not current permission"

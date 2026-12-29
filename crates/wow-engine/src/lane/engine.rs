@@ -14970,6 +14970,28 @@ impl LaneEngine {
                     return None;
                 }
                 let trail = self.ground_history.trail(movement, context);
+                if next.has_localized_body_avoidance() {
+                    let request = next.localized_body_avoidance_request(context, player)?;
+                    let scope = ground_candidate::CandidateScope {
+                        request,
+                        movement: movement.runtime.id.0,
+                        work: movement.work.id.0,
+                        installed_revision: Some(rolling.revision),
+                    };
+                    if !controller.localized_body_avoidance_current(&next, context, player)
+                        || !ground_candidate::CandidateEvidence::observe(
+                            scope,
+                            ground_candidate::CandidateSource::VisionVia,
+                            Some(&next),
+                            false,
+                            trail,
+                            ground_risk,
+                        )
+                        .admits_directed_rejoin()
+                    {
+                        return None;
+                    }
+                }
                 if let Some(request) = next.directed_rejoin_request(context, player) {
                     let scope = ground_candidate::CandidateScope {
                         request,
@@ -15453,21 +15475,23 @@ impl LaneEngine {
                             }
                             proof
                         };
-                    let try_rejoin = |source: ground_candidate::ObstructionSource<'_>,
-                                      allow_openings: bool| {
-                        let projected = directed_projected?;
-                        let (family, origin, recovery_source) = match source {
-                            ground_candidate::ObstructionSource::Retained(h) => {
-                                ("retained", h, false)
-                            }
-                            ground_candidate::ObstructionSource::Recovery(h) => {
-                                ("recovery", h, true)
-                            }
-                        };
+                    let try_rejoin =
+                        |source: ground_candidate::ObstructionSource<'_>,
+                         allow_openings: bool,
+                         ordinary_published: bool| {
+                            let projected = directed_projected?;
+                            let (family, origin, recovery_source) = match source {
+                                ground_candidate::ObstructionSource::Retained(h) => {
+                                    ("retained", h, false)
+                                }
+                                ground_candidate::ObstructionSource::Recovery(h) => {
+                                    ("recovery", h, true)
+                                }
+                            };
 
-                        if !directed_stop()
+                            if !directed_stop()
                             && let Some((mut preferred, evidence)) =
-                                ground_candidate::prove_directed_obstruction_rejoin(
+                                ground_candidate::prove_directed_obstruction_rejoin_with_deadline(
                                     &controller,
                                     candidate_scope,
                                     source,
@@ -15512,6 +15536,7 @@ impl LaneEngine {
                                         vias
                                     },
                                     &directed_stop,
+                                    (ordinary_published&&stitched.is_none()).then_some(started_at+directed_optional_budget),
                                 )
                             && stitched
                                 .as_ref()
@@ -15525,7 +15550,7 @@ impl LaneEngine {
                                 );
                             }
                             if let Some(logger) = candidate_logger.as_ref() {
-                                logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_directed_suffix_rejoin_prepared",
+                                logger.record(DiagnosticStream::Navigation,candidate_lane,if preferred.has_localized_body_avoidance(){"movement_localized_body_avoidance_prepared"}else{"movement_directed_suffix_rejoin_prepared"},
                                     serde_json::json!({"movement_id":candidate_scope.movement,"work_id":candidate_scope.work,
                                         "future_seam":endpoint,"goal":request.destination,"revision":candidate_scope.installed_revision,
                                         "proof":evidence,"elapsed_us":started_at.elapsed().as_micros(),
@@ -15533,8 +15558,8 @@ impl LaneEngine {
                             }
                             return Some(preferred);
                         }
-                        None
-                    };
+                            None
+                        };
                     let recovery = |stop: &(dyn Fn() -> bool + Sync),
                                     extended: bool,
                                     has_incumbent: bool| {
@@ -15577,7 +15602,7 @@ impl LaneEngine {
                                     wow_navigation::GroundObservedContinuation::KnownNegative(key) if key.kind==wow_navigation::GroundKnownNegativeKind::SeparationOnly)
                             {
                                 tried_feedback = true;
-                                let generated = try_rejoin(ground_candidate::ObstructionSource::Recovery(&next), true);
+                                let generated = try_rejoin(ground_candidate::ObstructionSource::Recovery(&next), true,false);
                                 if let Some(logger)=candidate_logger.as_ref() {
                                     logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_recovery_obstruction_search",serde_json::json!({
                                         "movement_id":candidate_scope.movement,"revision":candidate_scope.installed_revision,
@@ -15787,6 +15812,7 @@ impl LaneEngine {
                         if let Some(preferred) = try_rejoin(
                             ground_candidate::ObstructionSource::Retained(incumbent),
                             !legacy_ready,
+                            ordinary_published,
                         ) {
                             return Some(preferred);
                         }

@@ -5190,6 +5190,31 @@ async fn directed_separation_alternate_actual_predecessor() {
         mover: engine.state.authoritative.control.mover,
     });
     movement.horizon_route = true;
+    let graphs = retained.clone();
+    let old_from: WorldPosition = serde_json::from_value(
+        record(464)["observed_continuation"]["continuation"]["known_negative"]["from"].clone(),
+    )
+    .unwrap();
+    let owner = c.ground_surface_identity(old_from).unwrap();
+    let occurrences = graphs
+        .directed_corridor()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .flat_map(|(g, c)| {
+            c.edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.from.identity == owner)
+                .map(move |(i, _)| (g, i))
+        })
+        .collect::<Vec<_>>();
+    let [(expected_graph, expected_edge)] = occurrences.as_slice() else {
+        panic!("unique current owner occurrence")
+    };
+    let graph = &graphs.directed_corridor().unwrap()[*expected_graph];
+    let edge = &graph.edges[*expected_edge];
+    let boundary = edge.boundary.unwrap();
     movement.rolling_horizon = Some(RollingHorizonState {
         endpoint: future,
         revision,
@@ -5211,11 +5236,32 @@ async fn directed_separation_alternate_actual_predecessor() {
     cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut moves = 0;
     let mut stops = 0;
-    while began.elapsed() < Duration::from_secs(20) && moves < 40 {
+    let mut accepted_target = None;
+    let mut reached_revision = None;
+    let mut previous_support = None;
+    let mut actual_crossed = false;
+    while began.elapsed() < Duration::from_secs(20) && moves < 100 {
         cadence.tick().await;
         let Some(m) = engine.pending_movement.as_ref() else {
             break;
         };
+        if accepted_target.is_none()
+            && let Some(rolling) = m.rolling_horizon.as_ref()
+            && let Some(prepared) = rolling.prepared.as_ref()
+            && let Some(summary) = prepared.localized_body_avoidance_summary()
+        {
+            // Explicitly test the actual generated proof, before normal seam
+            // install, against scope and exact source floor changes.
+            assert!(c.localized_body_avoidance_current(prepared, context, rolling.endpoint));
+            let mut wrong = context;
+            wrong.stamp.ownership = wrong.stamp.ownership.next();
+            assert!(!c.localized_body_avoidance_current(prepared, wrong, rolling.endpoint));
+            let mut wrong_pose = rolling.endpoint;
+            wrong_pose.point.z += 3.;
+            assert!(!c.localized_body_avoidance_current(prepared, context, wrong_pose));
+            accepted_target =
+                serde_json::from_value::<Vec3>(summary["candidate_endpoint"].clone()).ok();
+        }
         assert_eq!(m.destination, destination);
         assert_eq!(m.acceptable_range, 3.75);
         assert!(Box::pin(engine.tick_movement()).await);
@@ -5234,9 +5280,51 @@ async fn directed_separation_alternate_actual_predecessor() {
                         )
                         .allows_step(actual, next)
                 );
+                let next_support = c.observed_step_support_surface(WorldPosition {
+                    point: next,
+                    ..actual
+                });
+                let crossing =
+                    previous_support.is_some_and(|s: wow_navigation::detour::RouteSurface| {
+                        s.identity == edge.from.identity
+                    }) && next_support.is_some_and(|s| s.identity == edge.to.identity)
+                        && graph.assets_current()
+                        && wow_navigation::crosses_exact_ground_portal(
+                            &[
+                                actual,
+                                WorldPosition {
+                                    point: next,
+                                    ..actual
+                                },
+                            ],
+                            boundary,
+                        );
                 let received = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
                 assert_eq!(received.point, next);
+                if crossing {
+                    actual_crossed = true;
+                }
+                previous_support = next_support;
                 moves += 1;
+                if let Some(target) = accepted_target {
+                    if reached_revision.is_none()
+                        && wow_navigation::checked_horizon_contact_matches(received.point, target)
+                    {
+                        reached_revision = engine
+                            .pending_movement
+                            .as_ref()
+                            .and_then(|m| m.rolling_horizon.as_ref())
+                            .map(|r| r.revision);
+                    } else if let Some(prior) = reached_revision
+                        && engine
+                            .pending_movement
+                            .as_ref()
+                            .and_then(|m| m.rolling_horizon.as_ref())
+                            .is_some_and(|r| r.revision != prior)
+                    {
+                        break;
+                    }
+                }
             }
             GameplayCommand::FaceDirection { .. } => {
                 Box::pin(replay_ground_action(&mut engine, &action, true)).await;
@@ -5256,6 +5344,34 @@ async fn directed_separation_alternate_actual_predecessor() {
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .collect::<Vec<_>>();
+    let selected = captured
+        .iter()
+        .find(|r| r["record_type"] == "movement_localized_body_avoidance_prepared")
+        .expect("normal worker generated localized body avoidance");
+    assert_eq!(
+        selected["proof"]["graph_leg"].as_u64(),
+        Some(*expected_graph as u64)
+    );
+    assert_eq!(
+        selected["proof"]["occurrence"].as_u64(),
+        Some(*expected_edge as u64)
+    );
+    assert_eq!(selected["proof"]["later_directed_suffix_rejoin"], false);
+    let target: Vec3 =
+        serde_json::from_value(selected["proof"]["candidate_endpoint"].clone()).unwrap();
+    let reached = captured.iter().any(|r| {
+        r["record_type"] == "movement_horizon_rollover"
+            && r["actual_rebase_admitted"] == true
+            && serde_json::from_value::<WorldPosition>(r["from"].clone())
+                .is_ok_and(|p| wow_navigation::checked_horizon_contact_matches(p.point, target))
+    });
+    eprintln!(
+        "LOCALIZED_BODY actual moves{moves} stops{stops} target{target:?} current{:?} actual_crossed{actual_crossed} reached{reached}",
+        engine.state.authoritative.position.player
+    );
+    assert!(reached);
+    assert!(actual_crossed);
+    assert_eq!(stops, 0);
     let feedback = captured
         .iter()
         .find(|r| r["record_type"] == "movement_separation_openings")

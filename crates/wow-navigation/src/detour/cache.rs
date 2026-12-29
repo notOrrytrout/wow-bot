@@ -379,6 +379,21 @@ impl NavigationData {
         pairs: &[[super::surface::RouteSurface; 2]],
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Vec<(usize, CachedCorridorPortal)> {
+        self.cached_corridor_portals_at_fraction(map, pairs, 0.5, stopped)
+    }
+
+    /// Same resident reciprocal portal proof at an interior boundary sample.
+    /// The result is advisory own-ground contact, not movement permission.
+    pub(crate) fn cached_corridor_portals_at_fraction(
+        &self,
+        map: u32,
+        pairs: &[[super::surface::RouteSurface; 2]],
+        fraction: f32,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<(usize, CachedCorridorPortal)> {
+        if !fraction.is_finite() || !(0.0..1.0).contains(&fraction) {
+            return Vec::new();
+        }
         let Ok(graphs) = self.graphs.try_lock() else {
             return Vec::new();
         };
@@ -484,10 +499,17 @@ impl NavigationData {
                 if (a.x - b.x).hypot(a.z - b.z) < 0.1 {
                     continue;
                 }
+                let interpolate = |a: f32, b: f32| {
+                    if fraction == 0.5 {
+                        (a + b) * 0.5
+                    } else {
+                        a + (b - a) * fraction
+                    }
+                };
                 let midpoint = DetourPoint {
-                    x: (a.x + b.x) * 0.5,
-                    y: (a.y + b.y) * 0.5,
-                    z: (a.z + b.z) * 0.5,
+                    x: interpolate(a.x, b.x),
+                    y: interpolate(a.y, b.y),
+                    z: interpolate(a.z, b.z),
                 };
                 let Some((upper, lower)) =
                     portal_side_on_own_ground(&tiles[from.tile], from.polygon, map, midpoint).zip(

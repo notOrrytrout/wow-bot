@@ -733,6 +733,7 @@ pub(super) enum ObstructionSource<'a> {
 
 /// An opening is only a proposal. Both witness types require the same
 /// independent later portal crossing and checked onward continuation.
+#[cfg(test)]
 pub(super) fn prove_directed_obstruction_rejoin(
     controller: &wow_navigation::MovementController,
     scope: CandidateScope,
@@ -741,6 +742,21 @@ pub(super) fn prove_directed_obstruction_rejoin(
     risk: &GroundRouteRisk,
     openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
     stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
+    prove_directed_obstruction_rejoin_with_deadline(
+        controller, scope, source, history, risk, openings, stop, None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    source: ObstructionSource<'_>,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
+    stop: &(dyn Fn() -> bool + Sync),
+    body_deadline: Option<std::time::Instant>,
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
     let (mut old, family) = match source {
         ObstructionSource::Retained(first) => (
@@ -783,6 +799,7 @@ pub(super) fn prove_directed_obstruction_rejoin(
         }
         _ => return None,
     };
+    let mut body_attempted = false;
     for (occurrence, contact) in contacts {
         let reject = |stage: &str| {
             if occurrence.is_none() {
@@ -839,6 +856,29 @@ pub(super) fn prove_directed_obstruction_rejoin(
             history,
             risk,
         );
+        if !body_attempted
+            && matches!(source, ObstructionSource::Retained(_))
+            && key.kind == GroundKnownNegativeKind::SeparationOnly
+            && evidence.is_checked()
+            && !evidence.reverses_checked_strip
+            && let Some(deadline) = body_deadline
+            && let Some(blocker) = candidate.supported_prefix_blocker(scope.request)
+        {
+            body_attempted = true;
+            if let Some(mut checked) = prove_localized_body_avoidance(
+                controller, scope, &old, &candidate, blocker, history, risk, deadline, stop,
+            ) && !stop()
+                && controller.rebase_checked_ground_horizon(&mut checked, scope.request.current)
+                && controller.candidate_continuation_assets_current(
+                    scope.request,
+                    &checked,
+                    GroundObservedContinuation::PositiveTail,
+                )
+            {
+                let summary = checked.localized_body_avoidance_summary()?;
+                return Some((checked, summary));
+            }
+        }
         let expected = evidence.observation.continuation;
         if !evidence.is_checked()
             || evidence.reverses_checked_strip
@@ -906,8 +946,498 @@ pub(super) fn prove_directed_obstruction_rejoin(
     None
 }
 
+/// One proof opportunity per exact physical crossing per round. Historical
+/// positive first strips only order remaining optional proposals; no group is
+/// removed, and stable ties preserve the original crossing order.
+fn body_avoidance_proof_round<T>(
+    groups: &[std::vec::IntoIter<T>],
+    current_first_positive: impl Fn(usize) -> bool,
+    stopped: impl Fn() -> bool,
+) -> Option<Vec<usize>> {
+    if stopped() {
+        return None;
+    }
+    let (mut positive, other): (Vec<_>, Vec<_>) = (0..groups.len())
+        .filter(|&i| !groups[i].as_slice().is_empty())
+        .partition(|&i| current_first_positive(i));
+    positive.extend(other);
+    (!stopped()).then_some(positive)
+}
+
+/// Bounded local body detour using the current original finite portal.
+/// Crossing proposals and post-cross continuation are separate phases;
+/// neither a projected contact nor a raw graph grants actor authority.
+#[allow(clippy::too_many_arguments)]
+fn prove_localized_body_avoidance(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    old: &CheckedGroundHorizon,
+    body: &CheckedGroundHorizon,
+    blocker: &wow_navigation::SupportedPrefixBlocker,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    deadline: std::time::Instant,
+    outer_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<CheckedGroundHorizon> {
+    use std::{
+        collections::HashSet,
+        time::{Duration, Instant},
+    };
+    use wow_domain::{Vec3, WorldPosition};
+    let generation_deadline = deadline.checked_sub(Duration::from_millis(350))?;
+    let stopped = || outer_stop() || Instant::now() >= deadline;
+    let generation_stopped = || stopped() || Instant::now() >= generation_deadline;
+    let body_observed =
+        GroundCandidateObservation::from_checked(scope.request, Some(body), None, false);
+    if generation_stopped() || !(1..=2).contains(&body_observed.checked_strips) {
+        return None;
+    }
+    let guide =
+        controller.supported_prefix_body_guide(scope.request, old, blocker, &generation_stopped);
+
+    let guide = guide?;
+    let mut projected = history.clone();
+    let mut here = scope.request.current;
+    let mut leg = body;
+    for i in 0..body_observed.checked_strips {
+        if generation_stopped()
+            || !leg.captured_assets_current()
+            || !risk.allows_route(here, leg.segment.points())
+            || projected.returns_checked_horizon(leg.segment.points())
+        {
+            return None;
+        }
+        projected = projected.projected_exact_suffix(
+            leg.segment.points(),
+            here.point,
+            leg.endpoint.point,
+        )?;
+        here = leg.endpoint;
+        if i + 1 < body_observed.checked_strips {
+            leg = leg.prepared.as_deref()?;
+        }
+    }
+    if here != guide.origin() {
+        return None;
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Phase {
+        Approach,
+        Crossed,
+        Onward,
+    }
+    #[derive(Clone)]
+    struct Node {
+        pose: WorldPosition,
+        trail: Trail,
+        contacts: Vec<wow_navigation::BodyAvoidanceContact>,
+        arc: f32,
+        assets: Option<wow_navigation::VisionAssetEvidence>,
+        phase: Phase,
+        target: usize,
+    }
+    let portals = guide.portal_contacts();
+    let mut queue = (0..portals.len())
+        .map(|target| Node {
+            pose: here,
+            trail: projected.clone(),
+            contacts: Vec::new(),
+            arc: 0.,
+            assets: None,
+            phase: Phase::Approach,
+            target,
+        })
+        .collect::<Vec<_>>();
+    let mut round = 0;
+    let mut visited = HashSet::new();
+    // Independent complete-geometry proposals from distinct physical
+    // crossings, not three near-identical continuations of one contact.
+    let mut groups: Vec<([Vec3; 2], Vec<Node>)> = Vec::new();
+    let mut expanded = 0usize;
+    // Same existing bounded ahead connector profile; the absolute worker
+    // deadline usually stops much earlier than this finite node limit.
+    while !queue.is_empty() && !generation_stopped() && groups.len() < 3 && expanded < 160 {
+        let crossed = queue.iter().any(|n| n.phase == Phase::Crossed);
+        let score = |n: &Node| {
+            let target = if crossed {
+                guide.onward_contact().point
+            } else {
+                portals[n.target][1].point
+            };
+            n.pose.point.distance(target) + 0.015 * n.contacts.len() as f32
+        };
+        let mut chosen = None;
+        for _ in 0..portals.len() {
+            let t = round % portals.len();
+            round += 1;
+            if let Some((i, _)) = queue
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| {
+                    n.target == t
+                        && n.phase
+                            == if crossed {
+                                Phase::Crossed
+                            } else {
+                                Phase::Approach
+                            }
+                })
+                .min_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)))
+            {
+                chosen = Some(i);
+                break;
+            }
+        }
+        let Some(i) = chosen else { break };
+        let node = queue.swap_remove(i);
+        expanded += 1;
+        let crossing = if node.phase == Phase::Crossed {
+            let from = node
+                .contacts
+                .iter()
+                .rev()
+                .nth(1)
+                .map_or(here.point, |c| c.endpoint.point);
+            let pair = [from, node.pose.point];
+            if groups.iter().any(|(p, _)| *p == pair) {
+                continue;
+            }
+            Some(pair)
+        } else {
+            None
+        };
+        let mut ready = Vec::new();
+        let target = if crossed {
+            guide.onward_contact().point
+        } else {
+            portals[node.target][1].point
+        };
+        let portal = portals[node.target][1].point;
+        let blocked = guide.blocker_direction();
+        let side = ((blocked.x - here.point.x) * (portal.y - here.point.y)
+            - (blocked.y - here.point.y) * (portal.x - here.point.x))
+            .signum();
+        let side = if side == 0. { 1. } else { side };
+        let base = (target.y - node.pose.point.y).atan2(target.x - node.pose.point.x);
+        let maximum = scope.request.maximum_step.min(0.7);
+        let source = node.contacts.last().map_or(guide.owner(), |c| c.surface);
+        for cap in [maximum, maximum * 0.5] {
+            for k in [0, 2, -2, 4, -4, 6, -6, 8, 1, -1, 3, -3, 5, -5, 7, -7] {
+                if generation_stopped() || ready.len() >= 3 {
+                    break;
+                }
+                let heading = base + side * k as f32 * std::f32::consts::TAU / 16.;
+                let target = Vec3::new(
+                    node.pose.point.x + heading.cos() * cap,
+                    node.pose.point.y + heading.sin() * cap,
+                    node.pose.point.z,
+                );
+                let Some(contact) = controller.supported_prefix_body_contact(
+                    &guide,
+                    node.pose,
+                    source,
+                    target,
+                    cap,
+                    &generation_stopped,
+                ) else {
+                    continue;
+                };
+                let next = contact.endpoint;
+                let points = [node.pose.point, next.point];
+                if !risk.allows_step(node.pose, next.point)
+                    || node.trail.returns_checked_horizon(&points)
+                    || node.trail.reverses_recent_departure(&points)
+                {
+                    continue;
+                }
+                let Some(trail) =
+                    node.trail
+                        .projected_exact_suffix(&points, node.pose.point, next.point)
+                else {
+                    continue;
+                };
+                let mut child = node.clone();
+                child.pose = next;
+                child.trail = trail;
+                child.arc += node.pose.point.distance(next.point);
+                if child.arc > 10. || !child.arc.is_finite() {
+                    continue;
+                }
+                if node.phase == Phase::Approach && contact.crossed == Some(guide.occurrence()) {
+                    child.phase = Phase::Crossed;
+                } else if node.phase == Phase::Crossed {
+                    child.phase = Phase::Onward;
+                }
+                // Cumulative current static proof, not a snapped search pose.
+                if !contact.assets().current() {
+                    continue;
+                }
+                if let Some(assets) = child.assets.as_mut() {
+                    if !assets.include_current_survey(contact.assets()) {
+                        continue;
+                    }
+                } else {
+                    child.assets = Some(contact.assets().clone());
+                }
+                child.contacts.push(contact);
+                let p = next.point;
+                let key = (
+                    (p.x * 5.).round() as i32,
+                    (p.y * 5.).round() as i32,
+                    (p.z * 5.).round() as i32,
+                    (next.orientation * 4.).round() as i32,
+                    child.phase,
+                    child.target,
+                );
+                if !visited.insert(key) {
+                    continue;
+                }
+                if child.phase == Phase::Onward {
+                    ready.push(child);
+                } else {
+                    queue.push(child);
+                }
+            }
+        }
+        if let Some(crossing) = crossing
+            && !ready.is_empty()
+        {
+            groups.push((crossing, ready));
+        }
+    }
+
+    // Every distinct physical crossing receives a first independent proof
+    // opportunity in the original order. Subsequent rounds may schedule a
+    // group with an already checked current first onward strip sooner. That
+    // evidence is only a hint for which optional proof to try next: it is not
+    // a negative memo, a successful continuation, or movement permission.
+    let mut groups = groups
+        .into_iter()
+        .map(|(_, nodes)| nodes.into_iter())
+        .collect::<Vec<_>>();
+    let mut first_positive: Vec<
+        Option<(wow_navigation::VisionAssetEvidence, CheckedGroundHorizon)>,
+    > = vec![None; groups.len()];
+    loop {
+        let order = body_avoidance_proof_round(
+            &groups,
+            |i| {
+                first_positive[i].as_ref().is_some_and(|(local, first)| {
+                    local.current() && first.captured_assets_current()
+                })
+            },
+            stopped,
+        )?;
+        if order.is_empty() {
+            break;
+        }
+        for group in order {
+            let Some(node) = groups[group].next() else {
+                continue;
+            };
+            if stopped() {
+                return None;
+            }
+            let strip = controller.checked_supported_prefix_body_strip(
+                &guide,
+                &node.contacts,
+                &stopped,
+                |a, b| risk.allows_step(a, b),
+            );
+
+            let Some(strip) = strip else {
+                continue;
+            };
+            let local_scope = CandidateScope {
+                request: GroundStaticJoinRequest {
+                    current: here,
+                    ..scope.request
+                },
+                ..scope
+            };
+            let evidence = CandidateEvidence::observe(
+                local_scope,
+                CandidateSource::LocalAlternate,
+                Some(&strip.horizon),
+                false,
+                &projected,
+                risk,
+            );
+
+            if !evidence.is_checked() || evidence.reverses_checked_strip {
+                continue;
+            }
+            let Some(after) = projected.projected_exact_suffix(
+                strip.horizon.segment.points(),
+                here.point,
+                strip.horizon.endpoint.point,
+            ) else {
+                continue;
+            };
+            let onward_scope = CandidateScope {
+                request: GroundStaticJoinRequest {
+                    current: strip.horizon.endpoint,
+                    ..scope.request
+                },
+                ..scope
+            };
+            let Some(raw) = controller
+                .plan_route_cancellable(
+                    onward_scope.request.current,
+                    scope.request.destination,
+                    &stopped,
+                )
+                .ok()
+            else {
+                continue;
+            };
+            let Some(first) =
+                controller.checked_ground_horizon(&raw, onward_scope.request, &stopped, |a, b| {
+                    risk.allows_step(a, b)
+                })
+            else {
+                continue;
+            };
+            let current_first_positive = CandidateEvidence::observe(
+                onward_scope,
+                CandidateSource::Ordinary,
+                Some(&first),
+                false,
+                &after,
+                risk,
+            )
+            .admits_ordinary_incumbent();
+            let onward = extend_existing_candidate(
+                controller,
+                onward_scope,
+                &first,
+                &after,
+                risk,
+                &stopped,
+                true,
+            );
+            if current_first_positive && strip.assets().current() && first.captured_assets_current()
+            {
+                first_positive[group] = Some((strip.assets().clone(), first));
+            }
+            let Some(onward) = onward else {
+                continue;
+            };
+
+            if !CandidateEvidence::observe(
+                onward_scope,
+                CandidateSource::Ordinary,
+                Some(&onward),
+                false,
+                &after,
+                risk,
+            )
+            .admits_directed_rejoin()
+            {
+                continue;
+            }
+            fn append(base: &mut CheckedGroundHorizon, next: CheckedGroundHorizon) {
+                let mut last = base;
+                while let Some(ref mut tail) = last.prepared {
+                    last = tail;
+                }
+                last.prepared = Some(Box::new(next));
+            }
+            fn cap(base: &mut CheckedGroundHorizon, remaining: usize) {
+                if remaining <= 1 {
+                    base.prepared = None;
+                } else if let Some(next) = base.prepared.as_deref_mut() {
+                    cap(next, remaining - 1);
+                }
+            }
+            let mut candidate = body.clone();
+            let mut local = strip.horizon.clone();
+            append(&mut local, onward.clone());
+            append(&mut candidate, local);
+            cap(&mut candidate, 4);
+            if !CandidateEvidence::observe(
+                scope,
+                CandidateSource::VisionVia,
+                Some(&candidate),
+                false,
+                history,
+                risk,
+            )
+            .admits_directed_rejoin()
+                || !controller.bind_localized_body_avoidance(
+                    &mut candidate,
+                    &guide,
+                    &strip,
+                    old,
+                    &onward,
+                    &stopped,
+                )
+                || stopped()
+            {
+                continue;
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn body_crossing_round_prefers_positive_first_without_starving_other_groups() {
+        let mut groups = vec![
+            vec![0, 1, 2].into_iter(),
+            vec![3, 4].into_iter(),
+            vec![5, 6].into_iter(),
+        ];
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |_| false, || false),
+            Some(vec![0, 1, 2])
+        );
+        for group in &mut groups {
+            group.next();
+        }
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |i| i == 1 || i == 2, || false),
+            Some(vec![1, 2, 0])
+        );
+        // Stale positive evidence or no positive first restores stable order.
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |_| false, || false),
+            Some(vec![0, 1, 2])
+        );
+        // An expired worker may not inspect new preference evidence.
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |_| panic!("expired"), || true),
+            None
+        );
+        let stopped = std::cell::Cell::new(false);
+        assert_eq!(
+            body_avoidance_proof_round(
+                &groups,
+                |_| {
+                    stopped.set(true);
+                    true
+                },
+                || stopped.get()
+            ),
+            None
+        );
+        for group in &mut groups {
+            group.next();
+        }
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |_| true, || false),
+            Some(vec![0])
+        );
+        groups[0].next();
+        assert_eq!(
+            body_avoidance_proof_round(&groups, |_| true, || false),
+            Some(vec![])
+        );
+    }
+
     use super::*;
     use wow_domain::{ValidityStamp, Vec3, WorldPosition};
     use wow_navigation::{
