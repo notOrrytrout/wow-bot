@@ -1040,12 +1040,22 @@ enum RollingHorizonOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedHorizonKind {
     LegacyTerminal,
+    StaticPrefix,
     OrdinaryDirected,
 }
 #[derive(Clone, Debug)]
 struct PublishedHorizonIncumbent {
     proof: wow_navigation::CheckedGroundHorizon,
     kind: PublishedHorizonKind,
+}
+
+impl PublishedHorizonIncumbent {
+    fn terminal(first: &wow_navigation::CheckedGroundHorizon, kind: PublishedHorizonKind) -> Self {
+        let mut proof = first.clone();
+        proof.continuation_hint = None;
+        proof.prepared = None;
+        Self { proof, kind }
+    }
 }
 
 struct CompletedHorizon {
@@ -15196,11 +15206,9 @@ impl LaneEngine {
             {
                 marker.reached = true;
             }
-            let has_incumbent = rolling.incumbent.is_some();
-            let protected = rolling
-                .incumbent
-                .as_ref()
-                .is_some_and(|p| p.kind == PublishedHorizonKind::LegacyTerminal);
+            let kind = rolling.incumbent.as_ref().map(|p| p.kind);
+            let protected = kind == Some(PublishedHorizonKind::LegacyTerminal);
+            let static_prefix = kind == Some(PublishedHorizonKind::StaticPrefix);
             let stage_current = rolling.stage_handoff.as_ref().is_some_and(|h| {
                 h.receipt.is_some()
                     && h.attempted
@@ -15208,7 +15216,8 @@ impl LaneEngine {
             });
             let stage_receipt = rolling.stage_handoff.as_ref().and_then(|h| h.receipt);
             let mut validate = |mut next: wow_navigation::CheckedGroundHorizon,
-                                stage: Option<StageAdmission>| {
+                                stage: Option<StageAdmission>,
+                                guard_turn: bool| {
                 if stage.as_ref().is_some_and(|e| {
                     !stage_current
                         || !e.matches_receipt(stage_receipt)
@@ -15321,25 +15330,26 @@ impl LaneEngine {
                     }
                 }
                 (!trail.returns_checked_horizon(next.segment.points())
-                    && (!protected || !trail.reverses_recent_departure(next.segment.points())))
+                    && (!guard_turn || !trail.reverses_recent_departure(next.segment.points())))
                 .then_some(next)
             };
             let preferred = rolling
                 .prepared
                 .take()
-                .and_then(|p| validate(p, None))
+                .and_then(|p| validate(p, None, protected))
                 .or_else(|| {
                     rolling
                         .stage_prepared
                         .take()
-                        .and_then(|p| validate(p.proof, Some(p.evidence)))
+                        .and_then(|p| validate(p.proof, Some(p.evidence), protected))
                 });
-            let using_incumbent = preferred.is_none() && has_incumbent;
+            let using_incumbent = preferred.is_none() && kind.is_some();
+            let terminal_incumbent = using_incumbent && (protected || static_prefix);
             if let Some(mut next) = preferred.or_else(|| {
                 rolling
                     .incumbent
                     .take()
-                    .and_then(|v| validate(v.proof, None))
+                    .and_then(|v| validate(v.proof, None, protected || static_prefix))
             }) {
                 let route = wow_navigation::Route {
                     points: next.segment.points().to_vec(),
@@ -15348,7 +15358,7 @@ impl LaneEngine {
                         .measurements(player)
                         .map_or(0., |measurement| measurement.planned_polyline.three_d_yards),
                 };
-                if ((rolling.hint.is_some() && (!using_incumbent || !protected))
+                if ((rolling.hint.is_some() && !terminal_incumbent)
                     || movement.retry.record_checked_prefix_end(player))
                     && movement
                         .runtime
@@ -15413,7 +15423,8 @@ impl LaneEngine {
                     self.local_vision.retain_independent();
                     self.diagnostic(DiagnosticStream::Navigation, "movement_horizon_rollover",
                         serde_json::json!({"movement_id":movement.runtime.id.0,"from":player,"endpoint":next.endpoint,"destination":movement.destination,
-                            "directed_rejoin":directed_rejoin,"actual_rebase_admitted":true}));
+                            "directed_rejoin":directed_rejoin,"actual_rebase_admitted":true,
+                            "used_incumbent":using_incumbent,"static_prefix":using_incumbent && static_prefix}));
                     return RollingHorizonOutcome::Continue;
                 }
             }
@@ -15592,7 +15603,7 @@ impl LaneEngine {
             && rolling
                 .incumbent
                 .as_ref()
-                .is_none_or(|p| p.kind == PublishedHorizonKind::LegacyTerminal)
+                .is_none_or(|p| p.kind != PublishedHorizonKind::OrdinaryDirected)
         {
             // A fresh near-seam scan can reject the hinted direction and
             // provide a distinct opening. Do not retry either unchanged
@@ -16287,18 +16298,11 @@ impl LaneEngine {
                     }
                     let extended = protected && timing.extended_speed.is_some();
                     let publish = protected && (protect_retained_turn || extended);
-                    if publish {
-                        let mut incumbent = next.as_ref().expect("protected incumbent").clone();
-                        incumbent.continuation_hint = None;
-                        incumbent.prepared = None;
-                        // At most one immutable strict incumbent. It is not
-                        // executable until the lane's actual seam checks.
-                        if let Some(sender) = incumbent_tx.take() {
-                            let _ = sender.send(PublishedHorizonIncumbent {
-                                proof: incumbent,
-                                kind: PublishedHorizonKind::LegacyTerminal,
-                            });
-                        }
+                    if publish && let Some(sender) = incumbent_tx.take() {
+                        let _ = sender.send(PublishedHorizonIncumbent::terminal(
+                            next.as_ref().expect("protected incumbent"),
+                            PublishedHorizonKind::LegacyTerminal,
+                        ));
                     }
                     let soft_stop = || cancelled() || started_at.elapsed() >= optional_budget;
                     let stop: &(dyn Fn() -> bool + Sync) = if protected {
@@ -16566,6 +16570,34 @@ impl LaneEngine {
                         }
                         (!bypass_stopped()).then_some(proof)
                     };
+                    // A retained approach may end at an exact static block
+                    // even without a directed hint. Publish only the checked
+                    // approach while recovery searches for a better exit.
+                    if !publish
+                        && !directed_scope
+                        && accepted
+                        && !rolling_specialized
+                        && !stop()
+                        && let (Some(first), Some(history)) = (next.as_ref(), projected.as_ref())
+                        && first.segment.requires_replan_at_end()
+                        && ground_candidate::CandidateEvidence::observe(
+                            candidate_scope,
+                            ordinary_family,
+                            Some(first),
+                            false,
+                            history,
+                            &risk,
+                        )
+                        .admits_static_prefix()
+                        && first.captured_assets_current()
+                        && !stop()
+                        && let Some(sender) = incumbent_tx.take()
+                    {
+                        let _ = sender.send(PublishedHorizonIncumbent::terminal(
+                            first,
+                            PublishedHorizonKind::StaticPrefix,
+                        ));
+                    }
                     let legacy_recovery = recovery(stop, extended, next.is_some());
                     #[cfg(test)]
                     if std::env::var_os("WOW_SYNTHETIC_MAZE_DIAGNOSTICS").is_some()
@@ -71362,6 +71394,10 @@ mod tests {
     async fn rolling_horizon_anytime_incumbent_survives_pending_none_and_bad_preferred() {
         for scenario in [
             "pending",
+            "static_pending",
+            "static_cancelled",
+            "static_stale",
+            "static_late",
             "completed_on_deadline",
             "completed_late",
             "completed_cancelled",
@@ -71442,7 +71478,11 @@ mod tests {
                 early_tx
                     .send(PublishedHorizonIncumbent {
                         proof: incumbent,
-                        kind: PublishedHorizonKind::LegacyTerminal,
+                        kind: if scenario.starts_with("static_") {
+                            PublishedHorizonKind::StaticPrefix
+                        } else {
+                            PublishedHorizonKind::LegacyTerminal
+                        },
                     })
                     .unwrap();
             }
@@ -71504,7 +71544,7 @@ mod tests {
                     7.
                 });
             }
-            let elapsed = if scenario == "extended_late" {
+            let elapsed = if matches!(scenario, "extended_late" | "static_late") {
                 timing.hard + Duration::from_millis(1)
             } else if extended {
                 Duration::from_millis(950)
@@ -71555,7 +71595,10 @@ mod tests {
             }
             if matches!(
                 scenario,
-                "completed_cancelled"
+                "static_cancelled"
+                    | "static_stale"
+                    | "static_late"
+                    | "completed_cancelled"
                     | "completed_late"
                     | "completed_stale"
                     | "extended_completed_speed_changed"
@@ -71624,7 +71667,7 @@ mod tests {
             );
             assert_eq!(movement.destination, destination);
             assert!(proxy.try_recv().is_err(), "no unnecessary STOP");
-            if matches!(scenario, "pending" | "extended_pending") {
+            if scenario.ends_with("pending") {
                 assert!(cancellation.is_cancelled());
             }
             drop(sender);

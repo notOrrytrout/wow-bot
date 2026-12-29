@@ -243,6 +243,18 @@ impl CandidateEvidence {
         self.is_checked() && !self.reverses_checked_strip
     }
 
+    /// The blocked edge begins after the checked strip. It provides no
+    /// authority for an onward move or a directed rejoin.
+    pub fn admits_static_prefix(self) -> bool {
+        self.source == CandidateSource::RollingRetained
+            && self.admits_ordinary_incumbent()
+            && self.observation.checked_strips == 1
+            && matches!(self.observation.continuation,
+                GroundObservedContinuation::KnownNegative(key)
+                    if key.kind == GroundKnownNegativeKind::StaticBlocked
+                        && Some(key.from) == self.observation.endpoint)
+    }
+
     fn is_checked(self) -> bool {
         self.admissibility == CandidateAdmissibility::Checked
             && self.observation.checked_strips > 0
@@ -1657,6 +1669,57 @@ mod tests {
             from: scope().request.current,
             to: Vec3::new(1.5, 2., 3.),
         })
+    }
+
+    #[test]
+    fn retained_static_prefix_stops_at_the_exact_obstruction() {
+        let first = candidate(CandidateSource::RollingRetained, 1, known());
+        assert!(first.admits_static_prefix());
+        assert!(!first.admits_directed_rejoin());
+        assert_eq!(first.provenance, CapturedProvenance::Unmapped);
+        for reason in [
+            CandidateAdmissibility::IncompleteProjectedHistory,
+            CandidateAdmissibility::Specialized,
+            CandidateAdmissibility::ProjectedHistory,
+            CandidateAdmissibility::CurrentRisk,
+            CandidateAdmissibility::ScopeMismatch,
+        ] {
+            assert!(
+                !CandidateEvidence {
+                    admissibility: reason,
+                    ..first
+                }
+                .admits_static_prefix()
+            );
+        }
+        assert!(
+            !CandidateEvidence {
+                reverses_checked_strip: true,
+                ..first
+            }
+            .admits_static_prefix()
+        );
+        assert!(!candidate(CandidateSource::RollingRecovery, 1, known()).admits_static_prefix());
+        let mut other = first;
+        other.observation.endpoint.as_mut().unwrap().point.x += 1.;
+        assert!(!other.admits_static_prefix());
+        for kind in [
+            GroundKnownNegativeKind::SeparationOnly,
+            GroundKnownNegativeKind::LoadedSupportHole,
+        ] {
+            let GroundObservedContinuation::KnownNegative(mut key) = known() else {
+                unreachable!()
+            };
+            key.kind = kind;
+            assert!(
+                !candidate(
+                    first.source,
+                    1,
+                    GroundObservedContinuation::KnownNegative(key)
+                )
+                .admits_static_prefix()
+            );
+        }
     }
 
     #[test]
