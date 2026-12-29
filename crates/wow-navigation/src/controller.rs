@@ -1167,6 +1167,10 @@ impl serde::Serialize for SupportedPrefixBlocker {
     }
 }
 
+// Existing finite interval order, shared by both localized body and
+// ordinary separation contact proposals.
+const PORTAL_CONTACT_FRACTIONS: [f32; 5] = [0.5, 0.25, 0.75, 0.125, 0.875];
+
 /// Current original graph departure for a localized supported-body detour.
 /// Graph/portal identity guides candidate generation; it is not actor proof.
 #[derive(Clone, Debug)]
@@ -9099,6 +9103,167 @@ impl MovementController {
             .to_vec()
     }
 
+    /// Advisory finite portal-side contacts for a current retained separation
+    /// obstruction. The exact old terminal is independently revalidated, and
+    /// both named own-ground sides must prove the same reciprocal current edge.
+    /// Returned contacts are planner inputs, not actor crossing evidence.
+    pub fn separation_portal_normal_contacts(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<Vec3>> {
+        let observed = GroundCandidateObservation::from_checked(request, Some(old), None, false);
+        let GroundObservedContinuation::KnownNegative(key) = observed.continuation else {
+            return None;
+        };
+        if key.kind != GroundKnownNegativeKind::SeparationOnly {
+            return None;
+        }
+        let mut current = old.clone();
+        if !self.revalidate_candidate_continuation(
+            request,
+            &mut current,
+            observed.continuation,
+            stop,
+        ) {
+            return None;
+        }
+        let mut terminal = &current;
+        for _ in 1..observed.checked_strips {
+            terminal = terminal.prepared.as_deref()?;
+        }
+        let support = terminal
+            .observation
+            .directed_support
+            .as_ref()?
+            .last()?
+            .as_ref()?;
+        let owner = *support.surfaces.last()?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        if support.probes.last() != Some(&xyz(key.from.point)) {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        nav.exact_own_ground_surface_current(owner, xyz(key.from.point))?;
+        let graphs = current.segment.directed_corridor()?;
+        let found = graphs
+            .iter()
+            .flat_map(|g| {
+                g.edges
+                    .iter()
+                    .filter(|e| e.from.matches_checked(owner))
+                    .map(move |e| (g, e))
+            })
+            .collect::<Vec<_>>();
+        let [(graph, edge)] = found.as_slice() else {
+            return None;
+        };
+        if graph.map != request.current.map
+            || !graph.assets_current()
+            || graph.requested_goal != request.destination
+        {
+            return None;
+        }
+        let boundary = edge.boundary?;
+        let pair = [
+            edge.from.diagnostic_route_reference(boundary[0].z),
+            edge.to.diagnostic_route_reference(boundary[1].z),
+        ];
+        let radius = [edge.from.agent[0], edge.to.agent[0]];
+        if !radius.iter().all(|r| r.is_finite() && *r > 0.) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for fraction in PORTAL_CONTACT_FRACTIONS {
+            if stop() {
+                return None;
+            }
+            for (_, portal) in
+                nav.cached_corridor_portals_at_fraction(graph.map, &[pair], fraction, stop)
+            {
+                if !(portal.boundary == boundary || portal.boundary == [boundary[1], boundary[0]])
+                    || !portal
+                        .assets
+                        .iter()
+                        .all(|(p, id)| crate::terrain::asset_identity(p) == Some(*id))
+                    || !portal.sides.iter().zip(pair).all(|(p, s)| {
+                        nav.exact_own_ground_surface_current(s, xyz(p.point))
+                            .is_some()
+                    })
+                {
+                    continue;
+                }
+                let [a, b] = portal.boundary;
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let length = dx.hypot(dy);
+                if !length.is_finite() || length <= 0. {
+                    continue;
+                }
+                let nx = -dy / length;
+                let ny = dx / length;
+                let midpoint = Vec3::new(
+                    a.x + dx * fraction,
+                    a.y + dy * fraction,
+                    a.z + (b.z - a.z) * fraction,
+                );
+                let signed = |p: Vec3| (p.x - midpoint.x) * nx + (p.y - midpoint.y) * ny;
+                let sides = portal.sides.map(|p| signed(p.point));
+                if !sides.iter().all(|v| v.is_finite() && *v != 0.)
+                    || sides[0].is_sign_positive() == sides[1].is_sign_positive()
+                {
+                    continue;
+                }
+                for (depth, scale) in [1., 1.5, 2.].into_iter().enumerate() {
+                    for side in 0..2 {
+                        if stop() {
+                            return None;
+                        }
+                        let signed_offset = sides[side].signum() * radius[side] * scale;
+                        let mut point = Vec3::new(
+                            midpoint.x + nx * signed_offset,
+                            midpoint.y + ny * signed_offset,
+                            midpoint.z,
+                        );
+                        let Some(own) =
+                            nav.exact_own_ground_surface_current(pair[side], xyz(point))
+                        else {
+                            continue;
+                        };
+                        // Use the named mesh height as a route hint only. The
+                        // ordinary strict worker independently checks body,
+                        // ground, grade, and actual rebase before movement.
+                        point.z = own.height;
+                        if nav
+                            .exact_own_ground_surface_current(own, xyz(point))
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        out.push((depth, side, point));
+                    }
+                }
+            }
+        }
+        if stop()
+            || !graph.assets_current()
+            || !self.candidate_continuation_assets_current(request, &current, observed.continuation)
+        {
+            return None;
+        }
+        // One nearest source-side footprint per distinct fraction before
+        // other radii/sides. Stable ties retain the original interval order.
+        out.sort_by_key(|(depth, side, _)| (*depth, *side));
+        let mut contacts = Vec::new();
+        for (_, _, point) in out {
+            if !contacts.contains(&point) {
+                contacts.push(point);
+            }
+        }
+        Some(contacts)
+    }
+
     pub fn directed_loaded_hole_portals(
         &self,
         old: &CheckedGroundHorizon,
@@ -9260,7 +9425,7 @@ impl MovementController {
             edge.to.diagnostic_route_reference(boundary[1].z),
         ];
         let mut contacts = Vec::new();
-        for fraction in [0.5, 0.25, 0.75, 0.125, 0.875] {
+        for fraction in PORTAL_CONTACT_FRACTIONS {
             if stop() {
                 return None;
             }

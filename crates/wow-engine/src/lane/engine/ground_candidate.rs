@@ -528,6 +528,57 @@ fn extend_existing_candidate(
     next.map(|leg| *leg)
 }
 
+#[cfg(test)]
+pub(super) fn assert_normal_separation_scope(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) {
+    let old = extend_existing_candidate(controller, scope, first, history, risk, stop, true)
+        .expect("actual current retained chain");
+    let observed = GroundCandidateObservation::from_checked(scope.request, Some(&old), None, false);
+    let GroundObservedContinuation::KnownNegative(key) = observed.continuation else {
+        panic!("actual retained separation required")
+    };
+    assert_eq!(key.kind, GroundKnownNegativeKind::SeparationOnly);
+    let contacts = controller
+        .separation_portal_normal_contacts(scope.request, &old, stop)
+        .expect("current exact finite contacts");
+    assert!(!contacts.is_empty());
+    assert!(
+        contacts
+            .iter()
+            .all(|p| *p != key.from.point && *p != key.to)
+    );
+    for wrong in [scope.request; 4]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            match i {
+                0 => r.context.stamp.ownership = r.context.stamp.ownership.next(),
+                1 => r.current.point.z += 3.,
+                2 => r.destination.x += 1.,
+                _ => r.acceptable_range += 1.,
+            };
+            r
+        })
+    {
+        assert!(
+            controller
+                .separation_portal_normal_contacts(wrong, &old, stop)
+                .is_none()
+        );
+    }
+    assert!(
+        controller
+            .separation_portal_normal_contacts(scope.request, &old, &|| true)
+            .is_none()
+    );
+}
+
 pub(super) struct VerifiedArrivalPreference {
     pub prefer_alternate: bool,
     pub proof: CheckedGroundHorizon,
@@ -747,6 +798,43 @@ pub(super) fn prove_directed_obstruction_rejoin(
         controller, scope, source, history, risk, openings, stop, None,
     )
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DirectedObstructionContact {
+    occurrence: Option<usize>,
+    point: wow_domain::Vec3,
+    portal_normal: bool,
+}
+
+/// Preserve every original proposal and its order. New finite contacts get
+/// one bounded opportunity between existing ones, never bypassing the first
+/// ordinary proposal or duplicating an already offered exact contact.
+fn interleave_separation_normals(
+    remaining: &mut std::collections::VecDeque<DirectedObstructionContact>,
+    normals: Vec<wow_domain::Vec3>,
+    ordinary: &[wow_domain::Vec3],
+) {
+    let mut legacy = std::mem::take(remaining);
+    let mut added = Vec::new();
+    for point in normals {
+        if ordinary.contains(&point) || added.contains(&point) {
+            continue;
+        }
+        if added.len() >= ordinary.len() {
+            break;
+        }
+        added.push(point);
+        remaining.push_back(DirectedObstructionContact {
+            occurrence: None,
+            point,
+            portal_normal: true,
+        });
+        if let Some(next) = legacy.pop_front() {
+            remaining.push_back(next);
+        }
+    }
+    remaining.append(&mut legacy);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
     controller: &wow_navigation::MovementController,
@@ -789,18 +877,34 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
         GroundKnownNegativeKind::LoadedSupportHole => controller
             .directed_loaded_hole_portals(&old, scope.request, stop)?
             .into_iter()
-            .map(|(index, pose)| (Some(index), pose.point))
+            .map(|(index, pose)| DirectedObstructionContact {
+                occurrence: Some(index),
+                point: pose.point,
+                portal_normal: false,
+            })
             .collect(),
         GroundKnownNegativeKind::SeparationOnly => {
             openings(key, witness.observation.checked_strips)
                 .into_iter()
-                .map(|point| (None, point))
+                .map(|point| DirectedObstructionContact {
+                    occurrence: None,
+                    point,
+                    portal_normal: false,
+                })
                 .collect()
         }
         _ => return None,
     };
+    let ordinary_contacts = contacts.iter().map(|c| c.point).collect::<Vec<_>>();
+    let mut contacts = std::collections::VecDeque::from(contacts);
     let mut body_attempted = false;
-    for (occurrence, contact) in contacts {
+    let mut normals_attempted = false;
+    while let Some(DirectedObstructionContact {
+        occurrence,
+        point: contact,
+        portal_normal,
+    }) = contacts.pop_front()
+    {
         let reject = |stage: &str| {
             if occurrence.is_none() {
                 tracing::trace!(?contact, stage, "separation opening rejected");
@@ -856,7 +960,8 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
             history,
             risk,
         );
-        if !body_attempted
+        if !portal_normal
+            && !body_attempted
             && matches!(source, ObstructionSource::Retained(_))
             && key.kind == GroundKnownNegativeKind::SeparationOnly
             && evidence.is_checked()
@@ -880,6 +985,30 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
             }
         }
         let expected = evidence.observation.continuation;
+        // A completed currently checked ordinary failure of this exact
+        // separation family can expose portal-side alternatives. Keep the
+        // original body avoidance opportunity and every legacy candidate.
+        // Unknown, interrupted, or unchecked evidence grants no new search.
+        if !portal_normal
+            && !body_attempted
+            && !normals_attempted
+            && matches!(source, ObstructionSource::Retained(_))
+            && key.kind == GroundKnownNegativeKind::SeparationOnly
+            && body_deadline.is_some()
+            && evidence.is_checked()
+            && !evidence.reverses_checked_strip
+            && matches!(expected,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::SeparationOnly)
+            && controller.candidate_continuation_assets_current(scope.request, &candidate, expected)
+            && !stop()
+        {
+            normals_attempted = true;
+            if let Some(normals) =
+                controller.separation_portal_normal_contacts(scope.request, &old, stop)
+            {
+                interleave_separation_normals(&mut contacts, normals, &ordinary_contacts);
+            }
+        }
+
         if !evidence.is_checked()
             || evidence.reverses_checked_strip
             || !matches!(
@@ -939,7 +1068,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
             reject("current");
             continue;
         }
-        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"source":format!("{family:?}"),"old":witness.summary(),"candidate":current.summary(),"relation":relation.summary()});
+        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"portal_normal_contact":portal_normal.then_some(contact),"source":format!("{family:?}"),"old":witness.summary(),"candidate":current.summary(),"relation":relation.summary()});
         candidate.mark_directed_rejoin(old, relation);
         return Some((candidate, summary));
     }
@@ -1384,6 +1513,37 @@ fn prove_localized_body_avoidance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normal_separation_contacts_interleave_without_losing_legacy_or_duplicates() {
+        use wow_domain::Vec3;
+        let p = |x| Vec3::new(x, 0., 0.);
+        let ordinary = [p(1.), p(2.), p(3.)];
+        let mut queue =
+            std::collections::VecDeque::from([2., 3.].map(|x| DirectedObstructionContact {
+                occurrence: None,
+                point: p(x),
+                portal_normal: false,
+            }));
+        interleave_separation_normals(
+            &mut queue,
+            vec![p(1.), p(4.), p(4.), p(5.), p(2.), p(6.), p(7.)],
+            &ordinary,
+        );
+        assert_eq!(
+            queue
+                .into_iter()
+                .map(|c| (c.point, c.portal_normal))
+                .collect::<Vec<_>>(),
+            [
+                (p(4.), true),
+                (p(2.), false),
+                (p(5.), true),
+                (p(3.), false),
+                (p(6.), true)
+            ]
+        );
+    }
+
     #[test]
     fn body_crossing_round_prefers_positive_first_without_starving_other_groups() {
         let mut groups = vec![

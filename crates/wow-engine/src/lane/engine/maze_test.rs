@@ -5655,3 +5655,482 @@ fn directed_recovery_obstruction_generation() {
         .is_none()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires captured actual q2160 retained lane and deployed geometry"]
+async fn coldridge_q2160_later_normal_portal_actual_lane() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let c = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let load = |name: &str| {
+        fs::read_to_string(std::env::var_os(name).unwrap())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let records = load("WOW_Q2160_CURRENT");
+    let record = |n: u64| records.iter().find(|r| r["sequence"] == n).unwrap();
+    let world =
+        |n, key: &str| serde_json::from_value::<WorldPosition>(record(n)[key].clone()).unwrap();
+    let seam = world(533, "origin");
+    let initial = world(498, "origin");
+    let destination = world(490, "destination");
+    let (mut engine, mut output) = combat_engine();
+    engine.movement_controller = Some(c.clone());
+    engine = engine.with_travel_data_source(&root.join("dbc"));
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(initial);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.client_time = 100;
+    state.position.run_speed_yards_per_second = Some(7.);
+    state.transport.attached = Some(false);
+    state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+    state.entities.0.retain(|id, _| *id == EntityId(1));
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(initial);
+    state.quests.active.clear();
+    state.quests.journal_authoritative = true;
+    state.quests.active.insert(
+        2160,
+        wow_state::quests::QuestProgress {
+            complete: true,
+            ..Default::default()
+        },
+    );
+    let work = engine.set_work(QuestWorkKey::TurnIn { quest: 2160 });
+    engine.queue_world_movement(
+        destination,
+        3.75,
+        Some(GameplayCommand::QueryQuestGivers),
+        PlanOrigin::SystemPolicy,
+        work,
+        MovementPurpose::SearchArea,
+    );
+    let m = engine.pending_movement.as_ref().unwrap();
+    let context = engine
+        .ordinary_ground_prefix_context(m, wow_navigation::LocomotionMode::Ground)
+        .unwrap();
+    let risk = engine.ground_route_risk(m, wow_navigation::LocomotionMode::Ground);
+    let request = wow_navigation::GroundStaticJoinRequest {
+        context,
+        current: initial,
+        destination: destination.point,
+        maximum_step: 0.7,
+        acceptable_range: 3.75,
+        use_3d_arrival: true,
+    };
+    let clock = Instant::now();
+    let stop = || clock.elapsed() >= Duration::from_secs(12);
+    let mut raw = c
+        .local_ground_alternate(request, &stop, |p| {
+            p.rejection_identity()["identity"] == record(498)["raw"]["identity"]
+        })
+        .expect("exact actual selected recovery raw");
+    let mut here = initial;
+    let mut incoming = None;
+    for seq in [515, 530] {
+        let mut h = c
+            .checked_ground_horizon(
+                &raw,
+                wow_navigation::GroundStaticJoinRequest {
+                    current: here,
+                    ..request
+                },
+                &stop,
+                |a, b| risk.allows_step(a, b),
+            )
+            .unwrap();
+        let expected = world(seq, "endpoint");
+        assert_eq!(h.endpoint.point, expected.point);
+        let actual = world(seq, "from");
+        assert!(c.rebase_checked_ground_horizon(&mut h, actual));
+        here = h.endpoint;
+        raw = h.continuation_hint.clone().unwrap();
+        incoming = Some(h);
+    }
+    assert_eq!(
+        raw.rejection_identity()["identity"],
+        record(533)["raw"]["identity"]
+    );
+    let incoming = incoming.unwrap();
+    let origin = world(530, "from");
+    let seam_request = wow_navigation::GroundStaticJoinRequest {
+        current: seam,
+        ..request
+    };
+    // Verify exact current retained physical predicate under captured
+    // incoming projection and reject stale ownership/floor/goal/cancel.
+    // This diagnostic proof never grants actor movement; reinstall the
+    // original incoming strip below and issue real modeled commands.
+    c.install_checked_horizon_route_with_proof(
+        incoming.segment.clone(),
+        origin.point,
+        incoming.checked_install_proof(),
+    );
+    let captured_revision = c.installed_route_revision().unwrap();
+    let from = WorldPosition {
+        point: serde_json::from_value(record(531)["from"].clone()).unwrap(),
+        ..origin
+    };
+    let next: Vec3 = serde_json::from_value(record(531)["to"].clone()).unwrap();
+    let cap = record(531)["maximum_step"].as_f64().unwrap() as f32;
+    let probe = c.clone().with_maximum_step(cap);
+    let selected = probe
+        .next_step_with_3d_arrival(
+            from,
+            request.destination,
+            3.75,
+            wow_navigation::LocomotionMode::Ground,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.next, next);
+    assert!(probe.strictly_clear_ground_step(from, next));
+    let actual = WorldPosition {
+        point: next,
+        orientation: (next.y - from.point.y).atan2(next.x - from.point.x),
+        ..from
+    };
+    let snapshot = c
+        .capture_ground_cursor_stitch(actual, captured_revision, seam_request)
+        .expect("captured exact actual incoming cursor");
+    let stitch = c
+        .prove_ground_cursor_stitch(snapshot, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    let mut projected = ground_history::Trail::default();
+    for r in records.iter().filter(|r| {
+        r["sequence"].as_u64().is_some_and(|n| n <= 531)
+            && r["record_type"] == "movement_step_selected"
+    }) {
+        projected.observe(serde_json::from_value(r["from"].clone()).unwrap());
+        projected.observe(serde_json::from_value(r["to"].clone()).unwrap());
+    }
+    assert!(!projected.returns_checked_horizon(stitch.points()));
+    assert!(!projected.reverses_recent_departure(stitch.points()));
+    for &p in stitch.points() {
+        projected.observe(p);
+    }
+    let first = c
+        .checked_ground_horizon(&raw, seam_request, &stop, |a, b| risk.allows_step(a, b))
+        .unwrap();
+    assert!(
+        c.checked_ground_horizon(&raw, seam_request, &stop, |_, _| false)
+            .is_none()
+    );
+    ground_candidate::assert_normal_separation_scope(
+        &c,
+        ground_candidate::CandidateScope {
+            request: seam_request,
+            movement: 1,
+            work: m.work.id.0,
+            installed_revision: Some(captured_revision),
+        },
+        &first,
+        &projected,
+        &risk,
+        &stop,
+    );
+    let log = PathBuf::from(std::env::var_os("WOW_Q2160_NORMAL_LANE_LOG").unwrap());
+    let logger = DiagnosticLogger::new(
+        "q2160-normal-lane",
+        [(DiagnosticStream::Navigation, LaneId(1), log.clone())],
+    );
+    engine = engine.with_diagnostics(logger.clone());
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(origin);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.client_time = 100;
+    state.position.moving = false;
+    state.position.flags = 0;
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(origin);
+    let mut movement = engine.pending_movement.take().unwrap();
+    movement.last_operational_pose = Some(origin);
+    movement.last_progress_position = Some(origin.point);
+    movement.last_player_client_time = Some(100);
+    movement.progress_provenance = MovementProvenance::Server;
+    movement.progress_source = Some("player");
+    movement.progress_revision = Some(engine.state.authoritative.revision);
+    movement.retry.operation_budget =
+        Duration::from_millis(record(13)["operation_budget_ms"].as_u64().unwrap());
+    movement.retry.started_at = Instant::now()
+        - Duration::from_millis(
+            record(530)["unix_ms"].as_u64().unwrap() - records[0]["unix_ms"].as_u64().unwrap(),
+        );
+    assert!(
+        movement.runtime.replace_route(
+            wow_navigation::Route {
+                points: incoming.segment.points().to_vec(),
+                cost: incoming
+                    .segment
+                    .measurements(origin)
+                    .unwrap()
+                    .planned_polyline
+                    .three_d_yards
+            },
+            engine.state.movement_epoch
+        )
+    );
+    c.install_checked_horizon_route_with_proof(
+        incoming.segment.clone(),
+        origin.point,
+        incoming.checked_install_proof(),
+    );
+    let revision = c.installed_route_revision().unwrap();
+    movement.installed_route_evidence = Some(InstalledRouteEvidence {
+        revision,
+        stamp: engine.state.stamp(),
+        character: engine.state.authoritative.session.character_guid,
+        mover: engine.state.authoritative.control.mover,
+    });
+    movement.horizon_route = true;
+    movement.rolling_horizon = None;
+    let mut actual_trail = ground_history::Trail::default();
+    for r in records.iter().filter(|r| {
+        r["sequence"].as_u64().is_some_and(|n| n < 531)
+            && r["record_type"] == "movement_step_selected"
+    }) {
+        actual_trail.observe(serde_json::from_value(r["from"].clone()).unwrap());
+        actual_trail.observe(serde_json::from_value(r["to"].clone()).unwrap());
+    }
+    actual_trail.observe(origin.point);
+    *engine.ground_history.trail(&movement, context) = actual_trail;
+    engine.pending_movement = Some(movement);
+    engine.observe_vision_player_pose(origin, 100, true);
+    let start = Instant::now();
+    let mut cadence = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut moves = 0;
+    let mut stops = 0;
+    let mut target = None;
+    let mut crossed = false;
+    let mut previous_support = None;
+    let mut prepared_rev = None;
+    let mut reached = false;
+    // Fresh normal owned receipt near actual captured mid-leg before any
+    // optional worker. Recorded prior dispatch cadence, never pose injection.
+    while moves < 2 && start.elapsed() < Duration::from_secs(3) {
+        cadence.tick().await;
+        if moves == 0 {
+            let cap = record(531)["maximum_step"].as_f64().unwrap() as f32;
+            engine.pending_movement.as_mut().unwrap().last_step =
+                Some(Instant::now() - Duration::from_secs_f32(cap / 7.));
+        }
+        assert!(Box::pin(engine.tick_movement()).await);
+        let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+            continue;
+        };
+        let actual = engine.state.authoritative.position.player.unwrap();
+        match *action.command() {
+            GameplayCommand::MoveTo(next) => {
+                assert!(c.strictly_clear_ground_step(actual, next));
+                let receipt = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                assert_eq!(receipt.point, next);
+                moves += 1;
+                if c.capture_ground_cursor_stitch(receipt, revision, seam_request)
+                    .is_some()
+                    || incoming.segment.points().contains(&receipt.point)
+                {
+                    break;
+                }
+            }
+            GameplayCommand::FaceDirection { .. } => {
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            }
+            _ => panic!("unexpected initial action"),
+        }
+    }
+    let actual = engine.state.authoritative.position.player.unwrap();
+    assert_eq!(
+        engine.state.authoritative.position.provenance,
+        MovementProvenance::BotPrediction
+    );
+    let actual_stitched = c
+        .capture_ground_cursor_stitch(actual, revision, seam_request)
+        .is_some();
+    assert!(actual_stitched || incoming.segment.points().contains(&actual.point));
+    eprintln!(
+        "Q2160 ACTUAL initial {:?} real receipt stitched={actual_stitched}",
+        actual.point
+    );
+    engine.pending_movement.as_mut().unwrap().rolling_horizon = Some(RollingHorizonState {
+        endpoint: seam,
+        revision,
+        requires_successor: true,
+        hint: Some(raw.clone()),
+        attempted_hint: false,
+        attempted_opening: false,
+        prepared: None,
+        incumbent: None,
+        protect_retained_turn: false,
+        residual_dispatch: None,
+        last_turn_residual_index: 0,
+    });
+    let graph = raw.directed_corridor().unwrap();
+    let matches = graph
+        .iter()
+        .flat_map(|g| {
+            g.edges
+                .iter()
+                .filter(|e| e.from.identity.polygon == 3053 && e.to.identity.polygon == 3063)
+                .map(move |e| (g, e))
+        })
+        .collect::<Vec<_>>();
+    let [(g, edge)] = matches.as_slice() else {
+        panic!("unique exact current later edge")
+    };
+    let boundary = edge.boundary.unwrap();
+    while start.elapsed() < Duration::from_secs(25) && moves < 120 {
+        cadence.tick().await;
+        let Some(m) = engine.pending_movement.as_ref() else {
+            break;
+        };
+        assert_eq!(m.destination, destination);
+        assert_eq!(m.acceptable_range, 3.75);
+        if target.is_none()
+            && let Some(prepared) = m
+                .rolling_horizon
+                .as_ref()
+                .and_then(|r| r.prepared.as_ref())
+                .filter(|p| p.has_directed_rejoin())
+        {
+            let mut last = prepared;
+            while let Some(p) = last.prepared.as_deref() {
+                last = p;
+            }
+            target = Some(last.endpoint.point);
+            prepared_rev = m.rolling_horizon.as_ref().map(|r| r.revision);
+        }
+        assert!(Box::pin(engine.tick_movement()).await);
+        let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+            continue;
+        };
+        let actual = engine.state.authoritative.position.player.unwrap();
+        match *action.command() {
+            GameplayCommand::MoveTo(next) => {
+                assert!(c.strictly_clear_ground_step(actual, next));
+                assert!(
+                    engine
+                        .ground_route_risk(
+                            engine.pending_movement.as_ref().unwrap(),
+                            wow_navigation::LocomotionMode::Ground
+                        )
+                        .allows_step(actual, next)
+                );
+                let support = c.observed_step_support_surface(WorldPosition {
+                    point: next,
+                    ..actual
+                });
+                let crossed_now =
+                    previous_support.is_some_and(|s: wow_navigation::detour::RouteSurface| {
+                        s.identity == edge.from.identity
+                    }) && support.is_some_and(|s| s.identity == edge.to.identity)
+                        && g.assets_current()
+                        && wow_navigation::crosses_exact_ground_portal(
+                            &[
+                                actual,
+                                WorldPosition {
+                                    point: next,
+                                    ..actual
+                                },
+                            ],
+                            boundary,
+                        );
+                let receipt = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                assert_eq!(receipt.point, next);
+                crossed |= crossed_now;
+                previous_support = support;
+                moves += 1;
+                if target.is_some_and(|t| {
+                    wow_navigation::checked_horizon_contact_matches(receipt.point, t)
+                }) {
+                    reached = true;
+                }
+                if reached && target.is_some_and(|t| receipt.point.distance(t) > 0.1) {
+                    break;
+                }
+            }
+            GameplayCommand::FaceDirection { .. } => {
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            }
+            GameplayCommand::StopMovement => {
+                stops += 1;
+                Box::pin(settle_test_owned_stop(&mut engine, &action)).await;
+                break;
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+    engine.cancel_route_job();
+    logger.flush();
+    let captured = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let selected = captured
+        .iter()
+        .find(|r| {
+            r["record_type"] == "movement_directed_suffix_rejoin_prepared"
+                && r["revision"] == revision
+        })
+        .expect("actual current worker generated directed alternative");
+    assert!(
+        captured
+            .iter()
+            .any(|r| r["record_type"] == "movement_directed_comparison_scope"
+                && r["stitched"] == actual_stitched
+                && r["revision"] == revision
+                && r["future_seam"] == selected["future_seam"])
+    );
+    assert!(
+        !selected["proof"]["portal_normal_contact"].is_null(),
+        "actual new contact generated by worker"
+    );
+    assert_eq!(
+        selected["proof"]["relation"]["edge"]["from"]["identity"]["polygon"],
+        3053
+    );
+    assert_eq!(
+        selected["proof"]["relation"]["edge"]["to"]["identity"]["polygon"],
+        3063
+    );
+    assert_eq!(selected["proof"]["relation"]["actor_receipt"], false);
+    assert_eq!(
+        target,
+        Some(
+            serde_json::from_value(
+                selected["proof"]["candidate"]["observation"]["endpoint"]["point"].clone()
+            )
+            .unwrap()
+        )
+    );
+    for r in captured
+        .iter()
+        .filter(|r| r["record_type"] == "movement_step_selected")
+    {
+        let from: Vec3 = serde_json::from_value(r["from"].clone()).unwrap();
+        let to: Vec3 = serde_json::from_value(r["to"].clone()).unwrap();
+        let cap = r["maximum_step"].as_f64().unwrap() as f32;
+        assert!(
+            from.distance(to) <= cap,
+            "actual step exceeds actual recorded cap"
+        );
+    }
+    assert_eq!(prepared_rev, Some(revision));
+    assert!(target.is_some());
+    eprintln!(
+        "Q2160 ACTUAL PREASSERT moves={moves} stops={stops} reached={reached} crossed={crossed} target={target:?} actual={:?}",
+        engine.state.authoritative.position.player
+    );
+    assert!(reached && crossed && stops == 0);
+    eprintln!(
+        "Q2160 LATER PORTAL actual moves={moves} stops={stops} stitched={actual_stitched} target={target:?} current={:?} selected_elapsed_us={}",
+        engine.state.authoritative.position.player, selected["elapsed_us"]
+    );
+}
