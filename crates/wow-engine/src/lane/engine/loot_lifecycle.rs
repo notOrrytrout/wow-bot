@@ -1242,6 +1242,52 @@ impl LaneEngine {
             && self.maintenance_transactions_idle(now)
     }
 
+    /// Hold only a new pull. The combat flag can outlive the last attacker.
+    /// Continue to service survival, inventory and other independent work.
+    pub(super) fn corpse_precedes_pull(
+        &self,
+        snapshot: &Snapshot,
+        command: &GameplayCommand,
+    ) -> bool {
+        if self.post_combat_loot.is_empty() {
+            return false;
+        }
+        let target = match command {
+            GameplayCommand::PetAttack { target, .. } => *target,
+            _ => {
+                let Some(profile) = crate::action::spatial::profile(command) else {
+                    return false;
+                };
+                if !voluntary_offensive_targets(command, profile.target) {
+                    return false;
+                }
+                profile.target
+            }
+        };
+        if wow_policy::combat::engagement::is_attacking_player_or_group(snapshot, target)
+            || !self.state.mission.permissions.contains(PermissionSet::LOOT)
+            || self.corpse_storage_blocked()
+            || !self.global_corpse_safety_allowed(snapshot)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        self.post_combat_loot.iter().any(|queued| {
+            queued.credited_at.is_some()
+                && (self.pending_loot_awaits_close(
+                    queued.target,
+                    snapshot.state.inventory.bot_loot_generation,
+                ) || (self.queued_corpse_ready(queued, now)
+                    && snapshot
+                        .state
+                        .entities
+                        .0
+                        .get(&queued.target)
+                        .or(queued.cached.as_ref())
+                        .is_some_and(|entity| entity.position.is_some())))
+        })
+    }
+
     fn credited_corpse_settlement(
         &self,
         snapshot: &Snapshot,
@@ -1482,6 +1528,9 @@ impl LaneEngine {
                 .await;
             if !handoff.driver_alive() {
                 return Some(false);
+            }
+            if let Some(stop) = &self.pending_owned_stop {
+                self.pending_corpse_stop_arrival = Some((target, stop.handoff));
             }
             self.loot_lifecycle.movement_handoff = Some(CorpseMovementHandoff {
                 target,

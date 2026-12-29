@@ -1754,7 +1754,6 @@ enum PendingQuestAction {
     },
     CorpseLootDelay {
         target: EntityId,
-        arrived_at: Instant,
     },
     Loot {
         item: u32,
@@ -2575,6 +2574,7 @@ pub struct LaneEngine {
     queried_item_templates: BTreeMap<u32, (u8, Instant)>,
     looted_corpses: BTreeSet<EntityId>,
     corpses_ready_to_loot: BTreeSet<EntityId>,
+    pending_corpse_stop_arrival: Option<(EntityId, MovementHandoff)>,
     los_blocked: BTreeSet<EntityId>,
     los_attempts: BTreeMap<EntityId, u8>,
     heal_spatial_failures: BTreeMap<EntityId, (WorldPosition, WorldPosition)>,
@@ -2800,6 +2800,7 @@ impl LaneEngine {
             queried_item_templates: BTreeMap::new(),
             looted_corpses: BTreeSet::new(),
             corpses_ready_to_loot: BTreeSet::new(),
+            pending_corpse_stop_arrival: None,
             los_blocked: BTreeSet::new(),
             los_attempts: BTreeMap::new(),
             heal_spatial_failures: BTreeMap::new(),
@@ -5302,6 +5303,7 @@ impl LaneEngine {
                 }
                 if self.state.ownership != generation || self.state.movement_epoch != movement {
                     self.lane_airborne_hold = None;
+                    self.pending_corpse_stop_arrival = None;
                     self.pending_owned_stop = None;
                     self.fishing = Default::default();
                     self.cancel_route_job();
@@ -5352,6 +5354,7 @@ impl LaneEngine {
             LaneMessage::MovementFence(epoch) => {
                 if self.state.movement_epoch != epoch {
                     self.lane_airborne_hold = None;
+                    self.pending_corpse_stop_arrival = None;
                     self.pending_owned_stop = None;
                     self.clear_travel_preparation();
                     self.clear_environmental_escape();
@@ -9142,6 +9145,14 @@ impl LaneEngine {
             }
             let settled_handoff = settled.then_some(stop.handoff);
             if !same || settled {
+                if let Some((target, handoff)) = self.pending_corpse_stop_arrival.take()
+                    && settled
+                    && handoff.stamp == stop.handoff.stamp
+                    && handoff.client_time == stop.handoff.client_time
+                    && handoff.started == stop.handoff.started
+                {
+                    self.corpses_ready_to_loot.insert(target);
+                }
                 self.pending_owned_stop = None;
             }
             if let Some(handoff) = settled_handoff {
@@ -12852,6 +12863,7 @@ impl LaneEngine {
     /// permission to resume it. The proxy owns the actual handoff and fences
     /// writes, so never send a bot stop after player control was revoked.
     fn retire_manual_owned_movement(&mut self) {
+        self.pending_corpse_stop_arrival = None;
         self.pending_owned_stop = None;
         self.reward_gear_reassessment = None;
         self.self_family_continuation = None;
@@ -14791,6 +14803,12 @@ impl LaneEngine {
                 }
                 movement.arrival_stop_issued = true;
                 if self.pending_owned_stop.is_some() {
+                    if let (Some(GameplayCommand::Loot(target)), Some(stop)) =
+                        (movement.resume.as_ref(), self.pending_owned_stop.as_ref())
+                        && matches!(movement.resume_pending, Some(PendingQuestAction::CorpseLoot { target: pending, .. }) if pending == *target)
+                    {
+                        self.pending_corpse_stop_arrival = Some((*target, stop.handoff));
+                    }
                     // Preserve the actual work and its exact semantic successor.
                     // The next movement wake repeats all current arrival gates
                     // after physical stop proof, without a second stop.
@@ -21072,6 +21090,20 @@ impl LaneEngine {
                         "route":self.movement_controller.as_ref().and_then(|c|c.route_snapshot()),
                     }),
                 );
+                // A terminal cursor can match a nearby, changed goal but have no
+                // remaining edge. This is neither arrival nor a terrain failure.
+                // Retire it and use the same bounded recovery as a missing step.
+                if error == wow_navigation::NavigationError::RouteCursorMissing {
+                    if movement.turn_in_danger.is_some() {
+                        self.abandon_unsafe_turn_in_alternate(
+                            &movement,
+                            "grounded_step_unavailable",
+                        )
+                        .await;
+                        return true;
+                    }
+                    return self.handle_step_free_movement(movement).await;
+                }
                 if movement.turn_in_danger.is_some() && genuine_path_failure {
                     self.abandon_unsafe_turn_in_alternate(&movement, "grounded_step_failed")
                         .await;
@@ -21419,11 +21451,11 @@ impl LaneEngine {
             movement.resume_origin,
             movement.resume.as_ref(),
         ) {
-            (
-                MovementPurpose::ApproachGroundedTarget,
-                PlanOrigin::SystemPolicy,
-                Some(GameplayCommand::Attack(target)),
-            ) => Some(*target),
+            (MovementPurpose::ApproachGroundedTarget, PlanOrigin::SystemPolicy, Some(command)) => {
+                crate::action::spatial::profile(command)
+                    .map(|profile| profile.target)
+                    .filter(|target| voluntary_offensive_targets(command, *target))
+            }
             _ => None,
         };
         let reason = if attack_target.is_some() {
@@ -21457,6 +21489,14 @@ impl LaneEngine {
             (
                 "target_deferred",
                 "attack approach produced no step after replanning; target deferred",
+            )
+        } else if movement.purpose == MovementPurpose::ApproachGroundedTarget
+            && movement.resume_origin == PlanOrigin::SystemPolicy
+            && self.defer_failed_movement_target(&movement, reason)
+        {
+            (
+                "target_deferred",
+                "approach has no next step after replanning; selecting other work",
             )
         } else {
             (
@@ -21784,6 +21824,10 @@ impl LaneEngine {
     /// Defer the failed movement's underlying target (combat target, quest giver,
     /// or quest turn-in) so the scheduler selects different work on the next tick.
     fn defer_failed_movement_target(&mut self, movement: &PendingMovement, reason: &str) -> bool {
+        // A global loot detour can still carry the interrupted quest's work key.
+        if matches!(movement.resume, Some(GameplayCommand::Loot(_))) {
+            return self.defer_combat_approach_target(movement, reason);
+        }
         if let Some(target) = movement
             .resume
             .as_ref()
@@ -21968,6 +22012,7 @@ impl LaneEngine {
             if movement.acceptable_range <= loot_lifecycle::TIGHT_CORPSE_RETRY_RANGE {
                 self.mark_tight_corpse_approach_failed(target);
             }
+            self.corpses_ready_to_loot.remove(&target);
             // Loot has priority over leaving for turn-ins: a single invalid
             // planned route should retry briefly instead of parking the corpse
             // for 30s and abandoning it.
@@ -24260,7 +24305,6 @@ impl LaneEngine {
             || route.short_recovery.is_some()
             || route.abbey_ingress.is_some()
             || route.turn_in_danger.is_some()
-            || route.resume_pending.is_some()
             || snapshot.state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
             || !matches!(
                 self.state.mission.intent,
@@ -24270,6 +24314,19 @@ impl LaneEngine {
             || !self.state.runnable()
             || self.state.activation != ActivationStage::Act
         {
+            return None;
+        }
+        if route.purpose == MovementPurpose::ApproachGroundedTarget
+            && route.airborne_hold.is_none()
+            && let Some(command) = route.resume.as_ref()
+            && self.corpse_precedes_pull(snapshot, command)
+            && route.resume_pending.as_ref().is_none_or(|pending| {
+                matches!(pending, PendingQuestAction::Combat { target, .. } if voluntary_offensive_targets(command,*target))
+            })
+        {
+            return Some(route);
+        }
+        if route.resume_pending.is_some() {
             return None;
         }
         if self.ordinary_quest_search_route(snapshot, false).is_some() {
@@ -26796,7 +26853,7 @@ impl LaneEngine {
             return false;
         };
         match pending {
-            PendingQuestAction::CorpseLootDelay { target, arrived_at } => {
+            PendingQuestAction::CorpseLootDelay { target } => {
                 if !self
                     .post_combat_loot
                     .iter()
@@ -26831,12 +26888,6 @@ impl LaneEngine {
                 if self.pending_owned_stop.is_some() {
                     self.waiting(format!(
                         "corpse {target} awaiting exact movement stop before loot"
-                    ));
-                    return true;
-                }
-                if arrived_at.elapsed() < Duration::from_secs(1) {
-                    self.waiting(format!(
-                        "reached corpse {target}; waiting one second before looting"
                     ));
                     return true;
                 }
@@ -28317,7 +28368,17 @@ impl LaneEngine {
                 }
                 return true;
             }
-            let corpse_was_ready_to_loot = self.corpses_ready_to_loot.remove(target);
+            // Retire only the unsent voluntary attack. A physical turn still
+            // needs its own receipt before any new targeted action.
+            if self.pending_facing.as_ref().is_some_and(|facing| {
+                facing.origin == PlanOrigin::SystemPolicy
+                    && facing.quest.is_none()
+                    && self.corpse_precedes_pull(&snapshot, &facing.blocked_command)
+            }) {
+                self.finish_pending_facing("cancelled", "credited_corpse_before_pull");
+            }
+            // Spatial deferral must not consume the settled stop.
+            let corpse_was_ready_to_loot = self.corpses_ready_to_loot.contains(target);
             if !corpse_was_ready_to_loot {
                 match crate::action::spatial::is_in_range(&snapshot, &command) {
                     Some(true) => {
@@ -28337,12 +28398,10 @@ impl LaneEngine {
                             self.last_dispatch = DispatchOutcome::Rejected;
                             return true;
                         }
-                        self.pending_quest_action = Some(PendingQuestAction::CorpseLootDelay {
-                            target: *target,
-                            arrived_at: Instant::now(),
-                        });
+                        self.pending_quest_action =
+                            Some(PendingQuestAction::CorpseLootDelay { target: *target });
                         self.waiting(format!(
-                            "reached corpse {target}; waiting one second before looting"
+                            "reached corpse {target}; await authoritative movement stop before looting"
                         ));
                         return true;
                     }
@@ -28354,16 +28413,15 @@ impl LaneEngine {
                 }
             }
             if corpse_was_ready_to_loot && self.state.authoritative.position.moving {
+                self.corpses_ready_to_loot.remove(target);
                 if !self
                     .propose_command(GameplayCommand::StopMovement, false)
                     .await
                 {
                     return false;
                 }
-                self.pending_quest_action = Some(PendingQuestAction::CorpseLootDelay {
-                    target: *target,
-                    arrived_at: Instant::now(),
-                });
+                self.pending_quest_action =
+                    Some(PendingQuestAction::CorpseLootDelay { target: *target });
                 self.waiting(format!(
                     "reached corpse {target}; waiting for movement to stop before looting"
                 ));
@@ -28432,6 +28490,9 @@ impl LaneEngine {
                     self.remember_voluntary_action(*target, primary_action_id, Instant::now());
                 }
                 Self::mark_combat_pending_sent(&command, &mut pending);
+                if let PendingQuestAction::CorpseLoot { target, .. } = &pending {
+                    self.corpses_ready_to_loot.remove(target);
+                }
                 self.mark_quest_loot_owner(primary_action_id, &command, &pending);
                 self.pending_quest_action = Some(pending);
             }
@@ -29073,6 +29134,13 @@ impl LaneEngine {
             return true;
         }
         let mut snapshot = self.development_snapshot();
+        if action_origin == PlanOrigin::SystemPolicy
+            && self.corpse_precedes_pull(&snapshot, &original_command)
+        {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            self.waiting("eligible credited corpse precedes voluntary pull".into());
+            return true;
+        }
         if !self.prepare_targeted_facing_snapshot(&mut snapshot, &original_command, action_origin) {
             return true;
         }
@@ -30634,6 +30702,7 @@ impl LaneEngine {
         self.ground_history = Default::default();
         self.loot_admission_intents.clear();
         self.latest_loot_semantic_action = None;
+        self.pending_corpse_stop_arrival = None;
         self.pending_owned_stop = None;
         self.lane_airborne_hold = None;
         self.clear_environmental_escape();
@@ -47693,6 +47762,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recorded_kill_preempts_next_fireball_without_repeating_corpse_stop() {
+        for wakes in [0, 1, 51, 240] {
+            check_kill_progress(wakes).await;
+        }
+    }
+
+    async fn check_kill_progress(wakes: usize) {
+        let (mut engine, mut out) = credited_corpse_settlement_quest_fixture();
+        let victim = EntityId(77);
+        let next = EntityId(78);
+        let player = engine.state.authoritative.position.player.unwrap();
+        let cast = GameplayCommand::Cast {
+            spell: 133,
+            target: Some(next),
+        };
+        credit_settlement_kill(&mut engine).await;
+        // Replay the old interleaving directly. A turn for the next pull
+        // already reached the proxy before the corpse became actionable.
+        let snapshot = engine.development_snapshot();
+        assert!(
+            engine
+                .dispatch_facing_precondition(
+                    &snapshot,
+                    FacingRequirement {
+                        orientation: std::f32::consts::PI,
+                        tolerance: std::f32::consts::FRAC_PI_6
+                    },
+                    PlanOrigin::SystemPolicy,
+                    &cast,
+                    ActionId(535)
+                )
+                .await
+        );
+        let id = engine.pending_facing.as_ref().unwrap().facing_action_id;
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(a)) if a.id()==id));
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: id,
+                accepted: true,
+            })
+            .await;
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                2,
+                ProtocolObservation::FacingWritten {
+                    action: id,
+                    mover: EntityId(1),
+                    position: WorldPosition {
+                        orientation: std::f32::consts::PI,
+                        ..player
+                    },
+                },
+            ))
+            .await;
+        assert!(engine.pending_facing.is_some());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .unit_flags = Some(0);
+        assert!(engine.tick_mission().await);
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("corpse stop") else {
+            panic!()
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        for wake in 0..wakes {
+            assert!(engine.tick_mission().await);
+            assert!(
+                matches!(
+                    out.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "unexpected action while awaiting stop receipt at wake {wake}, wait={:?}",
+                engine.last_wait_reason
+            );
+        }
+        engine
+            .handle(local_prediction_message(
+                &engine,
+                MovementProvenance::BotPrediction,
+                EntityId(1),
+                3,
+                ProtocolObservation::StopWritten {
+                    action: stop.id(),
+                    mover: EntityId(1),
+                    position: WorldPosition {
+                        orientation: std::f32::consts::PI,
+                        ..player
+                    },
+                    flags: 0,
+                    client_time: 3,
+                },
+            ))
+            .await;
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_none());
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::Loot(victim)),
+            "{:?}",
+            engine.last_wait_reason
+        );
+        assert!(engine.pending_facing.is_none());
+        assert!(out.try_recv().is_err());
+        for wake in 0..wakes {
+            assert!(engine.tick_mission().await);
+            assert!(
+                matches!(
+                    out.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
+                "unexpected action while awaiting loot receipt at wake {wake}, wait={:?}",
+                engine.last_wait_reason
+            );
+        }
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LootOpened {
+                target: victim,
+                ownership: wow_state::LootOwnership::Bot,
+            }))
+            .await;
+        engine
+            .handle(LaneMessage::Observation(ProtocolObservation::LootClosed {
+                ownership: wow_state::LootOwnership::Bot,
+            }))
+            .await;
+        assert_eq!(engine.tick_global_corpse_loot().await, None);
+        assert!(engine.looted_corpses.contains(&victim));
+    }
+
+    #[tokio::test]
+    async fn exhausted_corpse_cursor_yields_to_another_kill() {
+        let (mut engine, mut out) = global_loot_fixture(Mission::quest(MissionId(9)));
+        let distant = EntityId(79);
+        engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::CreatureKilled {
+                    killer: EntityId(1),
+                    victim: distant,
+                },
+            ))
+            .await;
+        assert!(engine.tick_mission().await);
+        for _ in 0..2 {
+            let movement = engine.pending_movement.take().expect("corpse approach");
+            assert_eq!(movement.resume, Some(GameplayCommand::Loot(distant)));
+            assert!(engine.handle_step_free_movement(movement).await);
+        }
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.arrival_target_deferred(distant, Instant::now()));
+        if let Ok(WorkerToProxy::Action(stop)) = out.try_recv() {
+            settle_test_owned_stop(&mut engine, &stop).await;
+        }
+        credit_settlement_kill(&mut engine).await;
+        assert!(engine.tick_mission().await);
+        assert!(matches!(
+            engine.pending_quest_action,
+            Some(PendingQuestAction::CorpseLootDelay {
+                target: EntityId(77),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn credited_corpse_preempts_voluntary_attack_approach_only() {
+        let (mut engine, mut out) = credited_corpse_settlement_quest_fixture();
+        let next = EntityId(78);
+        let work = engine.set_work(QuestWorkKey::CombatObjective {
+            quest: 500,
+            objective: 0,
+            target: next,
+        });
+        engine.queue_movement(
+            Vec3::new(8., 0., 0.),
+            1.,
+            Some(GameplayCommand::Attack(next)),
+            PlanOrigin::SystemPolicy,
+            work,
+            MovementPurpose::ApproachGroundedTarget,
+        );
+        engine.pending_movement.as_mut().unwrap().resume_pending =
+            Some(engine.combat_pending(next, Duration::from_secs(2)));
+        credit_settlement_kill(&mut engine).await;
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .unit_flags = Some(0);
+        engine.state.authoritative.position.moving = true;
+        assert!(engine.tick_mission().await);
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = out.try_recv().expect("interrupt approach") else {
+            panic!()
+        };
+        settle_test_owned_stop(&mut engine, &stop).await;
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(out.try_recv(),Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::Loot(EntityId(77)))
+        );
+    }
+
+    #[tokio::test]
+    async fn credited_kill_prevents_next_voluntary_pull_while_combat_flag_settles() {
+        let (mut engine, mut out) = credited_corpse_settlement_quest_fixture();
+        credit_settlement_kill(&mut engine).await;
+        for _ in 0..240 {
+            assert!(engine.tick_mission().await);
+        }
+        assert!(
+            out.try_recv().is_err(),
+            "next pull overtook credited corpse"
+        );
+        assert!(engine.pending_facing.is_none());
+    }
+
+    #[tokio::test]
     async fn credited_corpse_settlement_combat_flag_blocks_voluntary_pull_until_clear() {
         let (mut engine, mut out) = credited_corpse_settlement_quest_fixture();
         credit_settlement_kill(&mut engine).await;
@@ -48229,7 +48524,7 @@ mod tests {
             settle_test_owned_stop(&mut engine, &stop).await;
             assert!(engine.tick_mission().await);
             assert!(
-                matches!(engine.pending_quest_action,Some(PendingQuestAction::CorpseLootDelay{target,..}) if target==victim)
+                matches!(out.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::Loot(victim))
             );
         }
     }
@@ -48434,7 +48729,7 @@ mod tests {
                 settle_test_owned_stop(&mut engine, &stop).await;
                 assert!(engine.tick_mission().await);
                 assert!(
-                    matches!(engine.pending_quest_action, Some(PendingQuestAction::CorpseLootDelay { target, .. }) if target == victim)
+                    matches!(out.try_recv(), Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::Loot(victim))
                 );
             } else if block == "manual" {
                 assert!(engine.tick_mission().await);
@@ -48511,13 +48806,12 @@ mod tests {
         );
         for victim in victims {
             assert!(engine.tick_mission().await);
-            let Some(PendingQuestAction::CorpseLootDelay { target, arrived_at }) =
+            let Some(PendingQuestAction::CorpseLootDelay { target }) =
                 engine.pending_quest_action.as_mut()
             else {
                 panic!("expected exact corpse stop/delay");
             };
             assert_eq!(*target, victim);
-            *arrived_at = Instant::now() - Duration::from_secs(2);
             let WorkerToProxy::Action(stop) = out.try_recv().expect("actual corpse stop") else {
                 panic!("expected stop")
             };
@@ -48645,13 +48939,12 @@ mod tests {
             );
         }
         assert!(engine.tick_mission().await);
-        let Some(PendingQuestAction::CorpseLootDelay { target, arrived_at }) =
+        let Some(PendingQuestAction::CorpseLootDelay { target }) =
             engine.pending_quest_action.as_mut()
         else {
             panic!("expected nearby corpse delay");
         };
         assert_eq!(*target, near);
-        *arrived_at = Instant::now() - Duration::from_secs(2);
         assert!(
             out.try_recv().is_err(),
             "already stationary requires no unauthorized Stop"
@@ -48709,7 +49002,7 @@ mod tests {
             }
             for victim in attackers {
                 assert!(engine.tick_mission().await);
-                let Some(PendingQuestAction::CorpseLootDelay { target, arrived_at }) =
+                let Some(PendingQuestAction::CorpseLootDelay { target }) =
                     engine.pending_quest_action.as_mut()
                 else {
                     panic!(
@@ -48718,7 +49011,6 @@ mod tests {
                     );
                 };
                 assert_eq!(*target, victim);
-                *arrived_at = Instant::now() - Duration::from_secs(2);
                 let WorkerToProxy::Action(stop) = out.try_recv().expect("actual corpse stop")
                 else {
                     panic!("expected stop")
@@ -49070,12 +49362,10 @@ mod tests {
             panic!("expected corpse stop");
         };
         settle_test_owned_stop(engine, &stop).await;
-        let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
-            engine.pending_quest_action.as_mut()
+        let Some(PendingQuestAction::CorpseLootDelay { .. }) = engine.pending_quest_action.as_mut()
         else {
             panic!("expected stationary corpse arrival");
         };
-        *arrived_at = Instant::now() - Duration::from_secs(1);
     }
 
     #[tokio::test]
@@ -49115,8 +49405,7 @@ mod tests {
             settle_test_owned_stop(&mut engine, &stop).await;
             assert!(Box::pin(engine.tick_movement()).await);
             assert!(engine.pending_movement.is_none());
-            settle_corpse_arrival(&mut engine, &mut out).await;
-            assert!(engine.tick_mission().await);
+            // The exact movement arrival stop already settled for this corpse.
             assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
                 if action.command() == &GameplayCommand::Loot(target)));
             assert!(out.try_recv().is_err());
@@ -49267,15 +49556,12 @@ mod tests {
             );
             for target in [EntityId(77), EntityId(78)] {
                 assert!(engine.tick_mission().await);
-                let Some(PendingQuestAction::CorpseLootDelay {
-                    target: pending,
-                    arrived_at,
-                }) = engine.pending_quest_action.as_mut()
+                let Some(PendingQuestAction::CorpseLootDelay { target: pending }) =
+                    engine.pending_quest_action.as_mut()
                 else {
                     panic!("global loot must stop at the corpse before new mission work");
                 };
                 assert_eq!(*pending, target);
-                *arrived_at = Instant::now() - Duration::from_secs(1);
                 let WorkerToProxy::Action(stop) = out.try_recv().expect("actual corpse stop")
                 else {
                     panic!("expected stop")
@@ -49366,11 +49652,6 @@ mod tests {
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         settle_test_owned_stop(&mut engine, &stop).await;
-        if let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
-            engine.pending_quest_action.as_mut()
-        {
-            *arrived_at = Instant::now() - Duration::from_secs(2);
-        }
         assert_eq!(engine.tick_global_corpse_loot().await, Some(true));
         assert!(
             matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::Loot(b))
@@ -49617,15 +49898,12 @@ mod tests {
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         settle_test_owned_stop(&mut engine, &stop).await;
-        let Some(PendingQuestAction::CorpseLootDelay {
-            target: pending,
-            arrived_at,
-        }) = engine.pending_quest_action.as_mut()
+        let Some(PendingQuestAction::CorpseLootDelay { target: pending }) =
+            engine.pending_quest_action.as_mut()
         else {
             panic!("first corpse delay");
         };
         assert_eq!(*pending, target);
-        *arrived_at = Instant::now() - Duration::from_secs(2);
         assert_eq!(engine.tick_global_corpse_loot().await, Some(true));
         let Ok(WorkerToProxy::Action(action)) = out.try_recv() else {
             panic!("actual loot send")
@@ -49909,12 +50187,10 @@ mod tests {
             panic!("expected stop")
         };
         settle_test_owned_stop(&mut engine, &stop).await;
-        let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
-            engine.pending_quest_action.as_mut()
+        let Some(PendingQuestAction::CorpseLootDelay { .. }) = engine.pending_quest_action.as_mut()
         else {
             panic!("an in-range corpse must continue through the arrival delay");
         };
-        *arrived_at = Instant::now() - Duration::from_secs(1);
         assert!(engine.tick_quest().await);
         let Ok(WorkerToProxy::Action(loot)) = proxy_rx.try_recv() else {
             panic!("the retained post-combat corpse must receive a loot request");
@@ -50362,7 +50638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corpse_loot_delay_starts_only_after_authoritative_in_range_arrival() {
+    async fn corpse_loot_requires_exact_stop_after_authoritative_in_range_arrival() {
         let mut authoritative = wow_state::AuthoritativeState::default();
         authoritative.session.in_world = true;
         authoritative.session.character_guid = Some(1);
@@ -50410,8 +50686,7 @@ mod tests {
         engine
             .dispatch_quest_semantic(GameplayCommand::Loot(target), dispatch())
             .await;
-        let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
-            engine.pending_quest_action.as_mut()
+        let Some(PendingQuestAction::CorpseLootDelay { .. }) = engine.pending_quest_action.as_mut()
         else {
             panic!("in-range corpse must enter the arrival delay");
         };
@@ -50419,10 +50694,9 @@ mod tests {
             panic!("corpse arrival must send a stop movement action");
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
-        *arrived_at = Instant::now() - Duration::from_secs(1);
         assert!(
             engine.pending_quest_action_blocks(),
-            "elapsed delay cannot prove an unresolved stop"
+            "a queued stop does not prove arrival"
         );
         assert!(!engine.corpses_ready_to_loot.contains(&target));
         assert!(proxy_rx.try_recv().is_err());
@@ -50455,12 +50729,10 @@ mod tests {
             panic!("moving character must receive another stop action");
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
-        let Some(PendingQuestAction::CorpseLootDelay { arrived_at, .. }) =
-            engine.pending_quest_action.as_mut()
+        let Some(PendingQuestAction::CorpseLootDelay { .. }) = engine.pending_quest_action.as_mut()
         else {
             panic!("looting must wait until movement stops");
         };
-        *arrived_at = Instant::now() - Duration::from_secs(1);
         assert!(engine.pending_quest_action_blocks());
         settle_test_owned_stop(&mut engine, &stop).await;
         assert!(!engine.pending_quest_action_blocks());
