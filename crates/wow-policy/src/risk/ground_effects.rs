@@ -2,7 +2,9 @@
 //! Dynamic object packets supply an envelope, not positivity or collision
 //! proof. A confirmed harmful spell and observed hostile caster are both
 //! required before an area can interrupt movement.
+mod exposure;
 use super::routing::segment_distance;
+pub use exposure::Exposure;
 use serde::Deserialize;
 use std::sync::OnceLock;
 use wow_domain::{EntityId, Vec3, WorldPosition};
@@ -58,6 +60,7 @@ pub struct HostileGroundEffect {
 
 #[derive(Clone, Debug, Default)]
 pub struct GroundEffects {
+    budget: exposure::Budget,
     pub areas: Vec<HostileGroundEffect>,
     uncertain: Vec<PotentialGroundEffect>,
 }
@@ -151,6 +154,7 @@ pub fn observed_hostile_ground_effects_from_state(
     if !state.session.in_world {
         return result;
     }
+    result.budget = exposure::Budget::capture(state, now_ms);
     for (id, entity) in &state.entities.0 {
         let Some(effect) = entity.ground_effect.as_deref() else {
             continue;
@@ -166,13 +170,15 @@ pub fn observed_hostile_ground_effects_from_state(
             && caster == CasterDisposition::Hostile
             && spell == SpellDisposition::Harmful
         {
-            result.areas.push(HostileGroundEffect {
+            let area = HostileGroundEffect {
                 id: *id,
                 caster: effect.caster,
                 spell_id: effect.spell_id,
                 center: effect.position,
                 radius_yards: effect.radius_yards,
-            });
+            };
+            result.budget.record(area.source(), effect.damage);
+            result.areas.push(area);
         } else {
             result.uncertain.push(PotentialGroundEffect {
                 source: GroundEffectSource {
@@ -316,6 +322,32 @@ impl GroundEffects {
         } else {
             self.route_risk(start, &[next]) != GroundEffectRisk::Intersects
         }
+    }
+
+    /// A previously occupied unknown field still permits a verified outward
+    /// retreat. New exposure always requires complete damage evidence.
+    pub fn environmental_exit(&self, start: WorldPosition, points: &[Vec3]) -> bool {
+        if self.route_exits_danger(start, points) {
+            return self.exposure(start, points).is_none()
+                || self.survivable(start, points).is_some();
+        }
+        self.position_risk(start) == GroundEffectRisk::Intersects
+            && self
+                .confirmed_exposures(start)
+                .all(|area| area.escape_path_safe(start, points, true))
+            && self.safest_checked_exit(start, [points]).is_some()
+    }
+
+    pub fn environmental_step(&self, start: WorldPosition, next: Vec3) -> bool {
+        if self.allows_ground_step(start, next, true) {
+            return self.exposure(start, &[next]).is_none()
+                || self.survivable(start, &[next]).is_some();
+        }
+        self.position_risk(start) == GroundEffectRisk::Intersects
+            && self
+                .confirmed_exposures(start)
+                .all(|area| area.escape_path_safe(start, &[next], false))
+            && self.survivable(start, &[next]).is_some()
     }
 
     /// A full escape candidate must start in a positively observed area,
@@ -519,6 +551,8 @@ mod tests {
                     spell_id: HARMFUL,
                     position: pos(1, 0., 0., 5.),
                     radius_yards: 5.,
+                    damage: None,
+                    ticks: None,
                     server_cast_time_ms: Some(u32::MAX),
                     observed_at_ms: NOW - 1_000,
                     expires_at_ms: None,
@@ -538,6 +572,128 @@ mod tests {
             .ground_effect
             .as_deref_mut()
             .unwrap()
+    }
+
+    fn damage_state() -> AuthoritativeState {
+        let mut s = state();
+        s.position.run_speed_yards_per_second = Some(5.);
+        s.entities.0.insert(
+            EntityId(1),
+            EntityState {
+                id: EntityId(1),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        effect(&mut s).damage = Some(wow_state::ground_effects::PeriodicDamage {
+            max_per_tick: 10,
+            min_interval_ms: 1000,
+        });
+        s
+    }
+
+    #[test]
+    fn exact_boundary_waypoints_keep_one_continuous_visit() {
+        let mut state = damage_state();
+        let area = effect(&mut state);
+        area.position = pos(1, 24., 0., 5.);
+        area.radius_yards = 1.5;
+        let risk = observed(&state);
+        let point = |x| pos(1, x, 0., 5.).point;
+        for x in [18.66533, 18.625, 19.1, 20.75] {
+            let from = pos(1, x, 0., 5.);
+            let end = point(28.);
+            let split = [point(22.5), point(24.), point(25.5), end];
+            let whole = risk.exposure(from, &[end]).unwrap();
+            let segmented = risk.exposure(from, &split).unwrap();
+            assert_eq!(segmented.damage, 30);
+            assert_eq!(segmented.damage, whole.damage);
+            // Exposure rounds partial milliseconds up for each segment.
+            assert!((600..=601).contains(&segmented.inside_ms));
+            assert!((600..=601).contains(&whole.inside_ms));
+        }
+    }
+
+    #[test]
+    fn checked_exit_prefers_clear_then_least_damage_and_rechecks_overlap() {
+        let mut s = damage_state();
+        let a = pos(1, -10., 0., 5.);
+        let end = pos(1, 10., 0., 5.).point;
+        let direct = [end];
+        let split = [pos(1, 0., 0., 5.).point, end];
+        let safe = [pos(1, -10., 10., 5.).point, pos(1, 10., 10., 5.).point, end];
+        let choices = [direct.as_slice(), safe.as_slice()];
+        let e = observed(&s);
+        assert_eq!(e.safest_checked_exit(a, choices), Some(safe.as_slice()));
+        assert_eq!(
+            e.safest_checked_exit(a, [direct.as_slice()]),
+            Some(direct.as_slice())
+        );
+        assert_eq!(e.exposure(a, &direct), e.exposure(a, &split));
+        assert_eq!(
+            e.exposure(a, &direct),
+            Some(Exposure {
+                damage: 40,
+                inside_ms: 2000
+            })
+        );
+        let mut second = s.entities.0[&AREA].clone();
+        second.id = EntityId(999);
+        s.entities.0.insert(second.id, second);
+        assert_eq!(observed(&s).exposure(a, &direct).unwrap().damage, 80);
+        assert!(observed(&s).survivable(a, &direct).is_none());
+        s.entities.0.remove(&EntityId(999));
+        s.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((40, 100));
+        assert!(observed(&s).survivable(a, &direct).is_none());
+        effect(&mut s).damage = None;
+        assert!(observed(&s).exposure(a, &direct).is_none());
+        s.entities.0.remove(&AREA);
+        assert_eq!(observed(&s).survivable(a, &direct).unwrap().damage, 0);
+    }
+
+    #[test]
+    fn only_current_confirmed_mana_backed_absorb_counts() {
+        use wow_state::auras::{AuraInstance, ConfirmedProtection};
+        let mut s = damage_state();
+        let a = pos(1, -10., 0., 5.);
+        let path = [pos(1, 10., 0., 5.).point];
+        let me = EntityId(1);
+        let player = s.entities.0.get_mut(&me).unwrap();
+        player.health = Some((40, 100));
+        player.power_type = Some(0);
+        player.power = Some((50, 100));
+        s.position.moving = true;
+        s.auras.by_entity.entry(me).or_default().insert(
+            1,
+            AuraInstance {
+                slot: 1,
+                spell: 1463,
+                positive: Some(true),
+                caster: Some(me),
+                max_duration_ms: Some(6000),
+                remaining_ms: Some(5000),
+                observed_at_ms: Some(NOW),
+            },
+        );
+        let ok = |s: &AuthoritativeState, now| {
+            observed_hostile_ground_effects_from_state(s, now)
+                .survivable(a, &path)
+                .is_some()
+        };
+        assert!(!ok(&s, NOW));
+        s.auras.confirmed_protection = Some(ConfirmedProtection {
+            owner: me,
+            revision: s.revision,
+            slot: 1,
+            spell: 1463,
+            remaining_absorb: 30,
+            mana_required: 50,
+        });
+        assert!(ok(&s, NOW));
+        assert!(!ok(&s, NOW + 1000));
+        assert!(!ok(&s, NOW + 5001));
+        s.entities.0.get_mut(&me).unwrap().power = Some((49, 100));
+        assert!(!ok(&s, NOW));
     }
 
     fn observed(state: &AuthoritativeState) -> GroundEffects {

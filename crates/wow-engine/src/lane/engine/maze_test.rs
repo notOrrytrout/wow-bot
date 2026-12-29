@@ -359,6 +359,7 @@ struct Metrics {
     directed_max: usize,
     directed_after_rollover: usize,
     directed_fault_tested: bool,
+    entered_at: Option<usize>,
 }
 #[derive(Clone, Copy, Debug)]
 enum DirectedReceiptFault {
@@ -381,6 +382,27 @@ async fn drive_with_directed_fault(
     fault: Option<DirectedReceiptFault>,
     via: Option<Vec3>,
 ) -> Metrics {
+    Box::pin(drive_case(maze, take_over, limit, fault, via, None)).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trap {
+    Cross,
+    InsideLoss,
+    Manual,
+    HealthLoss,
+    ShieldLoss,
+    Vanish,
+}
+
+async fn drive_case(
+    maze: &Maze,
+    take_over: bool,
+    limit: Duration,
+    fault: Option<DirectedReceiptFault>,
+    via: Option<Vec3>,
+    trap: Option<Trap>,
+) -> Metrics {
     let controller = maze.controller();
     let mut state = wow_state::AuthoritativeState::default();
     state.session.in_world = true;
@@ -402,6 +424,68 @@ async fn drive_with_directed_fault(
             ..Default::default()
         },
     );
+    if let Some(case) = trap {
+        use wow_state::{
+            auras::{AuraInstance, ConfirmedProtection},
+            entities::EntityState,
+            ground_effects::{GroundEffectObservation, PeriodicDamage},
+        };
+        let now = Millis::wall_clock_now().0;
+        let caster = EntityId(2);
+        state.entities.0.insert(
+            caster,
+            EntityState {
+                id: caster,
+                hostile: true,
+                ..Default::default()
+            },
+        );
+        state.entities.0.insert(
+            EntityId(3),
+            EntityState {
+                id: EntityId(3),
+                ground_effect: Some(Box::new(GroundEffectObservation {
+                    caster,
+                    spell_id: 5740,
+                    position: place(center((3, 0))),
+                    radius_yards: 1.5,
+                    damage: Some(PeriodicDamage {
+                        max_per_tick: 15,
+                        min_interval_ms: 1000,
+                    }),
+                    ticks: None,
+                    server_cast_time_ms: Some(1),
+                    observed_at_ms: now,
+                    expires_at_ms: Some(now + 30000),
+                })),
+                ..Default::default()
+            },
+        );
+        if case == Trap::ShieldLoss {
+            let me = EntityId(1);
+            state.entities.0.get_mut(&me).unwrap().health = Some((50, 100));
+            state.auras.by_entity.entry(me).or_default().insert(
+                1,
+                AuraInstance {
+                    slot: 1,
+                    spell: 17,
+                    positive: Some(true),
+                    caster: None,
+                    max_duration_ms: Some(30000),
+                    remaining_ms: Some(30000),
+                    observed_at_ms: Some(now),
+                },
+            );
+            state.auras.confirmed_protection = Some(ConfirmedProtection {
+                owner: me,
+                revision: state.revision,
+                slot: 1,
+                spell: 17,
+                remaining_absorb: 40,
+                mana_required: 0,
+            });
+        }
+    }
     let (mut engine, mut output) = test_engine(
         Mission::goal(MissionId(1), "walk through synthetic maze"),
         state,
@@ -430,9 +514,17 @@ async fn drive_with_directed_fault(
         maze.goal,
         0.6,
         None,
-        PlanOrigin::SystemPolicy,
+        if trap.is_some() {
+            PlanOrigin::Recovery
+        } else {
+            PlanOrigin::SystemPolicy
+        },
         work,
-        MovementPurpose::SearchArea,
+        if trap.is_some() {
+            MovementPurpose::Escape
+        } else {
+            MovementPurpose::SearchArea
+        },
     );
     if let Some(via) = via {
         // Test-only exact initial actual proof, subsequent steps and receipts
@@ -538,6 +630,41 @@ async fn drive_with_directed_fault(
     while began.elapsed() < limit && metric.moves < 400 {
         if engine.pending_movement.is_none() {
             break;
+        }
+        if let Some(case) = trap {
+            let state = &mut engine.state.authoritative;
+            let inside = state
+                .position
+                .player
+                .unwrap()
+                .point
+                .distance(center((3, 0)))
+                <= 1.5;
+            if inside && metric.entered_at.is_none() {
+                metric.entered_at = Some(metric.moves);
+                // One modeled damage receipt, or a newly lethal health drop.
+                state.entities.0.get_mut(&EntityId(1)).unwrap().health =
+                    Some((if case == Trap::InsideLoss { 30 } else { 85 }, 100));
+            }
+            if metric.moves == 3 {
+                match case {
+                    Trap::HealthLoss => {
+                        state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((30, 100))
+                    }
+                    Trap::ShieldLoss => state.auras.by_entity.clear(),
+                    Trap::Vanish => {
+                        state.entities.0.remove(&EntityId(3));
+                    }
+                    Trap::Cross | Trap::InsideLoss | Trap::Manual => {}
+                }
+            }
+            if let Some(p) = state.auras.confirmed_protection.as_mut() {
+                p.revision = state.revision;
+            }
+        }
+        if trap.is_some() {
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            Box::pin(engine.tick_environmental_safety(&snapshot)).await;
         }
         assert!(Box::pin(engine.tick_movement()).await);
         if let Some(tracker) = engine
@@ -1193,6 +1320,8 @@ fn phase2_shared_ahead_pair_uses_real_exact_current_assets_and_scope() {
                     spell_id: 5740,
                     position: proof.endpoint,
                     radius_yards: 2.,
+                    damage: None,
+                    ticks: None,
                     server_cast_time_ms: Some(1),
                     observed_at_ms: Millis::wall_clock_now().0,
                     expires_at_ms: None,
@@ -1867,15 +1996,28 @@ fn directed_corridor_captures_actual_raw_generation_without_changing_points_or_p
 }
 
 fn straight_directed_corridor_fixture() -> Maze {
+    directed_corridor(false)
+}
+
+fn directed_corridor(closed_rear: bool) -> Maze {
     let root = Maze::fixture_root();
     let cells = (0..6).map(|x| (x, 0)).collect::<Vec<_>>();
-    let walls = vec![
+    let mut walls = vec![
         ([X - 0.75, Y - 0.75], [X + 24.75, Y - 0.75]),
         ([X + 24.75, Y - 0.75], [X + 24.75, Y + 4.75]),
         ([X + 24.75, Y + 4.75], [X - 0.75, Y + 4.75]),
         ([X - 0.75, Y + 4.75], [X - 0.75, Y - 0.75]),
     ];
-    Maze::write_fixture(root, cells, walls, center((0, 0)), center((5, 0)))
+    if closed_rear {
+        walls.push(([X + CELL, Y - 0.75], [X + CELL, Y + CELL + 0.75]));
+    }
+    Maze::write_fixture(
+        root,
+        cells,
+        walls,
+        center((i32::from(closed_rear), 0)),
+        center((5, 0)),
+    )
 }
 #[tokio::test]
 async fn directed_corridor_receipts_advance_only_actual_owned_crossings_across_rollover() {
@@ -6203,6 +6345,8 @@ mod aoe_trapdoor {
                 spell_id: 5740,
                 position: place(Vec3::new(X + 22., Y + 2., 0.)),
                 radius_yards: 4.,
+                damage: None,
+                ticks: None,
                 server_cast_time_ms: Some(1),
                 observed_at_ms: Millis::wall_clock_now().0,
                 expires_at_ms: None,
@@ -6670,5 +6814,166 @@ mod aoe_trapdoor {
             remaining,
             safe.len()
         );
+    }
+}
+
+#[test]
+fn synthetic_maze_damage_trap_checked_exits() {
+    use wow_policy::risk::ground_effects::observed_hostile_ground_effects_from_state;
+    use wow_state::entities::EntityState;
+    use wow_state::ground_effects::{GroundEffectObservation, PeriodicDamage};
+    let mut maze = straight_directed_corridor_fixture();
+    let c = maze.controller();
+    let start = place(center((2, 0)));
+    let exit = |maze: &Maze, destination| {
+        let raw = c
+            .plan_route_cancellable(start, destination, &|| false)
+            .unwrap();
+        let request = wow_navigation::GroundStaticJoinRequest {
+            context: wow_navigation::GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: start,
+            destination,
+            maximum_step: 0.7,
+            acceptable_range: 0.6,
+            use_3d_arrival: true,
+        };
+        let proof =
+            c.checked_ground_horizon(&raw, request, &|| false, |a, b| maze.step_clear(a.point, b))?;
+        (proof.endpoint.point.distance(destination) <= 0.6).then(|| proof.segment.points().to_vec())
+    };
+    let front = exit(&maze, center((4, 0))).unwrap();
+    let rear = exit(&maze, center((0, 0))).unwrap();
+    let mut state = wow_state::AuthoritativeState::default();
+    state.session.in_world = true;
+    state.session.character_guid = Some(1);
+    state.position.player = Some(start);
+    state.position.run_speed_yards_per_second = Some(5.);
+    let me = EntityId(1);
+    let caster = EntityId(2);
+    let source = EntityId(3);
+    state.entities.0.insert(
+        me,
+        EntityState {
+            id: me,
+            health: Some((100, 100)),
+            ..Default::default()
+        },
+    );
+    state.entities.0.insert(
+        caster,
+        EntityState {
+            id: caster,
+            hostile: true,
+            ..Default::default()
+        },
+    );
+    state.entities.0.insert(
+        source,
+        EntityState {
+            id: source,
+            ground_effect: Some(Box::new(GroundEffectObservation {
+                caster,
+                spell_id: 5740,
+                position: place(center((3, 0))),
+                radius_yards: 1.,
+                damage: None,
+                ticks: None,
+                server_cast_time_ms: Some(1),
+                observed_at_ms: 1000,
+                expires_at_ms: Some(9000),
+            })),
+            ..Default::default()
+        },
+    );
+    let risk =
+        |s: &wow_state::AuthoritativeState| observed_hostile_ground_effects_from_state(s, 1001);
+    // Close the rear door in the independent step verifier. The graph
+    // still offers both exits. Discard every incomplete physical proof.
+    maze.walls
+        .push(([X + 2. * CELL, Y - 0.75], [X + 2. * CELL, Y + CELL + 0.75]));
+    let remaining = [center((0, 0)), center((4, 0))]
+        .into_iter()
+        .filter_map(|goal| exit(&maze, goal))
+        .collect::<Vec<_>>();
+    assert_eq!(remaining.as_slice(), std::slice::from_ref(&front));
+    let only = [remaining[0].as_slice()];
+    assert!(risk(&state).safest_checked_exit(start, only).is_none());
+    state
+        .entities
+        .0
+        .get_mut(&source)
+        .unwrap()
+        .ground_effect
+        .as_mut()
+        .unwrap()
+        .damage = Some(PeriodicDamage {
+        max_per_tick: 15,
+        min_interval_ms: 1000,
+    });
+    assert_eq!(
+        risk(&state).safest_checked_exit(start, [front.as_slice(), rear.as_slice()]),
+        Some(rear.as_slice())
+    );
+    assert_eq!(
+        risk(&state).safest_checked_exit(start, only),
+        Some(front.as_slice())
+    );
+    let mut overlapping = state.entities.0[&source].clone();
+    overlapping.id = EntityId(4);
+    state.entities.0.insert(overlapping.id, overlapping);
+    assert!(risk(&state).safest_checked_exit(start, only).is_none());
+    state.entities.0.remove(&EntityId(4));
+    state.entities.0.get_mut(&me).unwrap().health = Some((30, 100));
+    assert!(risk(&state).safest_checked_exit(start, only).is_none());
+    state.entities.0.remove(&source);
+    assert_eq!(
+        risk(&state).safest_checked_exit(start, only),
+        Some(front.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn executed_damage_trap() {
+    let maze = directed_corridor(true);
+    for case in [
+        Trap::Cross,
+        Trap::InsideLoss,
+        Trap::Manual,
+        Trap::HealthLoss,
+        Trap::ShieldLoss,
+        Trap::Vanish,
+    ] {
+        let m = Box::pin(drive_case(
+            &maze,
+            case == Trap::Manual,
+            Duration::from_secs(6),
+            None,
+            None,
+            Some(case),
+        ))
+        .await;
+        match case {
+            Trap::Manual => assert!(
+                !m.arrived && m.moves == 8 && m.stops_before_exit == 0,
+                "{case:?} {m:?}"
+            ),
+            Trap::InsideLoss => assert!(
+                !m.arrived && Some(m.moves) == m.entered_at && m.stops_before_exit == 1,
+                "{case:?} {m:?}"
+            ),
+            Trap::Cross | Trap::Vanish => {
+                assert!(
+                    m.arrived && m.entered_at.is_some() && m.stops_before_exit == 0,
+                    "{case:?} {m:?}"
+                )
+            }
+            _ => assert!(
+                !m.arrived && m.moves == 3 && m.stops_before_exit == 1,
+                "{case:?} {m:?}"
+            ),
+        }
     }
 }

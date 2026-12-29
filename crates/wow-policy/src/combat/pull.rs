@@ -377,6 +377,8 @@ mod tests {
             spell_id: 5740, // catalogued harmful Rain of Fire
             position: position(1, 0.),
             radius_yards: 2.,
+            damage: None,
+            ticks: None,
             server_cast_time_ms: None,
             observed_at_ms: now,
             expires_at_ms: None,

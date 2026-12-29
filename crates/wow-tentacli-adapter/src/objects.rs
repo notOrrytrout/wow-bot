@@ -260,6 +260,8 @@ fn ground_effect_of(object: &Object, map_id: u32) -> Option<GroundEffectObservat
         radius_yards: *radius_yards,
         // This is an unsigned wrapping server tick, encoded as an Integer by
         // Tentacli. Preserve all bits; never convert to a local deadline.
+        damage: None,
+        ticks: None,
         server_cast_time_ms: match fields.get(&DynamicObjectField::CastTime) {
             Some(FieldValue::Integer(time)) => Some(u32::from_le_bytes(time.to_le_bytes())),
             _ => None,

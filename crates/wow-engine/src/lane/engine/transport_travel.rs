@@ -150,14 +150,6 @@ impl LaneEngine {
         local_leg: Option<(u32, AuthoredTransportLeg)>,
     ) -> bool {
         let passenger = self.state.authoritative.transport.attached == Some(true);
-        if passenger {
-            // A riding leg is no longer a grounded hazard wait.
-            movement.retry.ground_effect_retry_at = None;
-        } else if movement.retry.hazard_waiting(Instant::now()) {
-            self.pending_movement = Some(movement);
-            return true;
-        }
-
         use crate::movement::transport::{
             TransportAction, TransportEvidence, TransportPhase, TransportProgress,
             TransportTraversal, advance_transport_with_evidence,

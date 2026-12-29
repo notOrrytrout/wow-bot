@@ -465,6 +465,27 @@ pub struct ObjectObservationRuntime {
     transport_observed: bool,
 }
 
+/// AzerothCore Unit::SendPeriodicAuraLog. Only the single, flat periodic
+/// damage shape has an amount that can be compared across player ticks.
+fn periodic_damage(body: &[u8]) -> Option<(EntityId, EntityId, u32, u32)> {
+    use wow_domain::binary::u32_le_at;
+    let mut cursor = 0;
+    let target = EntityId(read_packed_guid(body, &mut cursor)?);
+    let caster = EntityId(read_packed_guid(body, &mut cursor)?);
+    let fields = body.get(cursor..)?;
+    if fields.len() != 33
+        || u32_le_at(fields, 4)? != 1
+        || u32_le_at(fields, 8)? != 3
+        || fields[32] > 1
+    {
+        return None;
+    }
+    let gross = u32_le_at(fields, 12)?
+        .checked_add(u32_le_at(fields, 24)?)?
+        .checked_add(u32_le_at(fields, 28)?)?;
+    Some((target, caster, u32_le_at(fields, 0)?, gross))
+}
+
 impl ObjectObservationRuntime {
     pub fn new() -> Result<Self> {
         let (processor, context) = new_processor_context()?;
@@ -625,6 +646,41 @@ impl ObjectObservationRuntime {
         // A newer raw pose or reused live object still invalidates that model.
     }
 
+    fn observe_ground_tick(
+        &mut self,
+        owner: EntityId,
+        body: &[u8],
+        now: u64,
+    ) -> Option<ProtocolObservation> {
+        let (target, caster, spell, amount) = periodic_damage(body)?;
+        if target != owner || amount == 0 {
+            return None;
+        }
+        // The wire packet has no dynamic-object GUID. Never assign an
+        // ambiguous event to a particular field, even if one is nearer.
+        let mut matches = self.known.values_mut().filter(|entity| {
+            entity.ground_effect.as_ref().is_some_and(|e| {
+                e.caster == caster && e.spell_id == spell && e.position.map == self.map_id
+            })
+        });
+        let entity = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let effect = entity.ground_effect.as_mut()?;
+        effect.server_cast_time_ms?;
+        if !effect.is_valid()
+            || now < effect.observed_at_ms
+            || effect.expires_at_ms.is_some_and(|end| end <= now)
+        {
+            return None;
+        }
+        effect.observe_tick(now, amount);
+        Some(ProtocolObservation::EntityUpsert {
+            entity: entity.clone(),
+        })
+    }
+
     pub async fn observe(&mut self, opcode: u16, body: &[u8]) -> Result<Vec<ProtocolObservation>> {
         let measure = self.performance.is_some();
         let mut refreshed = 0u64;
@@ -643,6 +699,12 @@ impl ObjectObservationRuntime {
         if self.world_initialized
             && let Some(owner) = self.player_guid
         {
+            if opcode == tentacli::plugins::wow::wotlk::opcodes::Opcode::SMSG_PERIODICAURALOG
+                && let Some(update) =
+                    self.observe_ground_tick(owner, body, Millis::wall_clock_now().0)
+            {
+                observations.push(update);
+            }
             if opcode == SMSG_TOTEM_CREATED
                 && let Some(totem) = parse_totem_created(body, Millis::wall_clock_now())
             {
@@ -1800,6 +1862,63 @@ impl<'a> TalentPacketReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_damage_needs_a_unique_current_player_source() {
+        let mut runtime = ObjectObservationRuntime::new().unwrap();
+        let me = EntityId(42);
+        let area = EntityId(10);
+        runtime.apply_world_position(WorldPosition::default(), Some(me));
+        let mut body = vec![1, 42, 1, 12];
+        for v in [5740u32, 1, 3, 15, 0, 1, 4, 1] {
+            body.extend(v.to_le_bytes())
+        }
+        body.push(0);
+        let effect = wow_state::ground_effects::GroundEffectObservation {
+            caster: EntityId(12),
+            spell_id: 5740,
+            position: WorldPosition::default(),
+            radius_yards: 2.,
+            server_cast_time_ms: Some(5),
+            observed_at_ms: 10,
+            expires_at_ms: Some(5000),
+            damage: None,
+            ticks: None,
+        };
+        let mut entity = wow_state::entities::EntityState {
+            id: area,
+            ground_effect: Some(Box::new(effect)),
+            ..Default::default()
+        };
+        runtime.known.insert(area, entity.clone());
+        assert!(
+            runtime
+                .observe_ground_tick(me, &body[..body.len() - 1], 500)
+                .is_none()
+        );
+        assert!(
+            runtime
+                .observe_ground_tick(EntityId(7), &body, 500)
+                .is_none()
+        );
+        entity.id = EntityId(11);
+        runtime.known.insert(entity.id, entity);
+        assert!(runtime.observe_ground_tick(me, &body, 500).is_none());
+        runtime.known.remove(&EntityId(11));
+        for now in [1000, 2000, 3000] {
+            let Some(ProtocolObservation::EntityUpsert { entity }) =
+                runtime.observe_ground_tick(me, &body, now)
+            else {
+                panic!("expected source update")
+            };
+            let damage = entity.ground_effect.unwrap().damage;
+            assert_eq!(damage.is_some(), now == 3000);
+            if let Some(d) = damage {
+                assert_eq!((d.max_per_tick, d.min_interval_ms), (20, 1000));
+            }
+        }
+        assert!(runtime.observe_ground_tick(me, &body, 5000).is_none());
+    }
 
     #[tokio::test]
     async fn stock_totem_packets_project_only_for_an_initialized_player() {

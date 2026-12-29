@@ -412,7 +412,6 @@ struct MovementRetry {
     // Preserve the operation deadline through every recovery plan.
     recovery_started: bool,
     vision_blocked_since: Option<Instant>,
-    ground_effect_retry_at: Option<Instant>,
 }
 
 impl MovementRetry {
@@ -429,7 +428,6 @@ impl MovementRetry {
             replanned_without_step: false,
             recovery_started: false,
             vision_blocked_since: None,
-            ground_effect_retry_at: None,
         }
     }
 
@@ -478,14 +476,6 @@ impl MovementRetry {
         }
         self.checked_prefix_endpoints.push(position);
         true
-    }
-
-    fn hazard_waiting(&mut self, now: Instant) -> bool {
-        if self.ground_effect_retry_at.is_some_and(|until| now < until) {
-            return true;
-        }
-        self.ground_effect_retry_at = None;
-        false
     }
 
     fn exhausted(&self) -> bool {
@@ -658,6 +648,7 @@ struct PendingMovement {
     destination: WorldPosition,
     requested_goal: RequestedMovementGoal,
     installed_route_evidence: Option<InstalledRouteEvidence>,
+    hazard_crossing_revision: Option<u64>,
     rolling_horizon: Option<RollingHorizonState>,
     directed_corridor: Option<Box<MovementDirectedCorridor>>,
     horizon_route: bool,
@@ -12641,6 +12632,7 @@ impl LaneEngine {
                 acceptable_range,
             },
             installed_route_evidence: None,
+            hazard_crossing_revision: None,
             rolling_horizon: None,
             directed_corridor: None,
             horizon_route: false,
@@ -13592,6 +13584,22 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
+        // Release the preparation stack frame before polling the route worker
+        // and dispatch code. Both are large in unoptimized builds.
+        let mut dispatch = None;
+        let running = Box::pin(self.prepare_movement_tick(&mut dispatch)).await;
+        match dispatch {
+            Some((movement, context)) => {
+                Box::pin(self.advance_movement_step(movement, context)).await
+            }
+            None => running,
+        }
+    }
+
+    async fn prepare_movement_tick(
+        &mut self,
+        dispatch: &mut Option<(PendingMovement, MovementStepContext)>,
+    ) -> bool {
         self.prune_travel_preparation();
         if self.world_transfer_held {
             self.retire_static_join_for_transfer();
@@ -14455,10 +14463,6 @@ impl LaneEngine {
             return true;
         }
 
-        if movement.retry.hazard_waiting(Instant::now()) {
-            self.pending_movement = Some(movement);
-            return true;
-        }
         let travel_route_ready = !route_planning_for_movement
             && !movement.retry.route_retry_pending()
             && (locomotion != wow_navigation::LocomotionMode::Ground
@@ -14746,9 +14750,7 @@ impl LaneEngine {
             self.last_wait_reason = None;
             return true;
         }
-        // Keep route planning and dispatch off the stack when an escape
-        // arrival immediately runs the mission safety checks.
-        Box::pin(self.advance_movement_step(
+        *dispatch = Some((
             movement,
             MovementStepContext {
                 player,
@@ -14759,8 +14761,8 @@ impl LaneEngine {
                 distance,
                 use_3d_arrival,
             },
-        ))
-        .await
+        ));
+        true
     }
 
     /// Prepare exactly one checked continuation from the current proof's
@@ -16706,6 +16708,8 @@ impl LaneEngine {
                                         .revoke_crossing();
                                 }
                                 let install_start = Instant::now();
+                                let emergency =
+                                    ground_risk.crossing_cost(player, plan.points()).is_some();
                                 if horizon_meta.is_some() {
                                     controller.install_checked_horizon_route_with_proof(
                                         plan,
@@ -16719,6 +16723,8 @@ impl LaneEngine {
                                     directed,
                                     controller.installed_route_revision(),
                                 );
+                                movement.hazard_crossing_revision =
+                                    controller.installed_route_revision().filter(|_| emergency);
                                 if let (Some(context), Some(revision)) =
                                     (crossing_context, controller.installed_route_revision())
                                 {
@@ -17611,8 +17617,10 @@ impl LaneEngine {
                     std::cell::RefCell::new(None::<wow_navigation::SeparationEpisodeBlocker>);
                 let mut invalid_route = None;
                 let cycle = std::cell::Cell::new(false);
-                let mut ground_effect_blocked = false;
+                let mut any_ground_effect_blocked = false;
+                let mut emergency_exit = None;
                 for (index, destination) in route_destinations.into_iter().enumerate() {
+                    let mut ground_effect_blocked = false;
                     interruption()?;
                     let detour = index < detour_count;
                     let destination = if combat_danger.is_some() || explore || detour {
@@ -18340,7 +18348,10 @@ impl LaneEngine {
                             match rejection.error {
                                 RoutePlanError::Navigation(
                                     wow_navigation::NavigationError::ObservedGroundEffect,
-                                ) => ground_effect_blocked = true,
+                                ) => {
+                                    ground_effect_blocked = true;
+                                    any_ground_effect_blocked = true;
+                                }
                                 RoutePlanError::Cycle => cycle.set(true),
                                 RoutePlanError::NoCheckedHorizon
                                 | RoutePlanError::SeparationBlocked(_) => {
@@ -19395,6 +19406,37 @@ impl LaneEngine {
                         } else {
                             None
                         };
+                        if planning_ground_risk
+                            .crossing_cost(route_start, plan.points())
+                            .is_some()
+                        {
+                            any_ground_effect_blocked = true;
+                            if let Some(steps) = worker_controller.checked_escape_steps(
+                                Some(&plan),
+                                route_start,
+                                destination,
+                                preview_step,
+                                acceptable_range,
+                                use_3d_arrival,
+                                &cancelled,
+                            ) && planning_ground_risk.allows_route(route_start, &steps)
+                                && let Some(cost) =
+                                    planning_ground_risk.crossing_cost(route_start, &steps)
+                                && emergency_exit.as_ref().is_none_or(|(best, _)| cost < *best)
+                            {
+                                emergency_exit = Some((
+                                    cost,
+                                    (
+                                        destination,
+                                        plan,
+                                        local_bypass || (via.is_some() && candidate_via.is_some()),
+                                        None,
+                                        horizon,
+                                    ),
+                                ));
+                            }
+                            continue;
+                        }
                         if let Some(logger) = &diagnostics {
                             logger.record(DiagnosticStream::Navigation,lane,"movement_shared_candidate_selected",serde_json::json!({
                                 "movement_id":movement_id,"family":format!("{selected_family:?}"),"raw":plan.rejection_identity(),
@@ -19422,6 +19464,10 @@ impl LaneEngine {
                         ));
                     }
                     no_checked_horizon |= horizon_rejected.get();
+                }
+                if let Some((_, exit)) = emergency_exit {
+                    interruption()?;
+                    return Ok(exit);
                 }
                 let terminal_interruption = interruption();
                 if (no_checked_horizon || separation_candidate.get().is_some())
@@ -19462,11 +19508,11 @@ impl LaneEngine {
                             "source":separation_observed.then_some("Separation"),"specialized":separation_observed,"shared_evidence":shared,
                             "witness_present":separation_candidate.get().is_some(),"origin_pose_evidence":separation_origin_pose.is_some(),"origin_pose_diagnostic":separation_origin_diagnostic,"no_checked_horizon":no_checked_horizon,
                             "interruption":terminal_interruption.as_ref().err().map(|err|format!("{err:?}")),
-                            "ground_effect_blocked":ground_effect_blocked,"combat_danger":combat_danger.is_some(),
+                            "ground_effect_blocked":any_ground_effect_blocked,"combat_danger":combat_danger.is_some(),
                             "invalid_route":invalid_route,"cycle":cycle.get(),"elapsed_ms":planning_started_at.elapsed().as_millis()}));
                 }
                 terminal_interruption?;
-                if ground_effect_blocked {
+                if any_ground_effect_blocked {
                     return Err(wow_navigation::NavigationError::ObservedGroundEffect.into());
                 }
                 if combat_danger.is_some() {
@@ -19895,7 +19941,31 @@ impl LaneEngine {
                         .await;
                     }
                 }
-                if !ground_risk.allows_step(player, step.next) {
+                if !ground_risk.allows_departure(
+                    self.movement_controller.as_ref(),
+                    player,
+                    step.next,
+                    movement.route_target(),
+                    || {
+                        self.movement_controller.as_ref().and_then(|controller| {
+                            if movement.hazard_crossing_revision.is_none()
+                                || movement.hazard_crossing_revision
+                                    != controller.installed_route_revision()
+                            {
+                                return None;
+                            }
+                            controller.checked_escape_steps(
+                                None,
+                                player,
+                                movement.route_target(),
+                                maximum_step,
+                                movement.route_target_range(),
+                                use_3d_arrival,
+                                &|| false,
+                            )
+                        })
+                    },
+                ) {
                     return self
                         .defer_ground_effect_route(movement, "ground_effect_step_rejected")
                         .await;
@@ -30919,6 +30989,7 @@ impl PendingMovement {
     fn reset_route_progress(&mut self) {
         self.runtime.route = None;
         self.installed_route_evidence = None;
+        self.hazard_crossing_revision = None;
         self.rolling_horizon = None;
         self.directed_corridor = None;
         self.horizon_route = false;

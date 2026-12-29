@@ -190,6 +190,7 @@ impl GroundRoomEvidence {
 }
 #[derive(Default)]
 struct GroundPreviewOptions<'a> {
+    exit_steps: Option<&'a mut Vec<Vec3>>,
     budget: Option<Duration>,
     measure_room: bool,
     join_trace: Option<&'a mut GroundJoinTrace>,
@@ -3215,6 +3216,19 @@ impl MovementController {
         )
     }
 
+    /// Advisory suffix for damage reassessment. Provides no movement permission.
+    pub fn remaining_hazard_path(
+        &self,
+        current: WorldPosition,
+        destination: Vec3,
+    ) -> Option<Vec<Vec3>> {
+        let guard = lock_recover(&self.route);
+        let route = guard.as_ref().filter(|r| {
+            r.matches(current, destination) && r.destination == destination && !r.replan_at_end
+        })?;
+        Some(route.points.get(route.index..)?.to_vec())
+    }
+
     /// Non-mutating estimate for a matching installed route and exact target.
     /// The connector from the current operational pose is NOT validated by
     /// reading the cursor; neither distance nor ETA implies arrival.
@@ -3599,6 +3613,68 @@ impl MovementController {
         probe
     }
 
+    /// Follow consecutive checked prefixes on a private cursor. A partial
+    /// horizon never proves arrival or advances the live movement receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn checked_escape_steps(
+        &self,
+        plan: Option<&PlannedRoute>,
+        mut pose: WorldPosition,
+        destination: Vec3,
+        maximum_step: f32,
+        acceptable_range: f32,
+        use_3d_arrival: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<Vec3>> {
+        if !self.has_navigation_data() {
+            return None;
+        }
+        let probe = self.isolated_probe(maximum_step);
+        let deadline = if let Some(plan) = plan {
+            if plan.destination != destination {
+                return None;
+            }
+            probe.install_route(plan.clone(), pose.point);
+            None
+        } else {
+            let route = lock_recover(&self.route)
+                .as_ref()
+                .filter(|r| {
+                    r.matches(pose, destination) && r.destination == destination && !r.replan_at_end
+                })?
+                .clone();
+            *lock_recover(&probe.route) = Some(route);
+            Some(Instant::now() + GROUND_ROLLING_PREVIEW_BUDGET)
+        };
+        let mut steps = Vec::new();
+        let mut arc = 0.;
+        while arc < crate::detour::VISION_RANGE_YARDS {
+            let m = probe
+                .preview_installed_prefix(
+                    pose,
+                    destination,
+                    acceptable_range,
+                    use_3d_arrival,
+                    GroundPreviewOptions {
+                        budget: deadline.map(|t| t.saturating_duration_since(Instant::now())),
+                        exit_steps: Some(&mut steps),
+                        ..Default::default()
+                    },
+                    cancelled,
+                )
+                .ok()?;
+            arc += m.checked_arc_yards;
+            match m.completion {
+                GroundPreviewCompletion::Arrival => {
+                    return (arc <= crate::detour::VISION_RANGE_YARDS).then_some(steps);
+                }
+                GroundPreviewCompletion::Horizon => pose.point = *steps.last()?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Preview a bounded checked route arc, not a chord or clearance radius.
     /// The worker's original cancellation/deadline remains authoritative.
     pub fn preview_ground_route_prefix(
@@ -3833,6 +3909,7 @@ impl MovementController {
             GroundPreviewOptions {
                 budget: Some(GROUND_ROLLING_PREVIEW_BUDGET),
                 measure_room: false,
+                exit_steps: None,
                 join_trace: join.as_ref().map(|_| &mut trace),
             },
             &|| false,
@@ -7207,6 +7284,12 @@ impl MovementController {
                     },
                     self.positively_checked_ground_step(pose, step.next),
                 );
+            }
+            if let Some(steps) = options.exit_steps.as_mut() {
+                if !self.positively_checked_ground_step(pose, step.next) {
+                    return Err(NavigationError::LocalGeometryBlocked.into());
+                }
+                steps.push(step.next);
             }
             pose.point = step.next;
             if let Some(room) = room.as_mut()

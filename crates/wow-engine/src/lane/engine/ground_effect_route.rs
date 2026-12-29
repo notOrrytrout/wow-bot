@@ -6,8 +6,6 @@ use wow_policy::risk::ground_effects::{
     GroundEffectRisk, GroundEffects, observed_hostile_ground_effects_from_state,
 };
 
-const EFFECT_ROUTE_RETRY: Duration = Duration::from_secs(2);
-
 /// One borrowed-observation risk context per movement tick, cloned only for
 /// an admitted planning job; completed plans and steps get fresh contexts.
 #[derive(Clone, Default)]
@@ -50,12 +48,76 @@ impl GroundRouteRisk {
 
     pub(super) fn allows_route(&self, from: WorldPosition, points: &[Vec3]) -> bool {
         self.allowed(from, |effects| {
+            if self.environmental_escape
+                && effects.position_risk(from) == GroundEffectRisk::Intersects
+            {
+                return effects.environmental_exit(from, points);
+            }
             effects.allows_ground_route(from, points, self.escaping)
+                || (self.escaping
+                    && effects.position_risk(from) == GroundEffectRisk::ClearOfObserved
+                    && effects.safest_checked_exit(from, [points]).is_some())
         })
+    }
+
+    /// Only a newly entered field competes for the emergency fallback.
+    /// A verified direct retreat from occupied fields always wins.
+    pub(super) fn crossing_cost(
+        &self,
+        from: WorldPosition,
+        points: &[Vec3],
+    ) -> Option<wow_policy::risk::ground_effects::Exposure> {
+        let effects = self.effects.as_ref()?;
+        if !self.escaping || effects.allows_ground_route(from, points, true) {
+            return None;
+        }
+        effects.survivable(from, points)
+    }
+
+    /// A single survivable step never grants entry. Reprice the full
+    /// cursor suffix including the proposed step on each movement tick.
+    pub(super) fn allows_departure(
+        &self,
+        controller: Option<&wow_navigation::MovementController>,
+        from: WorldPosition,
+        next: Vec3,
+        goal: Vec3,
+        checked_exit: impl FnOnce() -> Option<Vec<Vec3>>,
+    ) -> bool {
+        let ordinary = self.allows_step(from, next);
+        if !self.escaping {
+            return ordinary;
+        }
+        let Some(effects) = self.effects.as_ref() else {
+            return ordinary;
+        };
+        let Some(mut suffix) = controller.and_then(|c| c.remaining_hazard_path(from, goal)) else {
+            return ordinary && effects.allows_ground_step(from, next, true);
+        };
+        if suffix.first() != Some(&next) {
+            suffix.insert(0, next);
+        }
+        if effects.allows_ground_route(from, &suffix, true) {
+            return ordinary
+                && self.allows_route(from, &suffix)
+                && (effects.exposure(from, &suffix).is_none()
+                    || effects.survivable(from, &suffix).is_some());
+        }
+        effects
+            .safest_checked_exit(from, [suffix.as_slice()])
+            .is_some()
+            && checked_exit().is_some_and(|steps| {
+                effects
+                    .safest_checked_exit(from, [steps.as_slice()])
+                    .is_some()
+            })
     }
 
     pub(super) fn allows_step(&self, from: WorldPosition, next: Vec3) -> bool {
         self.allowed(from, |effects| {
+            if self.environmental_escape {
+                return effects.environmental_step(from, next);
+            }
             effects.allows_ground_step(from, next, self.escaping)
         })
     }
@@ -95,9 +157,7 @@ impl LaneEngine {
         ))
     }
 
-    /// Another area's activation is temporary. Preserve the owned goal and
-    /// normal total movement deadline, and use a short backoff instead of
-    /// treating the target as unreachable or churning the same path.
+    /// Another area's activation is temporary. Preserve the goal and its deadline.
     pub(super) async fn defer_ground_effect_route(
         &mut self,
         mut movement: PendingMovement,
@@ -127,10 +187,9 @@ impl LaneEngine {
             self.waiting("hostile ground effect blocks this exit; reassessing safe escape".into());
         } else {
             movement.reset_route_progress();
-            movement.retry.ground_effect_retry_at = Some(Instant::now() + EFFECT_ROUTE_RETRY);
             self.pending_movement = Some(movement);
             self.waiting(
-                "temporary hostile ground effect blocks the route; waiting before replanning"
+                "temporary hostile ground effect blocks the route; reassessing on the next tick"
                     .into(),
             );
         }
@@ -188,6 +247,8 @@ mod tests {
                     spell_id: 5740,
                     position: pos(5.),
                     radius_yards: 2.,
+                    damage: None,
+                    ticks: None,
                     server_cast_time_ms: Some(1),
                     observed_at_ms,
                     expires_at_ms: None,
@@ -211,6 +272,53 @@ mod tests {
             MovementPurpose::SearchArea,
         );
         (engine, proxy)
+    }
+
+    #[test]
+    fn escape_crossing_needs_a_complete_current_exit() {
+        let (mut engine, _) = hazard_engine(Millis::wall_clock_now().0);
+        let state = &mut engine.state.authoritative;
+        state.position.run_speed_yards_per_second = Some(5.);
+        state
+            .entities
+            .0
+            .get_mut(&EntityId(3))
+            .unwrap()
+            .ground_effect
+            .as_mut()
+            .unwrap()
+            .damage = Some(wow_state::ground_effects::PeriodicDamage {
+            max_per_tick: 10,
+            min_interval_ms: 1000,
+        });
+        let risk = GroundRouteRisk {
+            escaping: true,
+            effects: engine.ground_effects_for_movement(LocomotionMode::Ground),
+            ..Default::default()
+        };
+        let start = pos(0.);
+        let route = [pos(10.).point];
+        assert!(risk.allows_route(start, &route));
+        assert!(risk.crossing_cost(start, &route).is_some());
+        assert!(!risk.allows_route(start, &[pos(5.).point]));
+        assert!(
+            !risk.allows_departure(None, pos(2.9), pos(3.1).point, route[0], || Some(
+                route.to_vec()
+            ))
+        );
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((25, 100));
+        let updated = GroundRouteRisk {
+            effects: engine.ground_effects_for_movement(LocomotionMode::Ground),
+            ..risk
+        };
+        assert!(!updated.allows_route(start, &route));
     }
 
     #[tokio::test]
@@ -239,7 +347,6 @@ mod tests {
         assert_eq!(retained.destination, original_goal);
         assert_eq!(retained.retry.operation_budget, original_budget);
         assert!(retained.runtime.route.is_none());
-        assert!(retained.retry.ground_effect_retry_at.unwrap() > Instant::now());
         assert_eq!(
             retained.retry.route_failures, 0,
             "transient hazard is not an unreachable target"

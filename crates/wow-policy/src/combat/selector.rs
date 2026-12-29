@@ -894,6 +894,45 @@ fn rogue_cheap_shot_ready(snapshot: &Snapshot, target: EntityId, now_ms: u64) ->
         .is_ok()
 }
 
+/// Only mobile self-protection. Actual mitigation comes from later server state.
+pub fn moving_protection(snapshot: &Snapshot, now_ms: u64) -> Option<u32> {
+    let state = &snapshot.state;
+    let me = EntityId(state.session.character_guid?);
+    let (hp, max) = state.entities.0.get(&me)?.health?;
+    if hp == 0 || hp > max || !state.auras.full_snapshot_revision.contains_key(&me) {
+        return None;
+    }
+    // Instant heals, absorbs, periodic heals and mobile immunity families.
+    [
+        20473,
+        17,
+        ICE_BARRIER_FAMILY,
+        MANA_SHIELD_FAMILY,
+        139,
+        774,
+        22419,
+        642,
+    ]
+    .into_iter()
+    .find_map(|family| {
+        let spell = highest_known_rank(snapshot, family)?;
+        let meta = crate::combat::spells::metadata(spell)?;
+        if meta.cast_time_ms != Some(0)
+            || meta.attack_spell
+            || (matches!(family, 20473 | 22419) && hp == max)
+            || (family == 17 && state.auras.has_any(me, &[wow_state::auras::WEAKENED_SOUL]))
+            || (family == 642 && state.auras.has_any(me, &[25771]))
+            || state
+                .auras
+                .has_any(me, crate::combat::spells::family_spells(family)?)
+        {
+            return None;
+        }
+        crate::combat::readiness::check_spell_readiness(snapshot, spell, Some(me), now_ms).ok()?;
+        Some(spell)
+    })
+}
+
 pub(super) fn highest_known_rank(snapshot: &Snapshot, family: u32) -> Option<u32> {
     crate::combat::spells::family_spells(family)?
         .iter()
@@ -1911,6 +1950,22 @@ mod tests {
                 }),
             },
         );
+    }
+
+    #[test]
+    fn moving_shield_uses_live_spell_readiness() {
+        let (mut state, me, _) = player_under_pressure(8, 2, 0, ICE_BARRIER_FAMILY);
+        state.position.moving = true;
+        let select = |s: &AuthoritativeState| moving_protection(&Snapshot::from_state(s), 1000);
+        assert_eq!(select(&state), Some(ICE_BARRIER_FAMILY));
+        state
+            .capabilities
+            .spell_cooldowns
+            .insert(ICE_BARRIER_FAMILY, 2000);
+        assert_eq!(select(&state), None);
+        state.capabilities.spell_cooldowns.clear();
+        observe_defense_aura(&mut state, me, ICE_BARRIER_FAMILY);
+        assert_eq!(select(&state), None);
     }
 
     #[test]

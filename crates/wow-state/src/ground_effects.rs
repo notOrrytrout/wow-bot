@@ -7,12 +7,24 @@ use wow_domain::{EntityId, WorldPosition};
 /// left unknown, never silently enlarged or clamped into a hazard.
 pub const MAX_GROUND_EFFECT_RADIUS_YARDS: f32 = 100.0;
 
+/// Conservative observed envelope for this dynamic object and cast. A single mitigated
+/// health change cannot establish a maximum or a minimum tick interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodicDamage {
+    pub max_per_tick: u32,
+    pub min_interval_ms: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroundEffectObservation {
     pub caster: EntityId,
     pub spell_id: u32,
     pub position: WorldPosition,
     pub radius_yards: f32,
+    #[serde(default)]
+    pub damage: Option<PeriodicDamage>,
+    #[serde(default)]
+    pub ticks: Option<DamageTicks>,
     /// Server's wrapping game-clock cast time, not a Unix timestamp.
     pub server_cast_time_ms: Option<u32>,
     /// Wall time at which this exact projection was first observed. Re-reading
@@ -23,7 +35,41 @@ pub struct GroundEffectObservation {
     pub expires_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamageTicks {
+    pub last_ms: u64,
+    pub peak: u32,
+    pub shortest_ms: Option<u32>,
+}
+
 impl GroundEffectObservation {
+    /// Receive times estimate cadence. Require two measured intervals.
+    /// A burst in the same millisecond cannot establish a usable interval.
+    pub fn observe_tick(&mut self, now: u64, gross: u32) {
+        let previous = self.ticks;
+        let peak = gross
+            .max(previous.map_or(0, |t| t.peak))
+            .max(self.damage.map_or(0, |d| d.max_per_tick));
+        let interval = previous.and_then(|t| u32::try_from(now.checked_sub(t.last_ms)?).ok());
+        let shortest =
+            interval.map(|ms| ms.min(previous.and_then(|t| t.shortest_ms).unwrap_or(ms)));
+        self.ticks = Some(DamageTicks {
+            last_ms: now,
+            peak,
+            shortest_ms: shortest,
+        });
+        if let Some(ms) = shortest
+            && previous.is_some_and(|t| t.shortest_ms.is_some() || self.damage.is_some())
+        {
+            self.damage = (ms > 0).then_some(PeriodicDamage {
+                max_per_tick: peak,
+                min_interval_ms: ms.min(self.damage.map_or(ms, |d| d.min_interval_ms)),
+            });
+        } else if let Some(d) = self.damage.as_mut() {
+            d.max_per_tick = peak;
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         self.caster.0 != 0
             && self.spell_id != 0
@@ -49,6 +95,10 @@ impl GroundEffectObservation {
             && self.expires_at_ms == previous.expires_at_ms
         {
             self.observed_at_ms = previous.observed_at_ms;
+            if self.damage.is_none() && self.server_cast_time_ms.is_some() {
+                self.damage = previous.damage;
+                self.ticks = previous.ticks;
+            }
         }
     }
 }
@@ -68,6 +118,8 @@ mod tests {
                 orientation: 0.,
             },
             radius_yards: 8.,
+            damage: None,
+            ticks: None,
             server_cast_time_ms: Some(0xffff_ffff),
             observed_at_ms: 500,
             expires_at_ms: None,

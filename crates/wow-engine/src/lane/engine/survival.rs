@@ -1109,14 +1109,24 @@ fn environmental_escape_candidates(
         .map(|area| (area.radius_yards - area.center.point.distance(start.point)).max(0.))
         .fold(0.0_f32, f32::max);
     let offset = (nearest_exit + 2. - 8.).max(0.);
-    [8., 16., 32.]
+    let mut exits: Vec<_> = [8., 16., 32.]
         .into_iter()
         .flat_map(|radius| ring(start.point, radius + offset))
         .filter(|&point| {
-            effects.route_exits_danger(start, &[point])
+            effects.environmental_exit(start, &[point])
                 && escape_route_is_safe(start.point, &[point], combat_danger)
         })
-        .collect()
+        .collect();
+    // Advisory order only. Actual plans and departures use fresh observations.
+    exits.sort_by_key(|&point| {
+        (
+            !effects.route_exits_danger(start, &[point]),
+            effects
+                .exposure(start, &[point])
+                .map_or((u64::MAX, u64::MAX), |e| (e.damage, e.inside_ms)),
+        )
+    });
+    exits
 }
 
 // Bounded advisory avoidance evidence. Durable import retains its original expiry.
@@ -2134,12 +2144,39 @@ impl LaneEngine {
         self.cancel_owned_gift_trade().await;
     }
 
-    /// Confirmed harmful ground-effect exposure has its own priority, even if
-    /// no creature is targeting the player. It leases the existing recovery
-    /// movement/route planner; no direct movement or new combat action is sent.
-    /// Unclassified nearby effects alone do not cancel ordinary recovery. An
-    /// established escape remains held only while its exact source is still
-    /// relevant or uncertain; unrelated unknown evidence cannot inherit it.
+    async fn protect_moving_escape(&mut self, snapshot: &Snapshot) {
+        if self
+            .combat_evidence
+            .awaiting_recovery_cast_response(Instant::now())
+            || !self.player_is_on_foot()
+        {
+            return;
+        }
+        let Some(spell) =
+            wow_policy::combat::selector::moving_protection(snapshot, Millis::wall_clock_now().0)
+        else {
+            return;
+        };
+        let proposed = ProposedAction {
+            id: ActionId(self.next_action),
+            task: TaskId(self.next_task),
+            origin: PlanOrigin::SystemPolicy,
+            stamp: self.state.stamp(),
+            command: GameplayCommand::Cast {
+                spell,
+                target: snapshot.state.session.character_guid.map(EntityId),
+            },
+        };
+        if let ValidationOutcome::Sendable(action) =
+            finalize(snapshot, self.validation_context(), proposed)
+        {
+            self.next_action = self.next_action.wrapping_add(1).max(1);
+            self.next_task = self.next_task.wrapping_add(1).max(1);
+            self.send_validated_action_with_stop_policy(action, false)
+                .await;
+        }
+    }
+
     pub(super) async fn tick_environmental_safety(&mut self, snapshot: &Snapshot) -> Option<bool> {
         let now = Instant::now();
         let effects = observed_hostile_ground_effects(snapshot, Millis::wall_clock_now().0);
@@ -2219,14 +2256,26 @@ impl LaneEngine {
                 .movement_controller
                 .as_ref()
                 .is_some_and(|controller| controller.has_navigation_data());
+        // Entering a verified crossing must not cancel its own movement.
+        // The next departure still checks the current route and damage.
+        let crossing = self.pending_movement.as_ref().is_some_and(|m| {
+            m.purpose == MovementPurpose::Escape
+                && m.hazard_crossing_revision.is_some()
+                && m.hazard_crossing_revision
+                    == self
+                        .movement_controller
+                        .as_ref()
+                        .and_then(|c| c.installed_route_revision())
+        });
         if can_escape
-            && owned_escape
+            && (owned_escape || crossing)
             && self.pending_movement.as_ref().is_some_and(|movement| {
                 position.is_some_and(|from| from.map == movement.destination.map)
                     && effects.position_risk(movement.destination)
                         == GroundEffectRisk::ClearOfObserved
             })
         {
+            self.protect_moving_escape(snapshot).await;
             // The existing grounded route/step checks validate the remaining
             // path against live hazard evidence. Do not restart it each tick.
             return Some(true);
@@ -2254,13 +2303,6 @@ impl LaneEngine {
         let Some(position) = position else {
             return Some(true);
         };
-        if self
-            .safety
-            .escape_retry
-            .is_some_and(|deadline| now < deadline)
-        {
-            return Some(true);
-        }
         let candidates = environmental_escape_candidates(
             position,
             &effects,
@@ -2275,13 +2317,11 @@ impl LaneEngine {
         })
         .collect::<Vec<_>>();
         if candidates.is_empty() {
-            self.safety.escape_retry = Some(now + Duration::from_secs(2));
             self.waiting("no verified environmental escape destination available".into());
             return Some(true);
         }
         self.safety.encounter.escape_routes.clone_from(&candidates);
         if self.safety_route(MovementPurpose::Escape, candidates, 0.75) {
-            self.safety.escape_retry = Some(now + Duration::from_secs(2));
             self.safety.environmental_escape.movement =
                 self.pending_movement.as_ref().map(|m| m.runtime.id);
         }
@@ -2531,6 +2571,8 @@ mod tests {
                     spell_id: 5740,
                     position: start,
                     radius_yards: 5.,
+                    damage: None,
+                    ticks: None,
                     server_cast_time_ms: None,
                     observed_at_ms: Millis::wall_clock_now().0,
                     expires_at_ms: None,
@@ -2601,7 +2643,10 @@ mod tests {
             engine.tick_environmental_safety(&snapshot).await,
             Some(true)
         );
-        assert!(engine.safety.escape_retry.is_some());
+        assert!(
+            engine.safety.escape_retry.is_none(),
+            "hazard changes need no delay"
+        );
         let escape = engine.pending_movement.as_ref().unwrap();
         let escape_id = escape.runtime.id;
         assert_ne!(escape_id, original);

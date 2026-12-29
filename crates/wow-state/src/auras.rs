@@ -26,8 +26,22 @@ impl AuraInstance {
     }
 }
 
+/// Guaranteed remaining all-damage coverage for one server revision.
+/// Never populate from a cast request, nominal spell amount or aura ID alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConfirmedProtection {
+    pub owner: EntityId,
+    pub revision: wow_domain::StateRevision,
+    pub slot: u8,
+    pub spell: u32,
+    pub remaining_absorb: u32,
+    pub mana_required: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuraState {
+    #[serde(default)]
+    pub confirmed_protection: Option<ConfirmedProtection>,
     /// Exact Weakened Soul removals after a complete snapshot for this entity.
     #[serde(default)]
     pub weakened_soul_removed_revision: BTreeMap<EntityId, wow_domain::StateRevision>,

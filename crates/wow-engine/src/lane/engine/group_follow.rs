@@ -668,6 +668,8 @@ mod tests {
                     spell_id: 5740,
                     position: pos(15.),
                     radius_yards: 4.,
+                    damage: None,
+                    ticks: None,
                     server_cast_time_ms: Some(1),
                     observed_at_ms: Millis::wall_clock_now().0,
                     expires_at_ms: None,
