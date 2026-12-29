@@ -15098,14 +15098,21 @@ impl LaneEngine {
             // A fresh near-seam scan can reject the hinted direction and
             // provide a distinct opening. Do not retry either unchanged
             // candidate in this same seam episode.
-            let vision_opening = (!rolling.attempted_opening && terminal_transition.is_none())
-                .then(|| self.fresh_vision_route_frame(movement, player))
-                .flatten()
+            let survey = terminal_transition
+                .is_none()
+                .then(|| {
+                    self.fresh_vision_route_frame(movement, player)
+                        .map(std::sync::Arc::new)
+                })
+                .flatten();
+            let vision_opening = survey
+                .as_deref()
+                .filter(|_| !rolling.attempted_opening)
                 .and_then(|(frame, facing)| {
                     let mut candidates = frame.covered_route_opening_candidates(
                         Instant::now(),
                         player,
-                        facing,
+                        *facing,
                         rolling.endpoint,
                         rolling.hint.as_ref()?.points(),
                     );
@@ -15114,7 +15121,7 @@ impl LaneEngine {
                         &mut candidates,
                         |(point, _)| *point,
                     );
-                    (!candidates.is_empty()).then_some((candidates, frame, facing))
+                    (!candidates.is_empty()).then_some(candidates)
                 });
             let Some(candidate) = rolling.next_candidate(vision_opening.is_some()) else {
                 movement.rolling_horizon = Some(rolling);
@@ -15226,6 +15233,9 @@ impl LaneEngine {
                     && movement.requested_goal.acceptable_range == movement.acceptable_range
                     && movement.horizon_route
                     && accepted;
+                // Keep an independent snapshot for evidence discovered after
+                // the first opening choice. The worker rechecks freshness.
+                let feedback = directed_scope.then(|| self.local_vision.static_blocks.clone());
                 let projected = (retained_partial || terminal_static_fallback || directed_scope)
                     .then(|| {
                         trail.projected_exact_suffix(
@@ -15519,10 +15529,11 @@ impl LaneEngine {
                         proof.or_else(|| reverse_fallback.map(|(_, next)| next))
                     };
                     let ordinary = || {
-                        let hint = if let Some((candidates, frame, facing)) = vision_opening {
+                        let hint = if let Some(candidates) = vision_opening {
+                            let (frame, facing) = survey.as_deref()?;
                             let optional_cancelled = || {
                                 initial_cancelled()
-                                    || !frame.is_fresh(Instant::now(), player, facing)
+                                    || !frame.is_fresh(Instant::now(), player, *facing)
                             };
                             let points = candidates
                                 .iter()
@@ -15657,7 +15668,7 @@ impl LaneEngine {
                                 })
                                 .is_ok()
                         });
-                        // Examine a concrete loaded-hole continuation before
+                        // Examine a typed future obstruction before
                         // spending the optional budget on undirected recovery.
                         // No change to the published ordinary incumbent, and
                         // no priority over an already-proven legacy route.
@@ -15668,12 +15679,45 @@ impl LaneEngine {
                         }
                         if !directed_stop()
                             && let Some((mut preferred, evidence)) =
-                                ground_candidate::prove_directed_hole_rejoin(
+                                ground_candidate::prove_directed_obstruction_rejoin(
                                     &controller,
                                     candidate_scope,
                                     incumbent,
                                     projected,
                                     &risk,
+                                    |key, strips| {
+                                        let Some(blocks) = feedback.as_ref() else {
+                                            return Vec::new();
+                                        };
+                                        if legacy_ready || directed_stop() {
+                                            return Vec::new();
+                                        }
+                                        let (mut vias, resurveyed) = controller
+                                            .separation_openings(
+                                                key,
+                                                endpoint,
+                                                player,
+                                                survey.as_deref(),
+                                                &directed_stop,
+                                            );
+                                        let surveyed = vias.len();
+                                        for point in
+                                            wow_navigation::MovementController::separation_flanks(
+                                                key,
+                                            )
+                                        {
+                                            if !vias.contains(&point) {
+                                                vias.push(point);
+                                            }
+                                        }
+                                        blocks.filter(endpoint, &mut vias, |p| *p);
+                                        if let Some(logger) = candidate_logger.as_ref() {
+                                            logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_separation_openings",serde_json::json!({
+                                                "movement_id":candidate_scope.movement,"revision":candidate_scope.installed_revision,"obstruction":key,"checked_strips":strips,"surveyed":surveyed,"resurveyed":resurveyed,"proposals":vias.len(),"remaining_us":directed_optional_budget.saturating_sub(started_at.elapsed()).as_micros()
+                                            }));
+                                        }
+                                        vias
+                                    },
                                     &directed_stop,
                                 )
                             && stitched

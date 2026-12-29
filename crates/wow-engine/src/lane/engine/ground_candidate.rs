@@ -425,7 +425,7 @@ fn extend_existing_candidate(
     history: &Trail,
     risk: &GroundRouteRisk,
     stop: &(dyn Fn() -> bool + Sync),
-    capture_hole: bool,
+    capture_obstruction: bool,
 ) -> Option<CheckedGroundHorizon> {
     let mut projected = history.clone();
     let mut here = scope.request.current;
@@ -477,7 +477,7 @@ fn extend_existing_candidate(
             ..scope.request
         };
         let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
-        let next = if capture_hole {
+        let next = if capture_obstruction {
             controller.checked_ground_horizon_observed(
                 &hint,
                 next_request,
@@ -491,11 +491,11 @@ fn extend_existing_candidate(
             })
         };
         let Some(next) = next else {
-            if capture_hole
+            if capture_obstruction
                 && !stop()
                 && let Some(last) = chain.last_mut()
             {
-                last.retain_zero_loaded_hole(next_request, &diagnostic);
+                last.retain_zero_directed_obstruction(next_request, &diagnostic);
             }
             break;
         };
@@ -707,15 +707,15 @@ pub(super) fn verify_existing_arrival_preference(
     })
 }
 
-/// Optional retained ordinary worker comparison: only an independently
-/// completed loaded-support-hole witness can justify a different later
-/// common directed suffix. No raw graph route is executable.
-pub(super) fn prove_directed_hole_rejoin(
+/// An opening is only a proposal. Both witness types require the same
+/// independent later portal crossing and checked onward continuation.
+pub(super) fn prove_directed_obstruction_rejoin(
     controller: &wow_navigation::MovementController,
     scope: CandidateScope,
     incumbent: &CheckedGroundHorizon,
     history: &Trail,
     risk: &GroundRouteRisk,
+    openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
     let mut old =
@@ -729,28 +729,59 @@ pub(super) fn prove_directed_hole_rejoin(
         risk,
     );
     let known = ordinary.observation.continuation;
+    let GroundObservedContinuation::KnownNegative(key) = known else {
+        return None;
+    };
     if !ordinary.is_checked()
         || ordinary.reverses_checked_strip
-        || !matches!(known,GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)
+        || !matches!(
+            key.kind,
+            GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly
+        )
         || !controller.revalidate_candidate_continuation(scope.request, &mut old, known, stop)
     {
         return None;
     }
-    let contacts = controller.directed_loaded_hole_portals(&old, scope.request, stop)?;
+    let contacts: Vec<_> = match key.kind {
+        GroundKnownNegativeKind::LoadedSupportHole => controller
+            .directed_loaded_hole_portals(&old, scope.request, stop)?
+            .into_iter()
+            .map(|(index, pose)| (Some(index), pose.point))
+            .collect(),
+        GroundKnownNegativeKind::SeparationOnly => {
+            openings(key, ordinary.observation.checked_strips)
+                .into_iter()
+                .map(|point| (None, point))
+                .collect()
+        }
+        _ => return None,
+    };
     for (occurrence, contact) in contacts {
+        let reject = |stage: &str| {
+            if occurrence.is_none() {
+                tracing::trace!(?contact, stage, "separation opening rejected");
+                #[cfg(test)]
+                eprintln!(
+                    "separation opening {contact:?} rejected {stage} cutoff={}",
+                    stop()
+                );
+            }
+        };
         if stop() {
             return None;
         }
         let Ok(raw) = controller.plan_ground_route_via(
             scope.request.current,
-            contact.point,
+            contact,
             scope.request.destination,
             stop,
         ) else {
+            reject("route");
             continue;
         };
         if !risk.allows_route(scope.request.current, raw.points()) || history.returns(raw.points())
         {
+            reject("risk_or_history");
             continue;
         }
         let Some(first) =
@@ -758,11 +789,19 @@ pub(super) fn prove_directed_hole_rejoin(
                 risk.allows_step(from, to)
             })
         else {
+            reject("first_strip");
             continue;
         };
-        let Some(mut candidate) =
-            extend_existing_candidate(controller, scope, &first, history, risk, stop, false)
-        else {
+        let Some(mut candidate) = extend_existing_candidate(
+            controller,
+            scope,
+            &first,
+            history,
+            risk,
+            stop,
+            occurrence.is_none(),
+        ) else {
+            reject("extension");
             continue;
         };
         let evidence = CandidateEvidence::observe(
@@ -787,11 +826,29 @@ pub(super) fn prove_directed_hole_rejoin(
                 expected,
             )
         {
+            #[cfg(test)]
+            if occurrence.is_none() {
+                eprintln!(
+                    "separation continuation strips={} expected={expected:?} reverse={} checked={}",
+                    evidence.observation.checked_strips,
+                    evidence.reverses_checked_strip,
+                    evidence.is_checked()
+                );
+            }
+            reject("continuation");
             continue;
         }
         let Some(relation) =
             controller.projected_suffix_rejoin(scope.request, &old, &candidate, stop)
         else {
+            #[cfg(test)]
+            eprintln!(
+                "suffix strips={} graph={} raw_graph={} continuation={expected:?}",
+                evidence.observation.checked_strips,
+                candidate.segment.directed_corridor().is_some(),
+                raw.directed_corridor().is_some()
+            );
+            reject("suffix");
             continue;
         };
         let current = CandidateEvidence::observe(
@@ -812,6 +869,7 @@ pub(super) fn prove_directed_hole_rejoin(
                 expected,
             )
         {
+            reject("current");
             continue;
         }
         let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"old":ordinary.summary(),"candidate":current.summary(),"relation":relation.summary()});

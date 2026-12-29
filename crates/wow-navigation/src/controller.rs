@@ -1670,16 +1670,20 @@ impl DirectedCorridorTrack {
 }
 
 impl CheckedGroundHorizon {
-    pub fn retain_zero_loaded_hole(
+    pub fn retain_zero_directed_obstruction(
         &mut self,
         request: GroundStaticJoinRequest,
         diagnostic: &GroundHorizonDiagnostic,
     ) -> bool {
         let Some(negative) = diagnostic.observed_negative.as_ref().filter(|negative| {
-            negative.key.kind == GroundKnownNegativeKind::LoadedSupportHole
-                && negative.key.from == self.endpoint
+            (match negative.key.kind {
+                GroundKnownNegativeKind::LoadedSupportHole => negative.hole_support.is_some(),
+                GroundKnownNegativeKind::SeparationOnly => {
+                    diagnostic.separation_episode_blocker().is_some() && negative.request == request
+                }
+                _ => false,
+            }) && negative.key.from == self.endpoint
                 && negative.matches(request, self.endpoint)
-                && negative.hole_support.is_some()
                 && negative.assets.current()
         }) else {
             return false;
@@ -8428,7 +8432,7 @@ impl MovementController {
         let old =
             GroundCandidateObservation::from_checked(old_request, Some(incumbent), None, false)
                 .continuation;
-        if !matches!(old,GroundObservedContinuation::KnownNegative(key)if key.kind==GroundKnownNegativeKind::LoadedSupportHole)
+        if !matches!(old,GroundObservedContinuation::KnownNegative(key) if matches!(key.kind,GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly))
             || !same_ground_candidate_request(old_request, request)
         {
             return false;
@@ -8489,6 +8493,81 @@ impl MovementController {
             return None;
         }
         self.later_portal_contacts(corridor, pair, &assets, stop)
+    }
+
+    /// Use covered player observations first. A survey at the checked future
+    /// seam is worker-local and must never update the player's vision cache.
+    pub fn separation_openings(
+        &self,
+        key: GroundKnownNegativeKey,
+        seam: WorldPosition,
+        player: WorldPosition,
+        frame: Option<&(LocalVisionFrame, f32)>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> (Vec<Vec3>, bool) {
+        if stop()
+            || key.kind != GroundKnownNegativeKind::SeparationOnly
+            || key.from.map != seam.map
+            || player.map != seam.map
+        {
+            return (Vec::new(), false);
+        }
+        let covered = |frame: &LocalVisionFrame, origin, facing| {
+            let now = Instant::now();
+            let mut points = frame
+                .verified_opening_candidates()
+                .into_iter()
+                .filter(|via| {
+                    frame
+                        .assess_covered_route(now, origin, facing, seam, &[seam.point, *via])
+                        .is_some_and(|s| s.supported > 0 && !s.has_adverse_support())
+                })
+                .collect::<Vec<_>>();
+            // Prefer openings with lateral separation from the rejected
+            // chord. Keep every covered opening, including a retreat.
+            let lateral = |via: &Vec3| {
+                ((key.to.x - key.from.point.x) * (via.y - key.from.point.y)
+                    - (key.to.y - key.from.point.y) * (via.x - key.from.point.x))
+                    .abs()
+            };
+            points.sort_by(|a, b| lateral(b).total_cmp(&lateral(a)));
+            points
+        };
+        if let Some((frame, facing)) = frame {
+            let points = covered(frame, player, *facing);
+            if !points.is_empty() {
+                return (points, false);
+            }
+        }
+        if stop() {
+            return (Vec::new(), false);
+        }
+        let facing = (key.to.y - seam.point.y).atan2(key.to.x - seam.point.x);
+        let points = self
+            .sample_independent_local_vision(seam, facing)
+            .filter(|(_, assets)| !stop() && assets.as_ref().is_some_and(|a| a.current()))
+            .map(|(frame, _)| covered(&frame, seam, facing))
+            .unwrap_or_default();
+        (points, true)
+    }
+
+    /// Advisory detours around one rejected chord. These points carry no
+    /// floor, clearance or corridor authority until independently checked.
+    pub fn separation_flanks(key: GroundKnownNegativeKey) -> Vec<Vec3> {
+        let p = key.from.point;
+        let (dx, dy) = (key.to.x - p.x, key.to.y - p.y);
+        let length = dx.hypot(dy);
+        if key.kind != GroundKnownNegativeKind::SeparationOnly
+            || !length.is_finite()
+            || length == 0.
+            || !p.z.is_finite()
+            || !key.to.z.is_finite()
+        {
+            return Vec::new();
+        }
+        [LOCAL_CONNECTOR_CELL, -LOCAL_CONNECTOR_CELL]
+            .map(|offset| Vec3::new(p.x - dy / length * offset, p.y + dx / length * offset, p.z))
+            .to_vec()
     }
 
     pub fn directed_loaded_hole_portals(
@@ -10078,6 +10157,53 @@ mod tests {
         let o = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
         assert_eq!(o.checked_strips, 2);
         assert_eq!(o.continuation, GroundObservedContinuation::PositiveTail);
+        // A zero-step successor belongs only to the exact preceding endpoint.
+        let terminal = first.prepared.as_mut().unwrap();
+        let seam = GroundStaticJoinRequest {
+            current: terminal.endpoint,
+            ..request
+        };
+        let key = GroundKnownNegativeKey {
+            kind: GroundKnownNegativeKind::SeparationOnly,
+            from: seam.current,
+            to: Vec3::new(2.5, 2.5, 3.),
+        };
+        let step = MovementStep {
+            next: key.to,
+            ground_heights: None,
+            remaining: 3.,
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: request.destination,
+        };
+        let mut diagnostic = GroundHorizonDiagnostic {
+            separation: Some(GroundSeparationWitness {
+                request: seam,
+                step,
+            }),
+            observed_negative: Some(Box::new(GroundKnownNegative {
+                request: seam,
+                key,
+                hole_support: None,
+                assets: assets.clone(),
+            })),
+            ..Default::default()
+        };
+        assert!(!terminal.retain_zero_directed_obstruction(request, &diagnostic));
+        diagnostic.checked_steps = 1;
+        assert!(!terminal.retain_zero_directed_obstruction(seam, &diagnostic));
+        diagnostic.checked_steps = 0;
+        assert!(terminal.retain_zero_directed_obstruction(seam, &diagnostic));
+        assert!(!terminal.has_loaded_hole());
+        let observed = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        assert_eq!(observed.checked_strips, 2);
+        assert_eq!(
+            observed.continuation,
+            GroundObservedContinuation::KnownNegative(key)
+        );
+        let flanks = MovementController::separation_flanks(key);
+        assert_eq!(flanks.len(), 2);
+        assert!(flanks[0].y > key.from.point.y && flanks[1].y < key.from.point.y);
+        assert!(MovementController::separation_flanks(negative.key).is_empty());
         first.prepared = Some(Box::new(make(first.endpoint, request.destination, true)));
         assert_eq!(
             GroundCandidateObservation::from_checked(request, Some(&first), None, false)

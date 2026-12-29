@@ -2587,12 +2587,13 @@ async fn directed_coldridge_late_seam_exact_retained_diagnostic() {
         timing.optional
     );
     if let Some(old) = old.as_ref() {
-        let check = ground_candidate::prove_directed_hole_rejoin(
+        let check = ground_candidate::prove_directed_obstruction_rejoin(
             &controller,
             scope,
             old,
             &projected,
             &risk,
+            |_, _| Vec::new(),
             &stop,
         );
         eprintln!(
@@ -3073,12 +3074,13 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
             |a, b| risk.allows_step(a, b),
         )
         .unwrap();
-    let result = ground_candidate::prove_directed_hole_rejoin(
+    let result = ground_candidate::prove_directed_obstruction_rejoin(
         &controller,
         scope,
         &incumbent,
         &projected,
         &risk,
+        |_, _| Vec::new(),
         &|| started.elapsed() >= safe,
     );
     eprintln!(
@@ -5007,5 +5009,245 @@ fn directed_repeat_separation_earlier_seam_alternatives() {
     eprintln!(
         "EARLIER SEAM exact existing 799ms budget {budget:?}, attempts{attempts}, useful{positives}, elapsed{:?}",
         start.elapsed()
+    );
+}
+#[tokio::test]
+#[ignore = "requires captured ancestor lane and deployed offline geometry"]
+async fn directed_separation_alternate_actual_predecessor() {
+    let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+    let records = fs::read_to_string(std::env::var_os("WOW_ALTERNATE_CAPTURE").unwrap())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let record = |n: u64| records.iter().find(|r| r["sequence"] == n).unwrap();
+    let world = |n, key| serde_json::from_value::<WorldPosition>(record(n)[key].clone()).unwrap();
+    let source = world(428, "origin");
+    let actual_origin = world(461, "from");
+    let future = world(461, "endpoint");
+    let destination = world(461, "destination");
+    let c = wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+        wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+        root.join("mmaps"),
+        root.join("vmaps"),
+    )
+    .unwrap()
+    .with_maximum_step(0.7);
+    let (mut engine, mut output) = combat_engine();
+    engine.movement_controller = Some(c.clone());
+    engine = engine.with_travel_data_source(&root.join("dbc"));
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(source);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.client_time = 100;
+    state.position.run_speed_yards_per_second = Some(7.);
+    state.transport.attached = Some(false);
+    state.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+    state.entities.0.retain(|id, _| *id == EntityId(1));
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(source);
+    state.quests.active.clear();
+    state.quests.journal_authoritative = true;
+    state.quests.active.insert(
+        2160,
+        wow_state::quests::QuestProgress {
+            complete: true,
+            ..Default::default()
+        },
+    );
+    let work = engine.set_work(QuestWorkKey::TurnIn { quest: 2160 });
+    engine.queue_world_movement(
+        destination,
+        3.75,
+        Some(GameplayCommand::QueryQuestGivers),
+        PlanOrigin::SystemPolicy,
+        work,
+        MovementPurpose::SearchArea,
+    );
+    let m = engine.pending_movement.as_ref().unwrap();
+    let context = engine
+        .ordinary_ground_prefix_context(m, wow_navigation::LocomotionMode::Ground)
+        .unwrap();
+    let risk = engine.ground_route_risk(m, wow_navigation::LocomotionMode::Ground);
+    let request = wow_navigation::GroundStaticJoinRequest {
+        context,
+        current: source,
+        destination: destination.point,
+        maximum_step: 0.7,
+        acceptable_range: 3.75,
+        use_3d_arrival: true,
+    };
+    let reconstruction = Instant::now();
+    let stop = || reconstruction.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let raw = c
+        .local_ground_alternate(request, &stop, |raw| {
+            raw.rejection_identity()["identity"] == record(428)["raw"]["identity"]
+        })
+        .expect("exact generated original raw");
+    let first = c
+        .checked_ground_horizon(&raw, request, &stop, |a, b| risk.allows_step(a, b))
+        .expect("strict original first");
+    assert_eq!(
+        first.segment.rejection_identity()["identity"],
+        record(428)["checked"]["identity"]
+    );
+    assert_eq!(first.endpoint.point, actual_origin.point);
+    let mut incoming = c
+        .checked_ground_horizon(
+            first.continuation_hint.as_ref().unwrap(),
+            wow_navigation::GroundStaticJoinRequest {
+                current: first.endpoint,
+                ..request
+            },
+            &stop,
+            |a, b| risk.allows_step(a, b),
+        )
+        .expect("strict original second");
+    assert_eq!(incoming.endpoint.point, future.point);
+    assert!(c.rebase_checked_ground_horizon(&mut incoming, actual_origin));
+    let retained = incoming.continuation_hint.clone().unwrap();
+    assert_eq!(
+        retained.rejection_identity()["identity"],
+        record(464)["raw"]["identity"]
+    );
+    let mut trail = ground_history::Trail::default();
+    for r in &records {
+        if r["sequence"].as_u64().unwrap_or(0) >= 446 {
+            break;
+        }
+        if r["record_type"] == "movement_step_selected" {
+            trail.observe(serde_json::from_value(r["from"].clone()).unwrap());
+            trail.observe(serde_json::from_value(r["to"].clone()).unwrap());
+        }
+    }
+    trail.observe(actual_origin.point);
+    let log = PathBuf::from(std::env::var_os("WOW_ALTERNATE_LANE_LOG").unwrap());
+    let logger = DiagnosticLogger::new(
+        "alternate-focused-lane",
+        [(DiagnosticStream::Navigation, LaneId(1), log.clone())],
+    );
+    engine = engine.with_diagnostics(logger.clone());
+    let state = &mut engine.state.authoritative;
+    state.position.player = Some(actual_origin);
+    state.position.provenance = MovementProvenance::Server;
+    state.position.moving = false;
+    state.position.flags = 0;
+    state.entities.0.get_mut(&EntityId(1)).unwrap().position = Some(actual_origin);
+    let mut movement = engine.pending_movement.take().unwrap();
+    movement.last_operational_pose = Some(actual_origin);
+    movement.last_progress_position = Some(actual_origin.point);
+    movement.last_player_client_time = Some(100);
+    movement.progress_provenance = MovementProvenance::Server;
+    movement.progress_source = Some("player");
+    movement.progress_revision = Some(engine.state.authoritative.revision);
+    movement.retry.operation_budget =
+        Duration::from_millis(record(213)["operation_budget_ms"].as_u64().unwrap());
+    movement.retry.started_at = Instant::now()
+        - Duration::from_millis(
+            record(461)["unix_ms"].as_u64().unwrap() - records[0]["unix_ms"].as_u64().unwrap(),
+        );
+    assert!(
+        movement.runtime.replace_route(
+            wow_navigation::Route {
+                points: incoming.segment.points().to_vec(),
+                cost: incoming
+                    .segment
+                    .measurements(actual_origin)
+                    .unwrap()
+                    .planned_polyline
+                    .three_d_yards
+            },
+            engine.state.movement_epoch
+        )
+    );
+    c.install_checked_horizon_route(incoming.segment, actual_origin.point);
+    let revision = c.installed_route_revision().unwrap();
+    movement.installed_route_evidence = Some(InstalledRouteEvidence {
+        revision,
+        stamp: engine.state.stamp(),
+        character: engine.state.authoritative.session.character_guid,
+        mover: engine.state.authoritative.control.mover,
+    });
+    movement.horizon_route = true;
+    movement.rolling_horizon = Some(RollingHorizonState {
+        endpoint: future,
+        revision,
+        requires_successor: true,
+        hint: Some(retained),
+        attempted_hint: false,
+        attempted_opening: false,
+        prepared: None,
+        incumbent: None,
+        protect_retained_turn: false,
+        residual_dispatch: None,
+        last_turn_residual_index: 0,
+    });
+    *engine.ground_history.trail(&movement, context) = trail;
+    engine.pending_movement = Some(movement);
+    engine.observe_vision_player_pose(actual_origin, 100, true);
+    let began = Instant::now();
+    let mut cadence = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut moves = 0;
+    let mut stops = 0;
+    while began.elapsed() < Duration::from_secs(20) && moves < 40 {
+        cadence.tick().await;
+        let Some(m) = engine.pending_movement.as_ref() else {
+            break;
+        };
+        assert_eq!(m.destination, destination);
+        assert_eq!(m.acceptable_range, 3.75);
+        assert!(Box::pin(engine.tick_movement()).await);
+        let Ok(WorkerToProxy::Action(action)) = output.try_recv() else {
+            continue;
+        };
+        let actual = engine.state.authoritative.position.player.unwrap();
+        match *action.command() {
+            GameplayCommand::MoveTo(next) => {
+                assert!(c.strictly_clear_ground_step(actual, next));
+                assert!(
+                    engine
+                        .ground_route_risk(
+                            engine.pending_movement.as_ref().unwrap(),
+                            wow_navigation::LocomotionMode::Ground
+                        )
+                        .allows_step(actual, next)
+                );
+                let received = Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+                assert_eq!(received.point, next);
+                moves += 1;
+            }
+            GameplayCommand::FaceDirection { .. } => {
+                Box::pin(replay_ground_action(&mut engine, &action, true)).await;
+            }
+            GameplayCommand::StopMovement => {
+                stops += 1;
+                Box::pin(settle_test_owned_stop(&mut engine, &action)).await;
+                break;
+            }
+            _ => panic!("unexpected action {:?}", action.command()),
+        }
+    }
+    engine.cancel_route_job();
+    logger.flush();
+    let captured = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let feedback = captured
+        .iter()
+        .find(|r| r["record_type"] == "movement_separation_openings")
+        .expect("proactive feedback before separation");
+    assert_eq!(
+        feedback["obstruction"],
+        record(464)["observed_continuation"]["continuation"]["known_negative"]
+    );
+    assert!(feedback["remaining_us"].as_u64().unwrap() > 0);
+    assert!(feedback["proposals"].as_u64().unwrap() > 0);
+    assert!(moves > 0);
+    let captured = feedback;
+    eprintln!(
+        "SEP_ALTERNATE_FOCUSED actual moves{moves} stops{stops} current{:?} scope{captured:?}",
+        engine.state.authoritative.position.player
     );
 }
