@@ -21,7 +21,7 @@ The verified subset was applied to local main. Unresolved entries remain in the 
 | Locked workspace check | Passed | `manager-verified-check-659d5980` |
 | Clippy | Passed | `manager-verified-clippy-5780badb` |
 | Worker, supervisor, wowctl build | Passed | `manager-verified-build-0383dce4` |
-| OpenSpec strict validation | Passed | `manager-verified-openspec-ddc47f8b` |
+| Retired specification validation (historical only) | Passed | Original receipt in Git revision `4683bb9` |
 
 The first sandboxed baseline failed when supervisor tests bound synthetic Unix sockets. Local IPC verification outside that sandbox passed without opening any realm connection. The two fixture-gated navigation tests passed separately against local test data.
 Clippy is not warning-free. Existing warnings were retained; the new manual range check warning in the first combined build was corrected.

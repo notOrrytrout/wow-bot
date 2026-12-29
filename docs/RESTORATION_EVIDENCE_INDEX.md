@@ -13,7 +13,7 @@ results.
 | What did the restoration plan review and identify? | [Plan and source audit](LEGACY_RESTORATION_PLAN_AUDIT.md), [restoration matrix](RESTORATION_MATRIX.json) |
 | What was checked in the earlier restoration batches? | [Initial verification](LEGACY_RESTORATION_VERIFICATION.md), [third-batch verification](LEGACY_RESTORATION_THIRD_BATCH.md) |
 | What was checked in the December offline reliability review? | [2026-12-21 reliability audit](OFFLINE_RELIABILITY_AUDIT_2026-12-21.md), including its verification scope and remaining work |
-| Which baseline requirements still lack complete acceptance? | [Capability traceability](TRACEABILITY.md) and the linked OpenSpec requirements |
+| Which baseline requirements still lack complete acceptance? | [Capability traceability](TRACEABILITY.md) |
 | How should new check results be recorded? | [Revision-specific evidence contract](VALIDATION_EVIDENCE.md) |
 | What is the test strategy? | [Testing](TESTING.md) for project-specific evidence; [offline lifecycle contract](OFFLINE_REVIEW_LIFECYCLE.md) for synthetic neutral infrastructure traces |
 

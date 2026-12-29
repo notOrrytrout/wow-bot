@@ -25,7 +25,7 @@
 | Locked workspace check | Passed | `manager-check-62601079` |
 | Clippy | Passed | `manager-clippy-f04a79ea` |
 | Worker, supervisor, wowctl build | Passed | `manager-build-42267bad` |
-| Strict OpenSpec | Passed | `manager-openspec-a40ad717` |
+| Retired specification validation (historical only) | Passed | Original receipt in Git revision `4683bb9` |
 
 ## Sanitized baseline failures
 

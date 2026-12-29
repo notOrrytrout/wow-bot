@@ -132,7 +132,7 @@ For Inoculation (9303), verify the incomplete objective credit entry 16534 resol
 Unresolved quest-item-use candidates remain negative tests: the scheduler must not infer an item action from item possession or static spawn data alone. It needs a grounded quest-item rule, a matching incomplete objective, a live target, and an authoritative item instance.
 ## Deterministic reuse acceptance checks
 
-The OpenSpec now treats duplicate deterministic mechanics as a quality defect. During review, verify that mission-specific code delegates to the canonical subsystem instead of maintaining parallel implementations. In particular:
+Duplicate deterministic mechanics are a quality defect. During review, verify that mission-specific code delegates to the canonical subsystem instead of maintaining parallel implementations. In particular:
 
 - quest travel uses the shared movement/navigation runtime and shared movement packet construction;
 - quest gathering/loot uses the shared gather/loot mechanics;

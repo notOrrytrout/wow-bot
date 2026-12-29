@@ -15,6 +15,7 @@ Compared the legacy scheduler at `d01d0de` and kept the current priority loop. S
 Code: `da0ab65`.
 
 Locked workspace tests: **773 passed**, 0 failed; the 3 local map fixtures
-were run separately and all passed. Formatting, Clippy, OpenSpec strict
-validation, and worker/supervisor/CLI builds passed. Clippy emitted warnings
-on unchanged lines. Test4 was not started and no realm was contacted.
+were run separately and all passed. Formatting, Clippy, and
+worker/supervisor/CLI builds passed. The retired specification validation
+also passed at that revision; its original record remains in Git history.
+Clippy emitted warnings on unchanged lines. Test4 was not started and no realm was contacted.

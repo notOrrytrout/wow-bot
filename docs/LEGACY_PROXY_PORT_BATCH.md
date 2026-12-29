@@ -15,7 +15,7 @@ The relevant stock server behavior is scoped by the self-resurrection, pet-actio
 ## Offline verification
 
 - Locked workspace tests: **750 passed**, 0 failed. The 3 tests requiring local map assets were run separately and all passed.
-- Format, locked workspace/all-targets check, Clippy, worker/supervisor/CLI builds and OpenSpec strict validation passed. Clippy emitted warnings on unchanged lines.
+- Format, locked workspace/all-targets check, Clippy, and worker/supervisor/CLI builds passed. The retired specification validation also passed at that revision; its original record remains in Git history. Clippy emitted warnings on unchanged lines.
 - Test4 was not started or contacted. This does not validate end-to-end timing, catch/loot behavior or quest credit on a live realm.
 
 See the [restoration matrix](RESTORATION_MATRIX.json) for fixture names and failing baseline runs. Shared threat/group interrupts and persistent reconnect memory were not changed by this batch.

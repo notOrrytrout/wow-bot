@@ -22,7 +22,7 @@ Paths beginning with `WoWDev/` are relative to the mounted WoW development direc
 ### Development generations
 
 - The mounted legacy reference and Documents legacy reference have the same committed revision, `d01d0de`. The Documents legacy copy also has three modified tracked files; this does not make its worktree byte-identical to the mounted reference.
-- The additional Documents checkout is a protected recovery source: 21 tracked edits, **813 insertions and 38 deletions**, plus five untracked files under `openspec/changes/complete-legacy-recovery-crafting-travel/`. It supplies observed trainer, cross-map service, crafting, and player-posture tests; its new proxy dispatch is not eligible for integration.
+- The additional Documents checkout is a protected recovery source: 21 tracked edits, **813 insertions and 38 deletions**, plus five untracked historical design and task documents for legacy recovery, crafting, and travel. It supplies observed trainer, cross-map service, crafting, and player-posture tests; its new proxy dispatch is not eligible for integration.
 - The September backup shares `38047544` with main. Its `e970ee40` mixes quest automation and proxy work; compare at behavior/test level, not by cherry-picking the aggregate commit.
 - The chat/memory checkout shares `5667029f`; `133eab79` adds proxy commands/config and persistent forget behavior, while main already has persistent-store and clear paths. Do not port the proxy changes.
 - The archived `githistory` checkout has many working-tree deletions. Use immutable Git objects: `d4094a4` (death persistence), `bfd6922` (bounded caster posture), `6e3cf06` (group recovery), `1b368a4` (follow and spacing), `7bb419f` (anchors), `37c418e` and `46a4f13` (diagnostics), and `e6a5d90` (supervisor/memory).
@@ -67,17 +67,10 @@ Staged: none. Unstaged tracked source:
 - `crates/wow-tentacli-adapter/src/runtime.rs`
 - `docs/CONFIGURATION.md`
 - `docs/TRACEABILITY.md`
-- `openspec/changes/integrate-legacy-player-recovery/tasks.md`
-- `openspec/changes/integrate-legacy-profession-bootstrap/tasks.md`
+- Two historical task documents for player recovery and profession bootstrap (exact paths recorded in this file at Git revision `4683bb9`)
 - `tools/tests/test_wow_bot_service.py`
 
-In-scope untracked paths:
-
-- `openspec/changes/complete-legacy-recovery-crafting-travel/design.md`
-- `openspec/changes/complete-legacy-recovery-crafting-travel/proposal.md`
-- `openspec/changes/complete-legacy-recovery-crafting-travel/specs/buff-maintenance/spec.md`
-- `openspec/changes/complete-legacy-recovery-crafting-travel/specs/gathering-professions/spec.md`
-- `openspec/changes/complete-legacy-recovery-crafting-travel/tasks.md`
+In-scope untracked historical documents in the protected Documents checkout: a design, proposal, buff-maintenance and gathering-professions requirements, and task list for legacy recovery, crafting, and travel. The exact paths remain recorded in this file at Git revision `4683bb9`.
 
 ## Recorded non-temporary Git refs and worktrees
 

@@ -2,7 +2,7 @@
 
 ## Private-file protection: conservative platform boundary
 
-The private-file specification requires reliable owner-restricted access. Main's
+Operations with private-file semantics require reliable owner-restricted access. Main's
 shared `crates/wow-infra/src/security/paths.rs` helpers now expose a single
 fail-closed support gate for operations that require verified private-file
 semantics. Unix helpers create private files and directories with restricted
@@ -37,8 +37,7 @@ Use synthetic files only for `security::paths::tests`. The tests verify the
 unsupported branch and restrictive Unix modes/wrong path type; the native
 non-Unix test verifies rejection before a target is created. This is not proof
 of ACL enforcement, ownership or race-free handling on every filesystem. See
-[private data security spec](../openspec/specs/private-data-security/spec.md)
-and [traceability](TRACEABILITY.md) for outstanding acceptance criteria.
+[traceability](TRACEABILITY.md#capability-traceability) for outstanding acceptance criteria.
 
 ## Restoration matrix summary
 
