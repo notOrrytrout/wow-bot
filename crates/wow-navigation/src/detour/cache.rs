@@ -2164,6 +2164,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires WOW_TEST_DATA with the captured Coldridge assets"]
+    fn coldridge_support_matches_exhaustive_tile_scan() {
+        use crate::vmap::{FLOOR_MATCH_YARDS, FloorCache, GroundAgent, StaticClearance};
+        use wow_domain::Vec3;
+
+        // Five original probes from the first rejected step after two checked strips.
+        let points: [[f32; 3]; 5] =
+            serde_json::from_str(include_str!("../../tests/fixtures/coldridge-support.json"))
+                .unwrap();
+        let root = PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let nav = NavigationData::new(root.join("mmaps")).unwrap();
+        let terrain = crate::terrain::TerrainSampler::new(root.join("maps")).unwrap();
+        let vmaps = root.join("vmaps");
+        let mut floor = FloorCache::default();
+        let mut batch = GeometryBatch::new(&nav, 0);
+        let tile = batch.tile_at(points[0]).unwrap();
+        let mesh = &tile.geometry;
+        let agent = GroundAgent::from_header(&mesh.header).unwrap();
+        let step = points.map(|[x, y, z]| Vec3::new(x, y, z));
+        let samples = nav.local_geometry_sample(0, &points).unwrap();
+        assert_eq!(samples.points.len(), points.len());
+        let boundary = samples.points[0].polygon.unwrap();
+        for (i, [x, y, z]) in points.into_iter().enumerate() {
+            let sample = &samples.points[i];
+            let point = DetourPoint::from_wow(x, y, z).unwrap();
+            let full = mesh.nearest_polygon(point, 0.05, FLOOR_MATCH_YARDS, false);
+            assert!(sample.available);
+            assert_eq!(sample.tile, samples.points[0].tile);
+            assert_eq!(sample.polygon, full.as_ref().map(|p| p.polygon));
+            assert_eq!(sample.height, full.map(|p| p.point.y));
+            assert_eq!(sample.polygon, (i < 3).then_some(boundary));
+
+            // Measure the edge independently of the spatial index. Never move the probe.
+            let edge = mesh.closest_point_on_polygon(boundary, point).unwrap();
+            let offset = (edge.x - point.x).abs().max((edge.z - point.z).abs());
+            assert_eq!(offset <= 0.05, i < 3);
+            assert!((edge.y - z).abs() <= FLOOR_MATCH_YARDS);
+            let terrain_z = terrain.ground_height(0, x, y).unwrap();
+            assert!(terrain_z - z > FLOOR_MATCH_YARDS);
+            let support = floor
+                .verified_support_height(&vmaps, 0, step[i], agent)
+                .unwrap();
+            assert!((support - z).abs() < FLOOR_MATCH_YARDS);
+            eprintln!(
+                "probe {i} polygon={:?} offset={offset} terrain={terrain_z} floor={support}",
+                sample.polygon
+            );
+
+            // Test the original sweep and a separate control at measured floor height.
+            for end in [step[i], Vec3::new(x, y, support)] {
+                let (clearance, model) = floor.clearance_evidence(&vmaps, 0, step[0], end, agent);
+                if i == 0 {
+                    assert_eq!(clearance, StaticClearance::Clear);
+                } else {
+                    assert_eq!(clearance, StaticClearance::Blocked, "probe {i}");
+                    assert_eq!(model.as_deref(), Some("Anvilmarpass.wmo.vmo"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn exact_ground_support_rejects_stacked_ambiguous_or_replaced_geometry() {
         let root = FixtureDirectory::new();
         let point = [0.5, 0.5, 0.];
