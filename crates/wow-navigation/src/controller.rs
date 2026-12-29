@@ -993,6 +993,7 @@ impl CheckedGroundHorizon {
 struct GroundProofObservation {
     request: GroundStaticJoinRequest,
     negative: Option<Box<GroundKnownNegative>>,
+    supported_prefix_blocker: Option<Box<SupportedPrefixBlocker>>,
     directed_support: Option<Arc<[Option<ExactGroundStepSupport>]>>,
     directed_admission: Option<Box<DirectedRejoinAdmission>>,
 }
@@ -1081,6 +1082,56 @@ impl SeparationEpisodeBlocker {
 
     pub fn key(&self) -> GroundKnownNegativeKey {
         self.key
+    }
+}
+
+/// Current proof of a static body collision on an exact supported prefix
+/// of a separately rejected, incomplete-support chord. This is advisory:
+/// the original ground-support failure remains unchanged, and this is not
+/// the ordinary full-chord `GroundKnownNegative` or movement permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupportedPrefixBlocker {
+    request: GroundStaticJoinRequest,
+    from: WorldPosition,
+    attempted_to: Vec3,
+    prefix_to: Vec3,
+    full_probes: Vec<[f32; 3]>,
+    full_tiles: Vec<[i32; 3]>,
+    support: Vec<RouteSurface>,
+    floors: Vec<f32>,
+    assets: VisionAssetEvidence,
+}
+
+impl SupportedPrefixBlocker {
+    fn matches(&self, request: GroundStaticJoinRequest, terminal: WorldPosition) -> bool {
+        same_ground_candidate_request(self.request, request)
+            && self.from == terminal
+            && self.assets.current()
+    }
+
+    pub fn from(&self) -> WorldPosition {
+        self.from
+    }
+    pub fn prefix_to(&self) -> Vec3 {
+        self.prefix_to
+    }
+    pub fn attempted_to(&self) -> Vec3 {
+        self.attempted_to
+    }
+
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({"from":self.from,"attempted_to":self.attempted_to,
+            "supported_prefix_to":self.prefix_to,"full_probes":self.full_probes,"full_tiles":self.full_tiles,
+            "named_support":self.support,
+            "verified_floor_heights":self.floors,"body_clearance":"blocked",
+            "full_chord":"ground_support_rejected","asset_basis":"captured_prefix_proof",
+            "movement_authority":false})
+    }
+}
+
+impl serde::Serialize for SupportedPrefixBlocker {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.summary(), serializer)
     }
 }
 
@@ -1698,6 +1749,75 @@ impl CheckedGroundHorizon {
         true
     }
 
+    /// Retain the separate supported-prefix obstruction only on the exact
+    /// checked terminal whose next candidate had zero positive steps.
+    pub fn retain_zero_supported_prefix_blocker(
+        &mut self,
+        request: GroundStaticJoinRequest,
+        diagnostic: &GroundHorizonDiagnostic,
+    ) -> bool {
+        let Some(blocker) = diagnostic
+            .supported_prefix_blocker
+            .as_ref()
+            .filter(|blocker| {
+                blocker.matches(request, self.endpoint)
+                    && request.current == self.endpoint
+                    && same_ground_candidate_request(self.observation.request, request)
+            })
+        else {
+            return false;
+        };
+        if diagnostic.checked_steps != 0
+            || diagnostic.positive_arc_yards != 0.
+            || !self.assets.current()
+        {
+            return false;
+        }
+        self.observation.supported_prefix_blocker = Some(blocker.clone());
+        true
+    }
+
+    /// Historical advisory prefix blockage only. It is not part of the
+    /// ordinary continuation classifier, and current consumers must recheck
+    /// the exact original failed chord before using it.
+    pub fn supported_prefix_blocker(
+        &self,
+        request: GroundStaticJoinRequest,
+    ) -> Option<&SupportedPrefixBlocker> {
+        if self.observation.request.current != request.current
+            || !same_ground_candidate_request(self.observation.request, request)
+        {
+            return None;
+        }
+        let observation =
+            GroundCandidateObservation::from_checked(request, Some(self), None, false);
+        if observation.checked_strips == 0
+            || observation.continuation
+                == GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+        {
+            return None;
+        }
+        let mut terminal = self;
+        for strip in 0..observation.checked_strips {
+            if !terminal.captured_assets_current() {
+                return None;
+            }
+            if strip + 1 < observation.checked_strips {
+                terminal = terminal.prepared.as_deref()?;
+                continue;
+            }
+            if terminal.prepared.is_some() {
+                return None;
+            }
+            return terminal
+                .observation
+                .supported_prefix_blocker
+                .as_deref()
+                .filter(|b| b.matches(request, terminal.endpoint));
+        }
+        None
+    }
+
     pub fn mark_directed_rejoin(
         &mut self,
         incumbent: CheckedGroundHorizon,
@@ -1802,11 +1922,17 @@ pub struct GroundHorizonDiagnostic {
     pub separation: Option<GroundSeparationWitness>,
     #[serde(skip)]
     observed_negative: Option<Box<GroundKnownNegative>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supported_prefix_blocker: Option<Box<SupportedPrefixBlocker>>,
     #[serde(skip)]
     cursor_indices: Vec<Option<usize>>,
 }
 
 impl GroundHorizonDiagnostic {
+    pub fn supported_prefix_blocker(&self) -> Option<&SupportedPrefixBlocker> {
+        self.supported_prefix_blocker.as_deref()
+    }
+
     /// Only the same zero-positive strict Separating witness, with its
     /// captured asset identity, can seed an advisory recovery episode.
     pub fn separation_episode_blocker(&self) -> Option<SeparationEpisodeBlocker> {
@@ -2490,6 +2616,65 @@ struct GeometryEvidence {
 }
 
 impl GeometryEvidence {
+    // Shape only, from the same original MMAP sweep. This is not a
+    // positive support or collision result; it determines whether a
+    // separately captured supported-prefix negative can be examined.
+    fn supported_prefix_shape(&self, from: WorldPosition) -> Option<usize> {
+        if self.map != from.map
+            || self.recorded_at.elapsed() > LOCAL_VISION_MAX_AGE
+            || self.assessment != Some(LocalRouteAssessment::Blocked)
+            || !self
+                .static_clearance
+                .is_none_or(|c| c == StaticClearance::Unknown)
+            || self.ground_contact_failure.is_some()
+        {
+            return None;
+        }
+        let probes = self.probes.as_ref()?;
+        let sample = self.sample.as_ref()?;
+        if probes.first() != Some(&[from.point.x, from.point.y, from.point.z])
+            || probes.len() != sample.points.len()
+            || probes.len() != sample.exact_surfaces.len()
+            || !sample
+                .points
+                .iter()
+                .all(|p| p.available && p.tile.is_some())
+            || sample.assess(
+                Instant::now(),
+                LOCAL_VISION_MAX_AGE,
+                LOCAL_VISION_MAX_DROP_YARDS,
+            ) != LocalRouteAssessment::Blocked
+        {
+            return None;
+        }
+        let supported = sample.points.iter().position(|p| p.height.is_none())?;
+        if supported < 2
+            || !sample.points[supported..]
+                .iter()
+                .all(|p| p.height.is_none() && p.polygon.is_none())
+            || sample.exact_surfaces[supported..]
+                .iter()
+                .any(Option::is_some)
+        {
+            return None;
+        }
+        let named = sample.exact_surfaces.first().copied().flatten()?;
+        if sample.exact_surfaces[..supported].iter().any(|surface| {
+            !surface.is_some_and(|surface| {
+                surface.same_ground_identity(named)
+                    && surface.kind == crate::detour::SurfaceKind::Ground
+                    && surface.height.is_finite()
+            })
+        }) {
+            return None;
+        }
+        let [x, y, z] = probes[supported - 1];
+        let prefix_to = Vec3::new(x, y, z);
+        (prefix_to != from.point
+            && local_segment_points(from.point, prefix_to)?.as_slice() == &probes[..supported])
+            .then_some(supported)
+    }
+
     fn loaded_support_hole(&self, from: WorldPosition) -> Option<(Vec3, [RouteSurface; 2])> {
         let probes = self.probes.as_ref()?;
         let sample = self.sample.as_ref()?;
@@ -4178,6 +4363,10 @@ impl MovementController {
                     .observed_negative
                     .clone()
                     .filter(|negative| negative.matches(request, endpoint)),
+                supported_prefix_blocker: diagnostic
+                    .supported_prefix_blocker
+                    .clone()
+                    .filter(|blocker| blocker.matches(request, endpoint)),
             }),
         })
     }
@@ -4298,6 +4487,180 @@ impl MovementController {
             }
         }
         valid
+    }
+
+    // Called only from the existing observed checked-worker failure
+    // branch. Never change the full GeometryEvidence or its rejection.
+    fn capture_supported_prefix_blocker(
+        &self,
+        request: GroundStaticJoinRequest,
+        from: WorldPosition,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<SupportedPrefixBlocker> {
+        if stop() || request.current.map != from.map {
+            return None;
+        }
+        let evidence = lock_recover(&self.geometry).clone()?;
+        let supported = evidence.supported_prefix_shape(from)?;
+        let full_assets = evidence
+            .exact_assets
+            .as_ref()
+            .filter(|assets| assets.current())?;
+        let probes = evidence.probes.as_ref()?;
+        let sample = evidence.sample.as_ref()?;
+        let full_tiles = sample
+            .points
+            .iter()
+            .map(|p| p.tile)
+            .collect::<Option<Vec<_>>>()?;
+        let support = sample.exact_surfaces[..supported]
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()?;
+        let [x, y, z] = *probes.last()?;
+        let attempted_to = Vec3::new(x, y, z);
+        let [x, y, z] = probes[supported - 1];
+        let prefix_to = Vec3::new(x, y, z);
+        if prefix_to == attempted_to || stop() {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        if !nav.exact_ground_support_current(from.map, &probes[..supported], &support, &|| stop()) {
+            return None;
+        }
+        // Reuse the ordinary checked shorter chord and its independent
+        // asset token. This only queries a supported chord, never recurses
+        // into this worker failure hook and never changes the installed route.
+        let mut probe = self.isolated_probe(request.maximum_step);
+        probe.capture_exact_assets = true;
+        let result = probe.validate_local_geometry(
+            nav,
+            from,
+            MovementStep {
+                next: prefix_to,
+                ground_heights: None,
+                remaining: 0.,
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: prefix_to,
+            },
+        );
+        if stop()
+            || result != Err(NavigationError::LocalGeometryBlocked)
+            || probe.current_static_obstruction_segment(from) != Some((from, prefix_to))
+        {
+            return None;
+        }
+        let mut assets = lock_recover(&probe.geometry)
+            .as_ref()?
+            .exact_assets
+            .clone()?;
+        let agent = nav.ground_agent(from.map, &probes[..supported])?;
+        // Independently witness the actual WMO-supported floor throughout
+        // the captured prefix. No terrain-height substitution or position snap.
+        let mut floors = Vec::with_capacity(supported);
+        let used = {
+            let mut floor_cache = lock_recover(&self.floors);
+            let (result, used) = floor_cache.with_asset_evidence(|cache| {
+                let mut previous = None;
+                for &[x, y, z] in &probes[..supported] {
+                    if stop() {
+                        return None;
+                    }
+                    let point = Vec3::new(x, y, z);
+                    let h =
+                        cache.verified_support_height(&self.vmaps_dir, from.map, point, agent)?;
+                    if !h.is_finite() || (h - z).abs() > crate::vmap::FLOOR_MATCH_YARDS {
+                        return None;
+                    }
+                    let foot = Vec3::new(x, y, h);
+                    if previous.is_some_and(|prev| !agent.supports_grade(prev, foot)) {
+                        return None;
+                    }
+                    previous = Some(foot);
+                    floors.push(h);
+                }
+                Some(())
+            });
+            result?;
+            used
+        };
+        if stop()
+            || !assets.collect(used)
+            || !assets.collect(
+                full_assets
+                    .assets
+                    .iter()
+                    .map(|(path, id)| (path.clone(), *id)),
+            )
+            || !full_assets.current()
+            || !assets.current()
+            || !nav
+                .exact_ground_support_current(from.map, &probes[..supported], &support, &|| stop())
+            || stop()
+        {
+            return None;
+        }
+        Some(SupportedPrefixBlocker {
+            request,
+            from,
+            attempted_to,
+            prefix_to,
+            full_probes: probes.clone(),
+            full_tiles,
+            support,
+            floors,
+            assets,
+        })
+    }
+
+    /// Re-establish the original rejected unsupported chord and the exact
+    /// independent shorter body obstruction under current assets. No route
+    /// permission, scope promotion, or alteration of the ordinary rejection.
+    pub fn revalidate_supported_prefix_blocker(
+        &self,
+        request: GroundStaticJoinRequest,
+        terminal: WorldPosition,
+        blocker: &SupportedPrefixBlocker,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        if stop() || !blocker.matches(request, terminal) {
+            return false;
+        }
+        let Some(nav) = self.navigation.as_ref() else {
+            return false;
+        };
+        let mut probe = self.isolated_probe(request.maximum_step);
+        probe.capture_exact_assets = true;
+        if probe.validate_local_geometry(
+            nav,
+            terminal,
+            MovementStep {
+                next: blocker.attempted_to,
+                ground_heights: None,
+                remaining: 0.,
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: blocker.attempted_to,
+            },
+        ) != Err(NavigationError::LocalGeometryBlocked)
+            || probe.local_geometry_failure(terminal)
+                != Some(LocalGeometryFailureKind::GroundSupport)
+            || stop()
+        {
+            return false;
+        }
+        let Some(fresh) = probe.capture_supported_prefix_blocker(request, terminal, stop) else {
+            return false;
+        };
+        fresh.from == blocker.from
+            && fresh.attempted_to == blocker.attempted_to
+            && fresh.prefix_to == blocker.prefix_to
+            && fresh.full_probes == blocker.full_probes
+            && fresh.full_tiles == blocker.full_tiles
+            && fresh.support == blocker.support
+            && fresh.floors == blocker.floors
+            && fresh.assets == blocker.assets
+            && blocker.assets.current()
+            && !stop()
     }
 
     /// Narrow current proof check for an already observed arrival or exact
@@ -6356,6 +6719,15 @@ impl MovementController {
                 if let Some(diagnostic) = diagnostic.as_deref_mut() {
                     diagnostic.step_reason = Some("next_step_rejected");
                     diagnostic.step_geometry = probe.geometry_snapshot();
+                    if probe.capture_exact_assets
+                        && probe.local_geometry_failure(pose)
+                            == Some(LocalGeometryFailureKind::GroundSupport)
+                        && !(limits.cancelled)()
+                    {
+                        diagnostic.supported_prefix_blocker = probe
+                            .capture_supported_prefix_blocker(request, pose, limits.cancelled)
+                            .map(Box::new);
+                    }
                 }
                 *blocked = probe.current_static_obstruction_segment(pose);
                 let negative = blocked
@@ -9242,10 +9614,10 @@ impl MovementController {
             && !assets.assets.is_empty()
             && (self.local_geometry_failure(current)
                 == Some(LocalGeometryFailureKind::StaticObstruction)
-                || lock_recover(&self.geometry)
-                    .as_ref()
-                    .and_then(|e| e.loaded_support_hole(current))
-                    .is_some())
+                || lock_recover(&self.geometry).as_ref().is_some_and(|e| {
+                    e.loaded_support_hole(current).is_some()
+                        || e.supported_prefix_shape(current).is_some()
+                }))
         {
             if let Some(evidence) = lock_recover(&self.geometry).as_mut() {
                 evidence.exact_assets = Some(assets);
@@ -10003,6 +10375,270 @@ pub fn crosses_exact_ground_portal(path: &[WorldPosition], portal: [Vec3; 2]) ->
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "requires deployed captured Coldridge support and VMAP assets"]
+    fn diagnostic_coldridge_body_before_support_gap() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let points: [[f32; 3]; 5] =
+            serde_json::from_str(include_str!("../tests/fixtures/coldridge-support.json")).unwrap();
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            crate::terrain::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let nav = c.navigation.as_ref().unwrap();
+        let from = WorldPosition {
+            map: 0,
+            point: Vec3::new(points[0][0], points[0][1], points[0][2]),
+            orientation: 0.,
+        };
+        let step = |i: usize| MovementStep {
+            next: Vec3::new(points[i][0], points[i][1], points[i][2]),
+            ground_heights: None,
+            remaining: 0.,
+            remaining_basis: RouteDistanceBasis::ThreeD,
+            remaining_target: Vec3::new(points[i][0], points[i][1], points[i][2]),
+        };
+        let mut probe = c.isolated_probe(0.7);
+        probe.capture_exact_assets = true;
+        assert_eq!(
+            local_segment_points(from.point, step(4).next).unwrap(),
+            points
+        );
+        assert_eq!(
+            probe.validate_local_geometry(nav, from, step(4)),
+            Err(NavigationError::LocalGeometryBlocked)
+        );
+        assert_eq!(
+            probe.local_geometry_failure(from),
+            Some(LocalGeometryFailureKind::GroundSupport)
+        );
+        assert!(probe.current_static_obstruction_segment(from).is_none());
+        eprintln!("BODY BASE FULL {}", probe.geometry_snapshot().unwrap());
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: from,
+            destination: Vec3::new(-5590.81, -523.344, 399.735),
+            maximum_step: 0.7,
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+        };
+        let full_before = probe.geometry_snapshot().unwrap();
+        let retained = probe
+            .capture_supported_prefix_blocker(request, from, &|| false)
+            .expect("independent exact supported prefix blocker");
+        assert_eq!(retained.from(), from);
+        assert_eq!(retained.attempted_to(), step(4).next);
+        assert_eq!(retained.prefix_to(), step(2).next);
+        let full_after = probe.geometry_snapshot().unwrap();
+        for key in [
+            "assessment",
+            "probes",
+            "samples",
+            "static_clearance",
+            "static_blocker",
+        ] {
+            assert_eq!(full_before[key], full_after[key]);
+        }
+        assert_eq!(
+            probe.local_geometry_failure(from),
+            Some(LocalGeometryFailureKind::GroundSupport)
+        );
+        assert!(probe.current_static_obstruction_segment(from).is_none());
+        assert!(c.revalidate_supported_prefix_blocker(request, from, &retained, &|| false));
+        assert!(!c.revalidate_supported_prefix_blocker(request, from, &retained, &|| true));
+        let changed_goal = GroundStaticJoinRequest {
+            destination: Vec3::default(),
+            ..request
+        };
+        assert!(!c.revalidate_supported_prefix_blocker(changed_goal, from, &retained, &|| false));
+        let changed_range = GroundStaticJoinRequest {
+            acceptable_range: 5.,
+            ..request
+        };
+        assert!(!c.revalidate_supported_prefix_blocker(changed_range, from, &retained, &|| false));
+        let changed_owner = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                character: 2,
+                ..request.context
+            },
+            ..request
+        };
+        assert!(!c.revalidate_supported_prefix_blocker(changed_owner, from, &retained, &|| false));
+        let changed_terminal = WorldPosition {
+            point: step(1).next,
+            ..from
+        };
+        assert!(!c.revalidate_supported_prefix_blocker(
+            request,
+            changed_terminal,
+            &retained,
+            &|| false
+        ));
+        let mut stale_assets = retained.clone();
+        stale_assets.assets.assets.clear();
+        assert!(!c.revalidate_supported_prefix_blocker(request, from, &stale_assets, &|| false));
+        let mut changed_chord = retained.clone();
+        changed_chord.attempted_to = step(3).next;
+        assert!(!c.revalidate_supported_prefix_blocker(request, from, &changed_chord, &|| false));
+        let mut changed_tail = retained.clone();
+        changed_tail.full_tiles[4][0] += 1;
+        assert!(!c.revalidate_supported_prefix_blocker(request, from, &changed_tail, &|| false));
+        let mut changed_tail_probe = retained.clone();
+        changed_tail_probe.full_probes[4][1] += 0.001;
+        assert!(!c.revalidate_supported_prefix_blocker(
+            request,
+            from,
+            &changed_tail_probe,
+            &|| false
+        ));
+        let full_token = lock_recover(&probe.geometry)
+            .as_ref()
+            .unwrap()
+            .exact_assets
+            .clone()
+            .expect("original full sampled MMAP token");
+        assert!(
+            full_token
+                .assets
+                .iter()
+                .all(|(path, id)| retained.assets.assets.get(path) == Some(id))
+        );
+
+        // Synthetic separate-tail asset identity control only. The deployed
+        // captured chord is within one tile, so do not change deployed assets
+        // or claim a synthetic cross-tile movement proof.
+        let tail_file =
+            std::env::temp_dir().join(format!("wow-supported-prefix-tail-{}", std::process::id()));
+        std::fs::write(&tail_file, b"tail asset identity").unwrap();
+        let mut separate_tail = retained.clone();
+        assert!(separate_tail.assets.collect([(
+            tail_file.clone(),
+            crate::terrain::asset_identity(&tail_file).unwrap()
+        )]));
+        assert!(separate_tail.matches(request, from));
+        std::fs::write(&tail_file, b"changed separate tail asset identity").unwrap();
+        assert!(!separate_tail.matches(request, from));
+        assert!(!c.revalidate_supported_prefix_blocker(request, from, &separate_tail, &|| false));
+        std::fs::remove_file(tail_file).unwrap();
+        eprintln!("BODY RETAINED EXACT {}", retained.summary());
+        lock_recover(&probe.geometry).as_mut().unwrap().recorded_at =
+            Instant::now() - Duration::from_secs(1);
+        assert!(
+            probe
+                .capture_supported_prefix_blocker(request, from, &|| false)
+                .is_none()
+        );
+
+        let (sample, used) = nav.local_geometry_sample_with_assets(0, &points).unwrap();
+        let named = sample.exact_surfaces[0].unwrap();
+        assert!(
+            sample.exact_surfaces[..3]
+                .iter()
+                .all(|s| s.is_some_and(|s| s.same_ground_identity(named)))
+        );
+        assert!(sample.exact_surfaces[3..].iter().all(Option::is_none));
+        assert!(
+            nav.exact_ground_support_current(
+                0,
+                &points[..3],
+                &sample.exact_surfaces[..3]
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                &|| false
+            )
+        );
+        let agent = nav.ground_agent(0, &points[..3]).unwrap();
+        let mut token = VisionAssetEvidence::from_exact_assets(used).unwrap();
+        let ((floor_heights, body), used) = lock_recover(&c.floors).with_asset_evidence(|f| {
+            let heights = points[..3]
+                .iter()
+                .map(|p| {
+                    f.verified_support_height(&c.vmaps_dir, 0, Vec3::new(p[0], p[1], p[2]), agent)
+                })
+                .collect::<Vec<_>>();
+            let body = f.clearance_evidence(&c.vmaps_dir, 0, from.point, step(2).next, agent);
+            (heights, body)
+        });
+        assert!(token.collect(used) && token.current());
+        assert!(
+            floor_heights
+                .iter()
+                .zip(points)
+                .all(|(h, p)| h.is_some_and(|z| (z - p[2]).abs() < crate::vmap::FLOOR_MATCH_YARDS))
+        );
+        assert_eq!(body.0, StaticClearance::Blocked);
+        assert_eq!(body.1.as_deref(), Some("Anvilmarpass.wmo.vmo"));
+        eprintln!(
+            "BODY SUPPORTED PREFIX own={named:?} floor={floor_heights:?} sweep={body:?} current_assets={}",
+            token.current()
+        );
+        assert_eq!(
+            probe.validate_local_geometry(nav, from, step(2)),
+            Err(NavigationError::LocalGeometryBlocked)
+        );
+        eprintln!(
+            "BODY PREFIX ACTUAL NORMAL CHECK {}",
+            probe.geometry_snapshot().unwrap()
+        );
+        assert_eq!(
+            probe.local_geometry_failure(from),
+            Some(LocalGeometryFailureKind::StaticObstruction)
+        );
+        assert_eq!(
+            probe.current_static_obstruction_segment(from),
+            Some((from, step(2).next))
+        );
+        // A full ordinary static-blocked chord is still not this special
+        // incomplete-support witness, even on the exact same polygon.
+        assert!(
+            probe
+                .capture_supported_prefix_blocker(request, from, &|| false)
+                .is_none()
+        );
+        // Same named polygon, distinct actual direction away from wall:
+        // the local prefix token cannot reject this independently clear step.
+        let other = Vec3::new(
+            2. * from.point.x - step(2).next.x,
+            2. * from.point.y - step(2).next.y,
+            2. * from.point.z - step(2).next.z,
+        );
+        let result = probe.validate_local_geometry(
+            nav,
+            from,
+            MovementStep {
+                next: other,
+                remaining: 0.,
+                ground_heights: None,
+                remaining_basis: RouteDistanceBasis::ThreeD,
+                remaining_target: other,
+            },
+        );
+        let other_geometry = probe.geometry_snapshot().unwrap();
+        eprintln!("BODY SAME POLYGON DISTINCT {other_geometry}");
+        assert!(result.is_ok());
+        assert!(probe.strictly_clear_ground_step(from, other));
+        assert!(
+            other_geometry["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["polygon"] == 2533)
+        );
+        assert!(
+            probe
+                .capture_supported_prefix_blocker(request, from, &|| false)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn separation_episode_blocker_is_exact_captured_advisory() {
         let file =
             std::env::temp_dir().join(format!("wow-separation-episode-{}", std::process::id()));
@@ -10124,6 +10760,7 @@ mod tests {
                     negative: None,
                     directed_support: None,
                     directed_admission: None,
+                    supported_prefix_blocker: None,
                 }),
             }
         };

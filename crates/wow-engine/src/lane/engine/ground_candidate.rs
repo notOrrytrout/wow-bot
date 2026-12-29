@@ -496,6 +496,16 @@ fn extend_existing_candidate(
                 && let Some(last) = chain.last_mut()
             {
                 let retained = last.retain_zero_directed_obstruction(next_request, &diagnostic);
+                let prefix_retained =
+                    last.retain_zero_supported_prefix_blocker(next_request, &diagnostic);
+                if prefix_retained {
+                    tracing::trace!(?here, prefix= ?diagnostic.supported_prefix_blocker().map(|b|b.summary()),"retained independent supported-prefix body evidence");
+                    #[cfg(test)]
+                    eprintln!(
+                        "SUPPORTED_PREFIX_BODY retained {}",
+                        diagnostic.supported_prefix_blocker().unwrap().summary()
+                    );
+                }
                 tracing::trace!(?here, ?diagnostic.stage, ?diagnostic.step_reason, retained, "checked chain extension ended");
                 #[cfg(test)]
                 eprintln!(
