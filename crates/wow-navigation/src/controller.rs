@@ -347,6 +347,24 @@ pub enum RecoveryDeparture {
     Preferred,
 }
 
+/// A refinement is a candidate proposal only. At least one bracket endpoint
+/// must have actual support and body evidence from this recovery search.
+/// Missing proof is not a collision; equal clear endpoints add no observed
+/// body-clearance boundary. Separating endpoints can bound a narrow clear exit.
+fn short_recovery_refines_band(
+    left: Option<StaticClearance>,
+    right: Option<StaticClearance>,
+) -> bool {
+    let positive = |e| {
+        matches!(
+            e,
+            Some(StaticClearance::Clear | StaticClearance::Separating)
+        )
+    };
+    (positive(left) || positive(right))
+        && !(left == Some(StaticClearance::Clear) && right == Some(StaticClearance::Clear))
+}
+
 /// The exact first route step had positive support and strict separating
 /// static geometry, not Clear. This allows only fresh short-recovery
 /// planning, never ordinary horizon admission.
@@ -3235,32 +3253,89 @@ impl MovementController {
             {
                 return None;
             }
-            probe
-                .validate_local_geometry(
-                    navigation,
-                    here,
-                    MovementStep {
-                        next: contact,
-                        ground_heights: None,
-                        remaining: gap,
-                        remaining_basis: RouteDistanceBasis::ThreeD,
-                        remaining_target: contact,
-                    },
-                )
-                .ok()?;
-            if !probe.strictly_clear_ground_step(here, contact) {
-                return None;
+            let residual_result = probe.validate_local_geometry(
+                navigation,
+                here,
+                MovementStep {
+                    next: contact,
+                    ground_heights: None,
+                    remaining: gap,
+                    remaining_basis: RouteDistanceBasis::ThreeD,
+                    remaining_target: contact,
+                },
+            );
+            if residual_result.is_ok() && probe.strictly_clear_ground_step(here, contact) {
+                assets
+                    .collect(
+                        lock_recover(&probe.geometry)
+                            .as_ref()?
+                            .exact_assets
+                            .as_ref()?
+                            .assets
+                            .clone(),
+                    )
+                    .then_some(())?;
+            } else {
+                // The ordinary tiny residual is still rejected. A different
+                // pair of strictly checked forward steps may reach the exact
+                // contact for projected history, without crediting a receipt.
+                if !matches!(residual_result, Err(NavigationError::FloorDiscontinuity))
+                    || gap >= ROUTED_WAYPOINT_CONTACT_EPSILON
+                    || stopped()
+                {
+                    return None;
+                }
+                let request = GroundStaticJoinRequest {
+                    current,
+                    maximum_step: 0.7,
+                    ..token.request
+                };
+                let make = |cap| {
+                    let mut probe = self.isolated_probe(cap);
+                    probe.capture_exact_assets = true;
+                    *lock_recover(&probe.route) = Some(route.clone());
+                    probe
+                };
+                let step = |probe: &Self, pose: WorldPosition| {
+                    if stopped() {
+                        return None;
+                    }
+                    probe
+                        .checked_routed_ground_step(navigation, pose, target, 0., true)
+                        .ok()
+                        .flatten()
+                };
+                let (short, pair_assets) =
+                    [0.25_f32, 1. / 3., 0.5].into_iter().find_map(|fraction| {
+                        let (short, _, pair_assets) = Self::prove_short_contact_pair(
+                            request,
+                            contact,
+                            fraction,
+                            &token.assets,
+                            &make,
+                            &step,
+                        )?;
+                        let short_pose = WorldPosition {
+                            point: short.next,
+                            ..current
+                        };
+                        let (dx, dy) = (contact.x - current.point.x, contact.y - current.point.y);
+                        let (sx, sy) = (
+                            short.next.x - current.point.x,
+                            short.next.y - current.point.y,
+                        );
+                        (dx * sx + dy * sy > 0.
+                            && RouteCursor::contact_ahead(current.point, short.next, contact)
+                            && short.next.distance(contact) <= request.maximum_step
+                            && allowed(current, short.next)
+                            && allowed(short_pose, contact)
+                            && !stopped())
+                        .then_some((short, pair_assets))
+                    })?;
+                points.truncate(1);
+                points.push(short.next);
+                assets = pair_assets;
             }
-            assets
-                .collect(
-                    lock_recover(&probe.geometry)
-                        .as_ref()?
-                        .exact_assets
-                        .as_ref()?
-                        .assets
-                        .clone(),
-                )
-                .then_some(())?;
             points.push(contact);
         }
         for pair in route.points[index..].windows(2) {
@@ -3613,15 +3688,37 @@ impl MovementController {
         let probe = self.isolated_probe(0.7);
         let mut best = None;
         let mut best_rank = None;
-        for (distance, offset) in [(0.7, 0.), (0.7, 0.5), (1.0, 0.)] {
-            // Refine the angular grid only when every clear option so far
-            // requires retreat. Keep the finite candidate order and fallback.
-            if offset != 0. && best_rank != Some((true, RecoveryDeparture::Retreat)) {
-                continue;
-            }
+        // Retain the exact existing coarse and fine order and candidate cap.
+        // A 22.5-degree bracket stores independently checked physical
+        // evidence even if the caller rejects its heading or risk.
+        let mut coarse_evidence = [None; 16];
+        for (distance, offset) in [
+            (0.7, 0.),
+            (0.7, 0.5),
+            (0.7, -0.125),
+            (0.7, 0.125),
+            (0.7, -0.25),
+            (0.7, 0.25),
+            (1.0, 0.),
+        ] {
             for index in [0, 1, 7, 2, 6, 3, 5, 4] {
                 if cancelled() {
                     return Err(NavigationError::RoutePlanningCancelled);
+                }
+                let coarse = offset == 0. || offset == 0.5;
+                let slot = index * 2;
+                if !coarse {
+                    let adjacent = if offset < 0. {
+                        (slot + 15) % 16
+                    } else {
+                        (slot + 1) % 16
+                    };
+                    if !short_recovery_refines_band(
+                        coarse_evidence[slot],
+                        coarse_evidence[adjacent],
+                    ) {
+                        continue;
+                    }
                 }
                 if stopped() {
                     return Ok(best);
@@ -3632,6 +3729,19 @@ impl MovementController {
                 else {
                     continue;
                 };
+                // The exact first step has independently sampled ground
+                // and body evidence; a caller's policy veto cannot turn
+                // that physical clearance into an unknown bracket.
+                let clearance = match lock_recover(&probe.geometry)
+                    .as_ref()
+                    .and_then(|e| e.static_clearance)
+                {
+                    Some(value @ (StaticClearance::Clear | StaticClearance::Separating)) => value,
+                    _ => continue,
+                };
+                if distance == 0.7 && coarse {
+                    coarse_evidence[(slot + usize::from(offset == 0.5)) % 16] = Some(clearance);
+                }
                 let Some(departure) = classify(&plan, step.next) else {
                     continue;
                 };
@@ -3641,12 +3751,7 @@ impl MovementController {
                 if stopped() {
                     return Ok(best);
                 }
-                let evidence = lock_recover(&probe.geometry);
-                let clear = match evidence.as_ref().and_then(|e| e.static_clearance) {
-                    Some(StaticClearance::Clear) => true,
-                    Some(StaticClearance::Separating) => false,
-                    _ => continue,
-                };
+                let clear = clearance == StaticClearance::Clear;
                 if clear && departure == RecoveryDeparture::Preferred {
                     return Ok(Some((goal, plan)));
                 }
@@ -4008,6 +4113,54 @@ impl MovementController {
             })
         })
     }
+    /// Independently prove a shorter first step and exact following contact.
+    /// Both steps must be strict Clear and retain the same current asset evidence.
+    /// The caller keeps responsibility for risk and any onward continuation.
+    fn prove_short_contact_pair(
+        request: GroundStaticJoinRequest,
+        contact: Vec3,
+        fraction: f32,
+        base: &VisionAssetEvidence,
+        make: &impl Fn(f32) -> Self,
+        step: &impl Fn(&Self, WorldPosition) -> Option<MovementStep>,
+    ) -> Option<(MovementStep, Self, VisionAssetEvidence)> {
+        let mut assets = base.clone();
+        let probe = make(request.maximum_step * fraction);
+        let short = step(&probe, request.current)?;
+        if request.current.point.distance(short.next) > request.maximum_step * fraction
+            || short.next == request.current.point
+            || short.next == contact
+            || short.remaining_target != contact
+            || !probe.strictly_clear_ground_step(request.current, short.next)
+        {
+            return None;
+        }
+        let a = lock_recover(&probe.geometry)
+            .as_ref()?
+            .exact_assets
+            .clone()?;
+        if !assets.include_current_survey(&a) {
+            return None;
+        }
+        let next_probe = probe.with_maximum_step(request.maximum_step);
+        let short_pose = WorldPosition {
+            point: short.next,
+            ..request.current
+        };
+        let exact = step(&next_probe, short_pose)?;
+        if exact.next != contact || !next_probe.strictly_clear_ground_step(short_pose, contact) {
+            return None;
+        }
+        let a = lock_recover(&next_probe.geometry)
+            .as_ref()?
+            .exact_assets
+            .clone()?;
+        if !assets.include_current_survey(&a) {
+            return None;
+        }
+        Some((short, next_probe, assets))
+    }
+
     /// Prove a shorter departure when the ordinary clip leaves a separating
     /// residual or a forward gap too small to command but outside 3D contact.
     pub fn checked_contact_split(
@@ -4113,51 +4266,11 @@ impl MovementController {
             *p.segment.points().get(1)?
         };
         for fraction in [0.25_f32, 1. / 3.] {
-            let mut assets = base.clone();
-            let probe = make(request.maximum_step * fraction);
-            let Some(short) = step(&probe, request.current) else {
-                continue;
-            };
-            if request.current.point.distance(short.next) > request.maximum_step * fraction
-                || short.next == request.current.point
-                || short.next == contact
-                || short.remaining_target != contact
-                || !probe.strictly_clear_ground_step(request.current, short.next)
-            {
-                continue;
-            }
-            let Some(a) = lock_recover(&probe.geometry)
-                .as_ref()
-                .and_then(|e| e.exact_assets.as_ref())
-                .cloned()
+            let Some((short, next_probe, mut assets)) =
+                Self::prove_short_contact_pair(request, contact, fraction, &base, &make, &step)
             else {
                 continue;
             };
-            if !assets.include_current_survey(&a) {
-                continue;
-            }
-            let next_probe = probe.with_maximum_step(request.maximum_step);
-            let short_pose = WorldPosition {
-                point: short.next,
-                ..request.current
-            };
-            let Some(exact) = step(&next_probe, short_pose) else {
-                continue;
-            };
-            if exact.next != contact || !next_probe.strictly_clear_ground_step(short_pose, contact)
-            {
-                continue;
-            }
-            let Some(a) = lock_recover(&next_probe.geometry)
-                .as_ref()
-                .and_then(|e| e.exact_assets.as_ref())
-                .cloned()
-            else {
-                continue;
-            };
-            if !assets.include_current_survey(&a) {
-                continue;
-            }
             let contact_pose = WorldPosition {
                 point: contact,
                 ..request.current
@@ -5928,6 +6041,33 @@ impl MovementController {
         let at = |a: f32, b: f32, z| {
             Vec3::new(start.x + cos * a - sin * b, start.y + sin * a + cos * b, z)
         };
+        // A long lateral dogleg can miss a narrow approach to the arrival
+        // area. Try short arcs around the goal, keeping the original endpoint
+        // and the same checked continuation requirement.
+        let radius = 2. * request.acceptable_range;
+        let distance = start.distance(request.destination);
+        if distance < 12. && radius >= request.maximum_step && radius < distance {
+            let bearing = (start.y - request.destination.y).atan2(start.x - request.destination.x);
+            for offset in [-1., 1., -0.75, 0.75, -1.25, 1.25] {
+                if cancelled() {
+                    return None;
+                }
+                let (dy, dx) = (bearing + offset * std::f32::consts::FRAC_PI_8).sin_cos();
+                let via = Vec3::new(
+                    request.destination.x + radius * dx,
+                    request.destination.y + radius * dy,
+                    request.destination.z,
+                );
+                if let Ok(plan) =
+                    self.plan_ground_route_via(request.current, via, request.destination, cancelled)
+                    && !cancelled()
+                    && plan.integrity_issue().is_none()
+                    && admit(&plan)
+                {
+                    return Some(plan);
+                }
+            }
+        }
         // Near the goal, try to get around the obstruction laterally
         // before adding distance along the blocked direction. Farther out,
         // try modest forward and lateral probes before negative retreat steps.
@@ -18508,6 +18648,99 @@ mod tests {
     }
 
     #[test]
+    fn short_recovery_refines_only_observed_clearance_bands() {
+        use StaticClearance::*;
+        assert!(!short_recovery_refines_band(None, None));
+        assert!(!short_recovery_refines_band(Some(Unknown), Some(Blocked)));
+        assert!(!short_recovery_refines_band(Some(Clear), Some(Clear)));
+        assert!(short_recovery_refines_band(None, Some(Clear)));
+        assert!(short_recovery_refines_band(Some(Clear), None));
+        assert!(short_recovery_refines_band(Some(Separating), Some(Clear)));
+        assert!(short_recovery_refines_band(
+            Some(Separating),
+            Some(Separating)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires local extracted MMAP and VMAP assets"]
+    fn durnan_narrow_clear_departure_refines_observed_bracket() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6156.1387, 382.86722, 395.54242),
+            orientation: 0.093,
+        };
+        let prior = Vec3::new(-6156.72, 382.8129, 395.92636);
+        let goal = Vec3::new(-6058.379, 385.14322, 393.05124);
+        let heading = (goal.y - current.point.y).atan2(goal.x - current.point.x);
+        let incoming = (current.point.x - prior.x, current.point.y - prior.y);
+        let reverse = |point| crate::route_reverses_heading(&[current.point, point], incoming);
+        let probe = c.isolated_probe(0.7);
+        // Neither a blocked coarse endpoint nor blocked finer sample can be
+        // admitted. The physically clear but reversing endpoint is likewise
+        // vetoed for movement; its actual clearance still bounds the search.
+        for deg in [112.5_f32, 123.75] {
+            assert!(
+                c.short_ground_candidate(
+                    &probe,
+                    current,
+                    heading + deg.to_radians(),
+                    0.7,
+                    true,
+                    &|| false
+                )
+                .is_none()
+            );
+        }
+        let (_, _, coarse) = c
+            .short_ground_candidate(
+                &probe,
+                current,
+                heading + 135_f32.to_radians(),
+                0.7,
+                true,
+                &|| false,
+            )
+            .expect("actual checked coarse endpoint");
+        assert_eq!(
+            probe.geometry_snapshot().unwrap()["static_clearance"],
+            "clear"
+        );
+        assert!(reverse(coarse.next));
+        let (target, plan) = c
+            .ranked_short_recovery(current, heading, &|| false, |_, next| {
+                (!reverse(next)).then_some(RecoveryDeparture::Preferred)
+            })
+            .unwrap()
+            .expect("bounded refined clear departure");
+        assert!(c.route_snapshot().is_none());
+        let actual = c.isolated_probe(0.7);
+        actual.install_route(plan, current.point);
+        let step = actual
+            .next_step(current, target, 0.05, LocomotionMode::Ground)
+            .unwrap()
+            .expect("first executable checked step");
+        assert_eq!(
+            actual.geometry_snapshot().unwrap()["static_clearance"],
+            "clear"
+        );
+        assert!(!reverse(step.next));
+        assert!(
+            step.next.distance(Vec3::new(-6156.549, 383.3439, 395.8407)) < 0.01,
+            "actual selected refined contact {:?}",
+            step.next
+        );
+    }
+
+    #[test]
     #[ignore = "requires local extracted MMAP and VMAP assets"]
     fn recorded_inn_short_recovery_uses_checked_first_step_and_rejects_obstacles() {
         let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
@@ -19608,6 +19841,222 @@ mod tests {
                 .checked_ground_horizon(&candidate.plan, request, &|| false, |_, _| true)
                 .expect("positive onward strip");
             assert!(onward.endpoint.point.distance(reached.point) > 5.);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA extracted terrain, MMAP and VMAP"]
+    fn recorded_2160_cursor_stitch_proves_short_pair_before_tiny_residual() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        // Revision 23 of the earlier Coldridge replay. These are recorded
+        // checked route targets, not a new source of movement authority.
+        let points = vec![
+            Vec3::new(-6104.168, 52.775337, 413.55093),
+            Vec3::new(-6103.705, 52.25033, 413.55374),
+            Vec3::new(-6103.245, 51.728893, 413.4853),
+            Vec3::new(-6102.7856, 51.20759, 413.41473),
+            Vec3::new(-6102.349, 50.712723, 413.3479),
+            Vec3::new(-6101.6655, 50.58876, 413.41895),
+            Vec3::new(-6100.982, 50.4648, 413.48996),
+            Vec3::new(-6100.303, 50.341812, 413.5986),
+            Vec3::new(-6099.63, 50.21973, 413.7397),
+            Vec3::new(-6098.9434, 50.095234, 413.70782),
+            Vec3::new(-6098.257, 49.97077, 413.67603),
+            Vec3::new(-6097.5703, 49.84631, 413.64423),
+            Vec3::new(-6096.884, 49.721844, 413.61243),
+            Vec3::new(-6096.198, 49.597595, 413.66455),
+            Vec3::new(-6095.5127, 49.473278, 413.71255),
+        ];
+        let start = WorldPosition {
+            map: 0,
+            point: points[0],
+            orientation: -0.84825754,
+        };
+        let goal = Vec3::new(-5590.81, -523.344, 399.735);
+        let seam = WorldPosition {
+            point: *points.last().unwrap(),
+            ..start
+        };
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: start,
+            destination: goal,
+            maximum_step: 0.7,
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+        };
+        for budget in [0.70609146_f32, 0.698_022_8] {
+            let c = lookahead_asset_controller(&root);
+            let xyz: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let surfaces = c.navigation.as_ref().unwrap().route_surfaces(0, &xyz);
+            let mut hint = planned_route(0, goal, points.clone(), surfaces).unwrap();
+            hint.replan_at_end = true;
+            hint.connector_prefix_len = points.len();
+            // Reconstruct the exact strip only through normal independent
+            // proof. Reject a fixture that cannot reproduce the recorded
+            // route and do not fabricate a checked install token.
+            let mut d = GroundHorizonDiagnostic::default();
+            let proof = c
+                .checked_ground_horizon_observed(&hint, request, &|| false, |_, _| true, &mut d)
+                .unwrap_or_else(|| panic!("recorded strip reconstruction failed: {d:?}"));
+            assert_eq!(
+                proof.segment.points(),
+                points.as_slice(),
+                "must reproduce recorded strip"
+            );
+            let token = proof.checked_install_proof().unwrap();
+            c.install_checked_horizon_route_with_proof(proof.segment, start.point, Some(token));
+            let revision = c.installed_route_revision().unwrap();
+            let c = c.with_maximum_step(budget);
+            let first = c
+                .next_step_with_3d_arrival(start, goal, 3.75, LocomotionMode::Ground, true)
+                .unwrap()
+                .unwrap();
+            assert!(c.strictly_clear_ground_step(start, first.next));
+            assert!(first.next.distance(start.point) <= budget + 0.0001);
+            let current = WorldPosition {
+                point: first.next,
+                ..start
+            };
+            eprintln!(
+                "budget={budget} current={current:?} expected={:?} exact_index={:?} support={:?}",
+                points[1],
+                points.iter().position(|p| *p == current.point),
+                c.observed_step_support_surface(current)
+            );
+            if budget > 0.7 {
+                assert_eq!(first.next, points[1]);
+                continue;
+            }
+            assert_eq!(
+                first.next,
+                Vec3::new(-6103.7065, 52.251762, 413.5537),
+                "reconstructed partial receipt"
+            );
+            assert!(!points.contains(&current.point));
+            let seam_request = GroundStaticJoinRequest {
+                current: seam,
+                ..request
+            };
+            let snapshot = c
+                .capture_ground_cursor_stitch(current, revision, seam_request)
+                .expect("current positive ground support and retained exact suffix");
+            assert_eq!(snapshot.index, 2);
+            let contact = points[2];
+            let navigation = c.navigation.as_ref().unwrap();
+            let target = RouteStepTarget {
+                waypoint: contact,
+                index: snapshot.index,
+                final_waypoint: false,
+            };
+            let make = |cap| {
+                let mut probe = c.isolated_probe(cap);
+                probe.capture_exact_assets = true;
+                *lock_recover(&probe.route) = Some(snapshot.route.clone());
+                probe
+            };
+            let step = |probe: &MovementController, pose: WorldPosition| {
+                probe
+                    .checked_routed_ground_step(navigation, pose, target, 0., true)
+                    .ok()
+                    .flatten()
+            };
+            let ordinary = make(0.7);
+            let clipped = step(&ordinary, current).unwrap();
+            assert!(ordinary.strictly_clear_ground_step(current, clipped.next));
+            let here = WorldPosition {
+                point: clipped.next,
+                ..current
+            };
+            assert!(here.point.distance(contact) < ROUTED_WAYPOINT_CONTACT_EPSILON);
+            assert_eq!(
+                ordinary.validate_local_geometry(
+                    navigation,
+                    here,
+                    MovementStep {
+                        next: contact,
+                        ground_heights: None,
+                        remaining: here.point.distance(contact),
+                        remaining_basis: RouteDistanceBasis::ThreeD,
+                        remaining_target: contact,
+                    }
+                ),
+                Err(NavigationError::FloorDiscontinuity)
+            );
+            assert!(!ordinary.strictly_clear_ground_step(here, contact));
+            let token = snapshot.route.checked_install_proof.as_ref().unwrap();
+            assert!(
+                MovementController::prove_short_contact_pair(
+                    GroundStaticJoinRequest {
+                        current,
+                        maximum_step: 0.05,
+                        ..request
+                    },
+                    contact,
+                    0.25,
+                    &token.assets,
+                    &make,
+                    &step,
+                )
+                .is_none(),
+                "insufficient budget must not prove contact"
+            );
+            let stitch = c
+                .prove_ground_cursor_stitch(snapshot.clone(), &|| false, |_, _| true)
+                .expect("independently prove the actual partial receipt's shorter contact pair");
+            assert_eq!(stitch.points()[0], current.point);
+            assert_eq!(stitch.points()[2], contact);
+            assert_eq!(&stitch.points()[2..], &points[2..]);
+            assert!(
+                stitch.points()[..3]
+                    .windows(2)
+                    .all(|p| p[0].distance(p[1]) > 0. && p[0].distance(p[1]) <= 0.7)
+            );
+            assert!(stitch.assets_current());
+            assert!(
+                c.prove_ground_cursor_stitch(snapshot.clone(), &|| false, |a, b| a.point
+                    != current.point
+                    || b == clipped.next)
+                    .is_none()
+            );
+            assert!(
+                c.prove_ground_cursor_stitch(snapshot.clone(), &|| true, |_, _| true)
+                    .is_none()
+            );
+            let mut stale = snapshot.clone();
+            let stale_token = stale.route.checked_install_proof.as_mut().unwrap();
+            Arc::make_mut(&mut stale_token.assets)
+                .assets
+                .values_mut()
+                .next()
+                .unwrap()
+                .0 ^= 1;
+            assert!(
+                c.prove_ground_cursor_stitch(stale, &|| false, |_, _| true)
+                    .is_none()
+            );
+            let mut unsupported = snapshot;
+            unsupported.origin_surface.kind = crate::detour::SurfaceKind::Unknown;
+            assert!(
+                c.prove_ground_cursor_stitch(unsupported, &|| false, |_, _| true)
+                    .is_none()
+            );
+            // Model the next actually emitted movement with its captured
+            // budget. Do not snap the preceding partial receipt to a point.
+            let c = c.with_maximum_step(0.7015534);
+            let second = c
+                .next_step_with_3d_arrival(current, goal, 3.75, LocomotionMode::Ground, true)
+                .unwrap()
+                .unwrap();
+            assert!(c.strictly_clear_ground_step(current, second.next));
+            assert_eq!(
+                second.next, points[2],
+                "later exact receipt makes an exact remaining suffix available"
+            );
+            assert_eq!(c.installed_route_revision(), Some(revision));
         }
     }
 

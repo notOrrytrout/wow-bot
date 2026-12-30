@@ -18,7 +18,7 @@
         "path_straightness": 1.0
       },
       "maintenance": {
-        "auto_mount_enabled": false,
+        "auto_mount_enabled": true,
         "auto_taxi_enabled": false,
         "auto_bind_inn_enabled": false,
         "auto_hearthstone_enabled": false,

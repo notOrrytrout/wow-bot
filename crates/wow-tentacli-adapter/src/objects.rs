@@ -205,6 +205,8 @@ pub(crate) fn object_to_entity_for_player(
         faction_reaction,
         interactable,
         resource_node_ready,
+        game_object_display_id: object.as_game_object().and_then(|go| go.display_id()),
+        game_object_type: object.as_game_object().and_then(|go| go.game_object_type()),
         transport_source: transport_source(object),
         ground_effect: ground_effect_of(object, map_id).map(Box::new),
     }
@@ -622,6 +624,24 @@ mod tests {
             !observed_group_enemy(&snapshot, neutral),
             "neutral fallback never authorizes a group pull"
         );
+    }
+
+    #[test]
+    fn gameobject_display_and_type_require_actual_update_fields() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::GameObjectField;
+        let mut mailbox = object(ObjectTypeId::GameObject, None);
+        let unknown = object_to_entity(&mailbox, None, 0);
+        assert_eq!(unknown.game_object_display_id, None);
+        assert_eq!(unknown.game_object_type, None);
+        mailbox
+            .game_object_fields
+            .insert(GameObjectField::DisplayId, FieldValue::Integer(7610));
+        mailbox
+            .game_object_fields
+            .insert(GameObjectField::Bytes1, FieldValue::Bytes(19 << 8 | 1));
+        let observed = object_to_entity(&mailbox, None, 0);
+        assert_eq!(observed.game_object_display_id, Some(7610));
+        assert_eq!(observed.game_object_type, Some(19));
     }
 
     #[test]

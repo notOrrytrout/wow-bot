@@ -76,41 +76,51 @@ pub fn ready_travel_ability(
     spell: u32,
     now_ms: u64,
 ) -> Option<ReadyTravelAbility> {
-    let metadata = crate::combat::spells::travel_metadata()?;
-    let state = &snapshot.state;
-    let player = state
-        .session
-        .character_guid
-        .map(wow_domain::EntityId)
-        .and_then(|id| state.entities.0.get(&id))?;
-    match kind {
-        TravelAbilityKind::SpeedForm => {
-            let form = metadata.forms.get(&spell)?;
-            // The bespoke realm grants the known Travel Form spell 783 to
-            // heroes of other classes; level is an acquisition rule, not a
-            // minimum mount/riding rule for this explicit grant.
-            if spell != 783 && player.level.is_none_or(|level| level < form.level) {
-                return None;
-            }
-        }
-        TravelAbilityKind::Mount => {
-            let mount = metadata.mounts.get(&spell)?;
-            let level = player.level?;
-            let rank = state.professions.skills.get(&762)?.0;
-            if !mount.requirements.iter().any(|requirement| {
-                level >= requirement.level
-                    && rank >= requirement.riding_rank
-                    && requirement
-                        .required_spells
-                        .iter()
-                        .all(|spell| state.capabilities.spells.contains(spell))
-            }) {
-                return None;
-            }
-        }
-    }
+    // Acquisition level, trainer prerequisites and riding rank describe
+    // how a character learns a spell, not the direct cast of a verified,
+    // already known fixed ground mount/form. The realm still decides any
+    // custom cast condition. Keep actual spell and physical checks.
+    travel_speed_bonus_percent(kind, spell)?;
     crate::combat::readiness::check_travel_spell_readiness(snapshot, spell, now_ms).ok()?;
     Some(ReadyTravelAbility { kind, spell })
+}
+
+/// Verified fixed ground movement bonus relative to ordinary run speed.
+pub fn travel_speed_bonus_percent(kind: TravelAbilityKind, spell: u32) -> Option<u32> {
+    let bonus = match kind {
+        TravelAbilityKind::SpeedForm => {
+            crate::combat::spells::travel_metadata()?
+                .forms
+                .get(&spell)?
+                .ground_speed_percent
+        }
+        TravelAbilityKind::Mount => {
+            crate::combat::spells::verified_mount_metadata(spell)?.ground_speed_percent
+        }
+    };
+    (bonus > 0).then_some(bonus)
+}
+
+/// Compare the same remaining path with verified speed and DBC base cast time.
+/// The caller supplies an observed ordinary run speed (or the known base run
+/// speed); active travel keeps its actual observed run speed without recast.
+pub fn travel_eta_seconds(
+    kind: TravelAbilityKind,
+    spell: u32,
+    distance_yards: f32,
+    base_run_speed: f32,
+) -> Option<f32> {
+    if !distance_yards.is_finite()
+        || distance_yards < 0.0
+        || !base_run_speed.is_finite()
+        || base_run_speed <= 0.0
+    {
+        return None;
+    }
+    let speed = base_run_speed * (1.0 + travel_speed_bonus_percent(kind, spell)? as f32 / 100.0);
+    let cast = crate::combat::spells::metadata(spell)?.cast_time_ms? as f32 / 1000.0;
+    let estimate = cast + distance_yards / speed;
+    (estimate.is_finite() && speed.is_finite()).then_some(estimate)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -514,7 +524,9 @@ mod tests {
     #[test]
     fn mount_requires_enabled_setting_and_mount_threshold() {
         let mount = mount();
-        let disabled = RuntimeTuning::default();
+        let mut disabled = RuntimeTuning::default();
+        assert!(disabled.maintenance.auto_mount_enabled);
+        disabled.maintenance.auto_mount_enabled = false;
         assert_eq!(
             select_travel_action(safe_context(100.0, Some(mount)), &disabled),
             None
@@ -541,11 +553,14 @@ mod tests {
     }
 
     #[test]
-    fn deployed_mount_requirements_and_custom_form_are_independent() {
+    fn known_verified_ground_mounts_and_forms_ignore_only_acquisition_gates() {
         let mut state = service_fixture();
         let player = EntityId(1);
         state.capabilities.class_id = Some(1);
-        state.capabilities.spells.extend([458, 23229, 783]);
+        state
+            .capabilities
+            .spells
+            .extend([458, 23229, 48778, 783, 2645, 46980, 40192, 133]);
         let entity = state.entities.0.get_mut(&player).unwrap();
         entity.level = Some(5);
         entity.power_type = Some(1);
@@ -555,85 +570,68 @@ mod tests {
         entity.power_cost_multipliers = Some([0.; 7]);
         entity.shapeshift_form = Some(0);
         entity.aura_state = Some(0);
+        let ready = |state: &AuthoritativeState, kind, spell| {
+            ready_travel_ability(&Snapshot::from_state(state), kind, spell, 1000).is_some()
+        };
+        for spell in [783, 2645] {
+            assert!(
+                ready(&state, TravelAbilityKind::SpeedForm, spell),
+                "known cross-class custom speed form is admitted at zero actual cost"
+            );
+            assert!(
+                crate::combat::readiness::check_spell_readiness(
+                    &Snapshot::from_state(&state),
+                    spell,
+                    None,
+                    1000
+                )
+                .is_err(),
+                "normal spell policy has no cross-class exception"
+            );
+        }
+        // No stock acquisition rank, level or prerequisite spell is required
+        // for a known direct fixed ground mount granted by this realm.
+        for spell in [458, 23229, 48778] {
+            assert!(
+                ready(&state, TravelAbilityKind::Mount, spell),
+                "spell {spell}"
+            );
+        }
+        state.capabilities.class_id = None;
         assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::SpeedForm,
-                783,
-                u64::MAX
-            )
-            .is_some(),
-            "known bespoke 783 does not require druid level or mana pool when final cost is zero"
+            ready(&state, TravelAbilityKind::Mount, 458),
+            "classless mount needs no class"
         );
+        for spell in [46980, 40192] {
+            assert!(
+                !ready(&state, TravelAbilityKind::Mount, spell),
+                "unverified/test/flying spell"
+            );
+        }
         assert!(
-            crate::combat::readiness::check_spell_readiness(
+            crate::combat::readiness::check_travel_spell_readiness(
                 &Snapshot::from_state(&state),
-                783,
-                None,
-                u64::MAX
+                133,
+                1000
             )
             .is_err(),
-            "ordinary spell readiness does not authorize cross-class casts"
+            "ordinary mage spell is not travel"
         );
+        state.capabilities.spells.remove(&458);
+        state.control.abilities.insert(458);
         assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::Mount,
-                458,
-                u64::MAX
-            )
-            .is_none()
+            !ready(&state, TravelAbilityKind::Mount, 458),
+            "controlled mover spell is not a known player mount"
         );
-        state.entities.0.get_mut(&player).unwrap().level = Some(20);
+        state.capabilities.spell_cooldowns.insert(23229, 2000);
         assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::Mount,
-                458,
-                u64::MAX
-            )
-            .is_none(),
-            "unknown riding skill is not eligibility"
-        );
-        state.professions.skills.insert(762, (75, 75));
-        assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::Mount,
-                458,
-                u64::MAX
-            )
-            .is_some()
-        );
-        assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::Mount,
-                23229,
-                u64::MAX
-            )
-            .is_none()
-        );
-        state.entities.0.get_mut(&player).unwrap().level = Some(40);
-        state.professions.skills.insert(762, (150, 150));
-        assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::Mount,
-                23229,
-                u64::MAX
-            )
-            .is_some()
+            !ready(&state, TravelAbilityKind::Mount, 23229),
+            "actual cooldown retained"
         );
         state.entities.0.get_mut(&player).unwrap().base_mana = None;
         assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::SpeedForm,
-                783,
-                u64::MAX
-            )
-            .is_none()
+            !ready(&state, TravelAbilityKind::SpeedForm, 783),
+            "unknown actual power"
         );
         state.entities.0.get_mut(&player).unwrap().base_mana = Some(0);
         state
@@ -643,15 +641,46 @@ mod tests {
             .unwrap()
             .power_cost_modifiers = Some([5; 7]);
         assert!(
-            ready_travel_ability(
-                &Snapshot::from_state(&state),
-                TravelAbilityKind::SpeedForm,
-                783,
-                u64::MAX
-            )
-            .is_none(),
-            "nonzero final mana cost is never waived"
+            !ready(&state, TravelAbilityKind::SpeedForm, 783),
+            "nonzero mana cost is never waived"
         );
+        state.entities.0.get_mut(&player).unwrap().shapeshift_form = Some(1);
+        assert!(
+            !ready(&state, TravelAbilityKind::Mount, 48778),
+            "actual incompatible form is rejected"
+        );
+    }
+
+    #[test]
+    fn verified_cast_time_and_ground_speed_compare_the_same_remaining_route() {
+        assert_eq!(
+            travel_speed_bonus_percent(TravelAbilityKind::SpeedForm, 783),
+            Some(40)
+        );
+        assert_eq!(
+            travel_speed_bonus_percent(TravelAbilityKind::SpeedForm, 2645),
+            Some(40)
+        );
+        assert_eq!(
+            travel_speed_bonus_percent(TravelAbilityKind::Mount, 48778),
+            Some(100)
+        );
+        let eta = |kind, spell, distance| travel_eta_seconds(kind, spell, distance, 7.0).unwrap();
+        assert!(
+            eta(TravelAbilityKind::SpeedForm, 783, 20.0)
+                < eta(TravelAbilityKind::Mount, 23229, 20.0)
+        );
+        assert!(
+            eta(TravelAbilityKind::SpeedForm, 783, 100.0)
+                > eta(TravelAbilityKind::Mount, 23229, 100.0)
+        );
+        assert!(
+            eta(TravelAbilityKind::SpeedForm, 783, 100.0)
+                < eta(TravelAbilityKind::SpeedForm, 2645, 100.0)
+        );
+        assert!(travel_eta_seconds(TravelAbilityKind::Mount, 40192, 100.0, 7.0).is_none());
+        assert!(travel_eta_seconds(TravelAbilityKind::Mount, 458, 100.0, 0.0).is_none());
+        assert!(travel_eta_seconds(TravelAbilityKind::Mount, 458, f32::NAN, 7.0).is_none());
     }
 
     #[test]

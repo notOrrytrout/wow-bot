@@ -327,6 +327,24 @@ fn granted_rank(row: &[u32]) -> u32 {
         .unwrap_or(0)
 }
 
+/// Fixed positive self-only speed bonus. Do not infer a scripted/scaling amount.
+fn fixed_speed_bonus(row: &[u32], aura: u32) -> Option<u32> {
+    let mut speeds = (0..3)
+        .filter(|&j| {
+            row[71 + j] == 6
+                && row[95 + j] == aura
+                && row[74 + j] == 1
+                && row[77 + j] == 0
+                && row[86 + j] == 1
+                && row[89 + j] == 0
+        })
+        .map(|j| i64::from(row[80 + j] as i32) + 1);
+    let speed = speeds.next()?;
+    (speeds.next().is_none() && speed > 0)
+        .then(|| u32::try_from(speed).ok())
+        .flatten()
+}
+
 pub(super) fn travel_metadata(dir: &Path, base: &Value, acquisition_path: &Path) -> Result<Value> {
     let acquisition_bytes = fs::read(acquisition_path)?;
     let json: Value = serde_json::from_slice(&acquisition_bytes)?;
@@ -367,6 +385,14 @@ pub(super) fn travel_metadata(dir: &Path, base: &Value, acquisition_path: &Path)
             .zip(actual.get(&spell))
             .is_some_and(|(a, b)| a == b)
     };
+    // SkillLineAbility 777 is the Mounts collection. A directly granted
+    // known player mount need not appear in a vendor/trainer acquisition export.
+    let skill_line = open_named(dir, "SkillLineAbility.dbc", "travel metadata")?;
+    let player_mounts = skill_line
+        .integer_rows(Some(5))?
+        .filter(|row| row[1] == 777)
+        .map(|row| row[2])
+        .collect::<BTreeSet<_>>();
     let riding = input
         .riding
         .iter()
@@ -428,9 +454,7 @@ pub(super) fn travel_metadata(dir: &Path, base: &Value, acquisition_path: &Path)
         .filter_map(|x| u32::try_from(x.as_u64()?).ok())
     {
         let row = &rows[&spell];
-        let Some(requirements) = paths.get(&spell) else {
-            continue;
-        };
+        let requirements = paths.get(&spell);
         let speed = (0..3)
             .filter(|&j| {
                 row[71 + j] == 6 && row[95 + j] == 32 && row[74 + j] == 1 && row[77 + j] == 0
@@ -450,14 +474,35 @@ pub(super) fn travel_metadata(dir: &Path, base: &Value, acquisition_path: &Path)
         {
             continue;
         }
-        mounts.insert(spell,json!({"ground_speed_percent":speed[0],"requirements":requirements.iter().map(|(level,rank,required)|json!({"level":(*level).max(row[39]),"riding_rank":rank,"required_spells":required})).collect::<Vec<_>>()}));
+        if let Some(requirements) = requirements {
+            mounts.insert(spell,json!({"ground_speed_percent":speed[0],"requirements":requirements.iter().map(|(level,rank,required)|json!({"level":(*level).max(row[39]),"riding_rank":rank,"required_spells":required})).collect::<Vec<_>>()}));
+        } else if player_mounts.contains(&spell)
+            && actual.get(&spell).is_some_and(|record| record["duration_ms"].as_i64() == Some(-1))
+            && (0..3).all(|j| row[71+j] == 0 || (row[86+j] == 1 && row[89+j] == 0))
+            // Acherus Deathcharger is the reviewed quest 12687 reward, with
+            // stock linked visual 50772. Keep other unreviewed scripts out.
+            && (!row[71..74].contains(&77) || spell == 48778)
+        {
+            mounts.insert(
+                spell,
+                json!({"ground_speed_percent":speed[0],"requirements":[],
+                "player_mount_skill_line":true}),
+            );
+        }
     }
     let forms = [783, 2645]
         .into_iter()
         .filter_map(|spell| {
             let row = rows.get(&spell)?;
-            (compatible(spell) && row[39] > 0 && row[224] == 0)
-                .then(|| (spell, json!({"level":row[39]})))
+            // AzerothCore HandleShapeshiftBoosts applies passive 5419 in
+            // FORM_TRAVEL (3); Ghost Wolf carries aura 31 directly (form 16).
+            let (form, speed_source) = if spell == 783 { (3, 5419) } else { (16, spell) };
+            let bonus = fixed_speed_bonus(rows.get(&speed_source)?, 31)?;
+            (compatible(spell)
+                && row[39] > 0
+                && row[224] == 0
+                && (0..3).any(|j| row[71 + j] == 6 && row[95 + j] == 36 && row[110 + j] == form))
+            .then(|| (spell, json!({"level":row[39],"ground_speed_percent":bonus})))
         })
         .collect::<BTreeMap<_, _>>();
     let area = open_named(dir, "AreaTable.dbc", "travel environment")?;

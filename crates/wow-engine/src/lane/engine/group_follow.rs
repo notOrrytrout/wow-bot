@@ -93,6 +93,7 @@ impl LaneEngine {
             || state
                 .active_cast_at(player, Millis::wall_clock_now().0)
                 .is_some()
+                && !self.travel_preparation_holds_movement()
             || wow_navigation::LocomotionMode::Ground.blocks_ground_steps(state.position.flags)
         {
             return Err("group follow is waiting for grounded player movement");

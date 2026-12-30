@@ -99,7 +99,7 @@ pub struct MovementTuning {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaintenanceTuning {
-    /// Disabled by default to preserve the behavior of existing JSON configs.
+    /// Automatically use verified known ground mounts when travel is safe; explicit false disables.
     pub auto_mount_enabled: bool,
     /// Use only reviewed same-map direct routes with supported flight completion; default off.
     pub auto_taxi_enabled: bool,
@@ -255,7 +255,7 @@ impl Default for MovementTuning {
 impl Default for MaintenanceTuning {
     fn default() -> Self {
         Self {
-            auto_mount_enabled: false,
+            auto_mount_enabled: true,
             auto_taxi_enabled: false,
             auto_bind_inn_enabled: false,
             auto_hearthstone_enabled: false,
@@ -314,7 +314,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_json_runtime_config_keeps_auto_mount_disabled() {
+    fn older_json_runtime_config_defaults_mount_enabled_and_explicit_false_is_preserved() {
         let config: RuntimeConfig = serde_json::from_str(
             r#"{
                 "data_dir":"data",
@@ -342,7 +342,10 @@ mod tests {
             30
         );
         assert_eq!(config.runtime_tuning.movement.path_straightness, 1.0);
-        assert!(!config.runtime_tuning.maintenance.auto_mount_enabled);
+        assert!(config.runtime_tuning.maintenance.auto_mount_enabled);
+        let disabled: MaintenanceTuning =
+            serde_json::from_value(serde_json::json!({"auto_mount_enabled": false})).unwrap();
+        assert!(!disabled.auto_mount_enabled);
         assert_eq!(config.runtime_tuning.maintenance.mount_min_travel_yards, 80);
         assert!(config.runtime_tuning.maintenance.auto_bank_deposit_enabled);
         assert!(config.runtime_tuning.maintenance.auto_professions_enabled);

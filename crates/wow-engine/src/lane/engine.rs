@@ -2913,6 +2913,7 @@ pub struct LaneEngine {
     taxi_travel: taxi_travel::TaxiTravel,
     travel_environment_rejections: VecDeque<LocalTravelRejection>,
     travel_source_proof: Option<wow_infra::world_knowledge::generate::HashedFileEvidence>,
+    travel_dynamic_models: Option<travel_preparation::TravelDynamicModels>,
     abbey_asset_proof: Option<abbey_ingress::AbbeyAssetProof>,
     diagnostics: Option<DiagnosticLogger>,
     credited_quest_targets: BTreeSet<(u32, usize, EntityId)>,
@@ -3151,6 +3152,7 @@ impl LaneEngine {
             taxi_travel: Default::default(),
             travel_environment_rejections: VecDeque::new(),
             travel_source_proof: None,
+            travel_dynamic_models: None,
             abbey_asset_proof: None,
             diagnostics: None,
             credited_quest_targets: BTreeSet::new(),
@@ -3263,6 +3265,7 @@ impl LaneEngine {
         mut self,
         controller: wow_navigation::MovementController,
     ) -> Self {
+        self.travel_dynamic_models = travel_preparation::TravelDynamicModels::verify(&controller);
         self.abbey_asset_proof = abbey_ingress::AbbeyAssetProof::verify(&controller);
         self.movement_controller = Some(controller);
         self
@@ -15276,7 +15279,8 @@ impl LaneEngine {
                     movement.resume_origin,
                     PlanOrigin::Recovery | PlanOrigin::Operator
                 )
-        }) && self.own_cast_occupies_movement(Instant::now())
+        }) && (self.own_cast_occupies_movement(Instant::now())
+            || self.travel_preparation_holds_movement())
         {
             return true;
         }
@@ -15809,7 +15813,6 @@ impl LaneEngine {
             && let Some(controller) = self.movement_controller.clone()
         {
             let travel_environment = context.stationary.is_none()
-                && !movement.travel_preparation_done
                 && (TRAVEL_FORM_SPELL_IDS
                     .iter()
                     .any(|spell| self.state.authoritative.capabilities.spells.contains(spell))
@@ -15865,7 +15868,7 @@ impl LaneEngine {
                 .service_travel_preparation(&mut movement, player, locomotion)
                 .await
             {
-                PreparationDecision::Sent => {
+                PreparationDecision::Sent | PreparationDecision::Waiting => {
                     self.pending_movement = Some(movement);
                     return true;
                 }
@@ -17596,6 +17599,54 @@ impl LaneEngine {
                         )
                         .admits_ordinary_incumbent()
                     {
+                        // Before committing to a blocked level approach, check both
+                        // flanks for a complete descent or ascent to the goal.
+                        let goal = request.destination;
+                        let origin = endpoint.point;
+                        if !legacy_ready
+                            && (goal.z - origin.z).abs() > 1.
+                            && origin.distance(goal) <= 40.
+                            && matches!(
+                                wow_navigation::GroundCandidateObservation::from_checked(
+                                    request, Some(incumbent), None, false,
+                                ).continuation,
+                                wow_navigation::GroundObservedContinuation::KnownNegative(key)
+                                    if key.kind == wow_navigation::GroundKnownNegativeKind::StaticBlocked
+                            )
+                        {
+                            let bearing = (goal.y - origin.y).atan2(goal.x - origin.x);
+                            for side in [1., -1.] {
+                                if directed_stop() {
+                                    break;
+                                }
+                                let (dy, dx) = bearing.sin_cos();
+                                let via = Vec3::new(
+                                    origin.x - side * dy * 8.,
+                                    origin.y + side * dx * 8.,
+                                    origin.z,
+                                );
+                                if let Ok(plan) = controller.plan_ground_route_via(
+                                    endpoint,
+                                    via,
+                                    goal,
+                                    &directed_stop,
+                                ) && let Some(mut alternate) = checked(
+                                    &plan,
+                                    &directed_stop,
+                                    RollingEvidenceSource::RollingRecovery,
+                                ) && controller.prepare_ground_continuation(
+                                    &mut alternate,
+                                    request,
+                                    &directed_stop,
+                                    |from, to| risk.allows_step(from, to),
+                                ) && prepared_horizon_chain_reaches_goal(
+                                    &alternate, request, projected, &risk,
+                                ) && !directed_stop()
+                                {
+                                    return Some(alternate);
+                                }
+                            }
+                        }
                         // Leave the exact original positive checked proof and
                         // raw tail independently available before optional work.
                         let ordinary_published = incumbent_tx.take().is_some_and(|sender| {

@@ -364,6 +364,8 @@ def travel_metadata(dbc_dir: Path, base_catalog: dict, acquisitions_path: Path) 
         return max((75 * (signed_value(row[80+j]) + 1) for j in range(3)
                     if row[71+j] in (44,118) and row[110+j] == 762
                     and row[74+j] == 1 and row[77+j] == 0 and 0 <= signed_value(row[80+j]) <= 3), default=0)
+    player_mounts = {row[2] for row in read_wdbc(dbc_dir / "SkillLineAbility.dbc").integer_rows()
+                     if row[1] == 777}
     riding = {row[0]:rank_granted(row[0]) for row in source["riding"]}
     paths: dict[int, set[tuple]] = {}
     for spell, level, skill, rank, *required in source["items"]:
@@ -380,10 +382,27 @@ def travel_metadata(dbc_dir: Path, base_catalog: dict, acquisitions_path: Path) 
         speed = [signed_value(row[80+j])+1 for j in range(3) if row[71+j] == 6 and row[95+j] == 32 and row[74+j] == 1 and row[77+j] == 0]
         # Scripted or flight-capable effects and area restrictions cannot prove ground-only speed.
         conflicting = any(row[71+j] not in (0,6,77) or (row[71+j] == 6 and row[95+j] not in (78,32)) for j in range(3))
-        if not compatible(spell) or not paths.get(spell) or len(speed)!=1 or speed[0]<=0 or conflicting or signed_value(row[224]) != 0:
+        if not compatible(spell) or len(speed)!=1 or speed[0]<=0 or conflicting or signed_value(row[224]) != 0:
             continue
-        mounts[spell] = {"ground_speed_percent":speed[0],"requirements":[{"level":max(level,row[39]),"riding_rank":rank,"required_spells":list(req)} for level,rank,req in sorted(paths[spell])]}
-    forms = {spell: {"level": rows[spell][39]} for spell in (783,2645) if compatible(spell) and rows[spell][39]>0 and signed_value(rows[spell][224]) == 0}
+        if paths.get(spell):
+            mounts[spell] = {"ground_speed_percent":speed[0],"requirements":[{"level":max(level,row[39]),"riding_rank":rank,"required_spells":list(req)} for level,rank,req in sorted(paths[spell])]}
+        elif (spell in player_mounts and actual[spell]["duration_ms"] == -1
+              and all(row[71+j] == 0 or (row[86+j] == 1 and row[89+j] == 0) for j in range(3))
+              # Acherus Deathcharger, reviewed quest 12687 reward and linked visual 50772.
+              and (77 not in row[71:74] or spell == 48778)):
+            mounts[spell] = {"ground_speed_percent":speed[0],"requirements":[],"player_mount_skill_line":True}
+    forms = {}
+    for spell, form, speed_source in ((783,3,5419),(2645,16,2645)):
+        # AzerothCore HandleShapeshiftBoosts applies passive 5419 for Travel Form.
+        if not compatible(spell) or speed_source not in rows:
+            continue
+        row, speed_row = rows[spell], rows[speed_source]
+        speed = [signed_value(speed_row[80+j])+1 for j in range(3)
+                 if speed_row[71+j]==6 and speed_row[95+j]==31 and speed_row[74+j]==1
+                 and speed_row[77+j]==0 and speed_row[86+j]==1 and speed_row[89+j]==0]
+        if (row[39]>0 and signed_value(row[224]) == 0 and len(speed)==1 and speed[0]>0
+                and any(row[71+j]==6 and row[95+j]==36 and row[110+j]==form for j in range(3))):
+            forms[spell] = {"level":row[39],"ground_speed_percent":speed[0]}
     area = read_wdbc(dbc_dir / "AreaTable.dbc"); wmo = read_wdbc(dbc_dir / "WMOAreaTable.dbc")
     if area.field_count != 36 or wmo.field_count != 28: raise ValueError("unsupported area DBC layout")
     areas = sorted((r[0],r[4]) for r in area.integer_rows() if r[0])

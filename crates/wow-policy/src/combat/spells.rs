@@ -129,6 +129,7 @@ pub struct SpellRequirements {
 /// Travel-only metadata captured from the deployed realm; unknown candidates
 /// remain unavailable. Acquisition metadata does not authorize learning spells.
 #[derive(Clone, Debug, Deserialize)]
+/// Acquisition requirements from the deployed item/trainer export, not cast requirements.
 pub struct MountRequirements {
     pub level: u32,
     pub riding_rank: u16,
@@ -138,10 +139,16 @@ pub struct MountRequirements {
 pub struct MountTravelMetadata {
     pub ground_speed_percent: u32,
     pub requirements: Vec<MountRequirements>,
+    /// DBC Mounts skill-line membership plus verified persistent self-only
+    /// ground effects. Allows explicitly known grants with no acquisition row.
+    #[serde(default)]
+    pub player_mount_skill_line: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct FormTravelMetadata {
+    /// Acquisition level, not an additional cast restriction on a known spell.
     pub level: u32,
+    pub ground_speed_percent: u32,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct TravelCatalogSource {
@@ -254,7 +261,10 @@ pub fn travel_metadata() -> Option<&'static TravelMetadata> {
 }
 
 pub fn verified_mount_metadata(spell: u32) -> Option<&'static MountTravelMetadata> {
-    travel_metadata()?.mounts.get(&spell)
+    travel_metadata()?.mounts.get(&spell).filter(|mount| {
+        mount.ground_speed_percent > 0
+            && (!mount.requirements.is_empty() || mount.player_mount_skill_line)
+    })
 }
 
 pub fn mount_spell_ids() -> &'static [u32] {

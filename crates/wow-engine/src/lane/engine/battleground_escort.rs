@@ -10,12 +10,13 @@ impl LaneEngine {
         if !self.battleground_pvp_authorized()
             || !self.state.mission.permissions.contains(PermissionSet::MOVE)
             || self.player_life_status() != PlayerLifeStatus::Alive
-            || !self.player_is_on_foot()
+            || !(self.player_is_on_foot() || self.gathering_travel_cleanup_required())
             || state.control.mover.is_some()
             || state.transport.attached == Some(true)
             || state
                 .active_cast_at(player, wow_domain::time::Millis::wall_clock_now().0)
                 .is_some()
+                && !self.travel_preparation_holds_movement()
             || state
                 .entities
                 .0

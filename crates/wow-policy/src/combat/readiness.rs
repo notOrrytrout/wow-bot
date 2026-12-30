@@ -42,14 +42,23 @@ pub fn check_spell_readiness(
     check_spell_readiness_inner(snapshot, spell, target, now_ms, false)
 }
 
-/// Check a known travel spell. Mount spells have no player class list in
-/// Spell.dbc, so this gate accepts metadata with an empty class list while
-/// keeping all known-spell, cooldown, resource, and requirement checks.
+/// Check only an explicitly known, verified travel form or fixed ground mount.
+/// Its stock acquisition class is not a cast restriction; all actual spell
+/// resource, form, cooldown, reagent, aura and target requirements still apply.
 pub fn check_travel_spell_readiness(
     snapshot: &Snapshot,
     spell: u32,
     now_ms: u64,
 ) -> Result<SpellUsePermit, SpellUnavailableReason> {
+    if !snapshot.state.capabilities.spells.contains(&spell) {
+        return Err(SpellUnavailableReason::Unknown);
+    }
+    let verified = crate::combat::spells::travel_metadata()
+        .is_some_and(|data| data.forms.contains_key(&spell))
+        || crate::combat::spells::verified_mount_metadata(spell).is_some();
+    if !verified {
+        return Err(SpellUnavailableReason::UnknownMetadata);
+    }
     check_spell_readiness_inner(snapshot, spell, None, now_ms, true)
 }
 
@@ -58,7 +67,7 @@ fn check_spell_readiness_inner(
     spell: u32,
     target: Option<EntityId>,
     now_ms: u64,
-    allow_classless_spell: bool,
+    verified_known_travel: bool,
 ) -> Result<SpellUsePermit, SpellUnavailableReason> {
     if !snapshot.state.session.in_world {
         return Err(SpellUnavailableReason::NotInWorld);
@@ -86,21 +95,15 @@ fn check_spell_readiness_inner(
         .0
         .get(&player_id)
         .ok_or(SpellUnavailableReason::UnknownState)?;
-    let class_id = snapshot
-        .state
-        .capabilities
-        .class_id
-        .ok_or(SpellUnavailableReason::UnknownState)?;
-    // Only the bespoke known Travel Form grant may cross its stock class
-    // classification. Other spells keep the canonical class restriction.
-    let granted_travel_form = allow_classless_spell
-        && spell == 783
-        && snapshot.state.capabilities.spells.contains(&spell);
-    if !(metadata.classes.contains(&class_id)
-        || (allow_classless_spell && metadata.classes.is_empty())
-        || granted_travel_form)
-    {
-        return Err(SpellUnavailableReason::WrongClass);
+    if !verified_known_travel {
+        let class_id = snapshot
+            .state
+            .capabilities
+            .class_id
+            .ok_or(SpellUnavailableReason::UnknownState)?;
+        if !metadata.classes.contains(&class_id) {
+            return Err(SpellUnavailableReason::WrongClass);
+        }
     }
     if let Some(target) = target {
         if target != player_id && !snapshot.state.entities.0.contains_key(&target) {
@@ -285,11 +288,13 @@ fn check_power_with_reserve(
             },
         ),
         0 => (
-            // The realm's known 783 grant can be cast by a nonmana hero.
-            // The server computes percentage mana cost from create mana.
-            // Zero observed base mana and nonmana resource prove no mana
-            // pool contribution; still evaluate every cost modifier below.
-            if spell.id == 783
+            // A verified, known travel-form grant can be cast by a nonmana
+            // hero only when the observed base-mana contribution is zero.
+            // Evaluate every actual flat/percentage modifier below; a
+            // positive final cost still fails against zero available mana.
+            if crate::combat::spells::travel_metadata()
+                .is_some_and(|data| data.forms.contains_key(&spell.id))
+                && snapshot.state.capabilities.spells.contains(&spell.id)
                 && player.power_type.is_some_and(|power| power != 0)
                 && player.base_mana == Some(0)
                 && reserve == 0

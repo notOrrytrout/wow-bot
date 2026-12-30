@@ -65,6 +65,11 @@ pub struct EntityState {
     /// Stock observed ready game-object chest, not inferred from a static spawn.
     #[serde(default)]
     pub resource_node_ready: bool,
+    /// Server GAMEOBJECT_DISPLAYID; unknown for non-gameobjects/missing update.
+    #[serde(default)]
+    pub game_object_display_id: Option<u32>,
+    #[serde(default)]
+    pub game_object_type: Option<u8>,
     /// Server-declared transport metadata. `position` is only the last
     /// reported reference position, not a verified current deck location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
