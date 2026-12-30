@@ -166,7 +166,7 @@ mod tests {
         mail.extend_from_slice(&[0; 84]); // enchantments
         mail.extend_from_slice(&0_i32.to_le_bytes()); // random property
         mail.extend_from_slice(&0_u32.to_le_bytes()); // suffix factor
-        mail.push(4); // stack count
+        mail.extend_from_slice(&260_u32.to_le_bytes()); // full-width stack count
         mail.extend_from_slice(&0_u32.to_le_bytes()); // spell charges
         mail.extend_from_slice(&0_u32.to_le_bytes()); // max durability
         mail.extend_from_slice(&0_u32.to_le_bytes()); // durability
@@ -175,7 +175,7 @@ mod tests {
         let mut body = Vec::new();
         body.extend_from_slice(&1_u32.to_le_bytes()); // server total
         body.push(1); // visible count
-        body.extend_from_slice(&(mail.len() as u16).to_le_bytes());
+        body.extend_from_slice(&((mail.len() + 2) as u16).to_le_bytes());
         body.extend_from_slice(&mail);
         let Some(ProtocolObservation::Mailbox(mailbox)) = parse_mail_list(&body) else {
             panic!("expected authoritative mailbox observation");
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(mail.cod_copper, Some(0));
         assert_eq!(mail.money, 12_345);
         assert_eq!(mail.attachments.get(&9001).unwrap().item_id, 4306);
-        assert_eq!(mail.attachments.get(&9001).unwrap().count, 4);
+        assert_eq!(mail.attachments.get(&9001).unwrap().count, 260);
         assert!(matches!(
             maintenance_observations(0x023B, &body).as_slice(),
             [ProtocolObservation::Mailbox(_)]
@@ -199,6 +199,87 @@ mod tests {
         };
         assert_eq!(cod_box.mails[&77].cod_copper, Some(100));
         assert!(parse_mail_list(&body[..body.len() - 1]).is_none());
+        const ROW: usize = 118;
+        let mut multiple = body.clone();
+        let second_row = multiple.len();
+        multiple.extend_from_within(second_row - ROW..second_row);
+        multiple[second_row - ROW - 1] = 2;
+        multiple[second_row] = 1;
+        multiple[second_row + 1..second_row + 5].copy_from_slice(&9002_u32.to_le_bytes());
+        let size = u16::try_from(multiple.len() - 5).unwrap();
+        multiple[5..7].copy_from_slice(&size.to_le_bytes());
+        let next_mail = multiple.len();
+        multiple.extend_from_slice(&body[5..]);
+        multiple[next_mail + 2..next_mail + 6].copy_from_slice(&78_u32.to_le_bytes());
+        multiple[0] = 2;
+        multiple[4] = 2;
+        let Some(ProtocolObservation::Mailbox(list)) = parse_mail_list(&multiple) else {
+            panic!("two complete mail records")
+        };
+        assert_eq!(list.mails[&77].attachments.len(), 2);
+        assert_eq!(list.mails[&78].attachments[&9001].count, 260);
+        let mut broken = multiple.clone();
+        broken[second_row + 1..second_row + 5].copy_from_slice(&9001_u32.to_le_bytes());
+        assert!(parse_mail_list(&broken).is_none()); // duplicated attachment
+        broken[second_row + 1..second_row + 5].fill(0);
+        assert!(parse_mail_list(&broken).is_none()); // entry/count but no identity
+        let mut partial = multiple.clone();
+        partial[0] = 9;
+        assert!(parse_mail_list(&partial).is_some()); // legitimate capped listing
+        multiple.push(0);
+        assert!(parse_mail_list(&multiple).is_none());
+        let mut undersized = body.clone();
+        undersized[5] -= 2;
+        assert!(parse_mail_list(&undersized).is_none());
+    }
+
+    #[test]
+    fn mail_take_result_identifies_operation_and_exact_realm_tail() {
+        let parse = |words: &[u32]| {
+            parse_mail_take_result(
+                &words
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(matches!(
+            parse(&[77, 2, 0, 55, 12]),
+            Some(ProtocolObservation::MailTakeResult {
+                mail_id: 77,
+                attachment: true,
+                accepted: true,
+                item_low: Some(55)
+            })
+        ));
+        assert!(matches!(
+            parse(&[77, 1, 0]),
+            Some(ProtocolObservation::MailTakeResult {
+                attachment: false,
+                accepted: true,
+                item_low: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[77, 2, 1, 9]),
+            Some(ProtocolObservation::MailTakeResult {
+                attachment: true,
+                accepted: false,
+                item_low: None,
+                ..
+            })
+        ));
+        for bad in [
+            &[77, 2, 0, 55][..],
+            &[77, 2, 0, 0, 1],
+            &[77, 2, 0, 55, 0],
+            &[77, 1, 0, 0],
+            &[0, 1, 0],
+            &[77, 0, 0],
+        ] {
+            assert!(parse(bad).is_none());
+        }
     }
 
     #[test]
@@ -292,12 +373,11 @@ mod tests {
         body.push(0); // log type
         body.extend_from_slice(&3_u32.to_le_bytes()); // count
         body.extend_from_slice(&111_u64.to_le_bytes());
-        body.push(7); // reflect (has extra byte)
-        body.push(1);
+        body.push(7); // immune
         body.extend_from_slice(&222_u64.to_le_bytes());
-        body.push(1); // miss (not evade)
+        body.push(11); // reflect, one byte in SMSG_SPELLLOGMISS
         body.extend_from_slice(&333_u64.to_le_bytes());
-        body.push(11); // SPELL_MISS_EVADE
+        body.push(6); // SPELL_MISS_EVADE
         let parsed = maintenance_observations(0x024B, &body);
         assert!(matches!(
             parsed.as_slice(),
@@ -308,6 +388,8 @@ mod tests {
             }]
         ));
         assert!(maintenance_observations(0x024B, &body[..body.len() - 1]).is_empty());
+        body.push(0);
+        assert!(maintenance_observations(0x024B, &body).is_empty());
     }
 
     fn value_u32(value: u32) -> [u8; 4] {
@@ -355,7 +437,13 @@ mod tests {
         packet[8] = 1;
         packet.extend_from_slice(&123u32.to_le_bytes());
         packet.extend_from_slice(&500u32.to_le_bytes());
-        let observations = parse_spell_cooldowns(&packet);
+        packet[0] = 7;
+        let player = Some(EntityId(7));
+        assert!(parse_spell_cooldowns(&packet, None).is_empty());
+        assert!(parse_spell_cooldowns(&packet, Some(EntityId(8))).is_empty());
+        let observations = parse_spell_cooldowns(&packet, player);
+        packet.push(1);
+        assert!(parse_spell_cooldowns(&packet, player).is_empty());
         assert_eq!(observations.len(), 2);
         assert!(matches!(
             observations[0],
@@ -415,6 +503,78 @@ mod tests {
             parse_channel_update(&channel_update),
             Some(ProtocolObservation::CastUpdated { ends_at_ms: 0, .. })
         ));
+    }
+
+    #[test]
+    fn ordinary_cast_delay_and_interrupt_are_scoped_to_the_active_realm_cast() {
+        use crate::configured_session::player::CastActivity;
+        let p = EntityId(7);
+        let mut tracker = PlayerCastWireState::default();
+        let mut start = vec![1, 7, 1, 7, 9];
+        start.extend(133_u32.to_le_bytes());
+        start.extend(0_u32.to_le_bytes());
+        start.extend(3000_u32.to_le_bytes());
+        let observe = |world, opcode, body: &[u8], tracker: &mut PlayerCastWireState| {
+            let mut obs = maintenance_observations(opcode, body);
+            tracker.observe(world, Some(p), opcode, body, &mut obs);
+            obs
+        };
+        let start_obs = observe(1, SMSG_SPELL_START, &start, &mut tracker);
+        let [
+            ProtocolObservation::CastStarted {
+                started_at_ms,
+                ends_at_ms,
+                ..
+            },
+        ] = start_obs.as_slice()
+        else {
+            panic!("ordinary cast")
+        };
+        let delta = |caster: u8, ms: u32| {
+            let mut b = vec![1, caster];
+            b.extend(ms.to_le_bytes());
+            b
+        };
+        assert!(observe(1, SMSG_SPELL_DELAYED, &delta(8, 500), &mut tracker).is_empty());
+        let shifted = observe(1, SMSG_SPELL_DELAYED, &delta(7, 500), &mut tracker);
+        assert!(
+            matches!(&shifted[..], [ProtocolObservation::CastUpdated {caster,ends_at_ms:new}] if *caster==p && new==&(ends_at_ms+500))
+        );
+        let now = std::time::Instant::now();
+        assert_eq!(
+            attended_cast_activity(SMSG_SPELL_DELAYED, &shifted[0], p, *started_at_ms, now),
+            Some(CastActivity::CastUntil(
+                now + std::time::Duration::from_millis(3500)
+            ))
+        );
+        let stop = |caster: u8, seq: u8, spell: u32| {
+            let mut b = vec![1, caster, seq];
+            b.extend(spell.to_le_bytes());
+            b.push(50);
+            b
+        };
+        for wrong in [
+            stop(7, 8, 133),
+            stop(8, 9, 133),
+            stop(7, 9, 116),
+            stop(7, 9, 133)[..7].to_vec(),
+        ] {
+            assert!(observe(1, SMSG_SPELL_FAILURE, &wrong, &mut tracker).is_empty());
+        }
+        let interrupted = observe(1, SMSG_SPELL_FAILURE, &stop(7, 9, 133), &mut tracker);
+        assert_eq!(
+            attended_cast_activity(SMSG_SPELL_FAILURE, &interrupted[0], p, *started_at_ms, now),
+            Some(CastActivity::Interrupted)
+        );
+        assert!(observe(1, SMSG_SPELL_FAILED_OTHER, &stop(7, 9, 133), &mut tracker).is_empty());
+        observe(1, SMSG_SPELL_START, &start, &mut tracker);
+        assert!(observe(2, SMSG_SPELL_DELAYED, &delta(7, 500), &mut tracker).is_empty());
+        observe(2, SMSG_SPELL_START, &start, &mut tracker);
+        let mut ch = vec![1, 7];
+        ch.extend(116_u32.to_le_bytes());
+        ch.extend(3000_u32.to_le_bytes());
+        observe(2, MSG_CHANNEL_START, &ch, &mut tracker);
+        assert!(observe(2, SMSG_SPELL_FAILED_OTHER, &stop(7, 9, 133), &mut tracker).is_empty());
     }
 
     #[test]
@@ -522,8 +682,25 @@ mod tests {
             [1_u32, 1, 0].into_iter().flat_map(u32::to_le_bytes),
         );
         assert!(!itemless(&nonempty));
+        let fixed_rows = |body: &[u8]| {
+            use wow_state::quests::QuestTurnInStage;
+            match parse_quest_offer_reward(body) {
+                Some(ProtocolObservation::QuestTurnInDialog { dialog, .. }) => match dialog.stage {
+                    QuestTurnInStage::OfferReward { fixed_rewards, .. } => fixed_rewards,
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        assert_eq!(fixed_rows(&nonempty).unwrap().items, [(1, 1)]);
+        assert_eq!(fixed_rows(&bytes).unwrap().items, []);
+        assert!(fixed_rows(&nonempty[..nonempty.len() - 1]).is_none());
+        let mut malformed = nonempty.clone();
+        malformed[guaranteed + 8..guaranteed + 12].fill(0);
+        assert!(fixed_rows(&malformed).is_none());
         bytes[guaranteed + 4 + 5 * 4..guaranteed + 4 + 6 * 4].copy_from_slice(&1_u32.to_le_bytes());
         assert!(!itemless(&bytes));
+        assert!(fixed_rows(&bytes).unwrap().has_reward_spell);
     }
 
     #[test]
@@ -690,7 +867,6 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_REMOVED_SPELL: u32 = 0x0203;
     const SMSG_AURA_UPDATE_ALL: u32 = 0x0495;
     const SMSG_AURA_UPDATE: u32 = 0x0496;
-    const SMSG_SPELL_COOLDOWN: u32 = 0x0134;
     const SMSG_SPELL_GO: u32 = 0x0132;
     const SMSG_SPELLLOGMISS: u32 = 0x024B;
     const SMSG_RESYNC_RUNES: u32 = 0x0487;
@@ -732,6 +908,7 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
         SMSG_LIST_INVENTORY => parse_vendor_list(body).into_iter().collect(),
         SMSG_BUY_ITEM => parse_vendor_buy_response(body).into_iter().collect(),
         SMSG_TRAINER_LIST => parse_trainer_list(body).into_iter().collect(),
+        0x0239 => parse_mail_take_result(body).into_iter().collect(),
         SMSG_MAIL_LIST_RESULT => parse_mail_list(body).into_iter().collect(),
         SMSG_BINDPOINTUPDATE => parse_homebind(body).into_iter().collect(),
         SMSG_RECEIVED_MAIL if body == [0, 0, 0, 0] => vec![ProtocolObservation::NewMailObserved],
@@ -763,7 +940,6 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
             .collect(),
         SMSG_AURA_UPDATE_ALL => parse_aura_update_all(body).into_iter().collect(),
         SMSG_AURA_UPDATE => parse_aura_update(body).into_iter().collect(),
-        SMSG_SPELL_COOLDOWN => parse_spell_cooldowns(body),
         SMSG_SPELL_START => parse_spell_start(body).into_iter().collect(),
         SMSG_SPELL_GO => parse_spell_go(body).into_iter().collect(),
         SMSG_SPELLLOGMISS => parse_spell_log_miss_evade(body),
@@ -1173,6 +1349,44 @@ fn parse_homebind(body: &[u8]) -> Option<ProtocolObservation> {
         })
 }
 
+/// Player::SendMailResult varies the tail by both response and outcome.
+/// Acknowledges this attempt only, not possession of the contents.
+fn parse_mail_take_result(body: &[u8]) -> Option<ProtocolObservation> {
+    let mail_id = u32_le_at(body, 0).filter(|id| *id != 0)?;
+    let attachment = match u32_le_at(body, 4)? {
+        1 => false, // MAIL_MONEY_TAKEN
+        2 => true,  // MAIL_ITEM_TAKEN
+        _ => return None,
+    };
+    let error = u32_le_at(body, 8).filter(|e| matches!(e, 0..=6 | 14..=19 | 21))?;
+    let expected = if error == 1 {
+        16
+    } else if attachment {
+        20
+    } else {
+        12
+    };
+    if body.len() != expected {
+        return None;
+    }
+    let item_low = if attachment && error != 1 {
+        let guid = u32_le_at(body, 12)?;
+        let count = u32_le_at(body, 16)?;
+        if error == 0 && (guid == 0 || count == 0) {
+            return None;
+        }
+        (guid != 0).then_some(guid)
+    } else {
+        None
+    };
+    Some(ProtocolObservation::MailTakeResult {
+        mail_id,
+        attachment,
+        accepted: error == 0,
+        item_low,
+    })
+}
+
 fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
     const MAX_MAILS: usize = 50;
     const MAX_ATTACHMENTS: usize = 12;
@@ -1189,12 +1403,9 @@ fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
         let size = usize::from(u16::from_le_bytes(
             body.get(cursor..cursor.checked_add(2)?)?.try_into().ok()?,
         ));
-        cursor = cursor.checked_add(2)?;
-        if size == 0 || size > body.len().saturating_sub(cursor) {
-            return None;
-        }
+        // The server includes the two-byte size itself in each mail record.
         let end = cursor.checked_add(size)?;
-        let mail = body.get(cursor..end)?;
+        let mail = body.get(cursor.checked_add(2)?..end)?;
         cursor = end;
         let mut offset = 0usize;
         let mail_id = read_u32(mail, &mut offset)?;
@@ -1219,25 +1430,36 @@ fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
             return None;
         }
         let mut attachments = std::collections::BTreeMap::new();
-        for _ in 0..attachment_count {
-            offset = offset.checked_add(1)?; // attachment slot
+        for slot in 0..attachment_count {
+            if usize::from(*mail.get(offset)?) != slot {
+                return None;
+            }
+            offset += 1;
             let low_guid = read_u32(mail, &mut offset)?;
             let item_id = read_u32(mail, &mut offset)?;
             offset = offset.checked_add(ATTACHMENT_ENCHANT_BYTES + 4 + 4)?;
-            let item_count = u32::from(*mail.get(offset)?);
-            offset += 1;
+            let item_count = read_u32(mail, &mut offset)?;
             offset = offset.checked_add(4 + 4 + 4 + 1)?;
-            if low_guid != 0 && item_id != 0 && item_count != 0 {
-                attachments.insert(
-                    low_guid,
-                    wow_state::inventory::MailAttachment {
-                        item_id,
-                        count: item_count,
-                    },
-                );
+            // The server writes an all-zero placeholder when its item no longer exists.
+            if (low_guid, item_id, item_count) == (0, 0, 0) {
+                continue;
             }
+            if low_guid == 0
+                || item_id == 0
+                || item_count == 0
+                || attachments.contains_key(&low_guid)
+            {
+                return None;
+            }
+            attachments.insert(
+                low_guid,
+                wow_state::inventory::MailAttachment {
+                    item_id,
+                    count: item_count,
+                },
+            );
         }
-        if offset > mail.len() || mail_id == 0 {
+        if offset != mail.len() || mail_id == 0 || mails.contains_key(&mail_id) {
             return None;
         }
         mails.insert(
@@ -1250,6 +1472,9 @@ fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
             },
         );
     }
+    if cursor != body.len() || u32::try_from(count).ok()? > total {
+        return None;
+    }
     Some(ProtocolObservation::Mailbox(
         wow_state::inventory::MailboxState {
             generation: 0,
@@ -1261,8 +1486,7 @@ fn parse_mail_list(body: &[u8]) -> Option<ProtocolObservation> {
 
 fn parse_spell_log_miss_evade(body: &[u8]) -> Vec<ProtocolObservation> {
     const MAX_TARGETS: usize = 64;
-    const SPELL_MISS_REFLECT: u8 = 7;
-    const SPELL_MISS_EVADE: u8 = 11;
+    const SPELL_MISS_EVADE: u8 = 6;
     let Some(spell) = u32_le_at(body, 0).filter(|&spell| spell != 0) else {
         return Vec::new();
     };
@@ -1272,7 +1496,7 @@ fn parse_spell_log_miss_evade(body: &[u8]) -> Vec<ProtocolObservation> {
     let Some(count) = u32_le_at(body, 13).and_then(|c| usize::try_from(c).ok()) else {
         return Vec::new();
     };
-    if count > MAX_TARGETS {
+    if count > MAX_TARGETS || body.len() != 17 + 9 * count {
         return Vec::new();
     }
     let mut cursor = 17;
@@ -1286,12 +1510,9 @@ fn parse_spell_log_miss_evade(body: &[u8]) -> Vec<ProtocolObservation> {
             return Vec::new();
         };
         cursor += 1;
-        if miss_info == SPELL_MISS_REFLECT {
-            if body.get(cursor).is_none() {
-                return Vec::new();
-            }
-            cursor += 1;
-        } else if miss_info == SPELL_MISS_EVADE && target != 0 {
+        // SMSG_SPELLLOGMISS always writes one result byte per victim.
+        // Only the separate SMSG_SPELL_GO miss list has a reflect tail.
+        if miss_info == SPELL_MISS_EVADE && target != 0 {
             evades.push(ProtocolObservation::SpellEvaded {
                 caster: EntityId(caster),
                 target: EntityId(target),
@@ -1499,6 +1720,150 @@ const SMSG_SPELL_START: u32 = 0x0131;
 const MSG_CHANNEL_START: u32 = 0x0139;
 const MSG_CHANNEL_UPDATE: u32 = 0x013A;
 
+/// Tracks only this connection's player ordinary cast. Delays carry no spell
+/// ID, so they must never create a hold or adjust another caster/channel.
+#[derive(Default)]
+pub(super) struct PlayerCastWireState {
+    world: Option<u64>,
+    current: Option<(EntityId, u8, u32, u64)>,
+}
+
+const SMSG_SPELL_FAILURE: u32 = 0x0133;
+const SMSG_SPELL_FAILED_OTHER: u32 = 0x02A6;
+const SMSG_SPELL_DELAYED: u32 = 0x01E2;
+pub(super) const SPELL_GO_OPCODE: u32 = 0x0132;
+
+pub(super) fn cast_prefix(body: &[u8]) -> Option<(EntityId, u8, u32, usize)> {
+    let mut at = 0;
+    read_packed_guid(body, &mut at)?;
+    let caster = EntityId(read_packed_guid(body, &mut at)?);
+    let count = *body.get(at)?;
+    at += 1;
+    let spell = read_u32(body, &mut at)?;
+    (caster.0 != 0 && spell != 0).then_some((caster, count, spell, at))
+}
+
+/// Accept only the ordinary targeted party-aura GO layout, with an exact target.
+/// A broadcast hit list alone cannot identify which member the client targeted.
+pub(super) fn party_buff_go(body: &[u8]) -> Option<(EntityId, u8, u32, EntityId)> {
+    let (caster, seq, spell, mut at) = cast_prefix(body)?;
+    let flags = read_u32(body, &mut at)?;
+    const POWER_LEFT: u32 = 0x800;
+    if flags & !(0x100 | POWER_LEFT | 0x40000) != 0 {
+        return None;
+    }
+    read_u32(body, &mut at)?; // server time
+    let hits = usize::from(*body.get(at)?);
+    at += 1 + 8 * hits;
+    let misses = *body.get(at)?;
+    at += 1;
+    for _ in 0..misses {
+        at += 8;
+        let reason = *body.get(at)?;
+        if reason > 11 {
+            return None;
+        }
+        at += 1 + usize::from(reason == 11);
+    }
+    if read_u32(body, &mut at)? != 2 {
+        return None;
+    } // explicit TARGET_FLAG_UNIT only
+    let target = EntityId(read_packed_guid(body, &mut at)?);
+    if flags & POWER_LEFT != 0 {
+        read_u32(body, &mut at)?;
+    }
+    (target.0 != 0 && at == body.len()).then_some((caster, seq, spell, target))
+}
+
+impl PlayerCastWireState {
+    pub(super) fn observe(
+        &mut self,
+        world: u64,
+        player: Option<EntityId>,
+        opcode: u32,
+        body: &[u8],
+        observations: &mut Vec<ProtocolObservation>,
+    ) {
+        if self.world != Some(world) || self.current.is_some_and(|(id, ..)| Some(id) != player) {
+            self.world = Some(world);
+            self.current = None;
+        }
+        let Some(player) = player else {
+            return;
+        };
+        match opcode {
+            SMSG_SPELL_START => {
+                if let (
+                    Some((id, seq, spell, _)),
+                    Some(ProtocolObservation::CastStarted {
+                        caster, ends_at_ms, ..
+                    }),
+                ) = (cast_prefix(body), observations.first())
+                    && id == player
+                    && *caster == player
+                {
+                    self.current = Some((id, seq, spell, *ends_at_ms));
+                }
+            }
+            MSG_CHANNEL_START if matches!(observations.first(), Some(ProtocolObservation::CastStarted { caster, .. }) if *caster == player) =>
+            {
+                self.current = None;
+            }
+            SMSG_SPELL_DELAYED => {
+                let mut at = 0;
+                let id = read_packed_guid(body, &mut at).map(EntityId);
+                let delay = read_u32(body, &mut at);
+                if let Some((caster, _, _, end)) = self.current.as_mut()
+                    && Some(*caster) == id
+                    && at == body.len()
+                    && let Some(delay) = delay.filter(|ms| *ms > 0)
+                {
+                    *end = end.saturating_add(u64::from(delay));
+                    observations.push(ProtocolObservation::CastUpdated {
+                        caster: *caster,
+                        ends_at_ms: *end,
+                    });
+                }
+            }
+            SMSG_SPELL_FAILURE | SMSG_SPELL_FAILED_OTHER => {
+                let mut at = 0;
+                let Some(caster) = read_packed_guid(body, &mut at).map(EntityId) else {
+                    return;
+                };
+                let Some(&count) = body.get(at) else {
+                    return;
+                };
+                at += 1;
+                let Some(spell) = read_u32(body, &mut at) else {
+                    return;
+                };
+                if body.len() == at + 1
+                    && self.current.is_some_and(|(id, seq, active, _)| {
+                        (id, seq, active) == (caster, count, spell)
+                    })
+                {
+                    self.current = None;
+                    // Ends only this observed cast. Not a successful spell-go.
+                    observations.push(ProtocolObservation::CastUpdated {
+                        caster,
+                        ends_at_ms: 0,
+                    });
+                }
+            }
+            SPELL_GO_OPCODE => {
+                if let Some((id, seq, spell, _)) = cast_prefix(body)
+                    && self.current.is_some_and(|(active, count, current, _)| {
+                        (active, count, current) == (id, seq, spell)
+                    })
+                {
+                    self.current = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The existing realm decoder produces one ordered cast/channel observation.
 /// A zero channel update clears only a previously started channel. -1 is
 /// the realm's indefinite channel, not a 49-day local timer.
@@ -1534,6 +1899,19 @@ pub(super) fn attended_cast_activity(
             _ => None,
         },
         ProtocolObservation::CastUpdated { caster, ends_at_ms }
+            if *caster == player && opcode == SMSG_SPELL_DELAYED =>
+        {
+            Some(CastActivity::CastUntil(deadline(*ends_at_ms)?))
+        }
+        ProtocolObservation::CastUpdated {
+            caster,
+            ends_at_ms: 0,
+        } if *caster == player
+            && matches!(opcode, SMSG_SPELL_FAILURE | SMSG_SPELL_FAILED_OTHER) =>
+        {
+            Some(CastActivity::Interrupted)
+        }
+        ProtocolObservation::CastUpdated { caster, ends_at_ms }
             if *caster == player && opcode == MSG_CHANNEL_UPDATE =>
         {
             Some(CastActivity::ChannelUpdate(if *ends_at_ms == 0 {
@@ -1547,11 +1925,7 @@ pub(super) fn attended_cast_activity(
 }
 
 fn parse_spell_start(body: &[u8]) -> Option<ProtocolObservation> {
-    let mut offset = 0usize;
-    read_packed_guid(body, &mut offset)?; // cast item or caster
-    let caster = EntityId(read_packed_guid(body, &mut offset)?);
-    offset = offset.checked_add(1)?; // cast count
-    let spell = read_u32(body, &mut offset)?;
+    let (caster, _, spell, mut offset) = cast_prefix(body)?;
     offset = offset.checked_add(4)?; // cast flags
     let remaining_ms = read_u32(body, &mut offset)?;
     cast_started(caster, spell, remaining_ms)
@@ -1636,8 +2010,14 @@ pub(super) fn parse_reclaim_delay(body: &[u8]) -> Option<ProtocolObservation> {
     })
 }
 
-pub(super) fn parse_spell_cooldowns(body: &[u8]) -> Vec<ProtocolObservation> {
-    if body.len() < 9 {
+pub(super) fn parse_spell_cooldowns(
+    body: &[u8],
+    player: Option<EntityId>,
+) -> Vec<ProtocolObservation> {
+    if body.len() < 17
+        || !(body.len() - 9).is_multiple_of(8)
+        || player.is_none_or(|id| id.0 == 0 || u64_le_at(body, 0) != Some(id.0))
+    {
         return Vec::new();
     }
     let now = Millis::wall_clock_now().0;
@@ -2047,7 +2427,7 @@ pub(super) fn parse_quest_request_items(body: &[u8]) -> Option<ProtocolObservati
 }
 
 pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservation> {
-    use wow_state::quests::{QuestTurnInDialog, QuestTurnInStage};
+    use wow_state::quests::{FixedQuestRewards, QuestTurnInDialog, QuestTurnInStage};
     let giver = read_guid(body, 0)?;
     let quest = u32_le_at(body, 8)?;
     let mut offset = 12usize;
@@ -2079,18 +2459,39 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
         reward_counts.push(count);
         offset = offset.checked_add(12)?;
     }
-    // Matching AzerothCore PlayerMenu::SendQuestGiverOfferReward writes
-    // guaranteed-item count/12-byte entries, eleven reward words and three
-    // arrays of five reputation words after the choice list. Only an exact
-    // complete itemless offer proves that no reward inventory slot is needed.
-    // Legacy/truncated observations may still supply choice IDs, but cannot
-    // grant the itemless exception.
+    // AzerothCore writes up to four guaranteed item rows, eleven reward
+    // words, then three five-word reputation arrays. Only the exact complete
+    // tail can prove which fixed items, or none, will accompany the choice.
+    let fixed_rewards = (|| {
+        let count = u32_le_at(body, offset)? as usize;
+        let rows = offset.checked_add(4)?;
+        let tail = rows.checked_add(count.checked_mul(12)?)?;
+        if count > 4
+            || tail.checked_add((11 + 3 * 5) * 4) != Some(body.len())
+            || giver.0 == 0
+            || quest == 0
+        {
+            return None;
+        }
+        let mut items = Vec::with_capacity(count);
+        for n in 0..count {
+            let row = rows + n * 12;
+            let (item, quantity) = (u32_le_at(body, row)?, u32_le_at(body, row + 4)?);
+            if item == 0 || quantity == 0 {
+                return None;
+            }
+            items.push((item, quantity));
+        }
+        Some(FixedQuestRewards {
+            items,
+            has_reward_spell: u32_le_at(body, tail + 5 * 4)? != 0
+                || u32_le_at(body, tail + 6 * 4)? != 0,
+        })
+    })();
     let itemless = choice_count == 0
-        && u32_le_at(body, offset) == Some(0)
-        && offset.checked_add(4 + (11 + 3 * 5) * 4) == Some(body.len())
-        && u32_le_at(body, offset + 4 + 5 * 4) == Some(0) // reward spell
-        && u32_le_at(body, offset + 4 + 6 * 4) == Some(0) // reward spell cast
-        && giver.0 != 0 && quest != 0;
+        && fixed_rewards
+            .as_ref()
+            .is_some_and(|fixed| fixed.items.is_empty() && !fixed.has_reward_spell);
     Some(ProtocolObservation::QuestTurnInDialog {
         quest,
         dialog: QuestTurnInDialog {
@@ -2098,6 +2499,7 @@ pub(super) fn parse_quest_offer_reward(body: &[u8]) -> Option<ProtocolObservatio
             stage: QuestTurnInStage::OfferReward {
                 reward_items,
                 reward_counts,
+                fixed_rewards,
                 itemless,
             },
         },

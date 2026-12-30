@@ -121,9 +121,13 @@ Use the repository service script to keep the supervisor running after the termi
 ./tools/wow-bot-service.sh status
 ./tools/wow-bot-service.sh restart
 ./tools/wow-bot-service.sh stop
+# Select a different existing configuration explicitly.
+./tools/wow-bot-service.sh restart --config /path/to/config.toml
 ```
 
-The service script uses Rust `wowctl service-files` helpers to generate its macOS plist and stage matching binaries. Those helpers do not invoke Python or start the service.
+For start or restart without `--config`, the script selects the existing adjacent `config.toml` first. If that file is absent, it selects the existing `wow-bot-data/config.json`. A supplied path is authoritative: an invalid path does not fall back to a different profile. Check the enabled profiles in the selected configuration or its TOML roster before starting a service.
+
+The script uses the offline Rust `wowctl service-files` helpers to stage matching binaries, validate the selected private configuration, enabled roster and runtime-data paths, and generate the launchd plist. On preflight failure it leaves an existing service and its installed files alone. Preflight does not create settings, change configuration file permissions, check realm readiness, or start or stop services.
 
 The supervisor log remains at `wow-bot-data/logs/wow-bot.log`. Launchd captures stdout and stderr at `wow-bot/tmp/logs/supervisor-console.log`.
 

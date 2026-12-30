@@ -7,13 +7,18 @@ use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(any(unix, test))]
 const BINARIES: [&str; 2] = ["wow-bot-supervisor", "wow-bot-worker"];
-#[cfg(any(unix, test))]
-use std::path::PathBuf;
+use wow_infra::config::{
+    app::AppConfig,
+    data_dir::AppPaths,
+    source::load_toml_with_notices,
+    startup_paths::{default_config_path, select_explicit_config},
+    validation::validate_runtime_data,
+};
 
 const SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -34,10 +39,10 @@ pub fn command() -> Command {
                         "data",
                         "console-log",
                         "label",
-                        "service-config",
                     ]
                     .map(required),
-                ),
+                )
+                .arg(Arg::new("service-config").long("service-config")),
         )
         .subcommand(
             Command::new("stage")
@@ -54,17 +59,31 @@ pub fn run(args: &ArgMatches) -> Result<()> {
     match args.subcommand() {
         Some(("plist", args)) => {
             let output = Path::new(required(args, "plist-path")?);
+            let root = required(args, "root")?;
+            let data = required(args, "data")?;
+            let explicit = args.get_one::<String>("service-config").map(Path::new);
+            let (config, enabled) =
+                check_service_config(Path::new(root), Path::new(data), explicit)?;
+            let config_argument = config
+                .to_str()
+                .context("service config path is not UTF-8")?;
             let xml = write_job_xml(
-                required(args, "root")?,
+                root,
                 required(args, "supervisor")?,
                 required(args, "worker")?,
-                required(args, "data")?,
+                data,
                 required(args, "console-log")?,
                 required(args, "label")?,
-                required(args, "service-config")?,
+                config_argument,
             )?;
             fs::write(output, xml)
-                .with_context(|| format!("write supervisor property list {}", output.display()))
+                .with_context(|| format!("write supervisor property list {}", output.display()))?;
+            println!(
+                "Validated background configuration {} ({} enabled bot profiles).",
+                config.display(),
+                enabled
+            );
+            Ok(())
         }
         Some(("stage", args)) => {
             let artifacts = Path::new(required(args, "artifacts")?);
@@ -81,6 +100,81 @@ fn required<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str> {
     args.get_one::<String>(name)
         .map(String::as_str)
         .with_context(|| format!("missing --{name}"))
+}
+
+/// Match the supervisor's noninteractive config selection without creating
+/// defaults, changing credential permissions, or connecting to any service.
+fn check_service_config(
+    root: &Path,
+    data: &Path,
+    explicit: Option<&Path>,
+) -> Result<(PathBuf, usize)> {
+    ensure!(
+        root.is_absolute() && data.is_absolute(),
+        "service root and data paths must be absolute"
+    );
+    let app_paths = AppPaths::from_root(data);
+    let selected = match explicit {
+        Some(path) => {
+            ensure!(!path.as_os_str().is_empty(), "empty service config path");
+            root.join(path)
+        }
+        None => default_config_path(&app_paths, Some(root)),
+    };
+    let config_path = select_explicit_config(selected, false, |_, _| {
+        bail!("background service configuration cannot prompt")
+    })?;
+    let mut config = if config_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        // Retain the public diagnostic from the loader but not its parse
+        // source snippets, which can contain private credential values.
+        load_toml_with_notices(&config_path)
+            .map_err(|error| anyhow::anyhow!("invalid service configuration or roster: {error}"))?
+            .0
+    } else {
+        ensure!(
+            wow_infra::security::paths::inspect_private_regular_file(&config_path)
+                .with_context(|| format!(
+                    "inspect service configuration {}",
+                    config_path.display()
+                ))?
+                .is_some(),
+            "service configuration disappeared: {}",
+            config_path.display()
+        );
+        AppConfig::load(&config_path).map_err(|_| {
+            anyhow::anyhow!(
+                "invalid JSON service configuration {}",
+                config_path.display()
+            )
+        })?
+    };
+    let enabled = config
+        .accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .count();
+    ensure!(enabled != 0, "no enabled bot account is configured");
+
+    // Relative JSON runtime paths are interpreted by the supervisor from the
+    // launch job's WorkingDirectory, not the caller's current directory.
+    let assets = &mut config.runtime.runtime_data;
+    assets.root = root.join(&assets.root);
+    for path in [
+        &mut assets.dbc,
+        &mut assets.maps,
+        &mut assets.vmaps,
+        &mut assets.mmaps,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *path = root.join(&*path);
+    }
+    validate_runtime_data(&config.runtime).map_err(anyhow::Error::msg)?;
+    Ok((config_path, enabled))
 }
 
 fn write_job_xml(

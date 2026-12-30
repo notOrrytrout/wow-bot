@@ -24,6 +24,14 @@ pub struct QuestOffer {
     pub icon: u32,
 }
 
+/// Inventory information from the complete server reward offer, independent
+/// of the ordered user choice. Spell effects can carry additional rewards.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FixedQuestRewards {
+    pub items: Vec<(u32, u32)>,
+    pub has_reward_spell: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum QuestTurnInStage {
     RequestItems {
@@ -35,6 +43,9 @@ pub enum QuestTurnInStage {
         /// Historical observations without quantities cannot compare proceeds.
         #[serde(default)]
         reward_counts: Vec<u32>,
+        /// Incomplete or historical offers cannot prove the absence of fixed items.
+        #[serde(default)]
+        fixed_rewards: Option<FixedQuestRewards>,
         // True only for the complete validated server offer with no item
         // choices, guaranteed items, or reward spell. Historical/incomplete
         // observations default to unknown, not proof of an itemless reward.
@@ -67,7 +78,9 @@ impl QuestTurnInStage {
     }
 
     pub fn proven_itemless(&self) -> bool {
-        matches!(self, Self::OfferReward { reward_items, reward_counts, itemless: true } if reward_items.is_empty() && reward_counts.is_empty())
+        matches!(self, Self::OfferReward { reward_items, reward_counts, fixed_rewards, itemless: true }
+            if reward_items.is_empty() && reward_counts.is_empty()
+                && fixed_rewards.as_ref().is_none_or(|fixed| fixed.items.is_empty() && !fixed.has_reward_spell))
     }
 }
 
@@ -152,6 +165,7 @@ mod tests {
                 QuestTurnInStage::OfferReward {
                     reward_counts: vec![1; reward_items.len()],
                     reward_items,
+                    fixed_rewards: None,
                     itemless
                 }
                 .proven_itemless(),
@@ -170,6 +184,7 @@ mod tests {
         let offer = QuestTurnInStage::OfferReward {
             reward_items: vec![11475, 2690],
             reward_counts: vec![1, 1],
+            fixed_rewards: None,
             itemless: false,
         };
         assert!(offer.valid_reward_index(0));
@@ -184,6 +199,7 @@ mod tests {
         let itemless = QuestTurnInStage::OfferReward {
             reward_items: vec![],
             reward_counts: vec![],
+            fixed_rewards: None,
             itemless: true,
         };
         assert!(itemless.valid_reward_index(0));

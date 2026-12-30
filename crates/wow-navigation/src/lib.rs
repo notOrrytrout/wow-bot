@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod asset;
 pub mod controller;
 pub mod detour;
 pub mod environment;

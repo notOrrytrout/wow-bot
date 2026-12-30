@@ -11,7 +11,7 @@ PLIST="$SERVICE_DIR/com.wowbot.supervisor.plist"
 BOOTSTRAP_PLIST="$SERVICE_DIR/com.wowbot.supervisor.$(id -u).plist"
 LABEL="com.wowbot.supervisor"
 DOMAIN="gui/$(id -u)"
-CONFIG="$(cd "$ROOT/.." && pwd)/config.toml"
+CONFIG_ARGS=()
 SERVICE_BIN_DIR="$TMP_ROOT/bin-$(id -u)"
 SERVICE_SUPERVISOR="$SERVICE_BIN_DIR/wow-bot-supervisor"
 SERVICE_WORKER="$SERVICE_BIN_DIR/wow-bot-worker"
@@ -27,10 +27,18 @@ service_files() {
   (cd "$ROOT" && cargo run --quiet --locked -p wowctl -- service-files "$@")
 }
 
-write_plist() {
-  service_files plist --plist-path "$PLIST" --root "$ROOT" \
+prepare_service() {
+  stage_binaries || return 1
+  # Validate the exact configuration and roster used by launchd, and finish
+  # generating the job before unloading an existing service.
+  local staged_plist="$STAGED_BINARIES/supervisor.plist"
+  if ! service_files plist --plist-path "$staged_plist" --root "$ROOT" \
     --supervisor "$SERVICE_SUPERVISOR" --worker "$SERVICE_WORKER" \
-    --data "$DATA" --console-log "$CONSOLE_LOG" --label "$LABEL" --service-config "$CONFIG"
+    --data "$DATA" --console-log "$CONSOLE_LOG" --label "$LABEL" "${CONFIG_ARGS[@]}" \
+    || ! /usr/bin/plutil -lint -- "$staged_plist"; then
+    cleanup_staged_binaries
+    return 1
+  fi
 }
 
 loaded() {
@@ -75,15 +83,15 @@ start_service() {
     return
   fi
   if [[ -z "$STAGED_BINARIES" ]]; then
-    stage_binaries || return 1
+    prepare_service || return 1
   fi
   if loaded; then
     print "Removing the loaded wow-bot service that is not running."
     launchctl bootout "$DOMAIN/$LABEL"
   fi
-  install_staged_binaries
-  write_plist
+  mv -f -- "$STAGED_BINARIES/supervisor.plist" "$PLIST"
   cp "$PLIST" "$BOOTSTRAP_PLIST"
+  install_staged_binaries
   rm -f -- "$READY_MARKER"
   launchctl bootstrap "$DOMAIN" "$BOOTSTRAP_PLIST"
   # Bootstrap acceptance and worker readiness are separate evidence. Do not
@@ -103,8 +111,9 @@ stop_service() {
 }
 
 restart_service() {
-  # Build and stage both binaries before interrupting the working service.
-  stage_binaries || return 1
+  # Stage both binaries and validate the launch job before interrupting the
+  # working service. Reuse this exact job in start_service.
+  prepare_service || return 1
   stop_service
   if loaded; then
     print -u2 "Service is still loaded; restart deferred until launchctl confirms unload."
@@ -156,10 +165,27 @@ report_startup_state() {
   fi
 }
 
-case "${1:-status}" in
+usage() {
+  print -u2 "usage: $0 {start|restart} [--config path] | {stop|status}"
+  exit 2
+}
+
+ACTION="${1:-status}"
+if (( $# > 0 )); then shift; fi
+if (( $# > 0 )); then
+  [[ "$ACTION" == start || "$ACTION" == restart ]] || usage
+  (( $# == 2 )) && [[ "$1" == --config && -n "$2" ]] || usage
+  # Resolve an explicit relative path from the caller's working directory;
+  # launchd will use a different working directory when loading the job.
+  config_path="$2"
+  [[ "$config_path" == /* ]] || config_path="$(pwd -P)/$config_path"
+  CONFIG_ARGS=(--service-config "$config_path")
+fi
+
+case "$ACTION" in
   start) start_service ;;
   stop) stop_service ;;
   restart) restart_service ;;
   status) status_service ;;
-  *) print -u2 "usage: $0 {start|stop|restart|status}"; exit 2 ;;
+  *) usage ;;
 esac

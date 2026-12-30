@@ -156,6 +156,21 @@ impl MovementController {
         self.entrance_catalog = EntranceCatalog::read(root).map(Arc::new);
     }
 
+    /// Test or inspect the loaded site's asset evidence without selecting a route.
+    /// A current catalog alone is never movement or directional crossing authority.
+    pub fn entrance_site_current(&self, map: u32, grid: [u32; 2], model: &str) -> bool {
+        self.terrain.maps_dir().parent().is_some_and(|root| {
+            self.entrance_catalog.as_ref().is_some_and(|catalog| {
+                catalog.sites.iter().any(|site| {
+                    site.map == map
+                        && site.grid == grid
+                        && site.model == model
+                        && site.current(root)
+                })
+            })
+        })
+    }
+
     /// Explicit offline operation. Use the same parsed assets and exact
     /// positive ground executor, not a separate geometry implementation.
     pub fn generate_entrance_catalog(

@@ -31,12 +31,7 @@ pub struct TerrainSampler {
 }
 
 type CachedTerrainTile = (AssetIdentity, Arc<TerrainTile>);
-pub(crate) type AssetIdentity = (u64, std::time::SystemTime);
-
-pub(crate) fn asset_identity(path: &Path) -> Option<AssetIdentity> {
-    let metadata = fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
-}
+pub(crate) use crate::asset::{AssetIdentity, asset_identity};
 
 impl TerrainSampler {
     pub fn new(maps_dir: impl Into<PathBuf>) -> Result<Self, NavigationError> {

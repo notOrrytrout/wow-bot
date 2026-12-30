@@ -593,6 +593,15 @@ mod tests {
 
     #[tokio::test]
     async fn auction_surplus_uses_verified_fee_and_quote_through_scheduler_once() {
+        auction_listing_scenario(false).await;
+    }
+
+    #[tokio::test]
+    async fn auction_listing_prequeue_rejection_is_not_an_ambiguous_sale() {
+        auction_listing_scenario(true).await;
+    }
+
+    async fn auction_listing_scenario(rejected: bool) {
         use wow_state::inventory::{
             AuctionInspection, AuctionMarketRow, AuctionOwnedEvidence, AuctionSessionScope,
             AuctionTemplateEvidence, ItemTemplateMetadata,
@@ -849,17 +858,50 @@ mod tests {
             &snapshot, &poor
         ));
         assert!(engine.tick_auction_surplus(&snapshot).await.is_some());
-        assert!(
-            matches!(out.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::AuctionListSurplus(_)))
-        );
+        let WorkerToProxy::Action(listing) = out.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            listing.command(),
+            GameplayCommand::AuctionListSurplus(_)
+        ));
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: ActionId(listing.id().0 + 1),
+                accepted: false,
+            })
+            .await;
+        assert!(engine.auction_attempt.is_some());
+        if !rejected {
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: listing.id(),
+                    accepted: true,
+                })
+                .await;
+        }
+        engine
+            .handle(LaneMessage::DebugTransportResult {
+                action: listing.id(),
+                accepted: false,
+            })
+            .await;
+        assert_eq!(engine.auction_attempt.is_none(), rejected);
         assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
         // Simulate a new world with the same still-observed stack but no
         // definitive listing result. Never replay that physical listing.
         engine.state.authoritative.session.world_entry_revision = Some(StateRevision(2));
         engine.state.authoritative.inventory.auction.inspection = None;
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
-        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
-        assert!(engine.auction_ambiguous.contains(&(1, guid)));
+        let next = engine.tick_auction_surplus(&snapshot).await;
+        assert_eq!(engine.auction_ambiguous.contains(&(1, guid)), !rejected);
+        if rejected {
+            assert!(
+                !matches!(out.try_recv(),Ok(WorkerToProxy::Action(a)) if matches!(a.command(),GameplayCommand::AuctionListSurplus(_)))
+            );
+            return;
+        }
+        assert!(next.is_none());
         assert!(
             out.try_recv().is_err(),
             "ambiguous sale did not replay on re-entry"

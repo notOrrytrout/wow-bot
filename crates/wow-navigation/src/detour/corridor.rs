@@ -3,7 +3,7 @@
 use super::format::*;
 use super::graph::{loaded_polygon_center, portal_midpoint};
 use super::*;
-use crate::terrain::AssetIdentity;
+use crate::asset::MetadataIdentity as AssetIdentity;
 use wow_domain::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

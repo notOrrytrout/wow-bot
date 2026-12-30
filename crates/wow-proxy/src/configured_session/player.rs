@@ -50,6 +50,7 @@ pub enum ChannelHold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastActivity {
     CastUntil(Instant),
+    Interrupted,
     ChannelStart(ChannelHold),
     ChannelUpdate(Option<ChannelHold>),
 }
@@ -118,6 +119,7 @@ impl PlayerPresence {
             CastActivity::CastUntil(end) => {
                 self.cast_until = Some(self.cast_until.map_or(end, |old| end.max(old)));
             }
+            CastActivity::Interrupted => self.cast_until = None,
             CastActivity::ChannelStart(hold) => self.channel = Some(hold),
             // The ordered realm stream reports this caster's one channel.
             // An update cannot start a hold or clear an ordinary cast.
@@ -194,6 +196,24 @@ mod tests {
         assert!(!refresh_player_movement_grace(true, false, true, 0x0801));
         assert!(!refresh_player_movement_grace(true, false, true, 0x1000));
         assert!(refresh_player_movement_grace(true, true, false, 0));
+    }
+
+    #[test]
+    fn ordinary_interrupt_does_not_clear_manual_off_idle_or_channel() {
+        let now = Instant::now();
+        let mut player = PlayerPresence::new(Duration::from_secs(2));
+        player.moved(now);
+        player.observe_cast(CastActivity::CastUntil(now + Duration::from_millis(3500)));
+        assert!(!player.should_resume(now + Duration::from_millis(3100)));
+        player.observe_cast(CastActivity::ChannelStart(ChannelHold::UntilRealmEnd));
+        player.observe_cast(CastActivity::Interrupted);
+        assert!(!player.should_resume(now + Duration::from_secs(10)));
+        player.observe_cast(CastActivity::ChannelUpdate(None));
+        assert!(!player.should_resume(now + Duration::from_secs(1)));
+        assert!(player.should_resume(now + Duration::from_secs(2)));
+        player.bot_off();
+        player.observe_cast(CastActivity::Interrupted);
+        assert!(!player.should_resume(now + Duration::from_secs(10)));
     }
 
     #[test]

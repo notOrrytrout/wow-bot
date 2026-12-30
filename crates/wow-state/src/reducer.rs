@@ -1098,6 +1098,7 @@ pub fn reduce_with_movement_provenance(
                 delta.changed.push("session".into());
             }
         }
+        ProtocolObservation::MailTakeResult { .. } => {}
         ProtocolObservation::Mailbox(mailbox) => {
             state.session.new_mail = false;
             delta.changed.push("session".into());

@@ -2531,6 +2531,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![11475, 2690],
                     reward_counts: vec![1, 1],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },

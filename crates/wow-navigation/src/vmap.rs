@@ -23,8 +23,8 @@ const ORIGIN: f32 = 32.0 * crate::terrain::GRID_SIZE;
 pub(crate) const FLOOR_MATCH_YARDS: f32 = 1.5;
 const CONTACT_EPSILON: f64 = 0.06;
 const SUPPORT_MATCH_YARDS: f64 = 0.20;
-const MAX_TILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_TILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLACEMENTS: usize = 50_000;
 const MAX_CACHED_FACES: usize = 1_000_000;
 const MAX_MODEL_FACES: usize = MAX_CACHED_FACES;
@@ -629,6 +629,9 @@ impl FloorCache {
         } else {
             let mut header = [0; 13];
             fs::File::open(&path).ok()?.read_exact(&mut header).ok()?;
+            if !identity.1.matches_bytes(&header) {
+                return None;
+            }
             let tiled = &header[..8] == b"VMAP_4.8" && header[8] == 1 && &header[9..] == b"NODE";
             if asset_identity(&path) != Some(identity) {
                 return None;
@@ -654,6 +657,9 @@ impl FloorCache {
             return None;
         }
         let bytes = fs::read(path).ok()?;
+        if !identity.1.matches_bytes(&bytes) {
+            return None;
+        }
         let placements = Arc::new(placements(path.parent()?, &bytes).ok()?);
         if asset_identity(path) != Some(identity) {
             return None;
@@ -681,6 +687,9 @@ impl FloorCache {
                 return None;
             }
             let bytes = fs::read(path).ok()?;
+            if !identity?.1.matches_bytes(&bytes) {
+                return None;
+            }
             let model = model_faces(&bytes).ok()?;
             if asset_identity(path) != identity || model.face_count == 0 {
                 return None;
@@ -1599,6 +1608,60 @@ mod tests {
             slope_degrees: 60.,
             climb: 1.6,
         }
+    }
+
+    #[test]
+    fn cache_and_retained_evidence_reject_same_size_same_mtime_wall_replacement() {
+        let root = FixtureDirectory::new();
+        let tree = root.0.join("000.vmtree");
+        let tile = root.0.join("000_32_31.vmtile");
+        fs::write(&tree, b"VMAP_4.8\x01NODE").unwrap();
+        fs::write(
+            root.0.join("fixture.m2.vmo"),
+            model_bytes([[0., -1., 0.], [0., 1., 0.], [0., 0., 2.]]),
+        )
+        .unwrap();
+        let write_wall = |x: f32| {
+            fs::write(
+                &tile,
+                tile_bytes("fixture.m2", 5, [x, -10., 0.], [x, -11., 0.], [x, -9., 2.]),
+            )
+            .unwrap()
+        };
+        let query = |c: &mut FloorCache| {
+            c.clearance(
+                &root.0,
+                0,
+                Vec3::new(10., -10., 0.),
+                Vec3::new(11.5, -10., 0.),
+                agent(),
+            )
+        };
+        let mut cache = FloorCache::default();
+        write_wall(40.);
+        let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(123456789);
+        let set_stamp = || {
+            fs::File::options()
+                .write(true)
+                .open(&tile)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap()
+        };
+        set_stamp();
+        let before = asset_identity(&tile).unwrap();
+        assert_eq!(query(&mut cache), StaticClearance::Clear);
+        write_wall(11.);
+        set_stamp();
+        let after = asset_identity(&tile).unwrap();
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1.modified(), after.1.modified());
+        assert_ne!(before, after);
+        let current = query(&mut FloorCache::default());
+        let cached = query(&mut cache);
+
+        assert_eq!(current, StaticClearance::Blocked);
+        assert_eq!(cached, current);
     }
 
     struct FixtureDirectory(PathBuf);

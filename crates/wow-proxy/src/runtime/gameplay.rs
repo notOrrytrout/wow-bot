@@ -426,6 +426,7 @@ pub(super) fn parse_cast_failed(body: &[u8]) -> Option<(u8, u32, u8)> {
 /// One unresolved exact spell request per spell. Different spells can proceed,
 /// but absence of a result does not permit duplicating the same request.
 pub(super) struct PendingBotCast {
+    pub ranked_buff: bool,
     pub cast_count: u8,
     pub target: Option<EntityId>,
     pub caster: Option<EntityId>,

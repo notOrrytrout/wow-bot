@@ -2967,8 +2967,8 @@ impl VisionAssetEvidence {
             && self.collect(next.assets.iter().map(|(path, id)| (path.clone(), *id)))
     }
 
-    pub(crate) fn from_exact_assets(
-        assets: impl IntoIterator<Item = (std::path::PathBuf, crate::terrain::AssetIdentity)>,
+    pub(crate) fn from_exact_assets<T: Into<crate::asset::AssetRevision>>(
+        assets: impl IntoIterator<Item = (std::path::PathBuf, (u64, T))>,
     ) -> Option<Self> {
         let mut token = Self {
             origin_surface: None,
@@ -2978,11 +2978,12 @@ impl VisionAssetEvidence {
     }
 
     const MAX_ASSETS: usize = 64;
-    fn collect(
+    fn collect<T: Into<crate::asset::AssetRevision>>(
         &mut self,
-        assets: impl IntoIterator<Item = (std::path::PathBuf, crate::terrain::AssetIdentity)>,
+        assets: impl IntoIterator<Item = (std::path::PathBuf, (u64, T))>,
     ) -> bool {
-        for (path, identity) in assets {
+        for (path, (len, revision)) in assets {
+            let identity = (len, revision.into());
             if self.assets.get(&path).is_some_and(|old| *old != identity) {
                 return false;
             }
@@ -9871,7 +9872,7 @@ impl MovementController {
                     || !portal
                         .assets
                         .iter()
-                        .all(|(p, id)| crate::terrain::asset_identity(p) == Some(*id))
+                        .all(|(p, id)| crate::asset::metadata_identity(p) == Some(*id))
                     || !portal.sides.iter().zip(pair).all(|(p, s)| {
                         nav.exact_own_ground_surface_current(s, xyz(p.point))
                             .is_some()
@@ -10038,10 +10039,9 @@ impl MovementController {
             if nav
                 .exact_own_ground_surface_current(pair[1], [x, y, z])
                 .is_some()
-                && portal
-                    .assets
-                    .iter()
-                    .all(|(path, identity)| crate::terrain::asset_identity(path) == Some(*identity))
+                && portal.assets.iter().all(|(path, identity)| {
+                    crate::asset::metadata_identity(path) == Some(*identity)
+                })
             {
                 contacts.push((index, point));
             }
@@ -10127,7 +10127,7 @@ impl MovementController {
             }) && portal
                 .assets
                 .iter()
-                .all(|(p, i)| crate::terrain::asset_identity(p) == Some(*i))
+                .all(|(p, i)| crate::asset::metadata_identity(p) == Some(*i))
                 && !contacts.contains(&portal.sides)
             {
                 contacts.push(portal.sides);
@@ -10163,7 +10163,7 @@ impl MovementController {
             || !next_portal
                 .assets
                 .iter()
-                .all(|(p, i)| crate::terrain::asset_identity(p) == Some(*i))
+                .all(|(p, i)| crate::asset::metadata_identity(p) == Some(*i))
         {
             return None;
         }

@@ -38,6 +38,94 @@ pub(crate) fn observed_backpack_item(
         .filter(|instance| observed_backpack_row(inventory, guid, instance))
 }
 
+/// Conservative space for receiving these items in the base backpack.
+/// Equipped bags, equipment slots and newly consumed quest items are not
+/// counted as vacant backpack space. A known level/restriction rejection by
+/// the server remains authoritative; this is only a storage check.
+pub(crate) fn backpack_slots_for_delivery(
+    inventory: &InventoryState,
+    quantities: impl IntoIterator<Item = (u32, u32)>,
+) -> Option<u32> {
+    let mut totals = BTreeMap::<u32, u32>::new();
+    for (item, count) in quantities {
+        if item == 0 || count == 0 {
+            return None;
+        }
+        let total = totals.entry(item).or_default();
+        *total = total.checked_add(count)?;
+    }
+
+    // Vacancies and item rows are published separately. Credit partial stacks
+    // only if the two observations agree and every occupied slot is resolved.
+    let observed = observed_backpack_items(inventory).collect::<Vec<_>>();
+    let can_merge = inventory.free_slots_authoritative
+        && inventory.instances_authoritative
+        && inventory.current_loot.is_none()
+        && observed.len() == inventory.instances.len()
+        && observed.len() + usize::from(inventory.free_slots)
+            == super::bank::BACKPACK_SLOT_RANGE.count()
+        && observed
+            .iter()
+            .map(|instance| instance.backpack_slot)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == observed.len();
+
+    totals.into_iter().try_fold(0u32, |slots, (item, count)| {
+        let template = inventory
+            .item_metadata
+            .get(&item)
+            .and_then(|metadata| metadata.auction_template);
+        if let Some(limit) = template
+            .map(|template| template.max_count)
+            .filter(|limit| *limit > 0 && *limit < i32::MAX)
+        {
+            let limit = limit as u32;
+            // A carried lower bound can prove a unique-count violation, but
+            // cannot prove eligibility against bank/equipment or category caps.
+            let backpack_count = if can_merge {
+                observed
+                    .iter()
+                    .filter(|instance| instance.item == item)
+                    .fold(0u32, |total, instance| total.saturating_add(instance.count))
+            } else {
+                0
+            };
+            let owned = inventory
+                .carried_count(item)
+                .unwrap_or(0)
+                .max(backpack_count);
+            if count > limit.saturating_sub(owned) {
+                return None;
+            }
+        }
+        // Legacy or nonpositive template counts do not provide finite stack
+        // proof. Keep the old conservative one-slot-per-unit estimate.
+        let stack = template
+            .and_then(|template| u32::try_from(template.stackable).ok())
+            .filter(|stack| *stack != 0)
+            .unwrap_or(1)
+            .min(i32::MAX as u32 - 1);
+        // ITEM_FLAG_HAS_LOOT containers can refuse merges even when partially
+        // filled. No credit from currently looted or unverified instances.
+        const ITEM_FLAG_HAS_LOOT: u32 = 4;
+        let remaining = if can_merge
+            && stack > 1
+            && template.is_some_and(|it| it.flags & ITEM_FLAG_HAS_LOOT == 0)
+        {
+            observed
+                .iter()
+                .filter(|instance| instance.item == item)
+                .fold(count, |left, instance| {
+                    left.saturating_sub(stack.saturating_sub(instance.count))
+                })
+        } else {
+            count
+        };
+        slots.checked_add(remaining.div_ceil(stack))
+    })
+}
+
 /// Check total quantities across repeated rows; never wrap an oversized request.
 pub(crate) fn has_item_quantities(
     state: &Snapshot,
@@ -99,6 +187,101 @@ mod tests {
                 "GUID {i}",
             );
         }
+    }
+
+    #[test]
+    fn delivery_uses_same_item_stacks_only_with_coherent_occupancy() {
+        use wow_state::inventory::{AuctionTemplateEvidence, ItemTemplateMetadata};
+        let item = 11;
+        let mut inventory = InventoryState {
+            free_slots: 1,
+            free_slots_authoritative: true,
+            instances_authoritative: true,
+            ..Default::default()
+        };
+        for slot in 23u8..=37 {
+            let guid = EntityId(u64::from(slot));
+            inventory.instances.insert(
+                guid,
+                InventoryItemInstance {
+                    item: if slot == 23 { item } else { 12 },
+                    count: if slot == 23 { 18 } else { 1 },
+                    guid,
+                    backpack_slot: slot,
+                },
+            );
+        }
+        inventory.item_metadata.insert(
+            item,
+            ItemTemplateMetadata {
+                auction_template: Some(AuctionTemplateEvidence {
+                    flags: 0,
+                    flags2: 0,
+                    bonding: 0,
+                    max_count: 0,
+                    stackable: 20,
+                }),
+                ..Default::default()
+            },
+        );
+        let slots =
+            |inv: &InventoryState, quantity| backpack_slots_for_delivery(inv, [(item, quantity)]);
+        assert_eq!(slots(&inventory, 2), Some(0));
+        assert_eq!(slots(&inventory, 22), Some(1));
+        assert_eq!(slots(&inventory, 23), Some(2));
+        assert_eq!(
+            backpack_slots_for_delivery(&inventory, [(item, 2), (item, 1)]),
+            Some(1)
+        );
+        inventory.free_slots = 0; // A stale vacancy snapshot no longer matches.
+        assert_eq!(slots(&inventory, 2), Some(1));
+        inventory.free_slots = 1;
+        inventory.instances_authoritative = false;
+        assert_eq!(slots(&inventory, 22), Some(2));
+        inventory.instances_authoritative = true;
+        let template = inventory
+            .item_metadata
+            .get_mut(&item)
+            .unwrap()
+            .auction_template
+            .as_mut()
+            .unwrap();
+        template.flags = 4; // An openable container cannot prove a merge.
+        assert_eq!(slots(&inventory, 2), Some(1));
+        inventory.item_metadata.remove(&item);
+        assert_eq!(slots(&inventory, 2), Some(2));
+    }
+
+    #[test]
+    fn delivery_rejects_known_unique_excess_and_overflow() {
+        use wow_state::inventory::{AuctionTemplateEvidence, ItemTemplateMetadata};
+        let mut inventory = InventoryState {
+            totals_authoritative: true,
+            ..Default::default()
+        };
+        inventory.items.insert(11, 9);
+        inventory.item_metadata.insert(
+            11,
+            ItemTemplateMetadata {
+                auction_template: Some(AuctionTemplateEvidence {
+                    flags: 0,
+                    flags2: 0,
+                    bonding: 0,
+                    max_count: 10,
+                    stackable: 20,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(backpack_slots_for_delivery(&inventory, [(11, 1)]), Some(1));
+        assert_eq!(
+            backpack_slots_for_delivery(&inventory, [(11, 1), (11, 1)]),
+            None
+        );
+        assert_eq!(
+            backpack_slots_for_delivery(&inventory, [(12, u32::MAX), (12, 1)]),
+            None
+        );
     }
 
     #[test]

@@ -291,6 +291,12 @@ pub enum ProtocolObservation {
     Trade(crate::inventory::TradeState),
     Auction(crate::inventory::AuctionState),
     Mailbox(crate::inventory::MailboxState),
+    MailTakeResult {
+        mail_id: u32,
+        attachment: bool,
+        accepted: bool,
+        item_low: Option<u32>,
+    },
     HomebindObserved {
         position: WorldPosition,
     },

@@ -1,4 +1,55 @@
-use wow_state::Snapshot;
+use wow_state::{Snapshot, inventory::InventoryState, quests::QuestTurnInStage};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RewardBackpackSpace {
+    pub slots: u32,
+    /// True only when every item in a complete, spell-free offer can merge
+    /// into an existing verified stack. Itemless offers have a separate proof.
+    pub merge_only: bool,
+}
+
+/// Calculate the selected choice and all known fixed items together so they
+/// cannot each independently reserve the same free slot or partial stack.
+pub fn reward_backpack_space(
+    inventory: &InventoryState,
+    stage: &QuestTurnInStage,
+    index: u32,
+) -> Option<RewardBackpackSpace> {
+    if !stage.valid_reward_index(index) {
+        return None;
+    }
+    let QuestTurnInStage::OfferReward {
+        reward_items,
+        reward_counts,
+        fixed_rewards,
+        ..
+    } = stage
+    else {
+        return None;
+    };
+    let chosen = reward_items
+        .get(index as usize)
+        .copied()
+        .zip(reward_counts.get(index as usize).copied());
+    let fixed = fixed_rewards
+        .as_ref()
+        .map_or(&[][..], |fixed| fixed.items.as_slice());
+    if fixed.len() > 4 {
+        return None;
+    }
+    let slots = crate::economy::inventory::backpack_slots_for_delivery(
+        inventory,
+        chosen.into_iter().chain(fixed.iter().copied()),
+    )?;
+    Some(RewardBackpackSpace {
+        slots,
+        merge_only: slots == 0
+            && (chosen.is_some() || !fixed.is_empty())
+            && fixed_rewards
+                .as_ref()
+                .is_some_and(|fixed| !fixed.has_reward_spell),
+    })
+}
 
 /// Return reward and equipped-item templates that are needed for a complete
 /// comparison. Unknown reward templates are queried first; their equipment

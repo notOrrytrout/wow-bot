@@ -39,7 +39,8 @@ use wow_infra::config::{
     },
     data_dir::AppPaths,
     startup_paths::{
-        RuntimePathProblem, detect_runtime_data_root, repair_runtime_paths, select_explicit_config,
+        RuntimePathProblem, default_config_path, detect_runtime_data_root, repair_runtime_paths,
+        select_explicit_config,
     },
 };
 use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
@@ -742,14 +743,6 @@ fn effective_bot_id(account: &AccountConfig) -> &str {
     } else {
         &account.bot_id
     }
-}
-
-fn default_config_path(paths: &AppPaths, workspace: Option<&Path>) -> PathBuf {
-    workspace
-        .and_then(Path::parent)
-        .map(|parent| parent.join("config.toml"))
-        .filter(|candidate| candidate.is_file())
-        .unwrap_or_else(|| paths.config.clone())
 }
 
 fn local_worker_endpoint(bound: std::net::SocketAddr) -> std::net::SocketAddr {

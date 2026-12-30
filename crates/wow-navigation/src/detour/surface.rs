@@ -152,7 +152,7 @@ pub enum SurfaceKind {
 pub struct RouteSurface {
     pub identity: SurfaceIdentity,
     /// Polygon indices are valid only for the asset that supplied them.
-    pub(crate) asset_identity: crate::terrain::AssetIdentity,
+    pub(crate) asset_identity: crate::asset::MetadataIdentity,
     pub height: f32,
     pub kind: SurfaceKind,
     pub flags: u16,

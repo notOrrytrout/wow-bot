@@ -35,6 +35,10 @@ pub struct RankedSpell {
     pub rank: u32,
     pub level: u32,
     pub strength: u32,
+    #[serde(default)]
+    pub chain_root: Option<u32>,
+    #[serde(default)]
+    pub min_target_level: Option<u32>,
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
@@ -533,12 +537,30 @@ pub fn decide_next_with_class_training(
                 if !party_member_nearby(snapshot, player_position, member) {
                     continue;
                 }
-                if has_same_or_better(snapshot, member, family, desired.strength) {
+                // Unknown target level permits only ranks safe even at level one.
+                let target_level = snapshot
+                    .state
+                    .entities
+                    .0
+                    .get(&member)
+                    .and_then(|e| e.level)
+                    .unwrap_or(1);
+                let Some(recipient) = highest_known_matching(snapshot, family, |r| {
+                    r.min_target_level.is_some_and(|min| min <= target_level)
+                }) else {
+                    continue;
+                };
+                if has_same_or_better(snapshot, member, family, recipient.strength) {
                     continue;
                 }
-                if let Some(decision) =
-                    cast_decision(snapshot, &family.family, spell, member, retry_after, now)
-                {
+                if let Some(decision) = cast_decision(
+                    snapshot,
+                    &family.family,
+                    recipient.spell,
+                    member,
+                    retry_after,
+                    now,
+                ) {
                     return decision;
                 }
             }
@@ -2843,9 +2865,31 @@ fn readiness_reason(reason: crate::combat::readiness::SpellUnavailableReason) ->
 }
 
 fn highest_known<'a>(snapshot: &Snapshot, family: &'a BuffFamilyPolicy) -> Option<&'a RankedSpell> {
+    highest_known_matching(snapshot, family, |_| true)
+}
+
+/// Only the server's exact rank chain, never the broader mutually satisfying buff family.
+pub fn verified_lower_party_buff_rank(requested: u32, actual: u32) -> bool {
+    catalog().policies.iter().filter(|p| p.party).any(|p| {
+        let Some(request) = p.spells.iter().find(|s| s.spell == requested) else {
+            return false;
+        };
+        request.chain_root.is_some()
+            && p.spells.iter().any(|s| {
+                s.spell == actual && s.chain_root == request.chain_root && s.rank < request.rank
+            })
+    })
+}
+
+fn highest_known_matching<'a>(
+    snapshot: &Snapshot,
+    family: &'a BuffFamilyPolicy,
+    eligible: impl Fn(&RankedSpell) -> bool,
+) -> Option<&'a RankedSpell> {
     family
         .spells
         .iter()
+        .filter(|s| eligible(s))
         .filter(|ranked| snapshot.state.capabilities.spells.contains(&ranked.spell))
         .max_by_key(|ranked| (ranked.strength, ranked.level, ranked.rank, ranked.spell))
 }
@@ -7565,6 +7609,85 @@ mod tests {
                 target: EntityId(7)
             }
         );
+    }
+
+    #[test]
+    fn party_buff_rank_uses_recipient_level_and_exact_rank_chain() {
+        use wow_state::{
+            entities::EntityKind,
+            group::{GroupMember, GroupState},
+        };
+        let (player, member) = (EntityId(7), EntityId(8));
+        let mut state = AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.capabilities.class_id = Some(8);
+        state.capabilities.spells.extend([1459, 1460]);
+        authoritative_caster(&mut state, player);
+        for (id, level) in [(player, 14), (member, 1)] {
+            let e = state.entities.0.entry(id).or_default();
+            e.id = id;
+            e.kind = EntityKind::Player;
+            e.position = Some(wow_domain::WorldPosition::default());
+            e.unit_flags = Some(0);
+            e.level = Some(level);
+            e.health = Some((120, 120));
+            state.auras.by_entity.entry(id).or_default();
+        }
+        let aura = AuraInstance {
+            slot: 1,
+            spell: 1460,
+            positive: Some(true),
+            caster: Some(player),
+            max_duration_ms: None,
+            remaining_ms: None,
+            observed_at_ms: None,
+        };
+        state
+            .auras
+            .by_entity
+            .get_mut(&player)
+            .unwrap()
+            .insert(1, aura.clone());
+        state.group = GroupState {
+            members: vec![GroupMember {
+                entity: member,
+                online: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decide = |state: &AuthoritativeState| {
+            decide_next(
+                &Snapshot::from_state(state),
+                &BTreeSet::new(),
+                Instant::now(),
+                true,
+            )
+        };
+        for (level, expected) in [
+            (None, 1459),
+            (Some(1), 1459),
+            (Some(3), 1459),
+            (Some(4), 1460),
+        ] {
+            state.entities.0.get_mut(&member).unwrap().level = level;
+            assert!(
+                matches!(decide(&state),MaintenanceDecision::Cast{spell,target,..} if spell==expected && target==member)
+            );
+        }
+        state.entities.0.get_mut(&member).unwrap().level = Some(1);
+        state.auras.by_entity.get_mut(&member).unwrap().insert(
+            1,
+            AuraInstance {
+                spell: 1459,
+                ..aura
+            },
+        );
+        assert_eq!(decide(&state), MaintenanceDecision::Satisfied);
+        assert!(verified_lower_party_buff_rank(1460, 1459));
+        assert!(!verified_lower_party_buff_rank(27127, 1459));
+        assert!(!verified_lower_party_buff_rank(1459, 1460));
     }
 
     #[test]

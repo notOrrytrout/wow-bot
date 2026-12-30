@@ -2540,6 +2540,14 @@ impl EconomicReceiptContext {
         .matches(state)
     }
 
+    // Untagged gameplay observations cannot identify whether another owner
+    // issued the same operation after a handoff.
+    fn same_actor(self, state: &LaneState) -> bool {
+        self.receipt_matches(state)
+            && self.world_entry == state.authoritative.session.world_entry_revision
+            && self.stamp.ownership == state.ownership
+    }
+
     fn matches(self, state: &LaneState) -> bool {
         let current = Self::capture(state);
         ValidityStamp {
@@ -2625,6 +2633,7 @@ struct GroupLootVoteEvidence {
 struct PendingEconomicReceipt<T> {
     action: ActionId,
     context: EconomicReceiptContext,
+    queue_accepted: bool,
     #[cfg(test)]
     sent_at: Instant,
     payload: T,
@@ -2638,6 +2647,19 @@ enum EconomicReceiptStatus {
 }
 
 impl<T: Copy> PendingEconomicReceipt<T> {
+    /// A negative result proves a nonwrite only for this exact attempted
+    /// queue send and only until a positive admission has been observed.
+    fn queue_nonwrite(&mut self, state: &LaneState, action: ActionId, accepted: bool) -> bool {
+        if self.action != action
+            || !self.context.receipt_matches(state)
+            || self.context.world_entry != state.authoritative.session.world_entry_revision
+        {
+            return false;
+        }
+        self.queue_accepted |= accepted;
+        !self.queue_accepted
+    }
+
     fn status(self, state: &LaneState, _now: Instant, confirmed: bool) -> EconomicReceiptStatus {
         if !self.context.receipt_matches(state) {
             EconomicReceiptStatus::Stale
@@ -2650,7 +2672,55 @@ impl<T: Copy> PendingEconomicReceipt<T> {
 }
 
 #[derive(Clone, Copy)]
+struct BankDepositReceipt {
+    banker: EntityId,
+    guid: EntityId,
+    item: u32,
+    count: u32,
+    bank_before: Option<u64>,
+}
+
+impl BankDepositReceipt {
+    fn bank_count(inventory: &wow_state::inventory::InventoryState, item: u32) -> Option<u64> {
+        Some(
+            inventory
+                .bank_items
+                .as_ref()?
+                .values()
+                .filter(|entry| entry.item == item)
+                .map(|entry| u64::from(entry.count))
+                .sum(),
+        )
+    }
+
+    fn confirmed(self, inventory: &wow_state::inventory::InventoryState) -> bool {
+        if self.count == 0
+            || !inventory.instances_authoritative
+            || inventory.instances.contains_key(&self.guid)
+            || !inventory.bank.authoritative
+            || inventory.bank.banker != Some(self.banker)
+        {
+            return false;
+        }
+        let Some(bank) = inventory.bank_items.as_ref() else {
+            return false;
+        };
+        // Exact transfer or an authoritative net gain by the deposited count
+        // when the server merges the stack rather than retaining its GUID.
+        bank.values().any(|entry| {
+            entry.guid == self.guid && entry.item == self.item && entry.count == self.count
+        }) || self
+            .bank_before
+            .zip(Self::bank_count(inventory, self.item))
+            .is_some_and(|(before, after)| after.checked_sub(before) == Some(u64::from(self.count)))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct MailTakeReceipt {
+    mailbox: EntityId,
+    result_generation: Option<u64>,
+    refresh_sent: bool,
     generation: u64,
     mail_id: u32,
     target: MailTakeTarget,
@@ -2901,6 +2971,7 @@ pub struct LaneEngine {
     profession_materials: profession_materials::MaterialFlow,
     auction_attempt: Option<(Option<StateRevision>, EntityId, u32, u64, bool)>,
     auction_attempt_owner: Option<u64>,
+    auction_queue: Option<PendingEconomicReceipt<(EntityId, u32, u64)>>,
     /// An unresolved physical listing is not replayed when a new world is entered.
     auction_ambiguous: BTreeSet<(u64, EntityId)>,
     auction_deferrals: BTreeMap<EntityId, (Option<StateRevision>, u32, u64, Option<u64>)>,
@@ -2989,9 +3060,12 @@ pub struct LaneEngine {
     mailbox_list_pending: Option<PendingEconomicReceipt<(EntityId, u64)>>,
     mailbox_source: Option<EntityId>,
     mail_action_pending: Option<PendingEconomicReceipt<MailTakeReceipt>>,
+    // A successful take is terminal for exactly this mail content. Partial
+    // or unsolicited lists may omit it, then include the same stale row.
+    mail_settled: BTreeSet<(u32, Option<u32>)>,
     mail_retry_after: Option<MaintenanceDeferredEvidence>,
     bank_open_pending: Option<PendingEconomicReceipt<EntityId>>,
-    bank_deposit_pending: Option<PendingEconomicReceipt<EntityId>>,
+    bank_deposit_pending: Option<PendingEconomicReceipt<BankDepositReceipt>>,
     bank_retry_after: Option<MaintenanceDeferredEvidence>,
     bank_travel_retry_after: Option<MaintenanceDeferredEvidence>,
     last_maintenance_tick: Option<Instant>,
@@ -3141,6 +3215,7 @@ impl LaneEngine {
             profession_materials: Default::default(),
             auction_attempt: None,
             auction_attempt_owner: None,
+            auction_queue: None,
             auction_ambiguous: BTreeSet::new(),
             auction_deferrals: BTreeMap::new(),
             debug_vendor_quote: None,
@@ -3221,6 +3296,7 @@ impl LaneEngine {
             mailbox_list_pending: None,
             mailbox_source: None,
             mail_action_pending: None,
+            mail_settled: Default::default(),
             mail_retry_after: None,
             bank_open_pending: None,
             bank_deposit_pending: None,
@@ -4244,6 +4320,7 @@ impl LaneEngine {
                     Instant::now(),
                 );
                 self.craft.observe(&o);
+                self.observe_service_receipt(&o);
                 self.profession_materials.observe(&o);
                 self.convenience.observe(&o);
                 if self.fishing.observe(&o, Instant::now()) {
@@ -4437,6 +4514,9 @@ impl LaneEngine {
                 ) {
                     self.fishing = Default::default();
 
+                    if matches!(&o, ProtocolObservation::EnteredWorld { .. }) {
+                        self.mail_settled.clear();
+                    }
                     self.empty_quest_givers.clear();
                     self.last_overpower_attempt = None;
                     self.shaman_totems = Default::default();
@@ -4936,15 +5016,13 @@ impl LaneEngine {
                                 )
                                 && self.inventory_confirmed_full() =>
                         {
-                            if dialog.stage.proven_itemless() {
-                                // The new server offer is not a completion.
-                                // An itemless reward can fail for other reasons;
-                                // never hammer the same selection each tick.
-                                self.defer_quest_interaction(quest, giver);
-                                self.waiting(format!("quest {quest} itemless reward was offered again; retry deferred"));
-                            } else {
-                                self.waiting(format!("quest {quest} reward was offered again with full inventory; waiting for authoritative bag space"));
-                            }
+                            // Full inventory admits either an itemless claim or
+                            // a verified merge. A repeated offer confirms neither.
+                            // Defer either by evidence to avoid resending blindly.
+                            self.defer_quest_interaction(quest, giver);
+                            self.waiting(format!(
+                                "quest {quest} reward was offered again with full inventory; claim deferred"
+                            ));
                             Some(false)
                         }
                         ProtocolObservation::QuestCompleted { quest: q }
@@ -5938,6 +6016,8 @@ impl LaneEngine {
                 self.loot_request_transport_result(action, accepted);
                 self.owned_stop_transport_result(action, accepted);
                 self.battleground_transport_result(action, accepted);
+                self.service_queue_result(action, accepted);
+                self.taxi_queue_result(action, accepted);
                 if let Some(receipt) = self.physical_facing.as_mut()
                     && receipt.action == action
                     && !receipt.accepted
@@ -7177,12 +7257,12 @@ impl LaneEngine {
         {
             return MissionTickDecision::Finished(self.dispatch_combat_target(target, false).await);
         }
-        if let Some(quest) = self.nearby_itemless_reward(&snapshot, Instant::now()) {
+        if let Some(quest) = self.nearby_reward_without_new_slots(&snapshot, Instant::now()) {
             if self.pending_turn_in_blocks() {
                 return MissionTickDecision::Finished(true);
             }
             // Timeout may have deferred this quest; recheck before sending.
-            if self.nearby_itemless_reward(&snapshot, Instant::now()) == Some(quest) {
+            if self.nearby_reward_without_new_slots(&snapshot, Instant::now()) == Some(quest) {
                 return MissionTickDecision::Finished(self.tick_complete_quest(quest).await);
             }
         }
@@ -7280,23 +7360,12 @@ impl LaneEngine {
         else {
             return true;
         };
-        if self.solo_item_collection_blocked() && !dialog.stage.proven_itemless() {
-            return false;
-        }
-        if matches!(self.state.mission.intent, MissionIntent::Quest)
-            && self.state.authoritative.group.lifecycle == wow_state::group::GroupLifecycle::Solo
-            && self.state.authoritative.inventory.free_slots_authoritative
-        {
-            let snapshot = self.development_snapshot();
-            if let Some(reward) = wow_policy::questing::rewards::best_reward_index(
-                &snapshot,
-                reward_items,
-                reward_counts,
-            ) {
-                return self.known_reward_quantity_fits(quest, dialog.giver, reward);
-            }
-        }
-        true
+        let snapshot = self.development_snapshot();
+        wow_policy::questing::rewards::best_reward_index(&snapshot, reward_items, reward_counts)
+            .map_or_else(
+                || !self.solo_item_collection_blocked(),
+                |reward| self.reward_space_permits(quest, dialog.giver, reward),
+            )
     }
 
     fn quest_item_collection_allowed(&self) -> bool {
@@ -10882,11 +10951,133 @@ impl LaneEngine {
         Some(true)
     }
 
+    fn mail_content_key(id: u32, target: MailTakeTarget) -> (u32, Option<u32>) {
+        (
+            id,
+            match target {
+                MailTakeTarget::Money => None,
+                MailTakeTarget::Attachment { low_guid } => Some(low_guid),
+            },
+        )
+    }
+
+    fn observe_service_receipt(&mut self, observation: &ProtocolObservation) {
+        match *observation {
+            ProtocolObservation::BankItemTransferRejected { item_guid }
+                if self.bank_deposit_pending.is_some_and(|r| {
+                    r.payload.guid == item_guid && r.context.same_actor(&self.state)
+                }) =>
+            {
+                self.bank_deposit_pending = None;
+                self.bank_retry_after = Some(self.economic_service_witness("bank", None));
+                self.last_maintenance_status =
+                    Some(format!("bank_deposit_rejected:{}", item_guid.0));
+            }
+            ProtocolObservation::MailTakeResult {
+                mail_id,
+                attachment,
+                accepted,
+                item_low,
+            } => {
+                let Some(pending) = self.mail_action_pending.as_mut() else {
+                    return;
+                };
+                if !pending.context.same_actor(&self.state)
+                    || pending.payload.mail_id != mail_id
+                    || pending.payload.result_generation.is_some()
+                    || !match pending.payload.target {
+                        MailTakeTarget::Money => !attachment && item_low.is_none(),
+                        MailTakeTarget::Attachment { low_guid } => {
+                            attachment
+                                && (item_low == Some(low_guid) || (!accepted && item_low.is_none()))
+                        }
+                    }
+                {
+                    return;
+                }
+                if accepted {
+                    // Queue acceptance is not this result. Keep the exact
+                    // mutation fence until a new authoritative list arrives.
+                    self.mail_settled
+                        .insert(Self::mail_content_key(mail_id, pending.payload.target));
+                    pending.queue_accepted = true;
+                    pending.payload.result_generation =
+                        Some(self.state.authoritative.inventory.mailbox.generation);
+                } else {
+                    self.mail_action_pending = None;
+                    self.mail_retry_after = Some(self.economic_service_witness("mail", None));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn service_queue_result(&mut self, action: ActionId, accepted: bool) {
+        fn take_nonwrite<T: Copy>(
+            s: &LaneState,
+            r: &mut Option<PendingEconomicReceipt<T>>,
+            id: ActionId,
+            accepted: bool,
+        ) -> Option<T> {
+            if r.as_mut()
+                .is_some_and(|r| r.queue_nonwrite(s, id, accepted))
+            {
+                r.take().map(|r| r.payload)
+            } else {
+                None
+            }
+        }
+        if take_nonwrite(&self.state, &mut self.bank_open_pending, action, accepted).is_some()
+            || take_nonwrite(
+                &self.state,
+                &mut self.bank_deposit_pending,
+                action,
+                accepted,
+            )
+            .is_some()
+        {
+            self.bank_retry_after = Some(self.economic_service_witness("bank", None));
+        }
+        if take_nonwrite(
+            &self.state,
+            &mut self.mailbox_list_pending,
+            action,
+            accepted,
+        )
+        .is_some()
+            || take_nonwrite(&self.state, &mut self.mail_action_pending, action, accepted).is_some()
+        {
+            self.mail_retry_after = Some(self.economic_service_witness("mail", None));
+            if let Some(r) = self.mail_action_pending.as_mut() {
+                r.payload.refresh_sent = false;
+            }
+        }
+        if let Some((guid, count, created)) =
+            take_nonwrite(&self.state, &mut self.auction_queue, action, accepted)
+            && let Some((world, pending, n, ts, _)) = self.auction_attempt
+            && (pending, n, ts) == (guid, count, created)
+            && self.auction_attempt_owner == self.state.authoritative.session.character_guid
+        {
+            self.auction_attempt = None;
+            self.auction_attempt_owner = None;
+            self.auction_deferrals
+                .insert(guid, (world, count, created, None));
+        }
+    }
+
     fn service_pending_mail_receipts(&mut self, snapshot: &Snapshot, now: Instant) -> Option<bool> {
         let mailbox = &snapshot.state.inventory.mailbox;
+        if mailbox.authoritative {
+            self.mail_settled.retain(|(id, low)| {
+                mailbox.mails.get(id).is_none_or(|mail| match low {
+                    None => mail.money != 0,
+                    Some(guid) => mail.attachments.contains_key(guid),
+                })
+            });
+        }
         if let Some(receipt) = self.mail_action_pending {
             let request = receipt.payload;
-            let confirmed = mailbox_generation_advanced(request.generation, mailbox)
+            let changed = mailbox_generation_advanced(request.generation, mailbox)
                 && mailbox
                     .mails
                     .get(&request.mail_id)
@@ -10896,16 +11087,23 @@ impl LaneEngine {
                             !mail.attachments.contains_key(&low_guid)
                         }
                     });
+            // A matched positive server result settled this mutation. Once a
+            // new list arrives, allow independent contents. Never use a missing
+            // row as proof: the exact replay fence survives partial lists.
+            let confirmed = changed
+                || request
+                    .result_generation
+                    .is_some_and(|g| mailbox_generation_advanced(g, mailbox));
             let status = receipt.status(&self.state, now, confirmed);
             if status == EconomicReceiptStatus::Waiting {
                 self.waiting(
                     "waiting for authoritative exact mailbox update after mail collection".into(),
                 );
-                return None;
-            }
-            self.mail_action_pending = None;
-            if status == EconomicReceiptStatus::Confirmed {
-                self.mail_retry_after = None;
+            } else {
+                self.mail_action_pending = None;
+                if status == EconomicReceiptStatus::Confirmed {
+                    self.mail_retry_after = None;
+                }
             }
         }
         if let Some(receipt) = self.mailbox_list_pending {
@@ -10924,6 +11122,15 @@ impl LaneEngine {
         None
     }
 
+    fn mail_refresh_allowed(&self, mailbox: EntityId) -> bool {
+        self.mail_action_pending.is_some_and(|r| {
+            r.context.matches(&self.state)
+                && r.payload.mailbox == mailbox
+                && r.payload.result_generation.is_some()
+                && !r.payload.refresh_sent
+        })
+    }
+
     async fn tick_mailbox(&mut self, snapshot: &Snapshot) -> Option<bool> {
         if !self
             .state
@@ -10935,7 +11142,7 @@ impl LaneEngine {
         }
         let now = Instant::now();
         self.service_pending_mail_receipts(snapshot, now);
-        if self.mailbox_list_pending.is_some() || self.mail_action_pending.is_some() {
+        if self.mailbox_list_pending.is_some() {
             return None;
         }
         let generation = snapshot.state.inventory.mailbox.generation;
@@ -10947,9 +11154,17 @@ impl LaneEngine {
             return None;
         }
         let Some(mailbox) = crate::trusted::unique_nearby_mailbox(snapshot) else {
+            if self.mail_action_pending.is_some() {
+                return None;
+            }
             return self.tick_mailbox_travel(snapshot, now).await;
         };
-        if !snapshot.state.inventory.mailbox.authoritative
+        let refresh = self.mail_refresh_allowed(mailbox);
+        if self.mail_action_pending.is_some() && !refresh {
+            return None;
+        }
+        if refresh
+            || !snapshot.state.inventory.mailbox.authoritative
             || self.mailbox_source != Some(mailbox)
             || snapshot.state.session.new_mail
         {
@@ -10977,13 +11192,13 @@ impl LaneEngine {
             if mail.cod_copper != Some(0) {
                 continue;
             }
-            let target = if mail.money > 0 {
+            let target = if mail.money > 0 && !self.mail_settled.contains(&(mail.mail_id, None)) {
                 Some(MailTakeTarget::Money)
             } else {
                 mail.attachments
                     .keys()
-                    .next()
                     .copied()
+                    .find(|guid| !self.mail_settled.contains(&(mail.mail_id, Some(*guid))))
                     .map(|low_guid| MailTakeTarget::Attachment { low_guid })
             };
             let Some(target) = target else { continue };
@@ -11018,12 +11233,12 @@ impl LaneEngine {
     fn service_pending_bank_receipts(&mut self, snapshot: &Snapshot, now: Instant) -> Option<bool> {
         let inventory = &snapshot.state.inventory;
         if let Some(receipt) = self.bank_deposit_pending {
-            let guid = receipt.payload;
+            let guid = receipt.payload.guid;
             let confirmed =
-                inventory.instances_authoritative && !inventory.instances.contains_key(&guid);
+                receipt.payload.confirmed(inventory) && receipt.context.same_actor(&self.state);
             let status = receipt.status(&self.state, now, confirmed);
             if status == EconomicReceiptStatus::Waiting {
-                self.waiting("waiting for authoritative backpack state after bank deposit".into());
+                self.waiting("waiting for matching carried and bank-side transfer evidence".into());
                 return None;
             }
             self.bank_deposit_pending = None;
@@ -11294,16 +11509,6 @@ impl LaneEngine {
         {
             self.defer_maintenance((0, receipt.payload));
         }
-        if Self::reject_economic_receipt(&self.state, &mut self.bank_open_pending, action)
-            || Self::reject_economic_receipt(&self.state, &mut self.bank_deposit_pending, action)
-        {
-            self.bank_retry_after = Some(self.economic_service_witness("bank", None));
-        }
-        if Self::reject_economic_receipt(&self.state, &mut self.mailbox_list_pending, action)
-            || Self::reject_economic_receipt(&self.state, &mut self.mail_action_pending, action)
-        {
-            self.mail_retry_after = Some(self.economic_service_witness("mail", None));
-        }
         Self::reject_economic_receipt(&self.state, &mut self.recovery_vendor_buy_pending, action);
         Self::reject_economic_receipt(&self.state, &mut self.gear_vendor_buy_pending, action);
         if let Some(receipt) = self.trainer_buy_pending
@@ -11325,6 +11530,7 @@ impl LaneEngine {
         PendingEconomicReceipt {
             action,
             context: EconomicReceiptContext::capture(&self.state),
+            queue_accepted: false,
             #[cfg(test)]
             sent_at: Instant::now(),
             payload,
@@ -11354,15 +11560,46 @@ impl LaneEngine {
             GameplayCommand::BankActivate { banker } => {
                 self.bank_open_pending = Some(self.arm_economic_receipt(action, *banker));
             }
-            GameplayCommand::BankDeposit { item_guid, .. } => {
-                self.bank_deposit_pending = Some(self.arm_economic_receipt(action, *item_guid));
+            GameplayCommand::BankDeposit {
+                banker,
+                item,
+                item_guid,
+                ..
+            } => {
+                let inv = &self.state.authoritative.inventory;
+                let count = inv
+                    .instances
+                    .get(item_guid)
+                    .filter(|i| i.item == *item && inv.instances_authoritative)
+                    .map_or(0, |i| i.count);
+                self.bank_deposit_pending = Some(
+                    self.arm_economic_receipt(
+                        action,
+                        BankDepositReceipt {
+                            banker: *banker,
+                            guid: *item_guid,
+                            item: *item,
+                            count,
+                            bank_before: (inv.bank.authoritative
+                                && inv.bank.banker == Some(*banker))
+                            .then(|| BankDepositReceipt::bank_count(inv, *item))
+                            .flatten(),
+                        },
+                    ),
+                );
             }
             GameplayCommand::MailboxList { mailbox } => {
+                if self.mail_refresh_allowed(*mailbox)
+                    && let Some(r) = self.mail_action_pending.as_mut()
+                {
+                    r.payload.refresh_sent = true;
+                }
                 let generation = self.state.authoritative.inventory.mailbox.generation;
                 self.mailbox_list_pending =
                     Some(self.arm_economic_receipt(action, (*mailbox, generation)));
             }
             GameplayCommand::MailTake {
+                mailbox,
                 mailbox_generation,
                 mail_id,
                 target,
@@ -11371,6 +11608,9 @@ impl LaneEngine {
                 self.mail_action_pending = Some(self.arm_economic_receipt(
                     action,
                     MailTakeReceipt {
+                        mailbox: *mailbox,
+                        result_generation: None,
+                        refresh_sent: false,
                         generation: *mailbox_generation,
                         mail_id: *mail_id,
                         target: *target,
@@ -12273,12 +12513,16 @@ impl LaneEngine {
         };
         // Retain attempted evidence even if a physical write is ambiguous. Do not replay
         // or block unrelated scheduler work. Initial phase permits one candidate/world.
+        let action_id = action.id();
         let previous = self.auction_attempt;
         let previous_owner = self.auction_attempt_owner;
         self.auction_attempt = Some((world, guid, source_count, source_created_at, inspected));
         self.auction_attempt_owner = Some(player);
         let running = self.send_validated_action(action).await;
-        if self.last_dispatch == DispatchOutcome::Rejected {
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.auction_queue =
+                Some(self.arm_economic_receipt(action_id, (guid, source_count, source_created_at)));
+        } else {
             // No accepted local queue send; preserve previous physical ambiguity.
             self.auction_attempt = previous;
             self.auction_attempt_owner = previous_owner;
@@ -14008,6 +14252,7 @@ impl LaneEngine {
                 .is_some_and(|p| p.map == active.destination.map)
             && active.destination.point == destination
         {
+            self.handoff_ready_taxi().await;
             return;
         }
 
@@ -15014,6 +15259,9 @@ impl LaneEngine {
                 .is_some_and(|movement| !movement.purpose.recovery())
         {
             self.local_vision.clear();
+            return true;
+        }
+        if self.handoff_ready_taxi().await {
             return true;
         }
         if let Some(running) = self.retire_stale_planned_static_join().await {
@@ -23996,6 +24244,22 @@ impl LaneEngine {
     /// Existing finite maintenance receipt windows own their transaction, not
     /// a new optional quote or ready quest interaction.
     fn economic_action_conflicts(&self, command: &GameplayCommand) -> bool {
+        if self.bank_deposit_pending.is_some_and(|r| {
+            r.context.receipt_matches(&self.state)
+                && match command {
+                    GameplayCommand::BankDeposit { .. }
+                    | GameplayCommand::BankActivate { .. }
+                    | GameplayCommand::BankWithdraw { .. }
+                    | GameplayCommand::TradeAccept { .. } => true,
+                    GameplayCommand::VendorSell { item_guid, .. }
+                    | GameplayCommand::EquipItem { item_guid, .. } => *item_guid == r.payload.guid,
+                    GameplayCommand::VendorBuy { item, .. } => *item == r.payload.item,
+                    GameplayCommand::AuctionListSurplus(work) => work.item_guid == r.payload.guid,
+                    _ => false,
+                }
+        }) {
+            return true;
+        }
         let scoped = matches!(
             command,
             GameplayCommand::VendorList { .. }
@@ -24051,15 +24315,12 @@ impl LaneEngine {
             && self
                 .bank_open_pending
                 .is_none_or(|receipt| !receipt.context.receipt_matches(&self.state))
-            && self
-                .bank_deposit_pending
-                .is_none_or(|receipt| !receipt.context.receipt_matches(&self.state))
-            && self
-                .mailbox_list_pending
-                .is_none_or(|receipt| !receipt.context.receipt_matches(&self.state))
-            && self
-                .mail_action_pending
-                .is_none_or(|receipt| !receipt.context.receipt_matches(&self.state))
+            // An ambiguous deposit only conflicts with its bank operation or
+            // source item; a vendor list or training request remains independent.
+            // A read-only mailbox list cannot mutate inventory or money.
+            // Keep a duplicate-list fence, not a cross-service mutation lock.
+            && self.mail_action_pending.is_none_or(|receipt|
+                !receipt.context.receipt_matches(&self.state) || receipt.payload.result_generation.is_some())
     }
 
     fn priority_quest_context(&self, snapshot: &Snapshot) -> bool {
@@ -24209,7 +24470,10 @@ impl LaneEngine {
                     {
                         return None;
                     }
-                    if !dialog.stage.proven_itemless() && !has_space {
+                    if !dialog.stage.proven_itemless()
+                        && (!state.inventory.free_slots_authoritative
+                            || !self.bag_full_loot_targets.is_empty())
+                    {
                         return None;
                     }
                     GameplayCommand::ChooseQuestReward {
@@ -27445,56 +27709,49 @@ impl LaneEngine {
     }
 
     fn reward_space_permits(&self, quest: u32, giver: EntityId, reward: u32) -> bool {
-        self.reward_has_bag_space(quest, giver, reward)
-            && self.known_reward_quantity_fits(quest, giver, reward)
-    }
-
-    fn known_reward_quantity_fits(&self, quest: u32, giver: EntityId, reward: u32) -> bool {
         let state = &self.state.authoritative;
-        if !matches!(self.state.mission.intent, MissionIntent::Quest)
-            || state.group.lifecycle != wow_state::group::GroupLifecycle::Solo
-            || !state.inventory.free_slots_authoritative
-        {
+        let inventory = &state.inventory;
+        let blocked = self.inventory_confirmed_full() || self.solo_item_collection_blocked();
+        let check_slots = matches!(self.state.mission.intent, MissionIntent::Quest)
+            && state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+            && inventory.free_slots_authoritative;
+        if !blocked && !check_slots {
             return true;
         }
-        state
+        let Some(dialog) = state
             .quests
             .turn_in
             .get(&quest)
             .filter(|dialog| dialog.giver == giver)
-            .is_none_or(|dialog| match &dialog.stage {
-                wow_state::quests::QuestTurnInStage::OfferReward { reward_counts, .. }
-                    if !dialog.stage.proven_itemless() =>
-                {
-                    reward_counts
-                        .get(reward as usize)
-                        .is_none_or(|count| *count <= u32::from(state.inventory.free_slots))
-                }
-                _ => true,
-            })
-    }
-
-    fn reward_has_bag_space(&self, quest: u32, giver: EntityId, reward: u32) -> bool {
-        !(self.inventory_confirmed_full() || self.solo_item_collection_blocked())
-            || (reward == 0
-                && self.state.authoritative.quests.journal_authoritative
-                && self
-                    .state
-                    .authoritative
+        else {
+            return !blocked;
+        };
+        if blocked {
+            if !state.quests.journal_authoritative
+                || !state
                     .quests
                     .active
                     .get(&quest)
                     .is_some_and(|progress| progress.complete)
-                && self
-                    .state
-                    .authoritative
-                    .quests
-                    .turn_in
-                    .get(&quest)
-                    .is_some_and(|dialog| dialog.giver == giver && dialog.stage.proven_itemless()))
+            {
+                return false;
+            }
+            if reward == 0 && dialog.stage.proven_itemless() {
+                return true;
+            }
+            // Never use a projected merge to override a live full-bag rejection
+            // or stale/unknown capacity. This is not reward confirmation.
+            if !inventory.free_slots_authoritative || !self.bag_full_loot_targets.is_empty() {
+                return false;
+            }
+        }
+        wow_policy::questing::rewards::reward_backpack_space(inventory, &dialog.stage, reward)
+            .is_some_and(|space| {
+                space.slots <= u32::from(inventory.free_slots) && (!blocked || space.merge_only)
+            })
     }
 
-    fn nearby_itemless_reward(&self, snapshot: &Snapshot, now: Instant) -> Option<u32> {
+    fn nearby_reward_without_new_slots(&self, snapshot: &Snapshot, now: Instant) -> Option<u32> {
         if self.quest_lifecycle_busy() {
             return None;
         }
@@ -27523,7 +27780,20 @@ impl LaneEngine {
             .iter()
             .find_map(|(&quest, dialog)| {
                 let giver = dialog.giver;
-                (self.reward_space_permits(quest, giver, 0)
+                let wow_state::quests::QuestTurnInStage::OfferReward {
+                    reward_items,
+                    reward_counts,
+                    ..
+                } = &dialog.stage
+                else {
+                    return None;
+                };
+                let reward = wow_policy::questing::rewards::best_reward_index(
+                    snapshot,
+                    reward_items,
+                    reward_counts,
+                )?;
+                (self.reward_space_permits(quest, giver, reward)
                     && self
                         .active_interaction_deferral(quest, giver, now)
                         .is_none()
@@ -27533,7 +27803,7 @@ impl LaneEngine {
                         &GameplayCommand::ChooseQuestReward {
                             quest,
                             giver,
-                            reward: 0,
+                            reward,
                         },
                     ))
                 .then_some(quest)
@@ -27546,7 +27816,7 @@ impl LaneEngine {
             if !self.interaction_ready(quest, dialog.giver) {
                 return true;
             }
-            match dialog.stage {
+            match &dialog.stage {
                 wow_state::quests::QuestTurnInStage::RequestItems { can_complete: true } => {
                     tracing::info!(lane=?self.state.lane, quest, giver=?dialog.giver, "quest turn-in requesting reward after required-items confirmation");
                     return self
@@ -27578,9 +27848,13 @@ impl LaneEngine {
                 wow_state::quests::QuestTurnInStage::OfferReward {
                     reward_items,
                     reward_counts,
+                    fixed_rewards,
                     ..
                 } => {
-                    if !self.reward_has_bag_space(quest, dialog.giver, 0) {
+                    if (self.inventory_confirmed_full() || self.solo_item_collection_blocked())
+                        && !dialog.stage.proven_itemless()
+                        && fixed_rewards.is_none()
+                    {
                         self.waiting(format!(
                             "quest {quest} reward is waiting for authoritative bag space"
                         ));
@@ -27589,13 +27863,13 @@ impl LaneEngine {
                     let snapshot = self.development_snapshot();
                     let choice = wow_policy::questing::rewards::best_reward_index(
                         &snapshot,
-                        &reward_items,
-                        &reward_counts,
+                        reward_items,
+                        reward_counts,
                     );
                     let Some(reward) = choice else {
                         let missing = wow_policy::questing::rewards::missing_score_metadata(
                             &snapshot,
-                            &reward_items,
+                            reward_items,
                         );
                         if let Some(item) = missing
                             .iter()
@@ -27616,7 +27890,7 @@ impl LaneEngine {
                     if !self.reward_space_permits(quest, dialog.giver, reward) {
                         self.defer_quest_interaction(quest, dialog.giver);
                         self.waiting(format!(
-                            "quest {quest} reward quantity exceeds known bag space"
+                            "quest {quest} reward does not fit verified backpack capacity"
                         ));
                         return true;
                     }
@@ -28608,6 +28882,16 @@ impl LaneEngine {
                 _ => None,
             }),
             "reward_slots":dialog.and(state.inventory.free_slots_authoritative.then_some(state.inventory.free_slots)),
+            "reward_storage":dialog.and_then(|dialog| match &dialog.stage {
+                wow_state::quests::QuestTurnInStage::OfferReward { reward_items, .. } => Some(
+                    (0..reward_items.len().max(1)).map(|reward| {
+                        wow_policy::questing::rewards::reward_backpack_space(
+                            &state.inventory, &dialog.stage, reward as u32,
+                        ).map(|space| (space.slots, space.merge_only))
+                    }).collect::<Vec<_>>()
+                ),
+                _ => None,
+            }),
             "in_range":Self::can_interact_here(&self.development_snapshot(), &GameplayCommand::Interact(target)),
         })
     }
@@ -30958,6 +31242,17 @@ impl LaneEngine {
             GameplayCommand::BankActivate { .. } | GameplayCommand::BankDeposit { .. } => {
                 self.bank_open_pending.is_some() || self.bank_deposit_pending.is_some()
             }
+            GameplayCommand::MailboxList { mailbox } if self.mail_refresh_allowed(*mailbox) => {
+                self.mailbox_list_pending.is_some()
+            }
+            GameplayCommand::MailTake {
+                mail_id, target, ..
+            } if self
+                .mail_settled
+                .contains(&Self::mail_content_key(*mail_id, *target)) =>
+            {
+                true
+            }
             GameplayCommand::MailboxList { .. } | GameplayCommand::MailTake { .. } => {
                 self.mailbox_list_pending.is_some() || self.mail_action_pending.is_some()
             }
@@ -33287,6 +33582,7 @@ impl LaneEngine {
         self.remembered_class_trainers.clear();
         self.remembered_bankers.clear();
         self.convenience = Default::default();
+        self.mail_settled.clear();
         self.mailbox_list_pending = None;
         self.mailbox_source = None;
         self.mail_action_pending = None;
@@ -39065,6 +39361,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bank_rejection_precedes_inventory_and_only_two_sided_transfer_can_confirm() {
+        for case in 0..4 {
+            let (mut e, mut rx, banker, guid) = bank_receipt_fixture();
+            let stack = |guid, count| wow_state::inventory::BankItemInstance {
+                bank_slot: 39,
+                guid,
+                item: 2589,
+                count,
+            };
+            let bank = |items| {
+                LaneMessage::Observation(ProtocolObservation::BankItemsObserved {
+                    items: Some(items),
+                })
+            };
+            e.handle(LaneMessage::Observation(ProtocolObservation::BankOpened {
+                banker,
+            }))
+            .await;
+            let older = EntityId(700);
+            e.handle(bank(vec![stack(older, 10)])).await;
+            let snap = Snapshot::from_state(&e.state.authoritative);
+            assert_eq!(e.tick_bank_deposit(&snap, Instant::now()).await, Some(true));
+            assert!(
+                matches!(rx.try_recv(),Ok(WorkerToProxy::Action(a)) if matches!(a.command(),GameplayCommand::BankDeposit{item_guid,..} if *item_guid==guid))
+            );
+            let reject = |id| {
+                LaneMessage::Observation(ProtocolObservation::BankItemTransferRejected {
+                    item_guid: id,
+                })
+            };
+            e.handle(reject(older)).await;
+            assert!(e.bank_deposit_pending.is_some());
+            assert!(!e.economic_action_conflicts(&GameplayCommand::VendorList {
+                vendor: EntityId(20)
+            }));
+            assert!(e.economic_action_conflicts(&GameplayCommand::VendorSell {
+                vendor: EntityId(20),
+                item: 2589,
+                item_guid: guid,
+                count: 1
+            }));
+            if case == 0 {
+                e.handle(reject(guid)).await;
+                assert!(e.bank_deposit_pending.is_none());
+                assert!(e.maintenance_transactions_idle(Instant::now()));
+                assert!(
+                    e.tick_bank_deposit(
+                        &Snapshot::from_state(&e.state.authoritative),
+                        Instant::now()
+                    )
+                    .await
+                    .is_none()
+                );
+                assert!(rx.try_recv().is_err());
+            }
+            e.handle(LaneMessage::Observation(
+                ProtocolObservation::InventoryInstances { items: vec![] },
+            ))
+            .await;
+            e.handle(bank(match case {
+                2 => vec![stack(guid, 4)],
+                3 => vec![stack(older, 14)],
+                _ => vec![],
+            }))
+            .await;
+            e.service_pending_bank_receipts(
+                &Snapshot::from_state(&e.state.authoritative),
+                Instant::now(),
+            );
+            assert_eq!(e.bank_deposit_pending.is_some(), case == 1);
+            assert_eq!(
+                e.last_maintenance_status
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("bank_deposit_confirmed:")),
+                case >= 2
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sent_economic_receipt_rejected_bank_does_not_arm() {
         for opened in [false, true] {
             let (mut engine, mut out, banker, _) = bank_receipt_fixture();
@@ -39349,8 +39725,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn sent_economic_receipt_mail_take_needs_exact_mail_change() {
+    async fn sent_mail_take_fixture() -> (
+        LaneEngine,
+        mpsc::Receiver<WorkerToProxy>,
+        EntityId,
+        wow_state::inventory::MailboxState,
+    ) {
         let (mut engine, mut out, mailbox) = mailbox_receipt_fixture();
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(engine.tick_mailbox(&snapshot).await, Some(true));
@@ -39398,6 +39778,12 @@ mod tests {
             out.try_recv().is_err(),
             "a new generation with unchanged exact mail is not the requested receipt"
         );
+        (engine, out, mailbox, mail)
+    }
+
+    #[tokio::test]
+    async fn sent_economic_receipt_mail_take_needs_exact_mail_change() {
+        let (mut engine, mut out, _, mail) = sent_mail_take_fixture().await;
         assert!(engine.mail_action_pending.is_some());
         let absent = wow_state::inventory::MailboxState {
             generation: 2,
@@ -39431,6 +39817,92 @@ mod tests {
         assert_eq!(engine.tick_mailbox(&snapshot).await, None);
         assert!(engine.mail_action_pending.is_none());
         assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn matched_mail_result_refreshes_once_and_rejected_take_yields_without_replay() {
+        for accepted in [false, true] {
+            let (mut e, mut rx, mailbox, mail) = sent_mail_take_fixture().await;
+            let result = |id, accepted| {
+                LaneMessage::Observation(ProtocolObservation::MailTakeResult {
+                    mail_id: id,
+                    attachment: false,
+                    accepted,
+                    item_low: None,
+                })
+            };
+            e.handle(result(88, false)).await;
+            assert!(e.mail_action_pending.is_some());
+            e.handle(result(77, accepted)).await;
+            let snapshot = Snapshot::from_state(&e.state.authoritative);
+            if accepted {
+                assert!(e.mail_action_pending.is_some());
+                assert_eq!(e.tick_mailbox(&snapshot).await, Some(true));
+                assert!(
+                    matches!(rx.try_recv(),Ok(WorkerToProxy::Action(a)) if a.command()==&GameplayCommand::MailboxList{mailbox})
+                );
+                assert_eq!(e.tick_mailbox(&snapshot).await, None);
+                assert!(rx.try_recv().is_err());
+                e.handle(LaneMessage::Observation(ProtocolObservation::Mailbox(
+                    wow_state::inventory::MailboxState {
+                        authoritative: true,
+                        generation: 0,
+                        mails: Default::default(),
+                    },
+                )))
+                .await;
+                e.service_pending_mail_receipts(
+                    &Snapshot::from_state(&e.state.authoritative),
+                    Instant::now(),
+                );
+                assert!(e.mail_settled.contains(&(77, None)));
+                e.handle(LaneMessage::Observation(ProtocolObservation::Mailbox(mail)))
+                    .await;
+                assert!(
+                    e.tick_mailbox(&Snapshot::from_state(&e.state.authoritative))
+                        .await
+                        .is_none()
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "a partial list cannot permit taking the same money twice"
+                );
+            } else {
+                assert!(e.tick_mailbox(&snapshot).await.is_none());
+                assert!(rx.try_recv().is_err());
+            }
+            assert!(e.mail_action_pending.is_none());
+            assert!(e.maintenance_transactions_idle(Instant::now()));
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_mailbox_query_does_not_claim_unrelated_maintenance() {
+        let (mut e, mut rx, _) = mailbox_receipt_fixture();
+        let state = Snapshot::from_state(&e.state.authoritative);
+        assert_eq!(e.tick_mailbox(&state).await, Some(true));
+        let WorkerToProxy::Action(a) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        e.handle(LaneMessage::DebugTransportResult {
+            action: a.id(),
+            accepted: true,
+        })
+        .await;
+        e.handle(LaneMessage::DebugTransportResult {
+            action: a.id(),
+            accepted: false,
+        })
+        .await;
+        let later = Instant::now() + Duration::from_secs(3600);
+        e.service_pending_economic_receipts(&state, later);
+        assert!(e.mailbox_list_pending.is_some());
+        assert!(e.maintenance_transactions_idle(later));
+        assert!(!e.economic_action_conflicts(&GameplayCommand::VendorList {
+            vendor: EntityId(20)
+        }));
+        assert!(e.tick_mailbox(&state).await.is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -43651,6 +44123,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![200, 201],
                     reward_counts: vec![1, 1],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -43761,6 +44234,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![200, 201],
                     reward_counts: vec![1, 1],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -43827,13 +44301,14 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![],
                     reward_counts: vec![],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
         );
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(
-            engine.nearby_itemless_reward(&snapshot, Instant::now()),
+            engine.nearby_reward_without_new_slots(&snapshot, Instant::now()),
             None
         );
         assert!(!engine.reward_space_permits(42, giver, 0));
@@ -43847,11 +44322,12 @@ mod tests {
             .stage = QuestTurnInStage::OfferReward {
             reward_items: vec![],
             reward_counts: vec![],
+            fixed_rewards: None,
             itemless: true,
         };
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(
-            engine.nearby_itemless_reward(&snapshot, Instant::now()),
+            engine.nearby_reward_without_new_slots(&snapshot, Instant::now()),
             Some(42)
         );
         assert!(!engine.reward_space_permits(42, EntityId(99), 0));
@@ -43875,7 +44351,7 @@ mod tests {
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert!(
             engine
-                .nearby_itemless_reward(&snapshot, Instant::now())
+                .nearby_reward_without_new_slots(&snapshot, Instant::now())
                 .is_none()
         );
         assert!(
@@ -45994,8 +46470,17 @@ mod tests {
             "canceled movement or facing cannot imply an outstanding list"
         );
         assert!(out.try_recv().is_err());
-        engine.mailbox_list_pending =
-            Some(engine.arm_economic_receipt(ActionId(1), (EntityId(123), 0)));
+        engine.mail_action_pending = Some(engine.arm_economic_receipt(
+            ActionId(1),
+            MailTakeReceipt {
+                mailbox: EntityId(123),
+                generation: 0,
+                mail_id: 77,
+                target: MailTakeTarget::Money,
+                result_generation: None,
+                refresh_sent: false,
+            },
+        ));
         assert_eq!(engine.nearby_gear_vendor(&snapshot, now), None);
         assert!(!engine.solo_gear_vendor_travel_allowed(&snapshot));
         engine.state.authoritative.inventory.instances.clear();
@@ -55822,6 +56307,7 @@ mod tests {
                     QuestTurnInStage::OfferReward {
                         reward_items: vec![],
                         reward_counts: vec![],
+                        fixed_rewards: None,
                         itemless: true,
                     }
                 };
@@ -56256,6 +56742,7 @@ mod tests {
                 QuestTurnInStage::OfferReward {
                     reward_items: vec![39],
                     reward_counts: vec![6],
+                    fixed_rewards: None,
                     itemless: false,
                 }
             };
@@ -56555,6 +57042,229 @@ mod tests {
         assert!(engine.pending_quest_transport.is_none());
     }
 
+    fn quest_2160_reward_fixture(free_slots: u16) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        use wow_state::{
+            inventory::{AuctionTemplateEvidence, ItemTemplateMetadata},
+            quests::{FixedQuestRewards, QuestProgress, QuestTurnInDialog, QuestTurnInStage},
+        };
+        let (mut engine, out) = ready_quest_priority_fixture();
+        engine.pending_movement = None;
+        let state = &mut engine.state.authoritative;
+        state.quests.offers.clear();
+        state.quests.active.insert(
+            2160,
+            QuestProgress {
+                complete: true,
+                objectives: vec![],
+            },
+        );
+        state.quests.turn_in.insert(
+            2160,
+            QuestTurnInDialog {
+                giver: EntityId(44),
+                stage: QuestTurnInStage::OfferReward {
+                    reward_items: vec![117, 159],
+                    reward_counts: vec![5, 5],
+                    fixed_rewards: Some(FixedQuestRewards {
+                        items: vec![],
+                        has_reward_spell: false,
+                    }),
+                    itemless: false,
+                },
+            },
+        );
+        state.inventory.free_slots_authoritative = true;
+        state.inventory.free_slots = free_slots;
+        for item in [117, 159] {
+            state.inventory.item_metadata.insert(
+                item,
+                ItemTemplateMetadata {
+                    item_class: 0,
+                    quality: 1,
+                    sell_price: 1,
+                    auction_template: Some(AuctionTemplateEvidence {
+                        flags: 0,
+                        flags2: 0,
+                        max_count: 0,
+                        stackable: 20,
+                        bonding: 0,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        (engine, out)
+    }
+
+    #[tokio::test]
+    async fn quest_2160_claim_uses_one_slot_for_five_stackable_rewards() {
+        let (mut engine, mut out) = quest_2160_reward_fixture(1);
+        let giver = EntityId(44);
+        let expected = GameplayCommand::ChooseQuestReward {
+            quest: 2160,
+            giver,
+            reward: 0,
+        };
+        let snapshot = engine.development_snapshot();
+        assert!(engine.storage_compatible_reward_probe(2160));
+        assert_eq!(
+            engine.priority_turn_in_command(&snapshot, 2160, giver),
+            Some(expected.clone())
+        );
+        assert!(engine.tick_complete_quest(2160).await);
+        let WorkerToProxy::Action(action) = out.try_recv().expect("stackable reward claim") else {
+            panic!("quest reward claim must emit a gameplay action");
+        };
+        assert_eq!(action.command(), &expected);
+        assert!(
+            engine
+                .handle(LaneMessage::DebugTransportResult {
+                    action: action.id(),
+                    accepted: true
+                })
+                .await
+        );
+        assert!(engine.state.authoritative.quests.active[&2160].complete);
+        assert!(!engine.state.authoritative.quests.completed.contains(&2160));
+        assert!(engine.pending_turn_in_blocks());
+        assert!(out.try_recv().is_err());
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestCompleted { quest: 2160 }
+                ))
+                .await
+        );
+        assert!(engine.state.authoritative.quests.completed.contains(&2160));
+        assert!(engine.pending_turn_in.is_none());
+    }
+
+    #[test]
+    fn reward_capacity_counts_fixed_deliveries_and_preserves_unknown_stack_protection() {
+        use wow_state::quests::{FixedQuestRewards, QuestTurnInStage};
+        let (mut engine, _) = quest_2160_reward_fixture(1);
+        let giver = EntityId(44);
+        let fixed = |engine: &mut LaneEngine, items| {
+            let stage = &mut engine
+                .state
+                .authoritative
+                .quests
+                .turn_in
+                .get_mut(&2160)
+                .unwrap()
+                .stage;
+            let QuestTurnInStage::OfferReward { fixed_rewards, .. } = stage else {
+                unreachable!()
+            };
+            *fixed_rewards = Some(FixedQuestRewards {
+                items,
+                has_reward_spell: false,
+            });
+        };
+        fixed(&mut engine, vec![(902, 1)]);
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+        fixed(&mut engine, vec![(117, 15)]);
+        assert!(engine.reward_space_permits(2160, giver, 0));
+        fixed(&mut engine, vec![(117, 16)]);
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+        fixed(&mut engine, vec![]);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .item_metadata
+            .get_mut(&117)
+            .unwrap()
+            .auction_template = None;
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+    }
+
+    #[tokio::test]
+    async fn full_backpack_claim_requires_complete_offer_and_verified_merge() {
+        use wow_state::{
+            inventory::InventoryItemInstance,
+            quests::{FixedQuestRewards, QuestTurnInStage},
+        };
+        let (mut engine, mut out) = quest_2160_reward_fixture(0);
+        let giver = EntityId(44);
+        let now = Instant::now();
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+        let inventory = &mut engine.state.authoritative.inventory;
+        inventory.instances_authoritative = true;
+        for slot in 23u8..=38 {
+            let guid = EntityId(u64::from(slot));
+            inventory.instances.insert(
+                guid,
+                InventoryItemInstance {
+                    item: if slot == 23 { 117 } else { 902 },
+                    guid,
+                    backpack_slot: slot,
+                    count: if slot == 23 { 15 } else { 1 },
+                },
+            );
+        }
+        let set_offer = |engine: &mut LaneEngine, fixed| {
+            let stage = &mut engine
+                .state
+                .authoritative
+                .quests
+                .turn_in
+                .get_mut(&2160)
+                .unwrap()
+                .stage;
+            let QuestTurnInStage::OfferReward { fixed_rewards, .. } = stage else {
+                unreachable!()
+            };
+            *fixed_rewards = fixed;
+        };
+        set_offer(&mut engine, None);
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+        set_offer(
+            &mut engine,
+            Some(FixedQuestRewards {
+                items: vec![],
+                has_reward_spell: true,
+            }),
+        );
+        assert!(!engine.reward_space_permits(2160, giver, 0));
+        set_offer(
+            &mut engine,
+            Some(FixedQuestRewards {
+                items: vec![],
+                has_reward_spell: false,
+            }),
+        );
+        assert!(engine.reward_space_permits(2160, giver, 0));
+        assert!(!engine.reward_space_permits(2160, giver, 1));
+        assert_eq!(
+            engine.nearby_reward_without_new_slots(&engine.development_snapshot(), now),
+            Some(2160)
+        );
+        assert!(engine.tick_complete_quest(2160).await);
+        assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+            if action.command() == &GameplayCommand::ChooseQuestReward { quest: 2160, giver, reward: 0 }));
+        let dialog = engine.state.authoritative.quests.turn_in[&2160].clone();
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::QuestTurnInDialog {
+                        quest: 2160,
+                        dialog,
+                    }
+                ))
+                .await
+        );
+        assert!(!engine.state.authoritative.quests.completed.contains(&2160));
+        assert!(engine.pending_turn_in.is_none());
+        assert!(
+            engine
+                .active_interaction_deferral(2160, giver, now)
+                .is_some()
+        );
+        assert!(engine.tick_complete_quest(2160).await);
+        assert!(out.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn ready_quest_priority_actual_claim_rejects_known_insufficient_quantity() {
         use wow_state::quests::{QuestProgress, QuestTurnInDialog, QuestTurnInStage};
@@ -56574,6 +57284,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![39],
                     reward_counts: vec![2],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -56684,6 +57395,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![],
                     reward_counts: vec![],
+                    fixed_rewards: None,
                     itemless: true,
                 },
             },
@@ -56723,6 +57435,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![39],
                     reward_counts: vec![2],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -59079,6 +59792,7 @@ mod tests {
                 QuestTurnInStage::OfferReward {
                     reward_items: vec![],
                     reward_counts: vec![],
+                    fixed_rewards: None,
                     itemless: false,
                 },
                 true,
@@ -59093,6 +59807,7 @@ mod tests {
                 QuestTurnInStage::OfferReward {
                     reward_items: vec![],
                     reward_counts: vec![],
+                    fixed_rewards: None,
                     itemless: false,
                 },
                 false,
@@ -63960,6 +64675,7 @@ mod tests {
                 stage: QuestTurnInStage::OfferReward {
                     reward_items: vec![],
                     reward_counts: vec![],
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -67072,6 +67788,7 @@ mod tests {
                     stage: QuestTurnInStage::OfferReward {
                         reward_items: vec![],
                         reward_counts: vec![],
+                        fixed_rewards: None,
                         itemless: false,
                     },
                 },
@@ -71625,12 +72342,27 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires current generated Abbey catalog and verified real DBC/MMAP/VMAP assets"]
     async fn abbey_ordinary_scheduler_mcbride_from_observed_login() {
-        // Recorded automatic route origin and current giver pose from the
-        // actual incident. No staged approach or alternate is injected.
+        drive_abbey_mcbride_from(Vec3::new(-8915.199, -139.61145, 81.39169), -2.7960963).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires generated Abbey catalog and extracted DBC/MMAP/VMAP assets"]
+    async fn abbey_ordinary_scheduler_mcbride_from_west() {
+        drive_abbey_mcbride_from(Vec3::new(-8950.458, -133.38518, 83.54895), 0.16658098).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires generated Abbey catalog and extracted DBC/MMAP/VMAP assets"]
+    async fn abbey_ordinary_scheduler_mcbride_from_wall() {
+        drive_abbey_mcbride_from(Vec3::new(-8917.705, -141.16446, 80.78252), 0.679023).await;
+    }
+
+    async fn drive_abbey_mcbride_from(point: Vec3, orientation: f32) {
+        // Recorded origins and giver pose. No approach or waypoint is injected.
         let start = WorldPosition {
             map: 0,
-            point: Vec3::new(-8915.199, -139.61145, 81.39169),
-            orientation: -2.7960963,
+            point,
+            orientation,
         };
         let giver = WorldPosition {
             map: 0,
@@ -71888,20 +72620,10 @@ mod tests {
                     && site["model"] == "Nsabbey.wmo.vmo"
             })
             .expect("Abbey catalog site; generate it with existing builder");
-        for asset in site["assets"].as_array().unwrap() {
-            let relative = std::path::Path::new(asset["relative"].as_str().unwrap());
-            assert!(
-                relative
-                    .components()
-                    .all(|component| matches!(component, std::path::Component::Normal(_)))
-            );
-            let actual = std::fs::metadata(root.join(relative)).unwrap();
-            assert_eq!(
-                asset["identity"],
-                serde_json::json!([actual.len(), actual.modified().unwrap()]),
-                "stale Abbey catalog asset {relative:?}"
-            );
-        }
+        assert!(
+            controller.entrance_site_current(0, [48, 32], "Nsabbey.wmo.vmo"),
+            "Abbey replay requires the actual loaded site's current asset proof"
+        );
         let metadata = wow_policy::combat::spells::travel_metadata().unwrap();
         let candidate = site["candidates"]
             .as_array()
@@ -75720,6 +76442,7 @@ mod tests {
                 stage: wow_state::quests::QuestTurnInStage::OfferReward {
                     reward_items: Vec::new(),
                     reward_counts: Vec::new(),
+                    fixed_rewards: None,
                     itemless: false,
                 },
             },
@@ -77598,12 +78321,19 @@ mod tests {
             "vmaps/000_32_48.vmtile",
             "vmaps/Nsabbey.wmo.vmo",
         ] {
-            assert!(
-                assets
-                    .iter()
-                    .any(|asset| { asset["relative"] == required && asset["identity"].is_array() }),
-                "missing Abbey catalog asset identity: {required}"
-            );
+            let identity = &assets
+                .iter()
+                .find(|asset| asset["relative"] == required)
+                .unwrap_or_else(|| panic!("missing Abbey catalog asset: {required}"))["identity"];
+            assert!(identity.is_array(), "missing asset identity: {required}");
+            if required.starts_with("vmaps/") {
+                assert!(
+                    identity[1]["sha256"]
+                        .as_array()
+                        .is_some_and(|hash| hash.len() == 32),
+                    "static geometry lacks a content identity: {required}"
+                );
+            }
         }
         if let Some(path) = std::env::var_os("WOW_ENTRANCE_CATALOG_OUTPUT") {
             catalog.write_new(&std::path::PathBuf::from(path)).unwrap();

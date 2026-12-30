@@ -2934,6 +2934,7 @@ async fn configured_world(
     let mut bot_loot_visual_kneel = false;
     let mut taxi_guard = wow_state::taxi::TaxiState::default();
     let mut taxi_request_pending = false;
+    let mut cast_wire = PlayerCastWireState::default();
     let mut pending_bot_casts: HashMap<u32, PendingBotCast> = HashMap::new();
     let (mut dr, mut dw) = downstream.into_split();
     let (mut ur, mut uw) = upstream.into_split();
@@ -3074,15 +3075,15 @@ async fn configured_world(
                         }
                         _ => false,
                     };
+                    let active = gameplay_movement_context(controlled_mover, controlled_position,
+                        controlled_flags, player_guid, canonical_position, canonical_flags);
                     let explicit_opcode = is_explicit_player_movement_intent(frame.opcode);
                     let explicit_player_intent = match decoded {
-                        Some(motion) => match validate_attended_player_movement(
-                            frame.opcode, motion, player_guid, canonical_position,
-                        ) {
+                        Some(motion) => match active.validate_manual(frame.opcode, motion, canonical_position, transfer) {
                             Ok(explicit) => explicit,
                             Err(reason) => {
                                 suppress_client_movement_upstream = true;
-                                tracing::warn!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, mover=?motion.0, expected_mover=?player_guid, reason, "dropped invalid attended player movement");
+                                tracing::warn!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, mover=?motion.0, expected_mover=?active.mover, reason, "dropped invalid attended player movement");
                                 false
                             }
                         },
@@ -3098,7 +3099,7 @@ async fn configured_world(
                         tracing::info!(account=%account_name, source="player", opcode=frame.opcode, sequence=movement_mirror_sequence, owner=?ownership_state.borrow().mode, session=movement_session_id, world_generation=movement_world_generation, movement_epoch=?ownership_state.borrow().movement_epoch, ownership_generation=?ownership_state.borrow().generation, reason="validated explicit player intent", "accepted player movement takeover");
                         last_bot_visual = None;
                         invalidate_movement_mirror(&mut movement_mirror_epoch, &movement_mirror_tx);
-                        airborne_intent = decoded.zip(canonical_position).and_then(|((mover, flags, client_time, _, _), position)| {
+                        airborne_intent = decoded.filter(|(guid, ..)| Some(*guid) == player_guid && controlled_mover.is_none()).zip(canonical_position).and_then(|((mover, flags, client_time, _, _), position)| {
                             wow_state::position::has_ground_falling_flag(flags).then_some(crate::configured_session::state::ManualAirborneSample { mover, map: position.map, client_time, world: movement_world_generation })
                         });
                         let (committed, receiver) = oneshot::channel();
@@ -3136,7 +3137,7 @@ async fn configured_world(
                         let owner = *ownership_state.borrow();
                         let user_moving = owner.attended_control
                             == crate::ownership::AttendedControlState::PlayerAttachedBotOnUserMoving;
-                        let displaced = canonical_position
+                        let displaced = active.position
                             .is_some_and(|position| position.point.distance(point) > 0.01);
                         manual_continuation = !matching_bot_echo
                             && owner.permits(crate::ownership::ClientKind::Player)
@@ -3163,8 +3164,8 @@ async fn configured_world(
                     }
 
                     if let Some((guid, flags, client_time, point, orientation)) = decoded
-                        && (player_guid.is_none() || player_guid == Some(guid))
-                        && let Some(mut current) = canonical_position
+                        && active.mover == Some(guid)
+                        && let Some(mut current) = active.position
                     {
                         current.point = point;
                         current.orientation = orientation;
@@ -3401,9 +3402,10 @@ async fn configured_world(
                     // End only a delivered bot spline, under the same ownership
                     // fence as the successful player write. Server splines win.
                     if write_result.is_ok() && stamp.source == MovementVisualSource::Player
+                        && controlled_mover.is_none()
                         && let Some((guid, current, _, client_time)) = player_movement_prediction
                     {
-                        if projected_mover == Some(guid) && controlled_mover.is_none() {
+                        if projected_mover == Some(guid) {
                             if let Some(stop) = server_motion.accept_player_pose(
                                 guid, current, client_time, frame.opcode, std::time::Instant::now(),
                             ) && let Err(error) = write_server_frame(&mut dw, &mut down_enc, &stop).await {
@@ -3423,10 +3425,16 @@ async fn configured_world(
                     if stamp.source == MovementVisualSource::Player
                         && let Some((guid, current, flags, client_time)) = player_movement_prediction.take()
                     {
+                        movement_clock.observe(client_time);
+                        if controlled_mover == Some(guid) {
+                            controlled_position = Some(current);
+                            controlled_flags = flags;
+                            // A delivered manual vehicle write is not a player position receipt.
+                            continue;
+                        }
                         canonical_position = Some(current);
                         canonical_flags = flags;
                         projected_mover = Some(guid);
-                        movement_clock.observe(client_time);
                         let source = WrittenMovementSource::Player {
                             sequence: (player_guid == Some(guid) && controlled_mover.is_none()).then_some(stamp.sequence),
                             fall_land: frame.opcode == 0x00C9,
@@ -3620,7 +3628,7 @@ async fn configured_world(
                                 if command_is_move { last_bot_movement_at = Some(std::time::Instant::now()); }
                                 if let Some((spell, target, cast_count, caster)) = bot_cast {
                                     pending_bot_casts.insert(spell, PendingBotCast {
-                                        cast_count, target, caster, owner: dispatch.bot_stamp().map(|(owner, _, _, _)| owner), sent_at: std::time::Instant::now(),
+                                        cast_count, target, caster, ranked_buff: matches!(dispatch.command(), GameplayCommand::MaintainBuff{..}), owner: dispatch.bot_stamp().map(|(owner, _, _, _)| owner), sent_at: std::time::Instant::now(),
                                     });
                                     tracing::info!(account=%account_name, opcode=frame.opcode, spell, ?target, "bot cast request transmitted");
                                 }
@@ -3810,6 +3818,10 @@ async fn configured_world(
                     debug_social_character = Some((name, race));
                 }
                 if matches!(opcode, 0x003E | 0x003F | 0x0236) {
+                    // Grants belong to this world/session, even when a new-world packet is invalid.
+                    controlled_mover = None;
+                    controlled_position = None;
+                    controlled_flags = 0;
                     let hold_for_server = matches!(opcode, 0x003E | 0x003F);
                     if hold_for_server {
                         transfer = AttendedTransfer::FarPending;
@@ -3927,6 +3939,7 @@ async fn configured_world(
                     u32::from(frame.opcode),
                     &frame.body,
                     player_guid,
+                    Some(account.ownership_state.borrow().generation),
                     &mut pending_bot_casts,
                 );
                 let loot_owner = *ownership_state.borrow();
@@ -3995,7 +4008,7 @@ async fn configured_world(
                     }
                 }
                 if let Some(ProtocolObservation::TaxiActivationReply {accepted})=protocol_observations::taxi_observations(u32::from(frame.opcode),&frame.body){taxi_guard.observe_reply(accepted);taxi_request_pending=false;}
-                forward_protocol_observations(&account, &mut object_observer, player_guid, (controlled_mover.is_none() && transfer == AttendedTransfer::None).then_some(movement_world_generation), &account_name, u32::from(frame.opcode), &frame.body).await;
+                forward_protocol_observations(&account, &mut object_observer, (&mut cast_wire, movement_world_generation), (player_guid, (controlled_mover.is_none() && transfer == AttendedTransfer::None).then_some(movement_world_generation)), &account_name, u32::from(frame.opcode), &frame.body).await;
                 match object_observer.observe(frame.opcode, &frame.body).await {
                     Ok(observations) => {
                         replaces_projection |= observations.iter().any(is_movement_observation);
@@ -4387,6 +4400,7 @@ async fn run_headless_world_session(
     let mut auction_owner = None;
     let mut taxi = headless_taxi::HeadlessTaxi::default();
     let mut bot_loot: Option<BotLootLease> = None;
+    let mut cast_wire = PlayerCastWireState::default();
     let mut pending_bot_casts: HashMap<u32, PendingBotCast> = HashMap::new();
     let mut char_enum_requested = false;
     let mut player_login_requested = false;
@@ -4696,7 +4710,7 @@ async fn run_headless_world_session(
                                 }
                                 if let Some((spell, target, cast_count, caster)) = bot_cast {
                                     pending_bot_casts.insert(spell, PendingBotCast {
-                                        cast_count, target, caster, owner: dispatch.bot_stamp().map(|(owner, _, _, _)| owner), sent_at: std::time::Instant::now(),
+                                        cast_count, target, caster, ranked_buff: matches!(dispatch.command(), GameplayCommand::MaintainBuff{..}), owner: dispatch.bot_stamp().map(|(owner, _, _, _)| owner), sent_at: std::time::Instant::now(),
                                     });
                                     tracing::info!(account=%account.config.account_name, opcode=frame.opcode, spell, ?target, "headless bot cast request transmitted");
                                 }
@@ -4848,6 +4862,7 @@ async fn run_headless_world_session(
                     opcode,
                     &frame.body,
                     player_guid,
+                    Some(account.ownership_state.borrow().generation),
                     &mut pending_bot_casts,
                 );
                 if opcode == 0x0159 {
@@ -5102,7 +5117,7 @@ async fn run_headless_world_session(
                 if !world_transfer_pending && controlled_mover.is_none() {
                     taxi.observe_spline(opcode, &frame.body, player_guid, tokio::time::Instant::now());
                 }
-                forward_protocol_observations(&account, &mut object_observer, player_guid, None, &account.config.account_name, opcode, &frame.body).await;
+                forward_protocol_observations(&account, &mut object_observer, (&mut cast_wire, movement_world_generation), (player_guid, None), &account.config.account_name, opcode, &frame.body).await;
                 let auction_ownership=*account.ownership_state.borrow();
                 let auction_current=auction_owner.is_some_and(|old|old==(auction_ownership.generation,auction_ownership.movement_epoch))
                     && auction_ownership.permits(crate::ownership::ClientKind::Bot)
@@ -5263,6 +5278,7 @@ fn log_bot_cast_progress(
     opcode: u32,
     body: &[u8],
     player_guid: Option<EntityId>,
+    owner: Option<wow_domain::OwnershipGeneration>,
     pending_bot_casts: &mut HashMap<u32, PendingBotCast>,
 ) {
     let response = maintenance_observations(opcode, body)
@@ -5282,16 +5298,37 @@ fn log_bot_cast_progress(
     let Some((event, caster, spell, ends_at_ms)) = response else {
         return;
     };
-    let pending = pending_bot_casts
-        .get(&spell)
-        .filter(|cast| cast.caster == Some(caster));
+    let mut key = spell;
+    if event == "finished"
+        && !pending_bot_casts.contains_key(&spell)
+        && let Some((wire_caster, seq, actual, target)) = party_buff_go(body)
+        && let Some(current_owner) = owner
+    {
+        let mut matches = pending_bot_casts.iter().filter(|(id, cast)| {
+            cast.ranked_buff
+                && cast.owner == Some(current_owner)
+                && cast.caster == Some(wire_caster)
+                && cast.cast_count == seq
+                && cast.target == Some(target)
+                && wow_policy::maintenance::verified_lower_party_buff_rank(**id, actual)
+        });
+        if let Some((&candidate, _)) = matches.next()
+            && matches.next().is_none()
+        {
+            key = candidate;
+        }
+    }
+    let pending = pending_bot_casts.get(&key).filter(|cast| {
+        cast.caster == Some(caster)
+            && cast_prefix(body).is_some_and(|(_, seq, _, _)| seq == cast.cast_count)
+    });
     if player_guid != Some(caster) && pending.is_none() {
         return;
     }
     let target = pending.and_then(|cast| cast.target);
     let pending_age_ms = pending.map(|cast| cast.sent_at.elapsed().as_millis());
     if pending.is_some() && event == "finished" {
-        pending_bot_casts.remove(&spell);
+        pending_bot_casts.remove(&key);
     }
     tracing::info!(
         account = account_name,
@@ -5488,6 +5525,22 @@ struct GameplayMovementContext {
     mover: Option<EntityId>,
     position: Option<WorldPosition>,
     flags: u32,
+}
+
+impl GameplayMovementContext {
+    fn validate_manual(
+        self,
+        opcode: u32,
+        motion: (EntityId, u32, u32, wow_domain::Vec3, f32),
+        player_position: Option<WorldPosition>,
+        transfer: AttendedTransfer,
+    ) -> Result<bool, &'static str> {
+        let position = self.position.filter(|pose| {
+            transfer == AttendedTransfer::None
+                && player_position.is_some_and(|player| player.map == pose.map)
+        });
+        validate_attended_player_movement(opcode, motion, self.mover, position)
+    }
 }
 
 fn gameplay_movement_context(
@@ -8035,6 +8088,72 @@ mod gameplay_movement_context_tests {
     use super::*;
 
     #[test]
+    fn attended_manual_movement_uses_current_grant_and_its_own_map_and_pose() {
+        let player = EntityId(7);
+        let vehicle = EntityId(8);
+        let pose = WorldPosition::default();
+        let vehicle_pose = WorldPosition {
+            point: Vec3::new(1000., 0., 0.),
+            ..pose
+        };
+        let grant = gameplay_movement_context(
+            Some(vehicle),
+            Some(vehicle_pose),
+            0,
+            Some(player),
+            Some(pose),
+            0,
+        );
+        let manual = (vehicle, 1, 37, vehicle_pose.point, 0.);
+        let apply = |ctx: GameplayMovementContext, opcode, motion| {
+            ctx.validate_manual(opcode, motion, Some(pose), AttendedTransfer::None)
+        };
+        assert_eq!(apply(grant, 0xb5, manual), Ok(true));
+        assert_eq!(apply(grant, 0xee, manual), Ok(false));
+        for bad in [
+            (player, 1, 37, vehicle_pose.point, 0.),
+            (vehicle, 3, 37, vehicle_pose.point, 0.),
+            (vehicle, 1, 37, pose.point, 0.),
+        ] {
+            assert!(apply(grant, 0xb5, bad).is_err());
+        }
+        assert!(
+            grant
+                .validate_manual(0xb5, manual, Some(pose), AttendedTransfer::FarPending)
+                .is_err()
+        );
+        assert!(
+            grant
+                .validate_manual(
+                    0xb5,
+                    manual,
+                    Some(WorldPosition {
+                        map: pose.map + 1,
+                        ..pose
+                    }),
+                    AttendedTransfer::None
+                )
+                .is_err()
+        );
+        assert!(
+            apply(
+                GameplayMovementContext {
+                    position: None,
+                    ..grant
+                },
+                0xb5,
+                manual
+            )
+            .is_err()
+        );
+        let revoked = gameplay_movement_context(None, None, 0, Some(player), Some(pose), 0);
+        assert!(apply(revoked, 0xb5, manual).is_err());
+        assert_eq!(
+            apply(revoked, 0xb5, (player, 1, 40, pose.point, 0.)),
+            Ok(true)
+        );
+    }
+    #[test]
     fn controlled_mover_state_never_falls_back_to_player_pose() {
         let player_position = WorldPosition {
             map: 1,
@@ -8376,8 +8495,8 @@ fn parse_headless_pong(body: &[u8]) -> Option<u32> {
 async fn forward_protocol_observations(
     account: &AccountRuntime,
     object_observer: &mut ObjectObservationRuntime,
-    player: Option<EntityId>,
-    attended_world: Option<u64>,
+    cast_wire: (&mut PlayerCastWireState, u64),
+    (player, attended_world): (Option<EntityId>, Option<u64>),
     account_name: &str,
     opcode: u32,
     body: &[u8],
@@ -8431,7 +8550,17 @@ async fn forward_protocol_observations(
             ))
             .await;
     }
-    for observation in maintenance_observations(opcode, body) {
+    // Like CLEAR_COOLDOWN above, a creature cooldown addressed to the owner
+    // must never start or replace the player's spell or global cooldown.
+    let mut observations = if opcode == 0x0134 {
+        parse_spell_cooldowns(body, player)
+    } else {
+        maintenance_observations(opcode, body)
+    };
+    cast_wire
+        .0
+        .observe(cast_wire.1, player, opcode, body, &mut observations);
+    for observation in observations {
         if let Some(world) = attended_world
             && let Some(caster) = player
             && let Some(activity) = attended_cast_activity(
@@ -10529,6 +10658,61 @@ mod quest_protocol_tests {
     }
 
     #[test]
+    fn realm_lower_rank_go_correlates_only_one_owned_party_buff_request() {
+        use wow_domain::OwnershipGeneration;
+        let expected_owner = Some(OwnershipGeneration(3));
+        let request = |target, ranked_buff| PendingBotCast {
+            caster: Some(EntityId(7)),
+            target: Some(EntityId(target)),
+            cast_count: 12,
+            owner: expected_owner,
+            sent_at: std::time::Instant::now(),
+            ranked_buff,
+        };
+        let go = |caster: u8, seq: u8, spell: u32, target: u8| {
+            let mut body = vec![1, caster, 1, caster, seq];
+            body.extend(spell.to_le_bytes());
+            body.extend(0x900_u32.to_le_bytes());
+            body.extend(42_u32.to_le_bytes());
+            body.push(1);
+            body.extend(u64::from(target).to_le_bytes());
+            body.push(0);
+            body.extend(2_u32.to_le_bytes());
+            body.extend([1, target]);
+            body.extend(123_u32.to_le_bytes());
+            body
+        };
+        let good = go(7, 12, 1459, 8);
+        let observe = |b: &[u8], owner, pending: &mut HashMap<u32, PendingBotCast>| {
+            log_bot_cast_progress("test", 0x132, b, Some(EntityId(7)), owner, pending)
+        };
+        let mut pending = HashMap::from([(1460, request(8, true))]);
+        for wrong in [
+            go(9, 12, 1459, 8),
+            go(7, 11, 1459, 8),
+            go(7, 12, 1459, 9),
+            go(7, 12, 23028, 8),
+            go(7, 12, 1461, 8),
+            good[..good.len() - 1].to_vec(),
+        ] {
+            observe(&wrong, expected_owner, &mut pending);
+            assert!(pending.contains_key(&1460));
+        }
+        observe(&good, Some(OwnershipGeneration(4)), &mut pending);
+        assert!(pending.contains_key(&1460));
+        pending.insert(1461, request(8, true));
+        observe(&good, expected_owner, &mut pending);
+        assert_eq!(pending.len(), 2);
+        pending.remove(&1461);
+        pending.get_mut(&1460).unwrap().ranked_buff = false;
+        observe(&good, expected_owner, &mut pending);
+        assert!(pending.contains_key(&1460));
+        pending.get_mut(&1460).unwrap().ranked_buff = true;
+        observe(&good, expected_owner, &mut pending);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn craft_and_fishing_failures_require_an_exact_matching_bot_cast() {
         for action in [
             GameplayCommand::Fish,
@@ -10538,6 +10722,7 @@ mod quest_protocol_tests {
             let mut pending = HashMap::from([(
                 spell,
                 PendingBotCast {
+                    ranked_buff: false,
                     cast_count: 0,
                     target,
                     caster: None,
@@ -11031,6 +11216,7 @@ mod quest_protocol_tests {
             wow_state::quests::QuestTurnInStage::OfferReward {
                 reward_items: vec![1001, 1002],
                 reward_counts: vec![1, 3],
+                fixed_rewards: None,
                 itemless: false,
             }
         );

@@ -1,6 +1,7 @@
 //! Filesystem-only path selection. The caller owns interaction and persistence.
 
 use super::{
+    data_dir::AppPaths,
     runtime_data::RuntimeDataPaths,
     validation::{
         validate_data_directory, validate_runtime_data_paths, validate_runtime_data_root,
@@ -12,6 +13,20 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+/// Prefer the user TOML beside the workspace, independent of the writable
+/// bot root. Only an absent TOML falls back to the bot-owned JSON file.
+pub fn default_config_path(paths: &AppPaths, workspace: Option<&Path>) -> PathBuf {
+    workspace
+        .and_then(Path::parent)
+        .map(|parent| parent.join("config.toml"))
+        .filter(|candidate| {
+            // Let the loader reject an invalid or inaccessible configured
+            // path. Do not silently launch a different roster.
+            !matches!(fs::symlink_metadata(candidate), Err(error) if error.kind() == ErrorKind::NotFound)
+        })
+        .unwrap_or_else(|| paths.config.clone())
+}
 
 /// An explicit config is an input file, not a request to create defaults.
 pub fn select_explicit_config(

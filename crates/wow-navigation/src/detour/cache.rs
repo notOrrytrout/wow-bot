@@ -8,7 +8,7 @@ use super::graph::*;
 use super::route::*;
 #[allow(unused_imports)]
 use super::*;
-use crate::terrain::{AssetIdentity, asset_identity};
+use crate::asset::{MetadataIdentity as AssetIdentity, metadata_identity as asset_identity};
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -841,7 +841,11 @@ impl NavigationData {
         if let Some(assets) = assets {
             assets.extend(used.iter().cloned());
         }
-        evidence.asset_evidence = Some(used);
+        evidence.asset_evidence = Some(
+            used.into_iter()
+                .map(|(path, (len, stamp))| (path, (len, stamp.into())))
+                .collect(),
+        );
         Some(evidence)
     }
 

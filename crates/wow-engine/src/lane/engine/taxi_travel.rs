@@ -3,6 +3,8 @@
 use super::*;
 #[derive(Clone, Copy)]
 struct MenuRequest {
+    queue: PendingEconomicReceipt<()>,
+    skip: TaxiSkip,
     flightmaster: EntityId,
     work: QuestWorkId,
     goal: WorldPosition,
@@ -10,6 +12,7 @@ struct MenuRequest {
 }
 #[derive(Clone, Copy)]
 struct Activation {
+    queue: PendingEconomicReceipt<()>,
     landing: WorldPosition,
     reply_generation: u64,
     flight_generation: u64,
@@ -43,6 +46,69 @@ impl TaxiTravel {
     }
 }
 impl LaneEngine {
+    pub(super) fn taxi_queue_result(&mut self, id: ActionId, accepted: bool) {
+        if let Some(request) = self.taxi_travel.menu.as_mut()
+            && request.queue.queue_nonwrite(&self.state, id, accepted)
+            && self.state.authoritative.taxi.menu_generation == request.generation
+        {
+            self.taxi_travel.skipped = Some(request.skip);
+            self.taxi_travel.menu = None;
+        }
+        let taxi = &self.state.authoritative.taxi;
+        if let Some(active) = self.taxi_travel.activation.as_mut()
+            && !active.interrupted_by_world_change
+            && active.queue.queue_nonwrite(&self.state, id, accepted)
+            && !taxi.blocks_commands()
+            && taxi.reply_generation == active.reply_generation
+            && taxi.flight_generation == active.flight_generation
+        {
+            self.taxi_travel.activation = None;
+        }
+    }
+
+    pub(super) fn taxi_menu_can_replace_unstarted_search(
+        &self,
+        movement: &PendingMovement,
+        goal: WorldPosition,
+        work: QuestWorkId,
+    ) -> bool {
+        movement.purpose == MovementPurpose::SearchArea
+            && movement.work.id == work
+            && movement.destination == goal
+            && movement.resume.is_none()
+            && movement.resume_pending.is_none()
+            && self.undispatched_stationary_movement(movement)
+            && self.taxi_travel.menu.is_some_and(|menu| {
+                menu.work == work
+                    && menu.goal == goal
+                    && menu.queue.context.matches(&self.state)
+                    && menu.queue.context.receipt_matches(&self.state)
+                    && self.state.authoritative.taxi.menu_generation > menu.generation
+                    && self
+                        .state
+                        .authoritative
+                        .taxi
+                        .menu
+                        .as_ref()
+                        .is_some_and(|m| m.flightmaster == menu.flightmaster)
+            })
+    }
+
+    pub(super) async fn handoff_ready_taxi(&mut self) -> bool {
+        let Some(movement) = self.pending_movement.as_ref() else {
+            return false;
+        };
+        let (goal, work) = (movement.destination, movement.work.id);
+        if !self.taxi_menu_can_replace_unstarted_search(movement, goal, work)
+            || !Box::pin(self.maybe_prepare_taxi(goal, work)).await
+        {
+            return false;
+        }
+        self.pending_movement = None;
+        self.cancel_route_job();
+        true
+    }
+
     pub(super) fn hold_taxi_travel(&mut self) -> bool {
         let state = &self.state.authoritative;
         let taxi = &state.taxi;
@@ -107,7 +173,9 @@ impl LaneEngine {
     ) -> bool {
         if !self.runtime_tuning.maintenance.auto_taxi_enabled
             || self.physical_loot_blocks_taxi()
-            || self.pending_movement.is_some()
+            || self.pending_movement.as_ref().is_some_and(|movement| {
+                !self.taxi_menu_can_replace_unstarted_search(movement, goal, work)
+            })
             || self.pending_travel_preparation.is_some()
             || self.pending_facing.is_some()
             || self.pending_dismount.is_some()
@@ -139,6 +207,8 @@ impl LaneEngine {
             return false;
         }
         if let Some(request) = self.taxi_travel.menu.take()
+            && request.queue.context.matches(&self.state)
+            && request.queue.context.receipt_matches(&self.state)
             && request.work == work
             && request.goal == goal
             && wow_policy::taxi::can_prepare(&snapshot, request.flightmaster)
@@ -150,6 +220,7 @@ impl LaneEngine {
                     && let Some(landing) =
                         wow_infra::world_knowledge::taxi::direct_taxi_catalog().node(destination)
                 {
+                    let id = ActionId(self.next_action);
                     let _ = self
                         .propose_command(
                             GameplayCommand::TaxiActivate {
@@ -163,6 +234,7 @@ impl LaneEngine {
                         .await;
                     if self.last_dispatch == DispatchOutcome::Sent {
                         self.taxi_travel.activation = Some(Activation {
+                            queue: self.arm_economic_receipt(id, ()),
                             landing,
                             reply_generation: snapshot.state.taxi.reply_generation,
                             flight_generation: snapshot.state.taxi.flight_generation,
@@ -179,6 +251,9 @@ impl LaneEngine {
             self.taxi_travel.menu = Some(request);
             return false;
         }
+        if self.pending_movement.is_some() {
+            return false;
+        }
         let Some(flightmaster) = snapshot
             .state
             .entities
@@ -189,11 +264,14 @@ impl LaneEngine {
         else {
             return false;
         };
+        let id = ActionId(self.next_action);
         let _ = self
             .propose_command(GameplayCommand::TaxiMenu { flightmaster }, false)
             .await;
         if self.last_dispatch == DispatchOutcome::Sent {
             self.taxi_travel.menu = Some(MenuRequest {
+                queue: self.arm_economic_receipt(id, ()),
+                skip,
                 flightmaster,
                 work,
                 goal,
@@ -230,6 +308,7 @@ mod tests {
         st.session.in_world = true;
         st.session.character_guid = Some(player.0);
         st.position.player = Some(from);
+        st.position.provenance = MovementProvenance::Server;
         st.taxi.attended = true;
         st.inventory.money = 2_000;
         st.inventory.money_authoritative = true;
@@ -329,6 +408,7 @@ mod tests {
             engine.hold_taxi_travel(),
             "unrelated revision is not flight rejection"
         );
+        engine.state.authoritative.position.provenance = MovementProvenance::BotPrediction;
         engine.taxi_travel.note_world_change();
         assert!(
             engine.hold_taxi_travel(),
@@ -338,5 +418,80 @@ mod tests {
             wow_state::position::MovementProvenance::Server;
         assert!(!engine.hold_taxi_travel());
         assert!(!engine.taxi_travel.holds_activation());
+    }
+    #[tokio::test]
+    async fn ready_taxi_menu_can_replace_only_an_unsent_matching_search() {
+        let (mut e, mut rx, goal, f) = fixture();
+        e.runtime_tuning.maintenance.auto_taxi_enabled = true;
+        let w = e.set_work(QuestWorkKey::TurnIn { quest: 2160 });
+        e.queue_search_movement(goal.point, w.clone()).await;
+        assert!(
+            matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(a) if matches!(a.command(),GameplayCommand::TaxiMenu{..}))
+        );
+        assert!(e.pending_movement.is_some());
+        e.handle(LaneMessage::Observation(ProtocolObservation::TaxiMenu(
+            TaxiMenu {
+                flightmaster: f,
+                source: 2,
+                known_nodes: vec![2, 4],
+            },
+        )))
+        .await;
+        let menu =
+            wow_policy::taxi::select_direct(&Snapshot::from_state(&e.state.authoritative), f, goal);
+        // Movement, an uncertain physical handoff, or a changed goal must never be
+        // interrupted merely because an optional menu arrived.
+        e.state.authoritative.position.moving = true;
+        assert!(!e.handoff_ready_taxi().await);
+        e.state.authoritative.position.moving = false;
+        e.queue_search_movement(goal.point, w).await;
+        let next = rx.try_recv();
+        assert_eq!(menu, Some((2, 4)));
+        assert!(
+            matches!(next,Ok(WorkerToProxy::Action(a)) if matches!(a.command(),GameplayCommand::TaxiActivate{..}))
+        );
+    }
+    #[tokio::test]
+    async fn taxi_activation_queue_result_is_action_scoped_and_not_flight_proof() {
+        for accepted in [false, true] {
+            let (mut e, mut rx, goal, f) = fixture();
+            e.runtime_tuning.maintenance.auto_taxi_enabled = true;
+            let w = QuestWorkId(1);
+            assert!(!e.maybe_prepare_taxi(goal, w).await);
+            rx.try_recv().unwrap();
+            e.handle(LaneMessage::Observation(ProtocolObservation::TaxiMenu(
+                TaxiMenu {
+                    flightmaster: f,
+                    source: 2,
+                    known_nodes: vec![2, 4],
+                },
+            )))
+            .await;
+            assert!(e.maybe_prepare_taxi(goal, w).await);
+            let WorkerToProxy::Action(a) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(matches!(a.command(), GameplayCommand::TaxiActivate { .. }));
+            e.handle(LaneMessage::DebugTransportResult {
+                action: ActionId(a.id().0 + 1),
+                accepted: false,
+            })
+            .await;
+            assert!(e.hold_taxi_travel());
+            if accepted {
+                e.handle(LaneMessage::DebugTransportResult {
+                    action: a.id(),
+                    accepted: true,
+                })
+                .await;
+            }
+            e.handle(LaneMessage::DebugTransportResult {
+                action: a.id(),
+                accepted: false,
+            })
+            .await;
+            let held = e.hold_taxi_travel();
+            assert_eq!(held, accepted);
+        }
     }
 }

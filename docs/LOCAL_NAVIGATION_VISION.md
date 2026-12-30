@@ -90,6 +90,39 @@ Ordinary viable routes retain precedence; the catalog is a fallback, not a
 replacement for the semantic destination or current clearance proof. This
 does not imply universal map entrance coverage or server-confirmed passage.
 
+Generate a **new** catalog after replacing geometry or upgrading from a
+catalog with size/mtime-only VMAP identities. The loader can read an older
+catalog, but dismisses any site whose recorded static geometry no longer
+matches. Do not update the identity fields by hand: regenerate the full
+directional proof. The source generator covers Anvilmar, the Icecave and
+Northshire Abbey, not every building. The presence of an Abbey site does
+not prove ascent to Brother Neals.
+
+From the workspace root, stage a catalog and test it **offline** with the
+same extracted assets intended for deployment. The example below is for a
+POSIX shell. Set `WOW_TEST_DATA` to the existing absolute data root first.
+
+```sh
+: "${WOW_TEST_DATA:?set the absolute extracted data root first}"
+stage=$(mktemp -d) || exit 1
+for dir in dbc maps mmaps vmaps; do
+    ln -s "$WOW_TEST_DATA/$dir" "$stage/$dir" || exit 1
+done
+WOW_TEST_DATA="$stage" WOW_ENTRANCE_CATALOG_OUTPUT="$stage/entrance-catalog.json" \
+    cargo test --offline --locked -p wow-engine --lib \
+    lane::engine::tests::deployed_entrance_catalog_generates_directional_crossing_proofs \
+    -- --exact --ignored --nocapture || exit 1
+test -s "$stage/entrance-catalog.json" || exit 1
+WOW_TEST_DATA="$stage" cargo test --offline --locked -p wow-engine --lib \
+    lane::engine::tests::abbey_ -- --ignored --test-threads=1 --nocapture
+```
+
+The generator refuses to overwrite an existing output. Inspect the route
+results separately from successful generation. The five replays cover
+McBride from login, west and the wall, and both directions of the Brother
+Neals journey. They do not establish live passage or quest completion.
+The commands above do not replace deployed assets or restart services.
+
 For ground corridors the bounded grade preference adds cost to angles over
 12 degrees and can select a connected alternative up to 25% longer if its
 weighted cost is more than 5% lower. The baked grade limits are unchanged.
