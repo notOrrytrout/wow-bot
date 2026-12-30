@@ -17,7 +17,6 @@ const MAX_REMEMBERED_THREATS: usize = 4;
 const MATERIAL_POSITION_CHANGE: f32 = 40.;
 const MATERIAL_THREAT_CHANGE: f32 = 8.;
 const REMEMBERED_RECHECK_RADIUS: f32 = 5.;
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 const BACKTRACK_RANGE: std::ops::RangeInclusive<f32> = 8.0..=100.0;
 
 pub(super) struct TurnInSearchFailure {
@@ -52,7 +51,6 @@ pub(super) struct TurnInRetry {
     pub(super) goal: WorldPosition,
     pub(super) remembered: Vec<Vec3>,
     prior_origin: Option<WorldPosition>,
-    pub(super) next_at: Instant,
     geometry_only: bool,
     batches: u32,
     next_profile: usize,
@@ -66,13 +64,12 @@ impl TurnInRetry {
         goal: WorldPosition,
         prior_origin: Option<WorldPosition>,
         remembered: Vec<Vec3>,
-        now: Instant,
+        _legacy_now: Instant,
     ) -> Self {
         Self {
             goal,
             remembered,
             prior_origin,
-            next_at: now,
             geometry_only: false,
             batches: 0,
             next_profile: 0,
@@ -94,27 +91,33 @@ impl TurnInRetry {
         self.geometry_only
     }
 
-    pub(super) fn ready(&self, now: Instant) -> bool {
-        now >= self.next_at && (!self.geometry_only || self.batches < FLANKS.len() as u32)
+    fn evidence_changed(&self, player: WorldPosition, current: &[Vec3]) -> bool {
+        self.rejected_at.as_ref().is_some_and(|(from, prior)| {
+            from.map != player.map
+                || from.point.distance(player.point) >= MATERIAL_POSITION_CHANGE
+                || !same_threat_evidence(prior, current)
+        })
     }
 
-    fn cool_down(&mut self, now: Instant) {
-        // Geometry profiles are distinct and exhausted after one pass.
-        // Only a threat detour can repeat a profile and needs a cooldown.
-        if self.geometry_only {
-            return;
-        }
-        let delay = if self.batches <= 1 {
-            Duration::from_secs(5)
-        } else {
-            MAX_RETRY_WAIT
-        };
-        self.next_at = now + delay;
+    fn backtrack_eligible(&self, player: WorldPosition) -> bool {
+        !self.geometry_only
+            && self.batches >= 1
+            && !self.backtrack_tried
+            && self.prior_origin.is_some_and(|origin| {
+                origin.map == player.map
+                    && BACKTRACK_RANGE.contains(&origin.point.distance(player.point))
+            })
     }
 
-    pub(super) fn after_backtrack(&mut self, now: Instant) {
-        self.next_at = now + Duration::from_secs(5);
+    pub(super) fn ready(&self, player: WorldPosition, current: &[Vec3]) -> bool {
+        self.evidence_changed(player, current)
+            || self.backtrack_eligible(player)
+            || (0..FLANKS.len()).any(|batch| self.interrupted_flanks & (1 << batch) == 0)
     }
+
+    // A confirmed backtrack changes the player evidence. No time gate is
+    // installed; next selection checks material context and untried profiles.
+    pub(super) fn after_backtrack(&mut self, _legacy_now: Instant) {}
 
     pub(super) fn add_remembered(&mut self, points: &[Vec3]) {
         for &point in points {
@@ -134,13 +137,12 @@ impl TurnInRetry {
     pub(super) fn interrupt(
         &mut self,
         attempt: &TurnInAttempt,
-        now: Instant,
+        _legacy_now: Instant,
         dispatched_from: Option<WorldPosition>,
         live: &[Vec3],
     ) {
-        self.cool_down(now);
-        // A planning-only miss may be reconsidered later. An actually
-        // walked-and-failed approach is barred until material evidence changes.
+        // Any selected profile is already reserved against this evidence.
+        // A physical interruption also preserves the last actual approach.
         if let (Some(from), DetourMode::Flank(batch) | DetourMode::GeometryFlank(batch)) =
             (dispatched_from, attempt.mode)
         {
@@ -154,28 +156,23 @@ impl TurnInRetry {
         &mut self,
         player: WorldPosition,
         current: &[Vec3],
-        now: Instant,
+        _legacy_now: Instant,
     ) -> Option<(WorldPosition, TurnInAttempt)> {
-        if !self.ready(now) {
-            return None;
-        }
-        if self.rejected_at.as_ref().is_some_and(|(from, prior)| {
-            from.map != player.map
-                || from.point.distance(player.point) >= MATERIAL_POSITION_CHANGE
-                || !same_threat_evidence(prior, current)
-        }) {
+        if self.evidence_changed(player, current) {
             self.interrupted_flanks = 0;
             self.rejected_at = None;
+            self.batches = 0;
+            self.next_profile = 0;
+            self.backtrack_tried = false;
         }
-        if self.batches >= 1
-            && !self.backtrack_tried
-            && let Some(origin) = self.prior_origin.filter(|origin| {
-                origin.map == player.map
-                    && BACKTRACK_RANGE.contains(&origin.point.distance(player.point))
-            })
-        {
+        if !self.ready(player, current) {
+            return None;
+        }
+        self.rejected_at
+            .get_or_insert_with(|| (player, current.to_vec()));
+        if self.backtrack_eligible(player) {
+            let origin = self.prior_origin?;
             self.backtrack_tried = true;
-            self.cool_down(now);
             return Some((
                 origin,
                 TurnInAttempt {
@@ -186,12 +183,11 @@ impl TurnInRetry {
         }
         let batch = (0..FLANKS.len())
             .map(|offset| (self.next_profile + offset) % FLANKS.len())
-            .find(|&batch| self.interrupted_flanks & (1 << batch) == 0);
-        // Keep rechecking stalled cases at the bounded cadence, even
-        // when every physical approach is barred on the current evidence.
+            .find(|&batch| self.interrupted_flanks & (1 << batch) == 0)?;
+        // Reserve the exact profile before submitting work. A planning-only
+        // rejection must not repeatedly win against other available tasks.
+        self.interrupted_flanks |= 1 << batch;
         self.batches = self.batches.saturating_add(1);
-        self.cool_down(now);
-        let batch = batch?;
         self.next_profile = (batch + 1) % FLANKS.len();
         Some((
             self.goal,
@@ -263,9 +259,9 @@ impl LaneEngine {
             .and_then(|retry| retry.next_attempt(player, &nearby, now))
         else {
             self.waiting(
-                "quest turn-in remains blocked; waiting for a different safe approach".into(),
+                "quest turn-in deferred until a different safe approach is available".into(),
             );
-            return true;
+            return false;
         };
         let resume =
             (attempt.mode != DetourMode::Backtrack).then_some(GameplayCommand::QueryQuestGivers);
@@ -424,8 +420,7 @@ pub(super) fn plan_alternate(
             .ok_or(NavigationError::RetryExhausted);
     };
     let waypoints = flank_waypoints(start, destination, attempt, batch)?;
-    let started_at = Instant::now();
-    let interruption = || flank_planning_interruption(started_at, cancelled);
+    let interruption = || flank_planning_interruption(cancelled);
     let route_cancelled = || interruption().is_some();
     // The normal path can become useful once the original danger is cleared.
     // Try it in only one profile so a physically interrupted route is not
@@ -556,14 +551,9 @@ pub(super) fn compare_geometry_flanks(
     )
 }
 
-fn flank_planning_interruption(
-    started_at: Instant,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<NavigationError> {
+fn flank_planning_interruption(cancelled: &dyn Fn() -> bool) -> Option<NavigationError> {
     if cancelled() {
         Some(NavigationError::RoutePlanningCancelled)
-    } else if started_at.elapsed() >= ROUTE_PLAN_DEADLINE {
-        Some(NavigationError::RoutePlanningDeadlineExceeded)
     } else {
         None
     }
@@ -778,16 +768,16 @@ mod tests {
             &controller,
             request(),
             RouteComparisonControl {
-                interruption: &|| Err(NavigationError::RoutePlanningDeadlineExceeded),
+                interruption: &|| Err(NavigationError::RoutePlanningCancelled),
                 optional_budget_expired: &|| false,
             },
-            |_, _| panic!("hard deadline cannot validate"),
+            |_, _| panic!("cancelled operation cannot validate"),
             |_| {},
         )
         .unwrap_err();
         assert_eq!(
             cancelled.error,
-            RoutePlanError::Navigation(NavigationError::RoutePlanningDeadlineExceeded)
+            RoutePlanError::Navigation(NavigationError::RoutePlanningCancelled)
         );
     }
 
@@ -798,29 +788,25 @@ mod tests {
         let player = pos(0., 0.);
         let mut retry = TurnInRetry::for_geometry(goal, now);
         assert!(retry.geometry_only());
-        assert!(retry.ready(now));
+        assert!(retry.ready(player, &[]));
         for batch in 0..FLANKS.len() {
             let (destination, attempt) = retry.next_attempt(player, &[], now).unwrap();
             assert_eq!(destination, goal);
             assert_eq!(attempt.mode, DetourMode::GeometryFlank(batch));
             assert!(attempt.remembered.is_empty(), "do not invent threats");
             retry.interrupt(&attempt, now, None, &[]);
-            assert_eq!(retry.ready(now), batch + 1 < FLANKS.len());
+            assert_eq!(retry.ready(player, &[]), batch + 1 < FLANKS.len());
         }
-        let later = retry.next_at + Duration::from_secs(600);
-        assert!(!retry.ready(later));
+        let later = now + Duration::from_secs(600);
+        assert!(!retry.ready(player, &[]));
         assert!(retry.next_attempt(player, &[], later).is_none());
     }
 
     #[test]
-    fn flank_budget_distinguishes_deadline_from_external_cancellation() {
-        let expired = Instant::now() - ROUTE_PLAN_DEADLINE;
+    fn flank_planning_rejects_cancellation_not_elapsed_time() {
+        assert_eq!(flank_planning_interruption(&|| false), None);
         assert_eq!(
-            flank_planning_interruption(expired, &|| false),
-            Some(NavigationError::RoutePlanningDeadlineExceeded)
-        );
-        assert_eq!(
-            flank_planning_interruption(expired, &|| true),
+            flank_planning_interruption(&|| true),
             Some(NavigationError::RoutePlanningCancelled)
         );
     }
@@ -855,8 +841,8 @@ mod tests {
     }
 
     #[test]
-    fn cooled_batches_change_flanks_and_backtrack_only_once() {
-        let mut now = Instant::now();
+    fn distinct_batches_and_backtrack_run_once_per_evidence() {
+        let now = Instant::now();
         let goal = pos(300., 0.);
         let prior = pos(0., 0.);
         let player = pos(30., 0.);
@@ -864,9 +850,6 @@ mod tests {
         let mut retry = TurnInRetry::new(goal, Some(prior), known.to_vec(), now);
         let (destination, attempt) = retry.next_attempt(player, &known, now).unwrap();
         assert_eq!((destination, attempt.mode), (goal, DetourMode::Flank(0)));
-        assert!(retry.next_attempt(player, &known, now).is_none());
-        assert_eq!(retry.next_at - now, Duration::from_secs(5));
-        now = retry.next_at;
         let (destination, backtrack) = retry.next_attempt(player, &known, now).unwrap();
         assert_eq!(
             (destination, backtrack.mode),
@@ -874,14 +857,20 @@ mod tests {
         );
         assert_eq!(retry.goal, goal);
         retry.after_backtrack(now);
-        for _ in 0..12 {
-            now = retry.next_at;
+        for batch in 1..FLANKS.len() {
             let (destination, attempt) = retry.next_attempt(player, &known, now).unwrap();
-            assert_eq!(destination, goal);
-            assert!(matches!(attempt.mode, DetourMode::Flank(_)));
-            assert!(retry.next_at - now <= MAX_RETRY_WAIT);
-            assert!(retry.next_at - now >= Duration::from_secs(10));
+            assert_eq!(
+                (destination, attempt.mode),
+                (goal, DetourMode::Flank(batch))
+            );
         }
+        assert!(!retry.ready(player, &known));
+        assert!(
+            retry
+                .next_attempt(player, &known, now + Duration::from_secs(600))
+                .is_none()
+        );
+        assert!(retry.ready(pos(80., 0.), &known));
     }
 
     #[test]
@@ -955,18 +944,18 @@ mod tests {
         let known = [pos(40., 0.).point];
         let mut retry = TurnInRetry::new(goal, None, known.to_vec(), now);
         for batch in 0..FLANKS.len() {
-            let at = retry.next_at;
+            let at = now;
             let (_, attempt) = retry.next_attempt(player, &known, at).unwrap();
             assert_eq!(attempt.mode, DetourMode::Flank(batch));
             retry.interrupt(&attempt, at, Some(player), &known);
         }
         for _ in 0..2 {
-            assert!(retry.next_attempt(player, &known, retry.next_at).is_none());
+            assert!(retry.next_attempt(player, &known, now).is_none());
         }
         let minor = [pos(41., 0.).point];
-        assert!(retry.next_attempt(player, &minor, retry.next_at).is_none());
+        assert!(retry.next_attempt(player, &minor, now).is_none());
         let changed = [pos(55., 0.).point];
-        let (destination, attempt) = retry.next_attempt(player, &changed, retry.next_at).unwrap();
+        let (destination, attempt) = retry.next_attempt(player, &changed, now).unwrap();
         assert_eq!(destination, goal);
         assert!(matches!(attempt.mode, DetourMode::Flank(_)));
         assert_eq!(attempt.remembered, known); // Still screens the remembered aggro area.

@@ -2,11 +2,14 @@
 //! generation is a storage fence, independent of lane/session identifiers.
 use super::{DurableMemory, MemoryNamespace};
 use sha2::{Digest, Sha256};
-use sqlx::{MySql, Transaction};
-use std::time::{Duration, SystemTime};
+use sqlx::{Connection as _, MySql, Transaction};
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::Mutex;
 use wow_domain::{Vec3, WorldPosition};
 
-pub const DEATH_RISK_TTL: Duration = Duration::from_secs(300);
 pub const MAX_DEATH_RISKS: usize = 32;
 pub const DEATH_RISK_FLOOR_YARDS: f32 = 8.;
 const DEATH_RISK_RADIUS: f32 = 24.;
@@ -24,13 +27,12 @@ pub fn death_risk_area_matches(
         && (recorded.point.z - candidate.point.z).abs() <= DEATH_RISK_FLOOR_YARDS
 }
 
-const OP_TIMEOUT: Duration = Duration::from_secs(4);
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeathRiskRecord {
     pub entry: u32,
     pub position: WorldPosition,
     pub observed_at_ms: u64,
+    /// Retained only as legacy database schema metadata; never a freshness gate.
     pub expires_at_ms: u64,
 }
 
@@ -44,12 +46,11 @@ pub fn wall_time_ms() -> u64 {
 
 impl DeathRiskRecord {
     pub fn observed(entry: u32, position: WorldPosition, observed_at_ms: u64) -> Option<Self> {
-        let expires_at_ms = observed_at_ms.checked_add(DEATH_RISK_TTL.as_millis() as u64)?;
         let record = Self {
             entry,
             position,
             observed_at_ms,
-            expires_at_ms,
+            expires_at_ms: observed_at_ms,
         };
         record.valid_at(observed_at_ms).then_some(record)
     }
@@ -59,11 +60,6 @@ impl DeathRiskRecord {
             && self.position.orientation.is_finite()
             && self.observed_at_ms != 0
             && self.observed_at_ms <= now
-            && self.expires_at_ms > now
-            && self
-                .expires_at_ms
-                .checked_sub(self.observed_at_ms)
-                .is_some_and(|ttl| ttl <= DEATH_RISK_TTL.as_millis() as u64)
     }
     fn event_key(self) -> [u8; 32] {
         let mut hash = Sha256::new();
@@ -92,13 +88,13 @@ fn merge_records(
         if let Some(index) = existing.iter().position(|old| {
             death_risk_area_matches(old.entry, old.position, record.entry, record.position)
         }) {
-            if existing[index].expires_at_ms >= record.expires_at_ms {
+            if existing[index].observed_at_ms >= record.observed_at_ms {
                 continue;
             }
             record.position = existing.remove(index).position;
         }
         existing.push(record);
-        existing.sort_by_key(|entry| entry.expires_at_ms);
+        existing.sort_by_key(|entry| entry.observed_at_ms);
         if existing.len() > MAX_DEATH_RISKS {
             existing.remove(0);
         }
@@ -147,8 +143,8 @@ async fn load_records(
     generation: u64,
     now: u64,
 ) -> Result<Vec<DeathRiskRecord>, String> {
-    let rows: Vec<DeathRiskRow> = sqlx::query_as("SELECT entry_id,map_id,x,y,z,orientation,observed_at_ms,expires_at_ms FROM wow_memory_death_risk WHERE namespace=? AND character_guid=? AND generation=? AND expires_at_ms>? ORDER BY observed_at_ms DESC,event_key LIMIT ?")
-            .bind(namespace.0.as_slice()).bind(character).bind(generation).bind(now).bind(MAX_DEATH_RISKS as u32).fetch_all(&mut **tx).await.map_err(|_| "could not load scoped death risks")?;
+    let rows: Vec<DeathRiskRow> = sqlx::query_as("SELECT entry_id,map_id,x,y,z,orientation,observed_at_ms,expires_at_ms FROM wow_memory_death_risk WHERE namespace=? AND character_guid=? AND generation=? ORDER BY observed_at_ms DESC,event_key LIMIT ?")
+            .bind(namespace.0.as_slice()).bind(character).bind(generation).bind(MAX_DEATH_RISKS as u32).fetch_all(&mut **tx).await.map_err(|_| "could not load scoped death risks")?;
     let mut records = Vec::with_capacity(rows.len());
     for (entry, map, x, y, z, orientation, observed_at_ms, expires_at_ms) in rows.into_iter().rev()
     {
@@ -170,36 +166,84 @@ async fn load_records(
     Ok(records)
 }
 
+const OP_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MemoryOperationError {
+    Deadline(&'static str),
+    ConnectionUnavailable,
+    Database(String),
+}
+
+impl fmt::Display for MemoryOperationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deadline(operation) => write!(
+                f,
+                "durable memory {operation} timed out; completion not confirmed"
+            ),
+            Self::ConnectionUnavailable => f.write_str("durable memory connection unavailable"),
+            Self::Database(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<&str> for MemoryOperationError {
+    fn from(reason: &str) -> Self {
+        Self::Database(reason.to_owned())
+    }
+}
+
+// Taking the connection before submitting SQL makes cancellation conservative:
+// a timeout or owner cancellation drops that socket, including any pending
+// transaction. Neither a dropped COMMIT reply nor a timeout proves rollback.
+async fn bounded_operation<C, T>(
+    slot: &Mutex<Option<C>>,
+    limit: Duration,
+    operation: &'static str,
+    action: impl AsyncFnOnce(&mut C) -> Result<T, String>,
+) -> Result<T, MemoryOperationError> {
+    tokio::time::timeout(limit, async {
+        let mut slot = slot.lock().await;
+        let mut connection = slot
+            .take()
+            .ok_or(MemoryOperationError::ConnectionUnavailable)?;
+        let outcome = action(&mut connection).await;
+        *slot = Some(connection);
+        outcome.map_err(MemoryOperationError::Database)
+    })
+    .await
+    .map_err(|_| MemoryOperationError::Deadline(operation))?
+}
+
 impl DurableMemory {
     pub async fn load_death_risks(
         &self,
         namespace: MemoryNamespace,
         character: u64,
-    ) -> Result<LoadedDeathRisks, String> {
-        tokio::time::timeout(OP_TIMEOUT, self.load_inner(namespace, character))
-            .await
-            .map_err(|_| "durable memory load timed out".to_owned())?
-    }
-    async fn load_inner(
-        &self,
-        namespace: MemoryNamespace,
-        character: u64,
-    ) -> Result<LoadedDeathRisks, String> {
-        let now = wall_time_ms();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| "could not start durable memory load")?;
-        let generation = generation(&mut tx, namespace, character).await?;
-        let records = load_records(&mut tx, namespace, character, generation, now).await?;
-        tx.commit()
-            .await
-            .map_err(|_| "could not commit durable memory load")?;
-        Ok(LoadedDeathRisks {
-            generation,
-            records,
-        })
+    ) -> Result<LoadedDeathRisks, MemoryOperationError> {
+        bounded_operation(
+            &self.connection,
+            OP_TIMEOUT,
+            "load",
+            async move |connection| {
+                let now = wall_time_ms();
+                let mut tx = connection
+                    .begin()
+                    .await
+                    .map_err(|_| "could not start durable memory load")?;
+                let generation = generation(&mut tx, namespace, character).await?;
+                let records = load_records(&mut tx, namespace, character, generation, now).await?;
+                tx.commit()
+                    .await
+                    .map_err(|_| "could not commit durable memory load")?;
+                Ok(LoadedDeathRisks {
+                    generation,
+                    records,
+                })
+            },
+        )
+        .await
     }
     pub async fn store_death_risks(
         &self,
@@ -207,27 +251,13 @@ impl DurableMemory {
         character: u64,
         expected_generation: u64,
         records: Vec<DeathRiskRecord>,
-    ) -> Result<WriteDeathRisks, String> {
-        tokio::time::timeout(
-            OP_TIMEOUT,
-            self.store_inner(namespace, character, expected_generation, records),
-        )
-        .await
-        .map_err(|_| "durable memory write timed out; commit not confirmed".to_owned())?
-    }
-    async fn store_inner(
-        &self,
-        namespace: MemoryNamespace,
-        character: u64,
-        expected_generation: u64,
-        records: Vec<DeathRiskRecord>,
-    ) -> Result<WriteDeathRisks, String> {
+    ) -> Result<WriteDeathRisks, MemoryOperationError> {
+        bounded_operation(&self.connection, OP_TIMEOUT, "store", async move |connection| {
         let now = wall_time_ms();
         if records.len() > MAX_DEATH_RISKS || records.iter().any(|r| !r.valid_at(now)) {
-            return Err("invalid or expired durable death-risk write".into());
+            return Err("invalid durable death-risk write".into());
         }
-        let mut tx = self
-            .pool
+        let mut tx = connection
             .begin()
             .await
             .map_err(|_| "could not start durable memory write")?;
@@ -255,31 +285,27 @@ impl DurableMemory {
             .await
             .map_err(|_| "durable memory write commit not confirmed")?;
         Ok(WriteDeathRisks::Committed)
+        }).await
     }
     pub async fn forget_death_risks(
         &self,
         namespace: MemoryNamespace,
         character: u64,
-    ) -> Result<u64, String> {
-        tokio::time::timeout(OP_TIMEOUT, self.forget_inner(namespace, character))
-            .await
-            .map_err(|_| "durable memory clear timed out; commit not confirmed".to_owned())?
-    }
-    async fn forget_inner(
-        &self,
-        namespace: MemoryNamespace,
-        character: u64,
-    ) -> Result<u64, String> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| "could not start durable memory clear")?;
-        let next = generation(&mut tx, namespace, character)
-            .await?
-            .checked_add(1)
-            .ok_or("durable memory generation exhausted")?;
-        sqlx::query(
+    ) -> Result<u64, MemoryOperationError> {
+        bounded_operation(
+            &self.connection,
+            OP_TIMEOUT,
+            "forget",
+            async move |connection| {
+                let mut tx = connection
+                    .begin()
+                    .await
+                    .map_err(|_| "could not start durable memory clear")?;
+                let next = generation(&mut tx, namespace, character)
+                    .await?
+                    .checked_add(1)
+                    .ok_or("durable memory generation exhausted")?;
+                sqlx::query(
             "UPDATE wow_memory_scope SET generation=? WHERE namespace=? AND character_guid=?",
         )
         .bind(next)
@@ -288,24 +314,53 @@ impl DurableMemory {
         .execute(&mut *tx)
         .await
         .map_err(|_| "could not fence cleared death risks")?;
-        sqlx::query("DELETE FROM wow_memory_death_risk WHERE namespace=? AND character_guid=?")
-            .bind(namespace.0.as_slice())
-            .bind(character)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| "could not clear scoped death risks")?;
-        tx.commit()
-            .await
-            .map_err(|_| "durable memory clear commit not confirmed")?;
-        Ok(next)
+                sqlx::query(
+                    "DELETE FROM wow_memory_death_risk WHERE namespace=? AND character_guid=?",
+                )
+                .bind(namespace.0.as_slice())
+                .bind(character)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| "could not clear scoped death risks")?;
+                tx.commit()
+                    .await
+                    .map_err(|_| "durable memory clear commit not confirmed")?;
+                Ok(next)
+            },
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn interrupted_write_is_unknown_and_not_replayed() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let slot = Mutex::new(Some(()));
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let attempted = bounded_operation(&slot, Duration::from_millis(10), "store", async |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), String>>().await
+        });
+        let (result, independent) = tokio::join!(attempted, observed);
+        assert!(independent.is_ok());
+        assert_eq!(result, Err(MemoryOperationError::Deadline("store")));
+        assert_eq!(
+            bounded_operation(&slot, OP_TIMEOUT, "store", async |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await,
+            Err(MemoryOperationError::ConnectionUnavailable)
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
-    fn death_risk_event_is_idempotent_and_expires_at_original_time() {
+    fn death_risk_event_is_idempotent_and_remains_valid_after_old_expiry() {
         let now = 1000;
         let pos = WorldPosition {
             map: 1,
@@ -321,11 +376,12 @@ mod tests {
                 .event_key()
         );
         assert!(event.valid_at(now + 299_999));
-        assert!(!event.valid_at(now + 300_000));
+        assert!(event.valid_at(now + 300_000));
+        assert!(event.valid_at(u64::MAX));
         assert!(!event.valid_at(now - 1));
         assert!(DeathRiskRecord::observed(0, pos, now).is_none());
         assert!(
-            !DeathRiskRecord {
+            DeathRiskRecord {
                 expires_at_ms: now + 300_001,
                 ..event
             }
@@ -333,7 +389,7 @@ mod tests {
         );
     }
     #[test]
-    fn coalescing_retains_anchor_newest_expiry_and_bounded_distinct_areas() {
+    fn coalescing_retains_anchor_newest_observation_and_bounded_distinct_areas() {
         let origin = WorldPosition {
             map: 1,
             point: Vec3::new(2., 3., 4.),
@@ -352,7 +408,7 @@ mod tests {
         let merged = merge_records(vec![first], vec![moved, first]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].position, origin);
-        assert_eq!(merged[0].expires_at_ms, moved.expires_at_ms);
+        assert_eq!(merged[0].observed_at_ms, moved.observed_at_ms);
         let many = (1..=40)
             .map(|n| DeathRiskRecord::observed(100 + n, origin, 2000 + u64::from(n)).unwrap())
             .collect();
@@ -442,16 +498,18 @@ mod tests {
             vec![record]
         );
         let now = wall_time_ms();
-        let expiring = DeathRiskRecord::observed(43, position, now - 299_500).unwrap();
+        let retained = DeathRiskRecord::observed(43, position, now - 300_000).unwrap();
         let generation = b.load_death_risks(ns, 1).await.unwrap().generation;
         assert_eq!(
-            b.store_death_risks(ns, 1, generation, vec![expiring])
+            b.store_death_risks(ns, 1, generation, vec![retained])
                 .await
                 .unwrap(),
             WriteDeathRisks::Committed
         );
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(b.load_death_risks(ns, 1).await.unwrap().records.is_empty());
+        assert_eq!(
+            b.load_death_risks(ns, 1).await.unwrap().records,
+            vec![retained]
+        );
         assert!(
             b.load_death_risks(other, 1)
                 .await
@@ -520,7 +578,7 @@ mod tests {
         .unwrap();
         assert!(
             expected.valid_at(wall_time_ms()),
-            "both distinct processes must run inside original TTL"
+            "confirmed observation must not be from the future"
         );
         let MemoryStartup::Ready(backend) = establish(&config).await.unwrap() else {
             panic!("backend unavailable")
@@ -537,18 +595,18 @@ mod tests {
                 WriteDeathRisks::Committed
             );
             println!(
-                "isolated write phase committed pid={} original_expiry_ms={}",
+                "isolated write phase committed pid={} original_observed_ms={}",
                 std::process::id(),
-                expected.expires_at_ms
+                expected.observed_at_ms
             );
         } else {
             let original = backend.load_death_risks(namespace, 9).await.unwrap();
             assert_eq!(original.generation, 0);
             assert_eq!(original.records, vec![expected]);
             println!(
-                "isolated read phase confirmed original record pid={} original_expiry_ms={}",
+                "isolated read phase confirmed original record pid={} original_observed_ms={}",
                 std::process::id(),
-                expected.expires_at_ms
+                expected.observed_at_ms
             );
         }
     }

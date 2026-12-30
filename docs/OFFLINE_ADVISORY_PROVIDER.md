@@ -20,8 +20,8 @@ provider is wired to it. Its tests do not establish live model-provider parity.
   shape with `"failures"` or `"incomplete_evidence"`. A focus inconsistent with
   the aggregate counts, an unknown field, or malformed text is not accepted.
   No free-text response, commands, or executable instructions are returned.
-- A missing, invalid, or timed-out provider uses a deterministic human-review
-  focus: failures first, then incomplete/no evidence, otherwise summary. This
+- A missing provider, invalid response, provider error or provider timeout
+  selects a deterministic human-review focus: failures first, then incomplete/no evidence, otherwise summary. This
   does not turn a check into a pass or establish acceptance.
 
 ## Lifetime and stale-result boundary
@@ -34,17 +34,19 @@ ready. Those outcomes return no fallback because even deterministic advice is
 obsolete. The caller must also recheck a returned result's generation and
 cancellation at display time.
 
-Timeout and cancellation drop the in-process future. They are cooperative,
-not preemption of a blocking poll or control over work spawned elsewhere. The
-boundary does not spawn tasks or supply an external provider adapter. Provider
-errors become fixed reason labels, not raw response/error content.
+The provider request has a bounded operation timeout. This is not a
+gameplay task retry delay. Timeout, cancellation, replacement or owner
+closure drops the cooperative provider future. This cannot preempt a
+blocking poll or stop work spawned elsewhere. The boundary does not spawn
+tasks or supply an external provider adapter. Provider errors become fixed
+reason labels, not raw response or error content.
 
 ## Synthetic validation
 
 The inline tests use fixed aggregate counts, mock JSON bytes, a pending future,
 and synthetic generation/cancellation changes. They cover the allowlisted
-context, deterministic fallback, invalid/bounded input and output, timeout,
-stale responses and closed owners. They do not run the application, connect
+context, deterministic fallback, invalid or oversized input and output,
+provider timeout, stale responses and closed owners. They do not run the application, connect
 to hosting services, or establish production provider or application readiness.
 
 After integrating the source, the focused library test filter is:

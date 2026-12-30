@@ -96,6 +96,13 @@ pub fn item_use_metadata_status(
     }
 }
 
+/// A zero entity ID represents a deferred entire objective, not a live target.
+/// A real entity ID retains the existing per-target exclusion. The special slot
+/// MAX with a zero ID defers quest-tool setup only, not all collection items.
+fn objective_deferred(excluded: &BTreeSet<(usize, EntityId)>, slot: usize) -> bool {
+    slot != usize::MAX && excluded.contains(&(slot, EntityId(0)))
+}
+
 /// Rank observed sources by distinct eligible quests, distance, then stable ID.
 pub fn shared_source(
     state: &wow_state::AuthoritativeState,
@@ -174,6 +181,7 @@ pub fn shared_source(
                 .filter_map(|&(quest, slot)| {
                     let excluded = blocked.entry(quest).or_insert_with(|| exclusions(quest));
                     ((slot == usize::MAX || !entity.is_dead())
+                        && !objective_deferred(excluded, slot)
                         && !excluded.contains(&(slot, entity.id))
                         && !excluded.contains(&(usize::MAX, entity.id)))
                     .then_some(quest)
@@ -268,7 +276,7 @@ pub fn resolve_for_source_with_storage(
                 .get(objective)
                 .copied()
                 .unwrap_or_default();
-            if current < target_def.required {
+            if current < target_def.required && !objective_deferred(excluded, objective) {
                 if let Some(entity) = nearest_live_target(
                     snapshot,
                     player,
@@ -327,16 +335,25 @@ pub fn resolve_for_source_with_storage(
     // quest-bound setup object. When the target is absent, the setup object
     // can create it. The static tool entry only guides search; interaction
     // still requires a live authoritative game object.
-    if snapshot.state.control.mover.is_none() {
+    if snapshot.state.control.mover.is_none()
+        && !excluded.contains(&(usize::MAX, EntityId(0)))
+        && !scripted_slot.is_some_and(|slot| objective_deferred(excluded, slot))
+    {
         let tool_entries = static_hints::quest_tool_entries(quest);
         if !tool_entries.is_empty() {
-            if let Some(entity) = nearest_live_gameobject_entry(snapshot, player, &tool_entries) {
+            let tool = nearest_live_gameobject_entry(snapshot, player, &tool_entries, |id| {
+                !excluded.contains(&(usize::MAX, id))
+            });
+            if let Some(entity) = tool {
                 return ObjectiveResolution::GroundedQuestTool {
                     target: entity.id,
                     activation_spell: static_hints::quest_tool_activation_spell(quest),
                 };
             }
-            if let Some(player) = player
+            // A matching but deferred live tool is a blocked task. Do not
+            // route to a static hint for that same unresolved tool.
+            if nearest_live_gameobject_entry(snapshot, player, &tool_entries, |_| true).is_none()
+                && let Some(player) = player
                 && let Some(destination) =
                     static_hints::nearest_quest_tool(quest, player.map, player.point)
             {
@@ -357,7 +374,7 @@ pub fn resolve_for_source_with_storage(
         let index = target.slot;
         // A scripted item objective does not authorize an ordinary attack
         // when no live eligible target was observed.
-        if scripted_slot == Some(index) {
+        if scripted_slot == Some(index) || objective_deferred(excluded, index) {
             continue;
         }
         let current = progress.objectives.get(index).copied().unwrap_or_default();
@@ -522,9 +539,12 @@ fn nearest_live_gameobject_entry<'a>(
     snapshot: &'a Snapshot,
     player: Option<WorldPosition>,
     entries: &[u32],
+    eligible: impl Fn(EntityId) -> bool,
 ) -> Option<&'a EntityState> {
     nearest_live_entity(snapshot, player, |entity| {
-        entity.kind == EntityKind::GameObject && entries.contains(&entity.entry)
+        entity.kind == EntityKind::GameObject
+            && entries.contains(&entity.entry)
+            && eligible(entity.id)
     })
 }
 
@@ -549,6 +569,7 @@ fn nearest_live_target<'a>(
                 QuestTargetKind::Creature => entity.kind == EntityKind::Unit,
                 QuestTargetKind::GameObject => entity.kind == EntityKind::GameObject,
             }
+            && !objective_deferred(excluded, objective)
             && !excluded.contains(&(objective, entity.id))
             && !excluded.contains(&(usize::MAX, entity.id))
             && eligible(entity)
@@ -711,6 +732,35 @@ mod tests {
             ),
             ObjectiveResolution::SearchArea { objective: 0, .. }
         ));
+        state.entities.0.insert(
+            EntityId(8),
+            EntityState {
+                id: EntityId(8),
+                entry: 7,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition::default()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_with_exclusions(
+                &Snapshot::from_state(&state),
+                1,
+                &BTreeSet::from([(0, EntityId(0))])
+            ),
+            ObjectiveResolution::GroundedCreature {
+                objective: 1,
+                target: EntityId(9)
+            }
+        );
+        assert_eq!(
+            resolve_with_exclusions(
+                &Snapshot::from_state(&state),
+                1,
+                &BTreeSet::from([(0, EntityId(0)), (1, EntityId(0))])
+            ),
+            ObjectiveResolution::NoSupportedObjective
+        );
         state.quests.active.get_mut(&1).unwrap().complete = true;
         assert_eq!(
             resolve(&Snapshot::from_state(&state), 1),
@@ -1493,6 +1543,66 @@ mod tests {
             resolve(&absent_target, 10584),
             ObjectiveResolution::QuestToolSearch { .. }
         ));
+        state
+            .quests
+            .definitions
+            .get_mut(&10584)
+            .unwrap()
+            .targets
+            .push(QuestTargetObjective {
+                slot: 1,
+                kind: QuestTargetKind::Creature,
+                entry: 77777,
+                required: 1,
+                item_drop: 0,
+                text: "alternate work".into(),
+            });
+        let tool_entry = static_hints::quest_tool_entries(10584)[0];
+        for (id, entry, kind, distance) in [
+            (EntityId(100), tool_entry, EntityKind::GameObject, 1.0),
+            (EntityId(101), tool_entry, EntityKind::GameObject, 2.0),
+            (EntityId(102), 77777, EntityKind::Unit, 4.0),
+        ] {
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    entry,
+                    kind,
+                    position: Some(WorldPosition {
+                        map: 530,
+                        point: Vec3::new(distance, 0.0, 0.0),
+                        orientation: 0.0,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let snapshot = Snapshot::from_state(&state);
+        assert!(matches!(
+            resolve_with_exclusions(
+                &snapshot,
+                10584,
+                &BTreeSet::from([(usize::MAX, EntityId(100))])
+            ),
+            ObjectiveResolution::GroundedQuestTool {
+                target: EntityId(101),
+                ..
+            }
+        ));
+        for excluded in [
+            BTreeSet::from([(usize::MAX, EntityId(100)), (usize::MAX, EntityId(101))]),
+            BTreeSet::from([(usize::MAX, EntityId(0))]),
+            BTreeSet::from([(0, EntityId(0))]),
+        ] {
+            assert_eq!(
+                resolve_with_exclusions(&snapshot, 10584, &excluded),
+                ObjectiveResolution::GroundedCreature {
+                    objective: 1,
+                    target: EntityId(102)
+                }
+            );
+        }
 
         state.entities.0.insert(
             EntityId(10584),
@@ -1518,6 +1628,15 @@ mod tests {
                 item: 30656,
                 spell: 37136,
                 cast_count: 1,
+            }
+        );
+        // Pending scripted credit must not select another target or tool for
+        // this objective, even when both remain visible.
+        assert_eq!(
+            resolve_with_exclusions(&live_target, 10584, &BTreeSet::from([(0, EntityId(0))])),
+            ObjectiveResolution::GroundedCreature {
+                objective: 1,
+                target: EntityId(102)
             }
         );
     }

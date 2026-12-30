@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use std::time::Duration;
 
 mod auth;
 mod network;
@@ -77,7 +76,7 @@ fn login_recovery(code: u32, failures: u32, config: &Reconnect) -> RecoveryActio
     use auth::Codes;
 
     if code == u32::from(Codes::FAILED_DB_BUSY) {
-        return RecoveryAction::RetryAfter(Duration::from_secs(config.db_busy_delay_secs));
+        return RecoveryAction::Stop; // No server readiness event is available after DB busy.
     }
     let limit = if code == INVALID_PROOF {
         config.max_invalid_proof_retries
@@ -155,13 +154,12 @@ mod tests {
         }
         assert_eq!(
             action(auth::Codes::FAILED_DB_BUSY.into(), 1),
-            RecoveryAction::RetryAfter(Duration::from_secs(60))
+            RecoveryAction::Stop
         );
         assert_eq!(action(0xff, 1), RecoveryAction::Stop);
         let config = Reconnect {
             max_invalid_proof_retries: 0,
             max_already_online_retries: 5,
-            db_busy_delay_secs: 17,
             ..Default::default()
         };
         assert_eq!(
@@ -174,7 +172,7 @@ mod tests {
         );
         assert_eq!(
             login_recovery(auth::Codes::FAILED_DB_BUSY.into(), 1, &config),
-            RecoveryAction::RetryAfter(Duration::from_secs(17))
+            RecoveryAction::Stop
         );
     }
 }

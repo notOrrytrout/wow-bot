@@ -668,6 +668,53 @@ mod tests {
     }
 
     #[test]
+    fn transported_entity_uses_world_coordinates_not_local_offset() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::movement::{
+            ObjectUpdateFlags, PositionInfo,
+        };
+        let mut passenger = object(ObjectTypeId::GameObject, None);
+        let world = Point3D {
+            x: -101.0,
+            y: 202.0,
+            z: 303.0,
+        };
+        let offset = Point3D {
+            x: 1.0,
+            y: -2.0,
+            z: 3.0,
+        };
+        for (world, expected) in [
+            (world, Some(Vec3::new(world.x, world.y, world.z))),
+            (
+                Point3D {
+                    x: f32::NAN,
+                    ..world
+                },
+                None,
+            ),
+        ] {
+            passenger.movement = Some(Movement {
+                object_update_flags: ObjectUpdateFlags::POSITION,
+                position_info: Some(PositionInfo {
+                    transport_guid: PackedGuid(500),
+                    world_object_point: world,
+                    location: OrientedPoint3D {
+                        point: offset,
+                        direction: 1.5,
+                    },
+                    corpse_direction: 0.0,
+                }),
+                ..Default::default()
+            });
+            let position = object_to_entity(&passenger, None, 1).position;
+            assert_eq!(
+                position.map(|p| (p.map, p.point, p.orientation)),
+                expected.map(|v| (1, v, 1.5))
+            );
+        }
+    }
+
+    #[test]
     fn ground_effect_requires_exact_area_spell_and_unattached_server_envelope() {
         use tentacli::plugins::wow::wotlk::realm::object::types::{
             movement::{Movement, ObjectUpdateFlags, OrientedPoint3D, Point3D, PositionInfo},

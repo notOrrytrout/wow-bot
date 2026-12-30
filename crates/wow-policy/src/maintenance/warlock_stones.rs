@@ -1,7 +1,7 @@
 //! Optional Warlock stones must not spend the shards kept for recovery.
 use super::{MaintenanceDecision, preferred_warlock_demon_spells};
 use crate::combat::{readiness::check_spell_readiness, spells};
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeSet, time::Instant};
 use wow_domain::{EntityId, time::Millis};
 use wow_state::{Snapshot, inventory::InventoryItemInstance};
 
@@ -55,7 +55,7 @@ pub fn warlock_stone_creation_allowed(snapshot: &Snapshot, spell: u32) -> Option
 pub(super) fn decide(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     can_spend_shards: bool,
 ) -> Option<MaintenanceDecision> {
@@ -111,10 +111,7 @@ pub(super) fn decide(
     if spell == 0 {
         return None;
     }
-    if retry_after
-        .get(&(spell, player))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(spell, player)) {
         return None;
     }
     if snapshot
@@ -148,8 +145,8 @@ fn highest_ready_creation(
     snapshot: &Snapshot,
     player: EntityId,
     family: u32,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     can_spend_shards: bool,
 ) -> Option<u32> {
     snapshot
@@ -165,11 +162,7 @@ fn highest_ready_creation(
             (can_spend_shards || warlock_stone_shard_cost(*spell) == Some(0))
                 && warlock_stone_creation_allowed(snapshot, *spell) == Some(true)
         })
-        .filter(|spell| {
-            !retry_after
-                .get(&(*spell, player))
-                .is_some_and(|deadline| *deadline > now)
-        })
+        .filter(|spell| !retry_after.contains(&(*spell, player)))
         .filter(|spell| {
             check_spell_readiness(snapshot, *spell, Some(player), Millis::wall_clock_now().0)
                 .is_ok()

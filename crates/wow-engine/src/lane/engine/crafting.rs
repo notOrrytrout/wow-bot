@@ -4,17 +4,16 @@ use wow_policy::gathering::{
     crafting::{CraftRecipe, craft_recipe},
 };
 
-const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(35);
-
 pub(super) struct CraftEvidence {
     recipe: u32,
     player: EntityId,
     output: u32,
     before_count: u32,
     output_min: u32,
-    deadline: Instant,
     spell_finished: bool,
     stamp: ValidityStamp,
+    retired: bool,
+    action: Option<ActionId>,
 }
 
 impl CraftEvidence {
@@ -25,9 +24,10 @@ impl CraftEvidence {
             output: recipe.output_item,
             before_count: state.authoritative.inventory.count(recipe.output_item),
             output_min: recipe.output_min.max(1),
-            deadline: Instant::now() + EVIDENCE_TIMEOUT,
             spell_finished: false,
             stamp: state.stamp(),
+            retired: false,
+            action: None,
         }
     }
 
@@ -52,26 +52,10 @@ impl CraftEvidence {
     }
 
     pub(super) fn result(&self, state: &LaneState) -> Option<&'static str> {
-        let now = state.stamp();
-        let stamp = self.stamp;
-        if !state.runnable()
-            || !state.authoritative.session.in_world
+        if !state.authoritative.session.in_world
             || state.authoritative.session.character_guid != Some(self.player.0)
-            || (
-                stamp.worker,
-                stamp.ownership,
-                stamp.mission,
-                stamp.permission,
-                stamp.movement,
-            ) != (
-                now.worker,
-                now.ownership,
-                now.mission,
-                now.permission,
-                now.movement,
-            )
         {
-            return Some("craft_authority_changed");
+            return None;
         }
         let inventory = &state.authoritative.inventory;
         if self.spell_finished
@@ -83,7 +67,7 @@ impl CraftEvidence {
         {
             return Some("craft_output_observed");
         }
-        (Instant::now() >= self.deadline).then_some("craft_result_unconfirmed")
+        None
     }
 }
 
@@ -105,13 +89,55 @@ impl CraftFlow {
         matches!(self, Self::Pending(_) | Self::LevelPending { .. })
     }
 
+    /// Semantic replacement cannot erase a still-unresolved material-consuming cast.
+    pub(super) fn reset_for_new_mission(&mut self) {
+        match self {
+            Self::Pending(evidence) | Self::LevelPending { evidence, .. } => {
+                evidence.retired = true
+            }
+            _ => *self = Self::Ready,
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, state: &LaneState) {
+        let evidence = match self {
+            Self::Pending(evidence) | Self::LevelPending { evidence, .. } => evidence,
+            _ => return,
+        };
+        let stamp = state.stamp();
+        if evidence.stamp.mission != stamp.mission {
+            evidence.retired = true;
+        }
+        if evidence.retired && evidence.result(state).is_some() {
+            *self = Self::Ready;
+        }
+    }
+
+    pub(super) fn transport_rejected(&mut self, action: ActionId) {
+        let evidence = match self {
+            Self::Pending(evidence) | Self::LevelPending { evidence, .. } => evidence,
+            _ => return,
+        };
+        if evidence.action == Some(action) {
+            *self = if evidence.retired {
+                Self::Ready
+            } else {
+                Self::Done("craft_transport_rejected")
+            };
+        }
+    }
+
     pub(super) fn observe(&mut self, observation: &ProtocolObservation) {
         let evidence = match self {
             Self::Pending(evidence) | Self::LevelPending { evidence, .. } => evidence,
             _ => return,
         };
         if let Some(result) = evidence.observe(observation) {
-            *self = Self::Done(result);
+            *self = if evidence.retired {
+                Self::Ready
+            } else {
+                Self::Done(result)
+            };
         }
     }
 }
@@ -123,18 +149,17 @@ impl LaneEngine {
         target_rank: u16,
         max_crafts: u16,
         max_material_copper: u64,
-    ) -> bool {
+    ) -> Option<bool> {
+        self.craft.reconcile(&self.state);
         if !valid_profession_level_bounds(target_rank, max_crafts) {
             return self.finish_profession_level("profession_level_invalid_bounds");
         }
         if let CraftFlow::Done(reason) = self.craft {
             self.waiting(reason.into());
-            return true;
+            return None;
         }
-        if self.profession_materials.purchase_pending()
-            && let Some(running) = self.poll_profession_materials()
-        {
-            return running;
+        if self.poll_profession_materials() {
+            return None;
         }
         let Some(stock) = craft_recipe(recipe) else {
             return self.finish_profession_level("craft_recipe_unverified");
@@ -151,28 +176,36 @@ impl LaneEngine {
                 rank_before,
                 casts,
             } => {
+                if evidence.retired {
+                    self.waiting("craft_previous_result_pending".into());
+                    return None;
+                }
                 match evidence.result(&self.state) {
-                    None => return true,
+                    None => {
+                        self.waiting("craft_waiting_for_server_cast_and_inventory".into());
+                        return None;
+                    }
                     Some("craft_output_observed") => {}
                     Some(reason) => return self.finish_profession_level(reason),
                 }
                 // SkillInfo is emitted on change, not on every cast. Without a
                 // newer rank, reagent-consuming retries could overshoot the target.
                 if !ranks.is_some_and(|(rank, _)| rank > *rank_before) {
-                    if Instant::now() >= evidence.deadline {
-                        return self.finish_profession_level("profession_level_skill_unconfirmed");
-                    }
                     self.waiting("profession_level_waiting_for_skill_gain".into());
-                    return true;
+                    return None;
                 }
                 *casts
             }
             CraftFlow::Ready => 0,
-            _ => return self.finish_profession_level("craft_authority_changed"),
+            CraftFlow::Pending(_) => {
+                self.waiting("craft_previous_result_pending".into());
+                return None;
+            }
+            CraftFlow::Done(reason) => return self.finish_profession_level(reason),
         };
         let Some((rank, cap)) = ranks else {
             self.waiting("profession_level_skill_unobserved".into());
-            return true;
+            return None;
         };
         if rank >= target_rank {
             return self.finish_profession_level("profession_level_target_reached");
@@ -198,25 +231,39 @@ impl LaneEngine {
                 casts: casts + 1,
             };
         }
-        running
+        (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running)
     }
 
-    fn finish_profession_level(&mut self, reason: &'static str) -> bool {
+    fn finish_profession_level(&mut self, reason: &'static str) -> Option<bool> {
         self.craft = CraftFlow::Done(reason);
         self.waiting(reason.into());
-        true
+        None
     }
 
-    pub(super) async fn tick_craft(&mut self, recipe: u32, max_material_copper: u64) -> bool {
+    pub(super) async fn tick_craft(
+        &mut self,
+        recipe: u32,
+        max_material_copper: u64,
+    ) -> Option<bool> {
+        self.craft.reconcile(&self.state);
+        if matches!(self.craft, CraftFlow::LevelPending { .. }) {
+            self.waiting("craft_previous_result_pending".into());
+            return None;
+        }
         if let CraftFlow::Pending(evidence) = &self.craft {
+            if evidence.retired {
+                self.waiting("craft_previous_result_pending".into());
+                return None;
+            }
             let Some(result) = evidence.result(&self.state) else {
-                return true;
+                self.waiting("craft_waiting_for_server_cast_and_inventory".into());
+                return None;
             };
             self.craft = CraftFlow::Done(result);
         }
         if let CraftFlow::Done(result) = self.craft {
             self.waiting(result.into());
-            return true;
+            return None;
         }
         let verified = match self
             .prepare_mission_craft(recipe, max_material_copper)
@@ -227,19 +274,19 @@ impl LaneEngine {
         };
         let (running, evidence) = self.dispatch_verified_craft(verified).await;
         if let Some(evidence) = evidence {
-            // Exactly one attempt for this mission; neither timeout nor reconnect retries it.
+            // Exactly one attempt for this mission; only actual result evidence settles it.
             self.craft = CraftFlow::Pending(evidence);
         }
-        running
+        (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running)
     }
 
     async fn prepare_mission_craft(
         &mut self,
         recipe: u32,
         max_material_copper: u64,
-    ) -> Result<&'static CraftRecipe, bool> {
-        if let Some(running) = self.poll_profession_materials() {
-            return Err(running);
+    ) -> Result<&'static CraftRecipe, Option<bool>> {
+        if self.poll_profession_materials() {
+            return Err(None);
         }
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         match craft_action::ready(&snapshot, recipe) {
@@ -249,7 +296,7 @@ impl LaneEngine {
                 .await),
             Err(reason) => {
                 self.waiting(reason.into());
-                Err(true)
+                Err(None)
             }
         }
     }
@@ -261,7 +308,8 @@ impl LaneEngine {
         let Some(player) = self.authoritative_player_id() else {
             return (true, None);
         };
-        let evidence = CraftEvidence::new(verified, player, &self.state);
+        let mut evidence = CraftEvidence::new(verified, player, &self.state);
+        evidence.action = Some(ActionId(self.next_action));
         self.last_dispatch = DispatchOutcome::Rejected;
         let running = self
             .propose_command(
@@ -352,6 +400,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_physical_step_yields_to_one_ready_craft_in_the_mission_tick() {
+        let (mut engine, mut out) = craft_fixture(2330);
+        engine.state.mission.permissions |= PermissionSet::MOVE;
+        let origin = engine.state.authoritative.position.player.unwrap();
+        let destination = Vec3::new(20.0, 0.0, 0.0);
+        engine.queue_movement(
+            destination,
+            1.0,
+            None,
+            PlanOrigin::SystemPolicy,
+            QuestWorkRuntime {
+                id: QuestWorkId(1),
+                key: QuestWorkKey::AcquireQuest { quest: None },
+            },
+            MovementPurpose::SearchArea,
+        );
+        let route = engine.pending_movement.as_mut().expect("admitted route");
+        route.awaiting_progress = true;
+        let movement = route.runtime.id;
+        let action = ActionId(engine.next_action);
+        engine.next_action += 1;
+        engine.pending_physical_step = Some(OwnedPhysicalStep {
+            sent: ShortRecoveryDispatch {
+                action,
+                stamp: engine.state.stamp(),
+                mover: EntityId(1),
+                requested: Vec3::new(2.0, 0.0, 0.0),
+                transport: Some(true),
+                server_conflict: false,
+            },
+            context: QuestReceiptContext::capture(&engine.state),
+            movement,
+            origin,
+            client_time: Some(engine.state.authoritative.position.client_time),
+            observation: None,
+        });
+
+        for tick in 1..=2 {
+            assert!(engine.tick_mission().await);
+            if tick == 1 {
+                verify_craft(&mut out);
+            }
+            assert!(
+                matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "no second craft or physical command without new evidence"
+            );
+            assert!(engine.craft.pending());
+            let receipt = engine
+                .pending_physical_step
+                .expect("retain the original movement receipt");
+            assert_eq!(receipt.sent.action, action);
+            assert_eq!(receipt.movement, movement);
+            assert_eq!(receipt.sent.transport, Some(true));
+            assert!(receipt.observation.is_none());
+            assert!(engine.physical_step_pending());
+        }
+    }
+
+    #[tokio::test]
     async fn craft_mission_waits_for_stock_reagents_and_confirms_one_cast_plus_inventory() {
         let (mut engine, mut out) = craft_fixture(2330);
         let reagent = engine
@@ -398,6 +505,365 @@ mod tests {
             CraftFlow::Done("craft_output_observed")
         ));
         assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn active_recipe_withdraws_only_from_confirmed_bank_and_requires_both_receipts() {
+        let (mut engine, mut out) = craft_fixture(2330);
+        let banker = EntityId(90);
+        let inventory = &mut engine.state.authoritative.inventory;
+        let reagent = inventory.instances.remove(&EntityId(10)).unwrap();
+        let entry = wow_state::inventory::BankItemInstance {
+            bank_slot: 39,
+            guid: reagent.guid,
+            item: reagent.item,
+            count: reagent.count,
+        };
+        inventory.totals_authoritative = true;
+        inventory.free_slots = 3;
+        inventory.free_slots_authoritative = true;
+        inventory.bank_items = Some([(entry.bank_slot, entry)].into());
+        engine.state.authoritative.entities.0.insert(
+            banker,
+            EntityState {
+                id: banker,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition::default()),
+                interactable: true,
+                npc_flags: Some(0x0002_0000),
+                ..Default::default()
+            },
+        );
+
+        assert!(engine.tick_mission().await);
+        assert!(out.try_recv().is_err(), "a closed bank is not actionable");
+        let _ = engine
+            .handle(LaneMessage::Observation(ProtocolObservation::BankOpened {
+                banker,
+            }))
+            .await;
+        assert!(engine.tick_mission().await);
+        assert!(
+            matches!(out.try_recv().unwrap(), WorkerToProxy::Action(action)
+            if action.command() == &GameplayCommand::BankWithdraw {
+                banker, item: reagent.item, item_guid: reagent.guid, bank_slot: 39,
+            })
+        );
+        let _ = engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::BankItemTransferRejected {
+                    item_guid: EntityId(999),
+                },
+            ))
+            .await;
+        assert!(engine.tick_mission().await);
+        assert!(
+            out.try_recv().is_err(),
+            "unrelated errors cannot release the bank receipt"
+        );
+
+        // Backpack/carried arrival can be observed before the new bank field.
+        engine
+            .state
+            .authoritative
+            .inventory
+            .items
+            .insert(reagent.item, reagent.count);
+        engine
+            .state
+            .authoritative
+            .inventory
+            .instances
+            .insert(reagent.guid, reagent);
+        assert!(engine.tick_mission().await);
+        assert!(
+            out.try_recv().is_err(),
+            "carried gain alone cannot settle withdrawal"
+        );
+        let _ = engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::BankItemsObserved {
+                    items: Some(Vec::new()),
+                },
+            ))
+            .await;
+        assert!(engine.tick_mission().await);
+        verify_craft(&mut out);
+    }
+
+    #[tokio::test]
+    async fn auction_surplus_uses_verified_fee_and_quote_through_scheduler_once() {
+        use wow_state::inventory::{
+            AuctionInspection, AuctionMarketRow, AuctionOwnedEvidence, AuctionSessionScope,
+            AuctionTemplateEvidence, ItemTemplateMetadata,
+        };
+        let (mut engine, mut out) = craft_fixture(2330);
+        engine.state.mission = Mission::quest(MissionId(1));
+        engine.state.mission.permissions |= PermissionSet::ECONOMY | PermissionSet::ASSET_TRANSFER;
+        let state = &mut engine.state.authoritative;
+        state.session.realm = Some("TestRealm".into());
+        state.session.world_entry_revision = Some(StateRevision(1));
+        state.quests.journal_authoritative = true;
+        state.professions = Default::default();
+        state.professions.known = true;
+        let banker = EntityId(90);
+        state.entities.0.insert(
+            banker,
+            EntityState {
+                id: banker,
+                kind: EntityKind::Unit,
+                position: Some(WorldPosition::default()),
+                interactable: true,
+                npc_flags: Some(0x0020_0000),
+                ..Default::default()
+            },
+        );
+        let i = &mut state.inventory;
+        i.instances_authoritative = true;
+        i.totals_authoritative = true;
+        i.money_authoritative = true;
+        i.free_slots_authoritative = true;
+        i.free_slots = 2;
+        i.money = 5000;
+        i.instances.clear();
+        let guid = EntityId(91);
+        i.instances.insert(
+            guid,
+            InventoryItemInstance {
+                item: 2589,
+                guid,
+                count: 5,
+                backpack_slot: 23,
+            },
+        );
+        i.items.insert(2589, 5);
+        i.item_metadata.insert(
+            2589,
+            ItemTemplateMetadata {
+                name: "Linen Cloth".into(),
+                item_class: 7,
+                quality: 1,
+                sell_price: 10,
+                auction_template: Some(AuctionTemplateEvidence {
+                    flags: 0,
+                    flags2: 0,
+                    max_count: 0,
+                    stackable: 20,
+                    bonding: 0,
+                }),
+                ..Default::default()
+            },
+        );
+        i.auction_owned_evidence.insert(
+            guid,
+            AuctionOwnedEvidence {
+                guid,
+                item: 2589,
+                count: 5,
+                backpack_slot: 23,
+                created_at: 1,
+                flags: 0,
+                duration: 0,
+                random_property: 0,
+                has_enchant: false,
+            },
+        );
+        assert!(
+            engine
+                .tick_auction_surplus(&Snapshot::from_state(&engine.state.authoritative))
+                .await
+                .is_none()
+        );
+        engine.runtime_tuning.maintenance.auction_fee_terms =
+            Some(wow_infra::config::runtime_data::AuctionFeeTerms {
+                realm: "TestRealm".into(),
+                house: 1,
+                deposit_percent: 15,
+                cut_percent: 5,
+                minimum_deposit: 100,
+            });
+        engine
+            .state
+            .authoritative
+            .inventory
+            .auction_owned_evidence
+            .get_mut(&guid)
+            .unwrap()
+            .flags = 1;
+        assert!(
+            engine
+                .tick_auction_surplus(&Snapshot::from_state(&engine.state.authoritative))
+                .await
+                .is_none()
+        );
+        engine
+            .state
+            .authoritative
+            .inventory
+            .auction_owned_evidence
+            .get_mut(&guid)
+            .unwrap()
+            .flags = 0;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let fees = engine
+            .runtime_tuning
+            .maintenance
+            .auction_fee_terms
+            .clone()
+            .unwrap();
+        let mut unknown = snapshot.clone();
+        unknown
+            .state
+            .inventory
+            .item_metadata
+            .get_mut(&2589)
+            .unwrap()
+            .auction_template = None;
+        assert!(
+            wow_policy::economy::auction::surplus_candidates(&unknown, &fees, 1000)
+                .unwrap()
+                .is_empty()
+        );
+        let mut wrong_realm = snapshot.clone();
+        wrong_realm.state.session.realm = Some("OtherRealm".into());
+        assert!(
+            wow_policy::economy::auction::surplus_candidates(&wrong_realm, &fees, 1000).is_none()
+        );
+        let mut unknown_quest = snapshot.clone();
+        unknown_quest
+            .state
+            .quests
+            .active
+            .insert(99, Default::default());
+        assert!(
+            wow_policy::economy::auction::surplus_candidates(&unknown_quest, &fees, 1000).is_none()
+        );
+        let mut no_owner = snapshot.clone();
+        no_owner.state.session.character_guid = None;
+        assert!(wow_policy::economy::auction::surplus_candidates(&no_owner, &fees, 1000).is_none());
+        engine
+            .state
+            .mission
+            .permissions
+            .remove(PermissionSet::ASSET_TRANSFER);
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
+        engine
+            .state
+            .mission
+            .permissions
+            .insert(PermissionSet::ASSET_TRANSFER);
+        engine
+            .runtime_tuning
+            .maintenance
+            .bank_keep_item_ids
+            .push(2589);
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
+        engine.runtime_tuning.maintenance.bank_keep_item_ids.clear();
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_some());
+        assert!(
+            matches!(out.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::AuctionInspect(_)))
+        );
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
+        let _ = engine
+            .handle(LaneMessage::Observation(
+                ProtocolObservation::AuctionInspectionObserved(AuctionInspection {
+                    scope: AuctionSessionScope {
+                        writer: 1,
+                        world: 1,
+                        owner: EntityId(1),
+                        auctioneer: banker,
+                        house: 1,
+                    },
+                    source_guid: guid,
+                    source_count: 5,
+                    source_created_at: 1,
+                    observed_at_ms: wow_domain::time::Millis::wall_clock_now().0,
+                    item: 2589,
+                    total: 1,
+                    rows: vec![AuctionMarketRow {
+                        id: 99,
+                        item: 2589,
+                        count: 5,
+                        owner: EntityId(8),
+                        bid: 1000,
+                        buyout: 1000,
+                        expires_ms: 5000,
+                        random_property: 0,
+                        suffix: 0,
+                        has_enchant: false,
+                    }],
+                }),
+            ))
+            .await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        let work = wow_policy::economy::auction::surplus_candidates(&snapshot, &fees, 1000)
+            .unwrap()
+            .remove(0);
+        assert!(wow_policy::economy::auction::listing_profitable(
+            &snapshot, &work
+        ));
+        let mut stale = snapshot.clone();
+        stale
+            .state
+            .inventory
+            .auction
+            .inspection
+            .as_mut()
+            .unwrap()
+            .observed_at_ms = 1;
+        assert!(!wow_policy::economy::auction::listing_profitable(
+            &stale, &work
+        ));
+        let mut wrong_source = snapshot.clone();
+        wrong_source
+            .state
+            .inventory
+            .auction
+            .inspection
+            .as_mut()
+            .unwrap()
+            .source_guid = EntityId(111);
+        assert!(!wow_policy::economy::auction::listing_profitable(
+            &wrong_source,
+            &work
+        ));
+        let mut wrong_house = snapshot.clone();
+        wrong_house
+            .state
+            .inventory
+            .auction
+            .inspection
+            .as_mut()
+            .unwrap()
+            .scope
+            .house = 7;
+        assert!(!wow_policy::economy::auction::listing_profitable(
+            &wrong_house,
+            &work
+        ));
+        let poor = AuctionSurplusWork {
+            wallet: 500,
+            ..work.clone()
+        };
+        assert!(!wow_policy::economy::auction::listing_profitable(
+            &snapshot, &poor
+        ));
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_some());
+        assert!(
+            matches!(out.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::AuctionListSurplus(_)))
+        );
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
+        // Simulate a new world with the same still-observed stack but no
+        // definitive listing result. Never replay that physical listing.
+        engine.state.authoritative.session.world_entry_revision = Some(StateRevision(2));
+        engine.state.authoritative.inventory.auction.inspection = None;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_auction_surplus(&snapshot).await.is_none());
+        assert!(engine.auction_ambiguous.contains(&(1, guid)));
+        assert!(
+            out.try_recv().is_err(),
+            "ambiguous sale did not replay on re-entry"
+        );
     }
 
     async fn observe_rank(engine: &mut LaneEngine, rank: u16) {
@@ -498,27 +964,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profession_level_times_out_and_does_not_reuse_stale_inventory_or_rank() {
-        for (rank, output, reason) in [
-            (100, 1, "profession_level_skill_unconfirmed"),
-            (101, 0, "craft_result_unconfirmed"),
-        ] {
+    async fn profession_level_defers_and_requires_changed_rank_and_inventory() {
+        for (rank, output) in [(100, 1), (101, 0)] {
             let (mut engine, mut out) = craft_fixture(2330);
             engine.state.mission = Mission::profession_level(MissionId(1), 2330, 115, 5);
             assert!(engine.tick_mission().await);
             verify_craft(&mut out);
             observe_rank(&mut engine, rank).await;
             observe_cast_and_output(&mut engine, output).await;
-            let CraftFlow::LevelPending { evidence, .. } = &mut engine.craft else {
-                panic!("expected an in-flight craft")
-            };
-            evidence.deadline = Instant::now() - Duration::from_secs(1);
-            assert!(engine.tick_mission().await);
-            assert!(matches!(engine.craft, CraftFlow::Done(actual) if actual == reason));
+            assert_eq!(engine.tick_profession_level(2330, 115, 5, 0).await, None);
+            assert!(engine.craft.pending());
+            assert!(
+                out.try_recv().is_err(),
+                "unchanged evidence cannot duplicate a cast"
+            );
             observe_rank(&mut engine, 102).await;
             observe_cast_and_output(&mut engine, 2).await;
             assert!(engine.tick_mission().await);
-            assert!(out.try_recv().is_err(), "late evidence must never resume");
+            // Now both conditions changed, so the next verified attempt may proceed.
+            verify_craft(&mut out);
         }
     }
 
@@ -570,6 +1034,29 @@ mod tests {
             engine.craft,
             CraftFlow::Done("craft_world_changed")
         ));
+        assert!(engine.tick_mission().await);
+        assert!(out.try_recv().is_err());
+        // The same explicit craft mission is still installed. A return of
+        // authoritative world state cannot make its prior uncertain cast new.
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EnteredWorld {
+                        character_guid: 1,
+                        position: Some(WorldPosition::default()),
+                    }
+                ))
+                .await
+        );
+        assert!(engine.tick_mission().await);
+        assert!(matches!(
+            engine.craft,
+            CraftFlow::Done("craft_world_changed")
+        ));
+        assert!(
+            out.try_recv().is_err(),
+            "world reentry cannot duplicate an unresolved craft"
+        );
     }
 
     fn materials_fixture(
@@ -857,7 +1344,7 @@ mod tests {
         assert!(engine.tick_mission().await);
         assert!(out.try_recv().is_err());
         engine.state.mission = Mission::idle();
-        assert!(engine.tick_profession_materials(2330, 30).await);
+        assert_eq!(engine.tick_profession_materials(2330, 30).await, None);
         assert!(out.try_recv().is_err());
         engine.state.mission = Mission::craft(MissionId(2), 2330).with_material_budget(30);
         engine

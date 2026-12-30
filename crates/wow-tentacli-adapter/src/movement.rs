@@ -23,3 +23,23 @@ pub fn player_position(
         client_time,
     }
 }
+
+/// Conditional WotLK MovementInfo fields, kept separate from the operational pose.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MovementWireFields {
+    pub extra_flags: u16,
+    pub transport: Option<TransportWireFields>,
+    pub pitch: Option<f32>,
+    pub fall_time: u32,
+    pub jump: Option<[f32; 4]>,
+    pub spline_elevation: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportWireFields {
+    pub guid: wow_domain::EntityId,
+    pub point: [f32; 4],
+    pub time: u32,
+    pub seat: u8,
+    pub time2: Option<u32>,
+}

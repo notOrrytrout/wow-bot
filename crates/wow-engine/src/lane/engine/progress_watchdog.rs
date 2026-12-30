@@ -16,7 +16,17 @@ pub(super) enum ProgressKey {
         map: u32,
         cell: [i32; 3],
         purpose: &'static str,
+        scope: Option<RouteRecoveryScope>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RouteRecoveryScope {
+    origin: [u32; 3],
+    goal: [u32; 3],
+    target: EntityId,
+    quest: Option<u32>,
+    epoch: MovementEpoch,
 }
 
 impl From<EntityId> for ProgressKey {
@@ -43,7 +53,8 @@ pub(super) enum Outcome {
 struct Entry {
     activity: Activity,
     key: ProgressKey,
-    first_failure: Option<Instant>,
+    // Only the first three observations of a reported streak are retained.
+    recent_failures: std::collections::VecDeque<Instant>,
     last_outcome: Instant,
     last_confirmed: Option<Instant>,
     failures: u8,
@@ -56,6 +67,7 @@ pub(super) struct ProgressWatchdog(Vec<Entry>);
 pub(super) enum Recovery {
     DeferGiver { attempts: u8 },
     SuppressLoot { attempts: u8 },
+    ReassessMovement,
 }
 
 struct Notice {
@@ -81,6 +93,9 @@ impl Notice {
             Activity::Loot => Some(Recovery::SuppressLoot {
                 attempts: self.attempts,
             }),
+            Activity::Movement if matches!(self.key, ProgressKey::Route { scope: Some(_), .. }) => {
+                Some(Recovery::ReassessMovement)
+            }
             Activity::Movement | Activity::Facing => None,
         }
     }
@@ -94,7 +109,9 @@ impl Notice {
         };
         let key = match self.key {
             ProgressKey::Entity { entity } => json!({"entity":entity}),
-            ProgressKey::Route { map, cell, purpose } => {
+            ProgressKey::Route {
+                map, cell, purpose, ..
+            } => {
                 json!({"map":map,"cell":cell,"purpose":purpose})
             }
         };
@@ -115,50 +132,55 @@ impl ProgressWatchdog {
         outcome: Outcome,
         now: Instant,
     ) -> Option<Notice> {
+        // Observation recency only: no action is held or retried by this clock.
         self.0
-            .retain(|e| now.saturating_duration_since(e.last_outcome) < KEEP);
-        let index = self
+            .retain(|entry| now.saturating_duration_since(entry.last_outcome) < KEEP);
+        let entry = if let Some(index) = self
             .0
             .iter()
-            .position(|e| e.activity == activity && e.key == key);
-        let index = index.unwrap_or_else(|| {
+            .position(|e| e.activity == activity && e.key == key)
+        {
+            self.0.remove(index)
+        } else {
             if self.0.len() == CAPACITY {
-                let oldest = self
-                    .0
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_outcome)
-                    .expect("full watchdog")
-                    .0;
-                self.0.swap_remove(oldest);
+                self.0.remove(0);
             }
-            self.0.push(Entry {
+            Entry {
                 activity,
                 key,
-                first_failure: None,
+                recent_failures: Default::default(),
                 last_outcome: now,
                 last_confirmed: None,
                 failures: 0,
-            });
-            self.0.len() - 1
-        });
-        let entry = &mut self.0[index];
+            }
+        };
+        self.0.push(entry);
+        let entry = self.0.last_mut().expect("recorded progress key");
         entry.last_outcome = now;
         let (attempts, first_failure, emit) = match outcome {
             Outcome::Unconfirmed => {
-                let first = *entry.first_failure.get_or_insert(now);
-                entry.failures = entry.failures.saturating_add(1);
+                if entry.failures < FAILURES {
+                    entry
+                        .recent_failures
+                        .retain(|at| now.saturating_duration_since(*at) < KEEP);
+                    entry.recent_failures.push_back(now);
+                    entry.failures = entry.recent_failures.len() as u8;
+                } else {
+                    entry.failures = entry.failures.saturating_add(1);
+                }
+                let first = entry.recent_failures[0];
                 (entry.failures, first, entry.failures == FAILURES)
             }
             Outcome::Answered => {
                 entry.failures = 0;
-                entry.first_failure = None;
+                entry.recent_failures.clear();
                 return None;
             }
             Outcome::Confirmed => {
                 entry.last_confirmed = Some(now);
                 let attempts = std::mem::take(&mut entry.failures);
-                let first = entry.first_failure.take().unwrap_or(now);
+                let first = entry.recent_failures.front().copied().unwrap_or(now);
+                entry.recent_failures.clear();
                 (attempts, first, attempts >= FAILURES)
             }
         };
@@ -198,9 +220,9 @@ impl LaneEngine {
         key: impl Into<ProgressKey>,
         outcome: Outcome,
     ) -> Option<Recovery> {
-        // Movement/facing remain diagnostic-only. Quest and loot recovery cannot
-        // depend on the observer being enabled or on a log write succeeding.
-        if self.diagnostics.is_none() && matches!(activity, Activity::Movement | Activity::Facing) {
+        // Facing remains diagnostic-only. Recovery cannot depend on
+        // the observer being enabled or a log write succeeding.
+        if self.diagnostics.is_none() && matches!(activity, Activity::Facing) {
             return None;
         }
         let notice = self
@@ -217,11 +239,15 @@ impl LaneEngine {
         recovery
     }
 
-    pub(super) fn watch_route_progress(&mut self, movement: &PendingMovement, outcome: Outcome) {
+    pub(super) fn watch_route_progress(
+        &mut self,
+        movement: &PendingMovement,
+        outcome: Outcome,
+    ) -> Option<Recovery> {
         let destination = movement.destination;
         let p = destination.point;
         if !p.is_finite() {
-            return;
+            return None;
         }
         let purpose = match movement.purpose {
             MovementPurpose::SearchArea => "search_area",
@@ -247,15 +273,37 @@ impl LaneEngine {
             MovementPurpose::Mailbox => "mailbox",
         };
         let cell = [p.x, p.y, p.z].map(|value| value.round() as i32);
-        self.watch_progress(
+        // Only an exact same-position, same-target, system-owned approach
+        // can use the observational streak as fallback recovery evidence.
+        let scope = (movement.resume_origin == PlanOrigin::SystemPolicy
+            && movement.purpose == MovementPurpose::ApproachGroundedTarget
+            && movement.runtime.epoch == self.state.movement_epoch)
+            .then(|| {
+                let origin = self.active_mover_position()?;
+                if origin.map != destination.map || !origin.point.is_finite() {
+                    return None;
+                }
+                let target = crate::action::spatial::profile(movement.resume.as_ref()?)?.target;
+                let bits = |p: Vec3| [p.x, p.y, p.z].map(f32::to_bits);
+                Some(RouteRecoveryScope {
+                    origin: bits(origin.point),
+                    goal: bits(p),
+                    target,
+                    quest: movement.exact_turn_in_giver().map(|(quest, _)| quest),
+                    epoch: movement.runtime.epoch,
+                })
+            })
+            .flatten();
+        self.observe_progress(
             Activity::Movement,
             ProgressKey::Route {
                 map: destination.map,
                 cell,
                 purpose,
+                scope,
             },
             outcome,
-        );
+        )
     }
 }
 
@@ -296,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_keys_are_isolated_and_old_entries_expire() {
+    fn activity_keys_are_isolated_and_old_observations_expire() {
         let mut watch = ProgressWatchdog::default();
         let now = Instant::now();
         for id in 1..=CAPACITY as u64 + 6 {
@@ -328,10 +376,35 @@ mod tests {
                     Activity::Loot,
                     EntityId(CAPACITY as u64).into(),
                     Outcome::Unconfirmed,
-                    now + KEEP
+                    now + Duration::from_secs(1000)
                 )
                 .is_none()
         );
         assert_eq!(watch.0.len(), 1);
+    }
+
+    #[test]
+    fn three_failures_must_fit_in_one_rolling_observation_window() {
+        let mut watch = ProgressWatchdog::default();
+        let now = Instant::now();
+        let mut note = |seconds| {
+            watch.note(
+                Activity::QuestInteraction,
+                EntityId(9).into(),
+                Outcome::Unconfirmed,
+                now + Duration::from_secs(seconds),
+            )
+        };
+        assert!(note(0).is_none());
+        assert!(note(60).is_none());
+        assert!(note(120).is_none());
+        let notice = note(121).unwrap();
+        assert_eq!(
+            notice.recovery(),
+            Some(Recovery::DeferGiver { attempts: 3 })
+        );
+        assert_eq!(notice.elapsed_ms, 61_000);
+        assert!(note(122).is_none());
+        assert!(note(242).is_none());
     }
 }

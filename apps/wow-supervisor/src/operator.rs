@@ -2,10 +2,10 @@
 use super::*;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -21,15 +21,21 @@ use wow_supervisor::control_service::{operator_pause_route_state, queue_operator
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_CLIENTS: usize = 16;
 const MAX_REQUEST_BYTES: usize = 4096;
+
 const READ_DEADLINE: Duration = Duration::from_secs(2);
 const ACK_DEADLINE: Duration = Duration::from_secs(1);
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
+
+pub(super) struct WorkerRoute {
+    pub commands: mpsc::Sender<SupervisorCommand>,
+    pub generation: WorkerGeneration,
+}
 
 struct Operator {
     receipts: Arc<super::receipts::Receipts>,
     lanes: Vec<(LaneId, String)>,
     routes: Vec<TerminalRoute>,
-    worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
+    worker_routes: HashMap<LaneId, WorkerRoute>,
     status: Value,
     debug_actions_enabled: bool,
 }
@@ -38,7 +44,7 @@ impl Operator {
     fn operator_status(&self, selected: Option<LaneId>) -> Value {
         let mut result = self.status.clone();
         result["pause_command_routes"] = json!(self.lanes.iter().map(|(lane, _)| {
-            json!({"lane": lane, "state": operator_pause_route_state(self.worker_routes.get(lane)).as_str()})
+            json!({"lane": lane, "state": operator_pause_route_state(self.worker_routes.get(lane).map(|route| &route.commands)).as_str(), "worker_generation": self.worker_routes.get(lane).map(|route| route.generation.get())})
         }).collect::<Vec<_>>());
         if let Some(lane) = selected {
             result["lane"] = json!(lane);
@@ -88,12 +94,10 @@ impl Operator {
                 // Admission is not evidence of an applied worker state. A
                 // slow or unavailable lane must not return a success receipt.
                 if queue_operator_pause(
-                    self.worker_routes.get(&lane),
+                    self.worker_routes.get(&lane).map(|route| &route.commands),
                     lane,
                     matches!(request.operation, Op::Pause),
-                    ACK_DEADLINE,
                 )
-                .await
                 .is_err()
                 {
                     return json!({"error":"dispatch_unavailable"});
@@ -178,18 +182,17 @@ impl Operator {
                 if Some(request.expected_run_id.as_str()) != self.status["run_id"].as_str() {
                     return json!({"error":"debug_session_changed"});
                 }
-                if !(1..=60_000).contains(
-                    &request
-                        .expires_unix_ms
-                        .saturating_sub(Millis::wall_clock_now().0),
-                ) {
+                if !request.authorization_current(Millis::wall_clock_now().0) {
                     return json!({"error":"debug_action_expired"});
                 }
                 let request_id = request.request_id;
                 let Some(route) = self.worker_routes.get(&lane) else {
                     return json!({"error":"dispatch_unavailable"});
                 };
-                let Ok(permit) = route.try_reserve() else {
+                if route.generation != request.expected_worker {
+                    return json!({"error":"debug_session_changed"});
+                }
+                let Ok(permit) = route.commands.try_reserve() else {
                     return json!({"error":"dispatch_unavailable"});
                 };
                 if let Err(error) = self.receipts.queue(lane, &request) {
@@ -305,6 +308,14 @@ fn remove_own_socket(path: &Path, device: u64, inode: u64) {
 }
 
 #[cfg(test)]
+fn test_route(commands: mpsc::Sender<SupervisorCommand>) -> WorkerRoute {
+    WorkerRoute {
+        commands,
+        generation: WorkerGeneration(1),
+    }
+}
+
+#[cfg(test)]
 pub fn listen(
     state: &Path,
     run: &str,
@@ -313,6 +324,10 @@ pub fn listen(
     worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
     debug_actions_enabled: bool,
 ) -> io::Result<Endpoint> {
+    let worker_routes = worker_routes
+        .into_iter()
+        .map(|(lane, commands)| (lane, test_route(commands)))
+        .collect();
     listen_with_receipts(
         state,
         run,
@@ -328,7 +343,7 @@ pub fn listen_with_receipts(
     run: &str,
     config: &AppConfig,
     routes: &HashMap<String, Vec<TerminalRoute>>,
-    worker_routes: HashMap<LaneId, mpsc::Sender<SupervisorCommand>>,
+    worker_routes: HashMap<LaneId, WorkerRoute>,
     debug_actions_enabled: bool,
     receipts: Arc<super::receipts::Receipts>,
 ) -> io::Result<Endpoint> {
@@ -385,13 +400,37 @@ pub fn listen_with_receipts(
     });
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();
+        let mut admitted: VecDeque<tokio::task::AbortHandle> = VecDeque::new();
         loop {
             tokio::select! {
-                accept = listener.accept(), if clients.len() < MAX_CLIENTS => {
+                biased;
+                result = clients.join_next_with_id(), if !clients.is_empty() => {
+                    if let Some(result) = result {
+                        let id = match result {
+                            Ok((id, ())) => id,
+                            Err(error) => error.id(),
+                        };
+                        admitted.retain(|client| client.id() != id);
+                    }
+                }
+                accept = listener.accept() => {
                     match accept {
                         Ok((stream, _)) => {
+                            // Same-owner resource pressure is an explicit cancellation
+                            // of the oldest client. This bounds pressure in addition
+                            // to per-client I/O deadlines; neither mechanism cancels
+                            // a command already admitted to a lane.
+                            if !stream.peer_cred().is_ok_and(|cred| cred.uid() == owner) {
+                                continue;
+                            }
+                            if admitted.len() == MAX_CLIENTS
+                                && let Some(oldest) = admitted.pop_front()
+                            {
+                                oldest.abort();
+                            }
                             let op = Arc::clone(&op);
-                            clients.spawn(async move { let _ = op.serve(stream, owner).await; });
+                            let client = clients.spawn(async move { let _ = op.serve(stream, owner).await; });
+                            admitted.push_back(client);
                         }
                         Err(error) => {
                             tracing::warn!(%error, "operator listener failed");
@@ -399,7 +438,6 @@ pub fn listen_with_receipts(
                         }
                     }
                 }
-                _ = clients.join_next(), if !clients.is_empty() => {}
             }
         }
     });
@@ -481,7 +519,7 @@ mod tests {
         let operator = Operator {
             lanes: vec![(LaneId(2), "004".into()), (LaneId(3), "2".into())],
             routes: Vec::new(),
-            worker_routes: HashMap::from([(LaneId(2), tx)]),
+            worker_routes: HashMap::from([(LaneId(2), test_route(tx))]),
             status: json!({}),
             debug_actions_enabled: false,
             receipts: Default::default(),
@@ -503,7 +541,7 @@ mod tests {
         let operator = Operator {
             lanes: vec![(lane, "fixture".into()), (LaneId(3), "absent".into())],
             routes: Vec::new(),
-            worker_routes: HashMap::from([(lane, sender)]),
+            worker_routes: HashMap::from([(lane, test_route(sender))]),
             status: json!({"lanes":[2,3]}),
             debug_actions_enabled: false,
             receipts: Default::default(),
@@ -515,7 +553,7 @@ mod tests {
         };
         assert_eq!(
             operator.handle(status(None)).await["pause_command_routes"],
-            json!([{"lane":2,"state":"open"},{"lane":3,"state":"missing"}])
+            json!([{"lane":2,"state":"open","worker_generation":1},{"lane":3,"state":"missing","worker_generation":null}])
         );
         drop(receiver);
         let selected = operator.handle(status(Some("fixture".into()))).await;
@@ -540,7 +578,10 @@ mod tests {
         let operator = Operator {
             lanes: vec![(LaneId(1), "blocked".into()), (LaneId(2), "ready".into())],
             routes: Vec::new(),
-            worker_routes: HashMap::from([(LaneId(1), blocked_tx), (LaneId(2), ready_tx)]),
+            worker_routes: HashMap::from([
+                (LaneId(1), test_route(blocked_tx)),
+                (LaneId(2), test_route(ready_tx)),
+            ]),
             status: json!({}),
             debug_actions_enabled: false,
             receipts: Default::default(),
@@ -550,18 +591,9 @@ mod tests {
             operation: Op::Pause,
             selector: Some(selector.into()),
         };
-        let blocked = operator.handle(pause("blocked"));
-        tokio::pin!(blocked);
-        assert!(
-            std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(blocked.as_mut().poll(cx).is_pending())
-            })
-            .await
-        );
-
-        let ready = timeout(Duration::from_millis(250), operator.handle(pause("ready")))
-            .await
-            .expect("unrelated lane must not wait for the full lane");
+        let blocked = operator.handle(pause("blocked")).await;
+        assert_eq!(blocked["error"], "dispatch_unavailable");
+        let ready = operator.handle(pause("ready")).await;
         assert_eq!(ready["queued"], true);
         assert!(
             matches!(ready_rx.try_recv(), Ok(SupervisorCommand::UpdatePause {
@@ -573,11 +605,13 @@ mod tests {
             blocked_rx.try_recv(),
             Ok(SupervisorCommand::StartLane(LaneId(1)))
         ));
-        assert_eq!(blocked.await["queued"], true);
+        assert!(matches!(
+            blocked_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(operator.handle(pause("blocked")).await["queued"], true);
         assert!(
-            matches!(blocked_rx.try_recv(), Ok(SupervisorCommand::UpdatePause {
-            lane: LaneId(1), set, clear
-        }) if set == PauseReasons::OPERATOR && clear.is_empty())
+            matches!(blocked_rx.try_recv(), Ok(SupervisorCommand::UpdatePause { lane: LaneId(1), set, clear }) if set == PauseReasons::OPERATOR && clear.is_empty())
         );
     }
 
@@ -615,12 +649,13 @@ mod tests {
         assert!(!path.exists());
     }
 
-    fn cast_self(expires_unix_ms: u64) -> Op {
+    fn cast_self() -> Op {
         Op::DebugAction(wow_domain::DebugGameplayRequest {
             request_id: 7,
             expected_run_id: "test-run".into(),
             expected_worker: WorkerGeneration(1),
-            expires_unix_ms,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + wow_domain::DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: wow_domain::DebugGameplayAction::CastSelf { spell: 31 },
         })
     }
@@ -642,9 +677,8 @@ mod tests {
             send(&server.path, Op::Status, "sample").await["debug_actions_enabled"],
             false
         );
-        let expires = Millis::wall_clock_now().0 + 5000;
         assert_eq!(
-            send(&server.path, cast_self(expires), "sample").await["error"],
+            send(&server.path, cast_self(), "sample").await["error"],
             "debug_actions_disabled"
         );
         assert!(matches!(
@@ -689,7 +723,8 @@ mod tests {
                 request_id: id,
                 expected_run_id: "test-run".into(),
                 expected_worker: WorkerGeneration(1),
-                expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                expires_unix_ms: Millis::wall_clock_now().0
+                    + wow_domain::DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
                 action,
             };
             assert_eq!(
@@ -720,12 +755,12 @@ mod tests {
     async fn debug_emote_uses_same_opt_in_single_lane_and_receipt_admission() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let expires = Millis::wall_clock_now().0 + 5000;
         let emote_request = wow_domain::DebugGameplayRequest {
             request_id: 42,
             expected_run_id: "test-run".into(),
             expected_worker: WorkerGeneration(1),
-            expires_unix_ms: expires,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + wow_domain::DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: wow_domain::DebugGameplayAction::Emote {
                 emote: wow_domain::DebugEmote::Wave,
             },
@@ -781,10 +816,10 @@ mod tests {
             "unknown_lane"
         );
         let mut stale = emote_request.clone();
-        stale.expires_unix_ms = 0;
+        stale.expected_worker = WorkerGeneration(0);
         assert_eq!(
             send(&enabled.path, Op::DebugAction(stale), "sample").await["error"],
-            "debug_action_expired"
+            "debug_session_changed"
         );
         assert!(matches!(
             rx.try_recv(),
@@ -815,7 +850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn debug_command_requires_one_lane_and_queues_only_fresh_requests() {
+    async fn debug_command_requires_one_lane_matching_run_and_worker_generation() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
         let server = listen(
@@ -827,11 +862,10 @@ mod tests {
             true,
         )
         .unwrap();
-        let expires = Millis::wall_clock_now().0 + 5000;
 
         let without_selector = OperatorRequest {
             version: PROTOCOL_VERSION,
-            operation: cast_self(expires),
+            operation: cast_self(),
             selector: None,
         };
         assert_eq!(
@@ -843,14 +877,30 @@ mod tests {
             "selector_required"
         );
         assert_eq!(
-            send(&server.path, cast_self(expires), "all").await["error"],
+            send(&server.path, cast_self(), "all").await["error"],
             "unknown_lane"
         );
+        for expires in [0, u64::MAX] {
+            let Op::DebugAction(mut stale) = cast_self() else {
+                unreachable!()
+            };
+            stale.expires_unix_ms = expires;
+            assert_eq!(
+                send(&server.path, Op::DebugAction(stale), "sample").await["error"],
+                "debug_action_expired"
+            );
+        }
+        let status = send(&server.path, Op::ActionStatus { request_id: 7 }, "sample").await;
+        assert!(status["receipt"].is_null());
+        let Op::DebugAction(mut wrong_worker) = cast_self() else {
+            unreachable!()
+        };
+        wrong_worker.expected_worker = WorkerGeneration(0);
         assert_eq!(
-            send(&server.path, cast_self(0), "sample").await["error"],
-            "debug_action_expired"
+            send(&server.path, Op::DebugAction(wrong_worker), "sample").await["error"],
+            "debug_session_changed"
         );
-        let Op::DebugAction(mut wrong_run) = cast_self(expires) else {
+        let Op::DebugAction(mut wrong_run) = cast_self() else {
             unreachable!()
         };
         wrong_run.expected_run_id = "other-run".into();
@@ -863,21 +913,17 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        let result = send(&server.path, cast_self(expires), "sample").await;
+        let Op::DebugAction(expected) = cast_self() else {
+            unreachable!()
+        };
+        let result = send(&server.path, Op::DebugAction(expected.clone()), "sample").await;
         assert_eq!(result["queued"], true);
         assert!(result["applied"].is_null());
         assert_eq!(result["request_id"], 7);
         assert_eq!(result["run_id"], "test-run");
         assert!(matches!(rx.try_recv(), Ok(SupervisorCommand::DebugAction {
-            lane: LaneId(2),
-            request: wow_domain::DebugGameplayRequest {
-                request_id: 7,
-                expires_unix_ms,
-                expected_run_id,
-                expected_worker: WorkerGeneration(1),
-                action: wow_domain::DebugGameplayAction::CastSelf { spell: 31 },
-            }
-        }) if expires_unix_ms == expires && expected_run_id == "test-run"));
+            lane: LaneId(2), request
+        }) if request == expected));
     }
 
     #[tokio::test]
@@ -893,7 +939,10 @@ mod tests {
             false,
         )
         .unwrap();
-        let _idle = UnixStream::connect(&server.path).await.unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            idle.push(UnixStream::connect(&server.path).await.unwrap());
+        }
         let status = timeout(
             Duration::from_secs(1),
             send(&server.path, Op::Status, "sample"),
@@ -901,6 +950,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status["run_id"], "test-run");
+        let mut byte = [0u8; 1];
+        assert_eq!(idle[0].read(&mut byte).await.unwrap(), 0);
         assert_eq!(
             raw(&server.path, &vec![b' '; MAX_REQUEST_BYTES + 1]).await["error"],
             "invalid_request"
@@ -908,7 +959,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_terminal_command_without_acknowledgement_is_not_rejected() {
+    async fn partial_request_expires_before_dispatch() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let server = listen(
+            &root.0,
+            "test-run",
+            &config(),
+            &HashMap::new(),
+            HashMap::from([(LaneId(2), tx)]),
+            false,
+        )
+        .unwrap();
+        let mut client = UnixStream::connect(&server.path).await.unwrap();
+        let req = OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: Op::Pause,
+            selector: Some("sample".into()),
+        };
+        client
+            .write_all(&serde_json::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        // Never send EOF. Even valid JSON is not a complete operator frame.
+        let mut reply = String::new();
+        timeout(
+            READ_DEADLINE + Duration::from_secs(2),
+            client.read_to_string(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["error"],
+            "timeout"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    #[tokio::test]
+    async fn queued_terminal_command_with_late_ack_is_unknown_and_not_reissued() {
         let root = TestRoot::new();
         let (tx, _) = mpsc::channel(4);
         let (sender, mut receiver) = mpsc::channel(1);
@@ -929,11 +1021,17 @@ mod tests {
             false,
         )
         .unwrap();
-        let (reply, ()) = tokio::join!(send(&server.path, Op::Auto, "sample"), async {
-            let command = receiver.recv().await.unwrap();
-            assert_eq!(command.text, ".bot on");
-            drop(command.reply);
-        });
+        // Keep the responder alive through the deadline; no reply or queue
+        // closure can settle the outcome. The command must not be reissued.
+        let (reply, command) =
+            tokio::join!(send(&server.path, Op::Auto, "sample"), receiver.recv());
+        let command = command.unwrap();
+        assert_eq!(command.text, ".bot on");
+        assert!(command.reply.send(Ok(vec![])).is_err());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         assert_eq!(reply["queued"], true);
         assert_eq!(reply["outcome"], "unknown");
     }

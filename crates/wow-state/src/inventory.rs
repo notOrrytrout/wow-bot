@@ -27,6 +27,9 @@ pub struct EquippedItemInstance {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ItemTemplateMetadata {
+    /// Complete query-tail evidence; legacy/partial queries cannot prove auction eligibility.
+    #[serde(default)]
+    pub auction_template: Option<AuctionTemplateEvidence>,
     #[serde(default)]
     pub name: String,
     pub item_class: u32,
@@ -61,6 +64,29 @@ pub struct ItemTemplateMetadata {
     /// Positive spell IDs with the server item-query OnEquip trigger, not use/proc spells.
     #[serde(default)]
     pub equip_spell_ids: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuctionTemplateEvidence {
+    pub flags: u32,
+    pub flags2: u32,
+    pub max_count: i32,
+    pub stackable: i32,
+    pub bonding: u32,
+}
+
+/// Exact owned backpack object observed through a full server create and current values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuctionOwnedEvidence {
+    pub guid: EntityId,
+    pub item: u32,
+    pub count: u32,
+    pub backpack_slot: u8,
+    pub created_at: u64,
+    pub flags: u32,
+    pub duration: u32,
+    pub random_property: i32,
+    pub has_enchant: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -117,8 +143,72 @@ pub struct AuctionListing {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuctionState {
+    /// Separate session-bound inspection, never confused with legacy purchase listings.
+    #[serde(default)]
+    pub inspection: Option<AuctionInspection>,
+    #[serde(default)]
+    pub last_listing: Option<ConfirmedAuctionListing>,
+    #[serde(default)]
+    pub last_rejected_listing: Option<RejectedAuctionListing>,
     pub query_generation: u64,
     pub listings: BTreeMap<u64, AuctionListing>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuctionSessionScope {
+    pub writer: u64,
+    pub world: u64,
+    pub owner: EntityId,
+    pub auctioneer: EntityId,
+    pub house: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuctionMarketRow {
+    pub id: u32,
+    pub item: u32,
+    pub count: u32,
+    pub owner: EntityId,
+    pub bid: u32,
+    pub buyout: u32,
+    pub expires_ms: u32,
+    pub random_property: i32,
+    pub suffix: u32,
+    pub has_enchant: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuctionInspection {
+    pub scope: AuctionSessionScope,
+    pub source_guid: EntityId,
+    pub source_count: u32,
+    pub source_created_at: u64,
+    pub observed_at_ms: u64,
+    pub item: u32,
+    pub rows: Vec<AuctionMarketRow>,
+    pub total: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmedAuctionListing {
+    pub scope: AuctionSessionScope,
+    pub id: u32,
+    pub item: u32,
+    pub source_guid: EntityId,
+    pub count: u32,
+    pub bid: u32,
+    pub buyout: u32,
+    pub deposit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedAuctionListing {
+    pub scope: AuctionSessionScope,
+    pub item: u32,
+    pub source_guid: EntityId,
+    pub count: u32,
+    pub wallet: u64,
+    pub error: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -145,6 +235,15 @@ pub struct MailboxState {
     pub mails: BTreeMap<u32, MailEntry>,
 }
 
+/// Exact owned base-bank item from the local player update, not carried stock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BankItemInstance {
+    pub bank_slot: u8,
+    pub guid: EntityId,
+    pub item: u32,
+    pub count: u32,
+}
+
 /// Server-confirmed banker context. Deposits must match this banker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankState {
@@ -155,6 +254,11 @@ pub struct BankState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InventoryState {
+    #[serde(default)]
+    pub auction_owned_evidence: BTreeMap<EntityId, AuctionOwnedEvidence>,
+    /// None when any observed occupied slot cannot be resolved authoritatively.
+    #[serde(default)]
+    pub bank_items: Option<BTreeMap<u8, BankItemInstance>>,
     #[serde(default)]
     pub totals_authoritative: bool,
     pub items: BTreeMap<u32, u32>,

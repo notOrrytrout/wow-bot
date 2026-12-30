@@ -170,6 +170,10 @@ impl EngineEvidence {
             .and_then(|seen| now_unix_ms.checked_sub(seen))
             .is_some_and(|age| age <= 5000)
     }
+
+    fn current_generation_observed(&self) -> bool {
+        self.observed_unix_ms.is_some()
+    }
 }
 
 fn snapshot_timestamp(
@@ -200,6 +204,7 @@ pub(super) struct Monitor {
     lanes: HashMap<LaneId, Lane>,
     commands: Commands,
 }
+
 fn alert_deadline(attended: bool, status: &str, now: Instant) -> Option<Instant> {
     (attended && matches!(status, "waiting_for_player" | "waiting_for_world"))
         .then(|| now + Duration::from_secs(30))
@@ -263,7 +268,6 @@ impl Monitor {
             };
             let session = *route.connection.lock().unwrap();
             let now = Instant::now();
-            let now_unix_ms = Millis::wall_clock_now().0;
             let transport_ready = !stopped && route.transport_ready(now);
             if !stopped {
                 lane.engine_evidence.refresh(
@@ -274,7 +278,8 @@ impl Monitor {
                     route.generation,
                 );
             }
-            let engine_fresh = !stopped && lane.engine_evidence.fresh(now_unix_ms);
+            let engine_observed = !stopped && lane.engine_evidence.current_generation_observed();
+            let engine_fresh = !stopped && lane.engine_evidence.fresh(Millis::wall_clock_now().0);
             let worker = transport_ready && engine_fresh;
             let status = session.status(listeners, worker, stopped);
             let (auth_count, last_auth, command) = {
@@ -287,22 +292,19 @@ impl Monitor {
             };
             if lane.last["status"] != status {
                 tracing::info!(lane=%id,status,worker_ready=worker,player=?session.player,in_world=?session.world,bot_allowed=?session.allowed,"Player connection status");
-                lane.alert_at = alert_deadline(self.attended, status, Instant::now());
+                lane.alert_at = alert_deadline(self.attended, status, now);
             }
-            if lane
-                .alert_at
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            if lane.alert_at.is_some_and(|deadline| now >= deadline) {
                 lane.alert_at = None;
                 if status == "waiting_for_player" {
-                    tracing::error!(lane=%id,realmlist=%self.endpoint,process_auth_count=auth_count,"NO CONFIGURED PLAYER BRIDGE. Check the realmlist and account. If authentication succeeded, check the configured world port and reconnect.");
+                    tracing::error!(lane=%id,realmlist=%self.endpoint,process_auth_count=auth_count,"No configured player bridge confirmed. Check the realmlist and account. If authentication succeeded, check the configured world port and reconnect.");
                 } else {
                     tracing::warn!(lane=%id,"Player attached but world entry is unconfirmed. Check character login.");
                 }
             }
             let mut report = json!({"lane":id.get(),"status":status,"listeners_ready":listeners,"worker_ready":worker,
-                "worker_startup_ready":route.worker_lifecycle.borrow().ready_for(Some(route.generation)),"worker_transport_ready":transport_ready,
-                "engine_snapshot_fresh":engine_fresh,"engine_snapshot_unix_ms":lane.engine_evidence.observed_unix_ms,
+                "worker_startup_ready":route.worker_lifecycle.borrow().ready_for(Some(route.generation)),"worker_transport_ready":transport_ready,"worker_generation":route.generation.get(),
+                "engine_snapshot_current_generation_observed":engine_observed,"engine_snapshot_fresh":engine_fresh,"engine_snapshot_unix_ms":lane.engine_evidence.observed_unix_ms,
                 "process_auth_count":auth_count,"process_last_auth_unix_ms":last_auth,
                 "player_bridge":session.player,"session_connected":session.connected,"in_world":session.world,"bot_allowed":session.allowed,
                 "configured_account_matched":session.player.filter(|p|*p),"player_authentication_confirmed":session.player.filter(|p|*p),
@@ -358,7 +360,7 @@ mod tests {
         assert!(!saved.commands["EXAMPLE"].to_string().contains("private"));
     }
     #[test]
-    fn worker_snapshot_freshness_is_scoped_to_the_current_lane_and_generation() {
+    fn worker_snapshot_evidence_is_scoped_to_the_current_lane_and_generation() {
         let snapshot = json!({"format_version":1,"run_id":"run","lane":1,"worker":3,"unix_ms":100});
         assert_eq!(
             snapshot_timestamp(&snapshot, "run", LaneId(1), WorkerGeneration(3)),
@@ -376,6 +378,8 @@ mod tests {
         assert!(!evidence.fresh(5101));
         assert!(!evidence.fresh(99));
         assert!(!EngineEvidence::default().fresh(100));
+        assert!(evidence.current_generation_observed());
+        assert!(!EngineEvidence::default().current_generation_observed());
     }
 
     #[test]

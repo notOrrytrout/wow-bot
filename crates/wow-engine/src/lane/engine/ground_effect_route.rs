@@ -157,7 +157,7 @@ impl LaneEngine {
         ))
     }
 
-    /// Another area's activation is temporary. Preserve the goal and its deadline.
+    /// Reject a path crossing a current hostile effect. Preserve the goal for a valid alternate.
     pub(super) async fn defer_ground_effect_route(
         &mut self,
         mut movement: PendingMovement,
@@ -182,14 +182,14 @@ impl LaneEngine {
         }
         self.local_vision.clear();
         if movement.purpose == MovementPurpose::Escape {
-            // Existing escape exit backoff chooses another grounded candidate.
+            // Existing escape exit deferral chooses another grounded candidate.
             self.release_failed_route(&movement);
             self.waiting("hostile ground effect blocks this exit; reassessing safe escape".into());
         } else {
             movement.reset_route_progress();
             self.pending_movement = Some(movement);
             self.waiting(
-                "temporary hostile ground effect blocks the route; reassessing on the next tick"
+                "hostile ground effect rejected the current route; selecting a safe alternate path"
                     .into(),
             );
         }
@@ -395,25 +395,51 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_environmental_escape_cannot_rely_on_stale_area_evidence() {
-        let (engine, _) = hazard_engine(Millis::wall_clock_now().0.saturating_sub(31_000));
-        let effects = engine.ground_effects_for_movement(LocomotionMode::Ground);
-        let environmental = GroundRouteRisk {
-            effects: effects.clone(),
+    fn confirmed_environmental_escape_requires_fresh_evidence_without_clearing_stale_fields() {
+        let now = Millis::wall_clock_now().0;
+        let (mut engine, _) = hazard_engine(now);
+        let known = GroundRouteRisk {
+            effects: engine.ground_effects_for_movement(LocomotionMode::Ground),
             escaping: true,
             environmental_escape: true,
         };
-        let ordinary = GroundRouteRisk {
-            effects,
-            escaping: false,
-            environmental_escape: false,
-        };
-        assert!(!environmental.allows_step(pos(5.), pos(6.).point));
-        assert!(!environmental.allows_route(pos(5.), &[pos(8.).point]));
-        assert!(
-            ordinary.allows_step(pos(5.), pos(6.).point),
-            "unknown alone does not establish a hostile area"
-        );
+        assert!(known.allows_step(pos(5.), pos(6.).point));
+        assert!(!known.requires_environmental_handoff(pos(5.)));
+
+        // A stale or future-dated observation cannot establish current
+        // exposure. Neither may clear a retained classified harmful field.
+        for timestamp in [now.saturating_sub(31_000), now.saturating_add(60_000)] {
+            engine
+                .state
+                .authoritative
+                .entities
+                .0
+                .get_mut(&EntityId(3))
+                .unwrap()
+                .ground_effect
+                .as_mut()
+                .unwrap()
+                .observed_at_ms = timestamp;
+            let effects = engine.ground_effects_for_movement(LocomotionMode::Ground);
+            let environmental = GroundRouteRisk {
+                effects: effects.clone(),
+                escaping: true,
+                environmental_escape: true,
+            };
+            let ordinary = GroundRouteRisk {
+                effects,
+                escaping: false,
+                environmental_escape: false,
+            };
+            assert!(!environmental.allows_step(pos(5.), pos(6.).point));
+            assert!(!environmental.allows_route(pos(5.), &[pos(8.).point]));
+            assert!(environmental.requires_environmental_handoff(pos(5.)));
+            assert!(!ordinary.allows_step(pos(0.), pos(4.).point));
+            assert!(
+                ordinary.allows_step(pos(0.), pos(1.).point),
+                "a stale envelope does not disqualify a separate clear route"
+            );
+        }
         assert!(!wow_navigation::NavigationError::ObservedGroundEffect.is_path_failure());
     }
 }

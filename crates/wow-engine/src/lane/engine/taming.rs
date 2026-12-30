@@ -124,11 +124,9 @@ impl LaneEngine {
         if let Some(receipt) = self.taming_lesson_attempts.get(&quest)
             && receipt.context.character == Some(player.0)
         {
-            self.waiting(if Instant::now() < receipt.deadline {
-                format!("hunter quest {quest} rod submitted; awaiting authoritative completion")
-            } else {
-                format!("hunter quest {quest} rod confirmation expired; deferring uncertain use without replay")
-            });
+            self.waiting(format!(
+                "hunter quest {quest} rod submitted; deferring uncertain credit without replay"
+            ));
             return true;
         }
         let snapshot = Snapshot::from_state(state);

@@ -67,9 +67,9 @@ impl<'de> Deserialize<'de> for ChoiceItems {
 
 #[non_exhaustive]
 pub enum Request {
-    /// Suspend the initialization timeout while the protocol requires a wait.
+    /// Protocol explicitly reports pending admission.
     PauseInitialization,
-    /// Continue with the time remaining before the pause.
+    /// Protocol reports admission can continue.
     ResumeInitialization,
     /// Current session has finished its protocol handshake.
     Ready,
@@ -104,7 +104,7 @@ pub enum Echo {
     Connect(String),
     /// Restart at the last configured or explicitly provided address.
     Reconnect,
-    /// Stop the active attempt or retry timer and wait for an explicit command.
+    /// Stop the active attempt or pending retry and wait for an explicit command.
     Drop,
 }
 
@@ -116,8 +116,8 @@ pub enum HandlerOutput {
     Disconnected {
         /// Why the attempt ended.
         reason: DisconnectReason,
-        /// The next target and delay, if automatic recovery was scheduled.
-        retry: Option<(ServerLabel, std::time::Duration)>,
+        /// The next target, if automatic recovery is eligible.
+        retry: Option<ServerLabel>,
     },
     /// Control requests returned by packet handlers and builders.
     Requests(Vec<Request>),

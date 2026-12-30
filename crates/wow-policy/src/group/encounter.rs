@@ -6,7 +6,7 @@ use wow_state::entities::EntityKind;
 pub enum PullDecision {
     Engage,
     WaitForGroupEngagement,
-    WaitForThreatDelay,
+    WaitForThreatEvidence,
 }
 #[derive(Clone, Debug, Default)]
 pub struct EncounterIntent {
@@ -37,7 +37,7 @@ pub fn pull_decision(
     role: GroupRole,
     player: Option<EntityId>,
     target: EntityId,
-    threat_delay_elapsed: bool,
+    threat_established: bool,
 ) -> PullDecision {
     if from_observed(state).preferred_target != Some(target) {
         return PullDecision::WaitForGroupEngagement;
@@ -50,15 +50,15 @@ pub fn pull_decision(
     if !is_group_engaged(state, player, target) {
         return PullDecision::WaitForGroupEngagement;
     }
-    if threat_delay_elapsed {
+    if threat_established {
         PullDecision::Engage
     } else {
-        PullDecision::WaitForThreatDelay
+        PullDecision::WaitForThreatEvidence
     }
 }
 
 /// Confirm the assigned target is visibly fighting the player or an online
-/// group member. Unknown combat or victim state cannot start the delay.
+/// group member. Unknown combat or victim state cannot establish group engagement.
 pub fn is_group_engaged(state: &Snapshot, player: Option<EntityId>, target: EntityId) -> bool {
     if from_observed(state).preferred_target != Some(target) {
         return false;
@@ -186,10 +186,7 @@ pub fn holds_for_observed_threat(
     else {
         return false;
     };
-    let Some(table) = state.group.observed_threat.get(&target).filter(|table| {
-        table.observed_at_ms <= now_ms
-            && now_ms - table.observed_at_ms <= wow_state::group::GROUP_THREAT_MAX_AGE_MS
-    }) else {
+    let Some(table) = state.group.fresh_threat(target, now_ms) else {
         return false;
     };
     let Some(own) = table
@@ -223,7 +220,7 @@ mod tests {
     use wow_state::{AuthoritativeState, entities::EntityState, group::GroupMember};
 
     #[test]
-    fn observed_group_threat_uses_only_fresh_server_amounts_and_assigned_living_tank() {
+    fn observed_group_threat_requires_fresh_amounts_and_assigned_living_tank() {
         use wow_state::group::{GroupLootMethod, ObservedGroupRoster, ObservedThreatTable};
         let (player, tank, enemy) = (EntityId(1), EntityId(2), EntityId(9));
         let mut state = AuthoritativeState::default();
@@ -283,7 +280,9 @@ mod tests {
             .get_mut(&player)
             .unwrap() = 8000;
         assert!(held(&state, 1000));
+        assert!(held(&state, 3500));
         assert!(!held(&state, 3501));
+        assert!(!held(&state, 999));
         state.group.members[0].online = false;
         assert!(!held(&state, 1000));
         assert_eq!(
@@ -296,7 +295,7 @@ mod tests {
         role: GroupRole,
         target_victim: Option<EntityId>,
         in_combat: Option<bool>,
-        threat_delay_elapsed: bool,
+        threat_established: bool,
     ) -> PullDecision {
         let target = EntityId(9);
         let member = EntityId(2);
@@ -322,7 +321,7 @@ mod tests {
             role,
             Some(EntityId(1)),
             target,
-            threat_delay_elapsed,
+            threat_established,
         )
     }
 
@@ -342,7 +341,7 @@ mod tests {
         );
         assert_eq!(
             encounter(GroupRole::Ranged, Some(EntityId(2)), Some(true), false),
-            PullDecision::WaitForThreatDelay
+            PullDecision::WaitForThreatEvidence
         );
         assert_eq!(
             encounter(GroupRole::Ranged, Some(EntityId(2)), Some(true), true),

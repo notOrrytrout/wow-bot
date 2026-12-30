@@ -271,9 +271,6 @@ mod tests {
         for spell in [45477, 45462, 45463] {
             // Advance the pacing gate; deliberately send no aura, success,
             // or rejection for either opener. Silence must not hold combat.
-            engine
-                .combat_evidence
-                .expire_recovery_cast_response_for_test();
             engine.last_survival_attack = None;
             assert!(engine.tick_mission().await);
             let WorkerToProxy::Action(action) = proxy.try_recv().expect("normal combat action")
@@ -337,9 +334,6 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(observed, auras, "sending never fabricates refreshed timers");
-        engine
-            .combat_evidence
-            .expire_recovery_cast_response_for_test();
         engine.last_survival_attack = None;
         assert!(engine.tick_mission().await);
         let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {
@@ -408,9 +402,6 @@ mod tests {
                 .by_entity
                 .contains_key(&add)
         );
-        engine
-            .combat_evidence
-            .expire_recovery_cast_response_for_test();
         engine.last_survival_attack = None;
         assert!(engine.tick_mission().await);
         let WorkerToProxy::Action(next) = proxy.try_recv().expect("ordinary response") else {

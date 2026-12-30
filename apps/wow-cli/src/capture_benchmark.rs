@@ -250,6 +250,12 @@ fn trial(binary: &Path, rate: usize, duration: u64, portable: bool) -> Result<Va
     } else {
         ProcessCommand::new(binary)
     };
+    let help = ProcessCommand::new(binary).arg("--help").output()?;
+    let duration_flag = if String::from_utf8_lossy(&help.stdout).contains("--duration") {
+        "--duration"
+    } else {
+        "--timeout" // legacy baseline binary called this measurement duration a timeout
+    };
     command
         .arg("--home")
         .arg(root)
@@ -263,7 +269,7 @@ fn trial(binary: &Path, rate: usize, duration: u64, portable: bool) -> Result<Va
             "synthetic",
             "--limit",
             "10000",
-            "--timeout",
+            duration_flag,
         ])
         .arg(duration.to_string())
         .arg("--output")
@@ -296,15 +302,12 @@ fn trial(binary: &Path, rate: usize, duration: u64, portable: bool) -> Result<Va
             file.flush()?;
         }
     }
-    let deadline = start + Duration::from_secs(duration + 10);
+    // The finite capture has its own requested measurement duration.
+    // A child exit is the test result; silence is not a failure classification.
     let status = loop {
         if let Some(status) = process.poll()? {
             break status;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "offline capture did not complete within its deadline"
-        );
         thread::sleep(Duration::from_millis(10));
     };
     ensure!(

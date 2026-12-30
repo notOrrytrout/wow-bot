@@ -34,7 +34,7 @@ impl LaneEngine {
         }
         let (spell, player) = wow_policy::maintenance::select_confirmed_warlock_summon(
             snapshot,
-            &self.maintenance_retry_after,
+            &self.maintenance_deferred_keys(),
             now,
         )?;
         self.dispatch_ready_companion_summon(snapshot, spell, player, now)
@@ -46,7 +46,7 @@ impl LaneEngine {
         snapshot: &Snapshot,
         spell: u32,
         player: EntityId,
-        now: Instant,
+        _now: Instant,
     ) -> Option<bool> {
         if !wow_policy::maintenance::warlock_companion_recovery_is_safe(snapshot, player) {
             return None;
@@ -58,13 +58,11 @@ impl LaneEngine {
         if running && self.last_dispatch == DispatchOutcome::Rejected {
             // A definite non-send cannot establish a pet confirmation lease.
             // Delay only this existing family and let valid voluntary work run.
-            self.maintenance_retry_after
-                .insert((spell, player), now + Duration::from_secs(15));
+            self.defer_maintenance((spell, player));
             return None;
         }
         if self.last_dispatch == DispatchOutcome::Sent {
-            self.maintenance_retry_after
-                .insert((spell, player), now + Duration::from_secs(15));
+            self.defer_maintenance((spell, player));
             let status = format!("summon_pet:{spell}:{}", player.0);
             if self.last_maintenance_status.as_deref() != Some(&status) {
                 tracing::info!(lane=?self.state.lane, spell, ?player, "safe Warlock companion recovery submitted a summon; waiting for observed pet control");

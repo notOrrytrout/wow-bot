@@ -1,11 +1,5 @@
 use wow_state::Snapshot;
 
-const REWARD_METADATA_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
-
-pub fn metadata_wait() -> std::time::Duration {
-    REWARD_METADATA_WAIT
-}
-
 /// Return reward and equipped-item templates that are needed for a complete
 /// comparison. Unknown reward templates are queried first; their equipment
 /// slots identify any equipped templates needed on the next pass.
@@ -33,8 +27,68 @@ pub fn missing_score_metadata(snapshot: &Snapshot, reward_items: &[u32]) -> Vec<
     missing
 }
 
+/// Marginal usable bag capacity gained after allocating existing owned bags
+/// to verified vacant bag slots. Do not project space from unknown holdings.
+fn reward_bag_gain(
+    snapshot: &Snapshot,
+    metadata: &wow_state::inventory::ItemTemplateMetadata,
+) -> u32 {
+    let state = &snapshot.state;
+    let inventory = &state.inventory;
+    if !inventory.free_slots_authoritative
+        || !inventory.instances_authoritative
+        || !inventory.equipment_slots_authoritative
+    {
+        return 0;
+    }
+    let Some(class) = state.capabilities.class_id else {
+        return 0;
+    };
+    let Some(level) = state
+        .session
+        .character_guid
+        .map(wow_domain::EntityId)
+        .and_then(|id| crate::gear::player_level(snapshot, id))
+    else {
+        return 0;
+    };
+    let level = level.min(255) as u8;
+    if !crate::gear::container_can_equip(metadata, class, level) {
+        return 0;
+    }
+    let vacant = (19u8..=22)
+        .filter(|slot| {
+            inventory
+                .equipped_items
+                .get(slot)
+                .is_none_or(|item| *item == 0)
+        })
+        .count();
+    if vacant == 0 {
+        return 0;
+    }
+    let mut bags = Vec::new();
+    for instance in inventory
+        .instances
+        .values()
+        .filter(|instance| crate::gear::backpack_equip_candidate(inventory, instance))
+    {
+        let Some(md) = inventory.item_metadata.get(&instance.item) else {
+            return 0;
+        };
+        if crate::gear::container_can_equip(md, class, level) {
+            bags.push(md.container_slots);
+        }
+    }
+    bags.sort_unstable_by(|a, b| b.cmp(a));
+    metadata
+        .container_slots
+        .saturating_sub(bags.get(vacant - 1).copied().unwrap_or(0))
+}
+
 /// Select by strongest established usable equipment gain, then by the
-/// server's offered quantity times verified per-item vendor sale value.
+/// verified capacity gain, then by the offered quantity times conservative
+/// vendor liquidation value. A protected reward's nominal price is not cash.
 /// Equal proceeds/gain retain the original offer order. Unknown metadata or
 /// quantity cannot prove which of multiple choices is best.
 pub fn best_reward_index(
@@ -55,10 +109,15 @@ pub fn best_reward_index(
     }
     let inventory = &snapshot.state.inventory;
     let mut best_upgrade: Option<(usize, f32, u64)> = None;
+    let mut best_bag: Option<(usize, u32)> = None;
     let mut best_fallback: Option<(usize, u64)> = None;
     for (index, (&item_id, &count)) in reward_items.iter().zip(reward_counts).enumerate() {
         let metadata = inventory.item_metadata.get(&item_id)?;
-        let proceeds = u64::from(metadata.sell_price) * u64::from(count);
+        let proceeds = crate::economy::vendor::reward_vendor_proceeds(snapshot, item_id, count);
+        let bag_gain = reward_bag_gain(snapshot, metadata);
+        if bag_gain > 0 && best_bag.is_none_or(|(_, capacity)| bag_gain > capacity) {
+            best_bag = Some((index, bag_gain));
+        }
         if best_fallback.is_none_or(|(_, value)| proceeds > value) {
             best_fallback = Some((index, proceeds));
         }
@@ -73,6 +132,7 @@ pub fn best_reward_index(
     }
     best_upgrade
         .map(|(i, _, _)| i as u32)
+        .or_else(|| best_bag.map(|(i, _)| i as u32))
         .or_else(|| best_fallback.map(|(i, _)| i as u32))
 }
 
@@ -161,6 +221,82 @@ mod tests {
     }
 
     #[test]
+    fn protection_reward_selects_value_without_displacing_the_shield() {
+        let mut snapshot = snapshot();
+        snapshot.state.capabilities.specialization_tree = Some(2);
+        snapshot.state.capabilities.spells.insert(674);
+        snapshot.state.professions.known = true;
+        snapshot.state.professions.skills.insert(43, (300, 300));
+        snapshot.state.professions.skills.insert(55, (300, 300));
+        let inv = &mut snapshot.state.inventory;
+        let sword = |inventory_type, subclass, value| ItemTemplateMetadata {
+            item_class: 2,
+            subclass,
+            inventory_type,
+            item_level: 60,
+            quality: 2,
+            required_level: 1,
+            damage_min: 100.,
+            damage_max: 150.,
+            delay_ms: 2000,
+            sell_price: value,
+            ..Default::default()
+        };
+        inv.equipped_items.insert(15, 1000);
+        inv.equipped_items.insert(16, 1001);
+        inv.item_metadata.insert(1000, sword(13, 7, 10));
+        inv.item_metadata.insert(
+            1001,
+            ItemTemplateMetadata {
+                item_class: 4,
+                subclass: 6,
+                inventory_type: 14,
+                armor: 50,
+                ..Default::default()
+            },
+        );
+        inv.item_metadata.insert(200, sword(17, 8, 200));
+        inv.item_metadata.insert(201, sword(22, 7, 300));
+        inv.item_metadata.insert(
+            203,
+            ItemTemplateMetadata {
+                item_class: 15,
+                quality: 0,
+                sell_price: 5,
+                ..Default::default()
+            },
+        );
+        assert!(missing_score_metadata(&snapshot, &[200, 201]).is_empty());
+        assert_eq!(
+            choose(&snapshot, &[200, 201]),
+            Some(0),
+            "protected rewards retain offer order without claiming cash"
+        );
+        assert_eq!(
+            choose(&snapshot, &[200, 201, 203]),
+            Some(2),
+            "realizable sale value wins over protected weapons"
+        );
+        for item in [200, 201] {
+            assert_eq!(
+                crate::gear::equipment_reward_gain(&snapshot, item),
+                Some(None)
+            );
+            assert!(
+                crate::gear::equipment_score_comparison(&snapshot, item).is_none(),
+                "actual gear selection preserves shield"
+            );
+        }
+        // A real usable gain always takes priority over vendor value.
+        snapshot
+            .state
+            .inventory
+            .item_metadata
+            .insert(202, metadata(80, 40));
+        assert_eq!(choose(&snapshot, &[200, 201, 202]), Some(2));
+    }
+
+    #[test]
     fn weapon_rewards_request_the_complementary_slot_metadata() {
         let mut snapshot = snapshot();
         let inventory = &mut snapshot.state.inventory;
@@ -236,6 +372,7 @@ mod tests {
         snap.state.inventory.item_metadata.insert(
             vendor,
             ItemTemplateMetadata {
+                item_class: 15,
                 sell_price: 1000,
                 ..Default::default()
             },
@@ -249,12 +386,69 @@ mod tests {
     }
 
     #[test]
+    fn protected_reward_has_no_liquidation_value_and_vacant_bag_capacity_beats_junk() {
+        let mut s = snapshot();
+        let i = &mut s.state.inventory;
+        i.instances_authoritative = true;
+        i.free_slots_authoritative = true;
+        i.free_slots = 0;
+        i.item_metadata.insert(
+            200,
+            ItemTemplateMetadata {
+                item_class: 7,
+                quality: 2,
+                sell_price: 2000,
+                ..Default::default()
+            },
+        );
+        i.item_metadata.insert(
+            201,
+            ItemTemplateMetadata {
+                item_class: 15,
+                quality: 0,
+                sell_price: 1,
+                ..Default::default()
+            },
+        );
+        i.item_metadata.insert(
+            202,
+            ItemTemplateMetadata {
+                item_class: 1,
+                inventory_type: 18,
+                container_slots: 6,
+                sell_price: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            choose(&s, &[200, 201]),
+            Some(1),
+            "protected materials are not realized copper"
+        );
+        assert_eq!(
+            choose(&s, &[201, 202]),
+            Some(1),
+            "usable bag adds six real future slots"
+        );
+        s.state
+            .inventory
+            .equipped_items
+            .extend((19u8..=22).map(|slot| (slot, 202)));
+        assert_eq!(
+            choose(&s, &[201, 202]),
+            Some(0),
+            "no invented bag replacement capacity"
+        );
+    }
+
+    #[test]
     fn fallback_distinguishes_one_copper_at_large_item_values() {
         let mut snapshot = snapshot();
         for (id, sell_price) in [(1, u32::MAX - 1), (2, u32::MAX)] {
             snapshot.state.inventory.item_metadata.insert(
                 id,
                 ItemTemplateMetadata {
+                    item_class: 15,
                     sell_price,
                     ..Default::default()
                 },
@@ -264,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_upgrade_beats_expensive_non_upgrade_and_equal_gain_uses_proceeds() {
+    fn verified_upgrade_beats_expensive_non_upgrade_and_equal_gain_keeps_order() {
         let mut s = snapshot();
         let mut upgrade = metadata(20, 15);
         upgrade.sell_price = 1;
@@ -277,7 +471,7 @@ mod tests {
             .item_metadata
             .extend([(200, upgrade), (201, equal), (202, worse)]);
         assert_eq!(choose(&s, &[202, 200]), Some(1));
-        assert_eq!(choose(&s, &[200, 201]), Some(1));
+        assert_eq!(choose(&s, &[200, 201]), Some(0));
         assert_eq!(best_reward_index(&s, &[200, 201], &[3, 1]), Some(0));
     }
 

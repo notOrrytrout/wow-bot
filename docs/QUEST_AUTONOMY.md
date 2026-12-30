@@ -7,42 +7,35 @@ unchanged observation and command interface. Use the
 
 ## Recovery policy
 
-- For an unanswered or rejected bot-owned NPC attempt, reuse the existing
-  per-giver backoff. The watchdog can extend the third consecutive failure to
-  the existing maximum deferral. An authoritative answer with no actionable
-  offer ends the transport/response streak, not the quest's progress streak.
-- Rejected bot loot, no-open timeouts, and unconfirmed closes share the
-  existing 5-second and 20-second retry delays, with the exhausted corpse
-  released for other work. A missing matching close never grants loot credit,
-  never changes bag counts to a guessed value, and never authorizes reopening
-  against an uncertain window. Ordinary non-loot work can proceed.
-- Missing definitions yield to other quests while awaiting server data. A
-  quest may be queried three times per mission/session, with 5 and 20 second
-  waits between attempts; an observed definition releases the hold. When proven
-  full bags prevent a safe sale, the existing missing-definition and
-  item-template requests can be rechecked after a slower bounded five-minute
-  interval, without treating repeated identical evidence as fresh. If nothing
-  viable remains, the ordinary fallback giver scan runs no more often than
-  every ten seconds and records a waiting reason between queries.
-- After three terminal grounded path failures and the existing bounded route
-  recovery checks, quest search, direct turn-in and giver discovery defer the
-  failed destination. The shared waypoint history keeps the failure reason and
-  region across new work IDs and survival interruptions. An unchanged failure
-  can be checked again after 3, 6, 12 and at most 15 minutes. Ordinary failures
-  retain their shorter delays. Different source hints and validated alternate
-  approaches remain eligible; so does a live giver in the verified interaction
-  range. Server-confirmed quest progress or a changed relevant inventory count
-  clears the corresponding search evidence. A new mission or session resets
-  the history. A retry deadline permits a new checked route, not unvalidated
-  motion. This policy does not confirm quest progress or override survival,
-  maintenance, group or manual control.
-- Local movement predictions support operational navigation and revalidation,
-  but cannot establish authoritative quest-facing confirmation, quest credit,
-  inventory gains, or reward. Retained quest-facing work keeps the bounded
-  timeout fallback and stricter en-route giver rule; genuine inbound heading
-  evidence can wake it early. Local successful movement/facing can end an
-  operational failure streak without granting confirmed progress. The watchdog
-  does not change movement policy or preempt death/survival. See
+Do not add an elapsed retry delay or task cooldown when an objective is
+blocked. Select other eligible work and retain the evidence that blocks a
+new attempt. This rule does not remove actual server cast, cooldown or
+movement intervals, operator control, safety or evidence freshness limits,
+or bounded infrastructure operations.
+
+- A blocked quest action yields to other eligible work. The worker keeps the
+  exact receipt for a command already sent. This prevents a conflicting send
+  and lets a matching late response settle the action. A transport acceptance
+  is not quest acceptance, objective credit or a reward.
+- A rejected quest or giver interaction is deferred against its recorded
+  evidence. A change to relevant status, offer, journal, range or other
+  prerequisites can make a new attempt eligible. Waiting does not.
+- If loot does not open or close as expected, keep the exact transaction
+  separate from the quest objective. Do not reopen an uncertain window,
+  credit loot or infer bag counts. Other nonconflicting work can proceed.
+- Missing quest definitions yield to other objectives. Do not send a
+  duplicate request while the same definition request is outstanding.
+  Giver discovery also tracks the query scope, local candidates and journal.
+  Repeated ticks do not authorize another identical query.
+- For a blocked route, try distinct, validated approaches within the existing
+  work limits. If they fail, retain the failed location and reason; select
+  another eligible candidate. New relevant movement, quest or inventory
+  evidence can change the decision. The passage of time cannot make the route
+  safe or prove arrival. Survival, maintenance and manual control retain
+  their normal priority.
+- A qualified inbound heading can confirm facing. An exact local turn write
+  can support revalidation of its eligible command; it cannot confirm server
+  heading, quest credit, inventory or rewards. See
   [facing and movement provenance](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
 
 - Proven full capacity is distinct from unavailable inventory capacity,
@@ -63,8 +56,8 @@ unchanged observation and command interface. Use the
   authoritative quest completion confirms the quest's terminal state; neither
   it nor the reward choice alone proves that a selected item entered inventory.
 - A removed or respawned corpse retires its own bag-pressure sentinel, not
-  an independent authoritative zero-slot observation. Delayed-only corpse
-  retries yield to other eligible work; open owned loot keeps normal priority.
+  an independent authoritative zero-slot observation. Deferred corpse
+  attempts yield to other eligible work; open owned loot keeps normal priority.
   Living combat arrival failures have their own target-specific deferral.
   A credited kill or observed death retires that living-only deferral, not
   a genuine corpse or general interaction deferral. A corpse or loot object,
@@ -102,27 +95,25 @@ items entered inventory.
 ## Voluntary combat continuity
 
 After committing to a voluntary solo quest or field encounter, the engine
-retains the exact living target across individual cast completion and global
-cooldown. The target is scoped to the current character, world, mission,
+retains the exact living target across individual cast completion and the
+server-derived global cooldown. The target is scoped to the current character, world, mission,
 owner and work. The next legal offensive action can continue that encounter;
 a cast finish is not a kill and need not start another pull. Actual death,
 ineligibility, explicit failure or loss of scope retires the engagement.
-Observed health improvement renews the bounded no-progress check; the existing
-30-second absence-of-progress bound prevents indefinite target retention.
-This is not a new delay between spells. Survival and actual attackers,
+Elapsed time alone does not retire the engagement. The worker checks that
+the objective still needs the target and that a legal action is available.
+Survival and actual attackers,
 manual control, group rules, legal action readiness and urgent maintenance
 retain priority. Offline regressions exercise cast-cycle continuity, release
 and death credit; live combat verification is pending.
 
 ### Own cast occupancy
 
-A current observed own cast or channel occupies ordinary movement until its
-observed end or exact outcome. A sent, current-scope known noninstant cast
-can also occupy movement while awaiting its correlated response, under the
-existing bounded 2.75-second response window. This is not confirmation of
-a cast, an extra global-cooldown wait or a post-cast delay. Exact terminal
-or failed response and expiry release the corresponding evidence; an
-unrelated caster/spell observation cannot end the actual owned cast.
+A server-observed own cast or channel occupies ordinary movement while it is
+active. Use the server cast interval or matching terminal outcome. Sending a
+noninstant cast does not by itself prove a cast is active or block unrelated
+movement. Keep the physical command receipt separate: an unanswered send
+does not authorize a duplicate or prove success.
 
 New ordinary route requests, existing ordinary route execution, immediate
 movement/facing and the facing prerequisite all respect this occupancy.
@@ -157,7 +148,7 @@ When the empty-journal fallback is allowed, the worker can look for a nearby gro
 
 1. [Static hints](../crates/wow-policy/src/questing/static_hints.rs) search the same map within 800 yards. A candidate must be more than 75 yards away and have at least three distinct creature giver entries within 75 yards of it.
 2. The [lane engine](../crates/wow-engine/src/lane/engine.rs) checks movement permission and the current movement state. A qualifying combat encounter can interrupt travel. The worker can then resume the same goal.
-3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. After a hub search ends, the worker waits at least 60 seconds before another hub attempt. Mission replacement and death clear the current approach, not the checked-hub list or cooldown. A session reset clears both.
+3. The worker records up to 16 checked hubs. Points within 75 yards on the same map count as the same hub. The worker can select a different unchecked hub without a timed delay. Mission replacement and death clear the current approach, not the checked-hub list. A session reset clears the list.
 
 After the local quest-status check, a viable unchecked hub takes priority
 over an optional local pull or a field trip. An empty journal is not evidence

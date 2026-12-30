@@ -1,20 +1,14 @@
 //! Per-lane advisory death-risk persistence. All database work is owned by the
 //! bounded actor; this lane only submits and polls typed evidence.
 use super::LaneEngine;
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Instant};
 use wow_control_proto::{MemoryForgetOutcome, WorkerToProxy};
 use wow_domain::{RequestId, StateRevision, WorkerGeneration};
 use wow_infra::memory::durable::{
-    DeathRiskRecord, MemoryBinding, MemoryClient, MemoryForget, MemoryResult, MemoryWork,
-    WriteDeathRisks,
+    DeathRiskRecord, MemoryBackendStatus, MemoryBinding, MemoryClient, MemoryForget, MemoryResult,
+    MemoryWork, WriteDeathRisks,
 };
 
-const LOAD_RETRY: Duration = Duration::from_secs(15);
-const LOAD_DEADLINE: Duration = Duration::from_secs(9);
-const FORGET_DEADLINE: Duration = Duration::from_secs(9);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct World {
     character: u64,
@@ -42,10 +36,11 @@ pub(super) struct LaneMemory {
     generation: Option<u64>,
     previous_generation: Option<(u64, u64)>,
     forget_barriers: BTreeMap<u64, Option<u64>>,
-    pending_load: Option<Instant>,
-    pending_write: Option<Instant>,
-    retry_after: Option<Instant>,
-    pending_forget: Option<(MemoryForget, Option<World>, Instant)>,
+    pending_load: Option<()>,
+    pending_write: Option<()>,
+    load_blocked: bool,
+    backend_ready: bool,
+    pending_forget: Option<(MemoryForget, Option<World>)>,
     status: &'static str,
     committed_writes: u64,
     failed_writes: u64,
@@ -53,7 +48,7 @@ pub(super) struct LaneMemory {
 impl LaneMemory {
     pub(super) fn new(client: Option<MemoryClient>, required: bool) -> Self {
         let status = if client.is_some() {
-            "backend_ready_awaiting_character"
+            "backend_pending"
         } else {
             "backend_unavailable"
         };
@@ -77,7 +72,7 @@ impl LaneMemory {
         if self.pending_write.take().is_some() {
             self.failed_writes = self.failed_writes.saturating_add(1);
         }
-        self.retry_after = None;
+        self.load_blocked = false;
     }
     pub(super) fn reset_world(&mut self) {
         self.invalidate();
@@ -93,25 +88,36 @@ impl LaneMemory {
             }
             self.invalidate();
             self.world = world;
-            if self.client.is_some() {
+            if self.backend_ready {
                 self.status = "backend_ready_awaiting_character";
             }
         }
     }
-    fn degrade(&mut self, now: Instant, status: &'static str) {
+    fn degrade(&mut self, status: &'static str) {
         self.status = status;
         self.generation = None;
         self.pending_load = None;
-        self.retry_after = Some(now + LOAD_RETRY);
+        // An admitted request that failed explicitly cannot be replayed merely
+        // because a scheduler tick occurred. A new world or backend readiness
+        // transition may establish a different opportunity.
+        self.load_blocked = true;
+    }
+
+    pub(super) fn gameplay_ready(&self) -> bool {
+        !self.required
+            || self.client.as_ref().is_some_and(|client| {
+                matches!(client.backend_status(), MemoryBackendStatus::Ready) && !client.is_closed()
+            })
     }
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({"required":self.required,"status":if self.status.is_empty(){"unconfigured"}else{self.status},"scope":"configured_server_account_confirmed_character","committed_writes":self.committed_writes,"unconfirmed_writes":self.failed_writes,"loaded":self.generation.is_some()})
     }
-    pub(super) fn record(&mut self, records: Vec<DeathRiskRecord>, now: Instant) {
+    pub(super) fn record(&mut self, records: Vec<DeathRiskRecord>, _now: Instant) {
         if records.is_empty() || self.client.is_none() {
             return;
         }
         if let Some((binding, generation)) = self.binding().zip(self.generation)
+            && self.backend_ready
             && self.pending_forget.is_none()
             && self.pending_write.is_none()
             && self.client.as_ref().is_some_and(|client| {
@@ -122,7 +128,7 @@ impl LaneMemory {
                 })
             })
         {
-            self.pending_write = Some(now + LOAD_DEADLINE);
+            self.pending_write = Some(());
             return;
         }
         self.failed_writes = self.failed_writes.saturating_add(1);
@@ -135,7 +141,7 @@ impl LaneMemory {
             && self.pending_forget.is_none()
             && self.pending_write.is_none()
         {
-            self.degrade(now, "write_queue_unavailable");
+            self.degrade("write_queue_unavailable");
         }
     }
     pub(super) async fn finish(&mut self) {
@@ -178,7 +184,7 @@ impl LaneEngine {
                                     if expected.is_none() {
                                         *expected = Some(loaded.generation);
                                     }
-                                    self.durable_memory.degrade(now, "forget_unresolved");
+                                    self.durable_memory.degrade("forget_unresolved");
                                     continue;
                                 }
                                 self.durable_memory
@@ -191,7 +197,7 @@ impl LaneEngine {
                                 && character == binding.character
                             {
                                 if loaded.generation < generation {
-                                    self.durable_memory.degrade(now, "generation_rollback");
+                                    self.durable_memory.degrade("generation_rollback");
                                     continue;
                                 }
                                 if loaded.generation > generation {
@@ -202,13 +208,13 @@ impl LaneEngine {
                                 Some((binding.character, loaded.generation));
                             self.durable_memory.generation = Some(loaded.generation);
                             self.durable_memory.status = "loaded";
-                            self.durable_memory.retry_after = None;
+                            self.durable_memory.load_blocked = false;
                             self.safety
                                 .restore_death_risks(binding.character, loaded.records, now);
                         }
                         Err(reason) => {
                             tracing::warn!(%reason,"durable death-risk load not confirmed");
-                            self.durable_memory.degrade(now, "load_failed");
+                            self.durable_memory.degrade("load_failed");
                         }
                     }
                 }
@@ -230,26 +236,26 @@ impl LaneEngine {
                                 self.durable_memory.failed_writes.saturating_add(1);
                             self.safety.forget_death_risks();
                             self.durable_memory.invalidate();
-                            self.durable_memory.degrade(now, "generation_changed");
+                            self.durable_memory.degrade("generation_changed");
                         }
                         Err(reason) => {
                             tracing::warn!(%reason,"durable death-risk write not confirmed");
                             self.durable_memory.failed_writes =
                                 self.durable_memory.failed_writes.saturating_add(1);
                             self.durable_memory.invalidate();
-                            self.durable_memory.degrade(now, "write_failed");
+                            self.durable_memory.degrade("write_failed");
                         }
                     }
                 }
                 MemoryResult::Forgotten { request, result }
                     if self.durable_memory.pending_forget.as_ref().is_some_and(
-                        |(expected, _, _)| {
+                        |(expected, _)| {
                             expected.request == request.request
                                 && expected.character == request.character
                         },
                     ) =>
                 {
-                    let (_, expected_world, _) = self
+                    let (_, expected_world) = self
                         .durable_memory
                         .pending_forget
                         .take()
@@ -277,14 +283,14 @@ impl LaneEngine {
                                         Some((request.character, generation));
                                     self.durable_memory.status = "loaded";
                                 } else {
-                                    self.durable_memory.degrade(now, "generation_rollback");
+                                    self.durable_memory.degrade("generation_rollback");
                                 }
                             }
                             MemoryForgetOutcome::DurableCleared
                         }
                         Err(reason) => {
                             tracing::warn!(%reason,"durable memory clear not confirmed");
-                            self.durable_memory.degrade(now, "forget_failed");
+                            self.durable_memory.degrade("forget_failed");
                             MemoryForgetOutcome::LocalOnlyFailed
                         }
                     };
@@ -293,49 +299,62 @@ impl LaneEngine {
                 _ => {} // Other world/session/token results have no authority.
             }
         }
-        if self
-            .durable_memory
-            .pending_forget
-            .is_some_and(|(_, _, deadline)| now >= deadline)
-        {
-            let (request, _, _) = self
-                .durable_memory
-                .pending_forget
-                .take()
-                .expect("expired forget");
-            self.durable_memory.invalidate();
-            self.durable_memory.degrade(now, "forget_timeout");
-            self.publish_memory_forget(
-                RequestId(request.request),
-                MemoryForgetOutcome::LocalOnlyFailed,
-            );
-        }
-        if self
-            .durable_memory
-            .pending_load
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.durable_memory.invalidate();
-            self.durable_memory.degrade(now, "load_timeout");
-        }
-        if self
-            .durable_memory
-            .pending_write
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.durable_memory.invalidate();
-            self.durable_memory.degrade(now, "write_timeout");
-            tracing::warn!("durable death-risk write completion deadline exceeded");
+        let backend = self.durable_memory.client.as_ref().map(|client| {
+            if client.is_closed() {
+                MemoryBackendStatus::Unavailable("memory actor closed".into())
+            } else {
+                client.backend_status()
+            }
+        });
+        match backend {
+            Some(MemoryBackendStatus::Ready) => {
+                if !self.durable_memory.backend_ready {
+                    self.durable_memory.backend_ready = true;
+                    self.durable_memory.load_blocked = false;
+                    self.durable_memory.status = "backend_ready_awaiting_character";
+                }
+            }
+            Some(MemoryBackendStatus::Pending) => {
+                self.durable_memory.backend_ready = false;
+                self.durable_memory.status = "backend_pending";
+                return;
+            }
+            Some(MemoryBackendStatus::Unavailable(_)) => {
+                self.durable_memory.backend_ready = false;
+                if let Some((request, _)) = self.durable_memory.pending_forget.take() {
+                    self.publish_memory_forget(
+                        RequestId(request.request),
+                        MemoryForgetOutcome::LocalOnlyFailed,
+                    );
+                }
+                if self.durable_memory.pending_load.is_some()
+                    || self.durable_memory.pending_write.is_some()
+                    || self.durable_memory.generation.is_some()
+                {
+                    self.durable_memory.invalidate();
+                }
+                self.durable_memory.status = "backend_unavailable";
+                return;
+            }
+            None => return,
         }
         let memory = &mut self.durable_memory;
-        if memory.client.is_some()
-            && memory.pending_forget.is_none()
+        if memory.pending_forget.is_none()
             && memory.pending_load.is_none()
             && memory.generation.is_none()
-            && memory.retry_after.is_none_or(|deadline| now >= deadline)
+            && !memory.load_blocked
             && let Some(binding) = memory.binding()
         {
-            // Fence each attempt, including retries, against a late completion.
+            // No command was admitted if the queue is full. Its observable
+            // capacity, not elapsed time, determines when it may be submitted.
+            if memory
+                .client
+                .as_ref()
+                .is_none_or(|client| client.work_capacity() == 0)
+            {
+                memory.status = "load_queue_unavailable";
+                return;
+            }
             memory.token = memory.token.wrapping_add(1).max(1);
             let binding = MemoryBinding {
                 token: memory.token,
@@ -346,10 +365,10 @@ impl LaneEngine {
                 .as_ref()
                 .is_some_and(|client| client.try_work(MemoryWork::Load(binding)))
             {
-                memory.pending_load = Some(now + LOAD_DEADLINE);
+                memory.pending_load = Some(());
                 memory.status = "loading";
             } else {
-                memory.degrade(now, "load_queue_unavailable");
+                memory.status = "load_queue_unavailable";
             }
         }
     }
@@ -404,12 +423,16 @@ impl LaneEngine {
             request: request.get(),
             character: world.character,
         };
-        if self.durable_memory.pending_forget.is_none() && client.try_forget(forget) {
-            self.durable_memory.pending_forget =
-                Some((forget, Some(world), Instant::now() + FORGET_DEADLINE));
+        if self.durable_memory.pending_forget.is_none()
+            && matches!(client.backend_status(), MemoryBackendStatus::Ready)
+            && !client.is_closed()
+            && client.forget_capacity() > 0
+            && client.try_forget(forget)
+        {
+            self.durable_memory.pending_forget = Some((forget, Some(world)));
             self.durable_memory.status = "forget_pending";
         } else {
-            self.durable_memory.degrade(Instant::now(), "forget_failed");
+            self.durable_memory.degrade("forget_failed");
             self.publish_memory_forget(request, MemoryForgetOutcome::LocalOnlyFailed);
         }
     }
@@ -418,6 +441,7 @@ impl LaneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use wow_domain::{EntityId, Mission, MissionId, WorldPosition};
     use wow_infra::memory::durable::{LoadedDeathRisks, MemoryActorChannels, wall_time_ms};
     use wow_state::{
@@ -497,7 +521,7 @@ mod tests {
         engine.service_durable_memory();
     }
     #[test]
-    fn durable_memory_load_fences_character_world_and_retains_original_expiry() {
+    fn durable_memory_load_fences_character_world_and_retains_observed_risk() {
         let (mut engine, mut channels, _) = fixture();
         let original = start_load(&mut engine, &mut channels);
         let record = DeathRiskRecord::observed(
@@ -516,9 +540,9 @@ mod tests {
         assert_eq!(
             engine.safety.reconnect_death_risk_count(
                 &engine.state.authoritative,
-                Instant::now() + Duration::from_secs(2)
+                Instant::now() + Duration::from_secs(3600)
             ),
-            0
+            1
         );
         engine.state.authoritative.session.character_guid = Some(7);
         engine.state.authoritative.session.world_entry_revision = Some(StateRevision(2));
@@ -642,32 +666,30 @@ mod tests {
         ));
     }
     #[test]
-    fn durable_memory_load_timeout_and_queue_failure_are_bounded_and_explicit() {
+    fn durable_memory_silence_retains_admitted_load_and_queue_capacity_admits_new_scope() {
         let (mut engine, mut channels, _) = fixture();
         let binding = start_load(&mut engine, &mut channels);
-        engine.durable_memory.pending_load = Some(Instant::now());
-        engine.service_durable_memory();
-        assert_eq!(engine.durable_memory.status, "load_timeout");
-        channels
-            .result
-            .try_send(MemoryResult::Loaded {
-                binding,
-                result: Ok(LoadedDeathRisks {
-                    generation: 3,
-                    records: vec![],
-                }),
-            })
-            .unwrap();
-        engine.service_durable_memory();
-        assert!(engine.durable_memory.generation.is_none());
-        engine.durable_memory.retry_after = Some(Instant::now());
+        for _ in 0..10 {
+            engine.service_durable_memory();
+            assert!(channels.work.try_recv().is_err());
+            assert_eq!(engine.durable_memory.status, "loading");
+            assert!(engine.durable_memory.pending_load.is_some());
+        }
+        loaded(&mut engine, &mut channels, binding, vec![]);
+        assert_eq!(engine.durable_memory.generation, Some(3));
+        engine.state.authoritative.session.world_entry_revision = Some(StateRevision(2));
         let client = engine.durable_memory.client.as_ref().unwrap();
         for _ in 0..8 {
             assert!(client.try_work(MemoryWork::Load(binding)));
         }
         engine.service_durable_memory();
         assert_eq!(engine.durable_memory.status, "load_queue_unavailable");
-        assert!(engine.durable_memory.generation.is_none());
+        assert!(engine.durable_memory.pending_load.is_none());
+        for _ in 0..8 {
+            assert!(channels.work.try_recv().is_ok());
+        }
+        let new_binding = start_load(&mut engine, &mut channels);
+        assert_ne!(binding, new_binding);
     }
     #[test]
     fn durable_memory_reconnect_only_confirmed_generation_change_clears_old_risks() {
@@ -714,7 +736,7 @@ mod tests {
         assert_eq!(engine.durable_memory.status, "generation_rollback");
         assert_eq!(engine.durable_memory.previous_generation, Some((1, 3)));
         assert!(engine.durable_memory.generation.is_none());
-        engine.durable_memory.retry_after = Some(Instant::now());
+        engine.state.authoritative.session.world_entry_revision = Some(StateRevision(4));
         let third = start_load(&mut engine, &mut channels);
         channels
             .result
@@ -773,8 +795,8 @@ mod tests {
                 MemoryForgetOutcome::LocalOnlyFailed
             ))
         ));
-        engine.durable_memory.retry_after = Some(Instant::now());
-        for generation in [3, 4] {
+        for (entry, generation) in [(2, 3), (3, 4)] {
+            engine.state.authoritative.session.world_entry_revision = Some(StateRevision(entry));
             let retry = start_load(&mut engine, &mut channels);
             channels
                 .result
@@ -789,7 +811,6 @@ mod tests {
             engine.service_durable_memory();
             assert_eq!(engine.durable_memory.status, "forget_unresolved");
             assert_eq!(engine.durable_memory.forget_barriers[&1], Some(4));
-            engine.durable_memory.retry_after = Some(Instant::now());
         }
         assert_eq!(engine.durable_memory.status, "forget_unresolved");
         assert_eq!(

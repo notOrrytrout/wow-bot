@@ -112,13 +112,17 @@ mod tests {
             lane: LaneId(8),
             request: DebugGameplayRequest {
                 request_id: 24,
+                expires_unix_ms: 100,
                 expected_run_id: "test-run".into(),
                 expected_worker: WorkerGeneration(1),
-                expires_unix_ms: 100,
                 action: DebugGameplayAction::CastSelf { spell: 31 },
             },
         });
         let wire = serde_json::to_vec(&message).unwrap();
+        let legacy = String::from_utf8(wire.clone())
+            .unwrap()
+            .replace("\"expires_unix_ms\":100,", "");
+        assert!(serde_json::from_str::<crate::SupervisorWire>(&legacy).is_err());
         assert!(matches!(
             serde_json::from_slice(&wire),
             Ok(crate::SupervisorWire::Command(
@@ -126,9 +130,9 @@ mod tests {
                     lane: LaneId(8),
                     request: DebugGameplayRequest {
                         request_id: 24,
+                        expires_unix_ms: 100,
                         expected_run_id,
                         expected_worker: WorkerGeneration(1),
-                        expires_unix_ms: 100,
                         action: DebugGameplayAction::CastSelf { spell: 31 },
                     },
                 }

@@ -2,7 +2,6 @@ use super::*;
 
 const ESCORT_GAP: f32 = 10.;
 const CARRIER_MOVEMENT_TO_REPLAN: f32 = 6.;
-const ESCORT_MOVEMENT_BUDGET: Duration = Duration::from_secs(8);
 
 impl LaneEngine {
     fn grounded_escort_target(&self, snapshot: &Snapshot) -> Option<(EntityId, WorldPosition)> {
@@ -31,6 +30,41 @@ impl LaneEngine {
         wow_policy::battleground::objectives::warsong_flag_escort(snapshot)
     }
 
+    pub(super) fn select_battleground_combat_target(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Option<EntityId> {
+        let protecting_escort = self.escorting_battleground_carrier()
+            || self.grounded_escort_target(snapshot).is_some();
+        wow_policy::battleground::combat::select_hostile_player_target_matching(
+            snapshot,
+            |target| {
+                if !wow_policy::combat::survival::battleground_target_survivable(snapshot, target) {
+                    return false;
+                }
+                if !protecting_escort {
+                    return true;
+                }
+                let Ok(action) = wow_policy::combat::selector::select_action_with_next_swing_guard(
+                    snapshot,
+                    target,
+                    self.warrior_next_swing.blocks_another_queue(),
+                ) else {
+                    return false;
+                };
+                crate::action::spatial::is_in_range(snapshot, &action.command) == Some(true)
+                    && crate::action::spatial::line_of_sight_requirement(&action.command, |id| {
+                        if self.los_blocked.contains(&id) {
+                            crate::action::spatial::LineOfSightStatus::Blocked
+                        } else {
+                            crate::action::spatial::LineOfSightStatus::Unknown
+                        }
+                    })
+                    .is_none()
+            },
+        )
+    }
+
     pub(super) fn escorting_battleground_carrier(&self) -> bool {
         self.pending_movement
             .as_ref()
@@ -45,9 +79,8 @@ impl LaneEngine {
             return false;
         };
         let snapshot = Snapshot::from_state(&self.state.authoritative);
-        movement.retry.started_at.elapsed() < ESCORT_MOVEMENT_BUDGET
-            && attempted == carrier
-            && wow_policy::battleground::combat::select_hostile_player_target(&snapshot).is_none()
+        attempted == carrier
+            && self.select_battleground_combat_target(&snapshot).is_none()
             && self
                 .grounded_escort_target(&snapshot)
                 .is_some_and(|(current, position)| {

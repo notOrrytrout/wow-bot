@@ -7,26 +7,39 @@ struct MenuRequest {
     work: QuestWorkId,
     goal: WorldPosition,
     generation: u64,
-    deadline: Instant,
 }
 #[derive(Clone, Copy)]
 struct Activation {
     landing: WorldPosition,
     reply_generation: u64,
     flight_generation: u64,
-    deadline: Instant,
-    landing_deadline: Instant,
-    state_revision: StateRevision,
+    origin: WorldPosition,
+    interrupted_by_world_change: bool,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct TaxiSkip {
+    work: QuestWorkId,
+    goal: WorldPosition,
+    player: WorldPosition,
+    menu_generation: u64,
+    money: u64,
 }
 #[derive(Default)]
 pub(super) struct TaxiTravel {
     menu: Option<MenuRequest>,
     activation: Option<Activation>,
-    skipped: Option<(QuestWorkId, WorldPosition, Instant)>,
+    skipped: Option<TaxiSkip>,
 }
 impl TaxiTravel {
     pub(super) fn holds_activation(&self) -> bool {
         self.activation.is_some()
+    }
+    pub(super) fn note_world_change(&mut self) {
+        self.menu = None;
+        self.skipped = None;
+        if let Some(active) = self.activation.as_mut() {
+            active.interrupted_by_world_change = true;
+        }
     }
 }
 impl LaneEngine {
@@ -55,23 +68,27 @@ impl LaneEngine {
                 });
             let activation_not_started = !taxi.blocks_commands()
                 && taxi.flight_generation == active.flight_generation
-                && ((taxi.reply_generation > active.reply_generation
-                    && taxi.last_reply == Some(false))
-                    || (taxi.reply_generation == active.reply_generation
-                        && state.revision > active.state_revision
-                        && Instant::now() >= active.deadline));
-            if grounded && (landed_at_destination || activation_not_started) {
+                && taxi.reply_generation > active.reply_generation
+                && taxi.last_reply == Some(false);
+            let grounded_after_interruption = !taxi.blocks_commands()
+                && state.position.provenance == wow_state::position::MovementProvenance::Server
+                && state.position.player.is_some()
+                && (active.interrupted_by_world_change
+                    || (completed
+                        && state.position.player.is_some_and(|position| {
+                            position.map != active.origin.map
+                                || position.point != active.origin.point
+                        })));
+            if grounded
+                && (landed_at_destination || activation_not_started || grounded_after_interruption)
+            {
                 self.taxi_travel.activation = None;
             } else {
                 self.pending_movement = None;
                 self.cancel_route_job();
-                let now = Instant::now();
-                let timed_out = (!taxi.in_flight
-                    && now >= active.deadline
-                    && taxi.flight_generation == active.flight_generation)
-                    || (completed && now >= active.deadline)
-                    || (now >= active.landing_deadline);
-                self.waiting(if timed_out {"taxi confirmation unavailable; manual control is available, bot stays stopped until grounded landing evidence arrives".into()}else{"taxi transit awaiting authoritative landing".into()});
+                // Until explicit rejection or grounded flight completion,
+                // an unresolved activation can still own physical movement.
+                self.waiting("taxi activation or transit awaiting authoritative rejection or grounded completion".into());
                 return true;
             }
         }
@@ -98,7 +115,6 @@ impl LaneEngine {
         {
             return false;
         }
-        let now = Instant::now();
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         if !self.optional_service_safe(&snapshot) || self.repair_funds_need_protection(&snapshot) {
             return false;
@@ -109,11 +125,17 @@ impl LaneEngine {
         if goal.map != pos.map || pos.point.distance(goal.point) < 600.0 {
             return false;
         }
-        if self
-            .taxi_travel
-            .skipped
-            .is_some_and(|(old, target, until)| old == work && target == goal && now < until)
-        {
+        let skip = TaxiSkip {
+            work,
+            goal,
+            player: WorldPosition {
+                orientation: 0.,
+                ..pos
+            },
+            menu_generation: snapshot.state.taxi.menu_generation,
+            money: snapshot.state.inventory.money,
+        };
+        if self.taxi_travel.skipped == Some(skip) {
             return false;
         }
         if let Some(request) = self.taxi_travel.menu.take()
@@ -122,7 +144,7 @@ impl LaneEngine {
             && wow_policy::taxi::can_prepare(&snapshot, request.flightmaster)
         {
             if snapshot.state.taxi.menu_generation > request.generation {
-                self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
+                self.taxi_travel.skipped = Some(skip);
                 if let Some((source, destination)) =
                     wow_policy::taxi::select_direct(&snapshot, request.flightmaster, goal)
                     && let Some(landing) =
@@ -144,20 +166,17 @@ impl LaneEngine {
                             landing,
                             reply_generation: snapshot.state.taxi.reply_generation,
                             flight_generation: snapshot.state.taxi.flight_generation,
-                            deadline: now + Duration::from_secs(5),
-                            landing_deadline: now + Duration::from_secs(600),
-                            state_revision: snapshot.revision,
+                            origin: pos,
+                            interrupted_by_world_change: false,
                         });
                         return true;
                     }
                 }
                 return false;
             }
-            if now < request.deadline {
-                self.taxi_travel.menu = Some(request);
-                return true;
-            }
-            self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
+            // Optional menu query has no movement ownership. Keep the
+            // correlation, avoid duplicate requests, and let ground work run.
+            self.taxi_travel.menu = Some(request);
             return false;
         }
         let Some(flightmaster) = snapshot
@@ -179,11 +198,10 @@ impl LaneEngine {
                 work,
                 goal,
                 generation: snapshot.state.taxi.menu_generation,
-                deadline: now + Duration::from_secs(3),
             });
-            return true;
+            return false;
         }
-        self.taxi_travel.skipped = Some((work, goal, now + Duration::from_secs(60)));
+        self.taxi_travel.skipped = Some(skip);
         false
     }
 }
@@ -251,9 +269,17 @@ mod tests {
             assert!(!engine.maybe_prepare_taxi(goal, work).await);
             assert!(rx.try_recv().is_err());
             engine.runtime_tuning.maintenance.auto_taxi_enabled = true;
-            assert!(engine.maybe_prepare_taxi(goal, work).await);
+            assert!(
+                !engine.maybe_prepare_taxi(goal, work).await,
+                "optional menu yields to movement"
+            );
             assert!(
                 matches!(rx.try_recv().unwrap(),WorkerToProxy::Action(action) if matches!(action.command(),GameplayCommand::TaxiMenu {flightmaster:id} if *id==flightmaster))
+            );
+            assert!(!engine.maybe_prepare_taxi(goal, work).await);
+            assert!(
+                rx.try_recv().is_err(),
+                "unchanged menu request is not duplicated"
             );
             engine.state.authoritative.taxi.menu = Some(TaxiMenu {
                 flightmaster,
@@ -282,5 +308,35 @@ mod tests {
             engine.state.authoritative.position.player = Some(goal);
             assert!(!engine.hold_taxi_travel());
         }
+    }
+    #[tokio::test]
+    async fn taxi_activation_requires_explicit_world_interruption_or_rejection() {
+        let (mut engine, mut rx, goal, flightmaster) = fixture();
+        engine.runtime_tuning.maintenance.auto_taxi_enabled = true;
+        let work = QuestWorkId(1);
+        assert!(!engine.maybe_prepare_taxi(goal, work).await);
+        let _ = rx.try_recv().unwrap();
+        engine.state.authoritative.taxi.menu = Some(TaxiMenu {
+            flightmaster,
+            source: 2,
+            known_nodes: vec![2, 4],
+        });
+        engine.state.authoritative.taxi.menu_generation = 1;
+        assert!(engine.maybe_prepare_taxi(goal, work).await);
+        let _ = rx.try_recv().unwrap();
+        engine.state.authoritative.revision = engine.state.authoritative.revision.next();
+        assert!(
+            engine.hold_taxi_travel(),
+            "unrelated revision is not flight rejection"
+        );
+        engine.taxi_travel.note_world_change();
+        assert!(
+            engine.hold_taxi_travel(),
+            "world change still needs accepted grounded evidence"
+        );
+        engine.state.authoritative.position.provenance =
+            wow_state::position::MovementProvenance::Server;
+        assert!(!engine.hold_taxi_travel());
+        assert!(!engine.taxi_travel.holds_activation());
     }
 }

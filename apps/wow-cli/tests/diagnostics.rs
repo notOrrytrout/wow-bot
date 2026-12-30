@@ -75,7 +75,7 @@ fn terminal_rejection_reaches_cli_without_another_record_or_shutdown() {
             "--type",
             "movement.step_rejected",
             "--timeout",
-            "3s",
+            "3",
             "--since",
             "10s",
             "--json",
@@ -96,6 +96,42 @@ fn terminal_rejection_reaches_cli_without_another_record_or_shutdown() {
     assert_eq!(event["reason"], "NoRoute");
     assert_eq!(file_count(&log), 3);
     drop(logger);
+}
+
+#[test]
+fn bounded_operator_wait_and_tail_end_without_gameplay() {
+    let fixture = Fixture::new();
+    let lane = LaneId(7);
+    let stream = DiagnosticStream::Navigation;
+    let log = diagnostic_path(&fixture.0.join("logs"), stream, lane);
+    let logger = DiagnosticLogger::new("synthetic-run", [(stream, lane, log)]);
+    logger.record(stream, lane, "run_started", json!({}));
+    logger.flush();
+    for (op, code) in [("wait", 5), ("tail", 0)] {
+        let output = fixture
+            .cli()
+            .args([
+                "events",
+                op,
+                "7",
+                "--offline",
+                "--run",
+                "synthetic-run",
+                "--type",
+                "movement_step_rejected",
+                "--timeout",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{op}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -770,6 +806,12 @@ fn semantic_positionals_are_not_lane_selectors() {
 }
 
 #[cfg(unix)]
+#[test]
+fn operator_wait_expiry_reports_unknown_without_replaying_action() {
+    mock_live_debug_send_mode(json!({"type":"fish"}), "pending", true);
+}
+
+#[cfg(unix)]
 fn mock_live_debug_send_args(
     expected: Value,
     terminal_status: &'static str,
@@ -823,10 +865,8 @@ fn mock_live_debug_send_args(
         let call = serde_json::from_str::<Value>(&input).unwrap();
         assert_eq!(call["operation"], "status");
         assert_eq!(call["selector"], selector);
-        sock.write_all(
-            br#"{"version":1,"lane":1,"run_id":"synthetic","debug_actions_enabled":true}"#,
-        )
-        .unwrap();
+        let status = json!({"version":1,"lane":1,"run_id":"synthetic","debug_actions_enabled":true,"debug_receipts":terminal_status == "pending"});
+        sock.write_all(status.to_string().as_bytes()).unwrap();
         drop(sock);
         let (mut sock, _) = listener.accept().unwrap();
         input.clear();
@@ -838,9 +878,23 @@ fn mock_live_debug_send_args(
         assert_eq!(action["expected_run_id"], "synthetic");
         assert_eq!(action["expected_worker"], 3);
         let id = action["request_id"].as_u64().unwrap();
-        let reply = json!({"version":1,"queued":true,"applied":false,"lane":1,"request_id":id,"run_id":"synthetic"});
-        sock.write_all(reply.to_string().as_bytes()).unwrap();
-        drop(sock);
+        assert_eq!(
+            action["expires_unix_ms"].as_u64(),
+            Some((id >> 22) + wow_domain::DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS)
+        );
+        if terminal_status == "pending" {
+            let reply = json!({"version":1,"queued":true,"applied":null,"lane":1,"request_id":id,"run_id":"synthetic"});
+            sock.write_all(reply.to_string().as_bytes()).unwrap();
+            drop(sock);
+            let (mut sock, _) = listener.accept().unwrap();
+            input.clear();
+            sock.read_to_string(&mut input).unwrap();
+            let call: Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(call["operation"]["action_status"]["request_id"], id);
+            let reply = json!({"version":1,"receipt":{"run_id":"synthetic","request_id":id,"terminal":false,"phase":"dispatched"}});
+            sock.write_all(reply.to_string().as_bytes()).unwrap();
+            return;
+        }
         let logger = DiagnosticLogger::new(
             "synthetic",
             [(DiagnosticStream::Transition, LaneId(1), log)],
@@ -858,9 +912,11 @@ fn mock_live_debug_send_args(
             json!({"request_id":id,"status":terminal_status,"terminal":true}),
         );
         logger.flush();
+        let reply = json!({"version":1,"queued":true,"applied":false,"lane":1,"request_id":id,"run_id":"synthetic"});
+        sock.write_all(reply.to_string().as_bytes()).unwrap();
+        drop(sock);
     });
     let mut cli = home.cli();
-    cli.args(["--timeout", "3"]);
     if let Some(argv) = argv {
         cli.args(argv);
     } else {
@@ -871,10 +927,17 @@ fn mock_live_debug_send_args(
             cli.arg("--input").arg(&path);
         }
     }
+    cli.args(["--timeout", "1"]);
     let actual = success(cli.output().unwrap());
     controller.join().unwrap();
-    assert_eq!(actual["outcome"], "worker_reported");
-    assert_eq!(actual["result"]["status"], terminal_status);
+    if terminal_status == "pending" {
+        assert_eq!(actual["outcome"], "unknown");
+        assert_eq!(actual["reason"], "result_timeout");
+        assert!(actual["request_id"].is_u64());
+    } else {
+        assert_eq!(actual["outcome"], "worker_reported");
+        assert_eq!(actual["result"]["status"], terminal_status);
+    }
 }
 
 #[test]
@@ -1247,7 +1310,7 @@ fn navigation_export_does_not_draw_rejected_steps_or_join_movement_ids() {
 }
 
 #[test]
-fn capture_deadline_reads_final_records_and_preserves_bundle_projection() {
+fn capture_duration_reads_final_records_and_preserves_bundle_projection() {
     use std::io::Write;
     let fixture = Fixture::new();
     let log = diagnostic_path(
@@ -1286,7 +1349,7 @@ fn capture_deadline_reads_final_records_and_preserves_bundle_projection() {
             "7",
             "--run",
             "capture-fixture",
-            "--timeout",
+            "--duration",
             "1",
             "--poll-ms",
             "500",

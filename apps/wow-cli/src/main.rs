@@ -352,7 +352,11 @@ fn cli() -> Command {
         ("include", "Comma-separated snapshot sections"),
         ("since", "History window in seconds"),
         ("limit", "Maximum rows (1..10000)"),
-        ("timeout", "Wait limit in seconds"),
+        ("timeout", "Operator wait limit in seconds"),
+        (
+            "duration",
+            "Explicit diagnostic capture duration in seconds",
+        ),
         ("output", "New output file or bundle directory"),
         ("profile", "Capture polling or synthetic benchmark preset"),
         ("poll-ms", "Capture polling override (100–500 milliseconds)"),
@@ -432,7 +436,8 @@ fn request(root: &Path, operation: Op, selector: Option<&str>) -> Result<Value> 
         selector: selector.map(str::to_owned),
     })?)?;
     conn.shutdown(std::net::Shutdown::Write)?;
-    let reply: Value = serde_json::from_reader(conn.take(1024 * 1024))?;
+    let reply: Value = serde_json::from_reader(conn.take(1024 * 1024))
+        .context("operator response not confirmed; request outcome unknown")?;
     if let Some(e) = reply.get("error") {
         let code = e.as_str().unwrap_or("invalid_operator_reply");
         if code == "local_command_failed"
@@ -1439,11 +1444,19 @@ fn execute(m: &ArgMatches) -> Result<()> {
     let limit = val(m, "limit").unwrap_or("200").parse::<usize>()?;
     anyhow::ensure!((1..=10000).contains(&limit), "invalid limit");
     let timeout = seconds(m, "timeout", if op == "wait" { 30 } else { 0 })?;
-    let timeout = if op == "capture" && timeout == 0 {
-        30
-    } else {
-        timeout
-    };
+    anyhow::ensure!(
+        !(capture && val(m, "timeout").is_some() && val(m, "duration").is_some()),
+        "invalid_arguments"
+    );
+    let duration = seconds(
+        m,
+        "duration",
+        if capture && timeout == 0 { 30 } else { timeout },
+    )?;
+    anyhow::ensure!(
+        (capture && duration > 0) || (!capture && val(m, "duration").is_none()),
+        "invalid_arguments"
+    );
     let start = Instant::now();
     let since = if val(m, "since").is_some() {
         now().saturating_sub(seconds(m, "since", 0)? * 1000)
@@ -1495,7 +1508,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
     let mut polls = 0u64;
     let mut previous_quality = history.quality();
     loop {
-        let deadline_read = capture && start.elapsed() >= Duration::from_secs(timeout);
+        let capture_complete = capture && start.elapsed() >= Duration::from_secs(duration);
         polls += 1;
         let mut batch = if matches!(
             (group, op),
@@ -1584,10 +1597,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
                     _ => true,
                 }
         });
-        // Use one deadline decision per iteration: a capture must never fall
-        // through to the generic timeout exit before writing the output bundle.
-        let expired = if capture {
-            deadline_read
+        // Finish a capture only after its final scan. An operator's observation
+        // deadline bounds this CLI invocation, not any worker action.
+        let complete = if capture {
+            capture_complete
         } else {
             timeout > 0 && start.elapsed() >= Duration::from_secs(timeout)
         };
@@ -1617,7 +1630,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
             if !batch.is_empty() {
                 history.truncated |= retained.merge(batch, limit, HISTORY_OUTPUT_BUDGET)?;
             }
-            if !capture || expired {
+            if !capture || complete {
                 let rows: Vec<_> = if matches!((group, op), ("debug", "bundle" | "capture")) {
                     retained
                         .entries
@@ -1635,7 +1648,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                 let active_movement = snap["navigation"]["movement"]["id"].as_u64();
                 let quality = history.quality();
                 match (group, op) {
-                    ("debug", "bundle" | "capture") if op == "bundle" || expired => {
+                    ("debug", "bundle" | "capture") if op == "bundle" || complete => {
                         let path = Path::new(need(m, "output")?);
                         create_bundle_dir(path)?;
                         for (file, data) in [
@@ -1663,7 +1676,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
                                 "files_opened":history.files_opened,"record_bytes_parsed":history.record_bytes_parsed,
                                 "event_size_measurements":retained.measured,"retained_bytes":retained.bytes,
                                 "elapsed_ms":start.elapsed().as_millis(),
-                                "completion_delay_ms":start.elapsed().saturating_sub(Duration::from_secs(timeout)).as_millis(),
+                                "completion_delay_ms":start.elapsed().saturating_sub(Duration::from_secs(duration)).as_millis(),
                             });
                             save(
                                 &path.join("performance.json"),
@@ -1793,9 +1806,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
         if !follow {
             return Ok(());
         }
-        if expired {
+        if complete {
             if op == "wait" {
-                bail!("timeout")
+                bail!("timeout");
             }
             return Ok(());
         }
@@ -1808,9 +1821,14 @@ fn execute(m: &ArgMatches) -> Result<()> {
             };
             poll_ms = capture_poll(poll_ms, empty_polls, fixed_poll);
             Duration::from_millis(poll_ms)
-                .min(Duration::from_secs(timeout).saturating_sub(start.elapsed()))
+                .min(Duration::from_secs(duration).saturating_sub(start.elapsed()))
         } else {
             Duration::from_millis(if op == "watch" { 1000 } else { 100 })
+        };
+        let sleep = if !capture && timeout > 0 {
+            sleep.min(Duration::from_secs(timeout).saturating_sub(start.elapsed()))
+        } else {
+            sleep
         };
         std::thread::sleep(sleep);
     }

@@ -45,8 +45,6 @@ pub struct Config {
 pub struct Reconnect {
     pub max_invalid_proof_retries: u32,
     pub max_already_online_retries: u32,
-    pub db_busy_delay_secs: u64,
-    pub initialization_timeout_secs: u64,
 }
 
 impl Default for Reconnect {
@@ -54,8 +52,6 @@ impl Default for Reconnect {
         Self {
             max_invalid_proof_retries: 3,
             max_already_online_retries: 3,
-            db_busy_delay_secs: 60,
-            initialization_timeout_secs: 30,
         }
     }
 }
@@ -69,10 +65,9 @@ impl Reconnect {
 
     pub(super) fn policy(&self) -> crate::client::ReconnectPolicy {
         crate::client::ReconnectPolicy {
-            initialization_timeout: Some(std::time::Duration::from_secs(
-                self.initialization_timeout_secs,
-            )),
-            ..Default::default()
+            max_consecutive_failures: self
+                .max_invalid_proof_retries
+                .max(self.max_already_online_retries),
         }
     }
 }
@@ -84,15 +79,9 @@ mod tests {
     fn old_and_partial_reconnect_configs_use_defaults() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.reconnect.max_invalid_proof_retries, 3);
-        let cfg: Config = toml::from_str(
-            "[reconnect]\nmax_invalid_proof_retries = 0\ninitialization_timeout_secs = 50",
-        )
-        .unwrap();
+        let cfg: Config = toml::from_str("[reconnect]\nmax_invalid_proof_retries = 0").unwrap();
         assert_eq!(cfg.reconnect.max_invalid_proof_retries, 0);
         assert_eq!(cfg.reconnect.max_already_online_retries, 3);
-        assert_eq!(
-            cfg.reconnect.policy().initialization_timeout,
-            Some(std::time::Duration::from_secs(50))
-        );
+        assert_eq!(cfg.reconnect.policy().max_consecutive_failures, 3);
     }
 }

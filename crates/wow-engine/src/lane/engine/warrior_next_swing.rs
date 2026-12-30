@@ -4,9 +4,7 @@ use std::time::Instant;
 use wow_domain::{ActionId, EntityId, time::Millis};
 use wow_state::ProtocolObservation;
 
-use super::combat_evidence::{
-    FailureTarget, ObservedCast, matching_cast_observation, within_cast_evidence_window,
-};
+use super::combat_evidence::{FailureTarget, ObservedCast, matching_cast_observation};
 
 #[derive(Default)]
 pub(super) struct WarriorNextSwing {
@@ -19,7 +17,6 @@ struct PendingSwing {
     caster: EntityId,
     spell: u32,
     requested_target: EntityId,
-    queued_at: Instant,
     queued_unix_ms: u64,
     proxy_accepted: bool,
     saw_combat: bool,
@@ -46,14 +43,13 @@ impl WarriorNextSwing {
         spell: u32,
         target: EntityId,
         in_combat: bool,
-        now: Instant,
+        _now: Instant,
     ) {
         self.pending = Some(PendingSwing {
             action,
             caster,
             spell,
             requested_target: target,
-            queued_at: now,
             queued_unix_ms: Millis::wall_clock_now().0,
             proxy_accepted: false,
             saw_combat: in_combat,
@@ -64,7 +60,7 @@ impl WarriorNextSwing {
         self.pending.is_some()
     }
 
-    pub(super) fn observe(&mut self, observation: &ProtocolObservation, now: Instant) {
+    pub(super) fn observe(&mut self, observation: &ProtocolObservation, _now: Instant) {
         if matches!(
             observation,
             ProtocolObservation::EnteredWorld { .. }
@@ -93,11 +89,8 @@ impl WarriorNextSwing {
             }
             return;
         }
-        // Silence is not proof of a free queue. Stop attributing late
-        // unkeyed cast events but leave ordinary attacks and spells usable.
-        if !within_cast_evidence_window(swing.queued_at, now) {
-            return;
-        }
+        // Silence never releases the queue. The only outstanding swing in
+        // this world scope remains eligible for its matching cast evidence.
         match matching_cast_observation(
             observation,
             Some(swing.caster),
@@ -118,14 +111,12 @@ impl WarriorNextSwing {
         }
     }
 
-    pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool, now: Instant) {
+    pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool, _now: Instant) {
         let Some(swing) = self.pending.as_mut().filter(|swing| swing.action == action) else {
             return;
         };
         if accepted {
-            if within_cast_evidence_window(swing.queued_at, now) {
-                swing.proxy_accepted = true;
-            }
+            swing.proxy_accepted = true;
         } else {
             // Transport rejection has the exact action ID and certifies
             // the proxy did not dispatch the request; it is not a swing.
@@ -142,14 +133,12 @@ impl WarriorNextSwing {
         }
     }
 
-    pub(super) fn report(&self, now: Instant) -> Option<Value> {
+    pub(super) fn report(&self, _now: Instant) -> Option<Value> {
         if self.pending.is_none() && self.last_result.is_none() {
             return None;
         }
         let pending = self.pending.as_ref().map(|swing| {
-            let status = if !within_cast_evidence_window(swing.queued_at, now) {
-                "confirmation_not_observed"
-            } else if swing.proxy_accepted {
+            let status = if swing.proxy_accepted {
                 "proxy_accepted_awaiting_swing"
             } else {
                 "queued_to_proxy"
@@ -220,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn next_swing_silence_does_not_retry_or_claim_a_late_unkeyed_result() {
+    fn next_swing_silence_does_not_retry_and_matching_evidence_does_not_expire() {
         let now = Instant::now();
         let mut tracker = start(now, false);
         let late = now + Duration::from_secs(16);
@@ -232,11 +221,14 @@ mod tests {
             },
         };
         tracker.observe(&update(Some(0)), late);
-        tracker.observe(&cast(PLAYER, STRIKE), late);
+        tracker.observe(&cast(TARGET, STRIKE), late);
         assert!(tracker.blocks_another_queue());
         let report = tracker.report(late).unwrap();
-        assert_eq!(report["pending"]["status"], "confirmation_not_observed");
+        assert_eq!(report["pending"]["status"], "queued_to_proxy");
         assert!(report["last_result"].is_null());
+        tracker.observe(&cast(PLAYER, STRIKE), late);
+        assert!(!tracker.blocks_another_queue());
+        let mut tracker = start(now, false);
 
         tracker.observe(&update(Some(0x0008_0000)), late);
         tracker.observe(&update(None), late);

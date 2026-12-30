@@ -68,6 +68,8 @@ impl ActionValidator {
             action,
             materials,
             LocalDebugAuthority::None,
+            None,
+            false,
         )
     }
 
@@ -78,7 +80,15 @@ impl ActionValidator {
         context: ValidationContext,
         action: ProposedAction,
     ) -> ValidationOutcome {
-        Self::validate_inner(snapshot, context, action, None, LocalDebugAuthority::Vendor)
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            None,
+            LocalDebugAuthority::Vendor,
+            None,
+            false,
+        )
     }
 
     /// One typed, one-shot local debug stationary control. Operator origin by itself is
@@ -94,6 +104,54 @@ impl ActionValidator {
             action,
             None,
             LocalDebugAuthority::StationaryControl,
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn validate_bank_reagent(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+        recipe: u32,
+    ) -> ValidationOutcome {
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            None,
+            LocalDebugAuthority::None,
+            Some(recipe),
+            false,
+        )
+    }
+
+    pub(crate) fn validate_auction(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+        fees: &wow_infra::config::runtime_data::AuctionFeeTerms,
+        reserve: u64,
+    ) -> ValidationOutcome {
+        let allowed = match &action.command {
+            GameplayCommand::AuctionInspect(work) | GameplayCommand::AuctionListSurplus(work) => {
+                action.origin == PlanOrigin::SystemPolicy
+                    && !context.bank_keep_item_ids.contains(&work.item)
+                    && wow_policy::economy::auction::surplus_candidates(snapshot, fees, reserve)
+                        .is_some_and(|candidates| candidates.contains(work))
+                    && (!matches!(action.command, GameplayCommand::AuctionListSurplus(_))
+                        || wow_policy::economy::auction::listing_profitable(snapshot, work))
+            }
+            _ => false,
+        };
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            None,
+            LocalDebugAuthority::None,
+            None,
+            allowed,
         )
     }
 
@@ -103,7 +161,43 @@ impl ActionValidator {
         action: ProposedAction,
         materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
         debug_authority: LocalDebugAuthority,
+        bank_recipe: Option<u32>,
+        auction_permit: bool,
     ) -> ValidationOutcome {
+        if let GameplayCommand::BankWithdraw {
+            banker,
+            item,
+            item_guid,
+            bank_slot,
+        } = action.command
+            && (action.origin != PlanOrigin::SystemPolicy
+                || !bank_recipe.is_some_and(|recipe| {
+                    wow_policy::economy::bank::reagent_withdrawals(snapshot, recipe, banker)
+                        .iter()
+                        .any(|entry| {
+                            entry.item == item
+                                && entry.guid == item_guid
+                                && entry.bank_slot == bank_slot
+                        })
+                }))
+        {
+            return reject(
+                "unsafe_bank_withdrawal",
+                "verified current recipe, banker and exact owned reagent stack are required",
+                true,
+            );
+        }
+        if matches!(
+            action.command,
+            GameplayCommand::AuctionInspect(_) | GameplayCommand::AuctionListSurplus(_)
+        ) && !auction_permit
+        {
+            return reject(
+                "auction_not_authorized",
+                "verified current surplus, realm fees, and auction policy required",
+                false,
+            );
+        }
         let current = context.current;
         if snapshot.revision != current.state || action.stamp.state != current.state {
             return reject("stale_state", "state revision changed", true);
@@ -562,7 +656,10 @@ fn validate_battleground_command(
         GameplayCommand::BattlegroundPort {
             battleground_type_id,
             enter: true,
-        } => !current_type(Status::WaitJoin, *battleground_type_id),
+        } => !queues.values().any(|queue| {
+            queue.battleground_type_id == Some(*battleground_type_id)
+                && queue.invitation_is_live(wow_domain::time::Millis::wall_clock_now().0)
+        }),
         GameplayCommand::BattlegroundPort {
             battleground_type_id,
             enter: false,
@@ -1513,26 +1610,10 @@ fn validate_economy_command_for_selection(
                         || metadata.allowable_class == u32::MAX
                         || metadata.allowable_class & (1 << (4 - 1)) != 0)
             });
-            let recovery_supply = metadata.is_some_and(|metadata| {
-                snapshot
-                    .state
-                    .capabilities
-                    .class_id
-                    .zip(
-                        snapshot
-                            .state
-                            .session
-                            .character_guid
-                            .map(EntityId)
-                            .and_then(|player| snapshot.state.entities.0.get(&player))
-                            .and_then(|player| player.level),
-                    )
-                    .is_some_and(|(class, level)| {
-                        wow_policy::maintenance::recovery_supply_item_is_eligible(
-                            metadata, class, level,
-                        )
-                    })
-            });
+            let recovery_supply = snapshot.state.inventory.money_authoritative
+                && metadata.is_some_and(|metadata| {
+                    wow_policy::maintenance::recovery_supply_item_is_eligible(snapshot, metadata)
+                });
             let ranged_ammo =
                 wow_policy::maintenance::ranged_ammo_item_is_compatible(snapshot, *item);
             let vendor_gear = snapshot
@@ -2054,12 +2135,16 @@ fn required_permission(command: &GameplayCommand) -> PermissionSet {
         GameplayCommand::TradeRespond { .. }
         | GameplayCommand::TradeAccept { .. }
         | GameplayCommand::AuctionBuy { .. }
+        | GameplayCommand::AuctionInspect(_)
+        | GameplayCommand::AuctionListSurplus(_)
         | GameplayCommand::MailTake { .. } => {
             PermissionSet::ECONOMY | PermissionSet::ASSET_TRANSFER
         }
         GameplayCommand::MailboxList { .. } => PermissionSet::ECONOMY,
         GameplayCommand::BankActivate { .. } => PermissionSet::MAINTENANCE,
-        GameplayCommand::BankDeposit { .. } => PermissionSet::MAINTENANCE,
+        GameplayCommand::BankDeposit { .. } | GameplayCommand::BankWithdraw { .. } => {
+            PermissionSet::MAINTENANCE
+        }
         GameplayCommand::BattlegroundJoinRandom
         | GameplayCommand::BattlegroundStatus
         | GameplayCommand::BattlegroundPort { .. }
@@ -2128,12 +2213,15 @@ pub(crate) fn debug_local_character_is_safe(snapshot: &Snapshot, require_station
             .is_some_and(|flags| surface_safety(Some(flags), None) != SurfaceSafety::Unsafe)
         && !state.active_casts.contains_key(&character)
         && wow_policy::combat::engagement::attackers(snapshot).is_empty()
-        && wow_policy::risk::ground_effects::observed_hostile_ground_effects_from_state(
-            state,
-            Millis::wall_clock_now().0,
-        )
-        .position_risk(position)
-            != wow_policy::risk::ground_effects::GroundEffectRisk::Intersects
+        && {
+            use wow_policy::risk::ground_effects::{
+                GroundEffectRisk, observed_hostile_ground_effects_from_state,
+            };
+            let effects =
+                observed_hostile_ground_effects_from_state(state, Millis::wall_clock_now().0);
+            effects.position_risk(position) != GroundEffectRisk::Intersects
+                && !effects.needs_fresh_observation_at(position)
+        }
 }
 
 pub(crate) fn talent_spend_is_idle(
@@ -2239,6 +2327,7 @@ fn origin_authorized(origin: PlanOrigin, command: &GameplayCommand) -> bool {
             | GameplayCommand::MailTake { .. }
             | GameplayCommand::BankActivate { .. }
             | GameplayCommand::BankDeposit { .. }
+            | GameplayCommand::BankWithdraw { .. }
             | GameplayCommand::BattlegroundJoinRandom
             | GameplayCommand::BattlegroundStatus
             | GameplayCommand::BattlegroundPort { .. }
@@ -2267,6 +2356,7 @@ fn stage_allows(stage: ActivationStage, command: &GameplayCommand) -> bool {
                 | GameplayCommand::RepairEquipment { .. }
                 | GameplayCommand::BankActivate { .. }
                 | GameplayCommand::BankDeposit { .. }
+                | GameplayCommand::BankWithdraw { .. }
                 | GameplayCommand::SetAmmo { .. }
                 | GameplayCommand::PetSetReaction { .. }
                 | GameplayCommand::PetSetAutocast { .. }
@@ -2292,6 +2382,7 @@ fn stage_allows(stage: ActivationStage, command: &GameplayCommand) -> bool {
                 | GameplayCommand::RepairEquipment { .. }
                 | GameplayCommand::BankActivate { .. }
                 | GameplayCommand::BankDeposit { .. }
+                | GameplayCommand::BankWithdraw { .. }
                 | GameplayCommand::SetAmmo { .. }
                 | GameplayCommand::PetSetReaction { .. }
                 | GameplayCommand::PetSetAutocast { .. }
@@ -2696,6 +2787,51 @@ mod tests {
             matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), emote_proposal(PlanOrigin::Operator)),
             ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "emote_character_unavailable")
         );
+        // A stale classified hostile envelope at the player is not clear
+        // merely because it no longer proves current damage. A still-visible
+        // object past its explicit expiry also needs fresh evidence.
+        for expired in [false, true] {
+            let mut probe = state.clone();
+            let effect = probe
+                .entities
+                .0
+                .get_mut(&EntityId(3))
+                .unwrap()
+                .ground_effect
+                .as_mut()
+                .unwrap();
+            let now = Millis::wall_clock_now().0;
+            if expired {
+                effect.observed_at_ms = now.saturating_sub(2);
+                effect.expires_at_ms = Some(now.saturating_sub(1));
+            } else {
+                effect.observed_at_ms = now
+                    .saturating_sub(wow_policy::risk::ground_effects::GROUND_EFFECT_MAX_AGE_MS + 1);
+            }
+            let snapshot = Snapshot::from_state(&probe);
+            assert!(
+                matches!(ActionValidator::validate_debug_stationary_control(&snapshot, emote_validation_context(), emote_proposal(PlanOrigin::Operator)),
+                    ValidationOutcome::Rejected(ActionFailure { code, .. }) if code == "emote_character_unavailable")
+            );
+            // Unclassified spell evidence does not establish known harm.
+            probe
+                .entities
+                .0
+                .get_mut(&EntityId(3))
+                .unwrap()
+                .ground_effect
+                .as_mut()
+                .unwrap()
+                .spell_id = u32::MAX;
+            assert!(matches!(
+                ActionValidator::validate_debug_stationary_control(
+                    &Snapshot::from_state(&probe),
+                    emote_validation_context(),
+                    emote_proposal(PlanOrigin::Operator)
+                ),
+                ValidationOutcome::Sendable(_)
+            ));
+        }
         state.entities.0.remove(&caster);
         assert!(matches!(
             ActionValidator::validate_debug_stationary_control(
@@ -3198,7 +3334,8 @@ mod tests {
                 battleground_type_id,
                 status,
                 map_id: None,
-                invite_timeout_ms: None,
+                invite_timeout_ms: Some(60_000),
+                invite_expires_at_ms: Some(wow_domain::time::Millis::wall_clock_now().0 + 60_000),
                 elapsed_time_ms: None,
                 auto_leave_time_ms: None,
                 team_alliance: None,
@@ -3236,16 +3373,20 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            validate_battleground_command(
-                &battleground_snapshot(Status::WaitJoin, Some(32)),
-                &GameplayCommand::BattlegroundPort {
-                    battleground_type_id: 32,
-                    enter: true,
-                }
-            )
-            .is_ok()
-        );
+        let mut invitation = battleground_snapshot(Status::WaitJoin, Some(32));
+        let enter = GameplayCommand::BattlegroundPort {
+            battleground_type_id: 32,
+            enter: true,
+        };
+        assert!(validate_battleground_command(&invitation, &enter).is_ok());
+        invitation
+            .state
+            .battleground
+            .queues
+            .get_mut(&0)
+            .unwrap()
+            .invite_expires_at_ms = Some(wow_domain::time::Millis::wall_clock_now().0);
+        assert!(validate_battleground_command(&invitation, &enter).is_err());
         assert!(
             validate_battleground_command(
                 &battleground_snapshot(Status::InProgress, Some(32)),
@@ -3890,6 +4031,7 @@ mod tests {
         state.position.player = Some(position);
         state.inventory.instances_authoritative = true;
         state.inventory.free_slots = free_slots;
+        state.inventory.free_slots_authoritative = true;
         state.inventory.bank = wow_state::inventory::BankState {
             authoritative: open,
             banker: open.then_some(banker),
@@ -4159,6 +4301,11 @@ mod tests {
 
         let (open, _, _) = bank_snapshot(true, 2);
         assert!(validate_command(&open, &open_action).is_ok());
+        let mut unknown = open.clone();
+        unknown.state.inventory.free_slots = 0;
+        unknown.state.inventory.free_slots_authoritative = false;
+        assert!(validate_command(&unknown, &open_action).is_err());
+        assert!(validate_command(&unknown, &GameplayCommand::BankActivate { banker }).is_err());
         assert!(matches!(
             validate_bank_keep_item_ids(&open, &open_action, &[2589]),
             Err(ValidationOutcome::Rejected(ActionFailure { code, .. }))
@@ -4897,7 +5044,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(validate_economy_command(&Snapshot::from_state(&state), &command).is_ok());
+        assert!(
+            validate_economy_command(&Snapshot::from_state(&state), &command).is_err(),
+            "no supported automatic bandage use"
+        );
 
         state.inventory.item_metadata.insert(
             6947,
@@ -4912,8 +5062,21 @@ mod tests {
             },
         );
         assert!(
+            validate_economy_command(&Snapshot::from_state(&state), &command).is_err(),
+            "non-mana classes must not buy mana potions"
+        );
+        state.capabilities.class_id = Some(2);
+        let player = state.entities.0.get_mut(&EntityId(7)).unwrap();
+        player.power_type = Some(0);
+        player.power = Some((50, 100));
+        assert!(
+            validate_economy_command(&Snapshot::from_state(&state), &command).is_err(),
+            "a retained numeric wallet is not authority to purchase recovery items"
+        );
+        state.inventory.money_authoritative = true;
+        assert!(
             validate_economy_command(&Snapshot::from_state(&state), &command).is_ok(),
-            "class and level eligible potion templates are valid maintenance offers"
+            "a mana class with observed mana and funds can purchase an eligible potion"
         );
 
         state.inventory.item_metadata.insert(

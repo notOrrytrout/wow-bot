@@ -31,7 +31,7 @@ impl LaneEngine {
         }) && self.urgent_maintenance_safe(snapshot)
             && (self.bag_relief_actionable(snapshot, Instant::now())
                 || (wow_policy::maintenance::equipment_needs_repair(snapshot.state.inventory.equipment_condition)
-                    && self.repair_retry_after.is_none_or(|deadline| Instant::now() >= deadline)
+                    && self.repair_retry_after.is_none()
                     && self.repair_funding.is_none()))
     }
 
@@ -103,11 +103,10 @@ impl LaneEngine {
         None
     }
 
-    /// Replaceable foreground movement/heading stays nonblocking. Ordinary
-    /// SystemPolicy actions wait at most one movement interval for a permit.
-    /// A full channel is not closed, and does not authorize a receipt or
-    /// progress claim. Scoped owned stops use the same bounded permit; their
-    /// physical obligation stays with the lane until exact stop evidence.
+    /// All action admission is nonblocking. A full channel defers immediately
+    /// and never authorizes a receipt or progress claim. Scoped owned stops
+    /// retain their physical obligation until exact stop evidence or explicit
+    /// authority retirement; a failed queue attempt is not a sent stop.
     pub(super) async fn queue_validated_proxy_action(
         &self,
         action: SendableAction,
@@ -136,51 +135,19 @@ impl LaneEngine {
                 }
                 _ => false,
             };
-        if replaceable {
-            let id = action.id();
-            match self.proxy.try_send(WorkerToProxy::Action(action)) {
-                Ok(()) => ProxyQueueResult::Sent,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.diagnostic(DiagnosticStream::Transition, "foreground_action_backpressure", serde_json::json!({"action_id":id,"pending_lane_messages":self.rx.len(),"queue_capacity":self.proxy.capacity()}));
-                    ProxyQueueResult::Backpressure
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => ProxyQueueResult::Closed,
+        let id = action.id();
+        match self.proxy.try_send(WorkerToProxy::Action(action)) {
+            Ok(()) => ProxyQueueResult::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let event = if replaceable {
+                    "foreground_action_backpressure"
+                } else {
+                    "ordinary_action_backpressure"
+                };
+                self.diagnostic(DiagnosticStream::Transition, event, serde_json::json!({"action_id":id,"pending_lane_messages":self.rx.len(),"queue_capacity":self.proxy.capacity()}));
+                ProxyQueueResult::Backpressure
             }
-        } else if (action.origin() == PlanOrigin::SystemPolicy
-            && !matches!(action.command(), GameplayCommand::StopMovement))
-            || action.owned_stop_scope().is_some()
-        {
-            let id = action.id();
-            match self.proxy.try_reserve() {
-                Ok(permit) => {
-                    permit.send(WorkerToProxy::Action(action));
-                    ProxyQueueResult::Sent
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => ProxyQueueResult::Closed,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    match tokio::time::timeout(MOVEMENT_STEP_INTERVAL, self.proxy.reserve()).await {
-                        Ok(Ok(permit))
-                            if self.state.runnable()
-                                && action.stamp() == self.state.stamp()
-                                && self.rx.is_empty() =>
-                        {
-                            permit.send(WorkerToProxy::Action(action));
-                            ProxyQueueResult::Sent
-                        }
-                        Ok(Err(_)) => ProxyQueueResult::Closed,
-                        // The reserved permit was not sent, or the wait timed out.
-                        // A queued lane message must get its authority check first.
-                        _ => {
-                            self.diagnostic(DiagnosticStream::Transition, "ordinary_action_backpressure", serde_json::json!({"action_id":id,"pending_lane_messages":self.rx.len(),"queue_capacity":self.proxy.capacity()}));
-                            ProxyQueueResult::Backpressure
-                        }
-                    }
-                }
-            }
-        } else if self.proxy.send(WorkerToProxy::Action(action)).await.is_ok() {
-            ProxyQueueResult::Sent
-        } else {
-            ProxyQueueResult::Closed
+            Err(mpsc::error::TrySendError::Closed(_)) => ProxyQueueResult::Closed,
         }
     }
 }
@@ -297,7 +264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_proxy_admission_is_bounded_and_never_arms_unsent_sale() {
+    async fn ordinary_proxy_admission_defers_immediately_and_never_arms_unsent_sale() {
         let (mut engine, mut out, vendor, _) = vendor_sale_fixture(5);
         let capacity = engine.proxy.capacity();
         for item in 1000..1000 + capacity as u32 {
@@ -311,13 +278,10 @@ mod tests {
         assert_eq!(engine.proxy.capacity(), 0);
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                engine.tick_vendor_sales(&snapshot, VendorSalePurpose::Nearby(vendor))
-            )
-            .await
-            .expect("ordinary queue must yield"),
-            Some(true)
+            engine
+                .tick_vendor_sales(&snapshot, VendorSalePurpose::Nearby(vendor))
+                .await,
+            None
         );
         assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
         assert!(engine.bag_relief_sale_pending.is_none());

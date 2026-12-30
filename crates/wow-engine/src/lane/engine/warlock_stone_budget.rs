@@ -4,7 +4,7 @@ use wow_domain::ActionId;
 
 #[derive(Default)]
 pub(super) struct StoneBudget {
-    pending: Option<(ActionId, u32)>,
+    pending: Option<(ActionId, u32, bool)>,
 }
 
 impl StoneBudget {
@@ -12,18 +12,25 @@ impl StoneBudget {
         if cost != 0 {
             self.pending = observed_count
                 .checked_sub(cost)
-                .map(|expected| (action, expected));
+                .map(|expected| (action, expected, false));
         }
     }
 
     pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool) {
-        if !accepted && self.pending.is_some_and(|(pending, _)| pending == action) {
-            self.pending = None;
+        if let Some((pending, _, previously_accepted)) = self.pending.as_mut()
+            && *pending == action
+            && !*previously_accepted
+        {
+            if accepted {
+                *previously_accepted = true;
+            } else {
+                self.pending = None;
+            }
         }
     }
 
     pub(super) fn observe_count(&mut self, observed_count: Option<u32>) -> bool {
-        if let Some((_, expected)) = self.pending {
+        if let Some((_, expected, _)) = self.pending {
             if observed_count.is_none_or(|count| count > expected) {
                 return false;
             }
@@ -114,6 +121,30 @@ mod tests {
         );
         assert_eq!(engine.tick_maintenance().await, None);
         assert!(proxy.try_recv().is_err());
+        // Spending a shard alone is not evidence that a healthstone exists.
+        // Observe the resulting actual carried item before selecting soulstone.
+        engine.state.authoritative.inventory.item_metadata.insert(
+            5511,
+            wow_state::inventory::ItemTemplateMetadata {
+                name: "Lesser Healthstone".into(),
+                use_spell_id: 23469,
+                ..Default::default()
+            },
+        );
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::InventoryInstances {
+                        items: vec![wow_state::inventory::InventoryItemInstance {
+                            item: 5511,
+                            guid: EntityId(91),
+                            count: 1,
+                            backpack_slot: 23
+                        }]
+                    }
+                ))
+                .await
+        );
         assert!(
             engine
                 .handle(LaneMessage::Observation(
@@ -136,6 +167,7 @@ mod tests {
         budget.record_spend(ActionId(1), 2, 1);
         budget.transport_result(ActionId(2), false);
         budget.transport_result(ActionId(1), true);
+        budget.transport_result(ActionId(1), false);
         assert!(!budget.observe_count(Some(2)));
         for observed in [Some(2), None, Some(3), Some(2)] {
             assert!(!budget.observe_count(observed));

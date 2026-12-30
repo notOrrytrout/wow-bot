@@ -17,7 +17,7 @@ use wow_engine::{
     lane::{LaneEngine, LaneMessage, LaneState},
 };
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
-use wow_infra::memory::durable::{self, MemoryStartup, WorkerMemoryConfig};
+use wow_infra::memory::durable::{self, MemoryBackendStatus, WorkerMemoryConfig};
 use wow_state::AuthoritativeState;
 
 #[derive(Debug)]
@@ -171,24 +171,26 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = args()?;
-    // A managed worker independently verifies the backend before Hello/Ready;
-    // the supervisor's earlier success does not prove this worker is ready.
+    // Actual database verification runs in a separate actor. Establishing
+    // control transport and lane status does not imply required memory ready.
+    let required_memory = args
+        .memory
+        .as_ref()
+        .is_some_and(|memory| memory.config.required);
     let durable_memory = if let Some(memory) = &args.memory {
-        match durable::establish(&memory.config)
-            .await
-            .map_err(anyhow::Error::msg)?
-        {
-            MemoryStartup::Ready(backend) => {
-                tracing::info!("worker durable memory backend readiness verified");
-                Some(backend.start_actor(memory.namespace))
-            }
-            MemoryStartup::Unavailable(reason) => {
-                tracing::warn!(%reason, "worker optional durable memory unavailable");
-                None
-            }
-        }
+        durable::prepare_actor(&memory.config, memory.namespace).map_err(anyhow::Error::msg)?
     } else {
         tracing::warn!("standalone worker has no durable memory configuration");
+        None
+    };
+    let required_readiness = if required_memory {
+        Some(
+            durable_memory
+                .as_ref()
+                .context("required memory actor unavailable")?
+                .backend_status_receiver(),
+        )
+    } else {
         None
     };
     let run_id = env::var("WOW_BOT_RUN_ID").unwrap_or_else(|_| "unknown-run".into());
@@ -275,14 +277,18 @@ async fn main() -> Result<()> {
         },
     )
     .await?;
-    write_frame(
-        &mut writer,
-        &WorkerWire::Event(WorkerEvent::Ready {
-            lane: args.lane,
-            generation: args.generation,
-        }),
-    )
-    .await?;
+    // Optional advisory memory never gates transport startup. Required
+    // memory emits Ready in run_transport only on verified backend readiness.
+    if required_readiness.is_none() {
+        write_frame(
+            &mut writer,
+            &WorkerWire::Event(WorkerEvent::Ready {
+                lane: args.lane,
+                generation: args.generation,
+            }),
+        )
+        .await?;
+    }
 
     let (lane_tx, lane_rx) = mpsc::channel(256);
     let (proxy_tx, proxy_rx) = mpsc::channel(256);
@@ -293,12 +299,7 @@ async fn main() -> Result<()> {
         .with_runtime_tuning(args.runtime_tuning.clone())
         .with_development_store(args.development.clone())
         .with_diagnostics(diagnostics.clone())
-        .with_durable_memory(
-            durable_memory,
-            args.memory
-                .as_ref()
-                .is_some_and(|memory| memory.config.required),
-        );
+        .with_durable_memory(durable_memory, required_memory);
     if let Some(routes) = transport_routes {
         engine = engine.with_transport_routes(routes);
     }
@@ -309,7 +310,7 @@ async fn main() -> Result<()> {
     let lane = args.lane;
     let generation = args.generation;
     let (transport, engine_stopped) = tokio::select! {
-        result = run_transport((reader, writer), proxy_rx, Some(receipt_rx), &lane_tx, lane, generation, &diagnostics) => (result, false),
+        result = run_transport((reader, writer), proxy_rx, Some(receipt_rx), &lane_tx, (lane, generation), &diagnostics, required_readiness) => (result, false),
         result = &mut engine_task => (result.context("worker engine task failed"), true),
     };
 
@@ -337,14 +338,32 @@ async fn run_transport(
     mut proxy_rx: mpsc::Receiver<wow_control_proto::WorkerToProxy>,
     mut receipts: Option<mpsc::Receiver<wow_control_proto::DebugReceiptUpdate>>,
     lane_tx: &mpsc::Sender<LaneMessage>,
-    lane: LaneId,
-    generation: WorkerGeneration,
+    (lane, generation): (LaneId, WorkerGeneration),
     diagnostics: &DiagnosticLogger,
+    mut required_readiness: Option<tokio::sync::watch::Receiver<MemoryBackendStatus>>,
 ) -> Result<()> {
     let outbound = async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
+                readiness = async {
+                    let status = required_readiness.as_mut().expect("readiness branch gated");
+                    status.wait_for(|status| !matches!(status, MemoryBackendStatus::Pending))
+                        .await.map(|status| status.clone())
+                }, if required_readiness.is_some() => {
+                    match readiness {
+                        Ok(MemoryBackendStatus::Ready) => {
+                            required_readiness = None;
+                            write_frame(&mut writer, &WorkerWire::Event(WorkerEvent::Ready { lane, generation })).await?;
+                        }
+                        Ok(MemoryBackendStatus::Unavailable(reason)) => {
+                            write_frame(&mut writer, &WorkerWire::Event(WorkerEvent::Failed { lane, generation, reason: reason.clone() })).await?;
+                            return Err(anyhow::anyhow!("required memory unavailable: {reason}"));
+                        }
+                        Err(_) => return Err(anyhow::anyhow!("required memory verification channel closed")),
+                        Ok(MemoryBackendStatus::Pending) => unreachable!("watch predicate excludes pending"),
+                    }
+                }
                 _ = heartbeat.tick() => {
                     write_frame(&mut writer, &WorkerWire::Event(WorkerEvent::Heartbeat { lane, generation })).await?;
                 }
@@ -667,6 +686,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_memory_pending_keeps_control_open_and_ready_requires_verification() {
+        let (mut supervisor, worker) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(worker);
+        let (lane_tx, mut lane_rx) = mpsc::channel(4);
+        let (_proxy_tx, proxy_rx) = mpsc::channel(4);
+        let diagnostics = DiagnosticLogger::new("test", []);
+        let (status_tx, status_rx) = tokio::sync::watch::channel(MemoryBackendStatus::Pending);
+        let lane = LaneId(1);
+        let generation = WorkerGeneration(1);
+        let task = tokio::spawn(async move {
+            run_transport(
+                (reader, writer),
+                proxy_rx,
+                None,
+                &lane_tx,
+                (lane, generation),
+                &diagnostics,
+                Some(status_rx),
+            )
+            .await
+        });
+        assert!(matches!(
+            read_frame::<_, WorkerWire>(&mut supervisor).await.unwrap(),
+            WorkerWire::Event(WorkerEvent::Heartbeat {
+                lane: LaneId(1),
+                generation: WorkerGeneration(1)
+            })
+        ));
+        write_frame(
+            &mut supervisor,
+            &SupervisorWire::Command(SupervisorCommand::StartLane(lane)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            lane_rx.recv().await,
+            Some(LaneMessage::UpdatePause { .. })
+        ));
+        assert!(matches!(
+            lane_rx.recv().await,
+            Some(LaneMessage::SetActivation(ActivationStage::Act))
+        ));
+        status_tx.send_replace(MemoryBackendStatus::Ready);
+        assert!(matches!(
+            read_frame::<_, WorkerWire>(&mut supervisor).await.unwrap(),
+            WorkerWire::Event(WorkerEvent::Ready {
+                lane: LaneId(1),
+                generation: WorkerGeneration(1)
+            })
+        ));
+        write_frame(
+            &mut supervisor,
+            &SupervisorWire::Command(SupervisorCommand::Shutdown),
+        )
+        .await
+        .unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn writer_failure_finishes_transport_while_reader_is_idle() {
         let (_reader_peer, reader) = tokio::io::duplex(64);
         let (writer, writer_peer) = tokio::io::duplex(64);
@@ -681,9 +760,9 @@ mod tests {
                 proxy_rx,
                 None,
                 &lane_tx,
-                LaneId(1),
-                WorkerGeneration(1),
+                (LaneId(1), WorkerGeneration(1)),
                 &diagnostics,
+                None,
             ),
         )
         .await
@@ -769,13 +848,31 @@ mod tests {
         };
         let lane = args.lane;
         let generation = args.generation;
-        let diagnostics = DiagnosticLogger::new("offline-no-provider", []);
-        let (mut supervisor, worker) = tokio::io::duplex(8192);
+        // The existing transition diagnostics are evidence that the actual
+        // engine evaluated a scheduler gate, not merely that a frame was sent.
+        let dir = std::env::temp_dir().join(format!(
+            "wow-worker-offline-login-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("transitions.jsonl");
+        let diagnostics = DiagnosticLogger::new(
+            "offline-no-provider",
+            [(DiagnosticStream::Transition, lane, path.clone())],
+        );
+        let transport_diagnostics = diagnostics.clone();
+        let (supervisor, worker) = tokio::io::duplex(8192);
+        let (mut supervisor_reader, mut supervisor_writer) = tokio::io::split(supervisor);
         let (worker_reader, worker_writer) = tokio::io::split(worker);
         let (lane_tx, lane_rx) = mpsc::channel(16);
         let (proxy_tx, proxy_rx) = mpsc::channel(16);
         let engine = LaneEngine::new(initial_state(&args), lane_rx, proxy_tx)
-            .with_runtime_tuning(args.runtime_tuning);
+            .with_runtime_tuning(args.runtime_tuning)
+            .with_diagnostics(diagnostics.clone());
         let engine_task = tokio::spawn(engine.run());
         let transport_task = tokio::spawn(async move {
             let result = run_transport(
@@ -783,54 +880,131 @@ mod tests {
                 proxy_rx,
                 None,
                 &lane_tx,
-                lane,
-                generation,
-                &diagnostics,
+                (lane, generation),
+                &transport_diagnostics,
+                None,
             )
             .await;
             let _ = lane_tx.send(LaneMessage::Shutdown).await;
             result
         });
 
-        let position = wow_domain::WorldPosition::default();
-        let login = tokio::time::Instant::now();
-        for frame in [
-            SupervisorWire::Proxy(ProxyToWorker::observation(
-                ProtocolObservation::EnteredWorld {
-                    character_guid: 1,
-                    position: Some(position),
-                },
-            )),
-            SupervisorWire::Proxy(ProxyToWorker::observation(
-                ProtocolObservation::EntityUpsert {
-                    entity: wow_state::entities::EntityState {
-                        id: wow_domain::EntityId(1),
-                        kind: wow_state::entities::EntityKind::Player,
-                        position: Some(position),
-                        health: Some((10, 10)),
-                        ..Default::default()
-                    },
-                },
-            )),
-            SupervisorWire::Proxy(ProxyToWorker::observation(
-                ProtocolObservation::QuestProgress {
-                    quest: 42,
-                    objectives: vec![0],
-                    complete: false,
-                },
-            )),
-            SupervisorWire::Command(SupervisorCommand::ReplaceMission {
-                lane,
-                mission: Mission::goal(MissionId(7), "Check my active objective"),
-            }),
-            SupervisorWire::Command(SupervisorCommand::StartLane(lane)),
-        ] {
-            write_frame(&mut supervisor, &frame).await.unwrap();
+        // Read complete frames on a separate task. This avoids cancelling a
+        // partially read frame while waiting for a diagnostic event.
+        let (wire_tx, mut wire_rx) = mpsc::channel(16);
+        let reader_task = tokio::spawn(async move {
+            while let Ok(frame) = read_frame::<_, WorkerWire>(&mut supervisor_reader).await {
+                if wire_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        async fn wait_for_login_gate(
+            path: &std::path::Path,
+            wire_rx: &mut mpsc::Receiver<WorkerWire>,
+            category: &str,
+        ) {
+            loop {
+                while let Ok(frame) = wire_rx.try_recv() {
+                    assert!(
+                        matches!(frame, WorkerWire::Event(WorkerEvent::Heartbeat { .. })),
+                        "{category}: unexpected gameplay output before readiness: {frame:?}"
+                    );
+                }
+                let records = tokio::fs::read_to_string(path).await.unwrap_or_default();
+                if records.lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
+                        record["record_type"] == "scheduler_waiting"
+                            && record["category"] == category
+                    })
+                }) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
         }
 
+        let position = wow_domain::WorldPosition::default();
+        // This is the original fixture watchdog, not a mandatory login delay.
+        // Every intermediate assertion depends on observed scheduler evidence.
         let action = tokio::time::timeout(Duration::from_secs(6), async {
+            for frame in [
+                SupervisorWire::Proxy(ProxyToWorker::SessionState {
+                    connected: true,
+                    in_world: true,
+                }),
+                SupervisorWire::Command(SupervisorCommand::ReplaceMission {
+                    lane,
+                    mission: Mission::goal(MissionId(7), "Check my active objective"),
+                }),
+                SupervisorWire::Command(SupervisorCommand::StartLane(lane)),
+            ] {
+                write_frame(&mut supervisor_writer, &frame).await.unwrap();
+            }
+            wait_for_login_gate(&path, &mut wire_rx, "session_not_ready").await;
+
+            // A spawn hint and another character's complete pose are not
+            // evidence that the selected local character has loaded.
+            for frame in [
+                SupervisorWire::Proxy(ProxyToWorker::observation(
+                    ProtocolObservation::EnteredWorld {
+                        character_guid: 1,
+                        position: Some(position),
+                    },
+                )),
+                SupervisorWire::Proxy(ProxyToWorker::observation(
+                    ProtocolObservation::EntityUpsert {
+                        entity: wow_state::entities::EntityState {
+                            id: wow_domain::EntityId(2),
+                            kind: wow_state::entities::EntityKind::Player,
+                            position: Some(position),
+                            health: Some((10, 10)),
+                            ..Default::default()
+                        },
+                    },
+                )),
+                SupervisorWire::Proxy(ProxyToWorker::observation(
+                    ProtocolObservation::QuestProgress {
+                        quest: 42,
+                        objectives: vec![0],
+                        complete: false,
+                    },
+                )),
+            ] {
+                write_frame(&mut supervisor_writer, &frame).await.unwrap();
+            }
+            wait_for_login_gate(&path, &mut wire_rx, "login_player_missing").await;
+
+            let mut player = wow_state::entities::EntityState {
+                id: wow_domain::EntityId(1),
+                kind: wow_state::entities::EntityKind::Player,
+                health: Some((10, 10)),
+                ..Default::default()
+            };
+            write_frame(
+                &mut supervisor_writer,
+                &SupervisorWire::Proxy(ProxyToWorker::observation(
+                    ProtocolObservation::EntityUpsert {
+                        entity: player.clone(),
+                    },
+                )),
+            )
+            .await
+            .unwrap();
+            wait_for_login_gate(&path, &mut wire_rx, "login_position_missing").await;
+
+            player.position = Some(position);
+            write_frame(
+                &mut supervisor_writer,
+                &SupervisorWire::Proxy(ProxyToWorker::observation(
+                    ProtocolObservation::EntityUpsert { entity: player },
+                )),
+            )
+            .await
+            .unwrap();
             loop {
-                match read_frame::<_, WorkerWire>(&mut supervisor).await.unwrap() {
+                match wire_rx.recv().await.expect("live worker control stream") {
                     WorkerWire::Proxy(WorkerToProxy::Action(action)) => break action,
                     WorkerWire::Event(WorkerEvent::Heartbeat { .. }) => {}
                     other => panic!("unexpected no-provider worker frame: {other:?}"),
@@ -840,12 +1014,37 @@ mod tests {
         .await
         .expect("a grounded quest action should not wait for a provider");
 
-        assert!(login.elapsed() >= Duration::from_secs(3));
         assert_eq!(action.command(), &GameplayCommand::QueryQuest { quest: 42 });
         assert_eq!(action.origin(), PlanOrigin::SystemPolicy);
+        // No further server observations have arrived. The action must carry
+        // the revision of the completed local-player evidence, not a command
+        // buffered from one of the earlier unready states.
+        diagnostics.flush();
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let final_observation = records
+            .iter()
+            .rev()
+            .find(|record| record["record_type"] == "authoritative_state_changed")
+            .expect("final player observation reduced");
+        let ready = records
+            .iter()
+            .find(|record| record["record_type"] == "login_ready")
+            .expect("actual login readiness");
+        assert!(
+            ready["sequence"].as_u64().unwrap() > final_observation["sequence"].as_u64().unwrap()
+        );
+        assert_eq!(
+            final_observation["revision"].as_str(),
+            Some(format!("{:?}", action.stamp().state).as_str()),
+            "grounded action uses the final authoritative player revision"
+        );
 
         write_frame(
-            &mut supervisor,
+            &mut supervisor_writer,
             &SupervisorWire::Command(SupervisorCommand::Shutdown),
         )
         .await
@@ -859,6 +1058,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        drop(supervisor_writer);
+        drop(wire_rx);
+        reader_task.await.unwrap();
+        diagnostics.flush();
+        drop(diagnostics);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

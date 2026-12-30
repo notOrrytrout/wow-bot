@@ -141,6 +141,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.totems = Default::default();
     state.trainer = Default::default();
     state.active_casts.clear();
+    state.observed_pvp_pressure.clear();
     state.capabilities.overpower_combo = None;
     state.capabilities.taste_for_blood_consumed = false;
     // A world transition drops local member objects, not server membership.
@@ -177,6 +178,8 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.inventory.auction = Default::default();
     state.inventory.mailbox = Default::default();
     state.inventory.bank = Default::default();
+    state.inventory.bank_items = None;
+    state.inventory.auction_owned_evidence.clear();
 }
 
 fn backpack_totals(
@@ -622,6 +625,51 @@ pub fn reduce_with_movement_provenance(
                     delta.changed.push("totems".into());
                 }
             }
+            // A terminal entity life, identity or map transition invalidates the
+            // matching threat sample. Do not carry a table across a respawn.
+            let threat_scope_changed = entity.is_dead()
+                || state.entities.0.get(&entity_id).is_some_and(|old| {
+                    old.is_dead()
+                        || (old.entry != 0 && entity.entry != 0 && old.entry != entity.entry)
+                        || old
+                            .position
+                            .zip(entity.position)
+                            .is_some_and(|(a, b)| a.map != b.map)
+                });
+            if threat_scope_changed && state.group.observed_threat.remove(&entity_id).is_some() {
+                delta.changed.push("group".into());
+            }
+            if provenance.is_server() {
+                use crate::entities::{EntityKind, FactionReaction};
+                let owner = state.session.character_guid.map(EntityId);
+                if owner == Some(entity_id)
+                    && (entity.is_dead() || entity.in_combat() == Some(false))
+                {
+                    state.observed_pvp_pressure.clear();
+                } else if owner != Some(entity_id) {
+                    let eligible = entity.kind == EntityKind::Player
+                        && entity.hostile
+                        && !entity.is_dead()
+                        && entity.faction_reaction != FactionReaction::Friendly
+                        && entity.in_combat() == Some(true)
+                        && state
+                            .position
+                            .player
+                            .zip(entity.position)
+                            .is_some_and(|(a, b)| {
+                                a.map == b.map
+                                    && a.point.is_finite()
+                                    && b.point.is_finite()
+                                    && a.point.distance(b.point) <= 40.
+                            });
+                    if !eligible || threat_scope_changed {
+                        state.observed_pvp_pressure.remove(&entity_id);
+                    }
+                    if eligible && entity.target == owner && owner.is_some() {
+                        state.observed_pvp_pressure.insert(entity_id);
+                    }
+                }
+            }
             state.entities.0.insert(entity_id, entity);
             if player_leveled {
                 state.trainer = Default::default();
@@ -630,8 +678,11 @@ pub fn reduce_with_movement_provenance(
             mark_entity_changed(&mut delta, entity_id, &["entities"]);
         }
         ProtocolObservation::EntityRemoved { entity } => {
-            state.group.observed_threat.remove(&entity);
+            if state.group.observed_threat.remove(&entity).is_some() {
+                delta.changed.push("group".into());
+            }
 
+            state.observed_pvp_pressure.remove(&entity);
             state.entities.0.remove(&entity);
             if state.active_casts.remove(&entity).is_some() {
                 delta.changed.push("active_casts".into());
@@ -701,6 +752,9 @@ pub fn reduce_with_movement_provenance(
             }
         }
         ProtocolObservation::CreatureKilled { victim, .. } => {
+            if state.group.observed_threat.remove(&victim).is_some() {
+                delta.changed.push("group".into());
+            }
             if state.totems.retire(victim) {
                 delta.changed.push("totems".into());
             }
@@ -753,7 +807,94 @@ pub fn reduce_with_movement_provenance(
             state.inventory.items = items;
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::AuctionInspectionObserved(inspection) => {
+            if state.session.in_world
+                && state.session.character_guid == Some(inspection.scope.owner.0)
+                && inspection.scope.writer != 0
+                && inspection.scope.house != 0
+                && inspection.scope.auctioneer.0 != 0
+                && inspection.item != 0
+                && inspection.source_guid.0 != 0
+                && inspection.source_count != 0
+                && inspection.source_created_at != 0
+                && inspection.observed_at_ms != 0
+                && inspection.total as usize == inspection.rows.len()
+            {
+                state.inventory.auction.inspection = Some(inspection);
+                delta.changed.push("inventory".into());
+            }
+        }
+        ProtocolObservation::AuctionListingRejected(receipt) => {
+            if state.session.in_world
+                && state.session.character_guid == Some(receipt.scope.owner.0)
+                && receipt.error != 0
+                && receipt.source_guid.0 != 0
+                && state
+                    .inventory
+                    .auction
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|view| {
+                        view.scope == receipt.scope
+                            && view.item == receipt.item
+                            && view.source_guid == receipt.source_guid
+                            && view.source_count == receipt.count
+                    })
+            {
+                state.inventory.auction.last_rejected_listing = Some(receipt);
+                state.inventory.auction.inspection = None;
+                delta.changed.push("inventory".into());
+            }
+        }
+        ProtocolObservation::AuctionListingConfirmed(receipt) => {
+            if state.session.in_world
+                && state.session.character_guid == Some(receipt.scope.owner.0)
+                && receipt.id != 0
+                && receipt.source_guid.0 != 0
+                && receipt.count != 0
+                && state
+                    .inventory
+                    .auction
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|view| {
+                        view.scope == receipt.scope
+                            && view.item == receipt.item
+                            && view.source_guid == receipt.source_guid
+                            && view.source_count == receipt.count
+                    })
+            {
+                state.inventory.auction.last_listing = Some(receipt);
+                state.inventory.auction.inspection = None;
+                delta.changed.push("inventory".into());
+            }
+        }
+        ProtocolObservation::AuctionOwnedObserved { items } => {
+            let mut evidence = std::collections::BTreeMap::new();
+            for item in items {
+                if !state.inventory.instances_authoritative
+                    || !state
+                        .inventory
+                        .instances
+                        .get(&item.guid)
+                        .is_some_and(|instance| {
+                            instance.item == item.item
+                                && instance.count == item.count
+                                && instance.backpack_slot == item.backpack_slot
+                        })
+                {
+                    continue;
+                }
+                if evidence.insert(item.guid, item).is_some() {
+                    evidence.clear();
+                    break;
+                }
+            }
+            state.inventory.auction_owned_evidence = evidence;
+            delta.changed.push("inventory".into());
+        }
         ProtocolObservation::InventoryInstancesUnavailable => {
+            state.inventory.auction_owned_evidence.clear();
             state.inventory.instances.clear();
             state.inventory.instances_authoritative = false;
             if !state.inventory.totals_authoritative {
@@ -771,6 +912,16 @@ pub fn reduce_with_movement_provenance(
                 .map(|instance| (instance.guid, instance))
                 .collect();
             state.inventory.instances_authoritative = true;
+            state
+                .inventory
+                .auction_owned_evidence
+                .retain(|guid, proof| {
+                    state.inventory.instances.get(guid).is_some_and(|item| {
+                        item.item == proof.item
+                            && item.count == proof.count
+                            && item.backpack_slot == proof.backpack_slot
+                    })
+                });
             if !state.inventory.totals_authoritative {
                 let items = backpack_totals(&state.inventory);
                 if !state.quests.turn_in.is_empty() {
@@ -956,6 +1107,26 @@ pub fn reduce_with_movement_provenance(
             state.inventory.mailbox.authoritative = true;
             delta.changed.push("inventory".into());
         }
+        ProtocolObservation::BankItemsObserved { items } => {
+            state.inventory.bank_items = items.and_then(|items| {
+                let mut slots = std::collections::BTreeMap::new();
+                let mut guids = std::collections::BTreeSet::new();
+                for item in items {
+                    if !(39..=66).contains(&item.bank_slot)
+                        || item.guid.0 == 0
+                        || item.item == 0
+                        || item.count == 0
+                        || !guids.insert(item.guid)
+                        || slots.insert(item.bank_slot, item).is_some()
+                    {
+                        return None;
+                    }
+                }
+                Some(slots)
+            });
+            delta.changed.push("inventory".into());
+        }
+        ProtocolObservation::BankItemTransferRejected { .. } => {}
         ProtocolObservation::BankOpened { banker } => {
             state.inventory.bank = crate::inventory::BankState {
                 authoritative: true,
@@ -1318,23 +1489,18 @@ pub fn reduce_with_movement_provenance(
         }
         ProtocolObservation::GroupThreatObserved { enemy, table } => {
             if state.group.roster_identity.is_some()
-                && state.entities.0.contains_key(&enemy)
+                && state
+                    .entities
+                    .0
+                    .get(&enemy)
+                    .is_some_and(|unit| !unit.is_dead())
                 && state
                     .group
                     .observed_threat
                     .get(&enemy)
                     .is_none_or(|old| old.observed_at_ms <= table.observed_at_ms)
+                && state.group.record_threat(enemy, table)
             {
-                // A delayed sample cannot expire observations taken after it.
-                state.group.observed_threat.retain(|_, old| {
-                    table.observed_at_ms.saturating_sub(old.observed_at_ms)
-                        <= crate::group::GROUP_THREAT_MAX_AGE_MS
-                });
-                if state.group.observed_threat.len() < 64
-                    || state.group.observed_threat.contains_key(&enemy)
-                {
-                    state.group.observed_threat.insert(enemy, table);
-                }
                 delta.changed.push("group".into());
             }
         }
@@ -1364,6 +1530,8 @@ pub fn reduce_with_movement_provenance(
             state.group.loot_rolls.push(request);
             delta.changed.push("group".into());
         }
+        ProtocolObservation::BattlegroundQueue(queue)
+            if !crate::battleground::valid_queue_slot(queue.queue_slot) => {}
         ProtocolObservation::BattlegroundQueue(queue) => {
             if queue.status == crate::battleground::BattlegroundQueueStatus::None {
                 state.battleground.queues.remove(&queue.queue_slot);
@@ -1841,6 +2009,7 @@ mod tests {
             status,
             map_id: None,
             invite_timeout_ms: None,
+            invite_expires_at_ms: None,
             elapsed_time_ms: None,
             auto_leave_time_ms: None,
             team_alliance: None,
@@ -1859,6 +2028,16 @@ mod tests {
             battleground_queue(1, crate::BattlegroundQueueStatus::Unknown(9)),
         );
 
+        let invalid = reduce(
+            &mut state,
+            battleground_queue(99, crate::BattlegroundQueueStatus::WaitQueue),
+        );
+        assert!(
+            !invalid
+                .changed
+                .iter()
+                .any(|section| section == "battleground")
+        );
         assert_eq!(state.battleground.queues.len(), 2);
         assert_eq!(
             state.battleground.queues[&1].status,
@@ -2786,6 +2965,59 @@ mod tests {
             ProtocolObservation::EntityRemoved { entity: trainer },
         );
         assert_eq!(state.trainer, crate::trainer::TrainerState::default());
+    }
+
+    #[test]
+    fn auction_owned_evidence_requires_exact_current_backpack_and_is_retired_on_change() {
+        let mut state = AuthoritativeState::default();
+        let item = crate::inventory::InventoryItemInstance {
+            guid: EntityId(7),
+            item: 2589,
+            count: 5,
+            backpack_slot: 23,
+        };
+        let evidence = crate::inventory::AuctionOwnedEvidence {
+            guid: item.guid,
+            item: item.item,
+            count: item.count,
+            backpack_slot: item.backpack_slot,
+            created_at: 1,
+            flags: 0,
+            duration: 0,
+            random_property: 0,
+            has_enchant: false,
+        };
+        reduce(
+            &mut state,
+            ProtocolObservation::AuctionOwnedObserved {
+                items: vec![evidence],
+            },
+        );
+        assert!(state.inventory.auction_owned_evidence.is_empty());
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstances {
+                items: vec![item.clone()],
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::AuctionOwnedObserved {
+                items: vec![evidence],
+            },
+        );
+        assert_eq!(
+            state.inventory.auction_owned_evidence.get(&item.guid),
+            Some(&evidence)
+        );
+        let changed = crate::inventory::InventoryItemInstance { count: 4, ..item };
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstances {
+                items: vec![changed],
+            },
+        );
+        assert!(state.inventory.auction_owned_evidence.is_empty());
     }
 
     #[test]

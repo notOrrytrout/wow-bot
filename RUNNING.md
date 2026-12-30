@@ -228,7 +228,7 @@ the first record and then in batches. Other streams flush every record.
 
 ### Worker binary discovery
 
-When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 14 (the separate envelope protocol version is 1). Rebuild the matching `wowctl` as well when movement or observation diagnostics change; older captures do not acquire the new evidence fields.
+When running from a source checkout, `cargo run -p wow-bot-supervisor` asks Cargo to verify or build the current worker before launching it. Packaged builds expect `wow-bot-worker` beside the supervisor executable. `--worker-bin <path>` remains available as an override. Build or deploy both binaries together: the private worker protocol is version 16 (the separate envelope protocol version is 1). Rebuild the matching `wowctl` as well; version 16 requires an expiry for unsent debug commands. When movement or observation diagnostics change, older captures do not acquire the new evidence fields.
 
 ## Project details and generated runtime data
 

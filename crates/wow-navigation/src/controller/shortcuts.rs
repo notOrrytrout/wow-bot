@@ -10,7 +10,7 @@ const LOOP_SAMPLES: usize = 512;
 // A return near an earlier point is a hint, never authority to skip a turn.
 // A loop may close just short of its start or turn back along the same path.
 fn near_return(from: Vec3, to: Vec3, arc: f32, chord: f32) -> bool {
-    (0.15..=4.).contains(&chord) && arc >= 6. && arc >= 3. * chord && (from.z - to.z).abs() <= 0.6
+    (0.0..=4.).contains(&chord) && arc >= 6. && arc >= 3. * chord && (from.z - to.z).abs() <= 0.6
 }
 
 // A lateral bypass can spend its entire preview walking away, then
@@ -82,10 +82,17 @@ fn candidates(points: &[Vec3], cancelled: &dyn Fn() -> bool) -> Vec<(usize, usiz
             let chord = from.distance(points[j]);
             let saving = arc - chord;
 
-            if near_return(from, points[j], arc, chord)
-                && loop_end.is_none_or(|(s, _)| arc / chord > s)
-            {
-                loop_end = Some((arc / chord, j));
+            if near_return(from, points[j], arc, chord) {
+                // An exact return has priority over every nonzero chord. The
+                // minimum traveled arc prevents duplicate samples from being loops.
+                let score = if chord == 0. {
+                    f32::INFINITY
+                } else {
+                    arc / chord
+                };
+                if loop_end.is_none_or(|(s, _)| score > s) {
+                    loop_end = Some((score, j));
+                }
             }
             if j - i <= MAX_SAMPLES
                 && arc <= MAX_ARC
@@ -129,16 +136,12 @@ impl MovementController {
         {
             return None;
         }
-        let started = Instant::now();
         let mut edits = Vec::new();
         let mut probes: Vec<(Vec3, Vec3)> = Vec::new();
         let offset = plan.connector_prefix_len;
         for (i, j) in candidates(plan.points.get(offset..)?, cancelled) {
             let (i, j) = (i + offset, j + offset);
-            if cancelled()
-                || probes.len() == MAX_PROBES
-                || started.elapsed() >= Duration::from_millis(90)
-            {
+            if cancelled() || probes.len() == MAX_PROBES {
                 break;
             }
             if edits.iter().any(|(a, b, _)| i <= *b && *a <= j) || !ground(&plan.surfaces[i..=j]) {
@@ -275,6 +278,23 @@ mod tests {
         assert_eq!(candidates(&path, &|| false)[0], (0, 16));
         assert!(candidates(&path, &|| true).is_empty());
         assert!(turning(&path) > 4.);
+    }
+
+    #[test]
+    fn exact_and_subthreshold_returns_extend_checked_bypass() {
+        let start = Vec3::new(0., 0., 0.);
+        for offset in [0., 0.01, 0.149, 0.15, 0.2] {
+            let end = Vec3::new(offset, 0., 0.);
+            let path = [start, Vec3::new(8., 0., 0.), Vec3::new(8., 4., 0.), end];
+            assert!(near_return(start, end, length(&path), start.distance(end)));
+            assert_eq!(candidates(&path, &|| false)[0], (0, 3));
+            assert!(bypass_steps(&path, 0.2) > 48);
+        }
+        let duplicate = [start, start, Vec3::new(1., 0., 0.)];
+        assert!(!near_return(start, start, 0., 0.));
+        assert!(candidates(&duplicate, &|| false).is_empty());
+        assert_eq!(bypass_steps(&duplicate, 0.2), 48);
+        assert!(!near_return(start, Vec3::new(0., 0., 1.), 15., 1.));
     }
 
     #[test]

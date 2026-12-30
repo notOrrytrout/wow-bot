@@ -41,18 +41,30 @@ pub enum PlayerEvent {
     Command(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelHold {
+    Until(Instant),
+    UntilRealmEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastActivity {
+    CastUntil(Instant),
+    ChannelStart(ChannelHold),
+    ChannelUpdate(Option<ChannelHold>),
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerPresence {
     connections: BTreeSet<u64>,
     newest_connection: Option<u64>,
     pub last_movement: Option<Instant>,
-    pub channel_block_until: Option<Instant>,
+    cast_until: Option<Instant>,
+    channel: Option<ChannelHold>,
     pub idle_resume_armed: bool,
     pub explicit_manual_off: bool,
     pub operator_manual_off: bool,
     pub idle_window: Duration,
-    resume_retry_at: Option<Instant>,
-    resume_retry_delay: Duration,
 }
 impl PlayerPresence {
     pub fn new(idle_window: Duration) -> Self {
@@ -60,13 +72,12 @@ impl PlayerPresence {
             connections: BTreeSet::new(),
             newest_connection: None,
             last_movement: None,
-            channel_block_until: None,
+            cast_until: None,
+            channel: None,
             idle_resume_armed: false,
             explicit_manual_off: false,
             operator_manual_off: false,
             idle_window,
-            resume_retry_at: None,
-            resume_retry_delay: Duration::from_secs(1),
         }
     }
     pub fn attach(&mut self, id: u64) {
@@ -84,7 +95,6 @@ impl PlayerPresence {
     }
     pub fn moved(&mut self, now: Instant) {
         self.last_movement = Some(now);
-        self.reset_resume_retry();
         if !self.explicit_manual_off {
             self.idle_resume_armed = true;
         }
@@ -93,47 +103,53 @@ impl PlayerPresence {
         self.operator_manual_off = false;
         self.explicit_manual_off = false;
         self.idle_resume_armed = true;
-        self.reset_resume_retry();
     }
     pub fn bot_off(&mut self) {
         self.operator_manual_off = true;
         self.enter_attended_manual();
     }
     pub fn enter_attended_manual(&mut self) {
+        self.clear_cast_holds();
         self.explicit_manual_off = true;
         self.idle_resume_armed = false;
     }
-    pub fn block_channel_until(&mut self, until: Instant) {
-        self.channel_block_until =
-            Some(self.channel_block_until.map_or(until, |old| old.max(until)));
+    pub(super) fn observe_cast(&mut self, activity: CastActivity) {
+        match activity {
+            CastActivity::CastUntil(end) => {
+                self.cast_until = Some(self.cast_until.map_or(end, |old| end.max(old)));
+            }
+            CastActivity::ChannelStart(hold) => self.channel = Some(hold),
+            // The ordered realm stream reports this caster's one channel.
+            // An update cannot start a hold or clear an ordinary cast.
+            CastActivity::ChannelUpdate(hold) if self.channel.is_some() => self.channel = hold,
+            CastActivity::ChannelUpdate(_) => {}
+        }
+    }
+    pub(super) fn clear_cast_holds(&mut self) {
+        self.cast_until = None;
+        self.channel = None;
     }
     pub fn resume_deadline(&self) -> Option<Instant> {
         if !self.idle_resume_armed || self.explicit_manual_off {
             return None;
         }
-        let movement = self.last_movement.map(|t| t + self.idle_window)?;
-        Some(
-            self.channel_block_until
-                .map_or(movement, |c| c.max(movement)),
-        )
+        let input_idle = self.last_movement?.checked_add(self.idle_window)?;
+        let deadline = self
+            .cast_until
+            .map_or(input_idle, |end| end.max(input_idle));
+        match self.channel {
+            Some(ChannelHold::UntilRealmEnd) => None,
+            Some(ChannelHold::Until(end)) => Some(deadline.max(end)),
+            None => Some(deadline),
+        }
     }
     pub fn should_resume(&self, now: Instant) -> bool {
-        self.resume_deadline().is_some_and(|deadline| {
-            now >= deadline && self.resume_retry_at.is_none_or(|retry_at| now >= retry_at)
-        })
-    }
-    pub fn resume_failed(&mut self, now: Instant) {
-        self.resume_retry_at = Some(now + self.resume_retry_delay);
-        self.resume_retry_delay = (self.resume_retry_delay * 2).min(Duration::from_secs(30));
+        self.resume_deadline()
+            .is_some_and(|deadline| now >= deadline)
     }
     pub fn resumed(&mut self) {
         self.idle_resume_armed = false;
-        self.channel_block_until = None;
-        self.reset_resume_retry();
-    }
-    fn reset_resume_retry(&mut self) {
-        self.resume_retry_at = None;
-        self.resume_retry_delay = Duration::from_secs(1);
+        self.clear_cast_holds();
     }
 }
 
@@ -181,37 +197,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_idle_resume_uses_virtual_time_and_caps_retry_backoff() {
-        let started = Instant::now();
+    fn only_armed_input_can_resume_after_idle_and_channel_end() {
+        let now = Instant::now();
         let mut player = PlayerPresence::new(Duration::from_secs(2));
         player.bot_on();
-        player.moved(started);
-        let mut failure_at = started + player.idle_window;
-
-        for delay in [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs) {
-            assert!(player.should_resume(failure_at));
-            player.resume_failed(failure_at);
-            let retry_at = failure_at + delay;
-            assert!(!player.should_resume(retry_at - Duration::from_millis(1)));
-            assert!(player.should_resume(retry_at));
-            failure_at = retry_at;
-        }
-    }
-
-    #[test]
-    fn new_player_movement_resets_resume_retry_delay() {
-        let started = Instant::now();
-        let mut player = PlayerPresence::new(Duration::from_secs(2));
-        player.bot_on();
-        player.moved(started);
-        let idle_deadline = started + player.idle_window;
-        player.resume_failed(idle_deadline);
-        player.moved(idle_deadline + Duration::from_secs(3));
-
-        let next_deadline = idle_deadline + Duration::from_secs(3) + player.idle_window;
-        assert!(player.should_resume(next_deadline));
-        player.resume_failed(next_deadline);
-        assert!(!player.should_resume(next_deadline + Duration::from_millis(999)));
-        assert!(player.should_resume(next_deadline + Duration::from_secs(1)));
+        assert!(!player.should_resume(now + Duration::from_secs(60)));
+        player.moved(now);
+        let end = now + Duration::from_secs(5);
+        player.observe_cast(CastActivity::CastUntil(end));
+        player.observe_cast(CastActivity::ChannelStart(ChannelHold::UntilRealmEnd));
+        assert!(!player.should_resume(end + Duration::from_secs(60)));
+        player.observe_cast(CastActivity::ChannelUpdate(None));
+        assert!(!player.should_resume(end - Duration::from_millis(1)));
+        assert!(player.should_resume(end));
+        player.bot_off();
+        player.moved(end);
+        assert!(!player.should_resume(end + Duration::from_secs(60)));
     }
 }

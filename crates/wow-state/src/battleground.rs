@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// AzerothCore PLAYER_MAX_BATTLEGROUND_QUEUES.
+pub const BATTLEGROUND_QUEUE_SLOT_COUNT: u32 = 2;
+
+pub const fn valid_queue_slot(slot: u32) -> bool {
+    slot < BATTLEGROUND_QUEUE_SLOT_COUNT
+}
+
 /// The status reported for one client battleground queue slot.
 ///
 /// Unknown values remain available so newer server states are not confused
@@ -35,9 +42,20 @@ pub struct BattlegroundQueueState {
     pub status: BattlegroundQueueStatus,
     pub map_id: Option<u32>,
     pub invite_timeout_ms: Option<u32>,
+    #[serde(default)]
+    pub invite_expires_at_ms: Option<u64>,
     pub elapsed_time_ms: Option<u32>,
     pub auto_leave_time_ms: Option<u32>,
     pub team_alliance: Option<bool>,
+}
+
+impl BattlegroundQueueState {
+    pub fn invitation_is_live(&self, now_ms: u64) -> bool {
+        self.status == BattlegroundQueueStatus::WaitJoin
+            && self
+                .invite_expires_at_ms
+                .is_some_and(|deadline| now_ms < deadline)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -89,14 +107,47 @@ mod tests {
     }
 
     #[test]
+    fn invitation_expires_at_observed_deadline() {
+        let queue = super::BattlegroundQueueState {
+            queue_slot: 0,
+            battleground_type_id: Some(32),
+            status: BattlegroundQueueStatus::WaitJoin,
+            map_id: None,
+            invite_timeout_ms: Some(10),
+            invite_expires_at_ms: Some(110),
+            elapsed_time_ms: None,
+            auto_leave_time_ms: None,
+            team_alliance: None,
+        };
+        assert!(queue.invitation_is_live(109));
+        assert!(!queue.invitation_is_live(110));
+        assert!(!queue.invitation_is_live(111));
+        assert!(
+            !super::BattlegroundQueueState {
+                invite_expires_at_ms: None,
+                ..queue.clone()
+            }
+            .invitation_is_live(100)
+        );
+        assert!(
+            super::BattlegroundQueueState {
+                invite_expires_at_ms: Some(120),
+                ..queue
+            }
+            .invitation_is_live(110)
+        );
+    }
+
+    #[test]
     fn unknown_status_survives_observation_serialization() {
         let observation =
             crate::ProtocolObservation::BattlegroundQueue(super::BattlegroundQueueState {
-                queue_slot: 2,
+                queue_slot: 1,
                 battleground_type_id: Some(32),
                 status: BattlegroundQueueStatus::Unknown(99),
                 map_id: None,
                 invite_timeout_ms: None,
+                invite_expires_at_ms: None,
                 elapsed_time_ms: None,
                 auto_leave_time_ms: None,
                 team_alliance: None,

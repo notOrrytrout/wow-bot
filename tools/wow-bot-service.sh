@@ -69,7 +69,7 @@ install_staged_binaries() {
 
 start_service() {
   if loaded && running; then
-    wait_for_startup || return 1
+    report_startup_state
     print "wow-bot service is already running."
     status_service
     return
@@ -86,15 +86,11 @@ start_service() {
   cp "$PLIST" "$BOOTSTRAP_PLIST"
   rm -f -- "$READY_MARKER"
   launchctl bootstrap "$DOMAIN" "$BOOTSTRAP_PLIST"
-  if ! wait_for_startup; then
-    # KeepAlive would otherwise retry indefinitely after reporting failure.
-    if loaded && ! launchctl bootout "$DOMAIN/$LABEL"; then
-      print -u2 "Failed to unload the unsuccessful wow-bot launch."
-    fi
-    return 1
-  fi
-  print "Started wow-bot as a background service."
-  status_service
+  # Bootstrap acceptance and worker readiness are separate evidence. Do not
+  # stop a running service simply because readiness has not been observed yet.
+  print "Submitted wow-bot service launch."
+  report_startup_state
+  status_service || true
 }
 
 stop_service() {
@@ -110,7 +106,10 @@ restart_service() {
   # Build and stage both binaries before interrupting the working service.
   stage_binaries || return 1
   stop_service
-  sleep 2
+  if loaded; then
+    print -u2 "Service is still loaded; restart deferred until launchctl confirms unload."
+    return 1
+  fi
   start_service
 }
 
@@ -147,18 +146,14 @@ running() {
   running_pid >/dev/null
 }
 
-wait_for_startup() {
-  local attempt pid ready_pid
-  for attempt in {1..60}; do
-    if pid="$(running_pid)" && [[ -f "$READY_MARKER" ]] \
-        && IFS= read -r ready_pid < "$READY_MARKER" && [[ "$ready_pid" == "$pid" ]]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  print -u2 "wow-bot supervisor did not stay running and report readiness; launchd status and console output follow."
-  status_service || true
-  return 1
+report_startup_state() {
+  local pid ready_pid
+  if pid="$(running_pid)" && [[ -f "$READY_MARKER" ]] \
+      && IFS= read -r ready_pid < "$READY_MARKER" && [[ "$ready_pid" == "$pid" ]]; then
+    print "Supervisor readiness observed."
+  else
+    print "Supervisor readiness is pending. Check status for current evidence."
+  fi
 }
 
 case "${1:-status}" in

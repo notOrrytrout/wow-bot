@@ -44,6 +44,10 @@ pub struct AuthoritativeState {
     pub desync: DesyncState,
     #[serde(default)]
     pub active_casts: BTreeMap<EntityId, ActiveCastState>,
+    /// Server-observed hostile players that directly targeted this character
+    /// during ongoing combat. Not evidence of a damage packet.
+    #[serde(default)]
+    pub observed_pvp_pressure: std::collections::BTreeSet<EntityId>,
 }
 
 impl AuthoritativeState {

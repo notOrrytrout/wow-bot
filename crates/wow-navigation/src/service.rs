@@ -24,7 +24,6 @@ pub enum NavigationError {
     RetryExhausted,
     RoutePlannerBusy,
     RoutePlanningCancelled,
-    RoutePlanningDeadlineExceeded,
 }
 
 impl From<anyhow::Error> for NavigationError {

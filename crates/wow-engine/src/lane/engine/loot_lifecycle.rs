@@ -1,5 +1,5 @@
-//! Local confirmation and recovery for bot-owned loot. A timeout is not a
-//! server close, and cannot confirm a collection or close a player's window.
+//! Evidence-only confirmation and recovery for bot-owned loot. Silence is not
+//! a server close and cannot confirm a collection or close a player's window.
 use super::*;
 use wow_state::LootOwnership;
 
@@ -35,6 +35,51 @@ impl QueuedCorpse {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LootDeferralEvidence {
+    character: Option<u64>,
+    target_position: Option<WorldPosition>,
+    target_health: Option<(u32, u32)>,
+    target_ready: Option<(bool, bool)>,
+    player_position: Option<WorldPosition>,
+    free_slots: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LootDeferral {
+    pub(super) attempts: u8,
+    full_bag: bool,
+    evidence: LootDeferralEvidence,
+}
+
+impl LootDeferral {
+    fn blocks(self, actual: LootDeferralEvidence) -> bool {
+        if self.full_bag {
+            return !actual.free_slots.is_some_and(|slots| slots > 0)
+                || actual.free_slots == self.evidence.free_slots;
+        }
+        let same_pose = |a: Option<WorldPosition>, b: Option<WorldPosition>| match (a, b) {
+            (Some(a), Some(b)) => {
+                a.map == b.map && a.point.distance(b.point) <= TIGHT_CORPSE_RETRY_RANGE
+            }
+            (_, None) => true, // Missing evidence does not authorize another request.
+            _ => false,
+        };
+        self.evidence.character == actual.character
+            && actual
+                .target_health
+                .is_none_or(|health| Some(health) == self.evidence.target_health)
+            && actual
+                .target_ready
+                .is_none_or(|ready| Some(ready) == self.evidence.target_ready)
+            && same_pose(self.evidence.target_position, actual.target_position)
+            && same_pose(self.evidence.player_position, actual.player_position)
+            && actual
+                .free_slots
+                .is_none_or(|slots| Some(slots) == self.evidence.free_slots)
+    }
+}
+
 // A conservative, untried center approach, not a claimed realm loot radius.
 pub(super) const TIGHT_CORPSE_RETRY_RANGE: f32 = 0.25;
 
@@ -49,6 +94,7 @@ struct CorpseLootRequest {
     // Operational position can be a fenced bot prediction; it is not a server receipt.
     approach: Option<(WorldPosition, WorldPosition)>,
     system_policy: bool,
+    physical_context: QuestReceiptContext,
 }
 
 impl CorpseLootRequest {
@@ -65,31 +111,20 @@ impl CorpseLootRequest {
     }
 }
 
-const CORPSE_OBSERVATION_GRACE: Duration = Duration::from_secs(2);
-
 const CORPSE_QUEUE_CAPACITY: usize = 32;
-const CORPSE_QUEUE_LIFETIME: Duration = Duration::from_secs(60);
-
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const LOOT_HANDOFF_WAIT: Duration = Duration::from_secs(3);
-const LOOT_HANDOFF_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct CorpseMovementHandoff {
     target: EntityId,
-    deadline: Instant,
     handoff: MovementHandoff,
 }
-
-// Stock UNIT_FLAG_LOOTING represents the visible corpse-loot pose. It is
-// not a window identity, inventory receipt, or close acknowledgement.
-const CORPSE_LOOTING_POSE: u32 = 0x0000_0400;
 
 #[derive(Clone, Copy, Debug)]
 struct TypedLootWindow {
     key: wow_control_proto::LootAdmissionKey,
     generation: u64,
     physical_revision: u64,
+    physical_cleared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +137,7 @@ struct LootCompletionWitness {
 #[derive(Default)]
 pub(super) struct LootLifecycle {
     typed_window: Option<TypedLootWindow>,
-    open: Option<(EntityId, u64, Instant)>,
+    open: Option<(EntityId, u64)>,
     completed: Option<LootCompletionWitness>,
     uncertain: Option<EntityId>,
     movement_handoff: Option<CorpseMovementHandoff>,
@@ -124,7 +159,7 @@ impl LootLifecycle {
         &mut self,
         inventory: &wow_state::inventory::InventoryState,
         observation: &ProtocolObservation,
-        now: Instant,
+        _now: Instant,
         key: Option<wow_control_proto::LootAdmissionKey>,
     ) {
         match observation {
@@ -132,23 +167,9 @@ impl LootLifecycle {
                 target,
                 ownership: LootOwnership::Bot,
             } => {
-                // The reducer advances the generation on every open observation.
-                // Keep a repeat of the same current window matched to that next
-                // generation, but never let repeat observations restart its wait.
-                let deadline = self
-                    .open
-                    .filter(|(existing, generation, _)| {
-                        existing == target
-                            && inventory.current_loot == Some(*target)
-                            && inventory.current_loot_owner == Some(LootOwnership::Bot)
-                            && inventory.bot_loot_generation == *generation
-                    })
-                    .map_or(now + CLOSE_TIMEOUT, |(_, _, deadline)| deadline);
-                self.open = Some((
-                    *target,
-                    inventory.bot_loot_generation.wrapping_add(1),
-                    deadline,
-                ));
+                // The reducer advances generation on each actual observed
+                // open. There is no expiry of an unresolved window.
+                self.open = Some((*target, inventory.bot_loot_generation.wrapping_add(1)));
                 self.completed = None;
                 self.uncertain = None;
             }
@@ -167,7 +188,7 @@ impl LootLifecycle {
                 if inventory.current_loot_owner == Some(LootOwnership::Player) {
                     return;
                 }
-                if let Some((target, generation, _)) = self.open.take()
+                if let Some((target, generation)) = self.open.take()
                     && inventory.current_loot == Some(target)
                     && inventory.current_loot_owner == Some(LootOwnership::Bot)
                     && inventory.bot_loot_generation == generation
@@ -180,15 +201,19 @@ impl LootLifecycle {
                 }
                 self.uncertain = None;
             }
-            ProtocolObservation::LootInterrupted { target, .. } => {
-                if self.open.is_some_and(|(id, _, _)| id == *target)
+            ProtocolObservation::LootInterrupted {
+                target,
+                server_confirmed,
+            } => {
+                if self.open.is_some_and(|(id, _)| id == *target)
                     && inventory.current_loot == Some(*target)
                     && inventory.current_loot_owner == Some(LootOwnership::Bot)
                 {
                     self.open = None;
                     self.completed = None;
+                    self.uncertain = (!*server_confirmed).then_some(*target);
                 }
-                if self.uncertain == Some(*target) {
+                if *server_confirmed && self.uncertain == Some(*target) {
                     self.uncertain = None;
                 }
             }
@@ -199,7 +224,7 @@ impl LootLifecycle {
                 {
                     self.typed_window = None;
                 }
-                if self.open.is_some_and(|(target, _, _)| target == *entity) {
+                if self.open.is_some_and(|(target, _)| target == *entity) {
                     self.open = None;
                 }
                 if self.uncertain == Some(*entity) {
@@ -222,7 +247,7 @@ impl LootLifecycle {
     #[cfg(test)]
     pub(super) fn awaits_close(&self, target: EntityId, baseline: u64) -> bool {
         self.open
-            .is_some_and(|(id, generation, _)| id == target && generation > baseline)
+            .is_some_and(|(id, generation)| id == target && generation > baseline)
     }
 
     pub(super) fn closure_uncertain(&self) -> bool {
@@ -232,32 +257,9 @@ impl LootLifecycle {
     pub(super) fn blocks_open(&self, inventory: &wow_state::inventory::InventoryState) -> bool {
         self.closure_uncertain() || inventory.current_loot.is_some()
     }
-
-    fn expire(
-        &mut self,
-        inventory: &mut wow_state::inventory::InventoryState,
-        now: Instant,
-    ) -> Option<EntityId> {
-        let (target, generation, deadline) = self.open?;
-        if now < deadline {
-            return None;
-        }
-        self.open = None;
-        if inventory.current_loot != Some(target)
-            || inventory.current_loot_owner != Some(LootOwnership::Bot)
-            || inventory.bot_loot_generation != generation
-        {
-            return None;
-        }
-        inventory.current_loot = None;
-        inventory.current_loot_owner = None;
-        self.uncertain = Some(target);
-        Some(target)
-    }
 }
 
 const LOOT_LOCAL_INTENT_CAP: usize = 32;
-const LOOT_LOCAL_INTENT_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuestLootPendingKind {
@@ -270,7 +272,9 @@ enum QuestLootPendingKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QuestLootOwner {
     target: EntityId,
-    started: Instant,
+    // Legacy direct-loot owner identity, not an expiry. Detached quest
+    // interactions are identified by their exact action receipt instead.
+    started: Option<Instant>,
     kind: QuestLootPendingKind,
 }
 impl QuestLootOwner {
@@ -279,17 +283,13 @@ impl QuestLootOwner {
         let (target, started, kind) = match pending {
             PendingQuestAction::CorpseLoot {
                 target, started, ..
-            } => (*target, *started, K::Corpse),
+            } => (*target, Some(*started), K::Corpse),
             PendingQuestAction::Loot {
                 target, started, ..
-            } => (*target, *started, K::Item),
-            PendingQuestAction::QuestObjectUse {
-                target, started, ..
-            } => (*target, *started, K::QuestObject),
-            PendingQuestAction::ControlActivation { target, started } => {
-                (*target, *started, K::Control)
-            }
-            PendingQuestAction::Interact { target, started } => (*target, *started, K::Interact),
+            } => (*target, Some(*started), K::Item),
+            PendingQuestAction::QuestObjectUse { target, .. } => (*target, None, K::QuestObject),
+            PendingQuestAction::ControlActivation { target } => (*target, None, K::Control),
+            PendingQuestAction::Interact { target } => (*target, None, K::Interact),
             _ => return None,
         };
         Some(Self {
@@ -309,16 +309,18 @@ pub(super) struct LocalLootIntent {
     pub(super) character: EntityId,
     pub(super) map: u32,
     pub(super) sent_at: Instant,
+    physical_context: QuestReceiptContext,
     pub(super) binding: Option<wow_control_proto::LootAdmissionKey>,
     phase: Option<wow_control_proto::LootSemanticPhase>,
+    physical_revision_before_revocation: Option<u64>,
+    opened_generation: Option<u64>,
     quest_owner: Option<QuestLootOwner>,
 }
 
 impl LocalLootIntent {
-    fn context_matches(&self, state: &LaneState, now: Instant) -> bool {
+    fn context_matches(&self, state: &LaneState, _now: Instant) -> bool {
         let stamp = state.stamp();
-        now.saturating_duration_since(self.sent_at) < LOOT_LOCAL_INTENT_TTL
-            && self.stamp.worker == stamp.worker
+        self.stamp.worker == stamp.worker
             && self.stamp.ownership == stamp.ownership
             && self.stamp.movement == stamp.movement
             && self.stamp.mission == stamp.mission
@@ -334,6 +336,75 @@ impl LocalLootIntent {
 }
 
 impl LaneEngine {
+    /// All loot-opening commands share the physical admission fence,
+    /// including direct corpse and interactive-object requests before their
+    /// exact actor binding arrives. An empty older snapshot proves nothing.
+    pub(super) fn local_loot_receipt_pending(&self) -> bool {
+        use wow_control_proto::LootSemanticPhase as P;
+        if self.loot_admission_intents.len() >= LOOT_LOCAL_INTENT_CAP
+            && !self
+                .loot_admission_intents
+                .iter()
+                .any(|intent| self.local_loot_history_evictable(intent))
+        {
+            return true;
+        }
+        self.loot_admission_intents.iter().any(|intent| {
+            if !intent.physical_context.matches(&self.state)
+                || matches!(
+                    intent.phase,
+                    Some(P::RejectedBeforeWrite | P::InitialRejected { .. } | P::Closed { .. })
+                )
+                || self.local_loot_writer_retired(intent)
+            {
+                return false;
+            }
+            let (Some(key), Some(physical)) = (intent.binding, self.physical_loot_snapshot) else {
+                return true;
+            };
+            let last_write_revision = match intent.phase {
+                Some(
+                    P::PrimaryWritten { physical_revision }
+                    | P::OpenObserved {
+                        physical_revision, ..
+                    },
+                ) => physical_revision,
+                Some(P::AuthorityRevoked) => match intent.physical_revision_before_revocation {
+                    Some(revision) => revision,
+                    None => return true,
+                },
+                _ => return true,
+            };
+            // A newer exact writer snapshot with no lease permits other
+            // targets. It cannot prove collection or authorize reissuing the
+            // same unresolved semantic request.
+            !(physical.writer == key.writer
+                && physical.revision > last_write_revision
+                && physical.lease.is_none())
+        })
+    }
+
+    fn local_loot_writer_retired(&self, intent: &LocalLootIntent) -> bool {
+        intent.binding.map(|key| key.writer).is_some_and(|writer| {
+            self.physical_loot_snapshot.is_some_and(|physical| {
+                physical.writer > writer || (physical.writer == writer && !physical.active)
+            })
+        })
+    }
+
+    fn local_loot_history_evictable(&self, intent: &LocalLootIntent) -> bool {
+        use wow_control_proto::LootSemanticPhase as P;
+        !intent.physical_context.matches(&self.state)
+            || self.local_loot_writer_retired(intent)
+            || (matches!(
+                intent.phase,
+                Some(P::RejectedBeforeWrite | P::InitialRejected { .. } | P::Closed { .. })
+            ) && !self
+                .quest_semantic_receipts
+                .iter()
+                .any(|receipt| receipt.action == Some(intent.action)))
+    }
+
     pub(super) fn capture_local_loot_intent(
         &self,
         action: &SendableAction,
@@ -353,16 +424,19 @@ impl LaneEngine {
             ),
             map: self.state.authoritative.position.player?.map,
             sent_at: Instant::now(),
+            physical_context: QuestReceiptContext::capture(&self.state),
             binding: None,
             phase: None,
+            physical_revision_before_revocation: None,
+            opened_generation: None,
             quest_owner: None,
         })
     }
 
-    fn prune_local_loot_intents(&mut self, now: Instant) {
+    fn prune_local_loot_intents(&mut self, _now: Instant) {
         let state = &self.state;
         self.loot_admission_intents
-            .retain(|intent| intent.context_matches(state, now));
+            .retain(|intent| intent.physical_context.matches(state));
     }
 
     pub(super) fn record_local_loot_sent(&mut self, intent: Option<LocalLootIntent>) {
@@ -382,7 +456,22 @@ impl LaneEngine {
         // time spent waiting for the bounded worker output permit.
         intent.sent_at = now;
         while self.loot_admission_intents.len() >= LOOT_LOCAL_INTENT_CAP {
-            self.loot_admission_intents.pop_front();
+            let Some(index) = self
+                .loot_admission_intents
+                .iter()
+                .position(|record| self.local_loot_history_evictable(record))
+            else {
+                // Admission prevents this case. If an unexpected actual send
+                // still arrives, retaining its receipt is safer than dropping
+                // an unresolved physical fence.
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "loot_intent_capacity_unexpected_send",
+                    serde_json::json!({"action_id":intent.action.get()}),
+                );
+                break;
+            };
+            self.loot_admission_intents.remove(index);
         }
         self.latest_loot_semantic_action = Some(intent.action);
         self.loot_admission_intents.push_back(intent);
@@ -412,46 +501,81 @@ impl LaneEngine {
         }
     }
 
+    fn detached_loot_pending(
+        &self,
+        key: wow_control_proto::LootAdmissionKey,
+    ) -> Option<&PendingQuestAction> {
+        self.quest_semantic_receipts
+            .iter()
+            .find(|receipt| {
+                receipt.action == Some(key.action)
+                    && receipt.context.matches(&self.state)
+                    && QuestLootOwner::from_pending(&receipt.pending)
+                        .is_some_and(|owner| owner.target == key.target)
+            })
+            .map(|receipt| &receipt.pending)
+    }
+
     pub(super) fn exact_pending_quest_loot_matches(
         &self,
         key: wow_control_proto::LootAdmissionKey,
     ) -> bool {
-        let owner = self
-            .loot_admission_intents
-            .iter()
-            .find(|intent| {
-                intent.binding == Some(key)
-                    && Some(intent.action) == self.latest_loot_semantic_action
-                    && intent.context_matches(&self.state, Instant::now())
+        let intent = self.loot_admission_intents.iter().find(|intent| {
+            intent.binding == Some(key)
+                && Some(intent.action) == self.latest_loot_semantic_action
+                && intent.physical_context.matches(&self.state)
+        });
+        intent
+            .and_then(|intent| intent.quest_owner)
+            .is_some_and(|owner| {
+                self.detached_loot_pending(key)
+                    .and_then(QuestLootOwner::from_pending)
+                    == Some(owner)
+                    || (intent
+                        .is_some_and(|intent| intent.context_matches(&self.state, Instant::now()))
+                        && self
+                            .pending_quest_action
+                            .as_ref()
+                            .and_then(QuestLootOwner::from_pending)
+                            == Some(owner))
             })
-            .and_then(|intent| intent.quest_owner);
-        owner.is_some_and(|owner| {
-            self.pending_quest_action
-                .as_ref()
-                .and_then(QuestLootOwner::from_pending)
-                == Some(owner)
-        })
     }
 
     fn pending_accepts_loot_key(&self, key: wow_control_proto::LootAdmissionKey) -> bool {
         if !self.exact_pending_quest_loot_matches(key) {
             return false;
         }
+        let pending = self
+            .detached_loot_pending(key)
+            .or(self.pending_quest_action.as_ref());
         match key.kind {
             wow_control_proto::PhysicalLootKind::Direct => matches!(
-                self.pending_quest_action,
+                pending,
                 Some(PendingQuestAction::CorpseLoot { .. } | PendingQuestAction::Loot { .. })
             ),
-            wow_control_proto::PhysicalLootKind::QuestObject => matches!(
-                self.pending_quest_action,
-                Some(PendingQuestAction::CorpseLoot { .. })
-            ),
+            wow_control_proto::PhysicalLootKind::QuestObject => {
+                matches!(pending, Some(PendingQuestAction::CorpseLoot { .. }))
+            }
             _ => false,
         }
     }
 
     pub(super) fn pending_loot_completed(&self, target: EntityId, baseline: u64) -> bool {
-        self.loot_lifecycle.completed.is_some_and(|witness| {
+        self.loot_admission_intents.iter().any(|intent| {
+            use wow_control_proto::LootSemanticPhase as P;
+            intent.target == target
+                && intent.opened_generation.is_some_and(|g| g > baseline)
+                && matches!(
+                    intent.phase,
+                    Some(P::Closed {
+                        collection_complete: true,
+                        ..
+                    })
+                )
+                && intent
+                    .binding
+                    .is_some_and(|key| self.detached_loot_pending(key).is_some())
+        }) || self.loot_lifecycle.completed.is_some_and(|witness| {
             witness.target == target
                 && witness.generation > baseline
                 && witness
@@ -461,54 +585,13 @@ impl LaneEngine {
     }
 
     pub(super) fn pending_loot_awaits_close(&self, target: EntityId, baseline: u64) -> bool {
-        self.loot_lifecycle.open.is_some_and(|(id, generation, _)| {
+        self.loot_lifecycle.open.is_some_and(|(id, generation)| {
             id == target
                 && generation > baseline
                 && self.loot_lifecycle.typed_window.is_none_or(|window| {
                     window.generation == generation && self.pending_accepts_loot_key(window.key)
                 })
         })
-    }
-
-    pub(super) fn pending_loot_superseded(&self, target: EntityId, baseline: u64) -> bool {
-        // A newer actual local Sent on this target supersedes the exact old
-        // pending owner's retry authority, even if the newer window's close
-        // event is lost or its transient witness is replaced. This is not
-        // evidence that either action reached the realm or completed.
-        let now = Instant::now();
-        let same_target_newer_sent = self
-            .pending_quest_action
-            .as_ref()
-            .and_then(QuestLootOwner::from_pending)
-            .filter(|owner| owner.target == target)
-            .and_then(|owner| {
-                self.loot_admission_intents.iter().position(|intent| {
-                    intent.quest_owner == Some(owner)
-                        && intent.target == target
-                        && intent.context_matches(&self.state, now)
-                })
-            })
-            .is_some_and(|old_index| {
-                self.loot_admission_intents
-                    .iter()
-                    .skip(old_index + 1)
-                    .any(|intent| {
-                        intent.target == target && intent.context_matches(&self.state, now)
-                    })
-            });
-        same_target_newer_sent
-            || self.loot_lifecycle.typed_window.is_some_and(|window| {
-                window.key.target == target
-                    && window.generation > baseline
-                    && !self.pending_accepts_loot_key(window.key)
-            })
-            || self.loot_lifecycle.completed.is_some_and(|witness| {
-                witness.target == target
-                    && witness.generation > baseline
-                    && witness
-                        .key
-                        .is_some_and(|key| !self.pending_accepts_loot_key(key))
-            })
     }
 
     pub(super) fn exact_direct_loot_request_matches(
@@ -519,7 +602,7 @@ impl LaneEngine {
             && self.loot_lifecycle.request.is_some_and(|request| {
                 request.action == key.action
                     && request.target == key.target
-                    && request.authority_matches(&self.state)
+                    && request.physical_context.matches(&self.state)
             })
     }
 
@@ -552,6 +635,7 @@ impl LaneEngine {
                 .iter_mut()
                 .find(|intent| {
                     intent.action == key.action
+                        && intent.physical_context.matches(&self.state)
                         && intent.stamp == binding.submitted_stamp
                         && intent.target == key.target
                         && intent.kind == key.kind
@@ -589,21 +673,18 @@ impl LaneEngine {
         };
         self.prune_local_loot_intents(Instant::now());
         let key = event.key;
-        if Some(key.action) != self.latest_loot_semantic_action
-            || !self.physical_loot_snapshot.is_some_and(|physical| {
-                physical.active
-                    && physical.account == key.account
-                    && physical.lane == key.lane
-                    && physical.worker == key.worker
-                    && physical.writer == key.writer
-            })
-        {
+        if !self.physical_loot_snapshot.is_some_and(|physical| {
+            physical.active
+                && physical.account == key.account
+                && physical.lane == key.lane
+                && physical.worker == key.worker
+                && physical.writer == key.writer
+        }) {
             return None;
         }
-        let index = self
-            .loot_admission_intents
-            .iter()
-            .position(|intent| intent.binding == Some(key))?;
+        let index = self.loot_admission_intents.iter().position(|intent| {
+            intent.binding == Some(key) && intent.physical_context.matches(&self.state)
+        })?;
         let previous = self.loot_admission_intents[index].phase;
         let ordered = match (previous, event.phase) {
             (None, P::PrimaryWritten { physical_revision }) => physical_revision != 0,
@@ -642,6 +723,22 @@ impl LaneEngine {
         if !ordered {
             return None;
         }
+        if Some(key.action) != self.latest_loot_semantic_action {
+            // Keep older detached exact receipt settlement, but never allow
+            // it to change the current inventory window or successor intent.
+            if self.detached_loot_pending(key).is_some()
+                && matches!(
+                    event.phase,
+                    P::RejectedBeforeWrite | P::InitialRejected { .. } | P::Closed { .. }
+                )
+            {
+                self.loot_admission_intents[index].phase = Some(event.phase);
+                if matches!(event.phase, P::RejectedBeforeWrite) {
+                    self.quest_transport_result(key.action, false);
+                }
+            }
+            return None;
+        }
         match event.phase {
             P::OpenObserved {
                 physical_revision, ..
@@ -653,38 +750,91 @@ impl LaneEngine {
                 {
                     return None;
                 }
+                let generation = inventory.bot_loot_generation.wrapping_add(1);
+                self.loot_admission_intents[index].opened_generation = Some(generation);
                 self.loot_lifecycle.typed_window = Some(TypedLootWindow {
                     key,
-                    generation: inventory.bot_loot_generation.wrapping_add(1),
+                    generation,
                     physical_revision,
+                    physical_cleared: false,
                 });
             }
-            P::Closed { .. } => {
+            P::Closed {
+                collection_complete,
+                ..
+            } => {
                 let inventory = &self.state.authoritative.inventory;
-                if !self.loot_lifecycle.typed_window.is_some_and(|window| {
-                    window.key == key
-                        && inventory.current_loot == Some(key.target)
-                        && inventory.current_loot_owner == Some(LootOwnership::Bot)
-                        && inventory.bot_loot_generation == window.generation
-                        && self
-                            .loot_lifecycle
-                            .open
-                            .is_some_and(|(target, generation, _)| {
-                                target == key.target && generation == window.generation
-                            })
-                }) {
+                let window = self
+                    .loot_lifecycle
+                    .typed_window
+                    .filter(|window| window.key == key)?;
+                if window.physical_cleared {
+                    // Physical snapshot can arrive ahead of semantic close. The
+                    // exact result settles only this retained action, without
+                    // closing a newer inventory window or incrementing a generation.
+                    self.loot_admission_intents[index].phase = Some(event.phase);
+                    if collection_complete && inventory.current_loot.is_none() {
+                        self.loot_lifecycle.completed = Some(LootCompletionWitness {
+                            target: key.target,
+                            generation: window.generation,
+                            key: Some(key),
+                        });
+                    }
+                    self.loot_lifecycle.typed_window = None;
+                    return None;
+                }
+                if !(inventory.current_loot == Some(key.target)
+                    && inventory.current_loot_owner == Some(LootOwnership::Bot)
+                    && inventory.bot_loot_generation == window.generation
+                    && self
+                        .loot_lifecycle
+                        .open
+                        .is_some_and(|(target, generation)| {
+                            target == key.target && generation == window.generation
+                        }))
+                {
                     return None;
                 }
                 self.loot_lifecycle.typed_window = None;
             }
             _ => {}
         }
+        if matches!(event.phase, P::AuthorityRevoked) {
+            self.loot_admission_intents[index].physical_revision_before_revocation = match previous
+            {
+                Some(
+                    P::PrimaryWritten { physical_revision }
+                    | P::OpenObserved {
+                        physical_revision, ..
+                    },
+                ) => Some(physical_revision),
+                _ => None,
+            };
+        }
         self.loot_admission_intents[index].phase = Some(event.phase);
         match event.phase {
-            P::PrimaryWritten { .. } | P::PrimaryUnknown | P::AuthorityRevoked => None,
+            P::PrimaryWritten { .. } | P::PrimaryUnknown => None,
+            P::AuthorityRevoked => {
+                if self
+                    .loot_lifecycle
+                    .open
+                    .is_some_and(|(target, _)| target == key.target)
+                {
+                    self.loot_lifecycle.uncertain = Some(key.target);
+                }
+                None
+            }
             P::RejectedBeforeWrite => {
                 if self.exact_pending_quest_loot_matches(key) {
-                    self.pending_quest_action = None;
+                    if self
+                        .quest_semantic_receipts
+                        .iter()
+                        .any(|receipt| receipt.action == Some(key.action))
+                    {
+                        self.quest_transport_result(key.action, false);
+                    } else {
+                        self.pending_quest_action = None;
+                    }
                 }
                 if self.exact_direct_loot_request_matches(key) {
                     self.loot_request_transport_result(key.action, false);
@@ -753,7 +903,7 @@ impl LaneEngine {
                     });
                 }
                 // No generic target-only failure for indirect quest/gather/
-                // skin/fishing. Existing actual evidence or timeout settles it.
+                // skin/fishing. Only exact actual evidence can settle it.
                 None
             }
         }
@@ -801,10 +951,19 @@ impl LaneEngine {
             bot_generation: state.inventory.bot_loot_generation,
             approach,
             system_policy,
+            physical_context: QuestReceiptContext::capture(&self.state),
         });
     }
 
     pub(super) fn loot_request_transport_result(&mut self, action: ActionId, accepted: bool) {
+        if !accepted
+            && let Some(intent) = self
+                .loot_admission_intents
+                .iter_mut()
+                .find(|intent| intent.action == action && intent.phase.is_none())
+        {
+            intent.phase = Some(wow_control_proto::LootSemanticPhase::RejectedBeforeWrite);
+        }
         if !accepted
             && self
                 .loot_lifecycle
@@ -842,21 +1001,29 @@ impl LaneEngine {
         };
         self.loot_lifecycle.request = None;
         let inventory = &self.state.authoritative.inventory;
-        if !request.authority_matches(&self.state)
+        if !request.physical_context.matches(&self.state)
+            || (request.system_policy && !request.authority_matches(&self.state))
             || inventory.current_loot.is_some()
             || inventory.loot_generation != request.loot_generation
             || inventory.bot_loot_generation != request.bot_generation
         {
             return false;
         }
+        let pending = self
+            .quest_semantic_receipts
+            .iter()
+            .find(|receipt| receipt.action == Some(action) && receipt.context.matches(&self.state))
+            .map(|receipt| &receipt.pending)
+            .or(self.pending_quest_action.as_ref());
         if request.system_policy
-            && !matches!(self.pending_quest_action, Some(PendingQuestAction::CorpseLoot { target: pending, .. } | PendingQuestAction::Loot { target: pending, .. }) if pending == target)
+            && !matches!(pending, Some(PendingQuestAction::CorpseLoot { target: id, .. } | PendingQuestAction::Loot { target: id, .. }) if *id == target)
         {
             return false;
         }
         if request.system_policy
+            && request.authority_matches(&self.state)
             && request.approach.is_some()
-            && matches!(self.pending_quest_action, Some(PendingQuestAction::CorpseLoot { target: pending, baseline_generation, .. }) if pending == target && baseline_generation == request.bot_generation)
+            && matches!(pending, Some(PendingQuestAction::CorpseLoot { target: id, baseline_generation, .. }) if *id == target && *baseline_generation == request.bot_generation)
             && let Some(queued) = self
                 .post_combat_loot
                 .iter_mut()
@@ -978,13 +1145,42 @@ impl LaneEngine {
             }
             return true;
         }
-        if self.post_combat_loot.len() < CORPSE_QUEUE_CAPACITY {
-            self.post_combat_loot
-                .push_back(QueuedCorpse::new(target, now, corpse, admission));
-            true
-        } else {
-            false
+        if self.post_combat_loot.len() >= CORPSE_QUEUE_CAPACITY {
+            let evictable = self
+                .post_combat_loot
+                .iter()
+                .filter(|queued| {
+                    !self
+                        .loot_lifecycle
+                        .request
+                        .is_some_and(|r| r.target == queued.target)
+                        && !self
+                            .loot_lifecycle
+                            .movement_handoff
+                            .is_some_and(|h| h.target == queued.target)
+                        && !self.physical_loot_snapshot.is_some_and(|p| {
+                            p.lease.is_some_and(|lease| lease.target == queued.target)
+                        })
+                        && !self.quest_semantic_receipts.iter().any(|receipt| {
+                            QuestLootOwner::from_pending(&receipt.pending)
+                                .is_some_and(|owner| owner.target == queued.target)
+                        })
+                })
+                .min_by_key(|queued| queued.queued_at)
+                .map(|queued| queued.target);
+            let Some(old) = evictable else {
+                return false;
+            };
+            self.remove_queued_corpse(old);
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "post_combat_corpse_capacity",
+                serde_json::json!({"retired":old, "new":target}),
+            );
         }
+        self.post_combat_loot
+            .push_back(QueuedCorpse::new(target, now, corpse, admission));
+        true
     }
 
     pub(super) fn remove_queued_corpse(&mut self, target: EntityId) {
@@ -1040,6 +1236,8 @@ impl LaneEngine {
                 .iter()
                 .any(|queued| queued.target == target)
             || matches!(self.pending_quest_action, Some(PendingQuestAction::CorpseLoot { target: pending, .. } | PendingQuestAction::Loot { target: pending, .. }) if pending == target)
+            || self.quest_semantic_receipts.iter().any(|receipt| receipt.context.matches(&self.state)
+                && matches!(&receipt.pending, PendingQuestAction::CorpseLoot { target: pending, .. } | PendingQuestAction::Loot { target: pending, .. } if *pending == target))
         {
             return;
         }
@@ -1048,22 +1246,15 @@ impl LaneEngine {
         self.remove_queued_corpse(target);
     }
 
-    fn queued_corpse_staleness(&self, queued: &QueuedCorpse, now: Instant) -> Option<&'static str> {
+    fn queued_corpse_staleness(
+        &self,
+        queued: &QueuedCorpse,
+        _now: Instant,
+    ) -> Option<&'static str> {
         let target = queued.target;
         let observed = self.state.authoritative.entities.0.get(&target);
-        let dead = observed.is_some_and(|entity| entity.is_dead());
-        let age = now.saturating_duration_since(queued.queued_at);
-        if age >= CORPSE_QUEUE_LIFETIME {
-            Some("queue_expired")
-        } else if self.looted_corpses.contains(&target) {
+        if self.looted_corpses.contains(&target) {
             Some("already_looted")
-        } else if !self.bag_full_loot_targets.contains(&target)
-            && self
-                .loot_retry_after
-                .get(&target)
-                .is_some_and(|(_, retry)| retry.is_none())
-        {
-            Some("retry_exhausted")
         } else if observed.is_some_and(|entity| {
             entity.health.is_some_and(|(hp, _)| hp > 0)
                 || matches!(
@@ -1080,18 +1271,11 @@ impl LaneEngine {
             .is_some_and(|(position, map)| position.map != map)
         {
             Some("map_changed")
-        } else if !dead
-            && age >= CORPSE_OBSERVATION_GRACE
-            && !queued
-                .cached
-                .as_ref()
-                .is_some_and(|entity| entity.is_dead())
-        {
-            Some("death_evidence_expired")
         } else {
             None
         }
     }
+
     fn corpse_storage_blocked(&self) -> bool {
         let inventory = &self.state.authoritative.inventory;
         (inventory.free_slots_authoritative && inventory.free_slots == 0)
@@ -1129,10 +1313,11 @@ impl LaneEngine {
             && self.corpse_spatial_work_permitted(queued.target)
             && self.release_retry_available(queued)
             && !self.arrival_target_deferred(queued.target, now)
-            && !self
-                .loot_retry_after
-                .get(&queued.target)
-                .is_some_and(|(_, retry)| retry.is_some_and(|deadline| deadline > now))
+            && !self.loot_target_deferred(queued.target)
+            && !self.pending_loot_unresolved(
+                queued.target,
+                self.state.authoritative.inventory.bot_loot_generation,
+            )
     }
     fn queued_corpse_ready(&self, queued: &QueuedCorpse, now: Instant) -> bool {
         self.queued_corpse_available(queued, now)
@@ -1143,11 +1328,10 @@ impl LaneEngine {
                 .0
                 .get(&queued.target)
                 .is_some_and(|entity| entity.is_dead())
-                || now.saturating_duration_since(queued.queued_at) >= CORPSE_OBSERVATION_GRACE
-                    && queued
-                        .cached
-                        .as_ref()
-                        .is_some_and(|entity| entity.is_dead()))
+                || queued
+                    .cached
+                    .as_ref()
+                    .is_some_and(|entity| entity.is_dead()))
     }
     fn ready_post_combat_corpse(&self, now: Instant, exact: Option<EntityId>) -> Option<EntityId> {
         let ready = |queued: &QueuedCorpse| {
@@ -1161,7 +1345,6 @@ impl LaneEngine {
     }
     fn credited_observation_wait(&self, queued: &QueuedCorpse, now: Instant) -> bool {
         queued.credited_at.is_some()
-            && now.saturating_duration_since(queued.queued_at) < CORPSE_OBSERVATION_GRACE
             && self.queued_corpse_available(queued, now)
             && !self.queued_corpse_ready(queued, now)
     }
@@ -1274,7 +1457,7 @@ impl LaneEngine {
         let now = Instant::now();
         self.post_combat_loot.iter().any(|queued| {
             queued.credited_at.is_some()
-                && (self.pending_loot_awaits_close(
+                && (self.pending_loot_unresolved(
                     queued.target,
                     snapshot.state.inventory.bot_loot_generation,
                 ) || (self.queued_corpse_ready(queued, now)
@@ -1301,7 +1484,7 @@ impl LaneEngine {
             return None;
         }
         // Preserve the original exact cast hold, and allow a newly credited
-        // target to await death observation only during its existing grace.
+        // target awaiting death observation only when an actual cast remains active.
         if let Some(target) =
             self.combat_evidence
                 .settling_target(&self.state.authoritative, now, wall_ms)
@@ -1315,31 +1498,8 @@ impl LaneEngine {
         {
             return Some((target, "matching_combat_cast"));
         }
-        // A residual combat flag is a no-loot gate, not proof of another
-        // attacker. Allow a recent credited death one existing response-window
-        // bound to settle. Do not extend it on a duplicate credit or new tick.
-        if self.player_combat_flag() {
-            return self
-                .post_combat_loot
-                .iter()
-                .find(|queued| {
-                    queued.credited_at.is_some_and(|credited| {
-                        now.saturating_duration_since(credited)
-                            < combat_evidence::RECOVERY_CAST_RESPONSE_WAIT
-                    }) && (self.queued_corpse_ready(queued, now)
-                        || self.credited_observation_wait(queued, now))
-                })
-                .map(|queued| (queued.target, "residual_combat_flag"));
-        }
-        // Never delay an already eligible alternative corpse just because a
-        // different credited kill is awaiting exact death/position evidence.
-        if self.ready_post_combat_corpse(now, None).is_none() {
-            return self
-                .post_combat_loot
-                .iter()
-                .find(|queued| self.credited_observation_wait(queued, now))
-                .map(|queued| (queued.target, "death_observation_grace"));
-        }
+        // Missing death/position or a residual combat flag keeps this
+        // corpse ineligible but must not park otherwise valid quest work.
         None
     }
 
@@ -1372,6 +1532,10 @@ impl LaneEngine {
     /// Shared post-combat scheduler. Mission-specific collection work uses the same
     /// arrival, dispatch, and server-confirmation paths as these ordinary corpses.
     pub(super) async fn tick_global_corpse_loot(&mut self) -> Option<bool> {
+        self.refresh_owned_stop();
+        if self.pending_owned_stop.is_some() {
+            return None;
+        }
         self.release_terminal_pending_combat();
         if self.loot_lifecycle.movement_handoff.is_some_and(|handoff| {
             !handoff.handoff.context_matches(&self.state)
@@ -1412,7 +1576,7 @@ impl LaneEngine {
         let now = Instant::now();
         let wall_ms = Millis::wall_clock_now().0;
         if let Some((target, reason)) = self.credited_corpse_settlement(&snapshot, now, wall_ms) {
-            let message = format!("corpse {target} awaiting bounded settlement: {reason}");
+            let message = format!("corpse {target} awaiting cast evidence: {reason}");
             if self.last_wait_reason.as_deref() != Some(message.as_str()) {
                 self.diagnostic(
                     DiagnosticStream::Transition,
@@ -1421,7 +1585,7 @@ impl LaneEngine {
                 );
             }
             self.waiting(message);
-            return Some(true);
+            return None;
         }
         // Preserve the hard combat flag and generic no-loot cast rule. A
         // settlement wait never authorizes loot or advances its handoff.
@@ -1443,30 +1607,17 @@ impl LaneEngine {
         if self.physical_loot_blocks_new() {
             self.loot_lifecycle.movement_handoff = None;
         }
-        // Local movement ownership was released, but a queued stop is not
-        // the server's stop acknowledgement. Do not start another approach
-        // until the operational pose is stationary, or defer the corpse on
-        // a bounded timeout. Predicted stationarity is not treated as server
-        // evidence; normal range/loot confirmation still applies afterward.
+        // A queued physical stop is not a stationary server pose. Preserve its
+        // exact evidence fence but let alternate, nonconflicting tasks run.
         if let Some(handoff) = self.loot_lifecycle.movement_handoff {
-            let now = Instant::now();
             if self.handoff_stationary(handoff.handoff, &state.position) {
                 self.loot_lifecycle.movement_handoff = None;
-            } else if now >= handoff.deadline {
-                self.loot_lifecycle.movement_handoff = None;
-                self.unconfirmed_arrival_targets
-                    .insert(handoff.target, now + LOOT_HANDOFF_RETRY);
+            } else {
                 self.waiting(format!(
-                    "corpse {} deferred: movement stop remains unconfirmed",
+                    "corpse {} deferred until stationary pose evidence",
                     handoff.target
                 ));
                 return None;
-            } else {
-                self.waiting(format!(
-                    "corpse {} awaiting a stationary pose after quest-search handoff",
-                    handoff.target
-                ));
-                return Some(true);
             }
         }
         if matches!(
@@ -1478,7 +1629,7 @@ impl LaneEngine {
             )
         ) && self.pending_quest_action_blocks()
         {
-            return Some(true);
+            return None;
         }
         if self.physical_loot_blocks_new()
             || self.pending_quest_action.is_some()
@@ -1514,7 +1665,7 @@ impl LaneEngine {
         }
         let Some(target) = self.ready_post_combat_corpse(now, None) else {
             let target = self.post_combat_loot.front()?.target;
-            self.waiting(format!("post-combat corpse {target} is waiting for death evidence or an interaction/loot retry delay"));
+            self.waiting(format!("post-combat corpse {target} is deferred pending death or changed loot eligibility evidence"));
             return None;
         };
         if self.pending_movement.is_some() {
@@ -1532,17 +1683,14 @@ impl LaneEngine {
             if let Some(stop) = &self.pending_owned_stop {
                 self.pending_corpse_stop_arrival = Some((target, stop.handoff));
             }
-            self.loot_lifecycle.movement_handoff = Some(CorpseMovementHandoff {
-                target,
-                deadline: Instant::now() + LOOT_HANDOFF_WAIT,
-                handoff,
-            });
+            self.loot_lifecycle.movement_handoff = Some(CorpseMovementHandoff { target, handoff });
             return Some(true);
         }
         let baseline_generation = self.state.authoritative.inventory.bot_loot_generation;
         tracing::info!(lane=?self.state.lane, ?target, baseline_generation, "global post-combat corpse loot selected before next mission target");
-        Some(
-            self.dispatch_quest_semantic(
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let running = self
+            .dispatch_quest_semantic(
                 GameplayCommand::Loot(target),
                 PendingQuestAction::CorpseLoot {
                     target,
@@ -1550,109 +1698,151 @@ impl LaneEngine {
                     started: now,
                 },
             )
-            .await,
-        )
+            .await;
+        // An unsuccessful admission did not consume a gameplay action.
+        (!running || self.last_dispatch != DispatchOutcome::Rejected).then_some(running)
+    }
+
+    fn loot_deferral_evidence(&self, target: EntityId) -> LootDeferralEvidence {
+        let state = &self.state.authoritative;
+        let entity = state.entities.0.get(&target);
+        LootDeferralEvidence {
+            character: state.session.character_guid,
+            target_position: entity.and_then(|entity| entity.position),
+            target_health: entity.and_then(|entity| entity.health),
+            target_ready: entity.map(|entity| (entity.interactable, entity.resource_node_ready)),
+            player_position: self.active_mover_position(),
+            free_slots: state
+                .inventory
+                .free_slots_authoritative
+                .then_some(state.inventory.free_slots),
+        }
+    }
+
+    pub(super) fn loot_target_deferred(&self, target: EntityId) -> bool {
+        let Some(deferral) = self.loot_retry_after.get(&target) else {
+            return false;
+        };
+        // An explicitly failed exact corpse release can authorize a DIFFERENT
+        // spatial approach, not an equivalent loot request from the same pose.
+        if !deferral.full_bag && self.tight_corpse_retry_range(target).is_some() {
+            return false;
+        }
+        deferral.blocks(self.loot_deferral_evidence(target))
+    }
+
+    pub(super) fn defer_full_bag_loot(&mut self, target: EntityId) {
+        self.loot_retry_after.insert(
+            target,
+            LootDeferral {
+                attempts: u8::MAX,
+                full_bag: true,
+                evidence: self.loot_deferral_evidence(target),
+            },
+        );
     }
 
     pub(super) fn defer_unconfirmed_bot_loot(&mut self, target: EntityId) {
         if self.bag_full_loot_targets.contains(&target) {
             return;
         }
-        let recovery =
-            self.observe_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
-        let attempts = self
-            .loot_retry_after
-            .get(&target)
-            .map_or(1, |(attempts, _)| attempts.saturating_add(1));
-        let delay = if matches!(
-            recovery,
-            Some(progress_watchdog::Recovery::SuppressLoot { .. })
-        ) {
-            None
-        } else {
-            match attempts {
-                1 => Some(Duration::from_secs(2)),
-                2 => Some(Duration::from_secs(5)),
-                3 => Some(Duration::from_secs(10)),
-                4 => Some(Duration::from_secs(20)),
-                _ => None,
+        let evidence = self.loot_deferral_evidence(target);
+        let attempts = self.loot_retry_after.get(&target).map_or(1, |previous| {
+            if previous.blocks(evidence) {
+                previous.attempts.saturating_add(1)
+            } else {
+                1
             }
-        };
+        });
+        let _ = self.observe_progress(ProgressActivity::Loot, target, ProgressOutcome::Unconfirmed);
         self.loot_retry_after.insert(
             target,
-            (attempts, delay.map(|delay| Instant::now() + delay)),
+            LootDeferral {
+                attempts,
+                full_bag: false,
+                evidence,
+            },
         );
-        self.diagnostic(
-            DiagnosticStream::Transition,
-            "progress_recovery",
-            serde_json::json!({"activity":"loot","entity":target,"action": if delay.is_some() {"defer_loot"} else {"suppress_loot"},"attempts":attempts,"retry_ms":delay.map(|duration|duration.as_millis())}),
+        self.diagnostic(DiagnosticStream::Transition, "progress_recovery",
+            serde_json::json!({"activity":"loot","entity":target,"action":"defer_loot_until_changed_evidence","attempts":attempts}));
+    }
+
+    pub(super) fn chest_target_deferred(&self, target: EntityId) -> bool {
+        self.chest_loot_retry_after
+            .get(&target)
+            .is_some_and(|deferral| deferral.blocks(self.loot_deferral_evidence(target)))
+    }
+
+    pub(super) fn defer_chest_loot(&mut self, target: EntityId) {
+        self.chest_loot_retry_after.insert(
+            target,
+            LootDeferral {
+                attempts: 1,
+                full_bag: false,
+                evidence: self.loot_deferral_evidence(target),
+            },
         );
     }
 
-    fn release_typed_loot_uncertainty_if_proven(&mut self) {
-        if self.loot_lifecycle.open.is_some() {
-            return;
-        }
+    /// Clear only the local physical projection on a newer proxy snapshot
+    /// that proves the exact old lease cannot remain. This is not a semantic
+    /// close, inventory gain, or quest progress observation.
+    pub(super) fn reconcile_bot_loot(&mut self) {
         let Some(window) = self.loot_lifecycle.typed_window else {
             return;
         };
-        if self.loot_lifecycle.uncertain != Some(window.key.target) {
+        if window.physical_cleared
+            || !self.physical_loot_snapshot.is_some_and(|physical| {
+                physical.revision > window.physical_revision
+                    && (physical.writer > window.key.writer
+                        || (physical.writer == window.key.writer && physical.lease.is_none()))
+            })
+        {
             return;
         }
-        if self.physical_loot_snapshot.is_some_and(|physical| {
-            physical.revision > window.physical_revision
-                && (physical.writer > window.key.writer
-                    || (physical.writer == window.key.writer && physical.lease.is_none()))
-        }) {
-            self.loot_lifecycle.uncertain = None;
-            self.loot_lifecycle.typed_window = None;
-            self.diagnostic(DiagnosticStream::Transition,"loot_physical_clear_after_semantic_timeout",serde_json::json!({"action_id":window.key.action.get(),"target":window.key.target.get(),"completion_confirmed":false}));
+        let inventory = &mut self.state.authoritative.inventory;
+        if inventory.current_loot == Some(window.key.target)
+            && inventory.current_loot_owner == Some(LootOwnership::Bot)
+            && inventory.bot_loot_generation == window.generation
+        {
+            inventory.current_loot = None;
+            inventory.current_loot_owner = None;
         }
+        self.loot_lifecycle.open = None;
+        self.loot_lifecycle.uncertain = None;
+        if let Some(window) = self.loot_lifecycle.typed_window.as_mut() {
+            window.physical_cleared = true;
+        }
+        self.loot_lifecycle.completed = None;
+        self.diagnostic(DiagnosticStream::Transition, "loot_physical_clear_without_semantic_close",
+            serde_json::json!({"action_id":window.key.action.get(),"target":window.key.target.get(),"completion_confirmed":false}));
     }
 
-    pub(super) fn expire_bot_loot(&mut self, now: Instant) {
-        self.release_typed_loot_uncertainty_if_proven();
-        let Some(target) = self
-            .loot_lifecycle
-            .expire(&mut self.state.authoritative.inventory, now)
-        else {
-            return;
-        };
-        if self
-            .loot_lifecycle
-            .typed_window
-            .is_some_and(|window| window.key.target == target)
+    /// Pending semantic work may defer; an unresolved physical request stays
+    /// fenced until its exact terminal result or explicit writer/world retirement.
+    pub(super) fn pending_loot_unresolved(&self, target: EntityId, baseline: u64) -> bool {
+        if self.pending_loot_awaits_close(target, baseline)
+            || self
+                .physical_loot_snapshot
+                .is_some_and(|physical| physical.lease.is_some_and(|lease| lease.target == target))
         {
-            // Missing typed close is uncertainty, not a target-only rejection
-            // of a newer action. Existing exact semantic timers own their
-            // pending work; only scheduling quarantine may be released.
-            self.release_typed_loot_uncertainty_if_proven();
-            return;
+            return true;
         }
-        if matches!(self.pending_quest_action, Some(PendingQuestAction::Loot { target: id, .. } | PendingQuestAction::CorpseLoot { target: id, .. }) if id == target)
-        {
-            self.pending_quest_action = None;
-        }
-        self.remove_queued_corpse(target);
-        self.expire_debug_processing_loot(target);
-        self.defer_unconfirmed_bot_loot(target);
-        let state = &self.state.authoritative;
-        let last_observed_corpse_looting_pose = state
-            .session
-            .character_guid
-            .and_then(|player| state.entities.0.get(&EntityId(player)))
-            .and_then(|player| player.unit_flags)
-            .map(|flags| flags & CORPSE_LOOTING_POSE != 0);
-        self.diagnostic(
-            DiagnosticStream::Transition,
-            "loot_close_timeout",
-            serde_json::json!({
-                "target": target,
-                "server_close_confirmed": false,
-                "reopen_blocked": true,
-                "last_observed_corpse_looting_pose": last_observed_corpse_looting_pose,
-            }),
-        );
+        self.loot_admission_intents.iter().any(|intent| {
+            use wow_control_proto::LootSemanticPhase as P;
+            if intent.target != target || !intent.physical_context.matches(&self.state) {
+                return false;
+            }
+            if matches!(
+                intent.phase,
+                Some(P::RejectedBeforeWrite | P::InitialRejected { .. } | P::Closed { .. })
+            ) {
+                return false;
+            }
+            // Physical clearance permits other targets, not an equivalent
+            // retry. Actual writer retirement is a terminal physical edge.
+            !self.local_loot_writer_retired(intent)
+        })
     }
 }
 
@@ -1681,7 +1871,7 @@ mod fixtures {
             lifecycle.observe(&state.inventory, &interrupted, now);
             reduce(&mut state, interrupted);
             assert!(!lifecycle.completed(target, 0));
-            assert!(!lifecycle.blocks_open(&state.inventory));
+            assert_eq!(lifecycle.blocks_open(&state.inventory), !server_confirmed);
             assert_eq!(
                 state.inventory.bot_loot_generation,
                 baseline + u64::from(server_confirmed)
@@ -1708,85 +1898,237 @@ mod fixtures {
     }
 
     #[test]
-    fn repeated_bot_open_confirms_only_if_a_matching_close_arrives_before_original_deadline() {
-        for close_in_time in [false, true] {
-            let now = Instant::now();
-            let target = EntityId(1);
-            let mut lifecycle = LootLifecycle::default();
-            let mut state = wow_state::AuthoritativeState::default();
-            let open = ProtocolObservation::LootOpened {
-                target,
-                ownership: LootOwnership::Bot,
-            };
-            for opened_at in [now, now + Duration::from_secs(4)] {
-                lifecycle.observe(&state.inventory, &open, opened_at);
-                reduce(&mut state, open.clone());
-            }
-            let close = ProtocolObservation::LootClosed {
-                ownership: LootOwnership::Bot,
-            };
-            assert!(
-                lifecycle.awaits_close(target, 1),
-                "the repeat uses the current generation"
-            );
-            if close_in_time {
-                lifecycle.observe(&state.inventory, &close, now + Duration::from_secs(4));
-                reduce(&mut state, close);
-                assert!(lifecycle.completed(target, 1));
-                assert!(!lifecycle.blocks_open(&state.inventory));
-            } else {
-                assert_eq!(
-                    lifecycle.expire(&mut state.inventory, now + CLOSE_TIMEOUT),
-                    Some(target)
-                );
-                assert!(state.inventory.current_loot.is_none());
-                assert!(lifecycle.blocks_open(&state.inventory));
-                assert!(!lifecycle.completed(target, 1));
-            }
-        }
-    }
-
-    #[test]
-    fn matching_close_only_and_timeout_keeps_inventory_without_fabricating_close() {
+    fn repeated_bot_open_keeps_exact_generation_until_matching_close() {
         let now = Instant::now();
+        let target = EntityId(1);
         let mut lifecycle = LootLifecycle::default();
-        let mut world = wow_state::AuthoritativeState::default();
-        let a = EntityId(1);
-        let b = EntityId(2);
-        let opened = |target, ownership| ProtocolObservation::LootOpened { target, ownership };
-        lifecycle.observe(&world.inventory, &opened(a, LootOwnership::Bot), now);
-        reduce(&mut world, opened(a, LootOwnership::Bot));
-        world.inventory.items.insert(7, 3);
-        assert_eq!(
-            lifecycle.expire(&mut world.inventory, now + Duration::from_secs(4)),
-            None
-        );
-        assert_eq!(
-            lifecycle.expire(&mut world.inventory, now + CLOSE_TIMEOUT),
-            Some(a)
-        );
-        assert_eq!(world.inventory.count(7), 3);
-        assert!(lifecycle.blocks_open(&world.inventory));
-        assert!(!lifecycle.completed(a, 0));
+        let mut state = wow_state::AuthoritativeState::default();
+        let open = ProtocolObservation::LootOpened {
+            target,
+            ownership: LootOwnership::Bot,
+        };
+        for at in [now, now + Duration::from_secs(60)] {
+            lifecycle.observe(&state.inventory, &open, at);
+            reduce(&mut state, open.clone());
+        }
+        assert!(lifecycle.awaits_close(target, 1));
+        assert!(lifecycle.blocks_open(&state.inventory));
+        assert!(!lifecycle.completed(target, 1));
         let close = ProtocolObservation::LootClosed {
             ownership: LootOwnership::Bot,
         };
-        lifecycle.observe(&world.inventory, &close, now);
-        reduce(&mut world, close.clone());
-        assert!(!lifecycle.completed(a, 0));
-        assert!(!lifecycle.blocks_open(&world.inventory));
-        lifecycle.observe(&world.inventory, &opened(b, LootOwnership::Bot), now);
-        reduce(&mut world, opened(b, LootOwnership::Bot));
-        lifecycle.observe(&world.inventory, &close, now);
-        reduce(&mut world, close);
-        assert!(lifecycle.completed(b, 0));
-        assert!(!lifecycle.completed(a, 0));
+        lifecycle.observe(&state.inventory, &close, now + Duration::from_secs(120));
+        reduce(&mut state, close);
+        assert!(lifecycle.completed(target, 1));
+        assert!(!lifecycle.blocks_open(&state.inventory));
+    }
+
+    #[test]
+    fn unconfirmed_window_preserves_inventory_and_physical_fence() {
+        let now = Instant::now();
+        let mut lifecycle = LootLifecycle::default();
+        let mut world = wow_state::AuthoritativeState::default();
+        let target = EntityId(1);
+        let open = ProtocolObservation::LootOpened {
+            target,
+            ownership: LootOwnership::Bot,
+        };
+        lifecycle.observe(&world.inventory, &open, now);
+        reduce(&mut world, open);
+        world.inventory.items.insert(7, 3);
+        assert_eq!(world.inventory.current_loot, Some(target));
+        assert_eq!(world.inventory.count(7), 3);
+        assert!(lifecycle.blocks_open(&world.inventory));
+        assert!(!lifecycle.completed(target, 0));
     }
 }
 
 #[cfg(test)]
 mod movement_handoff_tests {
     use super::*;
+
+    #[test]
+    fn direct_loot_admission_fences_before_binding_and_reopens_only_on_physical_evidence() {
+        use super::super::tests::test_engine;
+        use wow_control_proto::{
+            LootAdmissionKey, LootQueueBinding, LootSemanticPhase as P, PhysicalLootKind,
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        let (mut engine, _) = test_engine(Mission::quest(MissionId(1)), state);
+        let stamp = engine.state.stamp();
+        let target = EntityId(77);
+        let action = SendableAction::from_validated(ValidatedAction {
+            id: ActionId(99),
+            task: TaskId(1),
+            origin: PlanOrigin::SystemPolicy,
+            stamp,
+            command: GameplayCommand::Loot(target),
+        });
+        // Simulate the exact local Sent boundary; this test exercises
+        // admission receipts independently of the transport validator.
+        engine.record_local_loot_sent(engine.capture_local_loot_intent(&action));
+        assert!(engine.local_loot_receipt_pending());
+        let mut physical = engine.physical_loot_snapshot.unwrap();
+        physical.writer = 2;
+        physical.revision = 2;
+        engine.observe_physical_loot(physical);
+        assert!(
+            engine.local_loot_receipt_pending(),
+            "unbound intent may still be admitted by the new writer"
+        );
+        let key = LootAdmissionKey {
+            account: wow_domain::AccountId(1),
+            lane: engine.state.lane,
+            worker: engine.state.worker,
+            writer: 2,
+            world: 1,
+            owner: stamp.ownership,
+            epoch: stamp.movement,
+            action: action.id(),
+            sequence: 1,
+            target,
+            kind: PhysicalLootKind::Direct,
+        };
+        engine.bind_loot_queue(LootQueueBinding {
+            key,
+            submitted_stamp: stamp,
+        });
+        assert!(engine.local_loot_receipt_pending());
+        engine.observe_exact_loot_semantic(wow_control_proto::LootSemanticEvent {
+            key,
+            phase: P::PrimaryWritten {
+                physical_revision: 3,
+            },
+        });
+        assert!(engine.local_loot_receipt_pending());
+        engine.observe_exact_loot_semantic(wow_control_proto::LootSemanticEvent {
+            key,
+            phase: P::AuthorityRevoked,
+        });
+        assert!(
+            engine.local_loot_receipt_pending(),
+            "authority revocation is not a close"
+        );
+        physical.revision = 3;
+        engine.observe_physical_loot(physical);
+        assert!(
+            engine.local_loot_receipt_pending(),
+            "same revision cannot prove clearance"
+        );
+        physical.revision = 4;
+        engine.observe_physical_loot(physical);
+        assert!(
+            !engine.local_loot_receipt_pending(),
+            "other targets may use a newer clear writer snapshot"
+        );
+        assert!(
+            engine.pending_loot_unresolved(target, 0),
+            "same unresolved loot must not reissue"
+        );
+        assert!(!engine.pending_loot_unresolved(EntityId(78), 0));
+        assert!(!engine.pending_loot_completed(target, 0));
+        physical.writer = 3;
+        physical.revision = 5;
+        engine.observe_physical_loot(physical);
+        assert!(
+            !engine.pending_loot_unresolved(target, 0),
+            "actual writer retirement closes the physical fence"
+        );
+        assert!(!engine.pending_loot_completed(target, 0));
+    }
+
+    #[tokio::test]
+    async fn unresolved_shared_stop_defers_ready_corpse_without_consuming_scheduler() {
+        use super::super::tests::test_engine;
+        use wow_state::entities::{EntityKind, EntityState};
+        let player = EntityId(1);
+        let target = EntityId(77);
+        let origin = WorldPosition {
+            map: 1,
+            ..Default::default()
+        };
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(player.0);
+        state.position.player = Some(origin);
+        state.position.provenance = MovementProvenance::Server;
+        state.position.client_time = 12;
+        state.entities.0.insert(
+            player,
+            EntityState {
+                id: player,
+                kind: EntityKind::Player,
+                position: Some(origin),
+                health: Some((100, 100)),
+                unit_flags: Some(0),
+                mount_display_id: Some(0),
+                ..Default::default()
+            },
+        );
+        let corpse = EntityState {
+            id: target,
+            kind: EntityKind::Unit,
+            position: Some(origin),
+            health: Some((0, 100)),
+            ..Default::default()
+        };
+        state.entities.0.insert(target, corpse.clone());
+        let (mut engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), state);
+        assert!(engine.queue_post_combat_corpse(
+            target,
+            Some(corpse),
+            CorpseAdmission::ObservedDeath
+        ));
+        assert_eq!(
+            engine.ready_post_combat_corpse(Instant::now(), None),
+            Some(target)
+        );
+        let handoff = MovementHandoff::capture(&engine.state, true);
+        engine.arm_owned_stop(handoff, PlanOrigin::SystemPolicy);
+        let stop = engine
+            .pending_owned_stop
+            .as_mut()
+            .expect("physical stop must be armed");
+        stop.action = Some(ActionId(99));
+        stop.actor_accepted = true;
+        for _ in 0..3 {
+            assert_eq!(engine.tick_global_corpse_loot().await, None);
+            assert!(
+                engine
+                    .post_combat_loot
+                    .iter()
+                    .any(|queued| queued.target == target)
+            );
+            assert_eq!(
+                engine.pending_owned_stop.as_ref().unwrap().action,
+                Some(ActionId(99))
+            );
+            assert!(proxy.try_recv().is_err());
+        }
+        // Even a new server pose cannot prove the queued stop has been
+        // written. A mismatched receipt cannot release it either.
+        engine.state.authoritative.position.client_time = 13;
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_some());
+        engine.observe_owned_stop_written(ActionId(98), player, 0, 13);
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_some());
+        // The exact write followed by a newer server pose settles the
+        // obligation without claiming any corpse collection.
+        engine.observe_owned_stop_written(ActionId(99), player, 0, 13);
+        engine.state.authoritative.position.client_time = 14;
+        engine.refresh_owned_stop();
+        assert!(engine.pending_owned_stop.is_none());
+        assert_eq!(
+            engine.ready_post_combat_corpse(Instant::now(), None),
+            Some(target)
+        );
+        assert!(!engine.looted_corpses.contains(&target));
+    }
+
     #[test]
     fn handoff_requires_stationary_evidence_and_does_not_equate_queue_with_server_stop() {
         let mut position = wow_state::position::PositionState {

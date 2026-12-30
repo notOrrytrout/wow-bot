@@ -46,10 +46,54 @@ pub struct BankDepositCandidate {
     pub backpack_slot: u8,
 }
 
+/// One whole observed base-bank stack useful to the current reviewed recipe.
+pub fn reagent_withdrawals(
+    snapshot: &Snapshot,
+    recipe: u32,
+    banker: EntityId,
+) -> Vec<wow_state::inventory::BankItemInstance> {
+    use crate::gathering::{craft_action, crafting::craft_recipe, materials};
+    let inventory = &snapshot.state.inventory;
+    if !inventory.bank.authoritative
+        || inventory.bank.banker != Some(banker)
+        || !inventory.free_slots_authoritative
+        || inventory.free_slots == 0
+        || !bank_work_allowed(snapshot)
+        || !trusted_nearby_bankers(snapshot).contains(&banker)
+        || !matches!(
+            craft_action::ready(snapshot, recipe),
+            Err("craft_reagents_missing")
+        )
+    {
+        return Vec::new();
+    }
+    let (Some(recipe), Some(bank)) = (craft_recipe(recipe), &inventory.bank_items) else {
+        return Vec::new();
+    };
+    bank.values()
+        .copied()
+        .filter(|entry| {
+            (39..=66).contains(&entry.bank_slot)
+                && entry.guid.0 != 0
+                && entry.count != 0
+                && recipe.reagents.iter().any(|&(item, needed)| {
+                    item == entry.item
+                        && entry.count
+                            <= needed.saturating_sub(materials::backpack_count(snapshot, item))
+                })
+        })
+        .collect()
+}
+
+pub fn observed_bank_bag_pressure(snapshot: &Snapshot) -> bool {
+    let inventory = &snapshot.state.inventory;
+    inventory.instances_authoritative
+        && inventory.free_slots_authoritative
+        && inventory.free_slots <= BANK_BAG_PRESSURE_FREE_SLOTS
+}
+
 pub fn bag_pressure_requires_bank(snapshot: &Snapshot) -> bool {
-    bank_work_allowed(snapshot)
-        && snapshot.state.inventory.instances_authoritative
-        && snapshot.state.inventory.free_slots <= BANK_BAG_PRESSURE_FREE_SLOTS
+    bank_work_allowed(snapshot) && observed_bank_bag_pressure(snapshot)
 }
 
 pub fn trusted_nearby_bankers(snapshot: &Snapshot) -> Vec<EntityId> {
@@ -82,10 +126,9 @@ pub fn remembered_banker_destination(
     snapshot: &Snapshot,
     remembered: &BTreeMap<u32, (wow_domain::WorldPosition, std::time::Instant)>,
     now: std::time::Instant,
-    max_age: std::time::Duration,
     max_distance: f32,
 ) -> Option<wow_domain::WorldPosition> {
-    crate::travel::remembered_service_destination(snapshot, remembered, now, max_age, max_distance)
+    crate::travel::remembered_service_destination(snapshot, remembered, now, max_distance)
 }
 
 /// Choose backpack trade goods for one validated deposit action.
@@ -330,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn remembered_banker_location_requires_current_map_recent_observation_and_short_range() {
+    fn remembered_banker_location_requires_current_map_valid_observation_and_short_range() {
         let now = std::time::Instant::now();
         let mut state = AuthoritativeState::default();
         state.position.player = Some(WorldPosition {
@@ -346,13 +389,7 @@ mod tests {
         };
         let memory = BTreeMap::from([(4, (position, now))]);
         assert_eq!(
-            remembered_banker_destination(
-                &snapshot,
-                &memory,
-                now,
-                std::time::Duration::from_secs(30 * 60),
-                30.0,
-            ),
+            remembered_banker_destination(&snapshot, &memory, now, 30.0,),
             Some(position)
         );
         assert_eq!(
@@ -360,7 +397,6 @@ mod tests {
                 &snapshot,
                 &BTreeMap::from([(3, (position, now))]),
                 now,
-                std::time::Duration::from_secs(30 * 60),
                 30.0,
             ),
             None
@@ -370,7 +406,16 @@ mod tests {
                 &snapshot,
                 &memory,
                 now + std::time::Duration::from_secs(30 * 60 + 1),
-                std::time::Duration::from_secs(30 * 60),
+                30.0,
+            ),
+            Some(position)
+        );
+        let future = now + std::time::Duration::from_secs(1);
+        assert_eq!(
+            remembered_banker_destination(
+                &snapshot,
+                &BTreeMap::from([(4, (position, future))]),
+                now,
                 30.0,
             ),
             None
@@ -380,13 +425,7 @@ mod tests {
             ..position
         };
         assert_eq!(
-            remembered_banker_destination(
-                &snapshot,
-                &BTreeMap::from([(4, (far, now))]),
-                now,
-                std::time::Duration::from_secs(30 * 60),
-                30.0,
-            ),
+            remembered_banker_destination(&snapshot, &BTreeMap::from([(4, (far, now))]), now, 30.0,),
             None
         );
     }

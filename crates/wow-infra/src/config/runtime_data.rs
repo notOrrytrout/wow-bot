@@ -48,6 +48,15 @@ pub struct RuntimeConfig {
     pub runtime_tuning: RuntimeTuning,
 }
 
+#[derive(Clone, Debug, Default)]
+struct IgnoredLegacyTuning;
+
+fn ignore_legacy_tuning<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<IgnoredLegacyTuning, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| IgnoredLegacyTuning)
+}
+
 /// Settings that tune autonomous movement and maintenance behavior.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -103,11 +112,26 @@ pub struct MaintenanceTuning {
     pub mount_min_travel_yards: u32,
     /// Deposit safe profession materials when backpack space is critically low.
     pub auto_bank_deposit_enabled: bool,
+    /// Explicitly verified realm-specific terms. Absent by default; never infer loaded fees from source defaults.
+    pub auction_fee_terms: Option<AuctionFeeTerms>,
     /// Bootstrap selected profession skills when a safe matching trainer is nearby.
     pub auto_professions_enabled: bool,
     pub professions: ProfessionTrainingSelection,
     /// Item IDs that automatic bank deposits must keep in the backpack.
     pub bank_keep_item_ids: Vec<u32>,
+}
+
+/// No auction mutation is enabled merely by supplying terms. A future
+/// listing dispatcher must also match this realm and live auction-house ID.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionFeeTerms {
+    pub realm: String,
+    pub house: u32,
+    /// Effective verified 12-hour deposit percent (not the raw DBC base percent).
+    pub deposit_percent: u32,
+    pub cut_percent: u32,
+    pub minimum_deposit: u32,
 }
 
 /// Missing configuration preserves class-based primary defaults. An explicit
@@ -189,8 +213,14 @@ where
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupTuning {
-    /// Time a non-tank waits after a group target is observed engaged.
-    pub threat_delay_ms: u64,
+    // Legacy input is accepted for existing profiles, never retained or emitted.
+    #[serde(
+        default,
+        rename = "threat_delay_ms",
+        skip_serializing,
+        deserialize_with = "ignore_legacy_tuning"
+    )]
+    _legacy_threat_delay: IgnoredLegacyTuning,
     pub loot: GroupLootTuning,
 }
 
@@ -213,17 +243,6 @@ impl GroupLootTuning {
     }
 }
 
-impl GroupTuning {
-    pub const MIN_THREAT_DELAY_MS: u64 = 1;
-    pub const MAX_THREAT_DELAY_MS: u64 = 30_000;
-
-    /// Keep user configuration within a short, nonzero wait window.
-    pub fn threat_delay_ms(&self) -> u64 {
-        self.threat_delay_ms
-            .clamp(Self::MIN_THREAT_DELAY_MS, Self::MAX_THREAT_DELAY_MS)
-    }
-}
-
 impl Default for MovementTuning {
     fn default() -> Self {
         Self {
@@ -243,6 +262,7 @@ impl Default for MaintenanceTuning {
             auto_mailbox_travel_enabled: false,
             mount_min_travel_yards: 80,
             auto_bank_deposit_enabled: true,
+            auction_fee_terms: None,
             auto_professions_enabled: true,
             professions: ProfessionTrainingSelection::default(),
             bank_keep_item_ids: Vec::new(),
@@ -253,7 +273,7 @@ impl Default for MaintenanceTuning {
 impl Default for GroupTuning {
     fn default() -> Self {
         Self {
-            threat_delay_ms: 1_500,
+            _legacy_threat_delay: IgnoredLegacyTuning,
             loot: GroupLootTuning::default(),
         }
     }
@@ -305,6 +325,18 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert_eq!(config.handshake_timeout_ms, 10_000);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["handshake_timeout_ms"],
+            10_000
+        );
+        assert!(
+            super::super::validation::validate(&RuntimeConfig {
+                handshake_timeout_ms: 0,
+                ..config.clone()
+            })
+            .is_err()
+        );
         assert_eq!(
             config.runtime_tuning.movement.travel_speed_form_min_yards,
             30
@@ -321,19 +353,26 @@ mod tests {
                 .bank_keep_item_ids
                 .is_empty()
         );
-        assert_eq!(config.runtime_tuning.group.threat_delay_ms(), 1_500);
+        assert!(
+            serde_json::to_value(&config.runtime_tuning.group)
+                .unwrap()
+                .get("threat_delay_ms")
+                .is_none()
+        );
     }
 
     #[test]
-    fn group_threat_delay_is_configurable_and_bounded() {
-        let tuning: GroupTuning = serde_json::from_str(r#"{"threat_delay_ms":4200}"#).unwrap();
-        assert_eq!(tuning.threat_delay_ms(), 4_200);
-
-        let too_short: GroupTuning = serde_json::from_str(r#"{"threat_delay_ms":0}"#).unwrap();
-        assert_eq!(too_short.threat_delay_ms(), 1);
-
-        let too_long: GroupTuning = serde_json::from_str(r#"{"threat_delay_ms":60000}"#).unwrap();
-        assert_eq!(too_long.threat_delay_ms(), 30_000);
+    fn group_legacy_threat_delay_is_ignored_and_never_serialized() {
+        for value in [
+            serde_json::json!(4200),
+            serde_json::json!(0),
+            serde_json::json!("obsolete"),
+        ] {
+            let tuning: GroupTuning =
+                serde_json::from_value(serde_json::json!({"threat_delay_ms":value})).unwrap();
+            let serialized = serde_json::to_value(tuning).unwrap();
+            assert!(serialized.get("threat_delay_ms").is_none());
+        }
     }
 
     #[test]

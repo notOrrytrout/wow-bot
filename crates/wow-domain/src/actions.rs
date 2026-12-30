@@ -81,10 +81,20 @@ pub enum PlanOrigin {
 #[serde(deny_unknown_fields)]
 pub struct DebugGameplayRequest {
     pub request_id: u64,
+    /// Last millisecond boundary for authorizing an unsent action. This does
+    /// not limit the lifetime of a receipt after dispatch.
     pub expires_unix_ms: u64,
     pub expected_run_id: String,
     pub expected_worker: WorkerGeneration,
     pub action: DebugGameplayAction,
+}
+
+impl DebugGameplayRequest {
+    pub const OPERATOR_AUTHORIZATION_MS: u64 = 5_000;
+
+    pub fn authorization_current(&self, now_unix_ms: u64) -> bool {
+        (1..=60_000).contains(&self.expires_unix_ms.saturating_sub(now_unix_ms))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,6 +227,8 @@ impl DebugPosture {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GameplayCommand {
+    AuctionInspect(Box<AuctionSurplusWork>),
+    AuctionListSurplus(Box<AuctionSurplusWork>),
     MoveTo(Vec3),
     FaceDirection {
         orientation: f32,
@@ -394,6 +406,12 @@ pub enum GameplayCommand {
         item_guid: EntityId,
         backpack_slot: u8,
     },
+    BankWithdraw {
+        banker: EntityId,
+        item: u32,
+        item_guid: EntityId,
+        bank_slot: u8,
+    },
     TradeRespond {
         generation: u64,
         open: bool,
@@ -484,6 +502,27 @@ pub enum MailTakeTarget {
     Attachment { low_guid: u32 },
 }
 
+/// Exact source and configured realm terms; price is derived only from the observed market.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuctionSurplusWork {
+    pub auctioneer: EntityId,
+    pub item_guid: EntityId,
+    pub item: u32,
+    pub count: u32,
+    pub slot: u8,
+    pub created_at: u64,
+    pub name: String,
+    pub vendor_unit: u32,
+    pub realm: String,
+    pub house: u32,
+    pub deposit_percent: u32,
+    pub cut_percent: u32,
+    pub minimum_deposit: u32,
+    pub wallet: u64,
+    pub reserve: u64,
+    pub carried_before: u32,
+}
+
 impl GameplayCommand {
     /// Commands tied to the current movement owner, epoch, and world.
     pub fn requires_movement_fence(&self) -> bool {
@@ -502,6 +541,9 @@ impl GameplayCommand {
                 | Self::TaxiActivate { .. }
                 | Self::VendorBuy { .. }
                 | Self::VendorSell { .. }
+                | Self::BankWithdraw { .. }
+                | Self::AuctionInspect(_)
+                | Self::AuctionListSurplus(_)
                 | Self::BindInn { .. }
                 | Self::GatherResource { .. }
                 | Self::SkinCorpse { .. }
@@ -565,8 +607,11 @@ impl PlanOrigin {
                     | GameplayCommand::VendorSell { .. }
                     | GameplayCommand::TradeAccept { .. }
                     | GameplayCommand::AuctionBuy { .. }
+                    | GameplayCommand::AuctionInspect(_)
+                    | GameplayCommand::AuctionListSurplus(_)
                     | GameplayCommand::MailTake { .. }
                     | GameplayCommand::BankDeposit { .. }
+                    | GameplayCommand::BankWithdraw { .. }
                     | GameplayCommand::BattlegroundJoinRandom
                     | GameplayCommand::BattlegroundStatus
                     | GameplayCommand::BattlegroundPort { .. }

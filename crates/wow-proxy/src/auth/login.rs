@@ -1,6 +1,6 @@
 use crate::crypt::session::SessionKey;
 use anyhow::{Context, Result, bail};
-use std::{net::Ipv4Addr, time::Duration};
+use std::net::Ipv4Addr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use wow_login_messages::{
@@ -63,21 +63,11 @@ pub struct UpstreamLogin {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthError {
-    Timeout,
     Transport(String),
     ChallengeRejected,
     ProofRejected,
     RealmListFailed,
     RealmMissing(String),
-}
-
-pub async fn with_handshake_timeout<F, T>(timeout: Duration, future: F) -> Result<T, AuthError>
-where
-    F: std::future::Future<Output = Result<T, AuthError>>,
-{
-    tokio::time::timeout(timeout, future)
-        .await
-        .map_err(|_| AuthError::Timeout)?
 }
 
 pub async fn upstream_login(config: &UpstreamAuthConfig, password: &str) -> Result<UpstreamLogin> {

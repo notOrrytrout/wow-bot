@@ -5,6 +5,15 @@ use wow_state::{Snapshot, entities::EntityKind};
 /// Battleground mission permission is checked by the caller and again by final
 /// action validation. Unknown positions and cross-map targets are ignored.
 pub fn select_hostile_player_target(snapshot: &Snapshot) -> Option<EntityId> {
+    select_hostile_player_target_matching(snapshot, |_| true)
+}
+
+/// Apply caller-specific admission before ranking so a rejected nearby
+/// candidate cannot hide another actionable hostile.
+pub fn select_hostile_player_target_matching(
+    snapshot: &Snapshot,
+    eligible: impl Fn(EntityId) -> bool,
+) -> Option<EntityId> {
     let player_position = snapshot.state.position.player?;
     if !super::is_wotlk_battleground_map(player_position.map) {
         return None;
@@ -12,11 +21,19 @@ pub fn select_hostile_player_target(snapshot: &Snapshot) -> Option<EntityId> {
 
     crate::selection::nearest_entity_id(snapshot.state.entities.0.iter().filter_map(
         |(id, entity)| {
-            if entity.kind != EntityKind::Player || !entity.hostile || entity.is_dead() {
+            // Server flags for unattackable, immune to players, or unselectable.
+            const NON_ATTACKABLE: u32 = 0x0000_0002 | 0x0000_0100 | 0x0001_0000 | 0x0200_0000;
+            if entity.kind != EntityKind::Player
+                || !entity.hostile
+                || entity.is_dead()
+                || entity
+                    .unit_flags
+                    .is_some_and(|flags| flags & NON_ATTACKABLE != 0)
+            {
                 return None;
             }
             let position = entity.position?;
-            (position.map == player_position.map)
+            (position.map == player_position.map && eligible(*id))
                 .then_some((*id, player_position.point.distance(position.point)))
         },
     ))

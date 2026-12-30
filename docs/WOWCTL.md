@@ -160,13 +160,14 @@ wowctl connection status 1 --offline --json
 
 This read-only check uses the latest supervisor report in `state/connection-<lane>.json` on all platforms. Select a numeric lane. Use the same data root as the supervisor. The supervisor replaces the file when observations change and refreshes it every five seconds.
 
-The live check returns exit code 0 for a fresh player connection with a ready worker, ready listeners, and confirmed world entry. It prints the report and returns 9 if the check fails. A report older than 12 seconds or dated in the future fails the check. Exit code 6 indicates missing or invalid evidence. An older supervisor cannot publish this file. Offline mode shows retained observations with live readiness set to null. A run filter must match the latest report.
+The live check returns exit code 0 when the current supervisor run and open worker generation route are verified and the retained report records a ready worker, ready listeners, and confirmed world entry. This is observed readiness, not a liveness guarantee. It prints the report and returns 9 if verification fails or current route evidence is unavailable. Age is diagnostic only. Exit code 6 indicates missing or invalid evidence. On systems without the local operator control socket, the file remains readable but live readiness is unknown. Offline mode also shows retained observations with live readiness set to null. A run filter must match the latest report.
 
 - `worker_startup_ready` records the startup handshake. `worker_transport_ready`
-  requires current-generation worker availability and fresh heartbeat;
-  `engine_snapshot_fresh` separately requires bounded-age retained evidence
+  requires a current-generation Ready event and open command route;
+  `engine_snapshot_current_generation_observed` separately records retained evidence
   matching the run, lane and worker generation (timestamp
-  `engine_snapshot_unix_ms`). `worker_ready` needs both current signals.
+  `engine_snapshot_unix_ms`). `worker_ready` combines both observations. Silence
+  alone does not revoke startup evidence or prove current liveness.
   These reports are diagnostics, not gameplay authority or proof of a
   successful current action.
 - Check `expected_realmlist` and `listeners` against the [client settings](../RUNNING.md#connect-a-player-for-in-game-commands).
@@ -304,14 +305,17 @@ Tentacli 15.3.2 pin. No live realm was contacted.
 
 ```sh
 wowctl events query Test4 --category navigation --since 60s --limit 200 --json
-wowctl events tail Test4 --category navigation,movement-heartbeats --follow --timeout 60s --jsonl
-wowctl events wait Test4 --type movement_step_rejected --timeout 30s --json
-wowctl events wait Test4 --type movement_route_rejected --since 5s --timeout 30s --json
+wowctl events tail Test4 --category navigation,movement-heartbeats --follow --jsonl
+wowctl events wait Test4 --type movement_step_rejected --json
+wowctl events wait Test4 --type movement_route_rejected --since 5s --follow --json
 wowctl events query 7 --offline --run RUN_ID --type movement_step_rejected --json
 ```
 
-`wait` looks for records timestamped at or after command initialization.
-Use `--since` for explicit lookback. Follow commands pin one run. Restart
+`wait` looks for records timestamped at or after command initialization and
+exits with code 5 if no match arrives within `--timeout` seconds (default 30).
+Use `--since` for explicit lookback. A tail follows until Ctrl-C or an optional
+`--timeout`. For captures, `--duration` or `--timeout` sets the measurement
+window, not an action timeout. Follow commands pin one run. Restart
 the command to select another run. An offline event query requires a numeric
 lane. It can select an older run only if records remain in the bounded
 scan window. Each lane has one replace-in-place snapshot, not a snapshot
@@ -349,7 +353,7 @@ and roster. Validation lists known ignored setting keys without their
 values and shows the resolved listener binds. Present invalid listener or
 limit values are rejected rather than silently replaced with defaults.
 Effective config and diff expose selected supervisor settings: tuning,
-worker queue capacity, and handshake timeout. They do not show the
+and worker queue capacity. They do not show the
 complete roster, credentials or worker overrides.
 
 ## Export and replay
@@ -376,7 +380,7 @@ Capture defaults to `--profile low-impact`: it starts at 100 ms, backs
 off while no new records arrive (up to 500 ms), and returns to 100 ms
 when events arrive. Use `--profile realtime` for a fixed 100 ms
 interval or `--poll-ms 250` for an explicit 100–500 ms override.
-The final scan runs at the capture deadline; sampling cadence does not
+The final scan runs at the end of the requested capture duration; sampling cadence does not
 discard records. The existing bounded capture and redaction rules apply.
 The command result includes CLI-side polling and retained-history counters.
 
@@ -487,21 +491,20 @@ for a normal client login instead of starting automatic bot sessions,
 also pass `--attended-only` to the supervisor. This leaves login and
 realm protection checks unchanged. The worker
 still requires an authorized in-world session and bot ownership. The CLI
-pins the request to a fresh run and worker snapshot. The worker rejects
+checks a snapshot no more than two seconds old and pins the request to the current run and worker generation. An unsent CLI command expires after five seconds. The worker rejects
 a paused lane, human control, or an existing cast it cannot safely interrupt.
 Use this on an approved private test realm.
 
 ```sh
 wowctl schema debug.action_submit --json
-wowctl debug action-submit 1 --execute --input action.json --timeout 40 --json
+wowctl debug action-submit 1 --execute --input action.json --json
 # Equivalent action admission using inline JSON instead of a file:
 wowctl debug action-submit 1 --execute --action-json '{"type":"emote","emote":"wave"}' --json
 ```
 
 The selector comes before action arguments. Submit exactly one of `--input`
 (file) or `--action-json` (inline JSON); typed shortcuts below already supply
-an action and do not take either input flag. `--timeout` is the observation
-wait limit in seconds (1–60; default 40). The request is still one action.
+an action and do not take either input flag. The request is still one action.
 
 For a known self-cast, the action has the form
 `{"type":"cast_self","spell":41}`. Here `41` is an example, not a spell
@@ -566,8 +569,10 @@ interaction stay in the normal policy loop; the debug sender cannot force
 them or send raw packets.
 
 A queue acknowledgment does not mean the worker executed the action.
-The CLI waits for a terminal worker event for its request only. Use the returned
-request ID to inspect that same request or list recent receipts:
+The CLI watches the correlated receipt for up to `--timeout` seconds (1–60,
+default 40). If no result arrives, the outcome is unknown. This wait does
+not cancel or repeat a submitted action. Use the returned request ID to inspect
+that same request or list recent receipts:
 
 ```sh
 wowctl debug action-status 1 --request-id 123 --json

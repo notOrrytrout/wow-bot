@@ -12,7 +12,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
 };
 use wow_domain::Vec3;
 
@@ -31,7 +30,23 @@ const MAX_CACHED_FACES: usize = 1_000_000;
 const MAX_MODEL_FACES: usize = MAX_CACHED_FACES;
 const MAX_QUERY_FACES: usize = 300_000;
 const MAX_QUERY_PLACEMENTS: usize = 256;
-const MAX_QUERY_TIME: Duration = Duration::from_millis(100);
+// Every sweep or support proof shares a deterministic geometry work limit.
+// Incomplete geometry never authorizes a clear step.
+#[derive(Default)]
+struct QueryWork {
+    faces: usize,
+    placements: usize,
+}
+impl QueryWork {
+    fn take_face(&mut self) -> bool {
+        self.faces += 1;
+        self.faces <= MAX_QUERY_FACES
+    }
+    fn take_placement(&mut self) -> bool {
+        self.placements += 1;
+        self.placements <= MAX_QUERY_PLACEMENTS
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -696,7 +711,7 @@ impl FloorCache {
     }
 
     pub fn height(&mut self, root: &Path, map: u32, point: Vec3) -> Option<f32> {
-        self.floor_contact(root, map, point, None, Instant::now())
+        self.floor_contact(root, map, point, None, &mut QueryWork::default())
             .map(|contact| contact.position.z)
     }
 
@@ -707,7 +722,7 @@ impl FloorCache {
         point: Vec3,
         agent: GroundAgent,
     ) -> Option<f32> {
-        self.floor_contact(root, map, point, Some(agent), Instant::now())
+        self.floor_contact(root, map, point, Some(agent), &mut QueryWork::default())
             .map(|contact| contact.position.z)
     }
 
@@ -720,7 +735,14 @@ impl FloorCache {
         point: Vec3,
         agent: GroundAgent,
     ) -> Option<f32> {
-        let result = self.floor_probe(root, map, point, Some(agent), Instant::now(), true)?;
+        let result = self.floor_probe(
+            root,
+            map,
+            point,
+            Some(agent),
+            &mut QueryWork::default(),
+            true,
+        )?;
         if !result.complete || result.ambiguous {
             return None;
         }
@@ -738,10 +760,9 @@ impl FloorCache {
         map: u32,
         point: Vec3,
         agent: Option<GroundAgent>,
-        started: Instant,
+        work: &mut QueryWork,
     ) -> Option<FloorContact> {
-        self.floor_probe(root, map, point, agent, started, false)?
-            .best
+        self.floor_probe(root, map, point, agent, work, false)?.best
     }
 
     pub(crate) fn area_floor(
@@ -751,7 +772,7 @@ impl FloorCache {
         point: Vec3,
     ) -> Option<AreaFloorProbe> {
         let (tree, identity) = self.tiled_map(root, map)?;
-        let result = self.floor_probe(root, map, point, None, Instant::now(), true)?;
+        let result = self.floor_probe(root, map, point, None, &mut QueryWork::default(), true)?;
         if !result.complete || result.ambiguous || asset_identity(&tree) != Some(identity) {
             return None;
         }
@@ -780,7 +801,7 @@ impl FloorCache {
         map: u32,
         point: Vec3,
         agent: Option<GroundAgent>,
-        started: Instant,
+        work: &mut QueryWork,
         strict_area: bool,
     ) -> Option<FloorProbe> {
         let x = grid_coordinate(point.x).ok()? as u32;
@@ -803,10 +824,8 @@ impl FloorCache {
         )?;
         let mut best = None::<FloorContact>;
         let mut used = BTreeMap::new();
-        let mut examined = 0usize;
         let mut complete = true;
         let mut ambiguous = false;
-        let mut examined_placements = 0;
         for placement in placements
             .iter()
             .filter(|p| if strict_area { p.area_candidate } else { p.wmo })
@@ -814,11 +833,7 @@ impl FloorCache {
             if placement.world_bounds.is_some_and(|p| !p.overlaps(bounds)) {
                 continue;
             }
-            examined_placements += 1;
-            if strict_area
-                && (examined_placements > MAX_QUERY_PLACEMENTS
-                    || started.elapsed() >= MAX_QUERY_TIME)
-            {
+            if !work.take_placement() {
                 return None;
             }
             if !placement.wmo {
@@ -839,8 +854,7 @@ impl FloorCache {
                 continue;
             };
             for (group, face) in model.group_faces_in(local_bounds) {
-                examined += 1;
-                if examined > MAX_QUERY_FACES || started.elapsed() >= MAX_QUERY_TIME {
+                if !work.take_face() {
                     return None;
                 }
                 if !face.bounds.overlaps(local_bounds) {
@@ -916,13 +930,13 @@ impl FloorCache {
         from: Vec3,
         to: Vec3,
         agent: GroundAgent,
-        started: Instant,
+        work: &mut QueryWork,
     ) -> Option<FloorTransition> {
         if to.z > from.z && to.z - from.z <= agent.low_riser() && agent.supports_grade(from, to) {
             // The outdoor terrain can start just above a rising model.
             // Both XY positions must lie on that exact walkable face, with
             // the landing height confirmed by a complete floor query.
-            let probe = self.floor_probe(root, map, to, Some(agent), started, true)?;
+            let probe = self.floor_probe(root, map, to, Some(agent), work, true)?;
             let contact = probe.best?;
             if probe.complete
                 && !probe.ambiguous
@@ -938,7 +952,7 @@ impl FloorCache {
             }
             return None;
         }
-        let proof = self.support_transition(root, map, from, to, agent, started, false)?;
+        let proof = self.support_transition(root, map, from, to, agent, work, false)?;
         (proof.contacts.first()?.triangle != proof.contacts.last()?.triangle).then_some(proof)
     }
 
@@ -950,9 +964,8 @@ impl FloorCache {
         from: Vec3,
         to: Vec3,
         agent: GroundAgent,
-        started: Instant,
     ) -> bool {
-        self.support_transition(root, map, from, to, agent, started, true)
+        self.support_transition(root, map, from, to, agent, &mut QueryWork::default(), true)
             .is_some_and(|proof| proof.current())
     }
 
@@ -964,7 +977,7 @@ impl FloorCache {
         from: Vec3,
         to: Vec3,
         agent: GroundAgent,
-        started: Instant,
+        work: &mut QueryWork,
         strict: bool,
     ) -> Option<FloorTransition> {
         let drop = from.z - to.z;
@@ -977,18 +990,15 @@ impl FloorCache {
         let probes = crate::detour::local_segment_points(from, to)?;
         let mut contacts = Vec::<FloorContact>::with_capacity(probes.len());
         for p in probes {
-            if started.elapsed() >= MAX_QUERY_TIME {
-                return None;
-            }
             let point = Vec3::new(p[0], p[1], p[2]);
             let contact = if strict {
-                let probe = self.floor_probe(root, map, point, Some(agent), started, true)?;
+                let probe = self.floor_probe(root, map, point, Some(agent), work, true)?;
                 if !probe.complete || probe.ambiguous {
                     return None;
                 }
                 probe.best?
             } else {
-                self.floor_contact(root, map, point, Some(agent), started)?
+                self.floor_contact(root, map, point, Some(agent), work)?
             };
             let z = contact.position.z;
             if z < to.z - CONTACT_EPSILON as f32
@@ -1094,9 +1104,7 @@ impl FloorCache {
         let mut used_transition = false;
         let mut used = BTreeMap::new();
         let mut used_tiles = BTreeMap::new();
-        let mut examined = 0usize;
-        let mut placements_examined = 0usize;
-        let started = Instant::now();
+        let mut work = QueryWork::default();
         'tiles: for x in min_x..=max_x {
             for y in min_y..=max_y {
                 let tile_path = root.join(format!("{map:03}_{y:02}_{x:02}.vmtile"));
@@ -1112,10 +1120,7 @@ impl FloorCache {
                     if placement.world_bounds.is_some_and(|p| !p.overlaps(bounds)) {
                         continue;
                     }
-                    placements_examined += 1;
-                    if placements_examined > MAX_QUERY_PLACEMENTS
-                        || started.elapsed() >= MAX_QUERY_TIME
-                    {
+                    if !work.take_placement() {
                         covered = false;
                         break 'tiles;
                     }
@@ -1134,8 +1139,7 @@ impl FloorCache {
                         continue;
                     };
                     for face in model.faces_in(local_bounds) {
-                        examined += 1;
-                        if examined > MAX_QUERY_FACES || started.elapsed() >= MAX_QUERY_TIME {
+                        if !work.take_face() {
                             covered = false;
                             break 'tiles;
                         }
@@ -1161,7 +1165,7 @@ impl FloorCache {
                                         Vec3::new(from[0] as f32, from[1] as f32, from[2] as f32),
                                         Vec3::new(to[0] as f32, to[1] as f32, to[2] as f32),
                                         agent,
-                                        started,
+                                        &mut work,
                                     )
                                 });
                                 if evidence.as_ref().is_some_and(|trace| {
@@ -1852,7 +1856,6 @@ mod tests {
             Vec3::new(10., -10., 2.),
             Vec3::new(10.6, -10., 1.8),
             agent(),
-            Instant::now()
         ));
     }
 

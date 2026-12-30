@@ -28,6 +28,7 @@ def run(binary, rate, duration):
             path = log / stream / "7.jsonl"
             path.parent.mkdir(parents=True)
             files.append(path.open("ab"))
+        proc = None
         try:
             # Seed an initial entry in every stream. Writes are batched at 20 Hz
             # with deterministic timestamps and sequence numbers.
@@ -44,13 +45,15 @@ def run(binary, rate, duration):
                 write(i)
             for file in files:
                 file.flush()
+            flags = subprocess.check_output([str(binary), "--help"], text=True)
+            duration_flag = "--duration" if "--duration" in flags else "--timeout"  # legacy baseline capture duration
             start = time.monotonic()
             response = (root / "stdout").open("w+")
             errors = (root / "stderr").open("w+")
             proc = subprocess.Popen(
                 [str(binary), "--home", str(root),
                  "debug", "capture", "--offline", "--lane", "7", "--run", "synthetic",
-                 "--limit", "10000", "--timeout", str(duration), "--output", str(output), "--json"],
+                 "--limit", "10000", duration_flag, str(duration), "--output", str(output), "--json"],
                 stdout=response, stderr=errors, text=True)
             index = len(files)
             for tick in range(1, duration * 20 - 9):
@@ -62,16 +65,9 @@ def run(binary, rate, duration):
                     index += 1
                 for file in files:
                     file.flush()
-            deadline = start + duration + 10
-            while True:
-                pid, status, usage_sample = os.wait4(proc.pid, os.WNOHANG)
-                if pid:
-                    break
-                if time.monotonic() >= deadline:
-                    proc.kill()
-                    proc.wait()
-                    raise TimeoutError("wowctl did not complete capture")
-                time.sleep(.01)
+            # Wait for actual child exit. The requested capture duration is
+            # measurement data, and elapsed silence is not a test result.
+            _, status, usage_sample = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
             response.seek(0)
             errors.seek(0)
@@ -81,6 +77,10 @@ def run(binary, rate, duration):
             if proc.returncode:
                 raise RuntimeError(stderr)
         finally:
+            # Explicit cancellation or harness exception stops the owned child.
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
             for file in files:
                 file.close()
         usage = {"user_s": usage_sample.ru_utime, "system_s": usage_sample.ru_stime,

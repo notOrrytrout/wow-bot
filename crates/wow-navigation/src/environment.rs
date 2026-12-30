@@ -5,10 +5,7 @@ use crate::{
     vmap::{AreaFloorProbe, FLOOR_MATCH_YARDS},
 };
 use serde::Deserialize;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, time::Instant};
 use wow_domain::WorldPosition;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -73,11 +70,9 @@ pub struct LocalEnvironmentEvidence {
 impl LocalEnvironmentEvidence {
     pub fn is_fresh(&self, now: Instant, position: WorldPosition) -> bool {
         self.environment != LocalEnvironment::Unknown
-            && now
-                .checked_duration_since(self.sampled_at)
-                .is_some_and(|age| age <= Duration::from_secs(1))
+            && now >= self.sampled_at
             && position.map == self.origin.map
-            && position.point.distance(self.origin.point) <= 0.75
+            && position.point == self.origin.point
             && self
                 .assets
                 .iter()
@@ -222,7 +217,7 @@ mod tests {
             ))),
         );
         assert_eq!(override_outside.environment, LocalEnvironment::Outdoor);
-        assert!(!outside.is_fresh(now + Duration::from_secs(2), origin));
+        assert!(outside.is_fresh(now + std::time::Duration::from_secs(2), origin));
         assert!(!outside.is_fresh(now, WorldPosition { map: 1, ..origin }));
         assert!(!outside.is_fresh(
             now,

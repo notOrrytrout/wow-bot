@@ -1,10 +1,8 @@
 # Quest decisions and facing: offline review
 
-This is a historical review of the named saved runs and source revisions. Its
-one-second fallback and proxy statements describe that baseline. The later
-ordinary-combat written-facing path and movement provenance changes, including
-their distinct live/offline evidence, are documented in
-[Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
+This is a historical review of the named saved runs and source revisions. The one-second
+fallback in the saved evidence is not current policy. For current behavior,
+see [Facing and movement diagnostics](FACING_AND_MOVEMENT_DIAGNOSTICS.md#current-facing-and-movement-provenance).
 
 ## Saved runs
 
@@ -27,9 +25,7 @@ their distinct live/offline evidence, are documented in
   equivalent requests for the same target and orientation roughly 250 ms
   apart. Kill credit arrived just after the final repeated request;
   subsequently the pending face delayed corpse loot until fallback. The
-  log does not prove what orientation feedback the server sent. Preserve
-  the one-second threshold and keep the evidence separate from quest
-  scheduling.
+  log does not prove what orientation feedback the server sent.
 
 ## Design and limits
 
@@ -37,10 +33,10 @@ The legacy worker ranked eligible turn-ins by distance while protecting sticky
 active work. It did not compare against objective travel. This pass keeps the
 existing quest validation, handoffs, and ordinary movement planner. Safe
 in-range turn-ins take priority. Nearby walks are considered only on the same
-map and floor with a verified giver and a clear distance advantage. An authored
-hint arrival gives a five-second opportunity for a real nearby giver to become
-visible; it never proves NPC identity or reward eligibility by itself.
-Backoff is per quest/giver when transport rejects or the response times out.
+map and floor with a verified giver and a clear distance advantage. Arrival at an authored hint does not prove NPC identity or reward eligibility.
+If the giver is missing, defer that hint and check current giver evidence.
+A rejected or unanswered quest interaction does not hold the scheduler.
+Keep the exact receipt separate from eligibility for another attempt.
 Same-NPC follow-up work is selected from fresh authoritative observations;
 there is deliberately no separate multi-town route planner or reward policy.
 
@@ -48,7 +44,7 @@ The CLI exposes recent recorded selection and bounded alternatives through
 `quest priorities`, `quest explain <quest-id>`, `quest turn-ins`, and
 `quest plan`. An unresolved location stays unverified rather than becoming
 a claimed route. Facing start and terminal records are correlated by action
-ID. An equivalent recovery turn keeps the first deadline; authoritative
-target removal or death clears the stale combat prerequisite. The fallback
-interval, movement pacing, and proxy are unchanged. Live reward confirmation
+ID. Do not send an equivalent turn just because time passed. A matching write
+can support revalidation; only a qualifying server sample confirms heading.
+Target removal or death cancels the stale combat prerequisite. Live reward confirmation
 and new instrumentation are pending a separate live test.

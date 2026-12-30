@@ -295,6 +295,18 @@ pub enum ProtocolObservation {
         position: WorldPosition,
     },
     NewMailObserved,
+    AuctionInspectionObserved(crate::inventory::AuctionInspection),
+    AuctionListingConfirmed(crate::inventory::ConfirmedAuctionListing),
+    AuctionListingRejected(crate::inventory::RejectedAuctionListing),
+    AuctionOwnedObserved {
+        items: Vec<crate::inventory::AuctionOwnedEvidence>,
+    },
+    BankItemsObserved {
+        items: Option<Vec<crate::inventory::BankItemInstance>>,
+    },
+    BankItemTransferRejected {
+        item_guid: EntityId,
+    },
     BankOpened {
         banker: EntityId,
     },

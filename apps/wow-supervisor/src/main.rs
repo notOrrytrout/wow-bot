@@ -43,7 +43,7 @@ use wow_infra::config::{
     },
 };
 use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
-use wow_infra::memory::durable::{self, MemoryNamespace, MemoryStartup, WorkerMemoryConfig};
+use wow_infra::memory::durable::{MemoryNamespace, WorkerMemoryConfig};
 use wow_proxy::{
     commands::bot::{self, TerminalBotInput},
     configured_session::WorkerLifecycle,
@@ -160,15 +160,32 @@ impl LaneIo {
             {
                 *heartbeat = Some(now);
             }
+            WorkerEvent::Failed {
+                lane: id,
+                generation,
+                ..
+            }
+            | WorkerEvent::Stopped {
+                lane: id,
+                generation,
+            } if *id == lane && *generation == self.generation => {
+                self.worker_lifecycle
+                    .send_replace(WorkerLifecycle::Retired(self.generation));
+                self.receipts.lost(lane, self.generation);
+                *heartbeat = None;
+            }
             _ => {}
         }
     }
 
+    /// Readiness requires a fresh heartbeat on this generation's open route.
+    /// Missing evidence withdraws readiness; it does not retire a worker.
     fn transport_ready(&self, now: std::time::Instant) -> bool {
         let heartbeat = self.last_heartbeat.lock().unwrap();
         self.worker_lifecycle
             .borrow()
             .ready_for(Some(self.generation))
+            && !self.command_tx.is_closed()
             && heartbeat
                 .is_some_and(|last| now.saturating_duration_since(last) <= Duration::from_secs(15))
     }
@@ -327,18 +344,12 @@ async fn main() -> Result<()> {
             .context("ensure private supervisor configuration")?;
     }
     config.validate().map_err(anyhow::Error::msg)?;
-    // Required memory must establish secure, writable storage before opening
-    // listeners or launching workers. Optional failure is explicit degradation.
-    match durable::establish(&config.memory)
-        .await
-        .map_err(anyhow::Error::msg)?
-    {
-        MemoryStartup::Ready(_) => tracing::info!("durable memory backend readiness verified"),
-        MemoryStartup::Unavailable(reason) => {
-            tracing::warn!(%reason, "optional durable memory unavailable")
-        }
-    }
-    check_upstream_services(&config).await?;
+    // Each managed worker verifies its own dedicated memory backend
+    // asynchronously. Required lanes do not emit Ready or admit gameplay
+    // until actual verification; a pending database must not block the
+    // supervisor's independent listener/control setup.
+    // Per-session auth/world connections provide actual upstream evidence.
+    // An optional preflight probe must not hold supervisor control startup.
     let worker_bin = resolve_worker_bin(args.worker_bin).await?;
 
     let listener = TcpListener::bind(&config.runtime.control_bind)
@@ -517,7 +528,15 @@ async fn main() -> Result<()> {
         &terminal_routes,
         routes
             .iter()
-            .map(|(&lane, route)| (lane, route.command_tx.clone()))
+            .map(|(&lane, route)| {
+                (
+                    lane,
+                    operator::WorkerRoute {
+                        commands: route.command_tx.clone(),
+                        generation: route.generation,
+                    },
+                )
+            })
             .collect(),
         args.enable_debug_actions,
         receipts,
@@ -552,7 +571,7 @@ async fn main() -> Result<()> {
     let mut proxy_ready = false;
     let mut readiness_pending = true;
     let mut readiness_published = false;
-    let mut next_marker_write = std::time::Instant::now();
+    let mut marker_attempted_for_readiness = false;
     let readiness_path = app_paths.state.join("supervisor-ready");
     #[cfg(unix)]
     let operator_available = _operator.is_some();
@@ -630,8 +649,11 @@ async fn main() -> Result<()> {
                         && routes.values().all(|route| route.transport_ready(std::time::Instant::now()));
                     // The marker is a current all-lane transport readiness
                     // claim, not a permanent historical startup receipt.
-                    if all_ready && !readiness_published && std::time::Instant::now() >= next_marker_write {
-                        next_marker_write = std::time::Instant::now() + Duration::from_secs(5);
+                    if !all_ready {
+                        marker_attempted_for_readiness = false;
+                    }
+                    if all_ready && !readiness_published && !marker_attempted_for_readiness {
+                        marker_attempted_for_readiness = true;
                         match std::fs::write(&readiness_path, format!("{}\n", std::process::id())) {
                             Ok(()) => readiness_published = true,
                             Err(error) => tracing::warn!(%error, "could not publish supervisor readiness"),
@@ -1122,64 +1144,11 @@ fn detect_reachable_local_ip() -> Option<String> {
     }
 }
 
-async fn check_upstream_services(config: &AppConfig) -> Result<()> {
-    let timeout = Duration::from_secs(3);
-    let auth = upstream_endpoint(&config.upstream.auth_host, config.upstream.auth_port);
-    let world = upstream_endpoint(&config.upstream.world_host, config.upstream.world_port);
-
-    let mut failures = Vec::new();
-    if let Err(reason) = probe_upstream("AzerothCore auth server", &auth, timeout).await {
-        failures.push(reason);
-    }
-    if let Err(reason) = probe_upstream("AzerothCore world server", &world, timeout).await {
-        failures.push(reason);
-    }
-
-    if failures.is_empty() {
-        tracing::info!(auth=%auth, world=%world, "AzerothCore auth and world services are reachable");
-        return Ok(());
-    }
-
-    let same_machine = config.upstream.auth_host == DEFAULT_LOOPBACK_HOST
-        && config.upstream.world_host == DEFAULT_LOOPBACK_HOST;
-    let hint = if same_machine {
-        "AzerothCore is configured on this same computer. Start both authserver and worldserver, and verify they are listening on the configured ports."
-    } else {
-        "AzerothCore is configured on another computer. Verify that host is running, the configured ports are correct, and the network/firewall allows this bot server to connect."
-    };
-
-    bail!(
-        "AzerothCore startup check failed:\n  - {}\n\n{}\nConfigured auth endpoint: {}\nConfigured world endpoint: {}",
-        failures.join("\n  - "),
-        hint,
-        auth,
-        world,
-    )
-}
-
 fn upstream_endpoint(host: &str, port: u16) -> String {
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
-    }
-}
-
-async fn probe_upstream(
-    label: &str,
-    endpoint: &str,
-    timeout: Duration,
-) -> std::result::Result<(), String> {
-    match tokio::time::timeout(timeout, TcpStream::connect(endpoint)).await {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            Ok(())
-        }
-        Ok(Err(error)) => Err(format!("{label} is not reachable at {endpoint}: {error}")),
-        Err(_) => Err(format!(
-            "{label} did not respond at {endpoint} within {} seconds",
-            timeout.as_secs()
-        )),
     }
 }
 
@@ -1787,7 +1756,7 @@ async fn rollback_worker_startup(
     shutting_down: &AtomicBool,
     stop_accept: oneshot::Sender<()>,
     accept_task: tokio::task::JoinHandle<Result<()>>,
-    children: &mut [(LaneId, Child)],
+    children: &mut Vec<(LaneId, Child)>,
     worker_logs: &mut JoinSet<()>,
 ) {
     shutting_down.store(true, Ordering::Release);
@@ -1803,15 +1772,48 @@ async fn rollback_worker_startup(
     worker_logs.shutdown().await;
 }
 
-async fn reap_workers(children: &mut [(LaneId, Child)], graceful: bool) -> bool {
-    // All workers received the same shutdown latch; one deadline bounds the
-    // entire grace period rather than multiplying wait time by lane count.
+async fn reap_workers(children: &mut Vec<(LaneId, Child)>, graceful: bool) -> bool {
+    // One grace period for every child. A second signal can shorten it.
     let deadline = graceful.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    let (force, force_rx) = watch::channel(!graceful);
+    let mut reaping = JoinSet::new();
+    for (lane, mut child) in children.drain(..) {
+        let force_rx = force_rx.clone();
+        reaping.spawn(async move {
+            let result = finish_worker(&mut child, deadline, force_rx).await;
+            (lane, child, result)
+        });
+    }
     let mut success = true;
-    for (lane, child) in children {
-        if let Err(error) = finish_worker(child, deadline).await {
-            tracing::error!(%lane, %error, "worker cleanup failed");
-            success = false;
+    let mut force_requested = !graceful;
+    if graceful && !reaping.is_empty() {
+        tracing::info!(
+            "Waiting up to five seconds for workers to exit. A second stop signal forces cleanup now."
+        );
+    }
+    let escalation = shutdown_signal();
+    tokio::pin!(escalation);
+    while !reaping.is_empty() {
+        tokio::select! {
+            result = reaping.join_next() => match result {
+                Some(Ok((lane, child, result))) => {
+                    children.push((lane, child));
+                    if let Err(error) = result {
+                        tracing::error!(%lane, %error, "worker cleanup failed");
+                        success = false;
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::error!(%error, "worker cleanup task failed");
+                    success = false;
+                }
+                _ => {}
+            },
+            signal = &mut escalation, if !force_requested => {
+                tracing::warn!(signal, "second stop signal requested explicit forced cleanup");
+                force_requested = true;
+                force.send_replace(true);
+            }
         }
     }
     success
@@ -1825,23 +1827,26 @@ async fn cancel_task<T>(task: tokio::task::JoinHandle<T>) -> Result<T, tokio::ta
 async fn finish_worker(
     child: &mut Child,
     deadline: Option<tokio::time::Instant>,
+    mut force: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let Some(deadline) = deadline else {
         return terminate(child).await;
     };
     let status = match child.try_wait()? {
         Some(status) => status,
-        None => match tokio::time::timeout_at(deadline, child.wait()).await {
-            Ok(result) => result?,
-            Err(_) => {
-                tracing::warn!(
-                    "worker did not exit within graceful shutdown period; forcing cleanup"
-                );
+        None => tokio::select! {
+            biased;
+            result = child.wait() => result?,
+            request = async { force.wait_for(|requested| *requested).await.map(drop) } => {
+                request.map_err(|_| io::Error::other("force cleanup control closed"))?;
                 terminate(child).await?;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "worker required forced cleanup after graceful shutdown deadline",
-                ));
+                return Err(io::Error::other("worker required explicitly requested forced cleanup"));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!("worker did not exit within graceful shutdown period; forcing cleanup");
+                terminate(child).await?;
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    "worker required forced cleanup after graceful shutdown deadline"));
             }
         },
     };
@@ -1855,12 +1860,15 @@ async fn finish_worker(
 
 async fn terminate(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_none() {
-        tokio::time::timeout(Duration::from_secs(5), child.kill())
+        // Explicit retirement or forced stop is already authorized by the
+        // caller. Reap on the operating-system exit event, never on elapsed time.
+        child.start_kill()?;
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "worker did not exit within five seconds",
+                    "forced worker exit not confirmed within five seconds",
                 )
             })??;
     }
@@ -2069,9 +2077,11 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let (_force, force_rx) = watch::channel(false);
         finish_worker(
             &mut child,
-            Some(tokio::time::Instant::now() + Duration::from_secs(2)),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            force_rx,
         )
         .await
         .unwrap();
@@ -2082,12 +2092,26 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let (_force, force_rx) = watch::channel(true);
         let failure = finish_worker(
             &mut child,
-            Some(tokio::time::Instant::now() + Duration::from_millis(20)),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            force_rx,
         )
         .await
         .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
+        assert!(!child.try_wait().unwrap().unwrap().success());
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (_force, force_rx) = watch::channel(false);
+        let failure = finish_worker(&mut child, Some(tokio::time::Instant::now()), force_rx)
+            .await
+            .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
         assert!(!child.try_wait().unwrap().unwrap().success());
     }
@@ -2180,7 +2204,7 @@ mod tests {
             "retirement is terminal"
         );
         assert!(routes[&a].last_heartbeat.lock().unwrap().is_none());
-        assert!(!routes[&a].transport_ready(late));
+        assert!(!routes[&a].transport_ready(std::time::Instant::now()));
         assert!(routes[&b].transport_ready(std::time::Instant::now()));
         assert!(routes[&a].command_tx.is_closed());
         assert!(
@@ -2534,7 +2558,7 @@ mod portable_lifecycle_tests {
     }
 
     #[test]
-    fn readiness_expires_without_matching_worker_heartbeat() {
+    fn readiness_requires_fresh_heartbeat_on_current_open_generation() {
         let lane = LaneId(4);
         let generation = WorkerGeneration(2);
         let (_proxy, proxy_to_worker) = mpsc::channel(1);
@@ -2566,6 +2590,8 @@ mod portable_lifecycle_tests {
             later,
         );
         assert!(!route.transport_ready(later));
+        assert!(route.worker_lifecycle.borrow().ready_for(Some(generation)));
+        assert!(route.transport_ready(now + Duration::from_secs(15)));
         route.record_worker_event(&WorkerEvent::Heartbeat { lane, generation }, lane, later);
         assert!(route.transport_ready(later));
         route.retire();

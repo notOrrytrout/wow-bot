@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wow_domain::EntityId;
 
+/// Maximum age for using an observed server threat sample in a decision.
 pub const GROUP_THREAT_MAX_AGE_MS: u64 = 2500;
 
 /// Group loot settings received in the authoritative group roster packet.
@@ -95,6 +96,9 @@ pub struct GroupState {
     pub encounter_target: Option<EntityId>,
     #[serde(default)]
     pub roster_identity: Option<(EntityId, u32)>,
+    /// Last confirmed leave, independent of the currently active roster.
+    #[serde(default)]
+    pub departed_roster: Option<(EntityId, u32)>,
     #[serde(default)]
     pub observed_threat: BTreeMap<EntityId, ObservedThreatTable>,
     #[serde(default)]
@@ -104,6 +108,47 @@ pub struct GroupState {
 }
 
 impl GroupState {
+    /// Retain identity-scoped history, but never authorize a decision using
+    /// a sample outside its observation window or dated in the future.
+    pub fn fresh_threat(&self, target: EntityId, now_ms: u64) -> Option<&ObservedThreatTable> {
+        self.observed_threat.get(&target).filter(|table| {
+            now_ms
+                .checked_sub(table.observed_at_ms)
+                .is_some_and(|age| age <= GROUP_THREAT_MAX_AGE_MS)
+        })
+    }
+
+    /// Only a newer packet may reclaim an old history slot. Use packet
+    /// observation times so replay is deterministic; decision reads still
+    /// check the current clock independently.
+    pub(crate) fn record_threat(&mut self, enemy: EntityId, table: ObservedThreatTable) -> bool {
+        const CAPACITY: usize = 64;
+        if self.observed_threat.len() >= CAPACITY && !self.observed_threat.contains_key(&enemy) {
+            let current = table.observed_at_ms;
+            if self
+                .observed_threat
+                .values()
+                .any(|known| known.observed_at_ms.saturating_sub(current) > GROUP_THREAT_MAX_AGE_MS)
+            {
+                return false;
+            }
+            let oldest = self
+                .observed_threat
+                .iter()
+                .min_by_key(|(_, known)| known.observed_at_ms)
+                .filter(|(_, known)| {
+                    current.saturating_sub(known.observed_at_ms) > GROUP_THREAT_MAX_AGE_MS
+                })
+                .map(|(id, _)| *id);
+            let Some(oldest) = oldest else {
+                return false;
+            };
+            self.observed_threat.remove(&oldest);
+        }
+        self.observed_threat.insert(enemy, table);
+        true
+    }
+
     pub fn update_roster(&mut self, mut roster: ObservedGroupRoster) {
         if let Some((group, counter)) = self.roster_identity
             && group == roster.group
@@ -112,6 +157,11 @@ impl GroupState {
             if advance == 0 || advance >= 0x8000_0000 {
                 return;
             }
+        }
+        if self.departed_roster.is_some_and(|(group, counter)| {
+            group == roster.group && roster.counter.wrapping_sub(counter) >= 0x8000_0000
+        }) {
+            return;
         }
         roster.members.sort_by_key(|member| member.entity);
         let group_changed = self
@@ -150,13 +200,23 @@ impl GroupState {
         {
             return;
         }
+        if self
+            .departed_roster
+            .is_some_and(|(previous_group, previous_counter)| {
+                previous_group == group && counter.wrapping_sub(previous_counter) >= 0x8000_0000
+            })
+        {
+            return;
+        }
         self.clear_observed_roster();
+        self.departed_roster = Some((group, counter));
     }
 
     pub fn clear_observed_roster(&mut self) {
         let generation = self.generation.wrapping_add(1);
         *self = Self {
             generation,
+            departed_roster: self.departed_roster,
             ..Self::default()
         };
     }
@@ -165,6 +225,39 @@ impl GroupState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_roster_cannot_undo_leave_across_counter_wrap() {
+        let mut group = GroupState::default();
+        let mut roster = ObservedGroupRoster {
+            self_role: None,
+            group: EntityId(41),
+            counter: u32::MAX,
+            leader: EntityId(7),
+            raid: false,
+            members: vec![],
+            loot_method: GroupLootMethod::GroupLoot,
+        };
+        group.update_roster(roster.clone());
+        group.observe_roster_leave(roster.group, 0);
+        let generation = group.generation;
+        group.update_roster(roster.clone());
+        assert_eq!(group.lifecycle, GroupLifecycle::Solo);
+        assert_eq!(group.generation, generation);
+
+        let mut other = roster.clone();
+        other.group = EntityId(42);
+        other.counter = 1;
+        group.update_roster(other);
+        group.update_roster(roster.clone());
+        assert_eq!(group.roster_identity, Some((EntityId(42), 1)));
+
+        // Stock server's first legitimately new roster can have the leave counter.
+        roster.counter = 0;
+        group.update_roster(roster);
+        assert_eq!(group.roster_identity, Some((EntityId(41), 0)));
+        assert_eq!(group.lifecycle, GroupLifecycle::Active);
+    }
 
     #[test]
     fn invalid_roster_is_unknown_and_only_matching_newer_leave_confirms_solo() {
@@ -361,15 +454,69 @@ mod tests {
     }
 
     #[test]
-    fn threat_age_boundary_includes_exact_maximum() {
+    fn threat_table_is_retained_until_matching_evidence_clears_it() {
         let (older, newer) = (EntityId(90), EntityId(91));
         let mut state = threat_test_state(&[older, newer]);
         observe_threat(&mut state, older, 1_000);
-        observe_threat(&mut state, newer, 1_000 + GROUP_THREAT_MAX_AGE_MS);
+        assert!(state.group.fresh_threat(older, 999).is_none());
+        assert!(
+            state
+                .group
+                .fresh_threat(older, 1000 + GROUP_THREAT_MAX_AGE_MS)
+                .is_some()
+        );
+        assert!(
+            state
+                .group
+                .fresh_threat(older, 1001 + GROUP_THREAT_MAX_AGE_MS)
+                .is_none()
+        );
+        observe_threat(&mut state, newer, 100_000);
         assert!(state.group.observed_threat.contains_key(&older));
-
-        observe_threat(&mut state, newer, 1_001 + GROUP_THREAT_MAX_AGE_MS);
+        crate::reduce(
+            &mut state,
+            crate::ProtocolObservation::GroupThreatCleared { enemy: older },
+        );
         assert!(!state.group.observed_threat.contains_key(&older));
+        assert!(state.group.observed_threat.contains_key(&newer));
+    }
+
+    #[test]
+    fn capacity_only_replaces_an_old_threat_table_with_fresh_evidence() {
+        let ids: Vec<_> = (1..=65).map(EntityId).collect();
+        let mut state = threat_test_state(&ids);
+        observe_threat(&mut state, ids[0], 1000);
+        for &id in &ids[1..64] {
+            observe_threat(&mut state, id, 3500);
+        }
+        assert!(observe_threat(&mut state, ids[64], 3500).changed.is_empty());
+        assert!(state.group.fresh_threat(ids[0], 3500).is_some());
+        observe_threat(&mut state, ids[1], 6020);
+        assert!(observe_threat(&mut state, ids[64], 3501).changed.is_empty());
+        observe_threat(&mut state, ids[64], 6021);
+        assert_eq!(state.group.observed_threat.len(), 64);
+        assert!(!state.group.observed_threat.contains_key(&ids[0]));
+        assert!(state.group.fresh_threat(ids[1], 6021).is_some());
+        assert!(state.group.fresh_threat(ids[64], 6021).is_some());
+    }
+
+    #[test]
+    fn observed_death_retires_matching_threat_without_aging_other_tables() {
+        let (first, second) = (EntityId(90), EntityId(91));
+        let mut state = threat_test_state(&[first, second]);
+        observe_threat(&mut state, first, 1_000);
+        observe_threat(&mut state, second, 1_000);
+        crate::reduce(
+            &mut state,
+            crate::ProtocolObservation::CreatureKilled {
+                victim: first,
+                killer: second,
+            },
+        );
+        assert!(!state.group.observed_threat.contains_key(&first));
+        assert!(state.group.observed_threat.contains_key(&second));
+        observe_threat(&mut state, first, 2_000);
+        assert!(!state.group.observed_threat.contains_key(&first));
     }
 
     #[test]

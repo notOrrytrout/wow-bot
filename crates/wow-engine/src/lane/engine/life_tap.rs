@@ -7,11 +7,10 @@ pub(super) struct RecoveryEvidence {
     revision: StateRevision,
     health: u32,
     mana: u32,
-    retry_at: Instant,
 }
 
 impl RecoveryEvidence {
-    fn capture(snapshot: &Snapshot, now: Instant) -> Option<Self> {
+    fn capture(snapshot: &Snapshot, _now: Instant) -> Option<Self> {
         let session = &snapshot.state.session;
         let player = EntityId(session.character_guid?);
         let entity = snapshot.state.entities.0.get(&player)?;
@@ -21,15 +20,13 @@ impl RecoveryEvidence {
             revision: snapshot.revision,
             health: entity.health?.0,
             mana: entity.power?.0,
-            retry_at: wow_policy::maintenance::retry_deadline(now),
         })
     }
 
-    fn blocks(self, next: Self, now: Instant) -> bool {
+    fn blocks(self, next: Self, _now: Instant) -> bool {
         self.player == next.player
             && self.world_entry == next.world_entry
-            && (now < self.retry_at
-                || next.revision <= self.revision
+            && (next.revision <= self.revision
                 || self.health == next.health
                 || self.mana == next.mana)
     }
@@ -62,11 +59,7 @@ impl LaneEngine {
             evidence.player,
             Millis::wall_clock_now().0,
         )?;
-        if self
-            .maintenance_retry_after
-            .get(&(spell, evidence.player))
-            .is_some_and(|retry| *retry > now)
-        {
+        if self.maintenance_is_deferred(&(spell, evidence.player)) {
             return None;
         }
         let running = self
@@ -78,8 +71,7 @@ impl LaneEngine {
                 false,
             )
             .await;
-        self.maintenance_retry_after
-            .insert((spell, evidence.player), evidence.retry_at);
+        self.defer_maintenance((spell, evidence.player));
         if self.last_dispatch == DispatchOutcome::Sent {
             self.last_life_tap = Some(evidence);
             self.last_maintenance_status = Some(format!("warlock_life_tap:{spell}"));

@@ -6,7 +6,7 @@ use super::{
     DispatchOutcome, LaneEngine, MovementHandoff, PendingMovement, ShortRecoveryDispatch,
     local_vision::{GiverEnvironmentTarget, VisionOwner},
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wow_domain::ActivationStage;
 use wow_domain::{ActionId, EntityId, StateRevision, ValidityStamp, Vec3, WorldPosition};
 use wow_infra::world_knowledge::generate::{HashedFileEvidence, verify_hashed_files};
@@ -24,7 +24,6 @@ const EXTERIOR: Vec3 = Vec3::new(-8909.94, -143.62091, 81.95021);
 const INTERIOR: Vec3 = Vec3::new(-8910.559, -144.88889, 81.94983);
 const LOCAL_RADIUS: f32 = 12.;
 pub(super) const CONTACT_RANGE: f32 = 0.1;
-const LEASE: Duration = Duration::from_secs(12);
 
 // Exact deployed files from the successful local fixture. Other current
 // models remain subject to ordinary per-step body/ground checks. This is not
@@ -116,7 +115,6 @@ pub(super) struct AbbeyIngress {
     phase: IngressPhase,
     giver: GiverEnvironmentTarget,
     owner: VisionOwner,
-    started: Instant,
     last_pose: WorldPosition,
     sent: Option<ShortRecoveryDispatch>,
     stop: Option<IngressStop>,
@@ -337,7 +335,6 @@ impl LaneEngine {
     ) -> Option<IngressService> {
         if *error != NavigationError::LocalGeometryBlocked
             || movement.retry.recovery_started
-            || movement.retry.started_at.elapsed() >= movement.retry.operation_budget
             || movement.abbey_ingress.is_some()
             || movement.turn_in_danger.is_some()
             || !matches!(movement.search_detour, super::SearchDetour::Direct)
@@ -390,7 +387,6 @@ impl LaneEngine {
             phase: IngressPhase::Exterior,
             giver,
             owner,
-            started: Instant::now(),
             last_pose: player,
             sent: None,
             stop,
@@ -411,8 +407,7 @@ impl LaneEngine {
         let current = self.abbey_context(movement, player, locomotion);
         if current.is_none_or(|(giver, owner)| {
             !same_giver(giver, ingress.giver) || owner != ingress.owner
-        }) || ingress.started.elapsed() >= LEASE
-        {
+        }) {
             return Some(IngressService::Released(
                 self.fail_abbey_ingress(movement, "abbey_ingress_stale")
                     .await,
@@ -488,8 +483,8 @@ impl LaneEngine {
                     .await,
             ));
         }
-        // Same owner and exact settled checked pose; continue motion under
-        // the same lease, without asserting a separate stop or arrival.
+        // Same owner and exact settled checked pose; continue the next
+        // verified contact without asserting a separate stop or arrival.
         self.cancel_route_job();
         if let Some(controller) = &self.movement_controller {
             controller.clear_route();
@@ -628,7 +623,6 @@ mod tests {
             phase: IngressPhase::Interior,
             giver: giver(),
             owner: VisionOwner::new(MovementId(1), EntityId(1), stamp, None),
-            started: Instant::now(),
             last_pose: pose(EXTERIOR),
             sent: None,
             stop: None,
@@ -771,8 +765,8 @@ mod tests {
             action: Some(ActionId(2)),
             actor_accepted: false,
             written: None,
-            retry_at: Instant::now(),
-            deadline: Instant::now() + Duration::from_secs(3),
+            context: super::super::QuestReceiptContext::capture(&engine.state),
+            attempt_evidence: None,
         };
         assert!(!stop.settled(&engine.state));
         engine.state.authoritative.position.client_time = 11;
@@ -849,7 +843,6 @@ mod tests {
                 .as_ref()
                 .is_some_and(AbbeyAssetProof::current)
         );
-        let observed_at = Instant::now();
         engine.observe_vision_player_pose(player, 100, true);
         let work = engine.set_work(QuestWorkKey::TurnIn { quest: 783 });
         engine.queue_world_movement(
@@ -955,28 +948,9 @@ mod tests {
             "directional vision must still reject zero heading"
         );
         let context_before = engine.abbey_context(&movement, player, LocomotionMode::Ground);
-        let pose_age = observed_at.elapsed();
-        println!(
-            "post_admission_pose_age={pose_age:?} context_current={} vision_max_age={:?}",
-            context_before.is_some(),
-            wow_navigation::detour::VISION_MAX_AGE
-        );
-        // The fixture can spend real wall time cold-loading local static
-        // assets. A live session would need a newer accepted observation.
-        // Do not loosen the production gate or rewrite a stale timestamp.
-        if context_before.is_none() && pose_age > wow_navigation::detour::VISION_MAX_AGE {
-            engine.state.authoritative.position.client_time = 101;
-            engine.observe_vision_player_pose(player, 101, true);
-            assert!(
-                engine
-                    .abbey_context(&movement, player, LocomotionMode::Ground)
-                    .is_some(),
-                "new genuinely accepted synthetic server observation did not restore context"
-            );
-            println!(
-                "fresh_synthetic_server_observation=101 restored exact context; no live-server claim"
-            );
-        }
+        // Cold asset loading does not invalidate this unchanged exact
+        // owner/position/asset context. No fabricated observation is needed.
+        assert!(context_before.is_some());
         assert!(engine.fresh_navigation_player_provenance(player).is_some());
         let service = engine
             .service_abbey_ingress(&mut movement, player, LocomotionMode::Ground)

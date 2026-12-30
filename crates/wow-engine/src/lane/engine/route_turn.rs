@@ -22,7 +22,10 @@ impl PendingMovement {
     pub(super) fn next_route_turn(&mut self, player: WorldPosition, next: Vec3) -> Option<f32> {
         let routine = match self.purpose {
             MovementPurpose::ApproachGroundedTarget => {
-                self.resume.as_ref().is_some_and(|command| {
+                matches!(
+                    self.route_turn,
+                    RouteTurn::Obstruction | RouteTurn::Turning { .. }
+                ) || self.resume.as_ref().is_some_and(|command| {
                     crate::action::spatial::npc_front_approach_target(command).is_some()
                 })
             }
@@ -51,6 +54,35 @@ impl PendingMovement {
         let heading = desired_orientation(player.point, next)?;
         self.route_turn
             .advance(player.orientation, heading, self.last_step.is_none())
+    }
+}
+
+impl LaneEngine {
+    /// Commit the proposed arc slice only after transport queue admission.
+    /// A rejected enqueue is not a completed turn and must not advance the
+    /// stationary rotation or consume its movement cadence.
+    pub(super) async fn dispatch_route_turn(
+        &mut self,
+        movement: PendingMovement,
+        prior_turn: RouteTurn,
+        orientation: f32,
+        step_started_at: Instant,
+    ) -> bool {
+        let movement_id = movement.runtime.id;
+        self.pending_movement = Some(movement);
+        let running = self
+            .propose_command(GameplayCommand::FaceDirection { orientation }, false)
+            .await;
+        if let Some(current) = self.pending_movement.as_mut()
+            && current.runtime.id == movement_id
+        {
+            if self.last_dispatch == DispatchOutcome::Sent {
+                current.last_step = Some(step_started_at);
+            } else {
+                current.route_turn = prior_turn;
+            }
+        }
+        running
     }
 }
 
@@ -135,13 +167,40 @@ mod tests {
             movement.purpose = purpose;
             assert!(movement.next_route_turn(player, destination).is_none());
         }
-        movement.purpose = MovementPurpose::SearchArea;
+        // An unchecked ordinary combat approach cannot pivot by this path.
+        movement.purpose = MovementPurpose::ApproachGroundedTarget;
+        assert!(movement.next_route_turn(player, destination).is_none());
+        // An admitted exact obstruction departure can, including subsequent
+        // slices of its shortest arc. An outstanding move still wins.
+        movement.route_turn = RouteTurn::Obstruction;
+        movement.awaiting_progress = true;
+        assert!(movement.next_route_turn(player, destination).is_none());
+        movement.awaiting_progress = false;
+        let mut movement = engine.pending_movement.take().unwrap();
+        let prior = movement.route_turn.clone();
         let orientation = movement.next_route_turn(player, destination).unwrap();
+        let sender = engine.proxy.clone();
+        let held_slots = sender.try_reserve_many(sender.capacity()).unwrap();
         assert!(
             engine
-                .propose_command(GameplayCommand::FaceDirection { orientation }, false)
+                .dispatch_route_turn(movement, prior, orientation, Instant::now())
                 .await
         );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
+        let mut movement = engine.pending_movement.take().unwrap();
+        assert!(matches!(movement.route_turn, RouteTurn::Obstruction));
+        assert!(movement.last_step.is_none());
+        assert!(proxy.try_recv().is_err());
+        drop(held_slots);
+        let prior = movement.route_turn.clone();
+        let next = movement.next_route_turn(player, destination).unwrap();
+        assert_eq!(orientation, next);
+        assert!(
+            engine
+                .dispatch_route_turn(movement, prior, next, Instant::now())
+                .await
+        );
+        assert_eq!(engine.last_dispatch, DispatchOutcome::Sent);
         assert!(
             matches!(proxy.try_recv(),Ok(WorkerToProxy::Action(action)) if matches!(action.command(),GameplayCommand::FaceDirection{orientation} if (*orientation-PI/10.).abs()<1e-5))
         );

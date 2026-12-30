@@ -3,6 +3,9 @@
 use super::*;
 use std::{collections::HashMap, fs, path::PathBuf};
 
+// Bound test-fixture reconstruction only; not a production planning deadline.
+const FIXTURE_RECONSTRUCTION_GUARD: Duration = Duration::from_secs(12);
+
 struct Maze {
     root: PathBuf,
     cells: Vec<(i32, i32)>,
@@ -1008,7 +1011,14 @@ fn phase2_short_wall_actual_candidate_evidence() {
         .sample_independent_local_vision(maze.start, maze.start.orientation)
         .unwrap();
     assert!(assets.as_ref().is_some_and(|a| a.current()));
-    let points = frame.ranked_openings();
+    println!(
+        "PHASE2 EVIDENCE directions={:?} fixed={:?} verified={:?} corridors={:?}",
+        frame.directional_evidence(),
+        frame.ranked_openings(),
+        frame.ranked_verified_openings(),
+        frame.ranked_connected_corridors()
+    );
+    let points = frame.planner_opening_candidates_toward(maze.goal.point);
     let ranked = c.rank_goal_openings(
         maze.start,
         maze.goal.point,
@@ -1018,8 +1028,27 @@ fn phase2_short_wall_actual_candidate_evidence() {
         &|| false,
     );
     println!("PHASE2 RANKED {ranked:?}");
+    let selected =
+        choose_goal_opening(&ranked, |_| true).expect("current production ranked opening");
+    let scope = ground_candidate::CandidateScope {
+        request,
+        movement: 1,
+        work: 1,
+        installed_revision: Some(1),
+    };
+    let risk = ground_effect_route::GroundRouteRisk::default();
+    let history = ground_history::Trail::default();
+    let incumbent = ground_candidate::CandidateEvidence::observe(
+        scope,
+        ground_candidate::CandidateSource::Ordinary,
+        Some(&first),
+        false,
+        &history,
+        &risk,
+    );
+    let mut selected_result = None;
     let mut found = false;
-    for (index, opening) in ranked.into_iter().enumerate() {
+    for opening in ranked {
         if opening.connection == wow_navigation::detour::GoalConnection::ProvenDisconnected {
             continue;
         }
@@ -1061,20 +1090,37 @@ fn phase2_short_wall_actual_candidate_evidence() {
             "PHASE2 VIA {:?} {observed:?} legacy_preferred{legacy} normal{normal:?} alternate{alternate:?}",
             opening.point
         );
-        if index == 0 {
+        if opening.point == selected {
             assert!(normal.is_some_and(|n| n.has_adverse_support()));
-            assert!(
-                !legacy,
-                "unequal sample count should leave legacy preference false"
+            let challenger = ground_candidate::CandidateEvidence::observe(
+                scope,
+                ground_candidate::CandidateSource::VisionVia,
+                Some(&proof),
+                false,
+                &history,
+                &risk,
             );
-            assert_eq!(
-                observed.continuation,
-                wow_navigation::GroundObservedContinuation::Arrived
-            );
+            let comparison = ground_candidate::compare(&incumbent, &challenger);
+            selected_result = Some((observed.continuation, legacy, comparison));
         }
         found |= observed.continuation == wow_navigation::GroundObservedContinuation::Arrived;
     }
     assert!(found, "no existing ranked opening proved semantic arrival");
+    let (continuation, legacy, comparison) =
+        selected_result.expect("production selected opening had checked evidence");
+    assert_eq!(
+        continuation,
+        wow_navigation::GroundObservedContinuation::Arrived,
+        "production first choice must prove onward arrival"
+    );
+    assert!(
+        comparison.challenger_preferred,
+        "actual known-negative incumbent must yield to checked arrival: {comparison:?}"
+    );
+    assert!(
+        !legacy,
+        "unequal sample count should leave legacy preference false"
+    );
 }
 
 #[tokio::test]
@@ -1160,7 +1206,6 @@ fn phase2_shared_ahead_pair_uses_real_exact_current_assets_and_scope() {
     let found = c
         .plan_ahead_static_bypass_admitted(
             &witness,
-            deadline,
             &stop,
             |f, t| risk.allows_step(f, t),
             |plan| risk.allows_route(request.current, plan.points()),
@@ -2294,7 +2339,7 @@ fn directed_coldridge_earlier_seam_pair_diagnostic() {
         trail.observe(origin.point);
         let trail = trail.clone();
         let init = Instant::now();
-        let stop = || init.elapsed() >= ROUTE_PLAN_DEADLINE;
+        let stop = || init.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
         let request = wow_navigation::GroundStaticJoinRequest {
             context,
             current: origin,
@@ -2319,7 +2364,6 @@ fn directed_coldridge_earlier_seam_pair_diagnostic() {
             controller
                 .plan_local_bypass_admitted(
                     &blocked,
-                    init + ROUTE_PLAN_DEADLINE,
                     &stop,
                     |a, b| risk.allows_step(a, b),
                     |plan| {
@@ -2559,7 +2603,7 @@ async fn directed_coldridge_late_seam_exact_retained_diagnostic() {
         .map(|leg| serde_json::from_value::<Vec3>(leg["requested_goal"].clone()).unwrap())
         .collect::<Vec<_>>();
     let start = Instant::now();
-    let reconstruction_stop = || start.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let reconstruction_stop = || start.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     // Recreate by iterating the same existing generator and match the exact
     // original captured waypoint identities. This is reconstruction, not an
     // eligible new candidate or timing credit.
@@ -3104,7 +3148,7 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
         use_3d_arrival: true,
     };
     let started = Instant::now();
-    let stop = || started.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let stop = || started.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let original = controller
         .local_ground_alternate(request, &stop, |candidate| {
             candidate.rejection_identity()["identity"] == record(291)["raw"]["identity"]
@@ -3590,7 +3634,7 @@ async fn directed_rev16_reverse_incumbent_diagnostic() {
         use_3d_arrival: true,
     };
     let started = Instant::now();
-    let stop = || started.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let stop = || started.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let raw = controller
         .local_ground_alternate(request, &stop, |p| {
             p.rejection_identity()["identity"] == record(368)["raw"]["identity"]
@@ -3932,7 +3976,7 @@ async fn directed_pending_suffix_actual_worker_and_receipt_order() {
         use_3d_arrival: true,
     };
     let began = Instant::now();
-    let stop = || began.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let stop = || began.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let base = controller
         .plan_ordinary_route_candidate(
             start,
@@ -3949,7 +3993,6 @@ async fn directed_pending_suffix_actual_worker_and_receipt_order() {
     let raw = controller
         .plan_local_bypass_admitted(
             &blocked.unwrap(),
-            began + ROUTE_PLAN_DEADLINE,
             &stop,
             |a, b| risk.allows_step(a, b),
             |r| risk.allows_route(start, r.points()),
@@ -5147,7 +5190,7 @@ fn directed_repeat_separation_earlier_seam_alternatives() {
         use_3d_arrival: true,
     };
     let reconstruction = Instant::now();
-    let reconstruction_stop = || reconstruction.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let reconstruction_stop = || reconstruction.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let old_proof = c
         .plan_route_cancellable(seam, destination.point, &reconstruction_stop)
         .ok()
@@ -5279,7 +5322,7 @@ async fn drive_localized_body_avoidance_predecessor(stitched: bool) {
         use_3d_arrival: true,
     };
     let reconstruction = Instant::now();
-    let stop = || reconstruction.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let stop = || reconstruction.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let raw = c
         .local_ground_alternate(request, &stop, |raw| {
             raw.rejection_identity()["identity"] == record(raw_seq)["raw"]["identity"]
@@ -5760,7 +5803,7 @@ fn directed_recovery_obstruction_generation() {
     }
     history.observe(request.current.point);
     let start = Instant::now();
-    let reconstruct = || start.elapsed() >= ROUTE_PLAN_DEADLINE;
+    let reconstruct = || start.elapsed() >= FIXTURE_RECONSTRUCTION_GUARD;
     let raw = controller
         .local_ground_alternate(request, &reconstruct, |p| {
             p.rejection_identity()["identity"] == capture["raw"]["identity"]
@@ -7445,13 +7488,8 @@ async fn diagnostic_q2160_final_approach_actual_lane() {
             );
             assert!(engine.route_job.is_none() && !m.retry.route_retry_pending());
             assert!(
-                m.retry
-                    .failure(
-                        Instant::now(),
-                        m.awaiting_progress
-                            && actual.point.distance(destination.point) > m.acceptable_range
-                    )
-                    .is_none()
+                !m.retry.exhausted(),
+                "usable confirmed route has no exhausted evidence history"
             );
             assert_eq!(
                 m.last_player_client_time,

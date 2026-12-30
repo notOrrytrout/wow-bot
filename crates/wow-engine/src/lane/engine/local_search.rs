@@ -195,15 +195,15 @@ impl LaneEngine {
             (_, Some(sweep)) => sweep.snapshot(key),
             _ => return Value::Null,
         };
-        let now = Instant::now();
-        result["failed_route_cooldowns"] = json!(
+        result["retained_route_failures"] = json!(
             self.quest_waypoint_retry_after
                 .iter()
-                .filter(|((other, _), deadline)| *other == key && deadline.active(now))
+                .filter(|((other, _), _)| *other == key)
                 .take(5)
-                .map(|(&(_, point), deadline)| json!({
+                .map(|(&(_, point), failure)| json!({
                     "waypoint":diagnostic_waypoint(point),
-                    "remaining_ms":deadline.until.saturating_duration_since(now).as_millis()
+                    "reason":failure.geometry.map(|geometry| geometry.reason),
+                    "strikes":failure.geometry.map(|geometry| geometry.strikes)
                 }))
                 .collect::<Vec<_>>()
         );

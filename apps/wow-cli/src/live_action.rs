@@ -1,7 +1,5 @@
 //! One local operator request to an already authorized worker. Never connects to the realm.
-use super::{
-    AppPaths, ArgMatches, Op, emit, events, now, read_snapshot, request, seconds, snapshot_age, val,
-};
+use super::{AppPaths, ArgMatches, Op, emit, events, now, read_snapshot, request, seconds, val};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -258,6 +256,13 @@ fn terminal_record(batch: &[Value], id: u64) -> Option<&Value> {
     })
 }
 
+fn snapshot_current(timestamp: &Value, now_ms: u64) -> bool {
+    timestamp
+        .as_u64()
+        .and_then(|t| now_ms.checked_sub(t))
+        .is_some_and(|age| age <= 2_000)
+}
+
 pub fn run(
     args: &ArgMatches,
     paths: &AppPaths,
@@ -290,8 +295,7 @@ pub fn run(
         .context("invalid_operator_reply")?;
     let snapshot = read_snapshot(paths, lane).context("snapshot_unavailable")?;
     ensure!(
-        snapshot["run_id"].as_str() == Some(run)
-            && snapshot_age(&snapshot["unix_ms"]).is_some_and(|age| age <= 2000),
+        snapshot["run_id"].as_str() == Some(run),
         "snapshot_unavailable"
     );
     ensure!(snapshot["in_world"] == true, "debug_session_unavailable");
@@ -306,12 +310,17 @@ pub fn run(
     }
 
     let start_ms = now();
+    ensure!(
+        snapshot_current(&snapshot["unix_ms"], start_ms),
+        "snapshot_unavailable"
+    );
     let id = start_ms.wrapping_shl(22) | u64::from(std::process::id() & 0x3f_ffff);
     let queued = request(
         &paths.root,
         Op::DebugAction(DebugGameplayRequest {
             request_id: id,
-            expires_unix_ms: start_ms.saturating_add(5_000),
+            expires_unix_ms: start_ms
+                .saturating_add(DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS),
             expected_run_id: run.to_owned(),
             expected_worker: WorkerGeneration(worker),
             action,
@@ -339,14 +348,19 @@ pub fn run(
                 Some(selector),
             ) {
                 let receipt = &result["receipt"];
-                if receipt["run_id"] == run && receipt["terminal"] == true {
+                if receipt["run_id"] == run
+                    && receipt["request_id"].as_u64() == Some(id)
+                    && receipt["terminal"] == true
+                {
                     return emit(
                         args,
                         &json!({"queued":true,"request_id":id,"outcome":"worker_reported","phase":receipt["phase"],"completion_evidence":receipt["completion_evidence"],"result":receipt}),
                     );
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            );
             continue;
         }
         let batch = match history.read(&paths.logs, lane, Some(run)) {
@@ -364,7 +378,9 @@ pub fn run(
                 &json!({"queued":true,"request_id":id,"outcome":"worker_reported","result":event}),
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
     emit(
         args,
@@ -376,6 +392,19 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_snapshot_must_have_a_valid_recent_timestamp() {
+        for (timestamp, current) in [
+            (json!(8000), true),
+            (json!(7999), false),
+            (json!(10000), true),
+            (json!(10001), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(snapshot_current(&timestamp, 10000), current);
+        }
+    }
 
     #[test]
     fn bounded_control_payloads_admit_only_closed_shapes() {

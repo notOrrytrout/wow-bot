@@ -1,17 +1,19 @@
 //! Dedicated, versioned durable advisory memory. A backend is ready only after
-//! a bounded secure connection, exact owned schema checks and a rollback-only
+//! a secure connection, exact owned schema checks and a rollback-only
 //! read/write probe. This does not make locally predicted state authoritative.
 use crate::config::app::{AccountConfig, MemoryConfig, UpstreamConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Column as _, MySqlPool, Row, TypeInfo as _, mysql::MySqlPoolOptions};
-use std::{time::Duration, time::SystemTime};
+use sqlx::{
+    Column as _, Connection as _, MySqlConnection, Row, TypeInfo as _, mysql::MySqlConnectOptions,
+};
+use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
 mod actor;
 mod ledger;
 pub use actor::*;
 pub use ledger::*;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SCHEMA_VERSION: u32 = 1;
 const SCHEMA_TABLE: &str = "wow_memory_schema";
 const SCOPE_TABLE: &str = "wow_memory_scope";
@@ -71,9 +73,10 @@ pub struct WorkerMemoryConfig {
     pub namespace: MemoryNamespace,
 }
 
-#[derive(Clone)]
 pub struct DurableMemory {
-    pool: MySqlPool,
+    // Keep one verified connection; never automatically reconnect or replay a write.
+    // The worker uses a separate asynchronous actor; lane ticks never wait for this lock.
+    connection: Mutex<Option<MySqlConnection>>,
 }
 
 pub enum MemoryStartup {
@@ -84,10 +87,7 @@ pub enum MemoryStartup {
 /// Required configuration is a hard runtime startup gate. Optional mode
 /// explicitly reports why durable storage is unavailable instead of faking it.
 pub async fn establish(config: &MemoryConfig) -> Result<MemoryStartup, String> {
-    let result = tokio::time::timeout(STARTUP_TIMEOUT, connect_and_verify(config))
-        .await
-        .map_err(|_| "persistent memory startup timed out".to_owned())
-        .and_then(|result| result);
+    let result = connect_and_verify(config).await;
     match result {
         Ok(memory) => Ok(MemoryStartup::Ready(memory)),
         Err(reason) if config.required => {
@@ -97,23 +97,39 @@ pub async fn establish(config: &MemoryConfig) -> Result<MemoryStartup, String> {
     }
 }
 
-async fn connect_and_verify(config: &MemoryConfig) -> Result<DurableMemory, String> {
+fn connection_parameters(config: &MemoryConfig) -> Result<(MySqlConnectOptions, String), String> {
     let options = super::mysql::connection_options(&config.database_url_env)?;
     let database = options
         .get_database()
         .filter(|name| !name.trim().is_empty())
         .ok_or("persistent memory URL must select a dedicated database")?
         .to_owned();
-    let pool = MySqlPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(3))
-        .connect_with(options)
-        .await
-        .map_err(|_| "persistent memory database connection failed")?;
-    let legacy_identity = verify_database(&pool, &database).await?;
-    verify_or_create_schema(&pool, legacy_identity).await?;
-    verify_transaction(&pool).await?;
-    Ok(DurableMemory { pool })
+    Ok((options, database))
+}
+
+async fn connect_and_verify(config: &MemoryConfig) -> Result<DurableMemory, String> {
+    let (options, database) = connection_parameters(config)?;
+    connect_verified(options, database).await
+}
+
+async fn connect_verified(
+    options: MySqlConnectOptions,
+    database: String,
+) -> Result<DurableMemory, String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut connection =
+            super::mysql::connect_with_deadline(&options, Duration::from_secs(3)).await?;
+        let legacy_identity = verify_database(&mut connection, &database).await?;
+        verify_or_create_schema(&mut connection, legacy_identity).await?;
+        verify_transaction(&mut connection).await?;
+        Ok(DurableMemory {
+            connection: Mutex::new(Some(connection)),
+        })
+    })
+    .await
+    .map_err(|_| {
+        "persistent memory startup timed out; schema verification not confirmed".to_owned()
+    })?
 }
 
 fn dedicated_database(database: &str, tables: &[String]) -> bool {
@@ -153,9 +169,9 @@ fn metadata_text(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
     String::from_utf8(bytes)
 }
 
-async fn verify_database(pool: &MySqlPool, expected: &str) -> Result<bool, String> {
+async fn verify_database(connection: &mut MySqlConnection, expected: &str) -> Result<bool, String> {
     let selected: Option<Vec<u8>> = sqlx::query_scalar("SELECT DATABASE()")
-        .fetch_one(pool)
+        .fetch_one(&mut *connection)
         .await
         .map_err(|_| "could not verify selected persistent memory database")?;
     let selected = selected
@@ -168,7 +184,7 @@ async fn verify_database(pool: &MySqlPool, expected: &str) -> Result<bool, Strin
     let tables: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(|_| "could not inspect dedicated memory database identity")?;
     let tables = tables
@@ -257,9 +273,12 @@ const TABLES: &[SchemaTable] = &[
     },
 ];
 
-async fn table_exists(pool: &MySqlPool, table: &SchemaTable) -> Result<bool, String> {
+async fn table_exists(
+    connection: &mut MySqlConnection,
+    table: &SchemaTable,
+) -> Result<bool, String> {
     let engine: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?")
-        .bind(table.name).fetch_optional(pool).await.map_err(|_| "could not inspect durable memory table")?;
+        .bind(table.name).fetch_optional(&mut *connection).await.map_err(|_| "could not inspect durable memory table")?;
     match engine {
         None => Ok(false),
         Some(Some(engine)) => {
@@ -289,8 +308,8 @@ fn checked_metadata_length(length: Option<i64>) -> Result<Option<u64>, std::num:
     length.map(u64::try_from).transpose()
 }
 
-async fn verify_shape(pool: &MySqlPool, table: &SchemaTable) -> Result<(), String> {
-    if !table_exists(pool, table).await? {
+async fn verify_shape(connection: &mut MySqlConnection, table: &SchemaTable) -> Result<(), String> {
+    if !table_exists(connection, table).await? {
         return Err(format!("durable memory table {} is missing", table.name));
     }
     // MySQL 8.4 exposes CHARACTER_MAXIMUM_LENGTH as nullable *signed*
@@ -298,7 +317,7 @@ async fn verify_shape(pool: &MySqlPool, table: &SchemaTable) -> Result<(), Strin
     // Normalize that metadata to signed and check the conversion, preserving
     // the exact binary length comparison on both MySQL and MariaDB.
     let rows = sqlx::query("SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, CAST(CHARACTER_MAXIMUM_LENGTH AS SIGNED) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY ORDINAL_POSITION")
-        .bind(table.name).fetch_all(pool).await.map_err(|_| format!("could not inspect durable memory columns of {}", table.name))?;
+        .bind(table.name).fetch_all(&mut *connection).await.map_err(|_| format!("could not inspect durable memory columns of {}", table.name))?;
     if rows.len() != table.columns.len() {
         return Err(format!(
             "durable memory table {} column count mismatch: expected {}, found {}",
@@ -363,7 +382,7 @@ async fn verify_shape(pool: &MySqlPool, table: &SchemaTable) -> Result<(), Strin
         }
     }
     let primary: Vec<Vec<u8>> = sqlx::query_scalar("SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND CONSTRAINT_NAME='PRIMARY' ORDER BY ORDINAL_POSITION")
-        .bind(table.name).fetch_all(pool).await.map_err(|_| format!("could not inspect durable memory primary key of {}", table.name))?;
+        .bind(table.name).fetch_all(&mut *connection).await.map_err(|_| format!("could not inspect durable memory primary key of {}", table.name))?;
     let primary = primary
         .into_iter()
         .map(metadata_text)
@@ -383,9 +402,9 @@ async fn verify_shape(pool: &MySqlPool, table: &SchemaTable) -> Result<(), Strin
     Ok(())
 }
 
-async fn verify_version(pool: &MySqlPool, allow_empty: bool) -> Result<(), String> {
+async fn verify_version(connection: &mut MySqlConnection, allow_empty: bool) -> Result<(), String> {
     let rows: Vec<(u8, u32)> = sqlx::query_as("SELECT singleton, version FROM wow_memory_schema")
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|_| "could not read durable memory schema version")?;
     if (allow_empty && rows.is_empty()) || rows == [(1, SCHEMA_VERSION)] {
@@ -395,35 +414,38 @@ async fn verify_version(pool: &MySqlPool, allow_empty: bool) -> Result<(), Strin
     }
 }
 
-async fn verify_or_create_schema(pool: &MySqlPool, legacy_identity: bool) -> Result<(), String> {
+async fn verify_or_create_schema(
+    connection: &mut MySqlConnection,
+    legacy_identity: bool,
+) -> Result<(), String> {
     // Inspect pre-existing owned names and version before any additive DDL.
     for table in TABLES {
-        if table_exists(pool, table).await? {
-            verify_shape(pool, table).await?;
+        if table_exists(connection, table).await? {
+            verify_shape(connection, table).await?;
             if table.name == SCHEMA_TABLE {
-                verify_version(pool, legacy_identity).await?;
+                verify_version(connection, legacy_identity).await?;
             }
         }
     }
     for table in TABLES {
-        if !table_exists(pool, table).await? {
+        if !table_exists(connection, table).await? {
             sqlx::query(table.ddl)
-                .execute(pool)
+                .execute(&mut *connection)
                 .await
                 .map_err(|_| "could not establish durable memory schema")?;
         }
-        verify_shape(pool, table).await?;
+        verify_shape(connection, table).await?;
     }
-    verify_version(pool, true).await?;
+    verify_version(connection, true).await?;
     // Idempotent initialization; never overwrite an existing version.
     sqlx::query("INSERT INTO wow_memory_schema (singleton,version) VALUES (1,?) ON DUPLICATE KEY UPDATE singleton=singleton")
-        .bind(SCHEMA_VERSION).execute(pool).await.map_err(|_| "could not initialize durable memory schema version")?;
-    verify_version(pool, false).await
+        .bind(SCHEMA_VERSION).execute(&mut *connection).await.map_err(|_| "could not initialize durable memory schema version")?;
+    verify_version(connection, false).await
 }
 
-async fn verify_transaction(pool: &MySqlPool) -> Result<(), String> {
+async fn verify_transaction(connection: &mut MySqlConnection) -> Result<(), String> {
     let key = MemoryNamespace::probe();
-    let mut tx = pool
+    let mut tx = connection
         .begin()
         .await
         .map_err(|_| "could not start durable memory readiness transaction")?;
@@ -471,27 +493,19 @@ async fn verify_transaction(pool: &MySqlPool) -> Result<(), String> {
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM wow_memory_scope WHERE namespace=?")
             .bind(key.0.as_slice())
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await
             .map_err(|_| "could not verify memory probe rollback")?;
     let risks: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM wow_memory_death_risk WHERE namespace=?")
             .bind(key.0.as_slice())
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await
             .map_err(|_| "could not verify risk probe rollback")?;
     if remaining != 0 || risks != 0 {
         return Err("durable memory probe rollback was not confirmed".into());
     }
     Ok(())
-}
-
-impl DurableMemory {
-    /// Readiness retains the verified pool for the upcoming typed memory
-    /// producer/consumer, not an in-process substitute for durable storage.
-    pub fn is_closed(&self) -> bool {
-        self.pool.is_closed()
-    }
 }
 
 #[cfg(test)]

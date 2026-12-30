@@ -59,24 +59,62 @@ impl RouteGraph {
         goal: PolygonRef,
         wanted: &HashSet<PolygonRef>,
         ground: impl Fn(PolygonRef) -> bool,
+        edge_cost: impl Fn(PolygonRef, GraphEdge) -> Option<f32>,
         stopped: &dyn Fn() -> bool,
-    ) -> HashSet<PolygonRef> {
-        let mut visited = HashSet::from([goal]);
-        let mut pending = VecDeque::from([goal]);
+    ) -> HashMap<PolygonRef, f32> {
+        // One bounded reverse weighted search over the existing directed
+        // ground graph. Only settled costs represent discovered paths.
+        let mut costs = HashMap::from([(goal, 0.)]);
+        let mut settled = HashMap::new();
+        let mut pending = BinaryHeap::from([GraphOpenNode {
+            polygon: goal,
+            estimated_total: 0.,
+        }]);
         let mut remaining = wanted.clone();
-        remaining.remove(&goal);
-        while let Some(node) = pending.pop_front() {
-            if stopped() || visited.len() >= GOAL_REACHABILITY_NODE_LIMIT || remaining.is_empty() {
+        while let Some(node) = pending.pop() {
+            if stopped() || settled.len() >= GOAL_REACHABILITY_NODE_LIMIT {
                 break;
             }
-            for &source in self.incoming.get(&node).into_iter().flatten() {
-                if ground(source) && visited.insert(source) {
-                    remaining.remove(&source);
-                    pending.push_back(source);
+            if settled.contains_key(&node.polygon) {
+                continue;
+            }
+            settled.insert(node.polygon, node.estimated_total);
+            remaining.remove(&node.polygon);
+            if remaining.is_empty() {
+                break;
+            }
+            for &source in self.incoming.get(&node.polygon).into_iter().flatten() {
+                if !ground(source) || settled.contains_key(&source) {
+                    continue;
+                }
+                for &edge in self
+                    .edges
+                    .get(&source)
+                    .into_iter()
+                    .flatten()
+                    .filter(|edge| edge.to == node.polygon)
+                {
+                    let Some(cost) =
+                        edge_cost(source, edge).filter(|cost| cost.is_finite() && *cost >= 0.)
+                    else {
+                        continue;
+                    };
+                    let next = node.estimated_total + cost;
+                    if next.is_finite()
+                        && next < *costs.get(&source).unwrap_or(&f32::INFINITY)
+                        && (costs.contains_key(&source)
+                            || costs.len() < GOAL_REACHABILITY_NODE_LIMIT)
+                    {
+                        costs.insert(source, next);
+                        pending.push(GraphOpenNode {
+                            polygon: source,
+                            estimated_total: next,
+                        });
+                    }
                 }
             }
         }
-        visited
+        settled
     }
 
     pub(super) fn weak_neighbors(
@@ -94,6 +132,39 @@ impl RouteGraph {
     pub(super) fn edges(&self) -> &HashMap<PolygonRef, Vec<GraphEdge>> {
         &self.edges
     }
+}
+
+#[cfg(test)]
+#[test]
+fn goal_connection_uses_weighted_directed_path_not_hop_count() {
+    let poly = |polygon| PolygonRef { tile: 0, polygon };
+    let point = DetourPoint {
+        x: 0.,
+        y: 0.,
+        z: 0.,
+    };
+    let edge = |to| GraphEdge {
+        to: poly(to),
+        portal: [point; 2],
+    };
+    let graph = RouteGraph::new(HashMap::from([
+        (poly(0), vec![edge(3)]), // shorter hop, expensive route
+        (poly(1), vec![edge(2)]),
+        (poly(2), vec![edge(3)]),
+        (poly(3), vec![]),
+        (poly(4), vec![]), // disconnected overlapping floor
+    ]));
+    let wanted = HashSet::from([poly(0), poly(1), poly(4)]);
+    let cost = |source: PolygonRef, _| Some(if source == poly(0) { 30. } else { 3. });
+    let ranked = graph.reaching_goal(poly(3), &wanted, |_| true, cost, &|| false);
+    assert_eq!(ranked.get(&poly(0)), Some(&30.));
+    assert_eq!(ranked.get(&poly(1)), Some(&6.));
+    assert!(!ranked.contains_key(&poly(4)));
+    assert!(
+        graph
+            .reaching_goal(poly(3), &wanted, |_| true, cost, &|| true)
+            .is_empty()
+    );
 }
 
 fn graph_components(
@@ -530,15 +601,8 @@ pub(super) fn search_corridor(
                 continue;
             }
             let neighbor_center = loaded_polygon_center(tiles, edge.to)?;
-            let from = current_center.world_point();
-            let to = neighbor_center.world_point();
-            // A center-to-center average can hide a steep rise at the seam.
-            // Share the portal-midpoint GroundCost across both ordinary and
-            // gentle searches so A* naturally prefers flat seams/doorways.
-            let mid = portal_midpoint(edge.portal).world_point();
             let next = costs[&node.polygon]
-                + crate::route::GroundCost::segment(from, mid)
-                + crate::route::GroundCost::segment(mid, to);
+                + ground_portal_cost(current_center, edge.portal, neighbor_center);
             if next < *costs.get(&edge.to).unwrap_or(&f32::INFINITY) {
                 costs.insert(edge.to, next);
                 previous.insert(edge.to, node.polygon);
@@ -553,6 +617,18 @@ pub(super) fn search_corridor(
         explored: Some(closed.len()),
     }
     .into())
+}
+
+/// Use the existing grade-aware portal midpoint cost for both route search
+/// and bounded advisory goal ranking. No cost implies execution authority.
+pub(super) fn ground_portal_cost(
+    from: DetourPoint,
+    portal: [DetourPoint; 2],
+    to: DetourPoint,
+) -> f32 {
+    let mid = portal_midpoint(portal).world_point();
+    crate::route::GroundCost::segment(from.world_point(), mid)
+        + crate::route::GroundCost::segment(mid, to.world_point())
 }
 
 pub(super) fn loaded_polygon_center(

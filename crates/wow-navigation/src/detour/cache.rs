@@ -12,7 +12,7 @@ use crate::terrain::{AssetIdentity, asset_identity};
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct CachedTile {
@@ -122,7 +122,6 @@ impl<'a> GeometryBatch<'a> {
 }
 
 const NEGATIVE_ROUTE_CACHE_CAPACITY: usize = 64;
-const NEGATIVE_ROUTE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct CachedGraph {
@@ -146,17 +145,77 @@ pub enum GoalConnection {
 pub struct GoalOpeningTopology {
     pub point: wow_domain::Vec3,
     pub connection: GoalConnection,
+    /// Grade-weighted remaining cost along settled directed portal edges;
+    /// not Euclidean distance, travelled distance or an executable route.
+    pub connected_route_cost: Option<f32>,
     pub reason: &'static str,
 }
 
 impl GoalOpeningTopology {
+    /// Stable ties preserve the directionally ranked survey order. Only a
+    /// graph-connected cost can reorder two proven paths.
+    pub(crate) fn rank(candidates: &mut [Self]) {
+        let class = |connection| match connection {
+            GoalConnection::Connected => 0_u8,
+            GoalConnection::Unknown => 1,
+            GoalConnection::ProvenDisconnected => 2,
+        };
+        candidates.sort_by(|left, right| {
+            class(left.connection)
+                .cmp(&class(right.connection))
+                .then_with(|| {
+                    left.connected_route_cost
+                        .unwrap_or(f32::INFINITY)
+                        .total_cmp(&right.connected_route_cost.unwrap_or(f32::INFINITY))
+                })
+        });
+    }
+
     fn unknown(point: wow_domain::Vec3, reason: &'static str) -> Self {
         Self {
             point,
             connection: GoalConnection::Unknown,
+            connected_route_cost: None,
             reason,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn connected_cost_ranks_detours_without_reordering_equal_or_unknown_evidence() {
+    let opening = |x, z, connection, connected_route_cost| GoalOpeningTopology {
+        point: wow_domain::Vec3::new(x, 0., z),
+        connection,
+        connected_route_cost,
+        reason: "fixture",
+    };
+    let near_but_expensive = opening(1., 0., GoalConnection::Connected, Some(30.));
+    let away_on_connected_stairs = opening(-10., 2., GoalConnection::Connected, Some(6.));
+    let tied = opening(10., 3., GoalConnection::Connected, Some(6.));
+    let unknown_a = opening(-1., 4., GoalConnection::Unknown, None);
+    let unknown_b = opening(0., 4., GoalConnection::Unknown, None);
+    let disconnected = opening(0., 10., GoalConnection::ProvenDisconnected, None);
+    let mut candidates = [
+        unknown_a,
+        near_but_expensive,
+        disconnected,
+        away_on_connected_stairs,
+        tied,
+        unknown_b,
+    ];
+    GoalOpeningTopology::rank(&mut candidates);
+    assert_eq!(
+        candidates,
+        [
+            away_on_connected_stairs,
+            tied,
+            near_but_expensive,
+            unknown_a,
+            unknown_b,
+            disconnected
+        ]
+    );
 }
 
 /// A hard negative is only possible for a closed loaded weak component
@@ -277,7 +336,6 @@ impl NegativeRouteKey {
 #[derive(Clone, Debug)]
 struct NegativeRouteFailure {
     key: NegativeRouteKey,
-    expires_at: Instant,
     error: NavigationError,
 }
 
@@ -773,12 +831,17 @@ impl NavigationData {
             return None;
         }
         let started_at = Instant::now();
+        let mut used = Vec::new();
         let (samples, exact_surfaces) = self
-            .cached_surface_evidence(map_id, points, assets)
+            .cached_surface_evidence(map_id, points, Some(&mut used))
             .into_iter()
             .unzip();
         let mut evidence = super::vision::LocalGeometrySample::new(started_at, samples);
         evidence.exact_surfaces = exact_surfaces;
+        if let Some(assets) = assets {
+            assets.extend(used.iter().cloned());
+        }
+        evidence.asset_evidence = Some(used);
         Some(evidence)
     }
 
@@ -1107,7 +1170,7 @@ impl NavigationData {
     }
 
     /// Attach route surfaces without allowing optional floor metadata to hold a
-    /// validated route indefinitely. When `soft_budget` expires, the remaining
+    /// validated route indefinitely. When the optional point limit is reached, the remaining
     /// entries are left as `None`; movement already treats missing route-surface
     /// metadata as a request to use the existing terrain/VMap fallback path.
     ///
@@ -1118,13 +1181,12 @@ impl NavigationData {
         &self,
         map_id: u32,
         points: &[[f32; 3]],
-        soft_budget: Option<Duration>,
+        max_points: Option<usize>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Option<super::surface::RouteSurface>>, bool)> {
         if is_cancelled() {
             return Err(super::NavigationError::Cancelled.into());
         }
-        let started = Instant::now();
         let mut batch = GeometryBatch::new(self, map_id);
         let mut surfaces = Vec::with_capacity(points.len());
         let mut previous = None::<super::surface::RouteSurface>;
@@ -1134,7 +1196,7 @@ impl NavigationData {
             if is_cancelled() {
                 return Err(super::NavigationError::Cancelled.into());
             }
-            if soft_budget.is_some_and(|budget| started.elapsed() >= budget) {
+            if max_points.is_some_and(|limit| surfaces.len() >= limit) {
                 complete = false;
                 break;
             }
@@ -1192,10 +1254,6 @@ impl NavigationData {
             })();
             if is_cancelled() {
                 return Err(super::NavigationError::Cancelled.into());
-            }
-            if soft_budget.is_some_and(|budget| started.elapsed() >= budget) {
-                complete = false;
-                break;
             }
             previous = surface;
             surfaces.push(surface);
@@ -1483,7 +1541,7 @@ impl NavigationData {
     /// Advisory query for at most four already-sampled ground openings.
     /// Reuse the route worker's immutable cached graph; do not build a graph
     /// or load new tiles on the sensing/movement lane. A cache/asset miss,
-    /// ambiguity, incomplete component, or deadline yields Unknown.
+    /// ambiguity, incomplete component, or cancellation yields Unknown.
     pub(crate) fn goal_opening_topology(
         &self,
         map_id: u32,
@@ -1493,8 +1551,9 @@ impl NavigationData {
         openings: &[wow_domain::Vec3],
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<GoalOpeningTopology> {
-        let started = Instant::now();
-        let stopped = || cancelled() || started.elapsed() >= Duration::from_millis(35);
+        // The graph routines enforce GOAL_REACHABILITY_NODE_LIMIT; the
+        // advisory candidate list and cached tile window are already bounded.
+        let stopped = cancelled;
         let openings = &openings[..openings.len().min(8)];
         let unknown = |reason| {
             openings
@@ -1690,9 +1749,21 @@ impl NavigationData {
             .copied()
             .filter(|&candidate| entry.graph.same_component(candidate, goal_poly))
             .collect::<HashSet<_>>();
-        let reached = entry
-            .graph
-            .reaching_goal(goal_poly, &wanted, ground, &stopped);
+        let center =
+            |poly: PolygonRef| tiles.get(poly.tile)?.tile.polygon_center(poly.polygon).ok();
+        let reached = entry.graph.reaching_goal(
+            goal_poly,
+            &wanted,
+            ground,
+            |source, edge| {
+                Some(super::graph::ground_portal_cost(
+                    center(source)?,
+                    edge.portal,
+                    center(edge.to)?,
+                ))
+            },
+            &stopped,
+        );
         let goal_detour = DetourPoint::from_wow(goal.x, goal.y, goal.z).ok();
         let tile_views = tiles.iter().map(|tile| &tile.tile).collect::<Vec<_>>();
         let closed = |start| {
@@ -1714,10 +1785,11 @@ impl NavigationData {
                     Ok(poly) => poly,
                     Err(reason) => return GoalOpeningTopology::unknown(point, reason),
                 };
-                if reached.contains(&poly) {
+                if let Some(&cost) = reached.get(&poly) {
                     GoalOpeningTopology {
                         point,
                         connection: GoalConnection::Connected,
+                        connected_route_cost: Some(cost),
                         reason: "directed_ground_portal_path",
                     }
                 } else if stopped() {
@@ -1729,6 +1801,7 @@ impl NavigationData {
                         Ok(()) => GoalOpeningTopology {
                             point,
                             connection: GoalConnection::ProvenDisconnected,
+                            connected_route_cost: None,
                             reason: "closed_component_outside_arrival_range",
                         },
                         Err(reason) => GoalOpeningTopology::unknown(point, reason),
@@ -2006,9 +2079,9 @@ impl NavigationData {
     }
 
     fn cached_negative_route(&self, key: NegativeRouteKey) -> Option<NavigationError> {
-        let now = Instant::now();
-        let mut failures = lock_recover(&self.negative_routes, "navigation negative routes");
-        failures.retain(|failure| failure.expires_at > now);
+        // The key contains the immutable graph generation and exact endpoints.
+        // Changed geometry uses a different key; elapsed time is not evidence.
+        let failures = lock_recover(&self.negative_routes, "navigation negative routes");
         failures
             .iter()
             .rev()
@@ -2020,14 +2093,9 @@ impl NavigationData {
         if !negative_route_cacheable(&error) {
             return;
         }
-        let now = Instant::now();
         let mut failures = lock_recover(&self.negative_routes, "navigation negative routes");
-        failures.retain(|failure| failure.expires_at > now && failure.key != key);
-        failures.push_back(NegativeRouteFailure {
-            key,
-            expires_at: now + NEGATIVE_ROUTE_TTL,
-            error,
-        });
+        failures.retain(|failure| failure.key != key);
+        failures.push_back(NegativeRouteFailure { key, error });
         while failures.len() > NEGATIVE_ROUTE_CACHE_CAPACITY {
             failures.pop_front();
         }
@@ -2085,13 +2153,15 @@ mod tests {
 
     impl FixtureDirectory {
         fn new() -> Self {
+            static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "wow-geometry-batch-{}-{}",
+                "wow-geometry-batch-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_FIXTURE_ID.fetch_add(1, AtomicOrdering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
@@ -2320,16 +2390,22 @@ mod tests {
         let poly = |polygon| PolygonRef { tile: 0, polygon };
         let graph = build_graph(&[tile.clone()], false, &|| false).unwrap();
         let wanted = HashSet::from([poly(0), poly(1), poly(3)]);
-        let reached = graph.reaching_goal(poly(5), &wanted, |_| true, &|| false);
-        assert!(reached.contains(&poly(1)));
-        assert!(reached.contains(&poly(3)));
-        assert!(!reached.contains(&poly(0)));
+        let reached = graph.reaching_goal(poly(5), &wanted, |_| true, |_, _| Some(1.), &|| false);
+        assert!(reached.contains_key(&poly(1)));
+        assert!(reached.contains_key(&poly(3)));
+        assert!(!reached.contains_key(&poly(0)));
         // Weak membership alone is not a directed path in reverse.
         assert!(graph.same_component(poly(1), poly(5)));
         assert!(
             !graph
-                .reaching_goal(poly(1), &HashSet::from([poly(5)]), |_| true, &|| false)
-                .contains(&poly(5))
+                .reaching_goal(
+                    poly(1),
+                    &HashSet::from([poly(5)]),
+                    |_| true,
+                    |_, _| Some(1.),
+                    &|| false
+                )
+                .contains_key(&poly(5))
         );
         let goal = Some(DetourPoint {
             x: 3.5,
@@ -2521,7 +2597,7 @@ mod tests {
         .unwrap();
         let navigation = NavigationData::new(&root.0).unwrap();
         let (surfaces, complete) = navigation
-            .route_surfaces_bounded_cancellable(0, &[point], Some(Duration::ZERO), &|| false)
+            .route_surfaces_bounded_cancellable(0, &[point], Some(0), &|| false)
             .unwrap();
         assert!(!complete);
         assert_eq!(surfaces, vec![None]);
@@ -2575,11 +2651,13 @@ mod tests {
             None
         );
 
-        lock_recover(&navigation.negative_routes, "navigation negative routes")
-            .front_mut()
-            .unwrap()
-            .expires_at = Instant::now();
-        assert_eq!(navigation.cached_negative_route(exact), None);
-        assert!(lock_recover(&navigation.negative_routes, "navigation negative routes").is_empty());
+        assert_eq!(
+            navigation.cached_negative_route(exact),
+            Some(NavigationError::Disconnected { explored: Some(5) })
+        );
+        assert_eq!(
+            navigation.cached_negative_route(NegativeRouteKey::new(9, start, blocked)),
+            None
+        );
     }
 }

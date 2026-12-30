@@ -9,6 +9,8 @@ use wow_domain::{Vec3, WorldPosition};
 #[derive(Clone, Debug)]
 pub struct LocalGeometrySample {
     sampled_at: Instant,
+    // Captured from the same actual static tile read, not a later sample.
+    pub(super) asset_evidence: Option<Vec<(std::path::PathBuf, crate::terrain::AssetIdentity)>>,
     pub points: Vec<LocalSurfaceSample>,
     // Identity of the very same selected support sample, not another floor query.
     pub(crate) exact_surfaces: Vec<Option<super::surface::RouteSurface>>,
@@ -27,6 +29,7 @@ impl LocalGeometrySample {
     pub(super) fn new(sampled_at: Instant, points: Vec<LocalSurfaceSample>) -> Self {
         Self {
             sampled_at,
+            asset_evidence: None,
             points,
             exact_surfaces: Vec::new(),
         }
@@ -50,20 +53,21 @@ impl LocalGeometrySample {
         else {
             return false;
         };
-        h1.is_finite()
-            && h2.is_finite()
-            && (t1, p1) != (t2, p2)
-            && (h1 - h2).abs() <= 0.25
+        h1.is_finite() && h2.is_finite() && (t1, p1) != (t2, p2) && (h1 - h2).abs() <= 0.25
     }
 
-    /// Only fresh, complete samples with bounded floor changes authorize a step.
-    pub fn assess(
-        &self,
-        now: Instant,
-        max_age: Duration,
-        max_drop_yards: f32,
-    ) -> LocalRouteAssessment {
-        if now.saturating_duration_since(self.sampled_at) > max_age {
+    pub(crate) fn assets_current(&self) -> bool {
+        self.asset_evidence.as_ref().map_or(cfg!(test), |assets| {
+            (!assets.is_empty() || self.points.iter().all(|point| !point.available))
+                && assets
+                    .iter()
+                    .all(|(path, identity)| crate::terrain::asset_identity(path) == Some(*identity))
+        })
+    }
+
+    /// Only complete samples of unchanged assets with bounded floor changes authorize a step.
+    pub fn assess(&self, now: Instant, max_drop_yards: f32) -> LocalRouteAssessment {
+        if now < self.sampled_at || !self.assets_current() {
             return LocalRouteAssessment::Stale;
         }
         if !max_drop_yards.is_finite()
@@ -169,8 +173,6 @@ fn angle_offset(row: usize, column: usize) -> f32 {
 }
 
 pub const VISION_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
-pub const VISION_MAX_AGE: Duration = Duration::from_secs(1);
-pub const VISION_MAX_ORIGIN_DELTA: f32 = 3.0;
 pub const VISION_MAX_FACING_DELTA: f32 = std::f32::consts::PI / 6.0;
 pub(crate) const VISION_ORIGIN_GROUND_TOLERANCE: f32 = 1.0;
 const SAME_FLOOR_TOLERANCE: f32 = 1.0;
@@ -241,6 +243,9 @@ pub struct LocalVisionFrame {
     pub origin: WorldPosition,
     pub facing: f32,
     pub sampled_at: Instant,
+    /// Exact static source identities of this advisory survey. Missing or
+    /// changed sources cannot be treated as valid local evidence.
+    pub assets: Option<crate::VisionAssetEvidence>,
     pub cells: [[VisionCell; VISION_COLUMNS]; VISION_ROWS],
     pub ground_heights: [[Option<f32>; VISION_COLUMNS]; VISION_ROWS],
     /// Independent swept static-body evidence for near-field observations.
@@ -270,7 +275,33 @@ pub struct VisionCorridorHint {
     pub depth_yards: f32,
     pub min_height: f32,
     pub max_height: f32,
+    /// Observed consecutive near-ray elevation change; not a proven floor crossing.
+    pub signed_elevation_trend_yards: Option<f32>,
     pub samples: Vec<Vec3>,
+}
+
+impl VisionCorridorHint {
+    /// Signed elevation from consecutive supported, independently clear
+    /// near samples. A single different-floor point is not a trend.
+    fn elevation_trend(&self, anchor_z: f32) -> Option<f32> {
+        let end = self.samples.last()?.z;
+        let delta = end - anchor_z;
+        if !delta.is_finite() || delta.abs() <= SAME_FLOOR_TOLERANCE {
+            return None;
+        }
+        let sign = delta.signum();
+        let mut previous = anchor_z;
+        let mut changes = 0;
+        for sample in &self.samples {
+            let advance = (sample.z - previous) * sign;
+            if advance < -0.01 || !advance.is_finite() {
+                return None;
+            }
+            changes += usize::from(advance > 0.01);
+            previous = sample.z;
+        }
+        (changes >= 2).then_some(delta)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -295,11 +326,26 @@ impl LocalVisionFrame {
     /// Missing or occluded samples limit indicated clearance, but do not
     /// count as confirmed obstacles. Only near-center evidence is actionable.
     pub fn verified_center_blocked(&self) -> bool {
-        CENTER_COLUMNS.clone().any(|column| {
-            (0..CENTER_CHECK_ROWS).any(|row| {
-                self.cells[row][column] == VisionCell::Blocked
-                    || self.static_clearance[row][column] == StaticClearance::Blocked
-            })
+        self.verified_heading_blocked(self.facing)
+    }
+
+    /// Evaluate the current heading against the observed world-space rays,
+    /// not the center of a cached frame. The wider frame-reuse tolerance
+    /// does not relocate an obstruction or manufacture unseen evidence.
+    pub fn verified_heading_blocked(&self, heading: f32) -> bool {
+        let delta = |angle: f32| {
+            (angle - heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        };
+        if !heading.is_finite() || delta(self.facing).abs() > VISION_MAX_FACING_DELTA + 1e-6 {
+            return false;
+        }
+        (0..VISION_COLUMNS).any(|column| {
+            delta(self.facing + angle_offset(0, column)).abs() <= 10_f32.to_radians() + 1e-6
+                && (0..CENTER_CHECK_ROWS).any(|row| {
+                    self.cells[row][column] == VisionCell::Blocked
+                        || self.static_clearance[row][column] == StaticClearance::Blocked
+                })
         })
     }
 
@@ -327,9 +373,8 @@ impl LocalVisionFrame {
     }
 
     fn rank_openings(&self, require_static: bool) -> Vec<Vec3> {
-        if self.drop_ahead {
-            return Vec::new();
-        }
+        // A center drop limits its own sampled rays. It cannot erase
+        // independent adjacent corridors which terminate on known support.
         let Some(points) = local_vision_points(self.origin, self.facing) else {
             return Vec::new();
         };
@@ -370,20 +415,47 @@ impl LocalVisionFrame {
                 let preview = [column - 1, column]
                     .into_iter()
                     .map(|ray| {
-                        (NEAR_VISION_ROWS..VISION_ROWS)
-                            .take_while(|&row| self.cells[row][ray] == VisionCell::Clear)
-                            .count()
+                        let anchor = self.ground_heights[shared - 1][column]?;
+                        let mut count = 0;
+                        for row in NEAR_VISION_ROWS..VISION_ROWS {
+                            match self.cells[row][ray] {
+                                VisionCell::Clear => {
+                                    let height = self.ground_heights[row][ray]?;
+                                    if !height.is_finite()
+                                        || (height - anchor).abs() > SAME_FLOOR_TOLERANCE
+                                    {
+                                        return None;
+                                    }
+                                    count += 1;
+                                }
+                                VisionCell::Blocked => break,
+                                _ => return None,
+                            }
+                        }
+                        Some(count)
                     })
-                    .max()
-                    .unwrap_or(0);
+                    .try_fold(0, |best, score| Some(best.max(score?)));
                 Some((column, width, shared, preview, row))
+            })
+            .collect();
+        // Do not compare known preview with an unproved other-floor
+        // preview. Fall back to the same deterministic near-field tie rule
+        // for every candidate in the affected equal-near-support group.
+        let incomparable: Vec<_> = candidates
+            .iter()
+            .filter_map(|&(_, width, shared, preview, _)| {
+                preview.is_none().then_some((width, shared))
             })
             .collect();
         candidates.sort_by_key(|&(column, width, near_depth, preview_depth, _)| {
             std::cmp::Reverse((
                 width,
                 near_depth,
-                preview_depth,
+                if incomparable.contains(&(width, near_depth)) {
+                    0
+                } else {
+                    preview_depth.unwrap_or(0)
+                },
                 usize::MAX - column.abs_diff(center),
                 column,
             ))
@@ -439,6 +511,169 @@ impl LocalVisionFrame {
     /// already tested local grade on each radial leg. Adjacent rays establish
     /// a surveyed angular bound, not a proven lateral crossing.
     pub fn ranked_connected_corridors(&self) -> Vec<VisionCorridorHint> {
+        let corridors = self.connected_corridors();
+        // Retain a surveyed ascent and descent where present within the
+        // existing diagnostic hint cap. Neither is an execution proof.
+        let mut ranked = Vec::new();
+        for sign in [1., -1.] {
+            if let Some(hint) = corridors.iter().find(|hint| {
+                hint.signed_elevation_trend_yards
+                    .is_some_and(|delta| delta.signum() == sign)
+            }) {
+                ranked.push(hint.clone());
+            }
+        }
+        for hint in corridors {
+            if !ranked.contains(&hint) {
+                ranked.push(hint);
+            }
+            if ranked.len() == 4 {
+                break;
+            }
+        }
+        ranked
+    }
+
+    fn confirmed_ray_depth(&self, column: usize) -> usize {
+        (0..NEAR_VISION_ROWS)
+            .take_while(|&row| {
+                self.cells[row][column] == VisionCell::Clear
+                    && self.static_clearance[row][column] == StaticClearance::Clear
+                    && self.ground_heights[row][column].is_some_and(f32::is_finite)
+            })
+            .count()
+    }
+
+    /// The existing adjacent-ray support depth for a world-space opening.
+    /// Independent static clearance and known ground are required; a new
+    /// timestamp or rotation alone is not stronger directional evidence.
+    pub fn verified_opening_direction_depth(&self, point: Vec3) -> usize {
+        let Some(column) = self.opening_column(point) else {
+            return 0;
+        };
+        let adjacent = column
+            .checked_sub(1)
+            .map_or(0, |c| self.confirmed_ray_depth(c))
+            .max(if column + 1 < VISION_COLUMNS {
+                self.confirmed_ray_depth(column + 1)
+            } else {
+                0
+            });
+        self.confirmed_ray_depth(column).min(adjacent)
+    }
+
+    fn opening_column(&self, point: Vec3) -> Option<usize> {
+        let delta = Vec3::new(
+            point.x - self.origin.point.x,
+            point.y - self.origin.point.y,
+            0.,
+        );
+        if !delta.is_finite() || delta.x.hypot(delta.y) == 0. {
+            return None;
+        }
+        let heading = delta.y.atan2(delta.x);
+        let difference = |column: usize| {
+            let angle = self.facing + angle_offset(0, column) - heading;
+            angle.sin().atan2(angle.cos()).abs()
+        };
+        let column =
+            (0..VISION_COLUMNS).min_by(|&a, &b| difference(a).total_cmp(&difference(b)))?;
+        (difference(column) <= 5_f32.to_radians() + f32::EPSILON).then_some(column)
+    }
+
+    /// A support-only continuation is a planner input, never a verified
+    /// opening or execution proof. Reuse an existing same-floor adjacent
+    /// mesh corridor, a verified static-clear prefix and a known blocked
+    /// center. Unknown body coverage cannot veto the exact planner; any
+    /// observed adverse cell along the candidate does.
+    fn supported_continuation_hint(&self, corridors: &[VisionCorridorHint]) -> Option<Vec3> {
+        if !self.verified_center_blocked() {
+            return None;
+        }
+        let depth = corridors.first()?.depth_yards;
+        let directions = self.directional_evidence();
+        let distance =
+            |point: Vec3| (point.x - self.origin.point.x).hypot(point.y - self.origin.point.y);
+        self.ranked_openings()
+            .into_iter()
+            .filter(|&point| {
+                distance(point) > depth
+                    && self.verified_opening_direction_depth(point) >= OPENING_ROWS
+                    && self.opening_column(point).is_some_and(|column| {
+                        directions[column].reason == VisionDirectionalReason::Unknown
+                    })
+            })
+            .reduce(|first, candidate| {
+                if distance(candidate) > distance(first) {
+                    candidate
+                } else {
+                    first
+                }
+            })
+    }
+
+    /// Rank an already sampled corner only when two adjacent clear rays
+    /// extend past a neighboring observed body obstruction. An adverse
+    /// exit on either supporting ray is not a corner continuation. This is
+    /// only a planner hint; exact route and body clearance checks still own it.
+    fn verified_corner_opening(&self, corridors: &[VisionCorridorHint]) -> Option<Vec3> {
+        if !self.verified_center_blocked() {
+            return None;
+        }
+        let anchor = self.surface_anchor_z.unwrap_or(self.origin.point.z);
+        let directions = self.directional_evidence();
+        let blocked_exit = |column: usize| {
+            matches!(
+                directions[column].reason,
+                VisionDirectionalReason::StaticObstruction
+                    | VisionDirectionalReason::UnsupportedGround
+                    | VisionDirectionalReason::UnsafeElevation
+            )
+        };
+        let index = |angle: f32| {
+            (0..VISION_COLUMNS)
+                .min_by(|&a, &b| {
+                    (self.facing + angle_offset(0, a) - angle)
+                        .abs()
+                        .total_cmp(&(self.facing + angle_offset(0, b) - angle).abs())
+                })
+                .unwrap_or(0)
+        };
+        corridors.iter().find_map(|hint| {
+            if (hint.min_height - anchor).abs() > SAME_FLOOR_TOLERANCE
+                || (hint.max_height - anchor).abs() > SAME_FLOOR_TOLERANCE
+            {
+                return None;
+            }
+            let depth = hint.samples.len();
+            let low = index(hint.left_angle);
+            let high = index(hint.right_angle);
+            (low..high)
+                .any(|column| {
+                    if blocked_exit(column) || blocked_exit(column + 1) {
+                        return false;
+                    }
+                    [
+                        column.checked_sub(1),
+                        (column + 2 < VISION_COLUMNS).then_some(column + 2),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|neighbor| {
+                        (0..depth.saturating_sub(1)).any(|row| {
+                            self.static_clearance[row][neighbor] == StaticClearance::Blocked
+                                && self.ground_heights[row][neighbor].is_some_and(|z| {
+                                    z.is_finite() && (z - anchor).abs() <= SAME_FLOOR_TOLERANCE
+                                })
+                        })
+                    })
+                })
+                .then(|| hint.samples.last().copied())
+                .flatten()
+        })
+    }
+
+    fn connected_corridors(&self) -> Vec<VisionCorridorHint> {
         let Some(points) = local_vision_points(self.origin, self.facing) else {
             return Vec::new();
         };
@@ -448,15 +683,7 @@ impl LocalVisionFrame {
         ) {
             return Vec::new();
         }
-        let depth = |column: usize| {
-            (0..NEAR_VISION_ROWS)
-                .take_while(|&row| {
-                    self.cells[row][column] == VisionCell::Clear
-                        && self.static_clearance[row][column] == StaticClearance::Clear
-                        && self.ground_heights[row][column].is_some_and(f32::is_finite)
-                })
-                .count()
-        };
+        let depth = |column: usize| self.confirmed_ray_depth(column);
         let mut candidates = Vec::new();
         for column in 1..VISION_COLUMNS - 1 {
             let left = depth(column - 1);
@@ -483,14 +710,17 @@ impl LocalVisionFrame {
             }
             let left_angle = self.facing + angle_offset(0, low);
             let right_angle = self.facing + angle_offset(0, high);
-            let hint = VisionCorridorHint {
+            let mut hint = VisionCorridorHint {
                 left_angle,
                 right_angle,
                 depth_yards: radius(shared_depth - 1),
                 min_height,
                 max_height,
+                signed_elevation_trend_yards: None,
                 samples,
             };
+            hint.signed_elevation_trend_yards =
+                hint.elevation_trend(self.surface_anchor_z.unwrap_or(self.origin.point.z));
             candidates.push((
                 shared_depth,
                 high - low,
@@ -505,11 +735,7 @@ impl LocalVisionFrame {
                 *center_offset,
             )
         });
-        candidates
-            .into_iter()
-            .take(4)
-            .map(|(_, _, _, hint)| hint)
-            .collect()
+        candidates.into_iter().map(|(_, _, _, hint)| hint).collect()
     }
 
     /// Compare existing near-field observations with a bounded route prefix.
@@ -559,12 +785,62 @@ impl LocalVisionFrame {
 
     /// Bound distinct surveyed opening endpoints before graph ranking.
     pub fn verified_opening_candidates(&self) -> Vec<Vec3> {
+        self.verified_opening_candidates_toward(self.origin.point)
+    }
+
+    /// Reserve one of the existing four slots for a supported elevation
+    /// trend toward the destination. A stair can face away from the goal's
+    /// horizontal chord; the exact route planner still proves the path.
+    pub fn verified_opening_candidates_toward(&self, destination: Vec3) -> Vec<Vec3> {
+        self.opening_candidates_toward(destination, false)
+    }
+
+    /// The exact route planner may also inspect one supported continuation
+    /// whose body evidence is still unknown, within the same four slots.
+    /// No caller may execute this hint directly.
+    pub fn planner_opening_candidates_toward(&self, destination: Vec3) -> Vec<Vec3> {
+        self.opening_candidates_toward(destination, true)
+    }
+
+    fn opening_candidates_toward(
+        &self,
+        destination: Vec3,
+        allow_supported_advisory: bool,
+    ) -> Vec<Vec3> {
+        let corridors = self.connected_corridors();
+        let goal_delta = destination.z - self.origin.point.z;
+        let elevation = (goal_delta.abs() > SAME_FLOOR_TOLERANCE)
+            .then(|| {
+                corridors.iter().find(|hint| {
+                    hint.signed_elevation_trend_yards
+                        .is_some_and(|delta| delta.signum() == goal_delta.signum())
+                })
+            })
+            .flatten()
+            .and_then(|hint| hint.samples.last().copied());
+        let corner = self.verified_corner_opening(&corridors);
+        let supported = allow_supported_advisory
+            .then(|| self.supported_continuation_hint(&corridors))
+            .flatten();
+        // Preserve one genuinely deep checked corridor before shallow fixed
+        // rays can consume every slot. For a known blocker, the support-only
+        // continuation is inspected once by the exact planner first.
+        let deepest = (allow_supported_advisory && self.verified_center_blocked())
+            .then(|| corridors.first()?.samples.last().copied())
+            .flatten();
         let mut candidates = Vec::new();
-        for point in self.ranked_verified_openings().into_iter().chain(
-            self.ranked_connected_corridors()
-                .into_iter()
-                .filter_map(|hint| hint.samples.last().copied()),
-        ) {
+        for point in elevation
+            .into_iter()
+            .chain(corner)
+            .chain(supported)
+            .chain(deepest)
+            .chain(self.ranked_verified_openings())
+            .chain(
+                corridors
+                    .into_iter()
+                    .filter_map(|hint| hint.samples.last().copied()),
+            )
+        {
             if candidates
                 .iter()
                 .all(|prior: &Vec3| prior.distance(point) > 0.15)
@@ -602,7 +878,7 @@ impl LocalVisionFrame {
         };
         let origin = anchor.point;
         let (dx, dy) = (forward.x - origin.x, forward.y - origin.y);
-        self.verified_opening_candidates()
+        self.verified_opening_candidates_toward(*points.last().unwrap_or(forward))
             .into_iter()
             .filter_map(|via| {
                 (via.distance(origin) > 0.5
@@ -765,15 +1041,29 @@ impl LocalVisionFrame {
     }
 
     pub fn is_fresh(&self, now: Instant, current: WorldPosition, facing: f32) -> bool {
+        self.geometry_scope_matches(now, current, facing)
+            && self
+                .assets
+                .as_ref()
+                .is_some_and(crate::VisionAssetEvidence::current)
+    }
+
+    /// Spatial and chronological compatibility only; without the exact
+    /// asset proof this must not be used as the advisory freshness decision.
+    pub fn geometry_scope_matches(
+        &self,
+        now: Instant,
+        current: WorldPosition,
+        facing: f32,
+    ) -> bool {
         let facing_delta = (facing - self.facing + std::f32::consts::PI)
             .rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
         now >= self.sampled_at
-            && now.saturating_duration_since(self.sampled_at) <= VISION_MAX_AGE
             && current.map == self.origin.map
             && current.point.is_finite()
             && self.origin.point.is_finite()
-            && current.point.distance(self.origin.point) <= VISION_MAX_ORIGIN_DELTA
+            && current.point == self.origin.point
             && facing_delta.is_finite()
             && facing_delta.abs() <= VISION_MAX_FACING_DELTA
     }
@@ -873,6 +1163,7 @@ impl LocalVisionFrame {
             origin,
             facing,
             sampled_at,
+            assets: None,
             center_clearance_yards: 0.,
             left_clearance_yards: 0.,
             right_clearance_yards: 0.,
@@ -914,6 +1205,51 @@ pub(crate) fn observed_ground_height(surface: &SurfaceObservation) -> Option<f32
 
 /// Origin followed by the center of each radial cell, row-major. All probes
 /// stay within the bounded forward fan; no random or unbounded terrain scans.
+/// Sparse world-space supplemental mask. No actor heading mutation.
+pub(crate) fn supplemental_vision_mask(
+    current: WorldPosition,
+    destination: Vec3,
+    exclude: &dyn Fn(Vec3) -> bool,
+) -> Option<(f32, Vec<bool>)> {
+    let facing = current.orientation + std::f32::consts::PI;
+    let points = local_vision_points(current, facing)?;
+    let mut selected = vec![false; points.len()];
+    selected[0] = true;
+    let dx = destination.x - current.point.x;
+    let dy = destination.y - current.point.y;
+    let target_offset = if dx.hypot(dy) > 0.05 {
+        (dy.atan2(dx) - facing + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI
+    } else {
+        0.
+    };
+    let rear = if target_offset.abs() <= std::f32::consts::FRAC_PI_2 {
+        ((target_offset.to_degrees() + 90.) / 10.)
+            .round()
+            .clamp(1., 17.) as usize
+    } else {
+        9
+    };
+    // Side clusters and one goal-relevant rear cluster. No new radii,
+    // no full rear fan, and no second sweep on an unchanged attempt.
+    for center in [1, 17, rear] {
+        for column in center - 1..=center + 1 {
+            for (row, radius) in VISION_NEAR_RADII.iter().enumerate() {
+                if *radius > 6. {
+                    break;
+                }
+                let index = vision_probe_index(row, column);
+                let point = points[index];
+                if exclude(Vec3::new(point[0], point[1], point[2])) {
+                    break;
+                }
+                selected[index] = true;
+            }
+        }
+    }
+    Some((facing, selected))
+}
+
 pub(crate) fn local_vision_points(
     origin: WorldPosition,
     facing: f32,
@@ -1054,13 +1390,91 @@ mod tests {
         }
     }
 
+    fn fixture_asset_frame(mut frame: LocalVisionFrame) -> LocalVisionFrame {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let id = crate::terrain::asset_identity(&path).unwrap();
+        frame.assets = crate::VisionAssetEvidence::from_exact_assets([(path, id)]);
+        frame
+    }
+
     fn frame(surfaces: &[SurfaceObservation]) -> LocalVisionFrame {
-        LocalVisionFrame::from_observations(origin(), 0., Instant::now(), surfaces, 2.5, None)
-            .unwrap()
+        fixture_asset_frame(
+            LocalVisionFrame::from_observations(origin(), 0., Instant::now(), surfaces, 2.5, None)
+                .unwrap(),
+        )
     }
 
     fn fan_index(row: usize, column: usize) -> usize {
         vision_probe_index(row, column)
+    }
+
+    #[test]
+    fn supplemental_mask_reserves_bounded_rear_stairs_after_side_rejection() {
+        let current = origin();
+        let goal = Vec3::new(current.point.x + 30., current.point.y, current.point.z + 8.);
+        let (axis, full) = supplemental_vision_mask(current, goal, &|_| false).unwrap();
+        assert_eq!(current.orientation, 0.);
+        assert_eq!(axis, std::f32::consts::PI);
+        assert_eq!(full.iter().filter(|&&selected| selected).count(), 73);
+        // Both previously proven side branches are excluded at unchanged
+        // pose/floor. Rear support remains available without fake actor yaw.
+        let (_, rear) = supplemental_vision_mask(current, goal, &|point| {
+            (point.y - current.point.y).abs() > (point.x - current.point.x).abs()
+        })
+        .unwrap();
+        assert_eq!(rear.iter().filter(|&&selected| selected).count(), 25);
+        let mut observations = vec![observe(None, false); VISION_PROBE_COUNT];
+        observations[0] = observe(Some(current.point.z), true);
+        for row in 0..NEAR_VISION_ROWS {
+            for column in 0..VISION_COLUMNS {
+                let index = fan_index(row, column);
+                if rear[index] {
+                    observations[index] = observe(Some(current.point.z + radius(row) * 0.25), true);
+                }
+            }
+        }
+        let verified = |observations: &[SurfaceObservation]| {
+            let mut survey = LocalVisionFrame::from_observations(
+                current,
+                axis,
+                Instant::now(),
+                observations,
+                2.5,
+                None,
+            )
+            .unwrap();
+            for row in 0..NEAR_VISION_ROWS {
+                for column in 0..VISION_COLUMNS {
+                    if survey.cells[row][column] == VisionCell::Clear {
+                        survey.static_clearance[row][column] = StaticClearance::Clear;
+                    }
+                }
+            }
+            survey
+        };
+        let survey = verified(&observations);
+        let selected = survey.verified_opening_candidates_toward(goal);
+        assert!(!selected.is_empty() && selected.len() <= 4);
+        assert!(selected[0].x < current.point.x && selected[0].z > current.point.z + 1.);
+        assert_eq!(survey.origin.orientation, current.orientation);
+        // Unknown or unsafe elevation before the first useful opening
+        // invalidates all of these rear hints; no guessed floor.
+        for column in 8..=10 {
+            observations[fan_index(1, column)] = observe(Some(current.point.z - 8.), true);
+        }
+        assert!(
+            verified(&observations)
+                .verified_opening_candidates_toward(goal)
+                .is_empty()
+        );
+        for column in 8..=10 {
+            observations[fan_index(1, column)] = observe(None, false);
+        }
+        assert!(
+            verified(&observations)
+                .verified_opening_candidates_toward(goal)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1112,15 +1526,17 @@ mod tests {
                 ..origin
             };
             let now = Instant::now();
-            let mut survey = LocalVisionFrame::from_observations(
-                actual,
-                0.,
-                now,
-                &vec![observe(Some(5.), true); VISION_PROBE_COUNT],
-                2.5,
-                None,
-            )
-            .unwrap();
+            let mut survey = fixture_asset_frame(
+                LocalVisionFrame::from_observations(
+                    actual,
+                    0.,
+                    now,
+                    &vec![observe(Some(5.), true); VISION_PROBE_COUNT],
+                    2.5,
+                    None,
+                )
+                .unwrap(),
+            );
             let center = VISION_COLUMNS / 2;
             for row in 0..NEAR_VISION_ROWS {
                 for col in 0..VISION_COLUMNS {
@@ -1146,6 +1562,53 @@ mod tests {
                     .assess_covered_route(now, actual, 0., actual, &[actual.point, goal])
                     .unwrap()
                     .has_adverse_support()
+            );
+        }
+    }
+
+    #[test]
+    fn elevation_transition_reserves_one_of_four_distinct_openings() {
+        for sign in [-1., 1.] {
+            let mut observations = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+            // The vertical approach lies at +70 degrees, beyond all four
+            // fixed side openings, and away from the target's horizontal chord.
+            for row in 0..NEAR_VISION_ROWS {
+                for ray in [15, 16, 17] {
+                    observations[fan_index(row, ray)] =
+                        observe(Some(5. + sign * radius(row) * 0.25), true);
+                }
+            }
+            let mut survey = frame(&observations);
+            for row in 0..NEAR_VISION_ROWS {
+                for ray in 0..VISION_COLUMNS {
+                    survey.static_clearance[row][ray] = StaticClearance::Clear;
+                }
+            }
+            assert_eq!(survey.ranked_verified_openings().len(), 4);
+            assert!(
+                survey
+                    .verified_opening_candidates()
+                    .iter()
+                    .all(|point| (point.z - 5.).abs() <= 1.)
+            );
+            let goal = Vec3::new(origin().point.x - 20., origin().point.y, 5. + sign * 8.);
+            let selected = survey.verified_opening_candidates_toward(goal);
+            assert_eq!(selected.len(), 4);
+            assert!(sign * (selected[0].z - 5.) > 1.);
+            assert!(selected[0].y > origin().point.y);
+            let directly_vertical = Vec3::new(origin().point.x, origin().point.y, goal.z);
+            assert_eq!(
+                selected,
+                survey.verified_opening_candidates_toward(directly_vertical)
+            );
+            for ray in [15, 16, 17] {
+                survey.static_clearance[1][ray] = StaticClearance::Unknown;
+            }
+            assert!(
+                survey
+                    .verified_opening_candidates_toward(goal)
+                    .iter()
+                    .all(|point| (point.z - 5.).abs() <= 1.)
             );
         }
     }
@@ -1263,19 +1726,19 @@ mod tests {
         support[1] = None;
         let mut evidence = sample(&support);
         assert_eq!(
-            evidence.assess(Instant::now(), Duration::from_secs(1), 2.5),
+            evidence.assess(Instant::now(), 2.5),
             LocalRouteAssessment::Unknown
         );
         // Loaded tile with no supported polygon is known blocked, distinct
         // from an unavailable tile and never counted as clearance.
         evidence.points[1].available = true;
         assert_eq!(
-            evidence.assess(Instant::now(), Duration::from_secs(1), 2.5),
+            evidence.assess(Instant::now(), 2.5),
             LocalRouteAssessment::Blocked
         );
         support[1] = Some(0.);
         assert_eq!(
-            sample(&support).assess(Instant::now(), Duration::from_secs(1), 2.5),
+            sample(&support).assess(Instant::now(), 2.5),
             LocalRouteAssessment::Clear
         );
         let discontinuity = [
@@ -1288,7 +1751,7 @@ mod tests {
             Some(3.),
         ];
         assert_eq!(
-            sample(&discontinuity).assess(Instant::now(), Duration::from_secs(1), 2.5),
+            sample(&discontinuity).assess(Instant::now(), 2.5),
             LocalRouteAssessment::UnsafeDrop
         );
     }
@@ -1475,6 +1938,95 @@ mod tests {
     }
 
     #[test]
+    fn cached_frame_obstruction_stays_on_its_observed_world_heading() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        surfaces[fan_index(0, VISION_COLUMNS / 2)] = observe(None, true);
+        let mut survey = frame(&surfaces);
+        assert!(survey.verified_center_blocked());
+        assert!(survey.verified_heading_blocked(0.));
+        assert!(!survey.verified_heading_blocked(20_f32.to_radians()));
+        assert!(!survey.verified_heading_blocked(40_f32.to_radians()));
+        assert!(!survey.verified_heading_blocked(f32::NAN));
+        // The new heading actually becomes blocked only on its observed ray.
+        survey.static_clearance[0][VISION_COLUMNS / 2 + 2] = StaticClearance::Blocked;
+        assert!(survey.verified_heading_blocked(20_f32.to_radians()));
+        assert!(survey.verified_heading_blocked((-340_f32).to_radians()));
+        survey.static_clearance[0][VISION_COLUMNS / 2 + 2] = StaticClearance::Unknown;
+        survey.cells[0][VISION_COLUMNS / 2 + 2] = VisionCell::Unknown;
+        assert!(!survey.verified_heading_blocked(20_f32.to_radians()));
+    }
+
+    #[test]
+    fn unrelated_center_drop_does_not_discard_verified_side_corridors() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        let verified = |surfaces: &[SurfaceObservation]| {
+            let mut survey = frame(surfaces);
+            for row in 0..NEAR_VISION_ROWS {
+                for column in 0..VISION_COLUMNS {
+                    if survey.cells[row][column] == VisionCell::Clear {
+                        survey.static_clearance[row][column] = StaticClearance::Clear;
+                    }
+                }
+            }
+            survey
+        };
+        let baseline = verified(&surfaces);
+        assert_eq!(baseline.ranked_verified_openings().len(), 4);
+        surfaces[fan_index(NEAR_VISION_ROWS - 1, VISION_COLUMNS / 2)] = observe(Some(0.), true);
+        let drop = verified(&surfaces);
+        assert!(drop.drop_ahead);
+        assert_eq!(
+            drop.ranked_verified_openings(),
+            baseline.ranked_verified_openings()
+        );
+        assert_eq!(drop.ranked_connected_corridors().len(), 4);
+        // An actual drop on each positive side candidate before its minimum
+        // verified opening depth rules out those headings, not the clear side.
+        for column in VISION_COLUMNS / 2 + 2..=VISION_COLUMNS / 2 + 5 {
+            surfaces[fan_index(1, column)] = observe(Some(0.), true);
+        }
+        let actual_drop = verified(&surfaces);
+        assert_eq!(
+            actual_drop.cells[1][VISION_COLUMNS / 2 + 3],
+            VisionCell::UnsafeDrop
+        );
+        let openings = actual_drop.ranked_verified_openings();
+        assert_eq!(openings.len(), 2);
+        assert!(openings.iter().all(|point| point.y < origin().point.y));
+        // The observed fall on a particular ray is not converted to clear.
+        assert!(
+            actual_drop
+                .directional_evidence()
+                .iter()
+                .any(|evidence| { evidence.reason == VisionDirectionalReason::UnsafeElevation })
+        );
+    }
+
+    #[test]
+    fn far_other_floor_cannot_change_a_same_near_support_tie() {
+        let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        for column in CENTER_COLUMNS.clone() {
+            surfaces[fan_index(0, column)] = observe(None, true);
+        }
+        let baseline = frame(&surfaces).ranked_openings();
+        assert_eq!(baseline.len(), 4);
+        assert!(baseline[0].y > origin().point.y);
+        // Distant terrain on a different floor is neither a connected
+        // continuation nor evidence of a blocked same-floor continuation.
+        for row in NEAR_VISION_ROWS..VISION_ROWS {
+            for ray in VISION_COLUMNS / 2 + 1..=VISION_COLUMNS / 2 + 4 {
+                surfaces[fan_index(row, ray)] = observe(Some(13.), true);
+            }
+        }
+        let upper = frame(&surfaces);
+        assert_eq!(upper.ranked_openings(), baseline);
+        assert_eq!(
+            upper.cells[NEAR_VISION_ROWS][VISION_COLUMNS / 2 + 3],
+            VisionCell::Clear
+        );
+    }
+
+    #[test]
     fn far_preview_only_breaks_ties_between_equally_supported_near_openings() {
         let mut surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let center = VISION_COLUMNS / 2;
@@ -1525,13 +2077,8 @@ mod tests {
         assert!(!baseline.preference_over(alternative));
         assert!(!alternative.preference_over(alternative));
         assert!(
-            f.assess_route(
-                f.sampled_at + VISION_MAX_AGE + Duration::from_millis(1),
-                current,
-                0.,
-                &side
-            )
-            .is_none()
+            f.assess_route(f.sampled_at + Duration::from_secs(2), current, 0., &side)
+                .is_some()
         );
 
         let stacked = [Vec3::new(20., -10., 12.), Vec3::new(35., -10., 12.)];
@@ -1542,6 +2089,81 @@ mod tests {
         let short = [Vec3::new(21., -10., 5.)];
         let short = f.assess_route(f.sampled_at, current, 0., &short).unwrap();
         assert!(!alternative.preference_over(short));
+    }
+
+    #[test]
+    fn supported_continuation_reserves_one_advisory_slot_but_never_admits_blocked_ground() {
+        let surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        let mut survey = frame(&surfaces);
+        let center = VISION_COLUMNS / 2;
+        survey.static_clearance = [[StaticClearance::Unknown; VISION_COLUMNS]; VISION_ROWS];
+        survey.static_clearance[0][center] = StaticClearance::Blocked;
+        for row in 0..4 {
+            for column in [center + 3, center + 4] {
+                survey.static_clearance[row][column] = StaticClearance::Clear;
+            }
+        }
+        let supported = survey
+            .supported_continuation_hint(&survey.connected_corridors())
+            .expect(
+                "same-floor supported body-unknown continuation beyond adjacent checked prefix",
+            );
+        assert!(
+            !survey
+                .verified_opening_candidates_toward(survey.origin.point)
+                .contains(&supported)
+        );
+        let selected = survey.planner_opening_candidates_toward(survey.origin.point);
+        assert_eq!(selected.first(), Some(&supported));
+        assert!(selected.len() <= 4);
+        let mut blocked = survey.clone();
+        for column in [center + 3, center + 4] {
+            blocked.static_clearance[4][column] = StaticClearance::Blocked;
+        }
+        assert!(
+            blocked
+                .supported_continuation_hint(&blocked.connected_corridors())
+                .is_none()
+        );
+        for column in [center + 3, center + 4] {
+            survey.cells[4][column] = VisionCell::Blocked;
+            survey.ground_heights[4][column] = None;
+        }
+        assert!(
+            survey
+                .supported_continuation_hint(&survey.connected_corridors())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn observed_corner_requires_two_clear_rays_beyond_the_blocked_edge() {
+        let surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
+        let mut survey = frame(&surfaces);
+        let center = VISION_COLUMNS / 2;
+        survey.static_clearance = [[StaticClearance::Unknown; VISION_COLUMNS]; VISION_ROWS];
+        survey.static_clearance[0][center] = StaticClearance::Blocked;
+        for row in 0..NEAR_VISION_ROWS {
+            for column in [center + 1, center + 2] {
+                survey.static_clearance[row][column] = StaticClearance::Clear;
+            }
+        }
+        let corner = survey
+            .verified_corner_opening(&survey.connected_corridors())
+            .expect("observed clear corridor extends beyond a neighboring body obstruction");
+        assert!(survey.verified_opening_direction_depth(corner) >= OPENING_ROWS);
+        let ranked = survey.verified_opening_candidates_toward(survey.origin.point);
+        assert_eq!(ranked.first(), Some(&corner));
+        assert!(ranked.len() <= 4);
+        // Same near opening but a known blocked exit: no corner ranking.
+        for column in [center + 1, center + 2] {
+            survey.static_clearance[NEAR_VISION_ROWS - 1][column] = StaticClearance::Blocked;
+        }
+        assert!(
+            survey
+                .verified_corner_opening(&survey.connected_corridors())
+                .is_none()
+        );
     }
 
     #[test]
@@ -1696,20 +2318,22 @@ mod tests {
     }
 
     #[test]
-    fn fan_freshness_checks_age_map_position_and_wrapped_facing() {
+    fn fan_validity_checks_asset_identity_map_position_and_wrapped_facing() {
         let surfaces = vec![observe(Some(5.), true); VISION_PROBE_COUNT];
         let at = Instant::now();
-        let f = LocalVisionFrame::from_observations(
-            origin(),
-            std::f32::consts::TAU - 0.1,
-            at,
-            &surfaces,
-            2.5,
-            None,
-        )
-        .unwrap();
+        let mut f = fixture_asset_frame(
+            LocalVisionFrame::from_observations(
+                origin(),
+                std::f32::consts::TAU - 0.1,
+                at,
+                &surfaces,
+                2.5,
+                None,
+            )
+            .unwrap(),
+        );
         assert!(f.is_fresh(at + Duration::from_millis(800), origin(), 0.1));
-        assert!(!f.is_fresh(at + Duration::from_millis(1100), origin(), 0.1));
+        assert!(f.is_fresh(at + Duration::from_millis(1100), origin(), 0.1));
         assert!(!f.is_fresh(at, origin(), 1.));
         assert!(!f.is_fresh(at, WorldPosition { map: 2, ..origin() }, 0.1));
         let moved = WorldPosition {
@@ -1718,17 +2342,27 @@ mod tests {
         };
         assert!(!f.is_fresh(at, moved, 0.1));
         assert!(!f.is_fresh(at, origin(), f32::NAN));
+        let path =
+            std::env::temp_dir().join(format!("wow-vision-fan-asset-{}", std::process::id()));
+        std::fs::write(&path, b"a").unwrap();
+        f.assets = crate::VisionAssetEvidence::from_exact_assets([(
+            path.clone(),
+            crate::terrain::asset_identity(&path).unwrap(),
+        )]);
+        assert!(f.is_fresh(at, origin(), 0.1));
+        std::fs::write(&path, b"changed static asset").unwrap();
+        assert!(!f.is_fresh(at, origin(), 0.1));
+        f.assets = None;
+        assert!(!f.is_fresh(at, origin(), 0.1));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn evidence_age_includes_the_time_spent_sampling() {
+    fn elapsed_sampling_time_does_not_invalidate_unchanged_geometry() {
         let now = Instant::now();
         let started_at = now - Duration::from_millis(260);
         let evidence = LocalGeometrySample::new(started_at, sample(&[Some(6.0)]).points);
-        assert_eq!(
-            evidence.assess(now, Duration::from_millis(250), 2.0),
-            LocalRouteAssessment::Stale
-        );
+        assert_eq!(evidence.assess(now, 2.0), LocalRouteAssessment::Clear);
     }
 
     #[test]
@@ -1736,23 +2370,32 @@ mod tests {
         let value = sample(&[Some(5.0), Some(1.0)]);
         for invalid in [f32::NAN, f32::INFINITY, -1.0] {
             assert_eq!(
-                value.assess(Instant::now(), Duration::from_secs(1), invalid),
+                value.assess(Instant::now(), invalid),
                 LocalRouteAssessment::Unknown
             );
         }
     }
 
     #[test]
-    fn stale_local_geometry_does_not_authorize_movement() {
-        let value = sample(&[Some(2.0), Some(2.0)]);
+    fn changed_local_geometry_asset_does_not_authorize_movement() {
+        let mut value = sample(&[Some(2.0), Some(2.0)]);
+        let path =
+            std::env::temp_dir().join(format!("wow-local-geometry-asset-{}", std::process::id()));
+        std::fs::write(&path, b"a").unwrap();
+        value.asset_evidence = Some(vec![(
+            path.clone(),
+            crate::terrain::asset_identity(&path).unwrap(),
+        )]);
         assert_eq!(
-            value.assess(
-                Instant::now() + Duration::from_secs(2),
-                Duration::from_secs(1),
-                2.0
-            ),
+            value.assess(Instant::now() + Duration::from_secs(2), 2.0),
+            LocalRouteAssessment::Clear
+        );
+        std::fs::write(&path, b"different static asset").unwrap();
+        assert_eq!(
+            value.assess(Instant::now(), 2.0),
             LocalRouteAssessment::Stale
         );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1775,11 +2418,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            hole.assess(Instant::now(), Duration::from_secs(1), 2.0),
+            hole.assess(Instant::now(), 2.0),
             LocalRouteAssessment::Blocked
         );
         assert_eq!(
-            sample(&[Some(5.0), Some(1.0)]).assess(Instant::now(), Duration::from_secs(1), 2.0),
+            sample(&[Some(5.0), Some(1.0)]).assess(Instant::now(), 2.0),
             LocalRouteAssessment::UnsafeDrop
         );
     }
@@ -1811,26 +2454,17 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(
-            seam.assess(now, Duration::from_secs(1), 2.0),
-            LocalRouteAssessment::Clear
-        );
+        assert_eq!(seam.assess(now, 2.0), LocalRouteAssessment::Clear);
 
         // Same polygon on both sides = interior hole, stays Blocked.
         let mut same_poly = seam.clone();
         same_poly.points[2].polygon = Some(1603);
-        assert_eq!(
-            same_poly.assess(now, Duration::from_secs(1), 2.0),
-            LocalRouteAssessment::Blocked
-        );
+        assert_eq!(same_poly.assess(now, 2.0), LocalRouteAssessment::Blocked);
 
         // Large height delta across the gap = step/cliff, stays Blocked.
         let mut cliff = seam.clone();
         cliff.points[2].height = Some(82.0);
-        assert_eq!(
-            cliff.assess(now, Duration::from_secs(1), 2.0),
-            LocalRouteAssessment::Blocked
-        );
+        assert_eq!(cliff.assess(now, 2.0), LocalRouteAssessment::Blocked);
 
         // Consecutive missing probes = real gap, stays Blocked.
         let mut wide_gap = seam;
@@ -1843,9 +2477,6 @@ mod tests {
                 polygon: None,
             },
         );
-        assert_eq!(
-            wide_gap.assess(now, Duration::from_secs(1), 2.0),
-            LocalRouteAssessment::Blocked
-        );
+        assert_eq!(wide_gap.assess(now, 2.0), LocalRouteAssessment::Blocked);
     }
 }

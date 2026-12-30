@@ -3,11 +3,12 @@ use crate::client::plugin::EchoRoutes;
 use crate::client::prelude::*;
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::{self, Sender};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 const LABEL: &str = "test";
@@ -230,64 +231,55 @@ impl Harness {
 }
 
 fn policy() -> ReconnectPolicy {
-    ReconnectPolicy {
-        initial_delay: Duration::from_millis(40),
-        jitter: 0.0,
-        ..Default::default()
-    }
+    ReconnectPolicy::default()
 }
 
 #[test]
-fn backoff_caps_without_overflow() {
-    let p = policy();
-    assert_eq!(p.delay(1), p.initial_delay);
-    assert_eq!(p.delay(2), p.initial_delay * 2);
-    assert_eq!(p.delay(u32::MAX), p.max_delay);
+fn only_actual_transport_errors_are_transient() {
     assert!(!DisconnectReason::Protocol(9).is_transient());
     assert!(!DisconnectReason::Transport(ErrorKind::PermissionDenied).is_transient());
+    assert!(DisconnectReason::PeerClosed.is_transient());
 }
 
 #[tokio::test]
-async fn refused_then_eof_recreates_session_and_discards_old_sender() {
+async fn refused_then_explicit_reconnect_recreates_session_and_discards_old_sender() {
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut h = Harness::start(addr.to_string(), policy());
+    let mut h = Harness::start(
+        addr.to_string(),
+        ReconnectPolicy {
+            max_consecutive_failures: 0,
+        },
+    );
     assert_eq!(
         h.end().await,
         DisconnectReason::ConnectFailed(ErrorKind::ConnectionRefused)
     );
     let listener = TcpListener::bind(addr).await.unwrap();
+    h.tx.send(Echo::Reconnect).await.unwrap();
     let first = h.accept(&listener).await;
     let stale = h.attempts.recv().await.unwrap();
     drop(first);
     assert_eq!(h.end().await, DisconnectReason::PeerClosed);
+    h.tx.send(Echo::Reconnect).await.unwrap();
     let mut second = h.accept(&listener).await;
     assert!(stale.send(vec![Packet::default()]).await.is_err());
     second.write_all(&[9]).await.unwrap();
     assert_eq!(h.end().await, DisconnectReason::Protocol(9));
-    assert!(
-        timeout(Duration::from_millis(180), listener.accept())
-            .await
-            .is_err()
-    );
+    assert!(h.ends.try_recv().is_err());
     h.stop().await;
 }
 
 #[tokio::test]
-async fn drop_interrupts_backoff_and_explicit_reconnect_reuses_address() {
+async fn explicit_drop_interrupts_silent_read_and_reconnect_reuses_address() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut h = Harness::start(listener.local_addr().unwrap().to_string(), policy());
-    drop(h.accept(&listener).await);
-    assert_eq!(h.end().await, DisconnectReason::PeerClosed);
+    let _silent = h.accept(&listener).await;
     h.tx.send(Echo::Drop).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err()
-    );
+    assert_eq!(h.end().await, DisconnectReason::Requested);
     h.tx.send(Echo::Reconnect).await.unwrap();
     let mut second = h.accept(&listener).await;
     second.write_all(&[7]).await.unwrap();
@@ -299,56 +291,21 @@ async fn drop_interrupts_backoff_and_explicit_reconnect_reuses_address() {
 }
 
 #[tokio::test]
-async fn initialization_deadline_stops_at_ready() {
+async fn queued_initialization_remains_interruptible_by_explicit_command() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut p = policy();
-    p.initialization_timeout = Some(Duration::from_millis(100));
-    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), p);
-    let _silent = h.accept(&listener).await;
-    assert_eq!(h.end().await, DisconnectReason::InitializationTimeout);
-    let mut second = h.accept(&listener).await;
-    second.write_all(&[1]).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(160), h.ends.recv())
-            .await
-            .is_err()
-    );
-    h.stop().await;
-}
-
-#[tokio::test]
-async fn initialization_can_pause_until_admission_and_resume_once() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut p = policy();
-    p.initialization_timeout = Some(Duration::from_millis(150));
-    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), p);
+    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), policy());
     let mut stream = h.accept(&listener).await;
-
-    stream.write_all(&[4, 4]).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(250), h.ends.recv())
-            .await
-            .is_err()
-    );
-    stream.write_all(&[5, 5]).await.unwrap();
-    assert_eq!(h.end().await, DisconnectReason::InitializationTimeout);
-
-    let mut second = h.accept(&listener).await;
-    second.write_all(&[4, 1, 5]).await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(250), h.ends.recv())
-            .await
-            .is_err()
-    );
+    stream.write_all(&[4, 4, 5, 5]).await.unwrap();
+    assert!(h.ends.try_recv().is_err());
+    h.tx.send(Echo::Drop).await.unwrap();
+    assert_eq!(h.end().await, DisconnectReason::Requested);
     h.stop().await;
 }
 
 #[tokio::test]
 async fn choices_pause_initialization_and_route_nested_commands_despite_overflow() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut p = policy();
-    p.initialization_timeout = Some(Duration::from_millis(100));
-    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), p);
+    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), policy());
     for drop_choice in [true, false] {
         let mut stream = h.accept(&listener).await;
         stream.write_all(&[2]).await.unwrap();
@@ -365,7 +322,6 @@ async fn choices_pause_initialization_and_route_nested_commands_despite_overflow
             assert_eq!(h.end().await, DisconnectReason::Requested);
             h.tx.send(Echo::Reconnect).await.unwrap();
         } else {
-            sleep(Duration::from_millis(150)).await;
             h.tx.send(Echo::Choose(vec![0])).await.unwrap();
             assert!(
                 matches!(timeout(WAIT,h.other.recv()).await.unwrap(),Some(Echo::Connect(a)) if a == "chosen")
@@ -378,11 +334,9 @@ async fn choices_pause_initialization_and_route_nested_commands_despite_overflow
 }
 
 #[tokio::test]
-async fn udp_idle_timeout_restarts_with_a_fresh_writer() {
+async fn empty_udp_packet_does_not_disconnect_or_duplicate_writer() {
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut p = policy();
-    p.read_timeout = Some(Duration::from_millis(100));
-    let mut h = Harness::with_transport(server.local_addr().unwrap().to_string(), p, true);
+    let mut h = Harness::with_transport(server.local_addr().unwrap().to_string(), policy(), true);
     let mut bytes = [0; 16];
     let (n, peer) = timeout(WAIT, server.recv_from(&mut bytes))
         .await
@@ -390,30 +344,33 @@ async fn udp_idle_timeout_restarts_with_a_fresh_writer() {
         .unwrap();
     assert_eq!(&bytes[..n], &[42]);
     server.send_to(&[], peer).await.unwrap();
-    assert_eq!(h.end().await, DisconnectReason::ReadTimeout);
-    let (n, _) = timeout(WAIT, server.recv_from(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&bytes[..n], &[42]);
+    h.tx.send(Echo::Drop).await.unwrap();
+    assert_eq!(h.end().await, DisconnectReason::Requested);
     h.stop().await;
 }
 
 #[tokio::test]
-async fn disconnect_reports_scheduled_retry_and_shutdown_interrupts_it() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut p = policy();
-    p.initial_delay = Duration::from_secs(30);
-    let mut h = Harness::start(listener.local_addr().unwrap().to_string(), p);
-    drop(h.accept(&listener).await);
-    assert_eq!(h.end().await, DisconnectReason::PeerClosed);
-    let connected = timeout(WAIT, h.events.recv()).await.unwrap().unwrap();
-    assert!(matches!(connected.outputs[0], HandlerOutput::Connected));
-    let disconnected = timeout(WAIT, h.events.recv()).await.unwrap().unwrap();
-    assert_eq!(disconnected.label, LABEL);
-    assert!(matches!(disconnected.outputs.last(),
-        Some(HandlerOutput::Disconnected { reason: DisconnectReason::PeerClosed, retry: Some((LABEL, wait)) })
-        if *wait == Duration::from_secs(30)));
+async fn explicit_failure_recovery_is_bounded_without_clock() {
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut h = Harness::start(
+        addr.to_string(),
+        ReconnectPolicy {
+            max_consecutive_failures: 1,
+        },
+    );
+    assert_eq!(
+        h.end().await,
+        DisconnectReason::ConnectFailed(ErrorKind::ConnectionRefused)
+    );
+    assert_eq!(
+        h.end().await,
+        DisconnectReason::ConnectFailed(ErrorKind::ConnectionRefused)
+    );
+    assert!(h.ends.try_recv().is_err());
     h.stop().await;
 }
 

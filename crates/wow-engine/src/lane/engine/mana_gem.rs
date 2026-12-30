@@ -1,19 +1,18 @@
 use super::*;
 
-const SHARED_CATEGORY_COOLDOWN: Duration = Duration::from_secs(120);
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Attempt {
     revision: StateRevision,
     mana: u32,
-    retry_at: Instant,
+    spell: u32,
+    prior_cooldown: Option<u64>,
 }
 
 impl LaneEngine {
     pub(super) async fn tick_mage_mana_gem(
         &mut self,
         snapshot: &Snapshot,
-        now: Instant,
+        _now: Instant,
     ) -> Option<bool> {
         if snapshot.state.capabilities.class_id != Some(8)
             || !self.state.runnable()
@@ -30,17 +29,29 @@ impl LaneEngine {
         }
         let player = EntityId(snapshot.state.session.character_guid?);
         let mana = snapshot.state.entities.0.get(&player)?.power?.0;
+        let wall_ms = Millis::wall_clock_now().0;
         if self
             .mage_mana_gem_attempts
             .get(&player)
             .is_some_and(|last| {
-                now < last.retry_at || snapshot.revision <= last.revision || last.mana == mana
+                let reported = snapshot
+                    .state
+                    .capabilities
+                    .spell_cooldowns
+                    .get(&last.spell)
+                    .copied();
+                snapshot.revision <= last.revision
+                    || last.mana == mana
+                    || !reported
+                        .is_some_and(|ready| Some(ready) != last.prior_cooldown && ready <= wall_ms)
             })
         {
+            // A changed mana value alone is not proof that the category is ready.
+            // Proceed only on new authoritative cooldown evidence for the used
+            // spell; no local timer fabricates readiness.
             return None;
         }
-        let gem =
-            wow_policy::combat::mana_gem::select(snapshot, player, Millis::wall_clock_now().0)?;
+        let gem = wow_policy::combat::mana_gem::select(snapshot, player, wall_ms)?;
         let running = self
             .propose_command(
                 GameplayCommand::UseItemInstance {
@@ -62,7 +73,13 @@ impl LaneEngine {
                 Attempt {
                     revision: snapshot.revision,
                     mana,
-                    retry_at: now + SHARED_CATEGORY_COOLDOWN,
+                    spell: gem.spell,
+                    prior_cooldown: snapshot
+                        .state
+                        .capabilities
+                        .spell_cooldowns
+                        .get(&gem.spell)
+                        .copied(),
                 },
             );
             self.last_maintenance_status = Some(format!("mage_mana_gem_attempt:{}", gem.item));
@@ -175,10 +192,19 @@ mod tests {
         assert_eq!(engine.tick_mage_mana_gem(&snapshot, now).await, None);
         assert_eq!(
             engine
-                .tick_mage_mana_gem(&snapshot, now + Duration::from_secs(121))
+                .tick_mage_mana_gem(&snapshot, now + Duration::from_secs(86400))
                 .await,
-            Some(true)
+            None,
+            "elapsed time and changed mana cannot prove category readiness"
         );
+        engine
+            .state
+            .authoritative
+            .capabilities
+            .spell_cooldowns
+            .insert(42987, Millis::wall_clock_now().0);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_mage_mana_gem(&snapshot, now).await, Some(true));
         assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(_))));
     }
 

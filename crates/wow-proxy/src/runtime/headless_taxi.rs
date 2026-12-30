@@ -26,7 +26,6 @@ const MAX_FLIGHT_MS: u32 = 600_000;
 const MAX_POINTS: usize = 4096;
 const END_TOLERANCE: f32 = 50.0;
 const START_TOLERANCE: f32 = 50.0;
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,8 +113,6 @@ struct Trip {
     player: EntityId,
     from: WorldPosition,
     landing: WorldPosition,
-    request_deadline: Instant,
-    request_expired: bool,
     accepted: bool,
     seen_flight: bool,
     spline: Option<(FlightSpline, Instant)>,
@@ -134,6 +131,14 @@ pub(super) struct HeadlessTaxi {
 impl HeadlessTaxi {
     pub(super) fn blocks_commands(&self) -> bool {
         self.trip.is_some() || self.server.blocks_commands()
+    }
+
+    pub(super) fn server_flight_known(&self) -> bool {
+        self.server.blocks_commands()
+            || self
+                .trip
+                .as_ref()
+                .is_some_and(|t| t.accepted || t.seen_flight || t.spline.is_some())
     }
 
     pub(super) fn can_dispatch(
@@ -189,7 +194,7 @@ impl HeadlessTaxi {
         dispatch: &GameplayDispatch,
         player: Option<EntityId>,
         position: Option<WorldPosition>,
-        now: Instant,
+        _now: Instant,
     ) {
         match dispatch.command() {
             GameplayCommand::TaxiMenu { flightmaster } => {
@@ -211,8 +216,6 @@ impl HeadlessTaxi {
                     player,
                     from,
                     landing,
-                    request_deadline: now + REPLY_TIMEOUT,
-                    request_expired: false,
                     accepted: false,
                     seen_flight: false,
                     spline: None,
@@ -246,19 +249,12 @@ impl HeadlessTaxi {
             _ => {}
         }
     }
-    pub(super) fn observe_flags(&mut self, flags: u32, now: Instant) {
+    pub(super) fn observe_flags(&mut self, flags: u32, _now: Instant) {
         self.server.observe_unit_flags(flags);
-        if let Some(trip) = self.trip.as_mut() {
-            if flags & TAXI_UNIT_FLAG != 0 {
-                trip.seen_flight = true;
-            } else if !trip.accepted
-                && !trip.seen_flight
-                && trip.spline.is_none()
-                && now >= trip.request_deadline
-            {
-                // A fresh explicit ground flag after no reply allows ordinary work.
-                self.trip = None;
-            }
+        if let Some(trip) = self.trip.as_mut()
+            && flags & TAXI_UNIT_FLAG != 0
+        {
+            trip.seen_flight = true;
         }
     }
     pub(super) fn observe_spline(
@@ -322,7 +318,7 @@ impl HeadlessTaxi {
                 });
                 // A terminal stop is authoritative positional evidence, but is
                 // not proof that the server has removed the taxi flag. Keep the
-                // bounded timer if the server still expects normal completion.
+                // server-defined spline completion if the server still expects it.
             }
             _ => {
                 trip.invalid_spline = true;
@@ -330,11 +326,8 @@ impl HeadlessTaxi {
             }
         }
     }
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(super) fn spline_completion_at(&self) -> Option<Instant> {
         let t = self.trip.as_ref()?;
-        if !t.accepted && !t.request_expired && !t.seen_flight {
-            return Some(t.request_deadline);
-        }
         if t.accepted
             && t.seen_flight
             && self.server.in_flight
@@ -349,11 +342,10 @@ impl HeadlessTaxi {
         if let Some(t) = self.trip.as_mut() {
             t.invalid_spline = true;
             t.spline = None;
-            t.request_expired = true;
             t.terminal = None;
         }
     }
-    pub(super) fn service_deadline(
+    pub(super) fn service_spline_completion(
         &mut self,
         now: Instant,
         player: Option<EntityId>,
@@ -362,10 +354,6 @@ impl HeadlessTaxi {
         clock: &mut MovementClock,
     ) -> Option<ClientFrame> {
         let t = self.trip.as_mut()?;
-        if !t.accepted && now >= t.request_deadline {
-            t.request_expired = true;
-            return None;
-        }
         let (spline, deadline) = t.spline?;
         if now < deadline
             || !t.accepted
@@ -392,7 +380,8 @@ impl HeadlessTaxi {
             clock.next_timestamp(),
             spline.end,
             spline.facing.unwrap_or(t.from.orientation),
-        );
+        )
+        .ok()?;
         body.extend_from_slice(&spline.id.to_le_bytes());
         t.sent_completion = true;
         Some(ClientFrame {
@@ -539,7 +528,7 @@ mod tests {
         );
         t.observe_spline(0xdd, &flight, Some(PLAYER), now);
         assert!(
-            t.service_deadline(
+            t.service_spline_completion(
                 now + Duration::from_secs(3),
                 Some(PLAYER),
                 owner(),
@@ -553,11 +542,11 @@ mod tests {
             now,
         );
         assert!(
-            t.deadline().is_none(),
+            t.spline_completion_at().is_none(),
             "no completion until server confirms taxi unit flag"
         );
         t.observe_flags(TAXI_UNIT_FLAG, now);
-        let when = t.deadline().unwrap();
+        let when = t.spline_completion_at().unwrap();
         assert_eq!(when, now + Duration::from_secs(2) + SETTLE);
         // Repeated same spline cannot restart the server clock or queue duplicate completion.
         t.observe_spline(
@@ -566,9 +555,9 @@ mod tests {
             Some(PLAYER),
             now + Duration::from_millis(500),
         );
-        assert_eq!(t.deadline(), Some(when));
+        assert_eq!(t.spline_completion_at(), Some(when));
         assert!(
-            t.service_deadline(
+            t.service_spline_completion(
                 when - Duration::from_millis(1),
                 Some(PLAYER),
                 owner(),
@@ -578,7 +567,7 @@ mod tests {
             .is_none()
         );
         let frame = t
-            .service_deadline(when, Some(PLAYER), owner(), WORLD, &mut clock)
+            .service_spline_completion(when, Some(PLAYER), owner(), WORLD, &mut clock)
             .expect("normal completed spline acknowledgement");
         assert_eq!(
             frame.opcode,
@@ -586,7 +575,7 @@ mod tests {
         );
         assert_eq!(&frame.body[frame.body.len() - 4..], &55_u32.to_le_bytes());
         assert!(
-            t.service_deadline(
+            t.service_spline_completion(
                 when + Duration::from_secs(1),
                 Some(PLAYER),
                 owner(),
@@ -653,7 +642,7 @@ mod tests {
                 owner.movement_epoch = MovementEpoch(3);
             }
             assert!(
-                t.service_deadline(
+                t.service_spline_completion(
                     now + Duration::from_secs(4),
                     Some(PLAYER),
                     owner,
@@ -715,7 +704,7 @@ mod tests {
             Some(PLAYER),
             now,
         );
-        let when = t.deadline().unwrap();
+        let when = t.spline_completion_at().unwrap();
         t.observe_spline(
             0xdd,
             &packet(PLAYER, landing.point, None, 0),
@@ -723,7 +712,7 @@ mod tests {
             now + Duration::from_secs(1),
         );
         assert!(
-            t.service_deadline(
+            t.service_spline_completion(
                 now + Duration::from_secs(1),
                 Some(PLAYER),
                 owner(),
@@ -733,7 +722,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            t.service_deadline(
+            t.service_spline_completion(
                 when,
                 Some(PLAYER),
                 owner(),
@@ -753,11 +742,11 @@ mod tests {
             now,
         );
         assert!(!t.blocks_commands());
-        let (mut t, _, _, _now) = fixture();
-        let deadline = t.deadline().unwrap();
+        let (mut t, _, _, now) = fixture();
+        assert!(t.spline_completion_at().is_none(), "no request expiry");
         assert!(
-            t.service_deadline(
-                deadline,
+            t.service_spline_completion(
+                now + Duration::from_secs(60),
                 Some(PLAYER),
                 owner(),
                 WORLD,
@@ -765,12 +754,16 @@ mod tests {
             )
             .is_none()
         );
+        assert!(t.blocks_commands(), "silence is not a rejection");
+        t.observe_flags(0, now + Duration::from_secs(60));
         assert!(
             t.blocks_commands(),
-            "request timeout alone is not a ground confirmation"
+            "unrelated ground presence does not retire activation"
         );
-        t.observe_flags(0, deadline + Duration::from_millis(1));
+        t.observe(
+            &ProtocolObservation::TaxiActivationReply { accepted: false },
+            now,
+        );
         assert!(!t.blocks_commands());
-        assert!(t.deadline().is_none());
     }
 }

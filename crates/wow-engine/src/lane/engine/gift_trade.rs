@@ -1,17 +1,36 @@
 use super::*;
 use wow_policy::economy::trade::{clear_gift_acceptable, partner_nearby};
 
-const STOP_WAIT: Duration = Duration::from_secs(2);
-const OPEN_WAIT: Duration = Duration::from_secs(3);
-const WINDOW: Duration = Duration::from_secs(12);
-
 #[derive(Default)]
 pub(super) struct GiftTrade {
     opened: Option<TradeWindow>,
     responded: Option<PendingEconomicReceipt<(u64, EntityId, bool)>>,
     accepted: Option<PendingEconomicReceipt<(u64, EntityId)>>,
-    retry_after: Option<(u64, EntityId, Instant)>,
+    accepted_offer: Option<GiftOfferEvidence>,
+    rejected: Option<(u64, EntityId, EconomicReceiptContext)>,
     stopping: Option<TradeStop>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GiftOfferEvidence {
+    partner: EntityId,
+    their_items: BTreeMap<u32, u32>,
+    their_money: u64,
+    our_items: BTreeMap<u32, u32>,
+    our_money: u64,
+    nontraded: bool,
+}
+impl GiftOfferEvidence {
+    fn observed(trade: &wow_state::inventory::TradeState, partner: EntityId) -> Self {
+        Self {
+            partner,
+            their_items: trade.their_items.clone(),
+            their_money: trade.their_money,
+            our_items: trade.our_items.clone(),
+            our_money: trade.our_money,
+            nontraded: trade.nontraded_item,
+        }
+    }
 }
 
 struct TradeWindow {
@@ -19,13 +38,35 @@ struct TradeWindow {
     opening_generation: u64,
     opening_action: ActionId,
     context: EconomicReceiptContext,
-    closing_deadline: Option<Instant>,
-    deadline: Instant,
+    closing_requested: bool,
     confirmed: bool,
     stop_attempted: bool,
 }
 
 impl GiftTrade {
+    /// Keep physical pending receipts through a semantic mission replacement.
+    /// The old context cannot authorise new accepts; exact server closure can retire it.
+    pub(super) fn reset_for_new_mission(&mut self) {
+        self.stopping = None;
+        self.rejected = None;
+    }
+
+    pub(super) fn observe_trade(&mut self, trade: &wow_state::inventory::TradeState) {
+        if trade.partner.is_none() && trade.generation != 0 {
+            *self = Self::default();
+        } else if self.opened.as_ref().is_some_and(|window| {
+            trade.generation > window.opening_generation
+                && (trade.partner != Some(window.partner)
+                    || (!trade.open && (window.confirmed || window.closing_requested)))
+        }) {
+            self.opened = None;
+            self.responded = None;
+            self.accepted = None;
+            self.accepted_offer = None;
+            self.rejected = None;
+        }
+    }
+
     pub(super) fn owns_open_window(
         &self,
         trade: &wow_state::inventory::TradeState,
@@ -43,7 +84,6 @@ impl GiftTrade {
 struct TradeStop {
     generation: u64,
     handoff: MovementHandoff,
-    deadline: Instant,
     server_stationary_observed: bool,
 }
 
@@ -73,9 +113,9 @@ impl LaneEngine {
     }
 
     fn gift_retry_blocked(&self, generation: u64, partner: EntityId) -> bool {
-        self.gift_trade
-            .retry_after
-            .is_some_and(|(g, p, until)| g == generation && p == partner && Instant::now() < until)
+        self.gift_trade.rejected.is_some_and(|(g, p, context)| {
+            g == generation && p == partner && context.matches(&self.state)
+        })
     }
 
     async fn respond_gift_trade(&mut self, generation: u64, open: bool) -> bool {
@@ -84,9 +124,11 @@ impl LaneEngine {
             return true;
         };
         self.last_dispatch = DispatchOutcome::Rejected;
-        if self.gift_trade.responded.is_some_and(|receipt| {
-            receipt.payload == (generation, partner, open) && receipt.context.matches(&self.state)
-        }) || self.gift_retry_blocked(generation, partner)
+        if self
+            .gift_trade
+            .responded
+            .is_some_and(|receipt| receipt.payload == (generation, partner, open))
+            || self.gift_retry_blocked(generation, partner)
         {
             return true;
         }
@@ -96,9 +138,13 @@ impl LaneEngine {
             .await;
         if self.last_dispatch == DispatchOutcome::Sent {
             self.gift_trade.responded =
-                Some(self.arm_economic_receipt(action, (generation, partner, open), OPEN_WAIT));
+                Some(self.arm_economic_receipt(action, (generation, partner, open)));
         } else if running && self.last_dispatch == DispatchOutcome::Rejected {
-            self.gift_trade.retry_after = Some((generation, partner, Instant::now() + STOP_WAIT));
+            self.gift_trade.rejected = Some((
+                generation,
+                partner,
+                EconomicReceiptContext::capture(&self.state),
+            ));
         }
         running
     }
@@ -107,16 +153,13 @@ impl LaneEngine {
         let Some(window) = self.gift_trade.opened.as_mut() else {
             return true;
         };
-        let deadline = *window
-            .closing_deadline
-            .get_or_insert_with(|| Instant::now() + OPEN_WAIT);
-        if Instant::now() >= deadline {
-            // Do not claim closure. Retire local automation after its bounded
-            // cancellation attempt; observed trade ownership remains external.
-            self.gift_trade.opened = None;
-            self.waiting(
-                "owned gift trade cancellation unconfirmed; local gift automation released".into(),
-            );
+        self.last_dispatch = DispatchOutcome::Rejected;
+        window.closing_requested = true;
+        if self
+            .gift_trade
+            .responded
+            .is_some_and(|receipt| receipt.payload.1 == partner && !receipt.payload.2)
+        {
             return true;
         }
         if window.partner != partner || !window.context.matches(&self.state) {
@@ -129,16 +172,12 @@ impl LaneEngine {
         let trade = &self.state.authoritative.inventory.trade;
         if let Some(receipt) = self.gift_trade.responded
             && receipt.action == action
-            && receipt.context.matches(&self.state)
             && trade.generation == receipt.payload.0
             && trade.partner == Some(receipt.payload.1)
         {
             self.gift_trade.responded = None;
-            self.gift_trade.retry_after = Some((
-                receipt.payload.0,
-                receipt.payload.1,
-                Instant::now() + STOP_WAIT,
-            ));
+            self.gift_trade.rejected =
+                Some((receipt.payload.0, receipt.payload.1, receipt.context));
             if receipt.payload.2
                 && !trade.open
                 && self
@@ -152,23 +191,22 @@ impl LaneEngine {
         }
         if let Some(receipt) = self.gift_trade.accepted
             && receipt.action == action
-            && receipt.context.matches(&self.state)
             && trade.generation == receipt.payload.0
             && trade.partner == Some(receipt.payload.1)
         {
             self.gift_trade.accepted = None;
-            self.gift_trade.retry_after = Some((
-                receipt.payload.0,
-                receipt.payload.1,
-                Instant::now() + STOP_WAIT,
-            ));
+            self.gift_trade.accepted_offer = None;
+            self.gift_trade.rejected =
+                Some((receipt.payload.0, receipt.payload.1, receipt.context));
         }
     }
 
     pub(super) async fn tick_gift_trade(&mut self) -> Option<bool> {
         let trade = &self.state.authoritative.inventory.trade;
         let Some(partner) = trade.partner else {
-            self.gift_trade = Default::default();
+            if trade.generation != 0 {
+                self.gift_trade.observe_trade(trade);
+            }
             return None;
         };
         let (generation, open) = (trade.generation, trade.open);
@@ -189,51 +227,43 @@ impl LaneEngine {
             if let Some(running) = self.service_owned_stop().await {
                 return Some(running);
             }
-            if let Some(window) = self.gift_trade.opened.take() {
-                let owned_partner = window.partner;
-                if owned_partner == partner
-                    && window.context.matches(&self.state)
-                    && !window.confirmed
-                    && Instant::now() < window.deadline
-                    && eligible
-                {
-                    self.gift_trade.opened = Some(window);
-                    return Some(true);
-                }
-                if owned_partner == partner
-                    && window.context.matches(&self.state)
-                    && !window.confirmed
-                {
-                    self.gift_trade.opened = Some(window);
+            if let Some(window) = self.gift_trade.opened.as_ref()
+                && window.partner == partner
+                && !window.confirmed
+            {
+                if window.context.matches(&self.state) && !eligible {
                     let running = self.request_owned_gift_cancel(generation, partner).await;
-                    return (!running || self.gift_trade.opened.is_some()).then_some(running);
+                    return (!running || self.last_dispatch == DispatchOutcome::Sent)
+                        .then_some(running);
                 }
+                self.waiting("gift trade opening result pending".into());
+                return None;
             }
             if self.gift_trade.responded.is_some_and(|receipt| {
-                receipt.payload.0 == generation
-                    && receipt.payload.1 == partner
-                    && receipt.context.matches(&self.state)
+                receipt.payload.0 == generation && receipt.payload.1 == partner
             }) {
                 return None;
             }
             if let Some(stop) = self.gift_trade.stopping.as_ref() {
                 let current =
                     stop.generation == generation && stop.handoff.context_matches(&self.state);
-                if current && eligible && Instant::now() < stop.deadline {
-                    if !stop.server_stationary_observed
+                if current && eligible {
+                    if self.pending_owned_stop.is_some()
+                        || !stop.server_stationary_observed
                         || !ready
                         || !snapshot.state.position.provenance.is_server()
                         || !stop
                             .handoff
                             .operationally_stationary(&snapshot.state.position)
                     {
-                        return Some(true);
+                        return None;
                     }
                     self.gift_trade.stopping = None;
                 } else {
                     self.gift_trade.stopping = None;
                     let running = self.respond_gift_trade(generation, false).await;
-                    return (!running).then_some(running);
+                    return (!running || self.last_dispatch == DispatchOutcome::Sent)
+                        .then_some(running);
                 }
             } else if eligible
                 && self.pending_movement.as_ref().is_some_and(|movement| {
@@ -259,7 +289,6 @@ impl LaneEngine {
                     self.gift_trade.stopping = Some(TradeStop {
                         generation,
                         handoff,
-                        deadline: Instant::now() + STOP_WAIT,
                         server_stationary_observed: false,
                     });
                     return Some(true);
@@ -279,40 +308,34 @@ impl LaneEngine {
                     opening_generation: generation,
                     opening_action: receipt.action,
                     context: receipt.context,
-                    closing_deadline: None,
-                    deadline: Instant::now() + OPEN_WAIT,
+                    closing_requested: false,
                     confirmed: false,
                     stop_attempted: false,
                 });
                 self.gift_trade.accepted = None;
+                self.gift_trade.accepted_offer = None;
             }
-            return (!running || self.gift_trade.opened.is_some()).then_some(running);
+            return (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running);
         }
         if !self.gift_trade.owns_open_window(trade, &self.state) {
             return None;
         }
         let window = self.gift_trade.opened.as_mut()?;
-        if window.closing_deadline.is_some() {
+        if window.closing_requested {
             let running = self.request_owned_gift_cancel(generation, partner).await;
-            return (!running || self.gift_trade.opened.is_some()).then_some(running);
+            return (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running);
         }
-        let now = Instant::now();
         if !window.confirmed {
             window.confirmed = true;
-            window.deadline = now + WINDOW;
         }
-        if now >= window.deadline
-            || !eligible
-            || !trade.our_items.is_empty()
-            || trade.our_money != 0
-        {
+        if !eligible || !trade.our_items.is_empty() || trade.our_money != 0 {
             tracing::info!(
                 lane=?self.state.lane,
-                reason=if now >= window.deadline { "window_timeout" } else if !eligible { "ineligible_or_out_of_range" } else { "outgoing_assets" },
+                reason=if !eligible { "ineligible_or_out_of_range" } else { "outgoing_assets" },
                 "closing owned gift trade",
             );
             let running = self.request_owned_gift_cancel(generation, partner).await;
-            return (!running || self.gift_trade.opened.is_some()).then_some(running);
+            return (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running);
         }
         if !ready {
             if !window.stop_attempted
@@ -329,14 +352,18 @@ impl LaneEngine {
                 if !running {
                     return Some(false);
                 }
+                return Some(true);
             }
-            return Some(true);
+            return None;
         }
         let acceptable = clear_gift_acceptable(&snapshot, generation, partner);
+        let offer_evidence = GiftOfferEvidence::observed(&snapshot.state.inventory.trade, partner);
         if acceptable
-            && !self.gift_trade.accepted.is_some_and(|receipt| {
-                receipt.payload == (generation, partner) && receipt.context.matches(&self.state)
-            })
+            && self.gift_trade.accepted_offer.as_ref() != Some(&offer_evidence)
+            && !self
+                .gift_trade
+                .accepted
+                .is_some_and(|receipt| receipt.payload == (generation, partner))
             && !self.gift_retry_blocked(generation, partner)
         {
             let action = ActionId(self.next_action);
@@ -352,23 +379,27 @@ impl LaneEngine {
                 .await;
             if self.last_dispatch == DispatchOutcome::Sent {
                 self.gift_trade.accepted =
-                    Some(self.arm_economic_receipt(action, (generation, partner), WINDOW));
+                    Some(self.arm_economic_receipt(action, (generation, partner)));
+                self.gift_trade.accepted_offer = Some(offer_evidence);
             } else if running && self.last_dispatch == DispatchOutcome::Rejected {
-                self.gift_trade.retry_after =
-                    Some((generation, partner, Instant::now() + STOP_WAIT));
+                self.gift_trade.rejected = Some((
+                    generation,
+                    partner,
+                    EconomicReceiptContext::capture(&self.state),
+                ));
             }
-            return Some(running);
+            return (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running);
         }
         // An accepted offer may still lack capacity evidence or contain a
-        // field the partner can correct. Hold the window without accepting it
-        // or letting routine work move the character away.
+        // field the partner can correct. Retain its physical receipt, but
+        // defer this task and let the scheduler select other eligible work.
         if trade.partner_accepted && !acceptable {
             self.waiting(
                 "open gift trade is waiting for a supported offer and verified inventory capacity"
                     .into(),
             );
         }
-        Some(true)
+        None
     }
 }
 
@@ -441,7 +472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_item_trade_holds_quest_and_grind_until_safe_offer_or_timeout() {
+    async fn open_item_trade_defers_until_safe_offer_and_never_repeats_unresolved_accept() {
         for mission in [
             Mission::quest(MissionId(1)),
             Mission::grind(MissionId(2), "Wolf"),
@@ -459,13 +490,11 @@ mod tests {
             trade.offer_authoritative = true;
             trade.partner_accepted = true;
             trade.their_items.insert(42, 1);
-            let now = Instant::now();
-            engine.gift_trade.opened.as_mut().unwrap().deadline = now;
-            assert!(engine.tick_mission().await);
-            assert!(engine.gift_trade.opened.as_ref().unwrap().deadline >= now + WINDOW);
+            assert_eq!(engine.tick_gift_trade().await, None);
+            assert!(engine.gift_trade.opened.as_ref().unwrap().confirmed);
             assert!(
                 proxy.try_recv().is_err(),
-                "neither accept, cancel nor resume routine work"
+                "no unsafe gift action; scheduler may choose other work"
             );
             assert!(engine.pending_movement.is_none());
 
@@ -486,8 +515,11 @@ mod tests {
                     .await
             );
 
-            assert!(engine.tick_mission().await);
-            assert!(proxy.try_recv().is_err(), "no capacity evidence yet");
+            assert_eq!(engine.tick_gift_trade().await, None);
+            assert!(
+                proxy.try_recv().is_err(),
+                "no gift accept without capacity evidence"
+            );
             engine
                 .state
                 .authoritative
@@ -497,17 +529,21 @@ mod tests {
             assert!(engine.tick_mission().await);
             assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
                 if action.command() == &(GameplayCommand::TradeAccept { generation: 5, gift_only: true })));
-            assert!(engine.tick_mission().await);
+            assert_eq!(engine.tick_gift_trade().await, None);
             assert!(
                 proxy.try_recv().is_err(),
-                "wait for the terminal observation without resending"
+                "defer awaiting the terminal observation without resending"
             );
 
-            engine.gift_trade.opened.as_mut().unwrap().deadline = Instant::now();
-            assert!(engine.tick_mission().await);
+            assert_eq!(engine.tick_gift_trade().await, None);
+            assert!(
+                proxy.try_recv().is_err(),
+                "no retry or cancel inferred from silence"
+            );
+            engine.cancel_owned_gift_trade().await;
             assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
                 if action.command() == &(GameplayCommand::TradeRespond { generation: 5, open: false })));
-            assert!(proxy.try_recv().is_err(), "do not move on the cancel tick");
+            assert_eq!(engine.tick_gift_trade().await, None);
         }
     }
 
@@ -537,7 +573,7 @@ mod tests {
                 .gift_trade
                 .opened
                 .as_ref()
-                .is_some_and(|window| window.closing_deadline.is_some())
+                .is_some_and(|window| window.closing_requested)
         );
     }
 
@@ -551,7 +587,7 @@ mod tests {
         assert!(engine.gift_trade.opened.is_none());
         assert!(out.try_recv().is_err());
         engine.state.pause.remove(PauseReasons::OPERATOR);
-        engine.gift_trade.retry_after = None;
+        engine.gift_trade.rejected = None;
         assert_eq!(engine.tick_gift_trade().await, Some(true));
         assert!(
             matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::TradeRespond { generation: 1, open: true })
@@ -576,7 +612,7 @@ mod tests {
         );
         assert!(engine.gift_trade.responded.is_none());
         assert!(engine.gift_trade.opened.is_none());
-        engine.gift_trade.retry_after = None;
+        engine.gift_trade.rejected = None;
         assert_eq!(engine.tick_gift_trade().await, Some(true));
         assert!(
             matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::TradeRespond { generation: 1, open: true })
@@ -614,11 +650,111 @@ mod tests {
             engine.gift_trade.opened.is_some(),
             "definite rejection does not discard owned cancellation scope"
         );
-        engine.gift_trade.retry_after = None;
+        engine.gift_trade.rejected = None;
         engine.cancel_owned_gift_trade().await;
         assert!(
             matches!(out.try_recv(), Ok(WorkerToProxy::Action(action)) if action.command() == &GameplayCommand::TradeRespond { generation: 2, open: false })
         );
+    }
+
+    #[tokio::test]
+    async fn manual_takeover_preserves_pending_gift_receipts_until_server_window_closes() {
+        for accept_first in [false, true] {
+            let (authoritative, _) = gift_fixture();
+            let (mut engine, mut out) = test_engine(Mission::idle(), authoritative);
+            assert_eq!(engine.tick_gift_trade().await, Some(true));
+            let WorkerToProxy::Action(open) = out.try_recv().unwrap() else {
+                panic!("expected open request");
+            };
+            assert_eq!(
+                open.command(),
+                &GameplayCommand::TradeRespond {
+                    generation: 1,
+                    open: true
+                }
+            );
+            let mut accept_action = None;
+            if accept_first {
+                let mut trade = engine.state.authoritative.inventory.trade.clone();
+                trade.open = true;
+                trade.generation = 2;
+                trade.offer_authoritative = true;
+                trade.their_money = 10;
+                trade.partner_accepted = true;
+                assert!(
+                    engine
+                        .handle(LaneMessage::Observation(ProtocolObservation::Trade(trade)))
+                        .await
+                );
+                assert_eq!(engine.tick_gift_trade().await, Some(true));
+                let WorkerToProxy::Action(accept) = out.try_recv().unwrap() else {
+                    panic!("expected accept request");
+                };
+                assert_eq!(
+                    accept.command(),
+                    &GameplayCommand::TradeAccept {
+                        generation: 2,
+                        gift_only: true
+                    }
+                );
+                accept_action = Some(accept.id());
+            }
+            let original = engine.gift_trade.responded.unwrap().action;
+            let generation = engine.state.ownership.next();
+            let movement = engine.state.movement_epoch.next();
+            for bot_allowed in [false, true] {
+                assert!(
+                    engine
+                        .handle(LaneMessage::Ownership {
+                            generation,
+                            movement,
+                            bot_allowed,
+                            world_transfer_held: false,
+                        })
+                        .await
+                );
+                assert!(
+                    out.try_recv().is_err(),
+                    "authority change must not send a new trade request"
+                );
+                assert_eq!(engine.gift_trade.responded.unwrap().action, original);
+                assert_eq!(
+                    engine.gift_trade.accepted.map(|receipt| receipt.action),
+                    accept_action
+                );
+            }
+            assert_eq!(engine.tick_gift_trade().await, None);
+            assert!(
+                out.try_recv().is_err(),
+                "same unresolved window cannot re-open or re-accept"
+            );
+            let closed = wow_state::inventory::TradeState {
+                generation: 3,
+                ..Default::default()
+            };
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(ProtocolObservation::Trade(closed)))
+                    .await
+            );
+            assert!(engine.gift_trade.responded.is_none());
+            assert!(engine.gift_trade.accepted.is_none());
+            let request = wow_state::inventory::TradeState {
+                partner: Some(EntityId(2)),
+                generation: 4,
+                ..Default::default()
+            };
+            assert!(
+                engine
+                    .handle(LaneMessage::Observation(ProtocolObservation::Trade(
+                        request
+                    )))
+                    .await
+            );
+            assert_eq!(engine.tick_gift_trade().await, Some(true));
+            assert!(matches!(out.try_recv(), Ok(WorkerToProxy::Action(action))
+                if action.command() == &GameplayCommand::TradeRespond { generation: 4, open: true }));
+        }
     }
 
     #[tokio::test]
@@ -643,7 +779,7 @@ mod tests {
         trade.generation = 2;
         trade.offer_authoritative = true;
         trade.their_money = 10;
-        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert_eq!(engine.tick_gift_trade().await, None);
         assert!(proxy.try_recv().is_err());
         engine.state.authoritative.inventory.trade.partner_accepted = true;
         assert_eq!(engine.tick_gift_trade().await, Some(true));
@@ -656,7 +792,7 @@ mod tests {
         trade.open = false;
         trade.generation = 3;
         engine.state.authoritative.position.moving = true;
-        assert_eq!(engine.tick_gift_trade().await, None);
+        assert_eq!(engine.tick_gift_trade().await, Some(true));
         assert!(matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(action))
             if action.command() == &(GameplayCommand::TradeRespond { generation: 3, open: false })));
 
@@ -684,7 +820,7 @@ mod tests {
         };
         assert_eq!(stop.command(), &GameplayCommand::StopMovement);
         assert!(engine.pending_movement.is_none());
-        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert_eq!(engine.tick_gift_trade().await, None);
         assert!(
             proxy.try_recv().is_err(),
             "no duplicate stop or premature open"
@@ -701,7 +837,7 @@ mod tests {
                 ))
                 .await
         );
-        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert_eq!(engine.tick_gift_trade().await, None);
         assert!(
             proxy.try_recv().is_err(),
             "stale server position must not open gift trade"
@@ -718,7 +854,7 @@ mod tests {
                 ))
                 .await
         );
-        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert_eq!(engine.tick_gift_trade().await, None);
         assert!(
             proxy.try_recv().is_err(),
             "server pose before exact stop write cannot release the queued stop"
@@ -728,7 +864,7 @@ mod tests {
                 .handle(gift_stop_written(&engine, stop.id(), pos, 14))
                 .await
         );
-        assert_eq!(engine.tick_gift_trade().await, Some(true));
+        assert_eq!(engine.tick_gift_trade().await, None);
         assert!(
             proxy.try_recv().is_err(),
             "new gift opening still requires authoritative stationary evidence"

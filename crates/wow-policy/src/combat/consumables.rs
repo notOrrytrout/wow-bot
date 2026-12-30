@@ -41,6 +41,57 @@ pub fn potion_kinds(metadata: &wow_state::inventory::ItemTemplateMetadata) -> Po
     }
 }
 
+/// Check available item-template restrictions against the observed player.
+pub(crate) fn consumable_usable(
+    snapshot: &Snapshot,
+    metadata: &wow_state::inventory::ItemTemplateMetadata,
+) -> bool {
+    let class = snapshot
+        .state
+        .capabilities
+        .class_id
+        .filter(|class| (1..=32).contains(class));
+    let level = snapshot
+        .state
+        .session
+        .character_guid
+        .map(EntityId)
+        .and_then(|player| snapshot.state.entities.0.get(&player))
+        .and_then(|entity| entity.level);
+    // A zero required level and unrestricted class mask prove no such
+    // restriction. Positive restrictions need positive player evidence.
+    metadata.item_class == 0
+        && metadata.use_spell_id != 0
+        && (metadata.required_level == 0
+            || level.is_some_and(|level| level >= metadata.required_level))
+        && (metadata.allowable_class == 0
+            || metadata.allowable_class == u32::MAX
+            || class.is_some_and(|class| metadata.allowable_class & (1_u32 << (class - 1)) != 0))
+}
+
+/// The existing WotLK classes which can benefit from mana recovery.
+/// Unknown class is not proof a mana supply is unnecessary.
+pub(crate) fn class_uses_mana(snapshot: &Snapshot) -> Option<bool> {
+    match snapshot.state.capabilities.class_id? {
+        1 | 4 | 6 => Some(false),
+        2 | 3 | 5 | 7 | 8 | 9 | 11 => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn observed_mana_resource(snapshot: &Snapshot) -> bool {
+    class_uses_mana(snapshot) == Some(true)
+        && snapshot
+            .state
+            .session
+            .character_guid
+            .map(EntityId)
+            .and_then(|id| snapshot.state.entities.0.get(&id))
+            .is_some_and(|entity| {
+                entity.power_type == Some(0) && entity.power.is_some_and(|(_, maximum)| maximum > 0)
+            })
+}
+
 /// Select a critical combat potion only when all required player and item facts are authoritative.
 pub fn select_combat_potion(
     snapshot: &Snapshot,
@@ -64,7 +115,7 @@ pub fn select_combat_potion(
     });
 
     let mana = snapshot.state.entities.0.get(&player).and_then(|entity| {
-        (entity.power_type == Some(0))
+        observed_mana_resource(snapshot)
             .then_some(entity.power)
             .flatten()
     });
@@ -189,13 +240,26 @@ fn select_backpack_use_item(
     crate::economy::inventory::observed_backpack_items(inventory)
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
-            matches(metadata).then_some(CombatItemUse {
-                item: instance.item,
-                instance: instance.clone(),
-                spell: metadata.use_spell_id,
-            })
+            (consumable_usable(snapshot, metadata) && matches(metadata)).then_some((
+                metadata.required_level,
+                metadata.item_level,
+                CombatItemUse {
+                    item: instance.item,
+                    instance: instance.clone(),
+                    spell: metadata.use_spell_id,
+                },
+            ))
         })
-        .min_by_key(|item| (item.instance.backpack_slot, item.instance.guid))
+        // Actual restore amounts are not available in the item template.
+        // Prefer the existing level/item-level tier, never an unusable item.
+        .max_by_key(|(level, item_level, item)| {
+            (
+                *level,
+                *item_level,
+                std::cmp::Reverse((item.instance.backpack_slot, item.instance.guid)),
+            )
+        })
+        .map(|(_, _, item)| item)
 }
 
 #[cfg(test)]
@@ -210,11 +274,13 @@ mod tests {
         state.session.in_world = true;
         state.session.character_guid = Some(player.0);
         state.inventory.instances_authoritative = true;
+        state.capabilities.class_id = Some(8);
         state.auras.by_entity.insert(player, Default::default());
         state.entities.0.insert(
             player,
             EntityState {
                 health: Some((15, 100)),
+                level: Some(10),
                 power: Some((10, 100)),
                 power_type: Some(0),
                 ..Default::default()
@@ -551,6 +617,44 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn combat_potion_selects_best_usable_tier_not_first_unusable_slot() {
+        let (mut state, target) = potion_state();
+        state
+            .inventory
+            .item_metadata
+            .get_mut(&101)
+            .unwrap()
+            .required_level = 60;
+        add_backpack_use_item(&mut state, 12, 102, "Healing Potion");
+        add_backpack_use_item(&mut state, 13, 103, "Healing Potion");
+        for (item, level) in [(102, 1), (103, 10)] {
+            let metadata = state.inventory.item_metadata.get_mut(&item).unwrap();
+            metadata.subclass = 1;
+            metadata.required_level = level;
+        }
+        let pick = |state: &AuthoritativeState| {
+            select_combat_potion(
+                &Snapshot::from_state(state),
+                target,
+                Some((25, false)),
+                None,
+                true,
+            )
+            .map(|potion| potion.item)
+        };
+        assert_eq!(pick(&state), Some(103));
+        state
+            .inventory
+            .item_metadata
+            .get_mut(&103)
+            .unwrap()
+            .allowable_class = 1;
+        assert_eq!(pick(&state), Some(102));
+        state.entities.0.get_mut(&EntityId(1)).unwrap().level = None;
+        assert_eq!(pick(&state), None);
     }
 
     #[test]

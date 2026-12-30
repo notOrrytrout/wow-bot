@@ -90,7 +90,7 @@ impl LaneEngine {
             return;
         }
         // World change invalidates all previous attachment and movement data.
-        // Keep the selected leg's identity and original time budget; wait for
+        // Keep the selected leg's identity and actual phase; wait for
         // new passenger evidence before allowing a grounded step.
         intent.leg.progress.phase = crate::movement::transport::TransportPhase::Riding;
         intent.leg.observation_revision = None;
@@ -273,17 +273,6 @@ impl LaneEngine {
         }
         let awaiting_passenger =
             leg.progress.phase == TransportPhase::Riding && state.transport.attached != Some(false);
-        if leg.started_at.elapsed() >= TRANSPORT_LEG_TIMEOUT {
-            if passenger || awaiting_passenger {
-                self.waiting("transport leg exceeded its time budget; holding until authoritative detachment".into());
-                movement.transport = Some(leg);
-                self.pending_movement = Some(movement);
-                return true;
-            }
-            return self
-                .abandon_transport(&movement, "transport leg exceeded its time budget".into())
-                .await;
-        }
         if awaiting_passenger
             && leg.traversal.boarding_point.map != leg.traversal.exit_point.map
             && player.map == leg.traversal.exit_point.map
@@ -323,6 +312,7 @@ impl LaneEngine {
             self.diagnostic(DiagnosticStream::Navigation, "transport_phase_changed", serde_json::json!({
                 "movement_id":movement.runtime.id.0, "from":format!("{:?}", progress.phase),
                 "to":format!("{:?}", step.progress.phase), "map":player.map, "destination_map":movement.destination.map,
+                "leg_elapsed_ms":leg.started_at.elapsed().as_millis(),
             }));
         }
         leg.progress = step.progress;
@@ -368,7 +358,19 @@ impl LaneEngine {
                         .propose_command(GameplayCommand::MoveTo(next), false)
                         .await;
                 }
-                self.waiting("transport waypoint has no safe local navigation step".into());
+                // Reject this exact unavailable candidate immediately; the
+                // original mission remains available for re-grounding.
+                if !passenger && !awaiting_passenger {
+                    return self
+                        .abandon_transport(
+                            &movement,
+                            "transport waypoint deferred: no safe local navigation step".into(),
+                        )
+                        .await;
+                }
+                self.waiting(
+                    "transport passenger has no verified safe local navigation step".into(),
+                );
             }
             // Active transfers require verified platform contacts and normal
             // passenger movement capability; neither is inferred here.
@@ -377,8 +379,17 @@ impl LaneEngine {
                     "transport crossing awaits verified platform movement capability".into(),
                 );
             }
-            TransportAction::WaitForBoarding => self
-                .waiting("waiting for authoritative attachment to the selected transport".into()),
+            TransportAction::WaitForBoarding => {
+                if !passenger && !awaiting_passenger && state.transport.attached == Some(false) {
+                    return self
+                        .abandon_transport(
+                            &movement,
+                            "transport boarding deferred: no verified boarding step".into(),
+                        )
+                        .await;
+                }
+                self.waiting("waiting for authoritative transport attachment identity".into());
+            }
             TransportAction::WaitForRide => self.waiting(
                 "riding transport; waiting for authoritative detachment at the authored exit"
                     .into(),
@@ -717,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_wall_timeout_holds_attached_passenger_without_a_ground_stop() {
+    async fn elapsed_time_does_not_release_attached_passenger_without_ground_proof() {
         let (mut engine, mut proxy) = passenger_engine();
         engine
             .pending_movement
@@ -726,7 +737,7 @@ mod tests {
             .transport
             .as_mut()
             .unwrap()
-            .started_at = Instant::now() - TRANSPORT_LEG_TIMEOUT;
+            .started_at = Instant::now() - Duration::from_secs(3600);
         assert!(engine.tick_movement().await);
         assert!(
             engine
@@ -737,8 +748,8 @@ mod tests {
                 .is_some()
         );
         assert!(proxy.try_recv().is_err());
-        // Explicit detach permits ending the expired leg; it cannot cause the
-        // expired route to resume from an unknown position or old action.
+        // Explicit detach (at the wrong position) ends this failed leg; it
+        // cannot authorize ground motion from an unproved exit.
         engine.state.authoritative.transport = TransportState {
             attached: Some(false),
             ..Default::default()

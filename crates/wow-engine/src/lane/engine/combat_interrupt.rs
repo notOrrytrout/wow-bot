@@ -23,17 +23,27 @@ impl From<&ActiveCastState> for CastKey {
 struct InterruptAttempt {
     cast: CastKey,
     action: ActionId,
+    accepted: bool,
     context: EconomicReceiptContext,
 }
 
 #[derive(Default)]
 pub(super) struct PveInterrupts {
     attempted: BTreeMap<EntityId, InterruptAttempt>,
-    retry_after: BTreeMap<EntityId, (CastKey, Instant)>,
+    deferred: BTreeMap<EntityId, CastKey>,
+    overpower_proc_deferred: bool,
 }
 
 impl LaneEngine {
-    pub(super) fn interrupt_transport_rejected(&mut self, action: ActionId) {
+    pub(super) fn interrupt_transport_result(&mut self, action: ActionId, accepted: bool) {
+        if accepted {
+            for attempt in self.pve_interrupts.attempted.values_mut() {
+                if attempt.action == action {
+                    attempt.accepted = true;
+                }
+            }
+            return;
+        }
         let now_ms = Millis::wall_clock_now().0;
         let rejected = self
             .pve_interrupts
@@ -41,7 +51,8 @@ impl LaneEngine {
             .iter()
             .find_map(|(&target, attempt)| {
                 (attempt.action == action
-                    && attempt.context.matches(&self.state)
+                    && !attempt.accepted
+                    && attempt.context.receipt_matches(&self.state)
                     && self
                         .state
                         .authoritative
@@ -54,9 +65,43 @@ impl LaneEngine {
             });
         if let Some((target, cast)) = rejected {
             self.pve_interrupts.attempted.remove(&target);
-            self.pve_interrupts
-                .retry_after
-                .insert(target, (cast, Instant::now() + MOVEMENT_STEP_INTERVAL));
+            self.pve_interrupts.deferred.insert(target, cast);
+        }
+    }
+
+    /// An actual queue acceptance consumes only this observed opportunity
+    /// locally. A fresh dodge or explicit aura absence can re-admit later work.
+    pub(super) fn record_overpower_attempt(&mut self, at: u64) {
+        self.last_overpower_attempt = Some((at, Instant::now()));
+        if let Some(player) = self.authoritative_player_id() {
+            self.pve_interrupts.overpower_proc_deferred |= self
+                .state
+                .authoritative
+                .auras
+                .self_cast_auras(player, wow_state::capabilities::TASTE_FOR_BLOOD_PROC)
+                .next()
+                .is_some();
+        }
+    }
+
+    /// The reducer has already applied this authoritative aura observation.
+    /// A duration refresh alone is not proof of a new proc application.
+    pub(super) fn observe_overpower_proc(&mut self, observation: &ProtocolObservation) {
+        let entity = match observation {
+            ProtocolObservation::AuraSnapshot { entity, .. }
+            | ProtocolObservation::AuraSlot { entity, .. } => *entity,
+            _ => return,
+        };
+        if self.authoritative_player_id() == Some(entity)
+            && self
+                .state
+                .authoritative
+                .auras
+                .self_cast_auras(entity, wow_state::capabilities::TASTE_FOR_BLOOD_PROC)
+                .next()
+                .is_none()
+        {
+            self.pve_interrupts.overpower_proc_deferred = false;
         }
     }
 
@@ -64,18 +109,15 @@ impl LaneEngine {
     /// the observed opportunity in the decision snapshot; keep server state intact.
     pub(super) fn combat_snapshot(&self) -> Snapshot {
         let mut snapshot = Snapshot::from_state(&self.state.authoritative);
-        if let Some((attempted_at, sent)) = self.last_overpower_attempt
-            && sent.elapsed() < Duration::from_secs(9)
-        {
-            let caps = &mut snapshot.state.capabilities;
-            if caps
+        let caps = &mut snapshot.state.capabilities;
+        if let Some((attempted_at, _)) = self.last_overpower_attempt
+            && caps
                 .overpower_combo
                 .is_some_and(|(_, at)| at <= attempted_at)
-            {
-                caps.overpower_combo = None;
-            }
-            // A re-sent aura duration is not proof of a new proc. Prefer losing
-            // part of an overlapping window over repeating an unconfirmed queue.
+        {
+            caps.overpower_combo = None;
+        }
+        if self.pve_interrupts.overpower_proc_deferred {
             caps.taste_for_blood_consumed = true;
         }
         snapshot
@@ -186,11 +228,16 @@ impl LaneEngine {
         target: EntityId,
         recovery: bool,
     ) -> Option<bool> {
+        if self.proxy.capacity() == 0 {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return None;
+        }
         let state = &self.state.authoritative;
         let cast = state.active_casts.get(&target)?;
         let now_ms = Millis::wall_clock_now().0;
         let cast_key = CastKey::from(cast);
         if cast.ends_at_ms <= now_ms
+            || self.own_active_cast(now_ms)
             || !self.state.runnable()
             || self.player_life_status() != PlayerLifeStatus::Alive
             || self.pending_debug.is_some()
@@ -224,16 +271,15 @@ impl LaneEngine {
                 active.ends_at_ms > now_ms && CastKey::from(active) == attempted.cast
             })
         });
-        let now = Instant::now();
-        self.pve_interrupts.retry_after.retain(|id, (key, until)| {
-            *until > now
-                && state.active_casts.get(id).is_some_and(|active| {
-                    active.ends_at_ms > now_ms && CastKey::from(active) == *key
-                })
+        self.pve_interrupts.deferred.retain(|id, key| {
+            state
+                .active_casts
+                .get(id)
+                .is_some_and(|active| active.ends_at_ms > now_ms && CastKey::from(active) == *key)
         });
         if self.pve_interrupts.attempted.contains_key(&target)
-            || self.pve_interrupts.retry_after.contains_key(&target)
-            || self.pve_interrupts.attempted.len() + self.pve_interrupts.retry_after.len()
+            || self.pve_interrupts.deferred.contains_key(&target)
+            || self.pve_interrupts.attempted.len() + self.pve_interrupts.deferred.len()
                 >= MAX_OBSERVED_INTERRUPTS
         {
             return None;
@@ -256,11 +302,12 @@ impl LaneEngine {
         // The projection does not say whether the enemy spell is interruptible.
         // Reuse the existing known-spell readiness policy; report only an attempt.
         let spell = wow_policy::combat::selector::select_interrupt(&snapshot, target, now_ms)?;
-        if self.behind_reposition_pending.contains(&(spell, target))
+        let key = (spell, target);
+        if self.behind_reposition_pending.contains(&key)
             || self
                 .behind_retry_after
-                .get(&(spell, target))
-                .is_some_and(|until| *until > Instant::now())
+                .get(&key)
+                .is_some_and(|entry| self.target_deferral_current(target, entry))
         {
             return None;
         }
@@ -301,14 +348,14 @@ impl LaneEngine {
                 InterruptAttempt {
                     cast: cast_key,
                     action: action_id,
+                    accepted: false,
                     context,
                 },
             );
-        } else if running {
-            self.pve_interrupts
-                .retry_after
-                .insert(target, (cast_key, Instant::now() + MOVEMENT_STEP_INTERVAL));
         }
+        // No admitted action means no physical request. Subsequent current
+        // capacity/validation evidence may make this exact cast eligible,
+        // without a retry clock or a claim that the server rejected it.
         self.diagnostic(
             DiagnosticStream::Transition,
             "pve_interrupt_attempt",

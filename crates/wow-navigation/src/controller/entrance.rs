@@ -75,6 +75,11 @@ impl EntranceHint {
     pub fn entry_point(self) -> Vec3 {
         self.sides[0]
     }
+
+    #[cfg(test)]
+    pub(super) fn crossed_by(self, path: &[WorldPosition]) -> bool {
+        crosses_exact_ground_portal(path, self.boundary)
+    }
 }
 fn agent_profile(agent: crate::vmap::GroundAgent) -> [f32; 4] {
     [agent.radius, agent.height, agent.climb, agent.slope_degrees]
@@ -375,7 +380,7 @@ impl MovementController {
         let mut walked = 0.;
         for _ in 0..16 {
             if cancelled() {
-                return Err("deadline".into());
+                return Err("cancelled".into());
             }
             if path.len() > 1
                 && (pose.point.x - target.x).hypot(pose.point.y - target.y) <= 0.15
@@ -601,6 +606,631 @@ impl MovementController {
             .collect()
     }
 
+    /// Anchor a quest entrance to the actual observed giver, not just the
+    /// projected NPC-front approach. A valid same-floor approach remains the
+    /// route goal; the giver is only an advisory classification reference.
+    pub fn entrance_hints_for_giver(
+        &self,
+        current: WorldPosition,
+        goal: Vec3,
+        acceptable_range: f32,
+        giver: (WorldPosition, f32),
+        tables: &EnvironmentTables,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<EntranceHint> {
+        let (giver, interaction_range) = giver;
+        let approach = world(current.map, goal);
+        if giver.map != current.map
+            || !giver.point.is_finite()
+            || !goal.is_finite()
+            || !acceptable_range.is_finite()
+            || acceptable_range < 0.
+            || !interaction_range.is_finite()
+            || goal.distance(giver.point) + acceptable_range > interaction_range
+            || cancelled()
+        {
+            return Vec::new();
+        }
+        let (giver_label, giver_placement) = self.entrance_context(giver, tables);
+        let (goal_label, goal_placement) = self.entrance_context(approach, tables);
+        if giver_label == LocalEnvironment::Unknown
+            || giver_label != goal_label
+            || (giver_label == LocalEnvironment::Indoor
+                && (giver_placement.is_none() || giver_placement != goal_placement))
+        {
+            return Vec::new();
+        }
+        let Some(nav) = self.navigation.as_ref() else {
+            return Vec::new();
+        };
+        let points = [giver.point, goal].map(|p| [p.x, p.y, p.z]);
+        let (Some(giver_surface), Some(goal_surface)) = (
+            self.ground_surface_identity(giver),
+            self.ground_surface_identity(approach),
+        ) else {
+            return Vec::new();
+        };
+        if nav
+            .adjacent_ground_surfaces(current.map, points, [giver_surface, goal_surface])
+            .is_none()
+        {
+            return Vec::new();
+        }
+        // Existing entrance planner still independently proves the current
+        // placement, directional portal, floor, agent, and candidate path.
+        self.entrance_hints(current, goal, acceptable_range, tables, None, cancelled)
+    }
+    fn entrance_hints_for_request(
+        &self,
+        request: GroundStaticJoinRequest,
+        giver: Option<(WorldPosition, f32)>,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<EntranceHint> {
+        if let Some(giver) = giver {
+            self.entrance_hints_for_giver(
+                request.current,
+                request.destination,
+                request.acceptable_range,
+                giver,
+                tables,
+                stop,
+            )
+        } else {
+            self.entrance_hints(
+                request.current,
+                request.destination,
+                request.acceptable_range,
+                tables,
+                None,
+                stop,
+            )
+        }
+    }
+
+    // Current strict proof of the same passage from the supplied prospective
+    // contact. The result is only advisory for the candidate that gets there.
+    fn checked_entrance_crossing(
+        &self,
+        request: GroundStaticJoinRequest,
+        previous: EntranceHint,
+        giver: Option<(WorldPosition, f32)>,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+        allow_step: &impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> bool {
+        let Some(hint) = self
+            .entrance_hints_for_request(request, giver, tables, stop)
+            .into_iter()
+            .find(|h| {
+                h.site == previous.site
+                    && h.candidate == previous.candidate
+                    && h.direction == previous.direction
+            })
+        else {
+            return false;
+        };
+        let Some(root) = self.terrain.maps_dir().parent() else {
+            return false;
+        };
+        let Some(site) = self
+            .entrance_catalog
+            .as_ref()
+            .and_then(|c| c.sites.get(hint.site))
+            .filter(|s| s.current(root))
+        else {
+            return false;
+        };
+        let Some(candidate) = site.candidates.get(hint.candidate) else {
+            return false;
+        };
+        let Ok(plan) = self.plan_entrance_hint(request.current, request.destination, hint, stop)
+        else {
+            return false;
+        };
+        let Some(proof) = self.checked_ground_horizon(&plan, request, stop, allow_step) else {
+            return false;
+        };
+        let path = proof
+            .segment
+            .points()
+            .iter()
+            .copied()
+            .map(|point| WorldPosition {
+                point,
+                ..request.current
+            })
+            .collect::<Vec<_>>();
+        let (label, placement) = self.entrance_context(proof.endpoint, tables);
+        let expected = [LocalEnvironment::Indoor, LocalEnvironment::Outdoor][hint.direction];
+        path.first()
+            .is_some_and(|p| p.point == request.current.point)
+            && crosses_exact_ground_portal(&path, hint.boundary)
+            && label == expected
+            && (label != LocalEnvironment::Indoor
+                || placement.as_ref() == Some(&candidate.placement))
+            && self.ground_surface_identity(proof.endpoint).is_some()
+            && proof.captured_assets_current()
+            && site.current(root)
+            && !stop()
+    }
+
+    /// Semantic recovery is already authorized by its actual typed witness.
+    /// The entrance is a different local geometric objective: derive a new
+    /// zero-positive witness from that exact current contact, then search
+    /// aligned to the entrance, not the distant NPC chord. This does not
+    /// change the movement goal or install prospective onward geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_current_entrance_separation_preference(
+        &self,
+        semantic_witness: GroundSeparationWitness,
+        request: GroundStaticJoinRequest,
+        giver: Option<(WorldPosition, f32)>,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        prefer_step: impl Fn(&PlannedRoute, Vec3) -> bool,
+    ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
+        if !self.revalidate_separation_witness(
+            semantic_witness,
+            request.context,
+            request.current,
+            request.destination,
+            stop,
+        ) {
+            return Ok(None);
+        }
+        let root = self
+            .terrain
+            .maps_dir()
+            .parent()
+            .ok_or(NavigationError::MissingNavigationData)?;
+        for hint in self.entrance_hints_for_request(request, giver, tables, stop) {
+            if stop() {
+                return Ok(None);
+            }
+            let Some(site) = self
+                .entrance_catalog
+                .as_ref()
+                .and_then(|c| c.sites.get(hint.site))
+                .filter(|s| s.current(root))
+            else {
+                continue;
+            };
+            let Some(candidate) = site.candidates.get(hint.candidate) else {
+                continue;
+            };
+            let Some(entry_surface) = candidate
+                .surfaces
+                .and_then(|surfaces| surfaces.get(hint.direction).copied())
+            else {
+                continue;
+            };
+            if self.ground_surface_identity(request.current) != Some(entry_surface) {
+                continue;
+            }
+            let entry = hint.entry_point();
+            let approach = GroundStaticJoinRequest {
+                destination: entry,
+                acceptable_range: 0.1,
+                ..request
+            };
+            let Ok(raw) = self.plan_route_cancellable(request.current, entry, stop) else {
+                continue;
+            };
+            let mut diagnostic = GroundHorizonDiagnostic::default();
+            if self
+                .checked_ground_horizon_observed(&raw, approach, stop, &allow_step, &mut diagnostic)
+                .is_some()
+                || diagnostic.checked_steps != 0
+                || diagnostic.positive_arc_yards != 0.
+            {
+                continue;
+            }
+            let Some(witness) = diagnostic.separation else {
+                continue;
+            };
+            // One independently witnessed aligned search. If it cannot
+            // prove a preferred Clear alternative, the caller retains
+            // mandatory legacy escape; don't multiply optional searches.
+            return self.plan_entrance_separation_preference(
+                witness,
+                request,
+                entry,
+                giver,
+                tables,
+                stop,
+                &allow_step,
+                &prefer_step,
+            );
+        }
+        // No matching entry witness: preserve the previous semantic
+        // preference attempt and mandatory caller fallback.
+        self.plan_entrance_separation_preference(
+            semantic_witness,
+            request,
+            request.destination,
+            giver,
+            tables,
+            stop,
+            allow_step,
+            prefer_step,
+        )
+    }
+
+    /// Reuse exact, current separating evidence only to prefer an ordinary
+    /// Clear recovery step that has a separately checked continuation across
+    /// the same current WMO passage. The future continuation is advisory;
+    /// return the existing single recovery plan, never install its suffix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_entrance_separation_preference(
+        &self,
+        witness: GroundSeparationWitness,
+        request: GroundStaticJoinRequest,
+        recovery_goal: Vec3,
+        giver: Option<(WorldPosition, f32)>,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        prefer_step: impl Fn(&PlannedRoute, Vec3) -> bool,
+    ) -> Result<Option<(Vec3, PlannedRoute)>, NavigationError> {
+        if stop()
+            || !request.use_3d_arrival
+            || !witness.matches(request.context, request.current, recovery_goal)
+        {
+            return Ok(None);
+        }
+        let Some(root) = self.terrain.maps_dir().parent() else {
+            return Ok(None);
+        };
+        let hints = self.entrance_hints_for_request(request, giver, tables, stop);
+        for hint in hints {
+            if recovery_goal != request.destination && hint.entry_point() != recovery_goal {
+                continue;
+            }
+            if stop() {
+                break;
+            }
+            let Some(site) = self
+                .entrance_catalog
+                .as_ref()
+                .and_then(|catalog| catalog.sites.get(hint.site))
+                .filter(|site| site.current(root))
+            else {
+                continue;
+            };
+            let Some(candidate) = site.candidates.get(hint.candidate) else {
+                continue;
+            };
+            let Some(surfaces) = candidate.surfaces else {
+                continue;
+            };
+            let Some(&entry_surface) = surfaces.get(hint.direction) else {
+                continue;
+            };
+            if self.ground_surface_identity(request.current) != Some(entry_surface) {
+                continue;
+            }
+            // The same exact local contact must still be on the original
+            // WMO side; otherwise an unrelated separating escape must not
+            // be promoted to doorway preference.
+            let (start_label, start_placement) = self.entrance_context(request.current, tables);
+            let labels = [LocalEnvironment::Outdoor, LocalEnvironment::Indoor];
+            if start_label != labels[hint.direction]
+                || start_placement.as_ref() != Some(&candidate.placement)
+            {
+                continue;
+            }
+            let result = self.plan_separation_recovery(
+                witness,
+                request.context,
+                request.current,
+                recovery_goal,
+                stop,
+                |plan, next| {
+                    if stop()
+                        || !prefer_step(plan, next)
+                        || !allow_step(request.current, next)
+                        || plan.integrity_issue().is_some()
+                    {
+                        return false;
+                    }
+                    // The ranked recovery executor uses this same 0.7 yd
+                    // probe and arrival range. Require Clear, not just the
+                    // existing legal Separating result.
+                    let probe = self.isolated_probe(0.7);
+                    probe.install_route(plan.clone(), request.current.point);
+                    let revision = probe.installed_route_revision();
+                    let Ok(Some(step)) = probe.next_step(
+                        request.current,
+                        plan.destination,
+                        0.05,
+                        LocomotionMode::Ground,
+                    ) else {
+                        return false;
+                    };
+                    if step.next != next
+                        || probe.installed_route_revision() != revision
+                        || !probe.strictly_clear_ground_step(request.current, next)
+                    {
+                        return false;
+                    }
+                    let mut next_pose = request.current;
+                    next_pose.point = next;
+                    let dx = next.x - request.current.point.x;
+                    let dy = next.y - request.current.point.y;
+                    if dx.hypot(dy) > 0.01 {
+                        next_pose.orientation = dy.atan2(dx);
+                    }
+                    let (next_label, next_placement) = self.entrance_context(next_pose, tables);
+                    if self.ground_surface_identity(next_pose) != Some(entry_surface)
+                        || next_label != start_label
+                        || next_placement.as_ref() != start_placement.as_ref()
+                    {
+                        return false;
+                    }
+                    self.checked_entrance_crossing(
+                        GroundStaticJoinRequest {
+                            current: next_pose,
+                            ..request
+                        },
+                        hint,
+                        giver,
+                        tables,
+                        stop,
+                        &allow_step,
+                    ) && probe.strictly_clear_ground_step(request.current, next)
+                        && site.current(root)
+                },
+            )?;
+            if result.is_some() {
+                return Ok(result);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Propose a finite checked approach toward a current verified passage,
+    /// keeping the caller's real objective and authority. No unsupported
+    /// segment or predicted continuation is installed. This is only a
+    /// fallback after an ordinary/full-passage candidate was rejected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_checked_entrance_prefix(
+        &self,
+        request: GroundStaticJoinRequest,
+        hint: EntranceHint,
+        giver: Option<(WorldPosition, f32)>,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+        allow_step: impl Fn(WorldPosition, Vec3) -> bool,
+        allow_route: impl Fn(&PlannedRoute) -> bool,
+        reverses: impl Fn(&PlannedRoute) -> bool,
+    ) -> Option<PlannedRoute> {
+        if stop()
+            || !request.use_3d_arrival
+            || hint.origin != request.current
+            || hint.goal != request.destination
+        {
+            return None;
+        }
+        let root = self.terrain.maps_dir().parent()?;
+        let site = self.entrance_catalog.as_ref()?.sites.get(hint.site)?;
+        let candidate = site.candidates.get(hint.candidate)?;
+        let surfaces = candidate.surfaces?;
+        let entry_surface = *surfaces.get(hint.direction)?;
+        if site.map != request.current.map
+            || !site.current(root)
+            || candidate.directional_steps[hint.direction].is_none()
+            || hint.sides
+                != [
+                    candidate.sides[hint.direction],
+                    candidate.sides[1 - hint.direction],
+                ]
+        {
+            return None;
+        }
+        let expected = [LocalEnvironment::Outdoor, LocalEnvironment::Indoor][hint.direction];
+        let start_environment = self.local_environment(request.current, tables);
+        if !start_environment.is_fresh(Instant::now(), request.current)
+            || start_environment.environment != expected
+        {
+            return None;
+        }
+        let entry = hint.entry_point();
+        let approach = GroundStaticJoinRequest {
+            destination: entry,
+            acceptable_range: 0.1,
+            ..request
+        };
+        let raw = self
+            .plan_route_cancellable(request.current, entry, stop)
+            .ok()?;
+        let independent_continuation = |endpoint: WorldPosition, prefix: &PlannedRoute| {
+            if stop() {
+                return false;
+            }
+            let environment = self.local_environment(endpoint, tables);
+            if !environment.is_fresh(Instant::now(), endpoint)
+                || environment.environment != expected
+                || self.ground_surface_identity(endpoint).is_none()
+            {
+                return false;
+            }
+            // An entry prefix farther from the portal must have a second
+            // independently positive strip. This is not crossing evidence.
+            if self.ground_surface_identity(endpoint) != Some(entry_surface) {
+                let onward = GroundStaticJoinRequest {
+                    current: endpoint,
+                    ..approach
+                };
+                return self
+                    .plan_route_cancellable(endpoint, entry, stop)
+                    .ok()
+                    .and_then(|plan| self.checked_ground_horizon(&plan, onward, stop, &allow_step))
+                    .is_some_and(|proof| {
+                        proof.captured_assets_current()
+                            && proof.endpoint.point.distance(entry) < endpoint.point.distance(entry)
+                    });
+            }
+            let semantic = GroundStaticJoinRequest {
+                current: endpoint,
+                ..request
+            };
+            if self.checked_entrance_crossing(semantic, hint, giver, tables, stop, &allow_step) {
+                return true;
+            }
+            // At the prospective exact entry floor, ordinary direct motion
+            // may be a typed Separating witness. Prove a separate Clear
+            // departure and onward crossing, but don't retain or issue it.
+            let seam_request = GroundStaticJoinRequest {
+                current: endpoint,
+                ..approach
+            };
+            let Ok(plan) = self.plan_route_cancellable(endpoint, entry, stop) else {
+                return false;
+            };
+            let mut diagnostic = GroundHorizonDiagnostic::default();
+            if self
+                .checked_ground_horizon_observed(
+                    &plan,
+                    seam_request,
+                    stop,
+                    &allow_step,
+                    &mut diagnostic,
+                )
+                .is_some()
+            {
+                return false;
+            }
+            let Some(witness) = diagnostic.separation else {
+                return false;
+            };
+            self.plan_entrance_separation_preference(
+                witness,
+                semantic,
+                entry,
+                giver,
+                tables,
+                stop,
+                &allow_step,
+                |_, next| !prefix.points().contains(&next),
+            )
+            .ok()
+            .flatten()
+            .is_some()
+        };
+        let from_horizon =
+            |horizon: CheckedGroundHorizon| -> Option<(PlannedRoute, CheckedGroundHorizon)> {
+                let endpoint = horizon.endpoint;
+                if !horizon.captured_assets_current()
+                    || endpoint.point == request.current.point
+                    || endpoint.point.distance(entry) >= request.current.point.distance(entry)
+                {
+                    return None;
+                }
+                let mut prefix = horizon.segment;
+                // The contact route's graph describes a different goal. Keep
+                // only its actual checked geometry, not invalid suffix metadata.
+                prefix.destination = request.destination;
+                prefix.replan_at_end = true;
+                prefix.exact_connector_terminal = true;
+                prefix.connector_prefix_len = prefix.points.len();
+                prefix.corridor = None;
+                prefix.independent_legs = None;
+                prefix.pending_suffix = None;
+                if prefix.integrity_issue().is_some()
+                    || !allow_route(&prefix)
+                    || reverses(&prefix)
+                    || !independent_continuation(endpoint, &prefix)
+                    || !site.current(root)
+                {
+                    return None;
+                }
+                let verified = self.checked_ground_horizon(&prefix, request, stop, &allow_step)?;
+                (verified.endpoint.point == endpoint.point
+                    && verified.segment.requires_replan_at_end()
+                    && verified.captured_assets_current()
+                    && site.current(root))
+                .then_some((prefix, verified))
+            };
+        let mut diagnostic = GroundHorizonDiagnostic::default();
+        let direct = self.checked_ground_horizon_observed(
+            &raw,
+            approach,
+            stop,
+            &allow_step,
+            &mut diagnostic,
+        );
+        let direct_blocked = direct.is_none();
+        if let Some((prefix, _)) = direct.and_then(&from_horizon) {
+            return Some(prefix);
+        }
+        // Existing connector search bounds admission calls; cache only
+        // positive exact candidates from that bounded pass. Do not rerun
+        // route search and onward proof on a selected candidate.
+        let admitted =
+            std::cell::RefCell::new(
+                Vec::<(PlannedRoute, PlannedRoute, CheckedGroundHorizon)>::new(),
+            );
+        let admit = |plan: &PlannedRoute| {
+            if let Some((_, _, proof)) = admitted
+                .borrow()
+                .iter()
+                .find(|(old, _, _)| old.same_admission_candidate(plan))
+            {
+                return proof.captured_assets_current() && site.current(root) && !stop();
+            }
+            let Some((prefix, proof)) = self
+                .checked_ground_horizon(plan, approach, stop, &allow_step)
+                .and_then(&from_horizon)
+            else {
+                return false;
+            };
+            admitted.borrow_mut().push((plan.clone(), prefix, proof));
+            true
+        };
+        let selected = |plan: &PlannedRoute| {
+            admitted
+                .borrow()
+                .iter()
+                .find(|(old, _, proof)| {
+                    old.same_admission_candidate(plan)
+                        && proof.captured_assets_current()
+                        && site.current(root)
+                        && !stop()
+                })
+                .map(|(_, prefix, _)| prefix.clone())
+        };
+        let (_, blocked) = self.preview_ground_bypass_candidate(&raw, approach, false, stop);
+        if let Some(blocked) = blocked {
+            // Keep the exact static-blocker prerequisite.
+            let result = self
+                .plan_local_bypass_admitted(&blocked, stop, &allow_step, |_| true, admit)
+                .ok()
+                .flatten()?;
+            return selected(&result.plan);
+        }
+        // Missing support is not a positive static collision. Only probe
+        // the existing independently checked progress-connector mechanism.
+        if direct_blocked
+            && diagnostic.step_geometry.as_ref().is_some_and(|e| {
+                e["assessment"] == "blocked"
+                    && e["static_clearance"] == "unknown"
+                    && e["static_blocker"].is_null()
+            })
+        {
+            let plan = self.plan_progress_connector_with_history(
+                approach,
+                stop,
+                &allow_step,
+                admit,
+                &reverses,
+            )?;
+            return selected(&plan);
+        }
+        None
+    }
+
     pub fn plan_entrance_hint(
         &self,
         current: WorldPosition,
@@ -634,7 +1264,7 @@ impl MovementController {
         {
             return Err(NavigationError::RetryExhausted);
         }
-        let plan = within_route_planning_budget(cancelled, Instant::now(), |stop| {
+        let plan = within_route_planning_budget(cancelled, |stop| {
             let projected = hint
                 .sides
                 .iter()
@@ -1015,14 +1645,8 @@ mod tests {
                 }
             }
             let bypass = blocked.as_ref().map(|blocked| {
-                c.plan_local_bypass(
-                    blocked,
-                    Instant::now() + Duration::from_secs(3),
-                    &|| false,
-                    |_, _| true,
-                    |_| true,
-                )
-                .map(|plan| plan.is_some())
+                c.plan_local_bypass(blocked, &|| false, |_, _| true, |_| true)
+                    .map(|plan| plan.is_some())
             });
             eprintln!(
                 "{name}: fresh preview={preview:?} fresh positive horizon={} exact retained blocker={} bypass={bypass:?}",

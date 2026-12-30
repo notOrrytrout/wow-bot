@@ -49,13 +49,7 @@ fn durnan_furcutter_corner_bypass_succeeds_from_blocked_wall() {
     let (_, blocked) = nav.preview_ground_bypass_candidate(&base, req, false, &|| false);
     let blocked = blocked.expect("direct route should witness the Anvilmar wall");
     let bypass = nav
-        .plan_local_bypass(
-            &blocked,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-            &|| false,
-            |_, _| true,
-            |_| true,
-        )
+        .plan_local_bypass(&blocked, &|| false, |_, _| true, |_| true)
         .expect("bypass planning should not error")
         .expect("corner bypass should find a checked path around the wall to Durnan Furcutter");
     assert_eq!(bypass.plan.integrity_issue(), None);

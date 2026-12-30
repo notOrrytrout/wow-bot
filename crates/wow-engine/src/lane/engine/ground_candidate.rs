@@ -806,8 +806,8 @@ pub(super) fn prove_directed_obstruction_rejoin(
     openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
-    prove_directed_obstruction_rejoin_with_deadline(
-        controller, scope, source, history, risk, openings, stop, None,
+    prove_directed_obstruction_rejoin_with_body(
+        controller, scope, source, history, risk, openings, stop, false,
     )
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -848,7 +848,7 @@ fn interleave_separation_normals(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
+pub(super) fn prove_directed_obstruction_rejoin_with_body(
     controller: &wow_navigation::MovementController,
     scope: CandidateScope,
     source: ObstructionSource<'_>,
@@ -856,7 +856,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
     risk: &GroundRouteRisk,
     openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
     stop: &(dyn Fn() -> bool + Sync),
-    body_deadline: Option<std::time::Instant>,
+    allow_body: bool,
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
     let (mut old, family) = match source {
         ObstructionSource::Retained(first) => (
@@ -978,12 +978,12 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
             && key.kind == GroundKnownNegativeKind::SeparationOnly
             && evidence.is_checked()
             && !evidence.reverses_checked_strip
-            && let Some(deadline) = body_deadline
+            && allow_body
             && let Some(blocker) = candidate.supported_prefix_blocker(scope.request)
         {
             body_attempted = true;
             if let Some(mut checked) = prove_localized_body_avoidance(
-                controller, scope, &old, &candidate, blocker, history, risk, deadline, stop,
+                controller, scope, &old, &candidate, blocker, history, risk, stop,
             ) && !stop()
                 && controller.rebase_checked_ground_horizon(&mut checked, scope.request.current)
                 && controller.candidate_continuation_assets_current(
@@ -1006,7 +1006,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_deadline(
             && !normals_attempted
             && matches!(source, ObstructionSource::Retained(_))
             && key.kind == GroundKnownNegativeKind::SeparationOnly
-            && body_deadline.is_some()
+            && allow_body
             && evidence.is_checked()
             && !evidence.reverses_checked_strip
             && matches!(expected,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::SeparationOnly)
@@ -1117,17 +1117,12 @@ fn prove_localized_body_avoidance(
     blocker: &wow_navigation::SupportedPrefixBlocker,
     history: &Trail,
     risk: &GroundRouteRisk,
-    deadline: std::time::Instant,
     outer_stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<CheckedGroundHorizon> {
-    use std::{
-        collections::HashSet,
-        time::{Duration, Instant},
-    };
+    use std::collections::HashSet;
     use wow_domain::{Vec3, WorldPosition};
-    let generation_deadline = deadline.checked_sub(Duration::from_millis(350))?;
-    let stopped = || outer_stop() || Instant::now() >= deadline;
-    let generation_stopped = || stopped() || Instant::now() >= generation_deadline;
+    let stopped = outer_stop;
+    let generation_stopped = outer_stop;
     let body_observed =
         GroundCandidateObservation::from_checked(scope.request, Some(body), None, false);
     if generation_stopped() || !(1..=2).contains(&body_observed.checked_strips) {
@@ -1195,8 +1190,8 @@ fn prove_localized_body_avoidance(
     // crossings, not three near-identical continuations of one contact.
     let mut groups: Vec<([Vec3; 2], Vec<Node>)> = Vec::new();
     let mut expanded = 0usize;
-    // Same existing bounded ahead connector profile; the absolute worker
-    // deadline usually stops much earlier than this finite node limit.
+    // Same finite ahead connector profile; cancellation and the explicit
+    // 160-node bound limit proposal generation, not elapsed time.
     while !queue.is_empty() && !generation_stopped() && groups.len() < 3 && expanded < 160 {
         let crossed = queue.iter().any(|n| n.phase == Phase::Crossed);
         let score = |n: &Node| {

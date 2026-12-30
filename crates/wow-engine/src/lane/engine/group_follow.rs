@@ -9,9 +9,6 @@ use wow_policy::group::{
 use wow_state::group::GroupLifecycle;
 
 const FOLLOW_REPLAN_DISTANCE: f32 = 4.;
-const FOLLOW_MOVE_BUDGET: Duration = Duration::from_secs(15);
-const FOLLOW_REPLAN_DELAY: Duration = Duration::from_millis(500);
-const FOLLOW_FAILED_DELAY: Duration = Duration::from_secs(2);
 
 /// Bind an operation to the group and the exact selected anchor, role and
 /// control generation. Roster refreshes that do not change membership/roles
@@ -31,20 +28,6 @@ pub(super) struct GroupFollowKey {
 }
 
 impl GroupFollowKey {
-    // A fallback peer can change as visible members move. Keep the same
-    // short retry budget for the roster/owner so alternating peers cannot
-    // churn jobs before a movement operation has time to settle.
-    fn same_scope(self, other: Self) -> bool {
-        self.group == other.group
-            && self.group_generation == other.group_generation
-            && self.player == other.player
-            && self.mission == other.mission
-            && self.permission == other.permission
-            && self.ownership == other.ownership
-            && self.worker == other.worker
-            && self.epoch == other.epoch
-    }
-
     fn owns(self, engine: &LaneEngine) -> bool {
         self.mission == engine.state.mission_revision
             && self.permission == engine.state.permission_revision
@@ -60,7 +43,19 @@ impl GroupFollowKey {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GroupFollowRetry {
     key: GroupFollowKey,
-    until: Instant,
+    anchor: Option<WorldPosition>,
+    player: Option<WorldPosition>,
+}
+impl GroupFollowRetry {
+    fn unchanged(self, plan: GroupFollowPlan, from: WorldPosition) -> bool {
+        self.key == plan.key
+            && self
+                .anchor
+                .is_some_and(|p| p.map == plan.position.map && p.point == plan.position.point)
+            && self
+                .player
+                .is_some_and(|p| p.map == from.map && p.point == from.point)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,12 +189,13 @@ impl LaneEngine {
             self.waiting("group follow is within role spacing".into());
             return true;
         }
-        let now = Instant::now();
         if self
             .group_follow_retry
-            .is_some_and(|retry| retry.key.same_scope(plan.key) && now < retry.until)
+            .is_some_and(|retry| retry.unchanged(plan, from))
         {
-            self.waiting("group follow is waiting before replanning".into());
+            self.waiting(
+                "group follow deferred until the failed anchor or player position changes".into(),
+            );
             return true;
         }
         self.group_follow_retry = None;
@@ -221,9 +217,6 @@ impl LaneEngine {
             work,
             MovementPurpose::GroupFollow(plan.key),
         );
-        if let Some(movement) = self.pending_movement.as_mut() {
-            movement.retry.operation_budget = FOLLOW_MOVE_BUDGET;
-        }
         true
     }
 
@@ -254,7 +247,6 @@ impl LaneEngine {
             Ok(plan)
                 if plan.key == key
                     && plan.position.map == active.destination.map
-                    && active.retry.started_at.elapsed() < FOLLOW_MOVE_BUDGET
                     && plan.position.point.distance(active.destination.point)
                         < FOLLOW_REPLAN_DISTANCE =>
             {
@@ -285,10 +277,8 @@ impl LaneEngine {
             controller.clear_route();
         }
         self.clear_quest_search_focus(movement.work.id);
-        self.group_follow_retry = Some(GroupFollowRetry {
-            key,
-            until: Instant::now() + FOLLOW_REPLAN_DELAY,
-        });
+        // A changed anchor or scope is itself new eligibility evidence.
+        self.group_follow_retry = None;
         if owned
             && (movement.awaiting_progress
                 || movement.lifecycle.dispatched.is_some()
@@ -303,7 +293,14 @@ impl LaneEngine {
     pub(super) fn record_failed_group_follow(&mut self, key: GroupFollowKey) {
         self.group_follow_retry = Some(GroupFollowRetry {
             key,
-            until: Instant::now() + FOLLOW_FAILED_DELAY,
+            anchor: self
+                .state
+                .authoritative
+                .entities
+                .0
+                .get(&key.member)
+                .and_then(|e| e.position),
+            player: self.state.authoritative.position.player,
         });
     }
 }
@@ -402,7 +399,6 @@ mod tests {
         assert_eq!(key.role, GroupRole::Melee);
         assert_eq!(pending.destination, pos(30.));
         assert_eq!(pending.acceptable_range, 5.);
-        assert_eq!(pending.retry.operation_budget, FOLLOW_MOVE_BUDGET);
         assert!(pending.resume.is_none() && pending.resume_pending.is_none());
         assert!(
             proxy.try_recv().is_err(),
@@ -466,7 +462,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moved_anchor_retires_old_route_and_replans_only_after_backoff() {
+    async fn moved_anchor_retires_old_route_and_replans_immediately() {
         let (mut engine, mut proxy) = fixture();
         start(&mut engine).await;
         let old = engine.pending_movement.as_ref().unwrap().runtime.id;
@@ -490,12 +486,43 @@ mod tests {
         assert!(proxy.try_recv().is_err());
         let snapshot = Snapshot::from_state(&engine.state.authoritative);
         assert!(engine.tick_group_follow(&snapshot, Some(PLAYER)).await);
-        assert!(engine.pending_movement.is_none(), "bounded replan delay");
-        engine.group_follow_retry.as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
-        start(&mut engine).await;
+        assert!(
+            engine.pending_movement.is_some(),
+            "changed anchor reopens planning immediately"
+        );
         let next = engine.pending_movement.as_ref().unwrap();
         assert_ne!(next.runtime.id, old);
         assert_eq!(next.destination, pos(35.));
+    }
+
+    #[tokio::test]
+    async fn failed_follow_defers_unchanged_anchor_and_reopens_on_observed_movement() {
+        let (mut engine, mut proxy) = fixture();
+        start(&mut engine).await;
+        let movement = engine.pending_movement.take().unwrap();
+        let MovementPurpose::GroupFollow(key) = movement.purpose else {
+            panic!("group follow expected")
+        };
+        engine.record_failed_group_follow(key);
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_group_follow(&snapshot, Some(PLAYER)).await);
+        assert!(engine.pending_movement.is_none());
+        assert!(proxy.try_recv().is_err());
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&ANCHOR)
+            .unwrap()
+            .position = Some(pos(35.));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(engine.tick_group_follow(&snapshot, Some(PLAYER)).await);
+        assert_eq!(
+            engine.pending_movement.as_ref().unwrap().destination,
+            pos(35.)
+        );
+        assert!(proxy.try_recv().is_err());
     }
 
     #[tokio::test]

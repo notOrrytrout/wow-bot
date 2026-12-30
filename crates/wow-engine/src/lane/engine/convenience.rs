@@ -3,18 +3,71 @@
 use super::*;
 use wow_policy::travel;
 
-const MEMORY_AGE: Duration = Duration::from_secs(30 * 60);
 const MAILBOX_RADIUS: f32 = 250.0;
-const RETRY: Duration = Duration::from_secs(5 * 60);
-const HEARTH_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq)]
+struct BindAttempt {
+    player: u64,
+    innkeeper: EntityId,
+    previous_home: WorldPosition,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HearthAttempt {
+    player: u64,
+    home: WorldPosition,
+    item: EntityId,
+    cooldown: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MailboxAttempt {
+    player: u64,
+    destination: WorldPosition,
+    mailbox_generation: u64,
+    new_mail: bool,
+    free_slots: Option<u16>,
+}
 
 #[derive(Default)]
 pub(super) struct ConvenienceState {
     pub(super) remembered_mailboxes: BTreeMap<u32, (WorldPosition, Instant)>,
-    mailbox_retry_after: Option<Instant>,
-    bind_retry_after: Option<Instant>,
-    hearth_retry_after: Option<Instant>,
-    hearth_pending: Option<(WorldPosition, Instant)>,
+    mailbox_attempt: Option<MailboxAttempt>,
+    bind_attempt: Option<BindAttempt>,
+    bind_pending: Option<(ActionId, BindAttempt)>,
+    hearth_attempt: Option<HearthAttempt>,
+    hearth_pending: Option<(ActionId, HearthAttempt)>,
+}
+
+impl ConvenienceState {
+    pub(super) fn observe(&mut self, observation: &ProtocolObservation) {
+        match observation {
+            ProtocolObservation::HomebindObserved { .. } => self.bind_pending = None,
+            ProtocolObservation::CastFailed { spell, .. }
+                if *spell == travel::HEARTHSTONE_SPELL =>
+            {
+                self.hearth_pending = None;
+            }
+            ProtocolObservation::WorldChanged { .. }
+            | ProtocolObservation::EnteredWorld { .. }
+            | ProtocolObservation::LeftWorld => {
+                // Explicit world/session retirement is not a successful arrival.
+                self.hearth_pending = None;
+                self.bind_pending = None;
+            }
+            ProtocolObservation::NewMailObserved => self.mailbox_attempt = None,
+            _ => {}
+        }
+    }
+
+    pub(super) fn transport_rejected(&mut self, action: ActionId) {
+        if self.hearth_pending.is_some_and(|(id, _)| id == action) {
+            self.hearth_pending = None;
+        }
+        if self.bind_pending.is_some_and(|(id, _)| id == action) {
+            self.bind_pending = None;
+        }
+    }
 }
 
 impl LaneEngine {
@@ -54,23 +107,33 @@ impl LaneEngine {
     pub(super) async fn tick_inn_bind(
         &mut self,
         snapshot: &Snapshot,
-        now: Instant,
+        _now: Instant,
     ) -> Option<bool> {
         if !self.runtime_tuning.maintenance.auto_bind_inn_enabled
             || !self.optional_service_safe(snapshot)
-            || self
-                .convenience
-                .bind_retry_after
-                .is_some_and(|deadline| deadline > now)
+            || self.convenience.bind_pending.is_some()
         {
             return None;
         }
         let innkeeper = travel::nearby_bind_inn(snapshot, Millis::wall_clock_now().0)?;
-        self.convenience.bind_retry_after = Some(now + Duration::from_secs(10 * 60));
-        Some(
-            self.propose_command(GameplayCommand::BindInn { innkeeper }, false)
-                .await,
-        )
+        let attempt = BindAttempt {
+            player: snapshot.state.session.character_guid?,
+            innkeeper,
+            previous_home: snapshot.state.session.homebind?,
+        };
+        if self.convenience.bind_attempt == Some(attempt) {
+            return None;
+        }
+        let action = ActionId(self.next_action);
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let running = self
+            .propose_command(GameplayCommand::BindInn { innkeeper }, false)
+            .await;
+        self.convenience.bind_attempt = Some(attempt);
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.convenience.bind_pending = Some((action, attempt));
+        }
+        (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running)
     }
 
     fn mail_needs_attention(snapshot: &Snapshot) -> bool {
@@ -100,60 +163,60 @@ impl LaneEngine {
             })
     }
 
-    /// A normal Hearthstone cast is allowed to settle; survival owns the lane
-    /// before this check, and no unconfirmed cast can stall indefinitely.
-    pub(super) fn waiting_for_hearth(&mut self, snapshot: &Snapshot, now: Instant) -> bool {
-        let Some((home, deadline)) = self.convenience.hearth_pending else {
-            return false;
-        };
-        if now >= deadline
-            || !self.runtime_tuning.maintenance.auto_hearthstone_enabled
-            || !self
-                .state
-                .mission
-                .permissions
-                .contains(PermissionSet::MAINTENANCE | PermissionSet::MOVE)
-            || !snapshot.state.session.in_world
-            || snapshot.state.session.homebind != Some(home)
-            || snapshot.state.control.mover.is_some()
-            || snapshot.state.transport.attached == Some(true)
-            || snapshot
-                .state
-                .position
-                .player
-                .is_some_and(|p| p.map == home.map && p.point.distance(home.point) <= 15.0)
-            || wow_policy::combat::engagement::survival_attacker(snapshot).is_some()
+    /// Reconcile observed arrival without keeping scheduler ownership. A
+    /// pending Hearthstone cannot be used again until actual result evidence.
+    pub(super) fn waiting_for_hearth(&mut self, snapshot: &Snapshot, _now: Instant) -> bool {
+        if let Some((_, pending)) = self.convenience.hearth_pending
+            && snapshot.state.session.character_guid == Some(pending.player)
+            && snapshot.state.position.provenance.is_server()
+            && snapshot.state.position.player.is_some_and(|p| {
+                p.map == pending.home.map && p.point.distance(pending.home.point) <= 15.0
+            })
         {
             self.convenience.hearth_pending = None;
-            return false;
         }
-        true
+        false // Semantic work defers immediately; physical receipt is retained.
     }
 
     pub(super) async fn try_service_hearth(
         &mut self,
         snapshot: &Snapshot,
         destination: WorldPosition,
-        now: Instant,
+        _now: Instant,
     ) -> Option<bool> {
         if !self.runtime_tuning.maintenance.auto_hearthstone_enabled
             || !self.optional_service_safe(snapshot)
-            || self
-                .convenience
-                .hearth_retry_after
-                .is_some_and(|deadline| deadline > now)
+            || self.convenience.hearth_pending.is_some()
         {
             return None;
         }
         let command =
             travel::hearthstone_for_service(snapshot, destination, Millis::wall_clock_now().0)?;
-        let home = snapshot.state.session.homebind?;
-        let running = self.propose_command(command, false).await;
-        self.convenience.hearth_retry_after = Some(now + Duration::from_secs(30 * 60));
-        if self.last_dispatch == DispatchOutcome::Sent {
-            self.convenience.hearth_pending = Some((home, now + HEARTH_WAIT));
+        let GameplayCommand::UseItemInstance { item_guid, .. } = &command else {
+            return None;
+        };
+        let attempt = HearthAttempt {
+            player: snapshot.state.session.character_guid?,
+            home: snapshot.state.session.homebind?,
+            item: *item_guid,
+            cooldown: snapshot
+                .state
+                .capabilities
+                .spell_cooldowns
+                .get(&travel::HEARTHSTONE_SPELL)
+                .copied(),
+        };
+        if self.convenience.hearth_attempt == Some(attempt) {
+            return None;
         }
-        Some(running)
+        let action = ActionId(self.next_action);
+        self.last_dispatch = DispatchOutcome::Rejected;
+        let running = self.propose_command(command, false).await;
+        self.convenience.hearth_attempt = Some(attempt);
+        if self.last_dispatch == DispatchOutcome::Sent {
+            self.convenience.hearth_pending = Some((action, attempt));
+        }
+        (!running || self.last_dispatch == DispatchOutcome::Sent).then_some(running)
     }
 
     pub(super) async fn tick_mailbox_travel(
@@ -161,20 +224,13 @@ impl LaneEngine {
         snapshot: &Snapshot,
         now: Instant,
     ) -> Option<bool> {
-        if !self.mailbox_travel_allowed(snapshot)
-            || snapshot.state.position.moving
-            || self
-                .convenience
-                .mailbox_retry_after
-                .is_some_and(|deadline| deadline > now)
-        {
+        if !self.mailbox_travel_allowed(snapshot) || snapshot.state.position.moving {
             return None;
         }
         let destination = travel::remembered_service_destination(
             snapshot,
             &self.convenience.remembered_mailboxes,
             now,
-            MEMORY_AGE,
             f32::MAX,
         )?;
         if let Some(running) = self.try_service_hearth(snapshot, destination, now).await {
@@ -185,7 +241,21 @@ impl LaneEngine {
         if !(5.0..=MAILBOX_RADIUS).contains(&distance) {
             return None;
         }
-        self.convenience.mailbox_retry_after = Some(now + RETRY);
+        let attempt = MailboxAttempt {
+            player: snapshot.state.session.character_guid?,
+            destination,
+            mailbox_generation: snapshot.state.inventory.mailbox.generation,
+            new_mail: snapshot.state.session.new_mail,
+            free_slots: snapshot
+                .state
+                .inventory
+                .free_slots_authoritative
+                .then_some(snapshot.state.inventory.free_slots),
+        };
+        if self.convenience.mailbox_attempt == Some(attempt) {
+            return None;
+        }
+        self.convenience.mailbox_attempt = Some(attempt);
         let original_work = self.current_work.clone();
         let work = self.set_work(QuestWorkKey::TravelToObjective {
             quest: 0,

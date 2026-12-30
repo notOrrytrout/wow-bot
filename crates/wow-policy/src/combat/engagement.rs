@@ -58,8 +58,7 @@ pub fn pve_offensive_target_disqualified(
 }
 
 /// Authoritative GUIDs whose attackers are part of the bot's active encounter.
-/// PvP players are intentionally excluded from automatic self-defense here;
-/// player-vs-player policy is a separate subsystem.
+/// Pressure recognition is separate from authorization to attack a player.
 pub fn protected_guids(snapshot: &Snapshot) -> BTreeSet<EntityId> {
     let mut protected = BTreeSet::new();
     if let Some(player) = snapshot.state.session.character_guid.map(EntityId) {
@@ -132,7 +131,97 @@ fn is_attacking_protected_guid(
 }
 
 pub fn survival_attacker(snapshot: &Snapshot) -> Option<EntityId> {
-    attackers(snapshot).into_iter().next()
+    pressure_attackers(snapshot).into_iter().next()
+}
+
+/// Same local world and confirmed hostile PvP combat are sufficient for
+/// defensive pressure, but do not authorize a player attack.
+pub fn pvp_pressure_victim(snapshot: &Snapshot, enemy: EntityId) -> Option<EntityId> {
+    let state = &snapshot.state;
+    let player = state.session.character_guid.map(EntityId)?;
+    let attacker = state.entities.0.get(&enemy)?;
+    let (from, to) = state
+        .control
+        .active_position(state.position.player)
+        .zip(attacker.position)?;
+    if attacker.kind != EntityKind::Player
+        || !attacker.hostile
+        || attacker.is_dead()
+        || attacker.in_combat() != Some(true)
+        || attacker.faction_reaction == FactionReaction::Friendly
+        || from.map != to.map
+        || !from.point.is_finite()
+        || !to.point.is_finite()
+        || from.point.distance(to.point) > 40.
+    {
+        return None;
+    }
+    let protected = protected_guids(snapshot);
+    let target = attacker.target.filter(|victim| protected.contains(victim));
+    if target == Some(player) || target == state.control.mover && target.is_some() {
+        return target;
+    }
+    // A previously observed directly targeting combatant contributes local
+    // pressure while both remain in combat; this is not a damage receipt.
+    if state.observed_pvp_pressure.contains(&enemy)
+        && state.entities.0.get(&player).and_then(|e| e.in_combat()) == Some(true)
+        && from.point.distance(to.point) <= 40.
+    {
+        return Some(player);
+    }
+    target.filter(|_| from.point.distance(to.point) <= 40.)
+}
+
+pub fn pressure_attackers(snapshot: &Snapshot) -> Vec<EntityId> {
+    let state = &snapshot.state;
+    let from = state.control.active_position(state.position.player);
+    let player = state.session.character_guid.map(EntityId);
+    let mut result = attackers(snapshot);
+    result.retain(|id| {
+        let Some(enemy) = state.entities.0.get(id) else {
+            return false;
+        };
+        let direct = enemy.target == player
+            || enemy.target == state.control.mover && state.control.mover.is_some();
+        let group_only = enemy.target.is_some_and(|victim| {
+            Some(victim) != state.pet.guid
+                && state
+                    .entities
+                    .0
+                    .get(&victim)
+                    .is_none_or(|e| e.summoned_by != player)
+        });
+        direct
+            || !group_only
+            || from
+                .zip(enemy.position)
+                .is_none_or(|(a, b)| a.map == b.map && a.point.distance(b.point) <= 40.)
+    });
+    result.extend(
+        state
+            .entities
+            .0
+            .keys()
+            .copied()
+            .filter(|&id| pvp_pressure_victim(snapshot, id).is_some()),
+    );
+    result.sort_by(|a, b| {
+        let key = |id: EntityId| {
+            let entity = &state.entities.0[&id];
+            let target = pvp_pressure_victim(snapshot, id).or(entity.target);
+            (
+                target != player,
+                from.zip(entity.position)
+                    .map_or(f32::INFINITY, |(p, q)| p.point.distance(q.point)),
+            )
+        };
+        let (ad, ar) = key(*a);
+        let (bd, br) = key(*b);
+        ad.cmp(&bd)
+            .then_with(|| ar.total_cmp(&br))
+            .then_with(|| a.cmp(b))
+    });
+    result
 }
 
 pub fn attackers(snapshot: &Snapshot) -> Vec<EntityId> {
@@ -296,6 +385,146 @@ mod tests {
         let snapshot = Snapshot::from_state(&state);
         assert!(!is_attacking_player_or_group(&snapshot, EntityId(8)));
         assert_eq!(survival_attacker(&snapshot), Some(EntityId(9)));
+    }
+
+    #[test]
+    fn distant_group_pressure_does_not_count_as_local_direct_threat() {
+        use wow_domain::{Vec3, WorldPosition};
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.position.player = Some(WorldPosition::default());
+        state.group.members.push(GroupMember {
+            entity: EntityId(2),
+            online: true,
+            ..Default::default()
+        });
+        state.entities.0.insert(
+            EntityId(9),
+            EntityState {
+                id: EntityId(9),
+                kind: EntityKind::Unit,
+                hostile: true,
+                unit_flags: Some(0x0008_0000),
+                target: Some(EntityId(2)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(100., 0., 0.),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let snapshot = Snapshot::from_state(&state);
+        assert!(pressure_attackers(&snapshot).is_empty());
+        assert!(is_attacking_player_or_group(&snapshot, EntityId(9)));
+        state
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 15.;
+        assert_eq!(
+            pressure_attackers(&Snapshot::from_state(&state)),
+            vec![EntityId(9)]
+        );
+        state.entities.0.get_mut(&EntityId(9)).unwrap().target = Some(EntityId(1));
+        state
+            .entities
+            .0
+            .get_mut(&EntityId(9))
+            .unwrap()
+            .position
+            .as_mut()
+            .unwrap()
+            .point
+            .x = 100.;
+        assert_eq!(
+            pressure_attackers(&Snapshot::from_state(&state)),
+            vec![EntityId(9)]
+        );
+    }
+
+    #[test]
+    fn hostile_combat_player_is_pressure_not_offense_authority_and_retarget_keeps_local_evidence() {
+        use wow_domain::{Vec3, WorldPosition};
+        let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(1);
+        state.session.in_world = true;
+        state.position.player = Some(WorldPosition {
+            map: 489,
+            ..Default::default()
+        });
+        let owner = EntityState {
+            id: EntityId(1),
+            kind: EntityKind::Player,
+            unit_flags: Some(0x0008_0000),
+            health: Some((100, 100)),
+            ..Default::default()
+        };
+        state.entities.0.insert(owner.id, owner);
+        let mut enemy = EntityState {
+            id: EntityId(9),
+            kind: EntityKind::Player,
+            hostile: true,
+            health: Some((100, 100)),
+            target: Some(EntityId(1)),
+            unit_flags: Some(0x0008_0000),
+            position: Some(WorldPosition {
+                map: 489,
+                point: Vec3::new(4., 0., 0.),
+                orientation: 0.,
+            }),
+            ..Default::default()
+        };
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::EntityUpsert {
+                entity: enemy.clone(),
+            },
+        );
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(survival_attacker(&snap), Some(enemy.id));
+        assert!(!is_attacking_player_or_group(&snap, enemy.id));
+        assert!(attackers(&snap).is_empty());
+        enemy.target = Some(EntityId(88));
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::EntityUpsert {
+                entity: enemy.clone(),
+            },
+        );
+        let snap = Snapshot::from_state(&state);
+        assert_eq!(pvp_pressure_victim(&snap, enemy.id), Some(EntityId(1)));
+        enemy.target = None;
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::EntityUpsert {
+                entity: enemy.clone(),
+            },
+        );
+        assert_eq!(
+            survival_attacker(&Snapshot::from_state(&state)),
+            Some(enemy.id)
+        );
+        enemy.unit_flags = Some(0);
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::EntityUpsert {
+                entity: enemy.clone(),
+            },
+        );
+        assert_eq!(survival_attacker(&Snapshot::from_state(&state)), None);
+        enemy.unit_flags = Some(0x0008_0000);
+        enemy.target = Some(EntityId(1));
+        enemy.hostile = false;
+        wow_state::reduce(
+            &mut state,
+            wow_state::ProtocolObservation::EntityUpsert { entity: enemy },
+        );
+        assert_eq!(survival_attacker(&Snapshot::from_state(&state)), None);
     }
 
     #[test]

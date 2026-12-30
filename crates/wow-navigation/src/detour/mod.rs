@@ -82,14 +82,13 @@ pub use surface::{
 pub use vision::{
     LocalGeometrySample, LocalRouteAssessment, LocalVisionFrame, MAX_VALIDATED_GROUND_STEP_YARDS,
     RouteVisionEvidence, VISION_COLUMNS, VISION_FAR_COLUMNS, VISION_FAR_RADII, VISION_FOV_DEGREES,
-    VISION_MAX_AGE, VISION_MAX_FACING_DELTA, VISION_MAX_ORIGIN_DELTA, VISION_NEAR_RADII,
-    VISION_NEAR_RANGE_YARDS, VISION_NEAR_ROWS, VISION_RANGE_YARDS, VISION_ROWS,
-    VISION_UPDATE_INTERVAL, VisionCell, VisionCorridorHint, VisionDirectionalEvidence,
-    VisionDirectionalReason, VisionOriginSupport,
+    VISION_MAX_FACING_DELTA, VISION_NEAR_RADII, VISION_NEAR_RANGE_YARDS, VISION_NEAR_ROWS,
+    VISION_RANGE_YARDS, VISION_ROWS, VISION_UPDATE_INTERVAL, VisionCell, VisionCorridorHint,
+    VisionDirectionalEvidence, VisionDirectionalReason, VisionOriginSupport,
 };
 pub(crate) use vision::{
     VISION_COLLISION_PROBE_LIMIT, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
-    local_vision_points, observed_ground_height, vision_probe_index,
+    local_vision_points, observed_ground_height, supplemental_vision_mask, vision_probe_index,
 };
 
 /// Semantic endpoint involved in a navigation projection failure.
@@ -108,10 +107,6 @@ pub enum NavigationEndpoint {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavigationError {
     Cancelled,
-    DeadlineExceeded {
-        operation: &'static str,
-        budget_ms: u64,
-    },
     Disconnected {
         explored: Option<usize>,
     },
@@ -142,13 +137,6 @@ impl std::fmt::Display for NavigationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("navigation route calculation was cancelled"),
-            Self::DeadlineExceeded {
-                operation,
-                budget_ms,
-            } => write!(
-                f,
-                "{operation} exceeded the {budget_ms} ms navigation time budget"
-            ),
             Self::Disconnected { explored: Some(explored) } => write!(
                 f,
                 "navigation polygons are disconnected after exploring {explored} reachable polygons"

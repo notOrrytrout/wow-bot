@@ -37,7 +37,23 @@ pub struct Threat {
 /// Test an already planned route against the same nearby hostile observations
 /// used to select escape destinations.
 pub fn escape_route_is_safe(start: Vec3, points: &[Vec3], danger: &[Vec3]) -> bool {
-    crate::risk::routing::route_avoids_threats(start, points, danger, 22., 3.)
+    const CLEARANCE: f32 = 22.;
+    const APPROACH_ALLOWANCE: f32 = 3.;
+    if danger.is_empty() {
+        return crate::risk::routing::route_avoids_threats(start, points, danger, CLEARANCE, 0.);
+    }
+    danger.iter().all(|threat| {
+        // Leaving an already close hostile may need a small approach, but
+        // the allowance must not turn its observed position into a safe crossing.
+        let allowance = APPROACH_ALLOWANCE.min(start.distance(*threat) * 0.5);
+        crate::risk::routing::route_avoids_threats(
+            start,
+            points,
+            std::slice::from_ref(threat),
+            CLEARANCE,
+            allowance,
+        )
+    })
 }
 
 const CASTER_REPOSITION_DISTANCE: f32 = 6.;
@@ -196,6 +212,31 @@ impl Encounter {
             })
     }
 
+    /// Local bystanders use the proximity field. For an observed current
+    /// attacker, retain a separation gradient over the entire candidate fan
+    /// even if its starting position is outside that field. This measures
+    /// distance from an observed attacker, not an inferred spell range.
+    fn escape_pressure(&self, origin: Vec3, point: Vec3) -> f32 {
+        const LOCAL_RADIUS: f32 = 40.;
+        let local = self
+            .escape_danger
+            .iter()
+            .map(|&p| (LOCAL_RADIUS - p.distance(point)).max(0.))
+            .sum::<f32>();
+        let extra = self
+            .attackers
+            .iter()
+            .filter_map(|a| a.position)
+            .map(|p| {
+                let distance = p.distance(point);
+                let reach = (origin.distance(p) + ESCAPE_RADII[0]).max(LOCAL_RADIUS);
+                // The local part for the same attacker was already counted above.
+                (reach - distance).max(0.) - (LOCAL_RADIUS - distance).max(0.)
+            })
+            .sum::<f32>();
+        local + extra
+    }
+
     /// Compare equal travel distances so a nearly finished escape does not
     /// continually restart just because the next endpoint is farther away.
     pub fn redirect(&self, from: Vec3, destination: Vec3) -> bool {
@@ -206,14 +247,7 @@ impl Encounter {
         if horizon < 4. {
             return false;
         }
-        let risk = |end| {
-            let next = from.step_towards(end, horizon);
-            self.attackers
-                .iter()
-                .filter_map(|a| a.position)
-                .map(|p| (40. - p.distance(next)).max(0.))
-                .sum::<f32>()
-        };
+        let risk = |end| self.escape_pressure(from, from.step_towards(end, horizon));
         crate::risk::routing::should_replace(risk(destination), risk(best), 8., false)
     }
 }
@@ -222,6 +256,8 @@ fn fraction(pair: Option<(u32, u32)>) -> Option<f32> {
     pair.filter(|(_, max)| *max > 0)
         .map(|(n, max)| n.min(max) as f32 / max as f32)
 }
+const ESCAPE_RADII: [f32; 3] = [32., 16., 8.];
+
 pub fn ring(center: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
     (0..16).map(move |i| {
         let (s, c) = (i as f32 * std::f32::consts::TAU / 16.).sin_cos();
@@ -234,6 +270,56 @@ pub const WARRIOR_LONE_ENEMY_FLEE_LEVEL_GAP: u32 = STANDARD_ENEMY_LEVEL_ADVANTAG
 
 /// Critical-health retreat threshold for a solo warrior facing one attacker.
 const WARRIOR_LONE_ENEMY_CRITICAL_HEALTH: f32 = 0.10;
+
+/// Evaluate voluntary PvP admission without claiming the candidate has
+/// initiated combat. Existing observed encounter pressure is counted once.
+pub fn battleground_target_survivable(snapshot: &Snapshot, target: EntityId) -> bool {
+    let encounter = assess(snapshot, |_, _| false, false);
+    if encounter.decision == "flee" || encounter.health.is_none_or(|hp| hp < 0.25) {
+        return false;
+    }
+    if encounter.attackers.iter().any(|enemy| enemy.id == target) {
+        return true;
+    }
+    let state = &snapshot.state;
+    let Some(player) = state
+        .session
+        .character_guid
+        .map(EntityId)
+        .and_then(|id| state.entities.0.get(&id))
+    else {
+        return false;
+    };
+    let Some(enemy) = state.entities.0.get(&target) else {
+        return false;
+    };
+    // Use only observed levels to decide a prospective mismatch. Missing
+    // levels are not a reason to claim a healthy or weak enemy.
+    let Some((level, enemy_level)) = player
+        .level
+        .zip(enemy.level)
+        .filter(|(a, b)| *a > 0 && *b > 0)
+    else {
+        return encounter.attackers.is_empty() && encounter.health.is_some_and(|hp| hp >= 0.75);
+    };
+    let level = level as f32;
+    let enemy_level = enemy_level as f32;
+    let solo = crate::group::state::online_members_except(snapshot, Some(player.id))
+        .next()
+        .is_none();
+    let power = enemy_level
+        * (1. + (enemy_level - level) * 0.12).clamp(0.25, 3.)
+        * (0.6 + 0.4 * fraction(enemy.health).unwrap_or(1.).max(0.1));
+    let ratio = encounter.ratio
+        + power
+            * observed_class_pressure_multiplier(&state.capabilities, solo)
+            * equipment_pressure_multiplier(state.inventory.equipment_condition)
+            / (level
+                * (0.6 + 0.4 * encounter.health.unwrap_or(0.5))
+                * (0.75 + 0.25 * encounter.mana.unwrap_or(1.)))
+            .max(1.);
+    ratio < 1.7 && !(ratio >= 1.1 && encounter.health.is_some_and(|hp| hp < 0.45))
+}
 
 pub fn assess(
     s: &Snapshot,
@@ -277,9 +363,11 @@ pub fn assess_toward(
     let mut recent_death_risk = false;
     let mut ranked_threat = false;
     let mut danger = Vec::new();
-    for id in super::engagement::attackers(s) {
+    for id in super::engagement::pressure_attackers(s) {
         let e = &state.entities.0[&id];
-        let Some(target) = e.target else { continue };
+        let Some(target) = super::engagement::pvp_pressure_victim(s, id).or(e.target) else {
+            continue;
+        };
         let victim = if Some(target) == player || Some(target) == state.control.mover {
             out.player += 1;
             "player"
@@ -333,7 +421,10 @@ pub fn assess_toward(
         .0
         .values()
         .filter(|e| {
-            e.kind == EntityKind::Unit
+            (e.kind == EntityKind::Unit
+                || e.kind == EntityKind::Player
+                    && e.hostile
+                    && e.faction_reaction != wow_state::entities::FactionReaction::Friendly)
                 && !e.is_dead()
                 && (e.hostile
                     || is_recent_enemy(e.entry, e.position)
@@ -387,12 +478,17 @@ pub fn assess_toward(
         && !recent_death_risk
         && !ranked_threat
     {
-        state.entities.0.get(&enemy.id).and_then(|unit| {
-            me.and_then(|player| player.level)
-                .zip(unit.level)
-                .filter(|(player, enemy)| *player > 0 && *enemy > 0)
-                .map(|(player, enemy)| (unit, player, enemy))
-        })
+        state
+            .entities
+            .0
+            .get(&enemy.id)
+            .filter(|unit| unit.kind == EntityKind::Unit)
+            .and_then(|unit| {
+                me.and_then(|player| player.level)
+                    .zip(unit.level)
+                    .filter(|(player, enemy)| *player > 0 && *enemy > 0)
+                    .map(|(player, enemy)| (unit, player, enemy))
+            })
     } else {
         None
     };
@@ -454,32 +550,26 @@ pub fn assess_toward(
     };
     out.decision = "flee";
     out.reason = reason;
-    let score = |p: Vec3| {
-        danger
-            .iter()
-            .chain(&bystanders)
-            .map(|q| (40. - q.distance(p)).max(0.))
-            .sum::<f32>()
-    };
+    let score = |p| out.escape_pressure(start, p);
     let mut routes = Vec::new();
     let initial = score(start);
-    for radius in [32., 16., 8.] {
+    for radius in ESCAPE_RADII {
+        // Keep the historical 15-yard improvement for the full 32-yard
+        // search; require the same improvement per proposed yard for shorter exits.
+        let required = 15. * (radius / ESCAPE_RADII[0]);
         for end in ring(start, radius) {
-            if !crate::risk::routing::should_replace(initial, score(end), 15., false) {
+            let pressure = score(end);
+            if !crate::risk::routing::should_replace(initial, pressure, required, false) {
                 continue;
             }
-            let exposed = bystanders
+            let exposed = out
+                .escape_danger
                 .iter()
-                .copied()
-                .filter(|q| {
-                    q.distance(start) > 18.
-                        && crate::risk::routing::segment_distance(*q, start, end)
-                            .is_some_and(|d| d < 18.)
-                })
+                .filter(|&&q| !escape_route_is_safe(start, &[end], std::slice::from_ref(&q)))
                 .count();
             // Direct exposure only ranks endpoints; an actual path can go
             // around the threat. Validate the planned segments before use.
-            routes.push((exposed, score(end), end));
+            routes.push((exposed, pressure, end));
         }
     }
     routes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
@@ -521,6 +611,67 @@ pub fn assess_toward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voluntary_battleground_target_checks_existing_encounter_power_before_approach() {
+        let mut snapshot = pack(0, 10);
+        let pos = snapshot.state.position.player.unwrap();
+        snapshot.state.entities.0.insert(
+            EntityId(99),
+            EntityState {
+                id: EntityId(99),
+                kind: EntityKind::Player,
+                hostile: true,
+                level: Some(20),
+                health: Some((100, 100)),
+                position: Some(WorldPosition {
+                    point: Vec3::new(4., 0., 0.),
+                    ..pos
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(!battleground_target_survivable(&snapshot, EntityId(99)));
+        let enemy = snapshot.state.entities.0.get_mut(&EntityId(99)).unwrap();
+        enemy.level = Some(5);
+        assert!(battleground_target_survivable(&snapshot, EntityId(99)));
+        snapshot
+            .state
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .health = Some((12, 100));
+        assert!(!battleground_target_survivable(&snapshot, EntityId(99)));
+    }
+
+    #[test]
+    fn hostile_player_is_escape_danger_even_without_direct_engagement() {
+        let mut snapshot = pack(0, 10);
+        let position = WorldPosition {
+            point: Vec3::new(8., 0., 0.),
+            ..snapshot.state.position.player.unwrap()
+        };
+        snapshot.state.entities.0.insert(
+            EntityId(99),
+            EntityState {
+                id: EntityId(99),
+                kind: EntityKind::Player,
+                hostile: true,
+                position: Some(position),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        let out = assess(&snapshot, |_, _| false, false);
+        assert!(out.attackers.is_empty());
+        assert!(out.escape_danger.contains(&position.point));
+        assert!(!escape_route_is_safe(
+            Vec3::new(0., 0., 0.),
+            &[Vec3::new(20., 0., 0.)],
+            &out.escape_danger
+        ));
+    }
 
     #[test]
     fn escape_routes_to_the_same_endpoint_can_have_different_exposure() {
@@ -580,6 +731,82 @@ mod tests {
             );
         }
         Snapshot::from_state(&s)
+    }
+    #[test]
+    fn bounded_escape_candidates_improve_separation_at_all_three_distances() {
+        let start = Vec3::default();
+        for range in [3., 30., 40., 48.] {
+            let mut s = pack(1, 7);
+            s.state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((5, 100));
+            let enemy = s.state.entities.0.get_mut(&EntityId(2)).unwrap();
+            let hostile = Vec3::new(range, 0., 0.);
+            enemy.position.as_mut().unwrap().point = hostile;
+            let encounter = assess(&s, |_, _| false, false);
+            assert_eq!(encounter.decision, "flee");
+            for radius in ESCAPE_RADII {
+                assert!(
+                    encounter.escape_routes.iter().any(|&end| {
+                        (start.distance(end) - radius).abs() < 0.01
+                            && end.distance(hostile) > start.distance(hostile)
+                            && escape_route_is_safe(start, &[end], &encounter.escape_danger)
+                    }),
+                    "no clear separating {radius}-yard exit at {range}-yard threat"
+                );
+            }
+            let best = encounter.escape_routes[0];
+            assert!(escape_route_is_safe(
+                start,
+                &[best],
+                &encounter.escape_danger
+            ));
+            assert!(best.distance(hostile) > start.distance(hostile));
+        }
+    }
+
+    #[test]
+    fn close_hostile_clearance_does_not_collapse_to_zero() {
+        let start = Vec3::default();
+        let danger = [Vec3::new(2., 0., 0.)];
+        let exit = Vec3::new(32., 0., 0.);
+        assert!(!escape_route_is_safe(start, &[exit], &danger));
+        assert!(escape_route_is_safe(
+            start,
+            &[Vec3::new(0., 16., 0.), exit],
+            &danger
+        ));
+    }
+
+    #[test]
+    fn possible_detour_does_not_make_an_exposed_chord_the_preferred_exit() {
+        let mut s = pack(1, 7);
+        s.state.entities.0.get_mut(&EntityId(1)).unwrap().health = Some((5, 100));
+        let second = EntityId(3);
+        s.state.entities.0.insert(
+            second,
+            EntityState {
+                id: second,
+                kind: EntityKind::Unit,
+                hostile: true,
+                position: Some(WorldPosition {
+                    point: Vec3::new(-16., 0., 0.),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let encounter = assess(&s, |_, _| false, false);
+        let start = Vec3::default();
+        assert_eq!(encounter.reason, "critical_health");
+        assert!(escape_route_is_safe(
+            start,
+            &encounter.escape_routes[..1],
+            &encounter.escape_danger
+        ));
+        assert!(!escape_route_is_safe(
+            start,
+            &[Vec3::new(-32., 0., 0.)],
+            &encounter.escape_danger
+        ));
     }
     #[test]
     fn non_engaged_hostile_bystanders_are_clearance_evidence_without_an_attacker() {

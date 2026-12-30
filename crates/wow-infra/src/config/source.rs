@@ -105,6 +105,7 @@ fn parse_runtime_tuning(
             "group",
             &[
                 "leash_yards",
+                "threat_delay_ms",
                 "tank",
                 "healer",
                 "melee",
@@ -739,6 +740,16 @@ character = "Fixture"
                 format!("{DEFAULT_PROXY_BIND_HOST}:3901")
             );
 
+            fs::write(
+                &path,
+                "[proxy.limits]\nworker_command_capacity = 17\nhandshake_timeout_ms = 'obsolete value'",
+            )?;
+            assert!(load_toml_with_notices(&path).is_err());
+            fs::write(&path, "[proxy.limits]\nhandshake_timeout_ms = 3750")?;
+            let (configured, notices) = load_toml_with_notices(&path)?;
+            assert!(notices.is_empty());
+            assert_eq!(configured.runtime.handshake_timeout_ms, 3750);
+
             let json_path = directory.join("truncated.json");
             let truncated = br#"{"runtime":{"runtime_tuning":"#;
             fs::write(&json_path, truncated)?;
@@ -859,10 +870,16 @@ character = "Test Character"
             let (inspected, notices) = load_toml_with_notices(&config_path).unwrap();
             assert_eq!(
                 notices,
-                [IgnoredRuntimeTuning {
-                    section: "movement",
-                    key: "route_end_repair_max_distance_yards",
-                }]
+                [
+                    IgnoredRuntimeTuning {
+                        section: "group",
+                        key: "threat_delay_ms"
+                    },
+                    IgnoredRuntimeTuning {
+                        section: "movement",
+                        key: "route_end_repair_max_distance_yards"
+                    },
+                ]
             );
             assert_eq!(
                 serde_json::to_value(inspected.runtime.runtime_tuning).unwrap(),
@@ -895,7 +912,12 @@ character = "Test Character"
             0.75
         );
         assert!(config.runtime.runtime_tuning.maintenance.auto_mount_enabled);
-        assert_eq!(config.runtime.runtime_tuning.group.threat_delay_ms(), 4_200);
+        assert!(
+            serde_json::to_value(&config.runtime.runtime_tuning.group)
+                .unwrap()
+                .get("threat_delay_ms")
+                .is_none()
+        );
         assert!(
             config
                 .runtime

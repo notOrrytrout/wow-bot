@@ -172,13 +172,12 @@ pub fn select_travel_action(
     })
 }
 
-/// Optional service detours may use recent locations as navigation hints, never
+/// Optional service detours may use remembered locations as navigation hints, never
 /// as authority to interact with an object that is absent from the current snapshot.
 pub fn remembered_service_destination(
     snapshot: &wow_state::Snapshot,
     remembered: &std::collections::BTreeMap<u32, (wow_domain::WorldPosition, std::time::Instant)>,
     now: std::time::Instant,
-    max_age: std::time::Duration,
     max_distance: f32,
 ) -> Option<wow_domain::WorldPosition> {
     let from = snapshot
@@ -189,9 +188,7 @@ pub fn remembered_service_destination(
     (destination.map == from.map
         && from.point.is_finite()
         && destination.point.is_finite()
-        && now
-            .checked_duration_since(*observed_at)
-            .is_some_and(|age| age <= max_age)
+        && *observed_at <= now
         && max_distance.is_finite()
         && from.point.distance(destination.point) <= max_distance)
         .then_some(*destination)

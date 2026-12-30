@@ -3,14 +3,10 @@ use wow_domain::{LaneId, WorkerGeneration};
 #[derive(Clone, Copy, Debug)]
 pub struct RestartPolicy {
     pub max_restarts: u32,
-    pub base_backoff_ms: u64,
 }
 impl Default for RestartPolicy {
     fn default() -> Self {
-        Self {
-            max_restarts: 10,
-            base_backoff_ms: 500,
-        }
+        Self { max_restarts: 10 }
     }
 }
 
@@ -20,8 +16,6 @@ pub enum WorkerFailure {
     Cancelled,
     Protocol(String),
     Io(String),
-    StartupTimeout,
-    LoginTimeout,
     ProcessExit(Option<i32>),
 }
 

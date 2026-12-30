@@ -29,6 +29,7 @@ mod tests {
             status: BattlegroundQueueStatus::InProgress,
             map_id: Some(489),
             invite_timeout_ms: None,
+            invite_expires_at_ms: None,
             elapsed_time_ms: None,
             auto_leave_time_ms: Some(10_000),
             team_alliance: Some(true),

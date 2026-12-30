@@ -594,7 +594,16 @@ fn melee_fallback_allowed(snapshot: &Snapshot, class_id: u8, tree: Option<u8>) -
                     .is_some_and(crate::group::state::role_is_tank)
         })
     });
+    let starter_solo_paladin = class_id == 2
+        && tree.is_none()
+        && snapshot.state.group.lifecycle == wow_state::group::GroupLifecycle::Solo
+        && snapshot.state.group.members.is_empty()
+        && player
+            .and_then(|id| snapshot.state.entities.0.get(&id))
+            .and_then(|player| player.level)
+            .is_some_and(|level| (1..10).contains(&level));
     assigned_tank
+        || starter_solo_paladin
         || matches!(class_id, 1 | 4 | 6)
         || matches!(
             (class_id, tree),
@@ -3641,6 +3650,42 @@ mod tests {
         assert_eq!(
             select(&Snapshot::from_state(&state), target),
             deferred("no_safe_offensive_fallback")
+        );
+    }
+
+    #[test]
+    fn starter_paladin_can_use_basic_melee_only_with_solo_and_level_evidence() {
+        let target = EntityId(9);
+        let mut paladin = state(2, 0, 0, 100, target);
+        paladin.capabilities.specialization_tree = None;
+        let me = EntityId(1);
+        paladin.entities.0.get_mut(&me).unwrap().level = Some(1);
+        assert_eq!(
+            select(&Snapshot::from_state(&paladin), target),
+            CombatDecision::Melee { target }
+        );
+
+        paladin.group.lifecycle = wow_state::group::GroupLifecycle::Unknown;
+        assert_eq!(
+            select(&Snapshot::from_state(&paladin), target),
+            deferred("no_safe_offensive_fallback")
+        );
+        paladin.group.lifecycle = wow_state::group::GroupLifecycle::Active;
+        assert_eq!(
+            select(&Snapshot::from_state(&paladin), target),
+            deferred("no_safe_offensive_fallback")
+        );
+
+        paladin.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        paladin.entities.0.get_mut(&me).unwrap().level = Some(10);
+        assert_eq!(
+            select(&Snapshot::from_state(&paladin), target),
+            deferred("no_safe_offensive_fallback")
+        );
+        paladin.entities.0.get_mut(&me).unwrap().level = None;
+        assert_eq!(
+            select(&Snapshot::from_state(&paladin), target),
+            deferred("specialization_not_authoritative")
         );
     }
 

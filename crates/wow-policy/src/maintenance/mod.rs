@@ -1,8 +1,8 @@
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use wow_domain::{EntityId, WorldPosition, percentage::whole_percent, time::Millis};
 use wow_state::{Snapshot, group::GroupLifecycle};
@@ -80,7 +80,7 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
     let (health, max_health) = player_entity.health?;
     let health_low =
         whole_percent(health, max_health)? <= u64::from(PLAYER_RECOVERY_HEALTH_TRIGGER_PERCENT);
-    let mana = if player_entity.power_type == Some(0) {
+    let mana = if crate::combat::consumables::observed_mana_resource(snapshot) {
         player_entity.power
     } else {
         None
@@ -91,38 +91,40 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
     if !health_low && !mana_low {
         return None;
     }
-    let class_id = snapshot.state.capabilities.class_id?;
-    let level = player_entity.level?;
     crate::economy::inventory::observed_backpack_items(&snapshot.state.inventory)
         .filter_map(|instance| {
             let metadata = snapshot.state.inventory.item_metadata.get(&instance.item)?;
-            if !recovery_supply_item_is_eligible(metadata, class_id, level) {
-                return None;
-            }
-            let kinds = recovery_kinds(metadata);
-            let kind = if health_low && kinds.food {
+            let [food, drink, _, _, _] = recovery_supply_usable_mask(snapshot, metadata);
+            let kind = if health_low && food {
                 PlayerRecoveryKind::Food
-            } else if mana_low && kinds.drink {
+            } else if mana_low && drink {
                 PlayerRecoveryKind::Drink
             } else {
                 return None;
             };
-            (metadata.use_spell_id != 0).then_some(PlayerRecoveryItem {
-                kind,
-                item: instance.item,
-                item_guid: instance.guid,
-                backpack_slot: instance.backpack_slot,
-                spell: metadata.use_spell_id,
-                player,
-            })
+            Some((
+                metadata.required_level,
+                metadata.item_level,
+                PlayerRecoveryItem {
+                    kind,
+                    item: instance.item,
+                    item_guid: instance.guid,
+                    backpack_slot: instance.backpack_slot,
+                    spell: metadata.use_spell_id,
+                    player,
+                },
+            ))
         })
-        .min_by_key(|item| {
+        // Known item tier is a proxy, not an invented health/mana amount.
+        .max_by_key(|(level, item_level, item)| {
             (
-                item.kind != PlayerRecoveryKind::Food,
-                item.backpack_slot,
-                item.item_guid,
+                item.kind == PlayerRecoveryKind::Food,
+                *level,
+                *item_level,
+                std::cmp::Reverse((item.backpack_slot, item.item_guid)),
             )
         })
+        .map(|(_, _, item)| item)
 }
 
 /// Return the old recovery completion threshold for this resource.
@@ -248,7 +250,7 @@ pub enum MaintenanceDecision {
 
 pub fn decide_next(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     include_party: bool,
 ) -> MaintenanceDecision {
@@ -257,7 +259,7 @@ pub fn decide_next(
 
 pub fn decide_next_with_nearby_vendor(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     include_party: bool,
     nearby_sell_vendor: Option<EntityId>,
@@ -275,7 +277,7 @@ pub fn decide_next_with_nearby_vendor(
 
 pub fn decide_next_with_nearby_services(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     include_party: bool,
     nearby_sell_vendor: Option<EntityId>,
@@ -304,7 +306,7 @@ pub struct NearbyVendorContext {
 
 pub fn decide_next_with_vendor_context(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     include_party: bool,
     nearby_vendors: NearbyVendorContext,
@@ -327,7 +329,7 @@ pub fn decide_next_with_vendor_context(
 /// purchase lifecycle. Keep all other maintenance priority in this selector.
 pub fn decide_next_with_class_training(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     include_party: bool,
     nearby_vendors: NearbyVendorContext,
@@ -552,7 +554,7 @@ pub fn decide_next_with_class_training(
 /// visit. The caller still checks the observed vendor and stationary work.
 pub fn nearby_vendor_maintenance_decision(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     vendor: EntityId,
 ) -> Option<MaintenanceDecision> {
@@ -561,7 +563,7 @@ pub fn nearby_vendor_maintenance_decision(
 
 pub fn nearby_vendor_maintenance_decision_with_gear(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     vendor: EntityId,
     gear_vendor: Option<EntityId>,
@@ -644,8 +646,8 @@ pub fn nearby_observed_class_trainer(snapshot: &Snapshot, trainer: EntityId) -> 
 
 pub fn class_training(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_trainer: Option<EntityId>,
     allowed: impl Fn(u32) -> bool,
 ) -> Option<MaintenanceDecision> {
@@ -655,18 +657,13 @@ pub fn class_training(
     }
     let list_matches = snapshot.state.trainer.trainer == Some(trainer);
     if !list_matches {
-        return (!retry_after
-            .get(&(0, trainer))
-            .is_some_and(|deadline| *deadline > now))
-        .then_some(MaintenanceDecision::TrainerList { trainer });
+        return (!retry_after.contains(&(0, trainer)))
+            .then_some(MaintenanceDecision::TrainerList { trainer });
     }
     if snapshot.state.trainer.trainer_type != Some(0) {
         return None;
     }
-    if retry_after
-        .get(&(u32::MAX, trainer))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(u32::MAX, trainer)) {
         return None;
     }
     let money = class_training_authoritative_money(snapshot)?;
@@ -680,9 +677,7 @@ pub fn class_training(
             allowed(offer.spell)
                 && class_training_offer_is_eligible(snapshot, offer, player_level)
                 && class_training_required_budget(offer, player_level) <= money
-                && !retry_after
-                    .get(&(offer.spell, trainer))
-                    .is_some_and(|deadline| *deadline > now)
+                && !retry_after.contains(&(offer.spell, trainer))
         })
         .collect::<Vec<_>>();
     offers.sort_by_key(|offer| {
@@ -934,8 +929,8 @@ pub fn is_class_trainer_flags(flags: u32) -> bool {
 fn mage_supplies(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     let (food, drink) = mage_food_and_drink(snapshot)?;
     let ready_spell = |needle: &str| {
@@ -949,11 +944,7 @@ fn mage_supplies(
                 let name = metadata.name.to_ascii_lowercase();
                 (name.contains(needle) || name.contains("conjure refreshment")).then_some(*spell)
             })
-            .filter(|spell| {
-                !retry_after
-                    .get(&(*spell, player))
-                    .is_some_and(|deadline| *deadline > now)
-            })
+            .filter(|spell| !retry_after.contains(&(*spell, player)))
             .filter(|spell| {
                 crate::combat::readiness::check_spell_readiness(
                     snapshot,
@@ -966,6 +957,7 @@ fn mage_supplies(
             .max()
     };
     if drink < 10
+        && crate::combat::consumables::observed_mana_resource(snapshot)
         && let Some(spell) = ready_spell("conjure water")
     {
         return Some(MaintenanceDecision::Cast {
@@ -988,30 +980,14 @@ fn mage_supplies(
 
 /// Return None until all backpack item templates are authoritative.
 fn mage_food_and_drink(snapshot: &Snapshot) -> Option<(u32, u32)> {
-    let inventory = &snapshot.state.inventory;
-    let mut food = 0u32;
-    let mut drink = 0u32;
-    for instance in inventory
-        .instances
-        .values()
-        .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
-    {
-        let item = inventory.item_metadata.get(&instance.item)?;
-        let kinds = recovery_kinds(item);
-        if kinds.food {
-            food = food.saturating_add(instance.count);
-        }
-        if kinds.drink {
-            drink = drink.saturating_add(instance.count);
-        }
-    }
-    Some((food, drink))
+    let counts = recovery_supply_counts(snapshot)?;
+    Some((counts[0], counts[1]))
 }
 
 fn shaman_weapon_imbue(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     let specialization = snapshot.state.capabilities.specialization_tree;
     let main_hand_names: &[&str] = match specialization {
@@ -1049,11 +1025,7 @@ fn shaman_weapon_imbue(
                         .contains(name)
                         .then_some(*spell)
                 })
-                .filter(|spell| {
-                    !retry_after
-                        .get(&(*spell, item.guid))
-                        .is_some_and(|deadline| *deadline > now)
-                })
+                .filter(|spell| !retry_after.contains(&(*spell, item.guid)))
                 .filter(|spell| {
                     crate::combat::readiness::check_spell_readiness(
                         snapshot,
@@ -1077,8 +1049,8 @@ fn shaman_weapon_imbue(
 
 fn rogue_weapon_poison(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     // Keep the legacy PvE default behind this policy seam. Poison choice can
     // later vary by spec or user configuration without changing item actions.
@@ -1109,10 +1081,7 @@ fn rogue_weapon_poison(
         let Some((_, item, instance, spell)) = poison else {
             continue;
         };
-        if retry_after
-            .get(&(spell, weapon.guid))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(spell, weapon.guid)) {
             continue;
         }
         return Some(MaintenanceDecision::UseItemOnItem {
@@ -1150,8 +1119,8 @@ fn can_spend_at_vendor(inventory: &wow_state::inventory::InventoryState) -> bool
 
 fn rogue_poison_restock(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_sell_vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
     const MINIMUM_POISON_COUNT: u32 = 5;
@@ -1166,10 +1135,7 @@ fn rogue_poison_restock(
         return None;
     }
     if snapshot.state.inventory.vendor != Some(vendor) {
-        if retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(0, vendor)) {
             return None;
         }
         return Some(MaintenanceDecision::VendorList { vendor });
@@ -1182,10 +1148,7 @@ fn rogue_poison_restock(
         .as_ref()
         .filter(|inventory| inventory.vendor == vendor);
     let Some(inventory) = inventory else {
-        if retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(0, vendor)) {
             return None;
         }
         return Some(MaintenanceDecision::VendorList { vendor });
@@ -1202,9 +1165,7 @@ fn rogue_poison_restock(
                 .inventory
                 .item_metadata
                 .contains_key(&offer.item)
-                && !retry_after
-                    .get(&(offer.item, EntityId(0)))
-                    .is_some_and(|deadline| *deadline > now)
+                && !retry_after.contains(&(offer.item, EntityId(0)))
         })
     {
         return Some(MaintenanceDecision::QueryItem { item: offer.item });
@@ -1230,11 +1191,7 @@ fn rogue_poison_restock(
             .offers
             .iter()
             .filter(|offer| standard_lot_affordable(offer, spendable))
-            .filter(|_| {
-                !retry_after
-                    .get(&(u32::MAX, vendor))
-                    .is_some_and(|deadline| *deadline > now)
-            })
+            .filter(|_| !retry_after.contains(&(u32::MAX, vendor)))
             .filter_map(|offer| {
                 let metadata = snapshot.state.inventory.item_metadata.get(&offer.item)?;
                 let rank = poison_name_rank(&metadata.name.to_ascii_lowercase(), family)?;
@@ -1264,8 +1221,8 @@ fn rogue_poison_restock(
 /// Refill known combat and class-utility spell reagents from an already nearby vendor.
 fn spell_reagent_restock(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
     const SOLO_USES: u32 = 5;
@@ -1339,10 +1296,7 @@ fn spell_reagent_restock(
         .as_ref()
         .filter(|offers| offers.vendor == vendor);
     if inventory.vendor != Some(vendor) || offers.is_none() {
-        if retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(0, vendor)) {
             return None;
         }
         return Some(MaintenanceDecision::VendorList { vendor });
@@ -1350,20 +1304,15 @@ fn spell_reagent_restock(
     let offers = offers?;
     for (item, _, _, _) in &low_reagents {
         if !inventory.item_metadata.contains_key(item)
-            && offers.offers.iter().any(|offer| {
-                offer.item == *item
-                    && !retry_after
-                        .get(&(*item, EntityId(0)))
-                        .is_some_and(|deadline| *deadline > now)
-            })
+            && offers
+                .offers
+                .iter()
+                .any(|offer| offer.item == *item && !retry_after.contains(&(*item, EntityId(0))))
         {
             return Some(MaintenanceDecision::QueryItem { item: *item });
         }
     }
-    if retry_after
-        .get(&(u32::MAX, vendor))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(u32::MAX, vendor)) {
         return None;
     }
     let spendable = copper_after_maintenance_reserve(inventory.money);
@@ -1424,8 +1373,8 @@ fn equipped_ranged_template(
 
 fn ranged_ammo_maintenance(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_vendor: Option<EntityId>,
     player: EntityId,
 ) -> Option<MaintenanceDecision> {
@@ -1438,10 +1387,8 @@ fn ranged_ammo_maintenance(
         return None;
     }
     let Some(ranged) = inventory.item_metadata.get(&ranged_item) else {
-        return (!retry_after
-            .get(&(ranged_item, EntityId(0)))
-            .is_some_and(|deadline| *deadline > now))
-        .then_some(MaintenanceDecision::QueryItem { item: ranged_item });
+        return (!retry_after.contains(&(ranged_item, EntityId(0))))
+            .then_some(MaintenanceDecision::QueryItem { item: ranged_item });
     };
     if ranged.ammo_type == 0 || ranged.delay_ms == 0 {
         return None;
@@ -1456,12 +1403,11 @@ fn ranged_ammo_maintenance(
         .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
         .find(|instance| !inventory.item_metadata.contains_key(&instance.item))
     {
-        return (!retry_after
-            .get(&(instance.item, EntityId(0)))
-            .is_some_and(|deadline| *deadline > now))
-        .then_some(MaintenanceDecision::QueryItem {
-            item: instance.item,
-        });
+        return (!retry_after.contains(&(instance.item, EntityId(0)))).then_some(
+            MaintenanceDecision::QueryItem {
+                item: instance.item,
+            },
+        );
     }
 
     let compatible = |item: u32| ranged_ammo_item_is_compatible(snapshot, item);
@@ -1482,10 +1428,7 @@ fn ranged_ammo_maintenance(
             .as_ref()
             .filter(|offers| offers.vendor == vendor);
         if inventory.vendor != Some(vendor) || offers.is_none() {
-            if !retry_after
-                .get(&(0, vendor))
-                .is_some_and(|deadline| *deadline > now)
-            {
+            if !retry_after.contains(&(0, vendor)) {
                 return Some(MaintenanceDecision::VendorList { vendor });
             }
         } else if let Some(offers) = offers {
@@ -1493,16 +1436,11 @@ fn ranged_ammo_maintenance(
                 offer.extended_cost == 0
                     && offer.buy_count > 0
                     && !inventory.item_metadata.contains_key(&offer.item)
-                    && !retry_after
-                        .get(&(offer.item, EntityId(0)))
-                        .is_some_and(|deadline| *deadline > now)
+                    && !retry_after.contains(&(offer.item, EntityId(0)))
             }) {
                 return Some(MaintenanceDecision::QueryItem { item: offer.item });
             }
-            if !retry_after
-                .get(&(u32::MAX, vendor))
-                .is_some_and(|deadline| *deadline > now)
-            {
+            if !retry_after.contains(&(u32::MAX, vendor)) {
                 let spendable = copper_after_maintenance_reserve(inventory.money);
                 if let Some(offer) = offers
                     .offers
@@ -1533,9 +1471,7 @@ fn ranged_ammo_maintenance(
             .filter(|instance| compatible(instance.item))
             .max_by_key(|instance| (instance.count, std::cmp::Reverse(instance.item)))
             .map(|instance| instance.item)
-        && !retry_after
-            .get(&(item, player))
-            .is_some_and(|deadline| *deadline > now)
+        && !retry_after.contains(&(item, player))
     {
         return Some(MaintenanceDecision::SetAmmo { item });
     }
@@ -1585,15 +1521,6 @@ pub fn ranged_ammo_item_is_compatible(snapshot: &Snapshot, item: u32) -> bool {
             || ((1..=32).contains(&class) && metadata.allowable_class & (1 << (class - 1)) != 0))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoverySupplyKind {
-    Food,
-    Drink,
-    Bandage,
-    HealthPotion,
-    ManaPotion,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct RecoveryKinds {
     food: bool,
@@ -1613,9 +1540,8 @@ fn recovery_kinds(metadata: &wow_state::inventory::ItemTemplateMetadata) -> Reco
             ..Default::default()
         },
         5 => {
-            const DRINK_TERMS: &[&str] = &[
-                "water", "drink", "milk", "juice", "nectar", "dew", "tea", "cider",
-            ];
+            const DRINK_TERMS: &[&str] =
+                &["water", "drink", "milk", "juice", "nectar", "dew", "cider"];
             const FOOD_TERMS: &[&str] = &[
                 "food",
                 "bread",
@@ -1663,7 +1589,10 @@ fn recovery_kinds(metadata: &wow_state::inventory::ItemTemplateMetadata) -> Reco
             ];
             let name = metadata.name.to_ascii_lowercase();
             let dual = name.contains("refreshment") || name.contains("strudel");
-            let is_drink = dual || DRINK_TERMS.iter().any(|term| name.contains(term));
+            let tea = name
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "tea");
+            let is_drink = dual || tea || DRINK_TERMS.iter().any(|term| name.contains(term));
             let is_food = dual || (!is_drink && FOOD_TERMS.iter().any(|term| name.contains(term)));
             RecoveryKinds {
                 food: is_food,
@@ -1683,105 +1612,125 @@ fn recovery_kinds(metadata: &wow_state::inventory::ItemTemplateMetadata) -> Reco
     }
 }
 
-/// Check shared metadata eligibility for an automatically purchased recovery supply.
-pub fn recovery_supply_item_is_eligible(
+/// Ordered category mask: food, drink, bandage, health potion, mana potion.
+pub(crate) fn recovery_supply_kind_mask(
     metadata: &wow_state::inventory::ItemTemplateMetadata,
-    class_id: u8,
-    level: u32,
-) -> bool {
-    let class_allowed = metadata.allowable_class == 0
-        || metadata.allowable_class == u32::MAX
-        || ((1..=32).contains(&class_id) && metadata.allowable_class & (1 << (class_id - 1)) != 0);
+) -> [bool; 5] {
     let kinds = recovery_kinds(metadata);
-    (kinds.food || kinds.drink || kinds.bandage || kinds.health_potion || kinds.mana_potion)
-        && metadata.required_level <= level
-        && class_allowed
+    [
+        kinds.food,
+        kinds.drink,
+        kinds.bandage,
+        kinds.health_potion,
+        kinds.mana_potion,
+    ]
 }
 
-fn matches_recovery_kind(kind: RecoverySupplyKind, kinds: RecoveryKinds) -> bool {
-    match kind {
-        RecoverySupplyKind::Food => kinds.food,
-        RecoverySupplyKind::Drink => kinds.drink,
-        RecoverySupplyKind::Bandage => kinds.bandage,
-        RecoverySupplyKind::HealthPotion => kinds.health_potion,
-        RecoverySupplyKind::ManaPotion => kinds.mana_potion,
+/// Reserve ownership uses the same class categories as automatic restock.
+/// Keep a larger health reserve for sale decisions than the purchase floor.
+pub(crate) fn recovery_supply_reserve_targets(snapshot: &Snapshot) -> Option<[u32; 5]> {
+    let mana = crate::combat::consumables::class_uses_mana(snapshot)?;
+    Some([
+        10,
+        if mana { 10 } else { 0 },
+        0,
+        5,
+        if mana { 3 } else { 0 },
+    ])
+}
+
+fn recovery_player_requirements_known(snapshot: &Snapshot) -> bool {
+    crate::combat::consumables::class_uses_mana(snapshot).is_some()
+        && snapshot
+            .state
+            .session
+            .character_guid
+            .map(EntityId)
+            .and_then(|player| crate::gear::player_level(snapshot, player))
+            .is_some_and(|level| level > 0)
+}
+
+pub(crate) fn recovery_supply_usable_mask(
+    snapshot: &Snapshot,
+    metadata: &wow_state::inventory::ItemTemplateMetadata,
+) -> [bool; 5] {
+    if !recovery_player_requirements_known(snapshot)
+        || !crate::combat::consumables::consumable_usable(snapshot, metadata)
+    {
+        return [false; 5];
     }
+    let [food, drink, _, health, mana] = recovery_supply_kind_mask(metadata);
+    let mana_resource = crate::combat::consumables::observed_mana_resource(snapshot);
+    // Bandage skill and recently-bandaged eligibility are not available to
+    // automatic use. Retain manually owned bandages but do not purchase them.
+    [
+        food,
+        drink && mana_resource,
+        false,
+        health,
+        mana && mana_resource,
+    ]
+}
+
+/// Recheck metadata and actual resource eligibility when a purchase is sent.
+pub fn recovery_supply_item_is_eligible(
+    snapshot: &Snapshot,
+    metadata: &wow_state::inventory::ItemTemplateMetadata,
+) -> bool {
+    recovery_supply_usable_mask(snapshot, metadata)
+        .into_iter()
+        .any(|usable| usable)
+}
+
+fn recovery_supply_counts(snapshot: &Snapshot) -> Option<[u32; 5]> {
+    let inventory = &snapshot.state.inventory;
+    if !inventory.instances_authoritative {
+        return None;
+    }
+    let mut counts = [0_u32; 5];
+    for instance in crate::economy::inventory::observed_backpack_items(inventory) {
+        let metadata = inventory.item_metadata.get(&instance.item)?;
+        for (count, usable) in counts
+            .iter_mut()
+            .zip(recovery_supply_usable_mask(snapshot, metadata))
+        {
+            if usable {
+                *count = count.saturating_add(instance.count);
+            }
+        }
+    }
+    Some(counts)
 }
 
 fn recovery_supply_restock(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
-    const RECOVERY_TARGET_COUNT: u32 = 10;
-    const POTION_TARGET_COUNT: u32 = 3;
-    let mage_conjures_recovery = snapshot.state.capabilities.class_id == Some(8);
-    let player = EntityId(snapshot.state.session.character_guid?);
     let inventory = &snapshot.state.inventory;
-
-    // Unknown backpack templates can hide existing recovery items. Wait until
-    // the inventory facts are complete before treating a category as low.
-    if inventory.instances.values().any(|instance| {
-        instance.count > 0
-            && instance.backpack_slot >= 23
-            && !inventory.item_metadata.contains_key(&instance.item)
-    }) {
+    if !inventory.money_authoritative || !recovery_player_requirements_known(snapshot) {
         return None;
     }
-    let kinds = [
-        RecoverySupplyKind::Food,
-        RecoverySupplyKind::Drink,
-        RecoverySupplyKind::Bandage,
-        RecoverySupplyKind::HealthPotion,
-        RecoverySupplyKind::ManaPotion,
-    ];
-    let mut counts = [0_u32; 5];
-    for instance in inventory
-        .instances
-        .values()
-        .filter(|instance| instance.count > 0 && instance.backpack_slot >= 23)
-    {
-        if let Some(metadata) = inventory.item_metadata.get(&instance.item) {
-            let kinds = recovery_kinds(metadata);
-            for (index, matches) in [
-                kinds.food,
-                kinds.drink,
-                kinds.bandage,
-                kinds.health_potion,
-                kinds.mana_potion,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if matches {
-                    counts[index] = counts[index].saturating_add(instance.count);
-                }
-            }
-        }
+    let mage_conjures_recovery = snapshot.state.capabilities.class_id == Some(8);
+    let counts = recovery_supply_counts(snapshot)?;
+    let mut targets = recovery_supply_reserve_targets(snapshot)?;
+    // Preserve the established three-potion purchase floor. Sales preserve
+    // five health potions, so the two policies cannot create a buy/sell loop.
+    targets[3] = 3;
+    if mage_conjures_recovery {
+        targets[0] = 0;
+        targets[1] = 0;
     }
-    let low_kinds: Vec<_> = kinds
+    if !crate::combat::consumables::observed_mana_resource(snapshot) {
+        targets[1] = 0;
+        targets[4] = 0;
+    }
+    let low_kinds: Vec<_> = targets
         .into_iter()
+        .zip(counts)
         .enumerate()
-        .filter_map(|(index, kind)| {
-            if mage_conjures_recovery
-                && matches!(
-                    kind,
-                    RecoverySupplyKind::Food
-                        | RecoverySupplyKind::Drink
-                        | RecoverySupplyKind::Bandage
-                )
-            {
-                return None;
-            }
-            let target = match kind {
-                RecoverySupplyKind::HealthPotion | RecoverySupplyKind::ManaPotion => {
-                    POTION_TARGET_COUNT
-                }
-                _ => RECOVERY_TARGET_COUNT,
-            };
-            (counts[index] < target).then_some((kind, counts[index]))
-        })
+        .filter_map(|(index, (target, count))| (count < target).then_some(index))
         .collect();
     if low_kinds.is_empty() {
         return None;
@@ -1795,66 +1744,30 @@ fn recovery_supply_restock(
         .as_ref()
         .filter(|offers| offers.vendor == vendor);
     if inventory.vendor != Some(vendor) || offer_list.is_none() {
-        if retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-        {
-            return None;
-        }
-        return Some(MaintenanceDecision::VendorList { vendor });
+        return (!retry_after.contains(&(0, vendor)))
+            .then_some(MaintenanceDecision::VendorList { vendor });
     }
     let offer_list = offer_list?;
-    let bandage_evidence = inventory.instances.values().any(|instance| {
-        instance.count > 0
-            && instance.backpack_slot >= 23
-            && inventory
-                .item_metadata
-                .get(&instance.item)
-                .is_some_and(|metadata| recovery_kinds(metadata).bandage)
-    }) || offer_list.offers.iter().any(|offer| {
-        inventory
-            .item_metadata
-            .get(&offer.item)
-            .is_some_and(|metadata| recovery_kinds(metadata).bandage)
-    });
     if let Some(offer) = offer_list.offers.iter().find(|offer| {
         offer.extended_cost == 0
             && offer.buy_count > 0
             && !inventory.item_metadata.contains_key(&offer.item)
-            && !retry_after
-                .get(&(offer.item, EntityId(0)))
-                .is_some_and(|deadline| *deadline > now)
+            && !retry_after.contains(&(offer.item, EntityId(0)))
     }) {
         return Some(MaintenanceDecision::QueryItem { item: offer.item });
     }
-    let spendable = copper_after_maintenance_reserve(inventory.money);
-    let level = snapshot
-        .state
-        .entities
-        .0
-        .get(&player)
-        .and_then(|entity| entity.level)
-        .unwrap_or(0);
-    let class = snapshot.state.capabilities.class_id.unwrap_or_default();
-    if retry_after
-        .get(&(u32::MAX, vendor))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(u32::MAX, vendor)) {
         return None;
     }
-    for (kind, _) in low_kinds {
-        if kind == RecoverySupplyKind::Bandage && !bandage_evidence {
-            continue;
-        }
+    let spendable = copper_after_maintenance_reserve(inventory.money);
+    for index in low_kinds {
         let candidate = offer_list
             .offers
             .iter()
             .filter(|offer| standard_lot_affordable(offer, spendable))
             .filter_map(|offer| {
                 let metadata = inventory.item_metadata.get(&offer.item)?;
-                (matches_recovery_kind(kind, recovery_kinds(metadata))
-                    && recovery_supply_item_is_eligible(metadata, class, level))
-                .then_some((
+                recovery_supply_usable_mask(snapshot, metadata)[index].then_some((
                     metadata.required_level,
                     metadata.item_level,
                     offer.item,
@@ -1879,16 +1792,12 @@ fn recovery_supply_restock(
 /// Apply the old pet defaults after SMSG_PET_SPELLS confirms a control bar.
 fn pet_setup(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     let pet = snapshot.state.pet.guid?;
     let reaction = snapshot.state.pet.reaction?;
-    if reaction != 1
-        && !retry_after
-            .get(&(0, pet))
-            .is_some_and(|deadline| *deadline > now)
-    {
+    if reaction != 1 && !retry_after.contains(&(0, pet)) {
         return Some(MaintenanceDecision::PetReaction { pet, reaction: 1 });
     }
     let grouped = snapshot.state.group.lifecycle != GroupLifecycle::Solo
@@ -1907,15 +1816,13 @@ fn pet_setup(
         } else {
             true
         };
-        (current != desired
-            && !retry_after
-                .get(&(ability.spell, pet))
-                .is_some_and(|deadline| *deadline > now))
-        .then_some(MaintenanceDecision::PetAutocast {
-            pet,
-            spell: ability.spell,
-            enabled: desired,
-        })
+        (current != desired && !retry_after.contains(&(ability.spell, pet))).then_some(
+            MaintenanceDecision::PetAutocast {
+                pet,
+                spell: ability.spell,
+                enabled: desired,
+            },
+        )
     })
 }
 
@@ -1927,7 +1834,7 @@ fn fills_warrior_main_hand(snapshot: &Snapshot, slot: u8) -> bool {
 fn equipment_decision(
     snapshot: &Snapshot,
     player: EntityId,
-    retry: &BTreeMap<(u32, EntityId), Instant>,
+    retry: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
@@ -1941,9 +1848,7 @@ fn equipment_decision(
     if crate::gear::unarmed_warrior(&snapshot.state)
         && inv.instances.values().any(|i| {
             crate::gear::backpack_equip_candidate(inv, i)
-                && retry
-                    .get(&(i.item, player))
-                    .is_some_and(|until| *until > now)
+                && retry.contains(&(i.item, player))
                 && inv
                     .item_metadata
                     .get(&i.item)
@@ -1956,7 +1861,7 @@ fn equipment_decision(
 }
 
 /// Discretionary recovery purchases follow the same observed gear policy.
-/// A retry delay is not evidence that a known usable upgrade has been handled.
+/// A deferred action is not evidence that a known usable upgrade has been handled.
 fn gear_ready_for_recovery_purchase(
     snapshot: &Snapshot,
     player: EntityId,
@@ -2012,7 +1917,7 @@ fn gear_ready_for_recovery_purchase_inner(
         && equipment_decision(
             snapshot,
             player,
-            &BTreeMap::new(),
+            &BTreeSet::new(),
             now,
             if irrelevant_gear { None } else { Some(vendor) },
         )
@@ -2022,8 +1927,8 @@ fn gear_ready_for_recovery_purchase_inner(
 /// Reused for regular equipment maintenance and urgent full-bag relief.
 pub fn empty_bag_slot_upgrade(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     let inventory = &snapshot.state.inventory;
     if !snapshot.state.session.in_world
@@ -2048,9 +1953,7 @@ pub fn empty_bag_slot_upgrade(
         .filter_map(|instance| {
             let metadata = inventory.item_metadata.get(&instance.item)?;
             (crate::gear::container_can_equip(metadata, class, level.min(255) as u8)
-                && !retry_after
-                    .get(&(instance.item, player))
-                    .is_some_and(|deadline| *deadline > now))
+                && !retry_after.contains(&(instance.item, player)))
             .then_some((metadata.container_slots, instance))
         })
         .max_by_key(|(slots, _)| *slots)
@@ -2069,7 +1972,7 @@ pub fn empty_bag_slot_upgrade(
 pub fn gear_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
 ) -> Option<MaintenanceDecision> {
     let inventory = &snapshot.state.inventory;
@@ -2098,10 +2001,7 @@ pub fn gear_upgrade(
         ) else {
             continue;
         };
-        if retry_after
-            .get(&(instance.item, player))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(instance.item, player)) {
             continue;
         }
         if best.as_ref().is_none_or(|(known, _, _, previous)| {
@@ -2227,11 +2127,9 @@ fn best_gear_destination(
 }
 
 /// Buy an optional gear upgrade only from a current nearby seller and within a small wallet cap.
-/// Separate discretionary quote cooldown from the shared short vendor-open
-/// retry, so bag sales, repairs, and essential supplies are not delayed.
+/// Separate discretionary quote deferral from vendor-open deferral,
+/// so bag sales, repairs, and essential supplies can remain eligible.
 pub const SOLO_GEAR_PRICE_CHECK_RETRY_KEY: u32 = u32::MAX - 1;
-/// An occasional nearby price check, even when only a small budget is available.
-pub const SOLO_GEAR_PRICE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Advisory low-level discretionary gear relevance. An unknown quote or
 /// unresolved stock template is not evidence of incompatibility.
@@ -2260,7 +2158,7 @@ pub fn low_level_gear_vendor_policy(snapshot: &Snapshot) -> bool {
 /// Exact quote maintenance uses the same owned-upgrade and purchase selector.
 pub fn nearby_gear_quote_decision(
     snapshot: &Snapshot,
-    retry: &BTreeMap<(u32, EntityId), Instant>,
+    retry: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     vendor: EntityId,
 ) -> Option<MaintenanceDecision> {
@@ -2417,8 +2315,8 @@ fn nearby_low_level_vendor_affinity(
 fn gear_vendor_upgrade(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
     nearby_vendor: Option<EntityId>,
 ) -> Option<MaintenanceDecision> {
     let inventory = &snapshot.state.inventory;
@@ -2441,12 +2339,8 @@ fn gear_vendor_upgrade(
     }
 
     // Only the exact low-level quote path may act on a newly observed list
-    // while its short open-request cooldown remains. Preserve ordinary timing.
-    if !low_level_gear_vendor_policy(snapshot)
-        && retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-    {
+    // while its open-request deferral remains. Preserve ordinary eligibility.
+    if !low_level_gear_vendor_policy(snapshot) && retry_after.contains(&(0, vendor)) {
         return None;
     }
     let offers = inventory
@@ -2454,17 +2348,10 @@ fn gear_vendor_upgrade(
         .as_ref()
         .filter(|offers| offers.vendor == vendor && inventory.vendor == Some(vendor));
     let Some(offers) = offers else {
-        if retry_after
-            .get(&(0, vendor))
-            .is_some_and(|deadline| *deadline > now)
-        {
+        if retry_after.contains(&(0, vendor)) {
             return None;
         }
-        if solo
-            && retry_after
-                .get(&(SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor))
-                .is_some_and(|deadline| *deadline > now)
-        {
+        if solo && retry_after.contains(&(SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor)) {
             return None;
         }
         return Some(MaintenanceDecision::GearVendorList { vendor });
@@ -2475,17 +2362,12 @@ fn gear_vendor_upgrade(
     if let Some(offer) = offers.offers.iter().find(|offer| {
         affordable_gear_lot(offer)
             && !inventory.item_metadata.contains_key(&offer.item)
-            && !retry_after
-                .get(&(offer.item, EntityId(0)))
-                .is_some_and(|deadline| *deadline > now)
+            && !retry_after.contains(&(offer.item, EntityId(0)))
     }) {
         return Some(MaintenanceDecision::QueryItem { item: offer.item });
     }
 
-    if retry_after
-        .get(&(u32::MAX, vendor))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(u32::MAX, vendor)) {
         return None;
     }
     offers
@@ -2560,14 +2442,11 @@ pub fn ready_hunter_pet_recovery(
 fn hunter_pet_care(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     let spell = ready_hunter_pet_recovery(snapshot, player, Millis::wall_clock_now().0)?;
-    if retry_after
-        .get(&(spell, player))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(spell, player)) {
         return None;
     }
     Some(MaintenanceDecision::Cast {
@@ -2631,7 +2510,7 @@ pub fn warlock_companion_recovery_is_safe(snapshot: &Snapshot, player: EntityId)
 
 pub fn select_confirmed_warlock_summon(
     snapshot: &Snapshot,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
 ) -> Option<(u32, EntityId)> {
     let player = EntityId(snapshot.state.session.character_guid?);
@@ -2649,8 +2528,8 @@ fn warlock_pet_care(
     snapshot: &Snapshot,
     class_id: u8,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     if class_id != 9 {
         return None;
@@ -2662,11 +2541,10 @@ fn warlock_pet_care(
         }
     }
 
-    if WARLOCK_PET_SUMMONS.iter().any(|spell| {
-        retry_after
-            .get(&(*spell, player))
-            .is_some_and(|deadline| *deadline > now)
-    }) {
+    if WARLOCK_PET_SUMMONS
+        .iter()
+        .any(|spell| retry_after.contains(&(*spell, player)))
+    {
         return None;
     }
 
@@ -2707,7 +2585,7 @@ fn death_knight_pet_care(
     snapshot: &Snapshot,
     class_id: u8,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
 ) -> Option<MaintenanceDecision> {
     if class_id != 6
@@ -2739,7 +2617,7 @@ fn mage_water_elemental_care(
     snapshot: &Snapshot,
     class_id: u8,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
 ) -> Option<MaintenanceDecision> {
     if class_id != 8
@@ -2765,8 +2643,8 @@ fn persistent_pet_summon(
     snapshot: &Snapshot,
     player: EntityId,
     spell: u32,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
     if let Some(pet) = snapshot.state.pet.guid {
         let entity = snapshot.state.entities.0.get(&pet)?;
@@ -2774,10 +2652,7 @@ fn persistent_pet_summon(
             return None;
         }
     }
-    if retry_after
-        .get(&(spell, player))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(spell, player)) {
         return None;
     }
     crate::combat::readiness::check_spell_readiness(
@@ -2919,13 +2794,10 @@ fn cast_decision(
     family: &str,
     spell: u32,
     target: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, EntityId)>,
+    _now: Instant,
 ) -> Option<MaintenanceDecision> {
-    if retry_after
-        .get(&(spell, target))
-        .is_some_and(|deadline| *deadline > now)
-    {
+    if retry_after.contains(&(spell, target)) {
         return None;
     }
     if let Err(reason) = crate::combat::readiness::check_spell_readiness(
@@ -2968,10 +2840,6 @@ fn readiness_reason(reason: crate::combat::readiness::SpellUnavailableReason) ->
         TargetNotAuthoritative => "target_not_authoritative",
         NotInWorld => "not_in_world",
     }
-}
-
-pub fn retry_deadline(now: Instant) -> Instant {
-    now + Duration::from_secs(5)
 }
 
 fn highest_known<'a>(snapshot: &Snapshot, family: &'a BuffFamilyPolicy) -> Option<&'a RankedSpell> {
@@ -3020,7 +2888,7 @@ pub fn routine_self_family_satisfied(snapshot: &Snapshot, player: EntityId, spel
 pub fn self_family_continuation(
     snapshot: &Snapshot,
     player: EntityId,
-    retry_after: &BTreeMap<(u32, EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, EntityId)>,
     now: Instant,
     observed_ready_at_ms: Option<u64>,
 ) -> Option<MaintenanceDecision> {
@@ -3178,13 +3046,14 @@ fn party_member_nearby(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn player_recovery_state(health: (u32, u32), mana: Option<(u32, u32)>) -> AuthoritativeState {
         let player = EntityId(7);
         let mut state = AuthoritativeState::default();
         state.session.in_world = true;
         state.session.character_guid = Some(player.0);
-        state.capabilities.class_id = Some(1);
+        state.capabilities.class_id = Some(if mana.is_some() { 2 } else { 1 });
         state.auras.by_entity.insert(player, BTreeMap::new());
         state.entities.0.insert(
             player,
@@ -3253,6 +3122,8 @@ mod tests {
             "Conjured Muffin",
             "Slitherskin Mackerel",
             "Roasted Boar Meat",
+            "Bear Steak",
+            "Roasted Quail Steak",
         ] {
             let kinds = recovery_kinds(&meta(name));
             assert!(kinds.food && !kinds.drink, "{name} should be food only");
@@ -3263,6 +3134,7 @@ mod tests {
             "Moonberry Juice",
             "Sweet Nectar",
             "Morning Glory Dew",
+            "Goldthorn Tea",
         ] {
             let kinds = recovery_kinds(&meta(name));
             assert!(kinds.drink && !kinds.food, "{name} should be drink only");
@@ -3312,7 +3184,7 @@ mod tests {
             .item_metadata
             .get_mut(&201)
             .unwrap()
-            .allowable_class = 1 << 1;
+            .allowable_class = 1 << 0;
         assert!(select_player_recovery_item(&Snapshot::from_state(&state)).is_none());
         let food = state.inventory.item_metadata.get_mut(&201).unwrap();
         food.allowable_class = 0;
@@ -3397,6 +3269,8 @@ mod tests {
         state.session.character_guid = Some(7);
         state.capabilities.class_id = Some(1);
         state.inventory.money = 5_000;
+        state.inventory.money_authoritative = true;
+        state.inventory.instances_authoritative = true;
         state.inventory.vendor = Some(vendor);
         state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
             vendor,
@@ -3545,12 +3419,12 @@ mod tests {
             spell,
             target: player,
         };
-        let no_retry = BTreeMap::new();
+        let no_retry = BTreeSet::new();
         state.auras.by_entity.entry(player).or_default(); // partial is not authoritative
         assert_ne!(select(&state, &no_retry), expected(61_847));
         observe_self_aura_snapshot(&mut state, None);
         assert_eq!(select(&state, &no_retry), expected(61_847));
-        let retry = BTreeMap::from([((61_847, player), now + Duration::from_secs(3))]);
+        let retry = BTreeSet::from([(61_847, player)]);
         assert_eq!(select(&state, &retry), MaintenanceDecision::Satisfied);
         state.capabilities.spell_cooldowns.insert(61_847, u64::MAX);
         assert_eq!(
@@ -3640,7 +3514,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
                 EntityId(7),
@@ -3662,7 +3536,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 None,
                 EntityId(7),
@@ -3674,7 +3548,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 None,
                 EntityId(7),
@@ -3696,7 +3570,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
                 EntityId(7),
@@ -3714,7 +3588,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
                 EntityId(7),
@@ -3739,7 +3613,7 @@ mod tests {
         assert_eq!(
             ranged_ammo_maintenance(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
                 EntityId(7),
@@ -3785,7 +3659,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3804,7 +3678,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 None
             ),
@@ -3815,7 +3689,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3827,7 +3701,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3838,7 +3712,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             )
@@ -3853,7 +3727,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3872,7 +3746,7 @@ mod tests {
             assert_eq!(
                 spell_reagent_restock(
                     &Snapshot::from_state(&state),
-                    &BTreeMap::new(),
+                    &BTreeSet::new(),
                     now,
                     Some(vendor),
                 ),
@@ -3893,7 +3767,7 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor),
             ),
@@ -3909,18 +3783,13 @@ mod tests {
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
             Some(MaintenanceDecision::QueryItem { item: 17_056 })
         );
-        let retrying = [(
-            (17_056, EntityId(0)),
-            Instant::now() + Duration::from_secs(5),
-        )]
-        .into_iter()
-        .collect();
+        let retrying = [(17_056, EntityId(0))].into_iter().collect();
         assert_eq!(
             spell_reagent_restock(
                 &Snapshot::from_state(&state),
@@ -3929,7 +3798,7 @@ mod tests {
                 Some(vendor),
             ),
             None,
-            "an item metadata query in backoff does not authorize purchase"
+            "a deferred item metadata query does not authorize purchase"
         );
     }
 
@@ -3938,7 +3807,7 @@ mod tests {
         let (state, vendor) = recovery_vendor_state();
         let decision = recovery_supply_restock(
             &Snapshot::from_state(&state),
-            &BTreeMap::new(),
+            &BTreeSet::new(),
             Instant::now(),
             Some(vendor),
         );
@@ -3957,7 +3826,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3971,7 +3840,7 @@ mod tests {
         let (mut state, vendor) = recovery_vendor_state();
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(
-            recovery_supply_restock(&snapshot, &BTreeMap::new(), Instant::now(), None),
+            recovery_supply_restock(&snapshot, &BTreeSet::new(), Instant::now(), None),
             None,
             "no vendor means no travel or purchase"
         );
@@ -3980,7 +3849,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -3992,7 +3861,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4013,7 +3882,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4046,7 +3915,7 @@ mod tests {
         );
         let decision = recovery_supply_restock(
             &Snapshot::from_state(&state),
-            &BTreeMap::new(),
+            &BTreeSet::new(),
             Instant::now(),
             Some(vendor),
         );
@@ -4084,7 +3953,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4118,7 +3987,21 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
+                Instant::now(),
+                Some(vendor)
+            ),
+            None,
+            "non-mana warrior never restocks mana potions"
+        );
+        state.capabilities.class_id = Some(2);
+        let player = state.entities.0.get_mut(&EntityId(7)).unwrap();
+        player.power_type = Some(0);
+        player.power = Some((50, 100));
+        assert_eq!(
+            recovery_supply_restock(
+                &Snapshot::from_state(&state),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4152,7 +4035,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4168,7 +4051,7 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
@@ -4177,8 +4060,144 @@ mod tests {
     }
 
     #[test]
+    fn unusable_health_potions_do_not_satisfy_the_usable_restock_floor() {
+        let (mut state, vendor) = recovery_vendor_state();
+        let mut potion = ItemTemplateMetadata {
+            name: "Healing Potion".into(),
+            item_class: 0,
+            subclass: 1,
+            use_spell_id: 123,
+            required_level: 5,
+            ..Default::default()
+        };
+        state.inventory.item_metadata.insert(117, potion.clone());
+        potion.required_level = 60;
+        state.inventory.item_metadata.insert(902, potion);
+        state.inventory.instances.insert(
+            EntityId(92),
+            InventoryItemInstance {
+                item: 902,
+                guid: EntityId(92),
+                backpack_slot: 23,
+                count: 10,
+            },
+        );
+        let decide = |state: &AuthoritativeState| {
+            recovery_supply_restock(
+                &Snapshot::from_state(state),
+                &BTreeSet::new(),
+                Instant::now(),
+                Some(vendor),
+            )
+        };
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::RecoveryVendorBuy { item: 117, .. })
+        ));
+        state
+            .inventory
+            .item_metadata
+            .get_mut(&902)
+            .unwrap()
+            .required_level = 10;
+        assert_eq!(decide(&state), None);
+        state.inventory.instances.clear();
+        state.inventory.money_authoritative = false;
+        assert_eq!(decide(&state), None);
+        state.inventory.money_authoritative = true;
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::RecoveryVendorBuy { item: 117, .. })
+        ));
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = None;
+        assert_eq!(decide(&state), None);
+    }
+
+    #[test]
+    fn recovery_counts_ignore_unusable_stacks_and_non_mana_drinks() {
+        let (mut state, vendor) = recovery_vendor_state();
+        let inv = &mut state.inventory;
+        let mut high_food = inv.item_metadata[&117].clone();
+        high_food.required_level = 60;
+        inv.item_metadata.insert(901, high_food);
+        inv.instances.insert(
+            EntityId(91),
+            InventoryItemInstance {
+                item: 901,
+                guid: EntityId(91),
+                backpack_slot: 23,
+                count: 20,
+            },
+        );
+        let decide = |state: &AuthoritativeState| {
+            recovery_supply_restock(
+                &Snapshot::from_state(state),
+                &BTreeSet::new(),
+                Instant::now(),
+                Some(vendor),
+            )
+        };
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::RecoveryVendorBuy { item: 117, .. })
+        ));
+        let inv = &mut state.inventory;
+        inv.item_metadata.get_mut(&901).unwrap().required_level = 1;
+        inv.item_metadata.get_mut(&901).unwrap().allowable_class = 1 << 1;
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::RecoveryVendorBuy { item: 117, .. })
+        ));
+        let inv = &mut state.inventory;
+        inv.item_metadata.get_mut(&901).unwrap().allowable_class = 0;
+        assert_eq!(decide(&state), None);
+        let inv = &mut state.inventory;
+        inv.item_metadata.insert(
+            901,
+            ItemTemplateMetadata {
+                name: "Refreshing Spring Water".into(),
+                item_class: 0,
+                subclass: 5,
+                use_spell_id: 1,
+                ..Default::default()
+            },
+        );
+        inv.vendor_inventory.as_mut().unwrap().offers[0].item = 901;
+        assert_eq!(decide(&state), None, "warrior must not buy water");
+        assert!(!recovery_supply_item_is_eligible(
+            &Snapshot::from_state(&state),
+            &state.inventory.item_metadata[&901]
+        ));
+        state.capabilities.class_id = Some(2);
+        let player = state.entities.0.get_mut(&EntityId(7)).unwrap();
+        player.power_type = Some(0);
+        player.power = Some((50, 100));
+        assert!(recovery_supply_item_is_eligible(
+            &Snapshot::from_state(&state),
+            &state.inventory.item_metadata[&901]
+        ));
+        assert_eq!(
+            decide(&state),
+            None,
+            "twenty usable drinks already satisfy reserve"
+        );
+        state.inventory.instances.clear();
+        assert!(matches!(
+            decide(&state),
+            Some(MaintenanceDecision::RecoveryVendorBuy { item: 901, .. })
+        ));
+        state.inventory.instances_authoritative = false;
+        assert_eq!(decide(&state), None);
+    }
+
+    #[test]
     fn refreshment_counts_as_both_food_and_drink_for_shared_maintenance() {
         let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(7);
+        state.capabilities.class_id = Some(8);
+        state.inventory.instances_authoritative = true;
+        authoritative_caster(&mut state, EntityId(7));
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(10);
         state.inventory.instances.insert(
             EntityId(81),
             wow_state::inventory::InventoryItemInstance {
@@ -4205,7 +4224,7 @@ mod tests {
     }
 
     #[test]
-    fn bandage_offer_establishes_a_restock_need_when_backpack_is_complete() {
+    fn bandage_offer_does_not_create_an_unsupported_automatic_purchase() {
         let (mut state, vendor) = recovery_vendor_state();
         state
             .inventory
@@ -4257,16 +4276,12 @@ mod tests {
         assert_eq!(
             recovery_supply_restock(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             ),
-            Some(MaintenanceDecision::RecoveryVendorBuy {
-                vendor,
-                item: 118,
-                slot: 3,
-                lots: 1,
-            })
+            None,
+            "automatic bandage use is not implemented"
         );
     }
 
@@ -4294,7 +4309,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false,
             ),
@@ -4313,7 +4328,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false,
             ),
@@ -4373,7 +4388,7 @@ mod tests {
 
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(
-            decide_next(&snapshot, &BTreeMap::new(), Instant::now(), false),
+            decide_next(&snapshot, &BTreeSet::new(), Instant::now(), false),
             MaintenanceDecision::UseItemOnItem {
                 item: 101,
                 item_guid: EntityId(101),
@@ -4382,10 +4397,7 @@ mod tests {
                 target_item_guid: EntityId(19),
             }
         );
-        let retry = [(5101, EntityId(19))]
-            .into_iter()
-            .map(|key| (key, Instant::now() + Duration::from_secs(20)))
-            .collect();
+        let retry = [(5101, EntityId(19))].into_iter().collect();
         assert_eq!(
             decide_next(&snapshot, &retry, Instant::now(), false),
             MaintenanceDecision::UseItemOnItem {
@@ -4420,7 +4432,7 @@ mod tests {
         assert_eq!(
             decide_next_with_nearby_vendor(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -4443,7 +4455,7 @@ mod tests {
         assert_eq!(
             decide_next_with_nearby_vendor(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -4465,7 +4477,7 @@ mod tests {
         assert_eq!(
             decide_next_with_nearby_vendor(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -4478,9 +4490,7 @@ mod tests {
             }
         );
 
-        let retry = [((u32::MAX, vendor), now + Duration::from_secs(10))]
-            .into_iter()
-            .collect();
+        let retry = [(u32::MAX, vendor)].into_iter().collect();
         assert_ne!(
             decide_next_with_nearby_vendor(
                 &Snapshot::from_state(&state),
@@ -4501,7 +4511,7 @@ mod tests {
         assert_ne!(
             decide_next_with_nearby_vendor(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -4621,7 +4631,7 @@ mod tests {
             },
         );
         let now = Instant::now();
-        let decide = |state: &AuthoritativeState, retry: &BTreeMap<(u32, EntityId), Instant>| {
+        let decide = |state: &AuthoritativeState, retry: &BTreeSet<(u32, EntityId)>| {
             decide_next_with_nearby_services(
                 &Snapshot::from_state(state),
                 retry,
@@ -4633,7 +4643,7 @@ mod tests {
             )
         };
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::TrainerList { trainer }
         );
 
@@ -4668,7 +4678,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::Satisfied,
             "a retained amount is not authority to spend"
         );
@@ -4678,7 +4688,7 @@ mod tests {
         state.inventory.money_authoritative = true;
         state.desync.suspect = true;
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::Satisfied,
             "suspect observations cannot authorize a purchase"
         );
@@ -4690,16 +4700,13 @@ mod tests {
             &state
         )));
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::TrainerBuy {
                 trainer,
                 spell: 200,
             }
         );
-        let purchase_pending = [(u32::MAX, trainer)]
-            .into_iter()
-            .map(|key| (key, now + Duration::from_secs(10)))
-            .collect();
+        let purchase_pending = [(u32::MAX, trainer)].into_iter().collect();
         assert_eq!(
             decide(&state, &purchase_pending),
             MaintenanceDecision::Satisfied
@@ -4708,12 +4715,12 @@ mod tests {
         state.capabilities.spells.insert(200);
         state.inventory.money = 1_999;
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::Satisfied
         );
         state.inventory.money = 2_000;
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::TrainerBuy {
                 trainer,
                 spell: 100,
@@ -4723,7 +4730,7 @@ mod tests {
         state.inventory.money = 50_000;
         state.trainer.trainer_type = Some(2);
         assert_eq!(
-            decide(&state, &BTreeMap::new()),
+            decide(&state, &BTreeSet::new()),
             MaintenanceDecision::Satisfied
         );
     }
@@ -4768,7 +4775,7 @@ mod tests {
         let decide = |state: &AuthoritativeState| {
             decide_next_with_nearby_services(
                 &Snapshot::from_state(state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 None,
@@ -4956,7 +4963,7 @@ mod tests {
         let select = |state: &AuthoritativeState, retry| {
             decide_next(&Snapshot::from_state(state), retry, now, false)
         };
-        let no_retry = BTreeMap::new();
+        let no_retry = BTreeSet::new();
         assert_eq!(
             select(&state, &no_retry),
             MaintenanceDecision::Cast {
@@ -4965,7 +4972,7 @@ mod tests {
                 target: player,
             }
         );
-        let retry = BTreeMap::from([((BATTLE_STANCE_SPELL, player), now + Duration::from_secs(3))]);
+        let retry = BTreeSet::from([(BATTLE_STANCE_SPELL, player)]);
         assert_eq!(select(&state, &retry), MaintenanceDecision::Satisfied);
         for form in [None, Some(17), Some(18), Some(19)] {
             state.entities.0.get_mut(&player).unwrap().shapeshift_form = form;
@@ -5039,7 +5046,7 @@ mod tests {
             hunter_pet_care(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now()
             )
             .is_none()
@@ -5050,7 +5057,7 @@ mod tests {
             hunter_pet_care(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now()
             )
             .is_none()
@@ -5065,7 +5072,7 @@ mod tests {
             hunter_pet_care(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now
             ),
             Some(MaintenanceDecision::Cast { spell: 883, .. })
@@ -5084,7 +5091,7 @@ mod tests {
             hunter_pet_care(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now
             ),
             Some(MaintenanceDecision::Cast { spell: 982, .. })
@@ -5094,7 +5101,7 @@ mod tests {
             hunter_pet_care(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now
             )
             .is_none()
@@ -5182,7 +5189,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5204,7 +5211,7 @@ mod tests {
         assert_ne!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5219,7 +5226,7 @@ mod tests {
         assert_ne!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5244,7 +5251,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5258,7 +5265,7 @@ mod tests {
         assert_ne!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5271,7 +5278,7 @@ mod tests {
         assert_ne!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -5293,7 +5300,7 @@ mod tests {
         });
         let now = Instant::now();
         assert_eq!(
-            pet_setup(&Snapshot::from_state(&state), &BTreeMap::new(), now),
+            pet_setup(&Snapshot::from_state(&state), &BTreeSet::new(), now),
             Some(MaintenanceDecision::PetReaction {
                 pet: EntityId(9),
                 reaction: 1
@@ -5301,7 +5308,7 @@ mod tests {
         );
         state.pet.reaction = Some(1);
         assert_eq!(
-            pet_setup(&Snapshot::from_state(&state), &BTreeMap::new(), now),
+            pet_setup(&Snapshot::from_state(&state), &BTreeSet::new(), now),
             Some(MaintenanceDecision::PetAutocast {
                 pet: EntityId(9),
                 spell: 2641,
@@ -5327,7 +5334,7 @@ mod tests {
         ];
         let now = Instant::now();
         assert_eq!(
-            pet_setup(&Snapshot::from_state(&state), &BTreeMap::new(), now),
+            pet_setup(&Snapshot::from_state(&state), &BTreeSet::new(), now),
             Some(MaintenanceDecision::PetAutocast {
                 pet: EntityId(9),
                 spell: 19505,
@@ -5336,7 +5343,7 @@ mod tests {
         );
         state.pet.abilities.remove(0);
         assert_eq!(
-            pet_setup(&Snapshot::from_state(&state), &BTreeMap::new(), now),
+            pet_setup(&Snapshot::from_state(&state), &BTreeSet::new(), now),
             Some(MaintenanceDecision::PetAutocast {
                 pet: EntityId(9),
                 spell: 2649,
@@ -5345,7 +5352,7 @@ mod tests {
         );
         state.group.lifecycle = GroupLifecycle::Active;
         assert_eq!(
-            pet_setup(&Snapshot::from_state(&state), &BTreeMap::new(), now),
+            pet_setup(&Snapshot::from_state(&state), &BTreeSet::new(), now),
             None
         );
     }
@@ -5385,7 +5392,7 @@ mod tests {
             gear_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now()
             ),
             None
@@ -5403,7 +5410,7 @@ mod tests {
             gear_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now()
             ),
             Some(MaintenanceDecision::EquipItem {
@@ -5440,7 +5447,7 @@ mod tests {
         };
         state.inventory.instances.insert(ring, row(ring, 23));
         let pick = |state: &AuthoritativeState| {
-            gear_upgrade(&Snapshot::from_state(state), player, &BTreeMap::new(), now)
+            gear_upgrade(&Snapshot::from_state(state), player, &BTreeSet::new(), now)
         };
         assert!(matches!(pick(&state), Some(MaintenanceDecision::EquipItem {
             item_guid, destination_slot: 10, ..
@@ -5495,7 +5502,7 @@ mod tests {
         };
         // Plain warrior armor is scored by protection alone; 4000 armor is 100 points.
         state.inventory.item_metadata.insert(101, armor(4000));
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let now = Instant::now();
         for (protection, equips) in [(4039, false), (4040, true), (4041, true)] {
             state.inventory.item_metadata.insert(100, armor(protection));
@@ -5594,7 +5601,7 @@ mod tests {
             }],
         };
         let now = Instant::now();
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next_with_nearby_services(
                 &Snapshot::from_state(state),
@@ -5731,7 +5738,7 @@ mod tests {
             },
         );
         let now = Instant::now();
-        let retry = BTreeMap::from([((0, vendor), now + Duration::from_secs(10))]);
+        let retry = BTreeSet::from([(0, vendor)]);
         assert_eq!(
             gear_vendor_upgrade(
                 &Snapshot::from_state(&state),
@@ -5812,7 +5819,7 @@ mod tests {
             gear_vendor_upgrade(
                 &snap,
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor)
             ),
@@ -5828,7 +5835,7 @@ mod tests {
             gear_vendor_upgrade(
                 &snap,
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor)
             ),
@@ -5860,7 +5867,7 @@ mod tests {
             Some(Irrelevant)
         );
         assert_eq!(
-            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeSet::new(), now, Some(vendor)),
             None
         );
         assert!(gear_ready_for_recovery_purchase(
@@ -5891,7 +5898,7 @@ mod tests {
             Some(PreferredBodyArmor)
         );
         assert_eq!(
-            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeSet::new(), now, Some(vendor)),
             Some(MaintenanceDecision::GearVendorBuy {
                 vendor,
                 item: 100,
@@ -5910,7 +5917,7 @@ mod tests {
             Some(Irrelevant)
         );
         assert_eq!(
-            gear_vendor_upgrade(&snap, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            gear_vendor_upgrade(&snap, EntityId(7), &BTreeSet::new(), now, Some(vendor)),
             None
         );
         state.group.lifecycle = GroupLifecycle::Active;
@@ -5954,7 +5961,7 @@ mod tests {
         assert_eq!(
             decide_next_with_nearby_services(
                 &snapshot,
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -5978,7 +5985,7 @@ mod tests {
         assert_eq!(
             decide_next_with_nearby_services(
                 &snapshot,
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 false,
                 Some(vendor),
@@ -5995,38 +6002,39 @@ mod tests {
         state.inventory.money = 1_099;
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(
-            recovery_supply_restock(&snapshot, &BTreeMap::new(), now, Some(vendor)),
+            recovery_supply_restock(&snapshot, &BTreeSet::new(), now, Some(vendor)),
             None
         );
     }
 
     #[test]
-    fn solo_price_checks_require_wallet_and_reserve_and_are_bounded_per_vendor() {
+    fn solo_price_checks_require_wallet_and_reserve_and_defer_per_vendor() {
         let (mut state, vendor, _) = gear_vendor_state();
         let player = EntityId(7);
         let now = Instant::now();
-        let retry = BTreeMap::from([(
-            (SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor),
-            now + SOLO_GEAR_PRICE_CHECK_INTERVAL,
-        )]);
-        let decide = |state: &AuthoritativeState, cooldown: &BTreeMap<_, _>, at| {
+        let retry = BTreeSet::from([(SOLO_GEAR_PRICE_CHECK_RETRY_KEY, vendor)]);
+        let decide = |state: &AuthoritativeState, deferred: &BTreeSet<_>, at| {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 player,
-                cooldown,
+                deferred,
                 at,
                 Some(vendor),
             )
         };
         state.inventory.money_authoritative = false;
-        assert_eq!(decide(&state, &BTreeMap::new(), now), None);
+        assert_eq!(decide(&state, &BTreeSet::new(), now), None);
         state.inventory.money_authoritative = true;
         state.inventory.money = 1;
-        assert_eq!(decide(&state, &BTreeMap::new(), now), None);
+        assert_eq!(decide(&state, &BTreeSet::new(), now), None);
         state.inventory.money = 10_000;
         assert_eq!(decide(&state, &retry, now), None);
         assert_eq!(
-            decide(&state, &retry, now + SOLO_GEAR_PRICE_CHECK_INTERVAL),
+            decide(&state, &retry, now + Duration::from_secs(86_400)),
+            None
+        );
+        assert_eq!(
+            decide(&state, &BTreeSet::new(), now),
             Some(MaintenanceDecision::GearVendorList { vendor })
         );
         state.inventory.vendor_inventory = Some(wow_state::inventory::VendorInventory {
@@ -6048,7 +6056,7 @@ mod tests {
         assert_eq!(
             decide(&state, &retry, now),
             Some(MaintenanceDecision::GearVendorList { vendor }),
-            "solo discretionary cooldown does not change group behavior"
+            "solo discretionary deferral does not change group behavior"
         );
     }
 
@@ -6058,7 +6066,7 @@ mod tests {
         let now = Instant::now();
         let snapshot = Snapshot::from_state(&state);
         assert_eq!(
-            gear_vendor_upgrade(&snapshot, EntityId(7), &BTreeMap::new(), now, Some(vendor)),
+            gear_vendor_upgrade(&snapshot, EntityId(7), &BTreeSet::new(), now, Some(vendor)),
             Some(MaintenanceDecision::GearVendorList { vendor })
         );
 
@@ -6070,7 +6078,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor)
             ),
@@ -6081,7 +6089,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor)
             ),
@@ -6137,7 +6145,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor),
             )
@@ -6220,7 +6228,7 @@ mod tests {
             gear_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now()
             ),
             Some(MaintenanceDecision::EquipItem {
@@ -6260,7 +6268,7 @@ mod tests {
         });
         let now = Instant::now();
         let player = EntityId(7);
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let buy = |state: &AuthoritativeState| {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
@@ -6320,10 +6328,7 @@ mod tests {
             Some(MaintenanceDecision::EquipItem { item: 101, .. })
         ));
         state.inventory.money = cash;
-        let pending = BTreeMap::from([
-            ((101, player), now + std::time::Duration::from_secs(15)),
-            ((100, player), now + std::time::Duration::from_secs(15)),
-        ]);
+        let pending = BTreeSet::from([(101, player), (100, player)]);
         assert!(
             equipment_decision(
                 &Snapshot::from_state(&state),
@@ -6384,7 +6389,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor),
             )
@@ -6420,7 +6425,7 @@ mod tests {
             gear_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now
             ),
             Some(MaintenanceDecision::EquipItem {
@@ -6434,7 +6439,7 @@ mod tests {
             gear_upgrade(
                 &Snapshot::from_state(&state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now
             ),
             None
@@ -6454,7 +6459,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 now,
                 Some(vendor),
             )
@@ -6517,7 +6522,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             )
@@ -6569,7 +6574,7 @@ mod tests {
             gear_vendor_upgrade(
                 &Snapshot::from_state(state),
                 EntityId(7),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 Some(vendor),
             )
@@ -6611,7 +6616,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -6630,7 +6635,7 @@ mod tests {
         state.inventory.items.clear();
         let decision = decide_next(
             &Snapshot::from_state(&state),
-            &BTreeMap::new(),
+            &BTreeSet::new(),
             Instant::now(),
             false,
         );
@@ -6648,7 +6653,7 @@ mod tests {
         assert!(matches!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -6659,7 +6664,7 @@ mod tests {
         assert!(matches!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -6674,10 +6679,10 @@ mod tests {
         let now = Instant::now();
         let snap = Snapshot::from_state(&state);
         assert!(matches!(
-            decide_next(&snap, &BTreeMap::new(), now, false),
+            decide_next(&snap, &BTreeSet::new(), now, false),
             MaintenanceDecision::SummonPet { spell: 697, .. }
         ));
-        let retry = BTreeMap::from([((697, EntityId(7)), now + Duration::from_secs(60))]);
+        let retry = BTreeSet::from([(697, EntityId(7))]);
         assert!(!matches!(
             decide_next(&snap, &retry, now, false),
             MaintenanceDecision::SummonPet { .. }
@@ -6700,7 +6705,7 @@ mod tests {
         assert!(matches!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -6720,7 +6725,7 @@ mod tests {
         assert!(matches!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -6770,7 +6775,7 @@ mod tests {
         ] {
             let mut state = confirmed_buff_state(class, level, &[spell], None);
             let select = |state: &AuthoritativeState| {
-                decide_next(&Snapshot::from_state(state), &BTreeMap::new(), now, true)
+                decide_next(&Snapshot::from_state(state), &BTreeSet::new(), now, true)
             };
             let expected = MaintenanceDecision::Cast {
                 family: family.into(),
@@ -6799,7 +6804,7 @@ mod tests {
             assert_ne!(
                 decide_next(
                     &Snapshot::from_state(&state),
-                    &BTreeMap::from([((spell, player), now + Duration::from_secs(5))]),
+                    &BTreeSet::from([(spell, player)]),
                     now,
                     true
                 ),
@@ -6847,7 +6852,7 @@ mod tests {
         let player = EntityId(7);
         let now = Instant::now();
         let mut state = confirmed_buff_state(8, 5, &[1459, 168], None);
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next(&Snapshot::from_state(state), &retry, now, true)
         };
@@ -6899,7 +6904,7 @@ mod tests {
         );
         state.capabilities.spell_cooldowns.insert(1459, u64::MAX);
         let now = Instant::now();
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next_with_nearby_services(
                 &Snapshot::from_state(state),
@@ -6949,7 +6954,7 @@ mod tests {
         let player = EntityId(7);
         let mut state = confirmed_buff_state(8, 5, &[1459, 168], None);
         let now = Instant::now();
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next(&Snapshot::from_state(state), &retry, now, true)
         };
@@ -7014,7 +7019,7 @@ mod tests {
             },
         );
         let now = Instant::now();
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next_with_nearby_services(
                 &Snapshot::from_state(state),
@@ -7070,7 +7075,7 @@ mod tests {
         let now = Instant::now();
         let mut state = confirmed_buff_state(8, 20, &[168, 7300, 7302], Some(168));
         let select = |state: &AuthoritativeState| {
-            decide_next(&Snapshot::from_state(state), &BTreeMap::new(), now, false)
+            decide_next(&Snapshot::from_state(state), &BTreeSet::new(), now, false)
         };
         assert_eq!(
             select(&state),
@@ -7178,7 +7183,7 @@ mod tests {
         let select = |state: &AuthoritativeState| {
             decide_next(
                 &Snapshot::from_state(state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false,
             )
@@ -7216,7 +7221,7 @@ mod tests {
         state.auras.by_entity.entry(EntityId(7)).or_default();
         let snap = Snapshot::from_state(&state);
         let now = Instant::now();
-        let retry = BTreeMap::new();
+        let retry = BTreeSet::new();
         assert_eq!(
             decide_next(&snap, &retry, now, false),
             MaintenanceDecision::Cast {
@@ -7256,6 +7261,8 @@ mod tests {
         state.capabilities.class_id = Some(8);
         state.capabilities.spells.extend([5504, 587]);
         authoritative_caster(&mut state, EntityId(7));
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(10);
+        state.inventory.instances_authoritative = true;
         state.auras.by_entity.entry(EntityId(7)).or_default();
         state.inventory.instances.insert(
             EntityId(70),
@@ -7279,7 +7286,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7296,7 +7303,7 @@ mod tests {
             .unwrap()
             .count = 1;
         let now = Instant::now();
-        let retry = BTreeMap::from([((5504, EntityId(7)), now + Duration::from_secs(10))]);
+        let retry = BTreeSet::from([(5504, EntityId(7))]);
         assert_eq!(
             decide_next(&Snapshot::from_state(&state), &retry, now, false),
             MaintenanceDecision::Cast {
@@ -7310,6 +7317,11 @@ mod tests {
     #[test]
     fn mage_supply_count_waits_for_backpack_templates_and_counts_refreshments_both_ways() {
         let mut state = AuthoritativeState::default();
+        state.session.character_guid = Some(7);
+        state.capabilities.class_id = Some(8);
+        state.inventory.instances_authoritative = true;
+        authoritative_caster(&mut state, EntityId(7));
+        state.entities.0.get_mut(&EntityId(7)).unwrap().level = Some(10);
         state.inventory.instances.insert(
             EntityId(71),
             wow_state::inventory::InventoryItemInstance {
@@ -7342,7 +7354,7 @@ mod tests {
         let mut state = warlock_with_active_pet();
         state.capabilities.spells.extend([6202, 20752]);
         let now = Instant::now();
-        let no_retry = BTreeMap::new();
+        let no_retry = BTreeSet::new();
         let decide = |state: &AuthoritativeState| {
             decide_next(&Snapshot::from_state(state), &no_retry, now, false)
         };
@@ -7385,7 +7397,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7404,7 +7416,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7438,7 +7450,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7465,7 +7477,7 @@ mod tests {
         assert_ne!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7479,21 +7491,25 @@ mod tests {
         );
     }
     #[test]
-    fn retry_backoff_defers_duplicate_cast_attempt() {
-        let mut state = AuthoritativeState::default();
-        state.session.in_world = true;
-        state.session.character_guid = Some(7);
-        state.capabilities.class_id = Some(8);
-        state.capabilities.spells.insert(1459);
-        state.auras.by_entity.entry(EntityId(7)).or_default();
+    fn deferred_cast_remains_ineligible_until_owner_removes_key() {
+        let state = confirmed_buff_state(8, 5, &[1459], None);
         let snap = Snapshot::from_state(&state);
         let now = Instant::now();
-        let mut retry = BTreeMap::new();
-        retry.insert((1459, EntityId(7)), now + Duration::from_secs(10));
+        let mut retry = BTreeSet::new();
+        retry.insert((1459, EntityId(7)));
         assert_eq!(
             decide_next(&snap, &retry, now, false),
             MaintenanceDecision::Satisfied
         );
+        assert_eq!(
+            decide_next(&snap, &retry, now + Duration::from_secs(86400), false),
+            MaintenanceDecision::Satisfied
+        );
+        retry.remove(&(1459, EntityId(7)));
+        assert!(matches!(
+            decide_next(&snap, &retry, now, false),
+            MaintenanceDecision::Cast { spell: 1459, .. }
+        ));
     }
 
     #[test]
@@ -7508,7 +7524,7 @@ mod tests {
         assert!(matches!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7539,7 +7555,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 false
             ),
@@ -7618,7 +7634,7 @@ mod tests {
         assert_eq!(
             decide_next(
                 &Snapshot::from_state(&state),
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 true
             ),

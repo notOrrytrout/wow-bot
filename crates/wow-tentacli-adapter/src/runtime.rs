@@ -98,6 +98,9 @@ fn parse_battleground_status(
         return None;
     }
     let queue_slot = u32::from_le_bytes(body[0..4].try_into().ok()?);
+    if !wow_state::battleground::valid_queue_slot(queue_slot) {
+        return None;
+    }
     if body.len() == 12 && body[4..12].iter().all(|byte| *byte == 0) {
         return Some(wow_state::battleground::BattlegroundQueueState {
             queue_slot,
@@ -105,6 +108,7 @@ fn parse_battleground_status(
             status: wow_state::battleground::BattlegroundQueueStatus::None,
             map_id: None,
             invite_timeout_ms: None,
+            invite_expires_at_ms: None,
             elapsed_time_ms: None,
             auto_leave_time_ms: None,
             team_alliance: None,
@@ -152,6 +156,7 @@ fn parse_battleground_status(
         status: wow_state::battleground::BattlegroundQueueStatus::from_raw(status_raw),
         map_id,
         invite_timeout_ms,
+        invite_expires_at_ms: None,
         elapsed_time_ms,
         auto_leave_time_ms,
         team_alliance,
@@ -439,6 +444,8 @@ pub struct ObjectObservationRuntime {
     quest_journal_observed: bool,
     known_inventory: Option<BTreeMap<u32, u32>>,
     known_inventory_instances: Option<Vec<InventoryItemInstance>>,
+    known_bank_items: Option<Vec<wow_state::inventory::BankItemInstance>>,
+    known_auction_owned: Vec<wow_state::inventory::AuctionOwnedEvidence>,
     known_backpack_free_slots: Option<u16>,
     known_controlled_mover: Option<EntityId>,
     last_controlled_position: Option<WorldPosition>,
@@ -487,6 +494,90 @@ fn periodic_damage(body: &[u8]) -> Option<(EntityId, EntityId, u32, u32)> {
 }
 
 impl ObjectObservationRuntime {
+    pub async fn auction_source_matches(&self, work: &wow_domain::AuctionSurplusWork) -> bool {
+        let guard = self.context.read().await;
+        let Some(player) = self.player_guid else {
+            return false;
+        };
+        let Some(map) = objects(&guard) else {
+            return false;
+        };
+        let Some(owner) = map.get(&PackedGuid(player.0)) else {
+            return false;
+        };
+        let Some(npc) = map.get(&PackedGuid(work.auctioneer.0)) else {
+            return false;
+        };
+        let player_at = object_to_entity(owner, object_names(&guard), self.map_id).position;
+        let observed_npc = object_to_entity(npc, object_names(&guard), self.map_id);
+        if !observed_npc
+            .npc_flags
+            .is_some_and(|flags| flags & 0x0020_0000 != 0)
+            || !observed_npc.interactable
+            || !player_at
+                .zip(observed_npc.position)
+                .is_some_and(|(from, to)| {
+                    from.map == to.map && from.point.distance(to.point) <= 5.0
+                })
+        {
+            return false;
+        }
+        let Some(backpack) =
+            observed_backpack_slots(owner).and_then(|slots| backpack_instances(slots, map, player))
+        else {
+            return false;
+        };
+        let Some(source) = backpack.iter().find(|item| {
+            item.guid == work.item_guid
+                && item.item == work.item
+                && item.count == work.count
+                && item.backpack_slot == work.slot
+        }) else {
+            return false;
+        };
+        let Some(object) = map.get(&PackedGuid(source.guid.0)) else {
+            return false;
+        };
+        let Some(life) =
+            object_lifecycle(&guard).and_then(|registry| registry.get(&PackedGuid(source.guid.0)))
+        else {
+            return false;
+        };
+        if life.is_removed() || life.created_at() != work.created_at {
+            return false;
+        }
+        let Some(proof) = auction_owned_evidence(object, source, player, life.created_at()) else {
+            return false;
+        };
+        player_money(owner) == Some(work.wallet)
+            && proof.flags == 0
+            && proof.duration == 0
+            && proof.random_property == 0
+            && !proof.has_enchant
+            && carried_counts(owner, &backpack, map, player)
+                .and_then(|items| items.get(&work.item).copied())
+                == Some(work.carried_before)
+    }
+
+    /// Current carried stock, money and exact former GUID absence after listing.
+    pub async fn auction_settlement(
+        &self,
+        work: &wow_domain::AuctionSurplusWork,
+    ) -> Option<(bool, u32, u64)> {
+        let guard = self.context.read().await;
+        let player = self.player_guid?;
+        let map = objects(&guard)?;
+        let owner = map.get(&PackedGuid(player.0))?;
+        let backpack = backpack_instances(observed_backpack_slots(owner)?, map, player)?;
+        let count = carried_counts(owner, &backpack, map, player)?
+            .get(&work.item)
+            .copied()
+            .unwrap_or_default();
+        let money = player_money(owner)?;
+        let absent = !map.contains_key(&PackedGuid(work.item_guid.0));
+        Some((absent, count, money))
+    }
+
     pub fn new() -> Result<Self> {
         let (processor, context) = new_processor_context()?;
         Ok(Self {
@@ -502,6 +593,8 @@ impl ObjectObservationRuntime {
             quest_journal_observed: false,
             known_inventory: None,
             known_inventory_instances: None,
+            known_bank_items: None,
+            known_auction_owned: Vec::new(),
             known_backpack_free_slots: None,
             known_controlled_mover: None,
             last_controlled_position: None,
@@ -526,6 +619,56 @@ impl ObjectObservationRuntime {
             world_initialized: false,
             last_transport: None,
             transport_observed: false,
+        })
+    }
+
+    /// Return conditional fields only from the matching server-observed object pose.
+    /// Projected movement cannot supply the missing fields.
+    pub async fn movement_wire_fields(
+        &self,
+        mover: EntityId,
+        position: WorldPosition,
+        flags: u32,
+    ) -> Option<crate::movement::MovementWireFields> {
+        use crate::movement::{MovementWireFields, TransportWireFields};
+        if self.map_id != position.map {
+            return None;
+        }
+        let guard = self.context.read().await;
+        let object = objects(&guard)?.get(&PackedGuid(mover.0))?;
+        let info = object.movement.as_ref()?.movement_info.as_ref()?;
+        let p = info.location.point;
+        if info.movement_flags.bits() != flags
+            || position.point != wow_domain::Vec3::new(p.x, p.y, p.z)
+            || position.orientation != info.location.direction
+        {
+            return None;
+        }
+        Some(MovementWireFields {
+            extra_flags: info.movement_extra_flags.bits(),
+            transport: info.taxi_info.as_ref().map(|t| TransportWireFields {
+                guid: EntityId(t.guid.0),
+                point: [
+                    t.location.point.x,
+                    t.location.point.y,
+                    t.location.point.z,
+                    t.location.direction,
+                ],
+                time: t.time,
+                seat: t.seat,
+                time2: t.time2,
+            }),
+            pitch: info.pitch,
+            fall_time: info.fall_time,
+            jump: info.jump_info.as_ref().map(|j| {
+                [
+                    j.vertical_speed,
+                    j.sin_angle,
+                    j.cos_angle,
+                    j.horizontal_speed,
+                ]
+            }),
+            spline_elevation: info.spline_elevation,
         })
     }
 
@@ -566,6 +709,8 @@ impl ObjectObservationRuntime {
         self.omitted_create_health.clear();
         self.known_inventory = None;
         self.known_inventory_instances = None;
+        self.known_bank_items = None;
+        self.known_auction_owned.clear();
         self.known_backpack_free_slots = None;
         self.known_controlled_mover = None;
         self.last_controlled_position = None;
@@ -717,8 +862,13 @@ impl ObjectObservationRuntime {
             }
         }
         if opcode == SMSG_BATTLEFIELD_STATUS
-            && let Some(queue) = parse_battleground_status(body)
+            && let Some(mut queue) = parse_battleground_status(body)
         {
+            queue.invite_expires_at_ms = queue.invite_timeout_ms.map(|duration| {
+                Millis::wall_clock_now()
+                    .0
+                    .saturating_add(u64::from(duration))
+            });
             observations.push(ProtocolObservation::BattlegroundQueue(queue));
         }
         if opcode == SMSG_PET_SPELLS
@@ -808,6 +958,8 @@ impl ObjectObservationRuntime {
             let guard = self.context.read().await;
             let mut inventory = None;
             let mut inventory_instances = None;
+            let mut bank_items = None;
+            let mut auction_owned = Vec::new();
             let mut permanent_enchants = BTreeMap::new();
             let map = objects(&guard);
             let inventory_started = measure.then(Instant::now);
@@ -898,7 +1050,19 @@ impl ObjectObservationRuntime {
                     && let Some(slots) = observed_backpack_slots(owner)
                 {
                     inventory_instances = backpack_instances(slots, map, player);
+                    bank_items = observed_base_bank_items(owner, map, player);
                     if let Some(backpack) = &inventory_instances {
+                        auction_owned = backpack
+                            .iter()
+                            .filter_map(|instance| {
+                                let entry = lifecycle?.get(&PackedGuid(instance.guid.0))?;
+                                if entry.is_removed() {
+                                    return None;
+                                }
+                                let object = map.get(&PackedGuid(instance.guid.0))?;
+                                auction_owned_evidence(object, instance, player, entry.created_at())
+                            })
+                            .collect();
                         inventory = carried_counts(owner, backpack, map, player);
                     }
                 }
@@ -1151,11 +1315,23 @@ impl ObjectObservationRuntime {
                 });
                 self.known_permanent_enchants = permanent_enchants;
             }
+            if self.known_bank_items != bank_items {
+                observations.push(ProtocolObservation::BankItemsObserved {
+                    items: bank_items.clone(),
+                });
+                self.known_bank_items = bank_items;
+            }
             observe_backpack_instances(
                 &mut self.known_inventory_instances,
                 inventory_instances,
                 &mut observations,
             );
+            if self.known_auction_owned != auction_owned {
+                observations.push(ProtocolObservation::AuctionOwnedObserved {
+                    items: auction_owned.clone(),
+                });
+                self.known_auction_owned = auction_owned;
+            }
         }
         for removed in self
             .known
@@ -1498,6 +1674,68 @@ fn owned_stack(map: &ObjectMap, player: EntityId, guid: u64) -> Option<(u32, u32
         item.entry_id().filter(|id| *id != 0)?,
         item_stack_count(item)?,
     ))
+}
+
+fn observed_base_bank_items(
+    owner: &Object,
+    map: &ObjectMap,
+    player: EntityId,
+) -> Option<Vec<wow_state::inventory::BankItemInstance>> {
+    let slots = match owner.player_fields.get(&PlayerField::BankSlot) {
+        Some(FieldValue::LongArray(slots)) if slots.len() == 28 => slots,
+        None if full_own_player_object(owner) => return Some(Vec::new()),
+        _ => return None,
+    };
+    let mut seen = BTreeSet::new();
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, guid)| guid.filter(|guid| *guid != 0).map(|guid| (offset, guid)))
+        .map(|(offset, guid)| {
+            if !seen.insert(guid) {
+                return None;
+            }
+            let (item, count) = owned_stack(map, player, guid)?;
+            Some(wow_state::inventory::BankItemInstance {
+                bank_slot: 39 + u8::try_from(offset).ok()?,
+                guid: EntityId(guid),
+                item,
+                count,
+            })
+        })
+        .collect()
+}
+
+fn auction_owned_evidence(
+    object: &Object,
+    instance: &InventoryItemInstance,
+    player: EntityId,
+    created_at: u64,
+) -> Option<wow_state::inventory::AuctionOwnedEvidence> {
+    if object.object_type_id() != ObjectTypeId::Item
+        || !item_owned_by(object, player)
+        || object.guid().0 != instance.guid.0
+    {
+        return None;
+    }
+    // Caller supplies a real lifecycle creation; stock owner-visible zero fields can be absent only on such an object.
+    let number = |field| match object.item_fields.get(&field) {
+        None => Some(0),
+        Some(value) => field_u32(value),
+    };
+    // Explicit enchantments remain fail-closed until a complete stock array parser is wired. Only omitted array on full owner create is proven empty.
+    let has_enchant = object.item_fields.contains_key(&ItemField::Enchantment);
+    Some(wow_state::inventory::AuctionOwnedEvidence {
+        guid: instance.guid,
+        item: instance.item,
+        count: instance.count,
+        backpack_slot: instance.backpack_slot,
+        created_at,
+        flags: number(ItemField::Flags)?,
+        duration: number(ItemField::Duration)?,
+        random_property: number(ItemField::RandomPropertiesId)? as i32,
+        has_enchant,
+    })
 }
 
 fn backpack_instances(
@@ -2006,7 +2244,7 @@ mod tests {
         ));
 
         let mut invited = vec![0; 39];
-        invited[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        invited[0..4].copy_from_slice(&0_u32.to_le_bytes());
         invited[6..10].copy_from_slice(&32_u32.to_le_bytes());
         invited[19..23].copy_from_slice(&2_u32.to_le_bytes());
         invited[23..27].copy_from_slice(&489_u32.to_le_bytes());
@@ -2018,14 +2256,15 @@ mod tests {
         assert!(matches!(
             observations.first(),
             Some(ProtocolObservation::BattlegroundQueue(queue))
-                if queue.queue_slot == 2
+                if queue.queue_slot == 0
                     && queue.status == wow_state::battleground::BattlegroundQueueStatus::WaitJoin
                     && queue.map_id == Some(489)
                     && queue.invite_timeout_ms == Some(60_000)
+                    && queue.invitation_is_live(Millis::wall_clock_now().0)
         ));
 
         let mut unknown = vec![0; 23];
-        unknown[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        unknown[0..4].copy_from_slice(&0_u32.to_le_bytes());
         unknown[19..23].copy_from_slice(&99_u32.to_le_bytes());
         let observations = runtime
             .observe(SMSG_BATTLEFIELD_STATUS, &unknown)
@@ -2038,7 +2277,7 @@ mod tests {
         ));
 
         let mut empty_slot = vec![0; 12];
-        empty_slot[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        empty_slot[0..4].copy_from_slice(&0_u32.to_le_bytes());
         let observations = runtime
             .observe(SMSG_BATTLEFIELD_STATUS, &empty_slot)
             .await
@@ -2074,6 +2313,11 @@ mod tests {
             assert!(parse_battleground_status(&body[..length - 1]).is_none());
         }
         assert!(parse_battleground_status(&[0; 23]).is_none());
+        for slot in [2_u32, 99, u32::MAX] {
+            let mut invalid = [0; 12];
+            invalid[..4].copy_from_slice(&slot.to_le_bytes());
+            assert!(parse_battleground_status(&invalid).is_none());
+        }
     }
 
     #[test]
@@ -3061,6 +3305,58 @@ mod tests {
         assert_eq!(info.spline_elevation, Some(2.75));
         assert_eq!(info.taxi_info.as_ref().unwrap().time2, Some(456));
         assert_eq!(info.jump_info.as_ref().unwrap().vertical_speed, 4.);
+        let p = info.location.point;
+        let position = WorldPosition {
+            map: 0,
+            point: wow_domain::Vec3::new(p.x, p.y, p.z),
+            orientation: info.location.direction,
+        };
+        drop(guard);
+        let fields = adapter
+            .movement_wire_fields(EntityId(42), position, 0x0620_1200)
+            .await
+            .unwrap();
+        assert_eq!(fields.extra_flags, 0x420);
+        assert_eq!(fields.pitch, Some(0.625));
+        assert_eq!(fields.fall_time, 0x1122_3344);
+        assert_eq!(fields.spline_elevation, Some(2.75));
+        assert_eq!(fields.transport.unwrap().time2, Some(456));
+        assert_eq!(fields.jump.unwrap()[0], 4.);
+        assert!(
+            adapter
+                .movement_wire_fields(EntityId(43), position, 0x0620_1200)
+                .await
+                .is_none()
+        );
+        assert!(
+            adapter
+                .movement_wire_fields(
+                    EntityId(42),
+                    WorldPosition { map: 1, ..position },
+                    0x0620_1200
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            adapter
+                .movement_wire_fields(EntityId(42), position, 0)
+                .await
+                .is_none()
+        );
+        assert!(
+            adapter
+                .movement_wire_fields(
+                    EntityId(42),
+                    WorldPosition {
+                        orientation: position.orientation + 0.1,
+                        ..position
+                    },
+                    0x0620_1200
+                )
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3681,6 +3977,76 @@ mod tests {
             output.pop(),
             Some(ProtocolObservation::InventoryInstancesUnavailable)
         ));
+    }
+
+    #[test]
+    fn auction_owned_evidence_preserves_bound_flags_and_rejects_wrong_owner() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::ObjectField;
+        let owner = EntityId(1);
+        let source = InventoryItemInstance {
+            item: 2589,
+            guid: EntityId(7),
+            count: 5,
+            backpack_slot: 23,
+        };
+        let mut object = inventory_object(source.guid.0, ObjectTypeId::Item);
+        object
+            .item_fields
+            .insert(ItemField::Owner, FieldValue::Long(2));
+        object
+            .item_fields
+            .insert(ItemField::StackCount, FieldValue::Integer(5));
+        object
+            .object_fields
+            .insert(ObjectField::Entry, FieldValue::Integer(2589));
+        assert!(auction_owned_evidence(&object, &source, owner, 1).is_none());
+        object
+            .item_fields
+            .insert(ItemField::Owner, FieldValue::Long(owner.0));
+        object
+            .item_fields
+            .insert(ItemField::Flags, FieldValue::Integer(1));
+        let proof = auction_owned_evidence(&object, &source, owner, 1).unwrap();
+        assert_eq!(proof.flags, 1);
+        assert_eq!(proof.created_at, 1);
+        assert_eq!(proof.guid, source.guid);
+        assert_eq!(proof.count, 5);
+    }
+
+    #[test]
+    fn base_bank_projection_requires_exact_owned_slot_objects() {
+        use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::ObjectField;
+        let owner = EntityId(1);
+        let mut player = inventory_object(owner.0, ObjectTypeId::Player);
+        let mut map = ObjectMap::default();
+        let mut slots = vec![None; 28];
+        slots[27] = Some(77);
+        player
+            .player_fields
+            .insert(PlayerField::BankSlot, FieldValue::LongArray(slots));
+        assert!(observed_base_bank_items(&player, &map, owner).is_none());
+        let mut item = inventory_object(77, ObjectTypeId::Item);
+        item.item_fields
+            .insert(ItemField::Owner, FieldValue::Long(2));
+        item.item_fields
+            .insert(ItemField::StackCount, FieldValue::Integer(3));
+        item.object_fields
+            .insert(ObjectField::Entry, FieldValue::Integer(42));
+        map.insert(PackedGuid(77), item);
+        assert!(observed_base_bank_items(&player, &map, owner).is_none());
+        map.get_mut(&PackedGuid(77))
+            .unwrap()
+            .item_fields
+            .insert(ItemField::Owner, FieldValue::Long(owner.0));
+        assert_eq!(
+            observed_base_bank_items(&player, &map, owner).unwrap(),
+            [wow_state::inventory::BankItemInstance {
+                bank_slot: 66,
+                guid: EntityId(77),
+                item: 42,
+                count: 3,
+            }]
+        );
     }
 
     #[test]

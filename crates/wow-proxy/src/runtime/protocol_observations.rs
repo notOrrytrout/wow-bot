@@ -130,6 +130,19 @@ mod tests {
         assert_eq!(metadata.name, "Conjured Frostwater");
         assert_eq!(metadata.use_spell_id, 1234);
         assert_eq!(metadata.equip_spell_ids, vec![7683]);
+        assert!(
+            metadata.auction_template.is_none(),
+            "old partial query cannot prove tradability"
+        );
+        packet.extend_from_slice(&value_u32(4)); // quest bonding
+        let Some(ProtocolObservation::ItemTemplate { metadata, .. }) = parse_item_template(&packet)
+        else {
+            panic!("extended item metadata expected");
+        };
+        let evidence = metadata.auction_template.unwrap();
+        assert_eq!(evidence.bonding, 4);
+        assert_eq!(evidence.flags, 0);
+        assert_eq!(evidence.stackable, 0);
     }
 
     #[test]
@@ -405,6 +418,39 @@ mod tests {
     }
 
     #[test]
+    fn attended_channel_end_uses_only_its_exact_realm_packet_and_character() {
+        use crate::configured_session::player::{CastActivity, ChannelHold};
+        let caster = EntityId(52);
+        let now = std::time::Instant::now();
+        let mut start = vec![1, 52];
+        start.extend(133_u32.to_le_bytes());
+        start.extend(u32::MAX.to_le_bytes());
+        let observation = parse_channel_start(&start).unwrap();
+        assert_eq!(
+            attended_cast_activity(MSG_CHANNEL_START, &observation, caster, 0, now),
+            Some(CastActivity::ChannelStart(ChannelHold::UntilRealmEnd))
+        );
+        let mut end = vec![1, 52, 0, 0, 0, 0];
+        let observation = parse_channel_update(&end).unwrap();
+        assert_eq!(
+            attended_cast_activity(MSG_CHANNEL_UPDATE, &observation, caster, 0, now),
+            Some(CastActivity::ChannelUpdate(None))
+        );
+        assert_eq!(
+            attended_cast_activity(MSG_CHANNEL_UPDATE, &observation, EntityId(53), 0, now),
+            None
+        );
+        assert_eq!(
+            attended_cast_activity(SMSG_SPELL_START, &observation, caster, 0, now),
+            None
+        );
+        end.push(0);
+        assert!(parse_channel_update(&end).is_none());
+        start.push(0);
+        assert!(parse_channel_start(&start).is_none());
+    }
+
+    #[test]
     fn single_and_multiple_quest_statuses_share_the_record_layout() {
         let mut entry = 77_u64.to_le_bytes().to_vec();
         entry.push(3);
@@ -645,11 +691,8 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_AURA_UPDATE_ALL: u32 = 0x0495;
     const SMSG_AURA_UPDATE: u32 = 0x0496;
     const SMSG_SPELL_COOLDOWN: u32 = 0x0134;
-    const SMSG_SPELL_START: u32 = 0x0131;
     const SMSG_SPELL_GO: u32 = 0x0132;
     const SMSG_SPELLLOGMISS: u32 = 0x024B;
-    const MSG_CHANNEL_START: u32 = 0x0139;
-    const MSG_CHANNEL_UPDATE: u32 = 0x013A;
     const SMSG_RESYNC_RUNES: u32 = 0x0487;
     const SMSG_UPDATE_COMBO_POINTS: u32 = 0x039D;
     const MSG_CORPSE_QUERY: u32 = 0x0216;
@@ -663,6 +706,7 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
     const SMSG_BINDPOINTUPDATE: u32 = 0x0155;
     const SMSG_RECEIVED_MAIL: u32 = 0x0285;
     const SMSG_SHOW_BANK: u32 = 0x01B8;
+    const SMSG_INVENTORY_CHANGE_FAILURE: u32 = 0x0112;
     const SMSG_GROUP_UNINVITE: u32 = 0x0077;
     const SMSG_GROUP_DESTROYED: u32 = 0x007C;
     const SMSG_GROUP_LIST: u32 = 0x007D;
@@ -692,6 +736,20 @@ pub(super) fn maintenance_observations(opcode: u32, body: &[u8]) -> Vec<Protocol
         SMSG_BINDPOINTUPDATE => parse_homebind(body).into_iter().collect(),
         SMSG_RECEIVED_MAIL if body == [0, 0, 0, 0] => vec![ProtocolObservation::NewMailObserved],
         SMSG_SHOW_BANK => parse_bank_opened(body).into_iter().collect(),
+        SMSG_INVENTORY_CHANGE_FAILURE => {
+            // Stock SMSG_INVENTORY_CHANGE_FAILURE: code + source GUID + target GUID + bag subclass.
+            if body.len() >= 18 && body[0] != 0 {
+                u64_le_at(body, 1)
+                    .filter(|guid| *guid != 0)
+                    .map(|guid| ProtocolObservation::BankItemTransferRejected {
+                        item_guid: EntityId(guid),
+                    })
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
         SMSG_INITIAL_SPELLS => parse_initial_spells(body).into_iter().collect(),
         SMSG_LEARNED_SPELL => u32_le_at(body, 0)
             .filter(|spell| *spell != 0)
@@ -775,7 +833,8 @@ fn group_roster_observation(body: &[u8]) -> ProtocolObservation {
 // Damage doesn't establish melee vs ranged; preferences may be ambiguous.
 fn observed_group_role(flags: u8, roles: u8) -> Option<String> {
     match (flags & 2 != 0, roles & 0x0e) {
-        (true, _) | (false, 2) => Some("tank"),
+        (true, _) => Some("main tank"),
+        (false, 2) => Some("tank"),
         (false, 4) => Some("healer"),
         (false, 8) => Some("damage"),
         _ => None,
@@ -935,6 +994,46 @@ mod group_loot_observation_tests {
     }
 
     #[test]
+    fn wire_main_tank_beats_closer_ordinary_tank_for_healer_follow() {
+        use wow_state::entities::{EntityKind, EntityState};
+        let body = group_list(4);
+        let mut roster = parse_group_roster(&body).expect("wire roster");
+        roster.members[1].online = true;
+        roster.members[1].role = observed_group_role(0, 2);
+        roster.leader = EntityId(8);
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(1);
+        state.position.player = Some(wow_domain::WorldPosition::default());
+        for (id, distance) in [(EntityId(7), 25.0), (EntityId(8), 8.0)] {
+            let mut position = wow_domain::WorldPosition::default();
+            position.point.x = distance;
+            state.entities.0.insert(
+                id,
+                EntityState {
+                    id,
+                    kind: EntityKind::Player,
+                    health: Some((100, 100)),
+                    position: Some(position),
+                    ..Default::default()
+                },
+            );
+        }
+        state.group.update_roster(roster);
+        let snapshot = wow_state::Snapshot::from_state(&state);
+        assert_eq!(
+            wow_policy::group::follow::follow_anchor(
+                &snapshot,
+                EntityId(1),
+                wow_domain::GroupRole::Healer
+            )
+            .unwrap()
+            .member,
+            EntityId(7)
+        );
+    }
+
+    #[test]
     fn group_list_projects_only_the_server_roster_and_clears_invalid_evidence() {
         use wow_state::group::GroupLootMethod;
         let body = group_list(4);
@@ -950,7 +1049,9 @@ mod group_loot_observation_tests {
         assert_eq!(roster.self_role.as_deref(), Some("healer"));
         assert_eq!(roster.loot_method, GroupLootMethod::NeedBeforeGreed);
         assert!(roster.members[0].online);
-        assert_eq!(roster.members[0].role.as_deref(), Some("tank"));
+        assert_eq!(roster.members[0].role.as_deref(), Some("main tank"));
+        assert_eq!(observed_group_role(0, 2).as_deref(), Some("tank"));
+        assert_eq!(observed_group_role(4, 0), None); // main assist is not off-tank
         assert!(!roster.members[1].online);
         assert!(
             matches!(maintenance_observations(0x007d, &group_list(9)).as_slice(),
@@ -1306,7 +1407,8 @@ fn parse_item_template(body: &[u8]) -> Option<ProtocolObservation> {
     }
     offset = offset.checked_add(4)?; // display id
     let quality = read_u32(body, &mut offset)?;
-    offset = offset.checked_add(8)?; // flags, flags2
+    let flags = read_u32(body, &mut offset)?;
+    let flags2 = read_u32(body, &mut offset)?;
     read_u32(body, &mut offset)?; // buy price
     let sell_price = read_u32(body, &mut offset)?;
     let inventory_type = read_u32(body, &mut offset)?;
@@ -1314,7 +1416,9 @@ fn parse_item_template(body: &[u8]) -> Option<ProtocolObservation> {
     read_u32(body, &mut offset)?; // allowable race
     let item_level = read_u32(body, &mut offset)?;
     let required_level = read_u32(body, &mut offset)?;
-    offset = offset.checked_add(4 * 9)?; // skill, spell, reputation and stack fields
+    offset = offset.checked_add(4 * 7)?; // skill, spell, reputation fields
+    let max_count = read_u32(body, &mut offset)? as i32;
+    let stackable = read_u32(body, &mut offset)? as i32;
     let container_slots = read_u32(body, &mut offset)?;
     let stat_count = read_u32(body, &mut offset)?.min(10) as usize;
     let mut stats = Vec::with_capacity(stat_count);
@@ -1353,6 +1457,15 @@ fn parse_item_template(body: &[u8]) -> Option<ProtocolObservation> {
     Some(ProtocolObservation::ItemTemplate {
         item,
         metadata: wow_state::inventory::ItemTemplateMetadata {
+            auction_template: read_u32(body, &mut offset).map(|bonding| {
+                wow_state::inventory::AuctionTemplateEvidence {
+                    flags,
+                    flags2,
+                    max_count,
+                    stackable,
+                    bonding,
+                }
+            }),
             name: names.into_iter().next().unwrap_or_default(),
             item_class,
             subclass,
@@ -1382,6 +1495,57 @@ fn parse_creature_killed(body: &[u8]) -> Option<ProtocolObservation> {
         .then_some(ProtocolObservation::CreatureKilled { killer, victim })
 }
 
+const SMSG_SPELL_START: u32 = 0x0131;
+const MSG_CHANNEL_START: u32 = 0x0139;
+const MSG_CHANNEL_UPDATE: u32 = 0x013A;
+
+/// The existing realm decoder produces one ordered cast/channel observation.
+/// A zero channel update clears only a previously started channel. -1 is
+/// the realm's indefinite channel, not a 49-day local timer.
+pub(super) fn attended_cast_activity(
+    opcode: u32,
+    observation: &ProtocolObservation,
+    player: EntityId,
+    wall_ms: u64,
+    now: std::time::Instant,
+) -> Option<crate::configured_session::player::CastActivity> {
+    use crate::configured_session::player::{CastActivity, ChannelHold};
+    let deadline = |end: u64| {
+        now.checked_add(std::time::Duration::from_millis(
+            end.saturating_sub(wall_ms),
+        ))
+    };
+    match observation {
+        ProtocolObservation::CastStarted {
+            caster,
+            started_at_ms,
+            ends_at_ms,
+            ..
+        } if *caster == player => match opcode {
+            SMSG_SPELL_START => Some(CastActivity::CastUntil(deadline(*ends_at_ms)?)),
+            MSG_CHANNEL_START
+                if ends_at_ms.checked_sub(*started_at_ms) == Some(u64::from(u32::MAX)) =>
+            {
+                Some(CastActivity::ChannelStart(ChannelHold::UntilRealmEnd))
+            }
+            MSG_CHANNEL_START => Some(CastActivity::ChannelStart(ChannelHold::Until(deadline(
+                *ends_at_ms,
+            )?))),
+            _ => None,
+        },
+        ProtocolObservation::CastUpdated { caster, ends_at_ms }
+            if *caster == player && opcode == MSG_CHANNEL_UPDATE =>
+        {
+            Some(CastActivity::ChannelUpdate(if *ends_at_ms == 0 {
+                None
+            } else {
+                Some(ChannelHold::Until(deadline(*ends_at_ms)?))
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn parse_spell_start(body: &[u8]) -> Option<ProtocolObservation> {
     let mut offset = 0usize;
     read_packed_guid(body, &mut offset)?; // cast item or caster
@@ -1407,6 +1571,9 @@ fn parse_channel_start(body: &[u8]) -> Option<ProtocolObservation> {
     let caster = EntityId(read_packed_guid(body, &mut offset)?);
     let spell = read_u32(body, &mut offset)?;
     let duration_ms = read_u32(body, &mut offset)?;
+    if offset != body.len() {
+        return None;
+    }
     cast_started(caster, spell, duration_ms)
 }
 
@@ -1429,7 +1596,7 @@ fn parse_channel_update(body: &[u8]) -> Option<ProtocolObservation> {
     let mut offset = 0usize;
     let caster = EntityId(read_packed_guid(body, &mut offset)?);
     let remaining_ms = read_u32(body, &mut offset)?;
-    if caster.0 == 0 {
+    if caster.0 == 0 || offset != body.len() {
         return None;
     }
     let ends_at_ms = if remaining_ms == 0 {

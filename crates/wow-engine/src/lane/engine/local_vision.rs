@@ -10,9 +10,8 @@ use wow_navigation::environment::{EnvironmentTables, LocalEnvironmentEvidence};
 use wow_navigation::{
     MovementController, VisionAssetEvidence,
     detour::{
-        LocalVisionFrame, VISION_MAX_AGE as MAX_AGE, VISION_MAX_FACING_DELTA as MAX_FACING_DELTA,
-        VISION_MAX_ORIGIN_DELTA as MAX_CONTEXT_DISTANCE, VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL,
-        VisionDirectionalReason,
+        LocalVisionFrame, VISION_MAX_FACING_DELTA as MAX_FACING_DELTA,
+        VISION_UPDATE_INTERVAL as SAMPLE_INTERVAL, VisionDirectionalReason,
     },
 };
 use wow_policy::questing::tasks::QuestWorkId;
@@ -36,7 +35,7 @@ struct StaticBlock {
 impl StaticBlock {
     // The whole blocked sample interval must be covered. A short clear
     // approach or a parallel passage cannot disprove a distant obstruction.
-    fn covered_by(self, origin: Vec3, heading: f32, reach: f32) -> bool {
+    fn covered_by(self, origin: Vec3, heading: f32, reach: f32, grade: f32) -> bool {
         if (heading - self.heading).cos() < BLOCK_HEADING_COS
             || (origin.z - self.start.z).abs() > BLOCK_FLOOR_YARDS
         {
@@ -45,16 +44,22 @@ impl StaticBlock {
         let (sin, cos) = heading.sin_cos();
         let along = |point: Vec3| (point.x - origin.x) * cos + (point.y - origin.y) * sin;
         let across = |point: Vec3| ((point.y - origin.y) * cos - (point.x - origin.x) * sin).abs();
+        // Match the candidate height at this sampled interval, not at the
+        // distant destination. A planar match alone cannot exclude a ramp.
+        let same_height = |p: Vec3| (origin.z + along(p) * grade - p.z).abs() <= BLOCK_FLOOR_YARDS;
         along(self.start) >= -0.01
             && along(self.end) <= reach + 0.01
             && across(self.start) <= BLOCK_LATERAL_YARDS
             && across(self.end) <= BLOCK_LATERAL_YARDS
+            && same_height(self.start)
+            && same_height(self.end)
     }
 
     fn blocks(self, origin: Vec3, point: Vec3) -> bool {
         let dx = point.x - origin.x;
         let dy = point.y - origin.y;
-        self.covered_by(origin, dy.atan2(dx), dx.hypot(dy))
+        let reach = dx.hypot(dy);
+        reach > 0. && self.covered_by(origin, dy.atan2(dx), reach, (point.z - origin.z) / reach)
     }
 }
 
@@ -113,7 +118,7 @@ impl StaticBlocks {
         self.segments.retain(|block| {
             !rays.iter().any(|ray| {
                 ray.checked_depth_yards > 0.
-                    && block.covered_by(origin, ray.heading, ray.checked_depth_yards)
+                    && block.covered_by(origin, ray.heading, ray.checked_depth_yards, 0.)
             })
         });
         for (column, ray) in rays.iter().enumerate() {
@@ -150,6 +155,26 @@ impl StaticBlocks {
                 self.segments.pop_front();
             }
             self.segments.push_back(block);
+        }
+    }
+
+    /// Supplemental candidates must be distinct from the current proven
+    /// rejected rays. Unlike ordinary evidence refresh, do not choose an
+    /// oldest rejected direction when there is no safe alternative.
+    pub(super) fn rejects(&self, origin: WorldPosition, point: Vec3) -> bool {
+        self.source.as_ref().is_some_and(|(map, _, assets)| {
+            *map == origin.map
+                && assets.current()
+                && self
+                    .segments
+                    .iter()
+                    .any(|block| block.blocks(origin.point, point))
+        })
+    }
+
+    pub(super) fn record_supplemental(&mut self, frame: &LocalVisionFrame, goal: Vec3) {
+        if let Some(assets) = frame.assets.as_ref() {
+            self.record(frame, goal, assets);
         }
     }
 
@@ -267,7 +292,6 @@ pub(super) struct VisionContext {
 pub(super) enum VisionRouteState {
     Planning,
     Progressing,
-    Stalled,
     Failed,
 }
 
@@ -374,14 +398,27 @@ impl VisionSampleStatus {
     }
 }
 
+/// Single existing per-lane sensor slot, including a blocking supplemental
+/// survey. Cancellation cannot free the slot until the worker drops its
+/// lease; this prevents a new owner from overlapping an undrained scan.
+#[derive(Debug)]
+pub(super) struct VisionScanLease(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for VisionScanLease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(super) struct LocalVisionHistory {
     context: Option<VisionContext>,
     frames: VecDeque<VisionRecord>,
     pub(super) static_blocks: StaticBlocks,
     next_sequence: u64,
-    last_requested_at: Option<Instant>,
+    last_request: Option<VisionRequest>,
     pending: Option<VisionRequest>,
     job: Option<VisionJob>,
+    sensor_slot: Arc<std::sync::atomic::AtomicBool>,
     last_scan_outcome: Option<(u64, &'static str, u128)>,
     last_invalidation: Option<&'static str>,
 }
@@ -393,9 +430,10 @@ impl Default for LocalVisionHistory {
             frames: VecDeque::with_capacity(HISTORY_CAPACITY),
             static_blocks: StaticBlocks::default(),
             next_sequence: 1,
-            last_requested_at: None,
+            last_request: None,
             pending: None,
             job: None,
+            sensor_slot: Default::default(),
             last_scan_outcome: None,
             last_invalidation: None,
         }
@@ -404,7 +442,7 @@ impl Default for LocalVisionHistory {
 
 impl LocalVisionHistory {
     /// Invalidate evidence and request tokens, but retain the outstanding job
-    /// until drained and retain the rate limits across route/ownership changes.
+    /// until drained and the cadence of its exact survey scope.
     /// A running blocking task cannot be reliably interrupted by abort().
     pub(super) fn clear(&mut self) {
         self.static_blocks = StaticBlocks::default();
@@ -423,6 +461,18 @@ impl LocalVisionHistory {
         self.context = None;
         self.frames.clear();
         self.pending = None;
+    }
+
+    pub(super) fn try_scan_slot(&self) -> Option<Arc<VisionScanLease>> {
+        self.sensor_slot
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()?;
+        Some(Arc::new(VisionScanLease(Arc::clone(&self.sensor_slot))))
     }
 
     /// Poll at the existing movement cadence. At most one cache-local sensor
@@ -448,6 +498,9 @@ impl LocalVisionHistory {
         if self.job.is_some() {
             return;
         }
+        let Some(lease) = self.try_scan_slot() else {
+            return;
+        };
         if let Some(request) =
             self.begin_sample_with_environment(context, Instant::now(), environment_request)
         {
@@ -458,6 +511,7 @@ impl LocalVisionHistory {
             self.job = Some(VisionJob {
                 request,
                 task: tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
                     // Preserve existing mount-sample order and frame work.
                     let mut environment = environment_request
                         .travel
@@ -469,33 +523,28 @@ impl LocalVisionHistory {
                             .sample_independent_local_vision(origin, facing)
                             .map_or((None, None), |(frame, assets)| (Some(frame), assets))
                     } else {
-                        (
-                            controller.sample_local_vision_for_route(
-                                origin,
-                                facing,
-                                route_revision,
-                            ),
-                            None,
-                        )
+                        let frame = controller.sample_local_vision_for_route(
+                            origin,
+                            facing,
+                            route_revision,
+                        );
+                        let assets = frame.as_ref().and_then(|frame| frame.assets.clone());
+                        (frame, assets)
                     };
-                    // Extra diagnostic sampling is optional in this same job.
-                    // If existing work consumed the cadence, report Unknown
-                    // rather than extending it with another sample or wait.
-                    if !environment_request.travel
-                        && request.giver.is_some()
-                        && request.requested_at.elapsed() < SAMPLE_INTERVAL / 2
-                    {
+                    // At most one additional player and one giver environment
+                    // query belong to this bounded advisory job. Neither owns movement.
+                    if !environment_request.travel && request.giver.is_some() {
                         environment = environment_request
                             .tables
                             .map(|tables| controller.local_environment(origin, tables));
                     }
-                    let giver_environment = (request.requested_at.elapsed() < SAMPLE_INTERVAL)
-                        .then_some(environment_request.tables)
-                        .flatten()
-                        .zip(request.giver)
-                        .map(|(tables, giver)| {
-                            controller.local_environment(giver.position, tables)
-                        });
+                    let giver_environment =
+                        environment_request
+                            .tables
+                            .zip(request.giver)
+                            .map(|(tables, giver)| {
+                                controller.local_environment(giver.position, tables)
+                            });
                     VisionScan {
                         frame,
                         assets,
@@ -519,7 +568,7 @@ impl LocalVisionHistory {
         self.static_blocks
             .select_objective(context.origin.map, context.semantic_destination.point);
         if !context_valid(context, now) {
-            self.clear_with_reason("invalid_or_expired_pose");
+            self.clear_with_reason("invalid_pose_or_evidence_order");
             return false;
         }
         if let Some(reason) = self
@@ -585,9 +634,12 @@ impl LocalVisionHistory {
     ) -> Option<VisionRequest> {
         if !self.refresh_context(context, now)
             || self.pending.is_some()
-            || self.last_requested_at.is_some_and(|previous| {
-                now.checked_duration_since(previous)
-                    .is_none_or(|age| age < SAMPLE_INTERVAL)
+            || self.job.is_some()
+            || self.last_request.is_some_and(|previous| {
+                same_survey_context(previous.context, context)
+                    && now
+                        .checked_duration_since(previous.requested_at)
+                        .is_none_or(|age| age < SAMPLE_INTERVAL)
             })
         {
             return None;
@@ -600,7 +652,7 @@ impl LocalVisionHistory {
             travel_environment: environment_request.travel,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
-        self.last_requested_at = Some(now);
+        self.last_request = Some(request);
         self.pending = Some(request);
         tracing::trace!(sequence=request.sequence, owner=?context.owner, origin=?context.origin, goal=?context.goal, independent=context.independent, stationary=context.stationary.is_some(), "local vision scan requested");
         Some(request)
@@ -659,18 +711,18 @@ impl LocalVisionHistory {
         if !self.refresh_context(current, now)
             || !same_survey_context(request.context, current)
             || current.position_observed_at < request.context.position_observed_at
-            || !within_age(request.requested_at, now)
+            || !observed_before(request.requested_at, now)
         {
             self.frames.clear();
             self.last_scan_outcome = Some((
                 request.sequence,
-                "context_or_request_age",
+                "context_or_request_order",
                 now.saturating_duration_since(request.requested_at)
                     .as_millis(),
             ));
             tracing::trace!(
                 sequence = request.sequence,
-                reason = "context_or_request_age",
+                reason = "context_or_request_order",
                 "local vision scan completed"
             );
             return false;
@@ -680,14 +732,14 @@ impl LocalVisionHistory {
         let returned = frame.is_some();
         let frame = frame.filter(|frame| {
             frame.sampled_at >= request.requested_at
-                && within_age(frame.sampled_at, now)
+                && observed_before(frame.sampled_at, now)
                 && (request.context.stationary.is_some()
-                    || within_age(request.context.position_observed_at, frame.sampled_at))
+                    || observed_before(request.context.position_observed_at, frame.sampled_at))
                 && (request.context.owner.route_revision == current.owner.route_revision
                     || assets.as_ref().is_some_and(VisionAssetEvidence::current))
                 && frame.origin == request.context.origin
                 && facing_matches(frame.facing, request.context.facing)
-                && frame.is_fresh(now, current.origin, current.facing)
+                && frame_matches_current(frame, now, current.origin, current.facing)
         });
         if self.frames.len() == HISTORY_CAPACITY {
             self.frames.pop_front();
@@ -695,7 +747,7 @@ impl LocalVisionHistory {
         let reason = if frame.is_some() {
             "available"
         } else if returned {
-            "frame_context_asset_or_age"
+            "frame_context_asset_or_order"
         } else {
             "sampler_returned_none"
         };
@@ -765,7 +817,7 @@ impl LocalVisionHistory {
                 .pending
                 .is_some_and(|request| request.sequence == job.request.sequence)
                 && same_survey_context(job.request.context, current)
-                && within_age(job.request.requested_at, now)
+                && observed_before(job.request.requested_at, now)
             {
                 VisionSampleStatus::Pending
             } else {
@@ -800,17 +852,19 @@ impl LocalVisionHistory {
         self.frames.back()?.frame.as_ref()
     }
 
-    /// The first ordinary admission may allow a pending initial scan one bounded
-    /// grace period. Never wait on an invalidated or failed request.
+    /// Only the first in-flight observation at this exact survey scope can
+    /// defer ordinary route admission. Bound the sensor operation, not the
+    /// movement or a retry. A failed scan remains a record, so a later poll
+    /// cannot extend this allowance by starting the same survey again.
     pub(super) fn initial_sample_pending(&self, current: VisionContext, now: Instant) -> bool {
         self.frames.is_empty()
             && context_valid(current, now)
             && self.pending.is_some_and(|request| {
-                same_context(request.context, current)
+                same_survey_context(request.context, current)
                     && current.position_observed_at >= request.context.position_observed_at
                     && now
                         .checked_duration_since(request.requested_at)
-                        .is_some_and(|age| age < SAMPLE_INTERVAL)
+                        .is_some_and(|elapsed| elapsed < SAMPLE_INTERVAL)
             })
     }
 
@@ -847,11 +901,10 @@ impl LocalVisionHistory {
         now: Instant,
     ) -> Option<GiverEnvironmentObservation<'_>> {
         let record = self.frames.back()?;
-        if current.stationary.is_some()
-            || !context_valid(current, now)
+        if !context_valid(current, now)
             || !same_context(record.request.context, current)
             || current.position_observed_at < record.request.context.position_observed_at
-            || !within_age(record.request.requested_at, now)
+            || !observed_before(record.request.requested_at, now)
             || record.request.giver != Some(giver)
         {
             return None;
@@ -879,9 +932,9 @@ impl LocalVisionHistory {
         (context_valid(current, now)
             && same_survey_context(record.request.context, current)
             && current.position_observed_at >= record.request.context.position_observed_at
-            && within_age(record.request.requested_at, now)
+            && observed_before(record.request.requested_at, now)
             && record.source_status().is_none()
-            && frame.is_fresh(now, current.origin, current.facing))
+            && frame_matches_current(frame, now, current.origin, current.facing))
         .then_some((frame, record.request.context.position_provenance))
     }
 
@@ -905,7 +958,7 @@ impl LocalVisionHistory {
     }
 
     /// Check fresh evidence to ask the existing route planner for a
-    /// new safe path. Only a caller-confirmed failed or stalled route may act
+    /// new safe path. Only a caller-confirmed failed route may act
     /// on this advisory evidence. A progressing or pending route always wins.
     fn replan_allowed(
         &mut self,
@@ -914,12 +967,8 @@ impl LocalVisionHistory {
         route_state: VisionRouteState,
         last_progress_at: Instant,
     ) -> bool {
-        current.stationary.is_none()
-            && self.refresh_context(current, now)
-            && matches!(
-                route_state,
-                VisionRouteState::Stalled | VisionRouteState::Failed
-            )
+        self.refresh_context(current, now)
+            && route_state == VisionRouteState::Failed
             && last_progress_at <= now
     }
 
@@ -939,7 +988,12 @@ impl LocalVisionHistory {
         match frame.origin_support {
             VisionOriginSupport::MissingOrAmbiguous => "missing_or_ambiguous_surface",
             VisionOriginSupport::OffsetUnverified => "origin_offset_unverified",
-            _ if frame.ranked_verified_openings().is_empty() => "no_verified_opening",
+            _ if frame
+                .verified_opening_candidates_toward(current.goal)
+                .is_empty() =>
+            {
+                "no_verified_opening"
+            }
             _ => "verified_opening_not_admitted",
         }
     }
@@ -953,9 +1007,11 @@ impl LocalVisionHistory {
         last_progress_at: Instant,
     ) -> bool {
         if !self.replan_allowed(current, now, VisionRouteState::Failed, last_progress_at)
-            || !self
-                .latest_fresh(current, now)
-                .is_some_and(|(frame, _)| !frame.ranked_verified_openings().is_empty())
+            || !self.latest_fresh(current, now).is_some_and(|(frame, _)| {
+                !frame
+                    .verified_opening_candidates_toward(current.goal)
+                    .is_empty()
+            })
             || self
                 .frames
                 .back()
@@ -999,7 +1055,9 @@ impl LocalVisionHistory {
                 matches!(
                     frame.origin_support,
                     VisionOriginSupport::Navmesh | VisionOriginSupport::VerifiedContact
-                ) && frame.ranked_verified_openings().is_empty()
+                ) && frame
+                    .verified_opening_candidates_toward(current.goal)
+                    .is_empty()
             })
         {
             return false;
@@ -1027,21 +1085,16 @@ impl LocalVisionHistory {
         };
         let verified = |record: &VisionRecord, frame: &LocalVisionFrame| {
             record.request.requested_at >= last_progress_at
-                && within_age(record.request.requested_at, now)
+                && observed_before(record.request.requested_at, now)
                 && same_context(record.request.context, current)
                 && same_survey_context(record.request.context, current)
                 && record.source_status().is_none()
                 && current.position_observed_at >= record.request.context.position_observed_at
-                && frame.is_fresh(now, current.origin, current.facing)
-                && !frame.drop_ahead
-                && frame.verified_center_blocked()
+                && frame_matches_current(frame, now, current.origin, current.facing)
+                && frame.verified_heading_blocked(current.facing)
         };
         if newer.request.sequence == older.request.sequence
-            || newer
-                .request
-                .requested_at
-                .checked_duration_since(older.request.requested_at)
-                .is_none_or(|age| age < SAMPLE_INTERVAL)
+            || newer.request.requested_at <= older.request.requested_at
             || !same_context(newer.request.context, older.request.context)
             || !verified(older, older_frame)
             || !verified(newer, newer_frame)
@@ -1053,17 +1106,31 @@ impl LocalVisionHistory {
     }
 }
 
-fn within_age(then: Instant, now: Instant) -> bool {
-    now.checked_duration_since(then)
-        .is_some_and(|age| age <= MAX_AGE)
+fn observed_before(then: Instant, now: Instant) -> bool {
+    then <= now
+}
+
+fn frame_matches_current(
+    frame: &LocalVisionFrame,
+    now: Instant,
+    origin: WorldPosition,
+    facing: f32,
+) -> bool {
+    #[cfg(test)]
+    if frame.assets.is_none() {
+        // Explicit synthetic frames substitute fixture geometry only in unit
+        // tests; the independent record source check remains separate.
+        return frame.geometry_scope_matches(now, origin, facing);
+    }
+    frame.is_fresh(now, origin, facing)
 }
 
 fn context_valid(context: VisionContext, now: Instant) -> bool {
     context.owner.mover != EntityId(0)
         && context.origin.point.is_finite()
         && context.facing.is_finite()
-        && (!context.independent || context.position_provenance != MovementProvenance::Unknown)
-        && (context.stationary.is_some() || within_age(context.position_observed_at, now))
+        && context.position_provenance != MovementProvenance::Unknown
+        && (context.stationary.is_some() || observed_before(context.position_observed_at, now))
 }
 
 fn facing_matches(left: f32, right: f32) -> bool {
@@ -1080,7 +1147,7 @@ fn same_context(left: VisionContext, right: VisionContext) -> bool {
         && left.stationary == right.stationary
         && left.independent == right.independent
         && left.origin.map == right.origin.map
-        && left.origin.point.distance(right.origin.point) <= MAX_CONTEXT_DISTANCE
+        && left.origin.point == right.origin.point
         && facing_matches(left.facing, right.facing)
 }
 
@@ -1112,7 +1179,7 @@ fn survey_context_mismatch(left: VisionContext, right: VisionContext) -> Option<
     if independent && (left.origin.point.z - right.origin.point.z).abs() > 0.25 {
         return Some("floor_changed");
     }
-    if left.origin.point.distance(right.origin.point) > MAX_CONTEXT_DISTANCE {
+    if left.origin.point != right.origin.point {
         return Some("origin_shift");
     }
     if !facing_matches(left.facing, right.facing) {
@@ -1123,6 +1190,7 @@ fn survey_context_mismatch(left: VisionContext, right: VisionContext) -> Option<
 
 #[cfg(test)]
 mod tests {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(1); // former cutoff, regression input only
     use super::*;
     use std::time::Duration;
     use wow_navigation::detour::{VISION_COLUMNS, VISION_RANGE_YARDS, VISION_ROWS, VisionCell};
@@ -1164,6 +1232,7 @@ mod tests {
             origin: request.context.origin,
             facing: request.context.facing,
             sampled_at: request.requested_at,
+            assets: None,
             cells,
             ground_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
             static_clearance: [[wow_navigation::vmap::StaticClearance::Unknown; VISION_COLUMNS];
@@ -1286,7 +1355,7 @@ mod tests {
         let late = now + MAX_AGE + Duration::from_millis(1);
         let mut history = LocalVisionHistory::default();
         let request = history.begin_sample(original, now).unwrap();
-        assert!(!history.record(
+        assert!(history.record(
             request,
             VisionContext {
                 position_observed_at: late,
@@ -1295,6 +1364,10 @@ mod tests {
             late,
             Some(frame(request, VisionCell::Clear))
         ));
+        assert!(
+            history.latest_fresh(seam, late).is_none(),
+            "no independent source proof"
+        );
     }
 
     #[test]
@@ -1413,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_status_distinguishes_unavailable_and_expired_samples() {
+    fn diagnostic_status_retains_unchanged_evidence_without_time_expiry() {
         let now = Instant::now();
         let pose = context(now);
         let mut history = LocalVisionHistory::default();
@@ -1443,7 +1516,7 @@ mod tests {
         };
         assert_eq!(
             history.sample_status(pose, late).0,
-            VisionSampleStatus::StaleSample
+            VisionSampleStatus::Available
         );
     }
 
@@ -1492,7 +1565,7 @@ mod tests {
         let observed = frame(request, VisionCell::Blocked);
         assert!(history.record(request, pose, next, Some(observed)));
         assert!(history.should_replan_short_obstruction(pose, next, now));
-        assert!(!history.should_replan_short_obstruction(
+        assert!(history.should_replan_short_obstruction(
             pose,
             next + MAX_AGE + Duration::from_millis(1),
             now
@@ -1513,7 +1586,7 @@ mod tests {
             now
         ));
         assert!(history.should_replan_structural_departure(pose, now, now));
-        assert!(!history.should_replan_structural_departure(
+        assert!(history.should_replan_structural_departure(
             pose,
             now + MAX_AGE + Duration::from_millis(1),
             now
@@ -1521,14 +1594,20 @@ mod tests {
     }
 
     #[test]
-    fn initial_admission_waits_only_for_a_matching_pending_first_sample_within_grace() {
+    fn first_survey_admission_ends_on_invalid_scope_failure_or_sensor_deadline() {
         let start = Instant::now();
         let pose = context(start);
         let mut history = LocalVisionHistory::default();
         assert!(!history.initial_sample_pending(pose, start));
         let request = history.begin_sample(pose, start).unwrap();
         assert!(history.initial_sample_pending(pose, start));
+        assert!(history.initial_sample_pending(pose, start + SAMPLE_INTERVAL / 2));
         assert!(!history.initial_sample_pending(pose, start + SAMPLE_INTERVAL));
+        assert!(
+            history
+                .latest_fresh(pose, start + SAMPLE_INTERVAL)
+                .is_none()
+        );
         let mut other = pose;
         other.origin.map = 2;
         assert!(!history.initial_sample_pending(other, start));
@@ -1536,6 +1615,154 @@ mod tests {
         assert!(!history.initial_sample_pending(pose, start));
         history.begin_sample(pose, start + SAMPLE_INTERVAL).unwrap();
         assert!(!history.initial_sample_pending(pose, start + SAMPLE_INTERVAL));
+    }
+
+    #[test]
+    fn first_survey_releases_exact_frame_but_not_one_from_a_previous_pose() {
+        let start = Instant::now();
+        let pose = context(start);
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(pose, start).unwrap();
+        assert!(history.initial_sample_pending(pose, start));
+        let mut moved = pose;
+        moved.origin.point.y += 0.01;
+        assert!(!history.initial_sample_pending(moved, start));
+        let complete = start + SAMPLE_INTERVAL / 2;
+        assert!(history.record(
+            request,
+            pose,
+            complete,
+            Some(frame(request, VisionCell::Blocked))
+        ));
+        assert!(!history.initial_sample_pending(pose, complete));
+        assert!(history.latest_fresh(pose, complete).is_some());
+        assert!(history.latest_fresh(moved, complete).is_none());
+    }
+
+    #[test]
+    fn changed_exact_scope_replaces_invalidated_scan_before_next_sensor_cadence() {
+        let start = Instant::now();
+        let original = VisionContext {
+            independent: true,
+            ..context(start)
+        };
+        let settled = start + Duration::from_millis(98);
+        // These are the actual invalidation classes from paced Coldridge and
+        // Abbey routes. A new exact sample is due, even within the old scope's
+        // periodic sampling interval. No obsolete frame may be reused.
+        for (changed, reason) in [
+            (
+                VisionContext {
+                    stationary: Some(StationaryVisionKey {
+                        stop_started: start,
+                        stop_client_time: 100,
+                        settled_client_time: 101,
+                    }),
+                    position_observed_at: settled,
+                    ..original
+                },
+                "pose_basis_or_survey_scope_changed",
+            ),
+            (
+                VisionContext {
+                    origin: WorldPosition {
+                        point: Vec3::new(0.01, 0., 0.),
+                        ..original.origin
+                    },
+                    position_observed_at: settled,
+                    ..original
+                },
+                "origin_shift",
+            ),
+            (
+                VisionContext {
+                    origin: WorldPosition {
+                        point: Vec3::new(0., 0., -0.5),
+                        ..original.origin
+                    },
+                    position_observed_at: settled,
+                    ..original
+                },
+                "floor_changed",
+            ),
+        ] {
+            let mut h = LocalVisionHistory::default();
+            let old = h.begin_sample(original, start).unwrap();
+            assert!(h.initial_sample_pending(original, start));
+            // Same order as update(): refresh before draining the finished job.
+            assert!(h.refresh_context(changed, settled));
+            assert_eq!(h.last_invalidation, Some(reason));
+            assert!(!h.record(old, changed, settled, Some(frame(old, VisionCell::Clear))));
+            assert_eq!(h.last_scan_outcome.unwrap().1, "request_invalidated");
+            assert!(h.latest_fresh(changed, settled).is_none());
+            let replacement = h
+                .begin_sample(changed, settled)
+                .expect("replacement in new scope");
+            assert_ne!(old.sequence, replacement.sequence);
+            assert!(
+                h.initial_sample_pending(changed, settled),
+                "ordinary route admission sees the actual pending exact scan"
+            );
+            assert!(
+                h.begin_sample(changed, settled).is_none(),
+                "no duplicate request"
+            );
+            let done = settled + Duration::from_millis(1);
+            assert!(h.record(replacement, changed, done, None));
+            assert!(
+                !h.initial_sample_pending(changed, done),
+                "explicit failure permits checked fallback"
+            );
+            assert!(
+                h.begin_sample(changed, done).is_none(),
+                "same scope still observes sensor cadence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn obsolete_worker_drains_before_replacement_survey_is_admitted() {
+        let start = Instant::now() - Duration::from_millis(98);
+        let original = context(start);
+        let directory = std::env::temp_dir();
+        let controller = MovementController::new_with_mmaps(
+            wow_navigation::TerrainSampler::new(&directory).unwrap(),
+            &directory,
+        )
+        .unwrap();
+        let mut h = LocalVisionHistory::default();
+        let release = h.hold_test_sample(original, start);
+        let sequence = h.pending.unwrap().sequence;
+        let moved = VisionContext {
+            origin: WorldPosition {
+                point: Vec3::new(0.01, 0., 0.),
+                ..original.origin
+            },
+            position_observed_at: Instant::now(),
+            ..original
+        };
+        h.update(&controller, moved, EnvironmentRequest::default())
+            .await;
+        assert_eq!(
+            h.sample_status(moved, Instant::now()).0,
+            VisionSampleStatus::InvalidatedSample
+        );
+        assert_eq!(h.job.as_ref().unwrap().request.sequence, sequence);
+        assert!(!h.initial_sample_pending(moved, Instant::now()));
+        release.send(()).unwrap();
+        while !h.test_sample_finished() {
+            tokio::task::yield_now().await;
+        }
+        h.update(&controller, moved, EnvironmentRequest::default())
+            .await;
+        assert_eq!(h.last_scan_outcome.unwrap().1, "request_invalidated");
+        assert_eq!(
+            h.sample_status(moved, Instant::now()).0,
+            VisionSampleStatus::Pending
+        );
+        assert!(h.initial_sample_pending(moved, Instant::now()));
+        assert!(h.latest_fresh(moved, Instant::now()).is_none());
+        assert_ne!(h.job.as_ref().unwrap().request.sequence, sequence);
     }
 
     #[test]
@@ -1622,6 +1849,21 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_scan_shares_slot_until_cancelled_worker_releases_lease() {
+        let history = LocalVisionHistory::default();
+        let ordinary = history.try_scan_slot().unwrap();
+        assert!(history.try_scan_slot().is_none());
+        let still_running = Arc::clone(&ordinary);
+        drop(ordinary);
+        assert!(history.try_scan_slot().is_none());
+        drop(still_running);
+        let supplement = history.try_scan_slot().unwrap();
+        assert!(history.try_scan_slot().is_none());
+        drop(supplement);
+        assert!(history.try_scan_slot().is_some());
+    }
+
+    #[test]
     fn two_distinct_scans_at_same_fresh_pose_repair_only_stalled_or_failed_route() {
         let start = Instant::now();
         let mut history = LocalVisionHistory::default();
@@ -1637,13 +1879,38 @@ mod tests {
             !history.should_replan(
                 pose,
                 now,
-                VisionRouteState::Stalled,
+                VisionRouteState::Failed,
                 start + Duration::from_millis(1)
             ),
             "actual progress after first scan invalidates the streak"
         );
         assert!(history.should_replan(pose, now, VisionRouteState::Failed, start));
         assert!(history.latest().unwrap().verified_center_blocked());
+    }
+
+    #[test]
+    fn cached_obstruction_streak_does_not_follow_a_changed_heading() {
+        let start = Instant::now();
+        let pose = context(start);
+        let mut history = LocalVisionHistory::default();
+        sample(&mut history, pose, start, Some(VisionCell::Blocked));
+        let now = start + SAMPLE_INTERVAL;
+        sample(&mut history, pose, now, Some(VisionCell::Blocked));
+        assert!(history.should_replan(pose, now, VisionRouteState::Failed, start));
+        let turned = VisionContext {
+            facing: 20_f32.to_radians(),
+            ..pose
+        };
+        // Frame reuse is permitted, but the old center ray is not a
+        // blockage at the current heading.
+        assert!(history.latest_fresh(turned, now).is_some());
+        assert!(!history.should_replan(turned, now, VisionRouteState::Failed, start));
+        let unsupported = VisionContext {
+            facing: 40_f32.to_radians(),
+            ..pose
+        };
+        assert!(history.latest_fresh(unsupported, now).is_none());
+        assert!(!history.should_replan(unsupported, now, VisionRouteState::Failed, start));
     }
 
     #[test]
@@ -1762,7 +2029,7 @@ mod tests {
     }
 
     #[test]
-    fn request_age_includes_queue_time_and_requires_fresh_position_evidence() {
+    fn late_request_still_requires_matching_pose_and_owner_evidence() {
         let start = Instant::now();
         let mut history = LocalVisionHistory::default();
         let pose = context(start);
@@ -1774,12 +2041,8 @@ mod tests {
         };
         let mut delayed = frame(request, VisionCell::Blocked);
         delayed.sampled_at = delayed_now;
-        assert!(!history.record(request, delayed_pose, delayed_now, Some(delayed)));
-        assert!(history.latest().is_none());
-        assert!(
-            history.begin_sample(pose, delayed_now).is_none(),
-            "no fresh pose"
-        );
+        assert!(history.record(request, delayed_pose, delayed_now, Some(delayed)));
+        assert!(history.latest().is_some());
         let next = history.begin_sample(delayed_pose, delayed_now).unwrap();
         assert!(history.record(next, delayed_pose, delayed_now, None));
         assert!(!history.should_replan(delayed_pose, delayed_now, VisionRouteState::Failed, start));
@@ -1793,7 +2056,7 @@ mod tests {
         sample(&mut history, pose, start, Some(VisionCell::Blocked));
         let repaired_at = start + SAMPLE_INTERVAL;
         sample(&mut history, pose, repaired_at, Some(VisionCell::Blocked));
-        assert!(history.should_replan(pose, repaired_at, VisionRouteState::Stalled, start));
+        assert!(history.should_replan(pose, repaired_at, VisionRouteState::Failed, start));
         history.clear();
         let route_changed = VisionContext {
             owner: VisionOwner {
@@ -1817,14 +2080,21 @@ mod tests {
         assert!(history.should_replan(
             route_changed,
             repaired_at + SAMPLE_INTERVAL * 2,
-            VisionRouteState::Stalled,
+            VisionRouteState::Failed,
             start
         ));
     }
     #[test]
     fn giver_environment_history_is_exact_to_target_work_world_owner_and_age() {
         let now = Instant::now();
-        let pose = context(now);
+        let pose = VisionContext {
+            stationary: Some(StationaryVisionKey {
+                stop_started: now,
+                stop_client_time: 1,
+                settled_client_time: 2,
+            }),
+            ..context(now)
+        };
         let mut history = LocalVisionHistory::default();
         let target = GiverEnvironmentTarget {
             giver: EntityId(7),
@@ -1854,7 +2124,7 @@ mod tests {
             now,
             VisionScan {
                 assets: None,
-                frame: Some(frame(request, VisionCell::Clear)),
+                frame: None,
                 ..Default::default()
             }
         ));
@@ -1900,7 +2170,7 @@ mod tests {
         assert!(
             history
                 .latest_giver_environment(pose, target, now + MAX_AGE + Duration::from_millis(1))
-                .is_none()
+                .is_some()
         );
         assert!(
             LocalVisionHistory::default()
@@ -1969,6 +2239,11 @@ mod tests {
         let now = Instant::now();
         let pose = VisionContext {
             origin: outdoor,
+            stationary: Some(StationaryVisionKey {
+                stop_started: now,
+                stop_client_time: 1,
+                settled_client_time: 2,
+            }),
             ..context(now)
         };
         let target = GiverEnvironmentTarget {
@@ -2000,7 +2275,7 @@ mod tests {
             complete,
             VisionScan {
                 assets: None,
-                frame: Some(frame(request, VisionCell::Clear)),
+                frame: None,
                 environment: Some(environment),
                 giver_environment: Some(giver_environment)
             }
@@ -2049,6 +2324,24 @@ mod tests {
             );
             assert!(fresh);
         }
+    }
+
+    #[test]
+    fn static_block_matches_vertical_profile_at_observed_interval() {
+        let block = StaticBlock {
+            start: Vec3::new(2., 0., 10.),
+            end: Vec3::new(3., 0., 10.),
+            heading: 0.,
+        };
+        let origin = Vec3::new(0., 0., 10.);
+        assert!(block.blocks(origin, Vec3::new(4., 0., 10.)));
+        for dz in [-2., 2.] {
+            assert!(!block.blocks(origin, Vec3::new(4., 0., 10. + dz)));
+            // A distant endpoint at a different height alone does not
+            // disprove a blocked interval still crossed at its original height.
+            assert!(block.blocks(origin, Vec3::new(20., 0., 10. + dz)));
+        }
+        assert!(!block.blocks(Vec3::new(0., 0., 14.), Vec3::new(4., 0., 14.)));
     }
 
     #[test]

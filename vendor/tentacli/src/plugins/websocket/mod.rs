@@ -15,7 +15,6 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, RwLock, mpsc::Sender};
-use tokio::time::{Duration, timeout};
 use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
 
@@ -102,11 +101,13 @@ impl WebSocket {
                 };
 
                 let send = sink.send(WsMessage::Text(payload.as_ref().into()));
-                match timeout(Duration::from_secs(5), send).await {
-                    Ok(Ok(())) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    result = send => {
+                        result?;
                         cursor += 1;
                     }
-                    _ => return Ok(()),
                 }
             }
 

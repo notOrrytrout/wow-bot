@@ -61,7 +61,7 @@ pub fn has_equipped_pole(snapshot: &Snapshot) -> bool {
             .equipped_items
             .get(&15)
             .and_then(|item| inventory.item_metadata.get(item))
-            .is_some_and(|template| template.item_class == 2 && template.subclass == 20)
+            .is_some_and(crate::gear::is_fishing_pole)
 }
 
 pub fn can_start_cast(snapshot: &Snapshot, owner: EntityId) -> bool {

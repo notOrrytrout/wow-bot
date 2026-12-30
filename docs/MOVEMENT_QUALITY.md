@@ -69,17 +69,15 @@ remain in force. The worker validates the generated DBC source hashes at
 startup against the resolved DBC directory and retires evidence if those
 files change. Missing or unmatched metadata does not authorize travel casts.
 
-One accepted outbound cast at a time can wait for up to five seconds for an
-actual aura or nonzero mount display. A transport receipt or cast-finish
-message alone is not activation. A correlated rejection can select a different
-eligible ability; at most two distinct attempts belong to one movement. A
-timeout, unavailable geometry or rejected local dispatch falls back to ordinary
-checked travel. An `ONLY_OUTDOORS` rejection suppresses that spell in the
-observed local three-dimensional region (eight yards) for up to 120 seconds.
-Session and owner changes invalidate the preparation; a cast already routed
-cannot be recalled. Arrival retains the existing on-foot gate. For known form-capable characters
-or observed travel-form cleanup, an incomplete empty aura map is not evidence
-that the form is absent.
+An outstanding travel cast prevents another conflicting cast; it does not
+hold checked walking. Activation requires an observed self-cast aura for the
+spell and, for mounts, an observed mounted state. A transport receipt or cast
+finish alone proves neither. Each movement has slots for two distinct spells.
+After a rejection, the same spell requires a changed basis for another try.
+An `ONLY_OUTDOORS` rejection excludes that spell within eight yards of the
+recorded position on the same map; time alone does not clear the exclusion.
+Changing routes cannot recall a routed cast. Arrival still requires the
+on-foot check. An incomplete empty aura map does not prove a form is absent.
 
 The existing additive travel section in the spell catalog records the narrow
 deployed realm acquisition export hash, date, and actual DBC hashes. The
@@ -102,7 +100,7 @@ or observation-queue latency. Route and vision calculation remain bounded
 background work; neither sends gameplay commands.
 
 Use the retained `background_priority_wake`, `foreground_action_backpressure`,
-`travel_cast_rejected`, `travel_activation_observed`, `travel_activation_timeout`
+`travel_cast_rejected`, `travel_activation_observed`, `travel_preparation_backpressure`
 and `scheduler_handler_slow` records to distinguish decision evidence from
 server results. A slow-handler record measures elapsed handler time, not the
 server's reaction time. The historical scheduler deadline reports continue to
@@ -111,7 +109,7 @@ verification on the approved test environment.
 
 ## Code review
 
-At 3804754 and 3fe5424, queue_world_movement in crates/wow-engine/src/lane/engine.rs can cancel an existing planner job. An identical routine search now retains its job, turn state and deadline. A different work item, movement epoch, map or target must pass through the normal scheduling path.
+At 3804754 and 3fe5424, queue_world_movement in crates/wow-engine/src/lane/engine.rs can cancel an existing planner job. An identical routine search can retain its job and turn state. A different work item, movement epoch, map or target must pass through the normal scheduling path.
 
 Both revisions have rounded_funnel_points in crates/wow-navigation/src/detour/route.rs. Remove straight intermediate points before rounding. Preserve changes of grade, reversals and vertical transitions. Keep corridor validation and the fallback route. Keep the controller's surface and contact checks. A geometric shortcut across a switchback can cross another floor.
 
@@ -153,10 +151,9 @@ queued bot visuals.
 
 ### Cast occupancy and route execution
 
-Current own cast/channel evidence and scoped known noninstant pending
-response evidence now prevent ordinary movement and facing commands. Existing
-ordinary checked routes are held for revalidation, not automatically stopped
-or discarded. Casting does not create a separate movement retry delay.
+A server-observed active own cast or channel prevents ordinary movement and
+facing. An unanswered cast request alone does not. Existing checked routes
+remain available for revalidation; no post-cast delay is added.
 Authorized recovery purposes, operator control and STOP remain separate.
 See [own cast occupancy](QUEST_AUTONOMY.md#own-cast-occupancy) for the exact
 scope and limitations. This does not change the client visual projection or
@@ -168,15 +165,15 @@ An accepted route can run out of steps at a projected or cached route endpoint
 before the current active-mover operational pose reaches the owned destination.
 The lane does not count that as operational arrival or run the queued
 interaction. It discards the route and replans once from the current pose,
-keeping the movement ID and operation deadline. For an exhausted intermediate detour, the replan targets
-the original goal. A second no-step result stops and releases the move as
-unconfirmed, with the existing search backoff or attack deferral as applicable.
+keeping the movement ID. For an exhausted intermediate detour, the replan
+targets the original goal. A second no-step result stops and releases the
+move as unconfirmed. An attack approach defers its target.
 
 Look for `movement_recovery` with reason `route_without_step_before_arrival`
 and outcome `replan` or `route_released`. The attack approach keeps its own
 reason and target deferral. Turn-in routes around observed danger keep their
-existing fail-closed handling; their summary distinguishes a planning
-deadline, cancellation, and an exhausted candidate batch. Reaching the
+existing fail-closed handling; their summary distinguishes cancelled planning from an exhausted candidate
+batch. Reaching the
 interaction envelope establishes an operational arrival; only genuine inbound
 pose evidence is eligible for server-confirmed movement progress. Quest
 acceptance, credit, and rewards remain separate server-derived outcomes.
@@ -186,10 +183,9 @@ For supported travel purposes, three genuine terminal navigation failures
 stop, release and matching-corridor invalidation path. This includes escape,
 corpse, service, search and grounded combat approaches. The next retry must
 plan from current valid evidence; the abandoned corridor is not reused.
-Purpose-specific cooldowns and corpse recovery remain distinct, and transient
-planner waits are not counted as terminal geometry failures. A route awaiting a
-missing mover pose also respects its operation deadline; releasing expired work
-does not invent a pose or permit movement. Existing passenger and server-held
+A planner that still has work is not a terminal geometry failure. If the
+mover pose is missing, defer the route immediately. Releasing the route
+does not invent a pose or permit unchecked movement. Passenger and server-held
 transfer waits remain fail-closed. A fresh validated server movement-state
 correction can update landing evidence at the same position; local projection
 or a stale observation cannot clear the landing hold.
@@ -234,12 +230,14 @@ The synthetic Test4 profile used 83 records per second. Three 30-second runs per
 
 ## Manual control during a route
 
-A validated manual takeover still fences queued bot movement. During that
-existing player-owned interval, a validated heartbeat with a held direction
-keeps the idle grace alive even if a wall or obstruction prevents any
-displacement. A neutral heartbeat cannot extend the grace by itself, and
-passive feedback never takes movement away from an active bot. The two-second
-idle interval starts from the last recognized manual activity.
+A validated manual takeover fences queued bot movement. During temporary
+player control, recognized manual movement, including a held direction
+against an obstacle, renews the two-second idle interval. A neutral
+heartbeat alone does not renew it. The proxy checks for eligible resumption
+every 250 ms. Cast and channel holds, airborne state, world transfer,
+connection state and ownership checks still apply. Explicit manual OFF
+prevents automatic idle resumption. The supervisor must accept the handoff
+before bot ownership resumes.
 
 The proxy filters only exact valid client-to-server AFK chat (subtype 23)
 and ordinary sit (stand-state value 1) requests under the current attended
@@ -261,11 +259,11 @@ that local evidence. The worker accepts the typed receipt only against the
 matching current falling player-prediction pose and lane hold, not an
 independent server correction, unrelated or duplicate movement. It does not
 alter the client timestamp, grant authority to general equal-time samples,
-or clear a bot route's separate server landing gate. After a valid landing,
-the normal two-second idle policy applies; later recognized manual activity
-extends that interval. This uses private worker protocol 14. The regression
-tests model the captured timestamp ordering; live return timing is still
-to be verified.
+or clear a bot route's separate server landing gate. A valid landing clears
+the matching airborne hold. The normal idle-resumption checks still apply.
+This evidence was introduced in private worker
+protocol 14; current matching builds use protocol 16. The regression tests
+model the captured timestamp ordering, not live behavior.
 
 The attended visual projection is unchanged by the manual return fix.
 A captured session recorded 155 ms synthetic one-point movement splines

@@ -6,10 +6,7 @@ use wow_policy::travel::{
     surface_safety,
 };
 
-const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL_REJECTION_TTL: Duration = Duration::from_secs(120);
 const LOCAL_REJECTION_RADIUS: f32 = 8.0;
-const MAX_LOCAL_REJECTIONS: usize = 32;
 // The WotLK server's SPELL_FAILED_ONLY_OUTDOORS result. The proxy has already
 // correlated the cast failure with the bot's spell and cast count.
 const ONLY_OUTDOORS: u8 = 93;
@@ -17,7 +14,6 @@ const ONLY_OUTDOORS: u8 = 93;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingTravelPreparation {
     movement: MovementId,
-    work: QuestWorkId,
     destination: WorldPosition,
     stamp: ValidityStamp,
     player: EntityId,
@@ -25,8 +21,19 @@ pub(super) struct PendingTravelPreparation {
     action: ActionId,
     kind: TravelAbilityKind,
     spell: u32,
-    deadline: Instant,
-    rejected: bool,
+    evidence: AbilityEvidence,
+}
+
+/// Actual values, not tick counters or the age of an observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AbilityEvidence {
+    known: bool,
+    level: Option<u32>,
+    riding: Option<u16>,
+    power: Option<(u32, u32)>,
+    form: Option<u8>,
+    mount: Option<u32>,
+    cooldown: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,81 +41,95 @@ pub(super) struct LocalTravelRejection {
     player: EntityId,
     spell: u32,
     origin: WorldPosition,
-    until: Instant,
+    // None for ONLY_OUTDOORS: resource or route changes cannot establish
+    // that the same spot has become outdoors.
+    retry_basis: Option<(AbilityEvidence, WorldPosition)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PreparationDecision {
     Continue,
-    Wait,
+    Sent,
     TransportClosed,
 }
 
-impl PendingTravelPreparation {
-    fn matches(&self, engine: &LaneEngine, movement: &PendingMovement) -> bool {
-        let current = engine.state.stamp();
-        self.movement == movement.runtime.id
-            && self.work == movement.work.id
-            && self.destination == movement.destination
-            && self.stamp.mission == current.mission
-            && self.stamp.permission == current.permission
-            && self.stamp.worker == current.worker
-            && self.stamp.ownership == current.ownership
-            && self.stamp.movement == current.movement
-            && Some(self.player) == engine.authoritative_player_id()
-            && engine.state.authoritative.session.in_world
-            && engine.state.runnable()
-            && engine.state.activation == ActivationStage::Act
-            && !engine.world_transfer_held
-            && engine.active_mover_position().is_some_and(|position| {
-                position.map == self.origin.map
-                    && position.point.distance(self.origin.point) <= LOCAL_REJECTION_RADIUS
-            })
-    }
-}
-
 impl LaneEngine {
-    pub(super) fn clear_travel_preparation(&mut self) {
-        self.pending_travel_preparation = None;
-    }
-
     pub(super) fn clear_travel_session(&mut self) {
-        self.clear_travel_preparation();
+        self.pending_travel_preparation = None;
         self.travel_environment_rejections.clear();
     }
 
-    /// Run on canonical scheduler wakes, before any optional recovery guard.
+    fn travel_ability_evidence(&self, player: EntityId, spell: u32) -> AbilityEvidence {
+        let state = &self.state.authoritative;
+        let entity = state.entities.0.get(&player);
+        AbilityEvidence {
+            known: state.capabilities.spells.contains(&spell),
+            level: entity.and_then(|entity| entity.level),
+            riding: state.professions.skills.get(&762).map(|rank| rank.0),
+            power: entity.and_then(|entity| entity.power),
+            form: entity.and_then(|entity| entity.shapeshift_form),
+            mount: entity.and_then(|entity| entity.mount_display_id),
+            cooldown: state.capabilities.spell_cooldowns.get(&spell).copied(),
+        }
+    }
+
+    /// This lease only prevents conflicting travel casts. Retiring a route,
+    /// changing ownership or moving away cannot unwrite a queued cast.
+    pub(super) fn travel_preparation_blocks_command(&self, command: &GameplayCommand) -> bool {
+        let Some(pending) = self.pending_travel_preparation else {
+            return false;
+        };
+        let spell = match command {
+            GameplayCommand::Cast { spell, target }
+                if target.is_none_or(|target| target == pending.player) =>
+            {
+                *spell
+            }
+            GameplayCommand::MaintainBuff { spell, target } if *target == pending.player => *spell,
+            _ => return false,
+        };
+        spell == pending.spell
+            || TRAVEL_FORM_SPELL_IDS.contains(&spell)
+            || wow_policy::combat::spells::mount_spell_ids().contains(&spell)
+    }
+
     pub(super) fn prune_travel_preparation(&mut self) {
-        if self.pending_travel_preparation.is_some_and(|pending| {
-            !self
-                .pending_movement
-                .as_ref()
-                .is_some_and(|movement| pending.matches(self, movement))
-        }) {
-            self.clear_travel_preparation();
+        let Some(pending) = self.pending_travel_preparation else {
+            return;
+        };
+        if self.state.authoritative.session.in_world
+            && self.authoritative_player_id() == Some(pending.player)
+            && self.state.ownership == pending.stamp.ownership
+            && self.state.worker == pending.stamp.worker
+            && self
+                .state
+                .authoritative
+                .auras
+                .self_cast_auras(pending.player, pending.spell)
+                .next()
+                .is_some()
+            && (pending.kind != TravelAbilityKind::Mount || self.observed_mounted() == Some(true))
+        {
+            self.pending_travel_preparation = None;
+            // An observed state is not a claim that the submitted action caused it.
+            self.diagnostic(DiagnosticStream::Transition, "travel_activation_observed", serde_json::json!({"action_id":pending.action,"movement_id":pending.movement,"spell":pending.spell}));
         }
     }
 
     pub(super) fn travel_preparation_transport_result(&mut self, action: ActionId, accepted: bool) {
-        self.prune_travel_preparation();
         if !accepted
-            && let Some(pending) = self.pending_travel_preparation.as_mut()
+            && let Some(pending) = self.pending_travel_preparation
             && pending.action == action
-            && Instant::now() < pending.deadline
         {
-            pending.rejected = true;
+            self.pending_travel_preparation = None;
+            self.remember_travel_rejection(pending, false);
         }
     }
 
     pub(super) fn observe_travel_preparation(&mut self, observation: &ProtocolObservation) {
-        self.prune_travel_preparation();
         let Some(pending) = self.pending_travel_preparation else {
             return;
         };
-        let now = Instant::now();
-        if now >= pending.deadline || pending.rejected {
-            return;
-        }
         if let ProtocolObservation::CastFailed {
             spell,
             reason,
@@ -116,42 +137,31 @@ impl LaneEngine {
         } = observation
             && *spell == pending.spell
             && target.is_none_or(|target| target == pending.player)
+            && self.authoritative_player_id() == Some(pending.player)
+            && self.state.worker == pending.stamp.worker
+            && self.state.ownership == pending.stamp.ownership
         {
-            if *reason == ONLY_OUTDOORS {
-                self.remember_travel_rejection(pending.player, *spell, pending.origin, now);
-            }
-            if let Some(pending) = self.pending_travel_preparation.as_mut() {
-                pending.rejected = true;
-            }
+            self.pending_travel_preparation = None;
+            self.remember_travel_rejection(pending, *reason == ONLY_OUTDOORS);
             self.diagnostic(DiagnosticStream::Transition, "travel_cast_rejected", serde_json::json!({"action_id":pending.action,"movement_id":pending.movement,"spell":spell,"reason":reason}));
         }
-        // CastStarted/Finished and an accepted transport receipt are not proof
-        // of activation. The next tick checks the player's actual aura/mount.
     }
 
     fn remember_travel_rejection(
         &mut self,
-        player: EntityId,
-        spell: u32,
-        origin: WorldPosition,
-        now: Instant,
+        pending: PendingTravelPreparation,
+        only_outdoors: bool,
     ) {
-        self.travel_environment_rejections.retain(|entry| {
-            entry.until > now
-                && !(entry.player == player
-                    && entry.spell == spell
-                    && entry.origin.map == origin.map
-                    && entry.origin.point.distance(origin.point) <= LOCAL_REJECTION_RADIUS)
-        });
-        if self.travel_environment_rejections.len() == MAX_LOCAL_REJECTIONS {
-            self.travel_environment_rejections.pop_front();
-        }
+        // Replace the previous basis for this player's spell, never evict an
+        // unchanged blocker because of unrelated spell activity.
+        self.travel_environment_rejections
+            .retain(|entry| entry.player != pending.player || entry.spell != pending.spell);
         self.travel_environment_rejections
             .push_back(LocalTravelRejection {
-                player,
-                spell,
-                origin,
-                until: now + LOCAL_REJECTION_TTL,
+                player: pending.player,
+                spell: pending.spell,
+                origin: pending.origin,
+                retry_basis: (!only_outdoors).then_some((pending.evidence, pending.destination)),
             });
     }
 
@@ -160,15 +170,42 @@ impl LaneEngine {
         player: EntityId,
         spell: u32,
         position: WorldPosition,
-        now: Instant,
+        destination: WorldPosition,
     ) -> bool {
         self.travel_environment_rejections.iter().any(|entry| {
             entry.player == player
                 && entry.spell == spell
-                && entry.until > now
                 && entry.origin.map == position.map
                 && entry.origin.point.distance(position.point) <= LOCAL_REJECTION_RADIUS
+                && entry.retry_basis.is_none_or(|(evidence, previous)| {
+                    evidence == self.travel_ability_evidence(player, spell)
+                        && previous.map == destination.map
+                        && previous.point == destination.point
+                })
         })
+    }
+
+    fn travel_attempt_slot(
+        &self,
+        movement: &PendingMovement,
+        player: EntityId,
+        spell: u32,
+        position: WorldPosition,
+    ) -> Option<usize> {
+        if self.travel_rejected_here(player, spell, position, movement.destination) {
+            return None;
+        }
+        let slots = &movement.travel_preparation_attempts;
+        if let Some(slot) = slots.iter().position(|seen| *seen == Some(spell)) {
+            // No second send without a real rejection AND a changed basis.
+            // Reuse the initial slot, retaining the two-distinct-spells limit.
+            return self
+                .travel_environment_rejections
+                .iter()
+                .any(|entry| entry.player == player && entry.spell == spell)
+                .then_some(slot);
+        }
+        slots.iter().position(Option::is_none)
     }
 
     fn preparation_context_safe(
@@ -208,7 +245,8 @@ impl LaneEngine {
             && movement.transport.is_none()
             && movement.turn_in_danger.is_none()
             && !movement.awaiting_progress
-            && movement.runtime.route.is_none()
+            && state.position.provenance.is_server()
+            && state.position.player == Some(player)
             && !self
                 .route_job
                 .as_ref()
@@ -312,7 +350,6 @@ impl LaneEngine {
                 .unwrap_or_else(|| position.point.distance(movement.destination.point)),
             ready_ability: None,
         };
-        let now = Instant::now();
         let now_ms = Millis::wall_clock_now().0;
         let mut best_mount = None;
         for (kind, spells) in [
@@ -331,9 +368,10 @@ impl LaneEngine {
                 continue;
             }
             for &spell in spells {
-                if movement.travel_preparation_attempts.contains(&Some(spell))
-                    || !state.capabilities.spells.contains(&spell)
-                    || self.travel_rejected_here(player_id, spell, position, now)
+                if !state.capabilities.spells.contains(&spell)
+                    || self
+                        .travel_attempt_slot(movement, player_id, spell, position)
+                        .is_none()
                 {
                     continue;
                 }
@@ -369,28 +407,20 @@ impl LaneEngine {
         best_mount.map(|(_, action)| action)
     }
 
-    fn travel_ability_active(&self, kind: TravelAbilityKind, spell: u32) -> bool {
-        match kind {
-            TravelAbilityKind::SpeedForm => self.observed_travel_forms().contains(&spell),
-            TravelAbilityKind::Mount => self.observed_mounted() == Some(true),
-        }
-    }
-
     async fn dispatch_travel_preparation(
         &mut self,
         movement: &mut PendingMovement,
         position: WorldPosition,
         action: TravelAction,
     ) -> PreparationDecision {
-        let Some(slot) = movement
-            .travel_preparation_attempts
-            .iter_mut()
-            .find(|slot| slot.is_none())
-        else {
+        if self.pending_travel_preparation.is_some() {
+            return PreparationDecision::Continue;
+        }
+        let Some(player) = self.authoritative_player_id() else {
             return PreparationDecision::Continue;
         };
-        *slot = Some(action.spell());
-        let Some(player) = self.authoritative_player_id() else {
+        let Some(slot) = self.travel_attempt_slot(movement, player, action.spell(), position)
+        else {
             return PreparationDecision::Continue;
         };
         // Optional acceleration must never prevent the actor from reading an
@@ -420,9 +450,9 @@ impl LaneEngine {
         if self.last_dispatch != DispatchOutcome::Sent {
             return PreparationDecision::Continue;
         }
+        movement.travel_preparation_attempts[slot] = Some(action.spell());
         self.pending_travel_preparation = Some(PendingTravelPreparation {
             movement: movement.runtime.id,
-            work: movement.work.id,
             destination: movement.destination,
             stamp,
             player,
@@ -430,14 +460,9 @@ impl LaneEngine {
             action: action_id,
             kind: action.kind(),
             spell: action.spell(),
-            deadline: Instant::now() + ACTIVATION_TIMEOUT,
-            rejected: false,
+            evidence: self.travel_ability_evidence(player, action.spell()),
         });
-        self.waiting(format!(
-            "travel spell {} is waiting for authoritative activation",
-            action.spell()
-        ));
-        PreparationDecision::Wait
+        PreparationDecision::Sent
     }
 
     /// Prepare at the existing owned ground-movement admission, not at each
@@ -448,41 +473,26 @@ impl LaneEngine {
         player: WorldPosition,
         locomotion: LocomotionMode,
     ) -> PreparationDecision {
-        if movement.travel_preparation_done {
+        self.prune_travel_preparation();
+        if movement.travel_preparation_done
+            || self.pending_travel_preparation.is_some()
+            || !self.preparation_context_safe(movement, player, locomotion)
+        {
             return PreparationDecision::Continue;
         }
-        if !self.preparation_context_safe(movement, player, locomotion) {
-            self.clear_travel_preparation();
+        if self.observed_mounted() == Some(true) || !self.observed_travel_forms().is_empty() {
             movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         }
-        if let Some(pending) = self.pending_travel_preparation {
-            if !pending.matches(self, movement) {
-                self.clear_travel_preparation();
-                movement.travel_preparation_done = true;
-                return PreparationDecision::Continue;
-            }
-            if self.travel_ability_active(pending.kind, pending.spell) {
-                self.clear_travel_preparation();
-                movement.travel_preparation_done = true;
-                self.diagnostic(DiagnosticStream::Transition, "travel_activation_observed", serde_json::json!({"action_id":pending.action,"movement_id":pending.movement,"spell":pending.spell}));
-                return PreparationDecision::Continue;
-            }
-            if Instant::now() >= pending.deadline {
-                self.clear_travel_preparation();
-                movement.travel_preparation_done = true;
-                self.diagnostic(DiagnosticStream::Transition, "travel_activation_timeout", serde_json::json!({"action_id":pending.action,"movement_id":pending.movement,"spell":pending.spell}));
-                return PreparationDecision::Continue;
-            }
-            if !pending.rejected {
-                self.waiting(format!(
-                    "travel spell {} is waiting for authoritative activation",
-                    pending.spell
-                ));
-                return PreparationDecision::Wait;
-            }
-            // A correlated failure can try a different available ability.
-            self.clear_travel_preparation();
+        if !movement.installed_route_evidence.is_some_and(|evidence| {
+            evidence.matches(&self.state)
+                && self
+                    .movement_controller
+                    .as_ref()
+                    .and_then(|controller| controller.installed_route_revision())
+                    == Some(evidence.revision)
+        }) {
+            return PreparationDecision::Continue;
         }
         if !TRAVEL_FORM_SPELL_IDS
             .iter()
@@ -498,7 +508,6 @@ impl LaneEngine {
                         wow_policy::combat::spells::verified_mount_metadata(*spell).is_some()
                     }))
         {
-            movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         }
         if !self
@@ -506,12 +515,11 @@ impl LaneEngine {
             .as_ref()
             .is_some_and(|proof| proof.current())
         {
-            movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         }
         // A checked local environment result comes from the existing vision
-        // request, never from map ID or mere ground support. A short existing
-        // first-sample wait is the only added admission wait.
+        // request, never from map ID or mere ground support. Missing evidence
+        // defers the optional cast, not the route.
         let context = self.navigation_vision_context(movement, player, locomotion);
         let environment = context.and_then(|context| {
             self.local_vision
@@ -520,11 +528,6 @@ impl LaneEngine {
         if !environment.is_some_and(|evidence| {
             evidence.environment == wow_navigation::environment::LocalEnvironment::Outdoor
         }) {
-            if environment.is_none() && self.wait_for_initial_vision_sample(movement, player) {
-                return PreparationDecision::Wait;
-            }
-            self.diagnostic(DiagnosticStream::Transition,"travel_environment_rejected",serde_json::json!({"movement_id":movement.runtime.id,"environment":environment.map(|evidence|evidence.environment).unwrap_or(wow_navigation::environment::LocalEnvironment::Unknown),"source":environment.map(|evidence|evidence.source)}));
-            movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         }
         // Visible dynamic area-supporting models cannot be classified by the
@@ -535,20 +538,13 @@ impl LaneEngine {
                     observed.map == player.map && observed.point.distance(player.point) <= 3.
                 })
         }) {
-            movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         }
         let Some(action) = self.travel_action_for(movement, player) else {
-            movement.travel_preparation_done = true;
             return PreparationDecision::Continue;
         };
-        let result = self
-            .dispatch_travel_preparation(movement, player, action)
-            .await;
-        if result == PreparationDecision::Continue {
-            movement.travel_preparation_done = true;
-        }
-        result
+        self.dispatch_travel_preparation(movement, player, action)
+            .await
     }
 }
 
@@ -697,14 +693,14 @@ mod tests {
         let (mut engine, mut proxy, origin, action) = fixture();
         assert_eq!(
             dispatch(&mut engine, origin, action).await,
-            PreparationDecision::Wait
+            PreparationDecision::Sent
         );
         let pending = engine.pending_travel_preparation.unwrap();
         assert!(
             matches!(proxy.try_recv(), Ok(WorkerToProxy::Action(sent)) if sent.id() == pending.action && sent.command() == &GameplayCommand::Cast { spell: 783, target: None })
         );
         engine.travel_preparation_transport_result(ActionId(pending.action.0 + 1), false);
-        assert!(!engine.pending_travel_preparation.unwrap().rejected);
+        assert!(engine.pending_travel_preparation.is_some());
         engine.travel_preparation_transport_result(pending.action, true);
         assert!(
             engine
@@ -718,7 +714,7 @@ mod tests {
         );
         assert_eq!(
             service(&mut engine, origin).await,
-            PreparationDecision::Wait
+            PreparationDecision::Continue
         );
         assert!(
             engine
@@ -753,32 +749,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn travel_timeout_and_transport_rejection_release_owned_route() {
-        for transport_rejected in [false, true] {
-            let (mut engine, mut proxy, origin, action) = fixture();
-            assert_eq!(
-                dispatch(&mut engine, origin, action).await,
-                PreparationDecision::Wait
-            );
-            let pending = engine.pending_travel_preparation.unwrap();
-            let _ = proxy.try_recv().unwrap();
-            if transport_rejected {
-                engine.travel_preparation_transport_result(pending.action, false);
-            } else {
-                engine.pending_travel_preparation.as_mut().unwrap().deadline =
-                    Instant::now() - Duration::from_millis(1);
-            }
+    async fn unresolved_travel_cast_yields_route_but_retains_physical_fence() {
+        let (mut engine, mut proxy, origin, action) = fixture();
+        assert_eq!(
+            dispatch(&mut engine, origin, action).await,
+            PreparationDecision::Sent
+        );
+        let pending = engine.pending_travel_preparation.unwrap();
+        let _ = proxy.try_recv().unwrap();
+        for _ in 0..3 {
             assert_eq!(
                 service(&mut engine, origin).await,
                 PreparationDecision::Continue
             );
-            assert!(engine.pending_travel_preparation.is_none());
             assert_eq!(
-                engine.pending_movement.as_ref().unwrap().runtime.id,
-                pending.movement
+                dispatch(&mut engine, origin, action).await,
+                PreparationDecision::Continue
             );
-            assert!(proxy.try_recv().is_err());
         }
+        assert!(
+            engine.travel_preparation_blocks_command(&GameplayCommand::Cast {
+                spell: 783,
+                target: None
+            })
+        );
+        assert!(!engine.travel_preparation_blocks_command(&GameplayCommand::MoveTo(origin.point)));
+        engine.state.ownership = engine.state.ownership.next();
+        engine.prune_travel_preparation();
+        assert_eq!(
+            engine.pending_travel_preparation.unwrap().action,
+            pending.action
+        );
+        engine.travel_preparation_transport_result(ActionId(pending.action.0 + 1), false);
+        assert!(engine.pending_travel_preparation.is_some());
+        engine.travel_preparation_transport_result(pending.action, false);
+        assert!(engine.pending_travel_preparation.is_none());
+        assert!(engine.travel_rejected_here(
+            pending.player,
+            pending.spell,
+            origin,
+            pending.destination
+        ));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&pending.player)
+            .unwrap()
+            .power = Some((90, 100));
+        assert!(!engine.travel_rejected_here(
+            pending.player,
+            pending.spell,
+            origin,
+            pending.destination
+        ));
+        assert_eq!(
+            engine.travel_attempt_slot(
+                engine.pending_movement.as_ref().unwrap(),
+                pending.player,
+                pending.spell,
+                origin
+            ),
+            Some(0),
+            "matching rejection and changed ability evidence reopen the same route slot"
+        );
+        assert!(proxy.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -786,7 +822,7 @@ mod tests {
         let (mut engine, mut proxy, origin, action) = fixture();
         assert_eq!(
             dispatch(&mut engine, origin, action).await,
-            PreparationDecision::Wait
+            PreparationDecision::Sent
         );
         let _ = proxy.try_recv().unwrap();
         let failure = |spell, target| ProtocolObservation::CastFailed {
@@ -796,17 +832,17 @@ mod tests {
         };
         engine.observe_travel_preparation(&failure(2645, None));
         engine.observe_travel_preparation(&failure(783, Some(EntityId(99))));
-        assert!(!engine.pending_travel_preparation.unwrap().rejected);
+        assert!(engine.pending_travel_preparation.is_some());
         engine.observe_travel_preparation(&failure(783, None));
-        assert!(engine.pending_travel_preparation.unwrap().rejected);
-        let now = Instant::now();
-        assert!(engine.travel_rejected_here(EntityId(1), 783, origin, now));
-        assert!(!engine.travel_rejected_here(EntityId(1), 2645, origin, now));
+        assert!(engine.pending_travel_preparation.is_none());
+        let destination = engine.pending_movement.as_ref().unwrap().destination;
+        assert!(engine.travel_rejected_here(EntityId(1), 783, origin, destination));
+        assert!(!engine.travel_rejected_here(EntityId(1), 2645, origin, destination));
         assert!(!engine.travel_rejected_here(
             EntityId(1),
             783,
             WorldPosition { map: 2, ..origin },
-            now
+            destination
         ));
         assert!(!engine.travel_rejected_here(
             EntityId(1),
@@ -815,9 +851,17 @@ mod tests {
                 point: Vec3::new(0., 0., 9.),
                 ..origin
             },
-            now
+            destination
         ));
-        assert!(!engine.travel_rejected_here(EntityId(1), 783, origin, now + LOCAL_REJECTION_TTL));
+        engine
+            .state
+            .authoritative
+            .entities
+            .0
+            .get_mut(&EntityId(1))
+            .unwrap()
+            .power = Some((50, 100));
+        assert!(engine.travel_rejected_here(EntityId(1), 783, origin, destination));
         engine.state.ownership = engine.state.ownership.next();
         engine.prune_travel_preparation();
         assert!(engine.pending_travel_preparation.is_none());
@@ -935,11 +979,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_direct_threat_releases_pending_preparation_and_old_work() {
+    async fn new_direct_threat_releases_old_work_not_the_physical_cast() {
         let (mut engine, mut proxy, origin, action) = fixture();
         assert_eq!(
             dispatch(&mut engine, origin, action).await,
-            PreparationDecision::Wait
+            PreparationDecision::Sent
         );
         let movement = engine.pending_travel_preparation.unwrap().movement;
         let _ = proxy.try_recv().unwrap();
@@ -964,7 +1008,7 @@ mod tests {
                 ))
                 .await
         );
-        assert!(engine.pending_travel_preparation.is_none());
+        assert!(engine.pending_travel_preparation.is_some());
         assert!(
             !engine
                 .pending_movement
@@ -979,10 +1023,10 @@ mod tests {
         let (mut engine, mut proxy, origin, action) = fixture();
         assert_eq!(
             dispatch(&mut engine, origin, action).await,
-            PreparationDecision::Wait
+            PreparationDecision::Sent
         );
         let _ = proxy.try_recv().unwrap();
-        engine.remember_travel_rejection(EntityId(1), 2645, origin, Instant::now());
+        engine.remember_travel_rejection(engine.pending_travel_preparation.unwrap(), true);
         assert!(
             engine
                 .handle(LaneMessage::Observation(ProtocolObservation::LeftWorld))
@@ -1001,7 +1045,7 @@ mod tests {
         );
         assert!(engine.pending_travel_preparation.is_none());
         assert!(
-            engine
+            !engine
                 .pending_movement
                 .as_ref()
                 .unwrap()
@@ -1011,11 +1055,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn travel_preparation_releases_when_player_takes_control() {
+    async fn manual_control_retires_route_not_an_unresolved_cast() {
         let (mut engine, mut proxy, origin, action) = fixture();
         assert_eq!(
             dispatch(&mut engine, origin, action).await,
-            PreparationDecision::Wait
+            PreparationDecision::Sent
         );
         let _ = proxy.try_recv().unwrap();
         assert!(
@@ -1023,7 +1067,7 @@ mod tests {
                 .handle(LaneMessage::SetPause(PauseReasons::PLAYER_CONTROL))
                 .await
         );
-        assert!(engine.pending_travel_preparation.is_none());
+        assert!(engine.pending_travel_preparation.is_some());
         assert!(engine.pending_movement.is_none());
         assert!(
             proxy.try_recv().is_err(),
@@ -1043,37 +1087,30 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let decision = tokio::time::timeout(
-            Duration::from_millis(100),
-            dispatch(&mut engine, origin, action),
-        )
-        .await
-        .unwrap();
+        // Each operation must complete on the first poll, not merely before
+        // an arbitrary test deadline.
+        fn immediately<F: std::future::Future>(future: F) -> F::Output {
+            use std::task::{Context, Poll, Waker};
+            let mut context = Context::from_waker(Waker::noop());
+            match std::pin::pin!(future).poll(&mut context) {
+                Poll::Ready(result) => result,
+                Poll::Pending => panic!("full foreground queue blocked a lane operation"),
+            }
+        }
+        let decision = immediately(dispatch(&mut engine, origin, action));
         assert_eq!(decision, PreparationDecision::Continue);
         assert!(engine.pending_travel_preparation.is_none());
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                engine.propose_command(
-                    GameplayCommand::Cast {
-                        spell: 783,
-                        target: None
-                    },
-                    false
-                )
-            )
-            .await
-            .unwrap()
-        );
+        assert!(immediately(engine.propose_command(
+            GameplayCommand::Cast {
+                spell: 783,
+                target: None
+            },
+            false
+        )));
         assert_eq!(engine.last_dispatch, DispatchOutcome::Rejected);
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                engine.handle(LaneMessage::SetPause(PauseReasons::PLAYER_CONTROL))
-            )
-            .await
-            .unwrap()
-        );
+        assert!(immediately(
+            engine.handle(LaneMessage::SetPause(PauseReasons::PLAYER_CONTROL))
+        ));
         assert!(engine.pending_movement.is_none());
     }
 

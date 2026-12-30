@@ -1,5 +1,5 @@
 use crate::maintenance::MaintenanceDecision;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::time::Instant;
 use wow_domain::WorldPosition;
 use wow_infra::{
@@ -238,8 +238,8 @@ pub fn offer_skill(
 pub fn training_decision(
     state: &Snapshot,
     trainer: wow_domain::EntityId,
-    retry_after: &BTreeMap<(u32, wow_domain::EntityId), Instant>,
-    now: Instant,
+    retry_after: &BTreeSet<(u32, wow_domain::EntityId)>,
+    _now: Instant,
     selection: &ProfessionTrainingSelection,
 ) -> Option<MaintenanceDecision> {
     let normal_service =
@@ -248,14 +248,10 @@ pub fn training_decision(
         return None;
     }
     if state.state.trainer.trainer != Some(trainer) {
-        return (normal_service && !retry_after.get(&(0, trainer)).is_some_and(|at| *at > now))
+        return (normal_service && !retry_after.contains(&(0, trainer)))
             .then_some(MaintenanceDecision::TrainerList { trainer });
     }
-    if state.state.trainer.trainer_type != Some(2)
-        || retry_after
-            .get(&(u32::MAX, trainer))
-            .is_some_and(|at| *at > now)
-    {
+    if state.state.trainer.trainer_type != Some(2) || retry_after.contains(&(u32::MAX, trainer)) {
         return None;
     }
     let player_level = state
@@ -283,9 +279,7 @@ pub fn training_decision(
                 && u64::from(offer.cost_copper)
                     .saturating_add(wow_domain::MAINTENANCE_PURCHASE_MONEY_RESERVE_COPPER)
                     <= state.state.inventory.money
-                && !retry_after
-                    .get(&(offer.spell, trainer))
-                    .is_some_and(|at| *at > now)
+                && !retry_after.contains(&(offer.spell, trainer))
         })
         .collect::<Vec<_>>();
     offers.sort_by_key(|offer| {
@@ -308,7 +302,7 @@ pub fn training_decision(
 /// list and never takes priority over an available normal service.
 pub fn nearby_training_decision(
     state: &Snapshot,
-    retry_after: &BTreeMap<(u32, wow_domain::EntityId), Instant>,
+    retry_after: &BTreeSet<(u32, wow_domain::EntityId)>,
     now: Instant,
     selection: &ProfessionTrainingSelection,
 ) -> Option<MaintenanceDecision> {
@@ -599,8 +593,25 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            nearby_training_decision(&state, &BTreeMap::new(), Instant::now(), &defaults()),
+            nearby_training_decision(&state, &BTreeSet::new(), Instant::now(), &defaults()),
             Some(MaintenanceDecision::TrainerList { trainer: second })
+        );
+        // Deferral is scoped by trainer. It is not released by advancing time.
+        let now = Instant::now();
+        let mut deferred = BTreeSet::from([(0, first)]);
+        assert_eq!(
+            nearby_training_decision(&state, &deferred, now, &defaults()),
+            Some(MaintenanceDecision::TrainerList { trainer: second })
+        );
+        deferred.insert((0, second));
+        assert_eq!(
+            nearby_training_decision(
+                &state,
+                &deferred,
+                now + std::time::Duration::from_secs(86400),
+                &defaults(),
+            ),
+            None
         );
     }
 
@@ -685,7 +696,7 @@ mod tests {
             training_decision(
                 &state,
                 trainer,
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 &defaults()
             ),
@@ -704,9 +715,35 @@ mod tests {
             training_decision(
                 &state,
                 trainer,
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 &defaults()
+            ),
+            Some(MaintenanceDecision::TrainerBuy { trainer, spell })
+        );
+        let now = Instant::now();
+        let deferred = BTreeSet::from([(spell, trainer)]);
+        assert_eq!(
+            training_decision(&state, trainer, &deferred, now, &defaults()),
+            None
+        );
+        assert_eq!(
+            training_decision(
+                &state,
+                trainer,
+                &deferred,
+                now + std::time::Duration::from_secs(86400),
+                &defaults(),
+            ),
+            None
+        );
+        assert_eq!(
+            training_decision(
+                &state,
+                trainer,
+                &BTreeSet::from([(spell, wow_domain::EntityId(900))]),
+                now,
+                &defaults(),
             ),
             Some(MaintenanceDecision::TrainerBuy { trainer, spell })
         );
@@ -715,7 +752,7 @@ mod tests {
             training_decision(
                 &state,
                 trainer,
-                &BTreeMap::new(),
+                &BTreeSet::new(),
                 Instant::now(),
                 &defaults()
             ),
@@ -751,7 +788,7 @@ mod tests {
         };
         state.state.trainer.trainer = None;
         let decide = |state: &Snapshot, selection: &ProfessionTrainingSelection| {
-            nearby_training_decision(state, &BTreeMap::new(), Instant::now(), selection)
+            nearby_training_decision(state, &BTreeSet::new(), Instant::now(), selection)
         };
         assert_eq!(decide(&state, &optional), None);
         assert!(trainer_destination(&state, catalog, &optional).is_none());

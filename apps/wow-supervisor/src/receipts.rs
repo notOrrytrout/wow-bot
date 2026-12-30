@@ -7,29 +7,15 @@ use wow_control_proto::DebugReceiptUpdate;
 use wow_domain::{DebugGameplayRequest, LaneId, WorkerGeneration, time::Millis};
 
 #[derive(Default)]
-pub struct Receipts(Mutex<HashMap<LaneId, VecDeque<Value>>>);
+pub struct Receipts(Mutex<ReceiptState>);
 
-fn prune(entries: &mut VecDeque<Value>, now: u64) {
-    for entry in entries.iter_mut() {
-        if entry["terminal"] == false
-            && entry["deadline_unix_ms"]
-                .as_u64()
-                .is_some_and(|deadline| now >= deadline)
-        {
-            entry["terminal"] = json!(true);
-            entry["phase"] = json!("unknown");
-            entry["status"] = json!("unknown");
-            entry["reason"] = json!("receipt_deadline_elapsed");
-            entry["completion_evidence"] = Value::Null;
-            entry["updated_unix_ms"] = json!(now);
-        }
-    }
-    entries.retain(|entry| {
-        entry["terminal"] == false
-            || entry["updated_unix_ms"]
-                .as_u64()
-                .is_some_and(|updated| now.saturating_sub(updated) <= 600_000)
-    });
+#[derive(Default)]
+struct ReceiptState {
+    lanes: HashMap<LaneId, VecDeque<Value>>,
+    retired: HashMap<LaneId, WorkerGeneration>,
+}
+
+fn prune(entries: &mut VecDeque<Value>) {
     while entries
         .iter()
         .filter(|entry| entry["terminal"] == true)
@@ -43,13 +29,17 @@ fn prune(entries: &mut VecDeque<Value>, now: u64) {
 }
 impl Receipts {
     pub fn queue(&self, lane: LaneId, request: &DebugGameplayRequest) -> Result<(), &'static str> {
-        let mut lanes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Millis::wall_clock_now().0;
-        if now >= request.expires_unix_ms {
-            return Err("debug_action_expired");
+        if state
+            .retired
+            .get(&lane)
+            .is_some_and(|generation| request.expected_worker <= *generation)
+        {
+            return Err("debug_session_changed");
         }
-        let entries = lanes.entry(lane).or_default();
-        prune(entries, now);
+        let entries = state.lanes.entry(lane).or_default();
+        prune(entries);
         if entries
             .iter()
             .any(|entry| entry["request_id"] == request.request_id)
@@ -69,8 +59,7 @@ impl Receipts {
             "request_id":request.request_id, "lane":lane, "run_id":request.expected_run_id,
             "worker_generation":request.expected_worker, "action_type":action["type"],
             "phase":"queued", "status":"queued", "terminal":false,
-            "queued_unix_ms":now, "updated_unix_ms":now,
-            "deadline_unix_ms":request.expires_unix_ms.saturating_add(60_000)
+            "queued_unix_ms":now, "updated_unix_ms":now
         }));
         Ok(())
     }
@@ -81,13 +70,20 @@ impl Receipts {
         self.change(lane, worker, None);
     }
     fn change(&self, lane: LaneId, worker: WorkerGeneration, update: Option<DebugReceiptUpdate>) {
-        let mut lanes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = lanes.get_mut(&lane) else {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if update.is_none() {
+            state
+                .retired
+                .entry(lane)
+                .and_modify(|retired| *retired = (*retired).max(worker))
+                .or_insert(worker);
+        }
+        let Some(entries) = state.lanes.get_mut(&lane) else {
             return;
         };
         let now = Millis::wall_clock_now().0;
-        // Enforce the same terminal deadline whether or not a reader has queried the receipt.
-        prune(entries, now);
+        // Only a matching terminal result or explicit generation retirement changes pending receipts.
+        prune(entries);
         for entry in entries.iter_mut().filter(|entry| {
             entry["terminal"] == false && entry["worker_generation"] == worker.get()
         }) {
@@ -105,7 +101,6 @@ impl Receipts {
             };
             let phase = match (status, terminal) {
                 ("transport_accepted" | "mission_installed" | "unknown", true) => "unknown",
-                ("timeout", true) => "expired",
                 ("cancelled", true) => "cancelled",
                 ("rejected", true) => "rejected",
                 ("transport_rejected" | "cast_failed_observed", true) => "failed",
@@ -155,14 +150,14 @@ impl Receipts {
                 entry["dispatch_outcome"] = json!("rejected");
             }
         }
-        prune(entries, now);
+        prune(entries);
     }
     pub fn query(&self, lane: LaneId, id: Option<u64>, limit: usize) -> Vec<Value> {
-        let mut lanes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = lanes.get_mut(&lane) else {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = state.lanes.get_mut(&lane) else {
             return vec![];
         };
-        prune(entries, Millis::wall_clock_now().0);
+        prune(entries);
         entries
             .iter()
             .rev()
@@ -189,7 +184,8 @@ mod tests {
             request_id: 8,
             expected_run_id: "test".into(),
             expected_worker: worker,
-            expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: DebugGameplayAction::VendorList { vendor },
         };
         receipts.queue(lane, &request).unwrap();
@@ -255,7 +251,8 @@ mod tests {
                         request_id,
                         expected_run_id: "test".into(),
                         expected_worker: worker,
-                        expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                        expires_unix_ms: Millis::wall_clock_now().0
+                            + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
                         action,
                     },
                 )
@@ -291,7 +288,8 @@ mod tests {
             request_id: 63,
             expected_run_id: "test".into(),
             expected_worker: worker,
-            expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: DebugGameplayAction::Emote {
                 emote: wow_domain::DebugEmote::Cheer,
             },
@@ -316,22 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn expired_request_does_not_create_a_queued_receipt() {
+    fn retired_generation_does_not_create_a_queued_receipt() {
         let receipts = Receipts::default();
         let lane = LaneId(1);
         let request = DebugGameplayRequest {
             request_id: 11,
             expected_run_id: "test".into(),
             expected_worker: WorkerGeneration(2),
-            expires_unix_ms: 0,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: DebugGameplayAction::Hold { seconds: 10 },
         };
-        assert_eq!(receipts.queue(lane, &request), Err("debug_action_expired"));
+        receipts.lost(lane, request.expected_worker);
+        assert_eq!(receipts.queue(lane, &request), Err("debug_session_changed"));
         assert!(receipts.query(lane, Some(11), 1).is_empty());
     }
 
     #[test]
-    fn expired_receipts_remain_terminal_unknown_regardless_of_query_order() {
+    fn generation_bound_receipts_accept_matching_result_regardless_of_query_order() {
         use wow_domain::EntityId;
         for query_first in [false, true] {
             let receipts = Receipts::default();
@@ -342,7 +342,8 @@ mod tests {
                 request_id: 12,
                 expected_run_id: "test".into(),
                 expected_worker: worker,
-                expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+                expires_unix_ms: Millis::wall_clock_now().0
+                    + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
                 action: DebugGameplayAction::VendorList { vendor },
             };
             receipts.queue(lane, &request).unwrap();
@@ -357,10 +358,8 @@ mod tests {
                     vendor_quote: None,
                 },
             );
-            // Move the synthetic receipt's deadline into the past, without sleeping.
-            receipts.0.lock().unwrap().get_mut(&lane).unwrap()[0]["deadline_unix_ms"] = json!(0);
             if query_first {
-                assert_eq!(receipts.query(lane, Some(12), 1)[0]["phase"], "unknown");
+                assert_eq!(receipts.query(lane, Some(12), 1)[0]["phase"], "dispatched");
             }
             let late = DebugReceiptUpdate {
                 request_id: 12,
@@ -375,14 +374,17 @@ mod tests {
             };
             receipts.update(lane, worker, late.clone());
             let result = receipts.query(lane, Some(12), 1).remove(0);
-            assert_eq!(result["phase"], "unknown", "query_first={query_first}");
-            assert_eq!(result["status"], "unknown");
-            assert_eq!(result["reason"], "receipt_deadline_elapsed");
+            assert_eq!(result["phase"], "confirmed", "query_first={query_first}");
+            assert_eq!(result["status"], "vendor_quote_observed");
+            assert_eq!(result["reason"], "matching_current_vendor_list");
             assert_eq!(result["terminal"], true);
-            assert_eq!(result["dispatch_outcome"], "dispatched");
-            assert!(result["completion_evidence"].is_null());
-            assert!(result["vendor"].is_null());
-            assert!(result["offers"].is_null());
+            assert_eq!(result["dispatch_outcome"], "vendor_quote_observed");
+            assert_eq!(
+                result["completion_evidence"],
+                "matching_current_vendor_list"
+            );
+            assert_eq!(result["vendor"], json!(vendor));
+            assert_eq!(result["offers"], json!([]));
             receipts.lost(lane, worker);
             receipts.update(lane, worker, late);
             assert_eq!(receipts.query(lane, Some(12), 1), vec![result]);
@@ -397,7 +399,8 @@ mod tests {
             request_id: 7,
             expected_run_id: "test".into(),
             expected_worker: WorkerGeneration(2),
-            expires_unix_ms: Millis::wall_clock_now().0 + 5000,
+            expires_unix_ms: Millis::wall_clock_now().0
+                + DebugGameplayRequest::OPERATOR_AUTHORIZATION_MS,
             action: DebugGameplayAction::CastSelf { spell: 31 },
         };
         receipts.queue(lane, &request).unwrap();

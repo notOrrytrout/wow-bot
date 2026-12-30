@@ -1,8 +1,8 @@
 use std::{env, str::FromStr, time::Duration};
 
 use sqlx::{
-    MySqlPool,
-    mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode},
+    Connection as _, MySqlConnection,
+    mysql::{MySqlConnectOptions, MySqlSslMode},
 };
 
 pub(super) const BOT_MEMORY_TABLES: &[&str] = &[
@@ -18,7 +18,6 @@ pub(super) const BOT_MEMORY_TABLES: &[&str] = &[
     "learned_fact_events",
     "mob_death_risks",
 ];
-const BOT_MEMORY_CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn clear_bot_memory(database_url_env: &str, bot_id: &str) -> Result<(), String> {
     let bot_id = bot_id.trim();
@@ -26,18 +25,22 @@ pub async fn clear_bot_memory(database_url_env: &str, bot_id: &str) -> Result<()
         return Err("cannot clear persistent memory without a configured bot identity".into());
     }
     let options = connection_options(database_url_env)?;
-    let pool = MySqlPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_lazy_with(options);
-    tokio::time::timeout(
-        BOT_MEMORY_CLEAR_TIMEOUT,
-        clear_bot_memory_with_pool(&pool, bot_id),
-    )
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut connection = connect_with_deadline(&options, Duration::from_secs(5)).await?;
+        clear_bot_memory_with_connection(&mut connection, bot_id).await
+    })
     .await
-    .map_err(|_| {
-        "persistent memory clear timed out; check database state before retrying".to_owned()
-    })?
+    .map_err(|_| "persistent memory clear timed out; commit not confirmed".to_owned())?
+}
+
+pub(super) async fn connect_with_deadline(
+    options: &MySqlConnectOptions,
+    limit: Duration,
+) -> Result<MySqlConnection, String> {
+    tokio::time::timeout(limit, MySqlConnection::connect_with(options))
+        .await
+        .map_err(|_| "persistent memory database connection timed out".to_owned())?
+        .map_err(|_| "persistent memory database connection failed".to_owned())
 }
 
 /// Shared credential resolution and transport policy. Never return the URL or
@@ -71,8 +74,11 @@ fn configured_database_url<'a>(env_name: &str, value: Option<&'a str>) -> Result
     Ok(value)
 }
 
-async fn clear_bot_memory_with_pool(pool: &MySqlPool, bot_id: &str) -> Result<(), String> {
-    let mut transaction = pool
+async fn clear_bot_memory_with_connection(
+    connection: &mut MySqlConnection,
+    bot_id: &str,
+) -> Result<(), String> {
+    let mut transaction = connection
         .begin()
         .await
         .map_err(|_| "could not start the persistent memory clear transaction".to_owned())?;

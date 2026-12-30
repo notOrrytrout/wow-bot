@@ -3,12 +3,10 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, pending};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::packet::{
@@ -28,7 +26,7 @@ use crate::client::{
 pub(crate) struct EchoRoutes(pub HashMap<ServerLabel, Sender<Echo>>);
 
 type Broadcast = async_broadcast::Sender<OrderedOutput>;
-type ReadTask = JoinHandle<(Receiver<Echo>, Option<Instant>, Result<(), AttemptError>)>;
+type ReadTask = JoinHandle<(Receiver<Echo>, bool, Result<(), AttemptError>)>;
 
 /// How a read or write task ended.
 #[derive(Debug)]
@@ -56,19 +54,10 @@ impl AttemptError {
     }
 }
 
-async fn deadline(at: Option<Instant>) {
-    match at {
-        Some(at) => sleep_until(at).await,
-        None => pending().await,
-    }
-}
-
-/// Command receiver and initialization deadline for the active read task.
+/// Command receiver and explicit readiness evidence for an active read task.
 pub struct Control<'a> {
     receiver: &'a mut Receiver<Echo>,
-    initializing_until: Option<Instant>,
-    paused_remaining: Option<Duration>,
-    ready_since: Option<Instant>,
+    ready: bool,
 }
 
 impl Control<'_> {
@@ -83,23 +72,14 @@ impl Control<'_> {
                     Some(Echo::Choose(_)) => continue,
                     command => return Err(AttemptError::Command(command.unwrap_or(Echo::Drop))),
                 },
-                _ = deadline(self.initializing_until) => {
-                    return Err(AttemptError::Disconnected(DisconnectReason::InitializationTimeout));
-                }
                 result = &mut work => return Ok(result),
             }
         }
     }
 
     async fn choice(&mut self) -> Result<Vec<usize>, AttemptError> {
-        let start = Instant::now();
         match self.receiver.recv().await {
-            Some(Echo::Choose(ids)) => {
-                if let Some(at) = self.initializing_until.as_mut() {
-                    *at += start.elapsed();
-                }
-                Ok(ids)
-            }
+            Some(Echo::Choose(ids)) => Ok(ids),
             command => Err(AttemptError::Command(command.unwrap_or(Echo::Drop))),
         }
     }
@@ -167,15 +147,12 @@ async fn wait_for_start(
     output: &Broadcast,
     shutdown: &CancellationToken,
     receiver: &mut Receiver<Echo>,
-    next: Option<(ServerLabel, Duration)>,
+    next: Option<ServerLabel>,
 ) -> Option<Echo> {
     let scheduled = async {
-        let Some((target, delay)) = next else {
+        let Some(target) = next else {
             return pending().await;
         };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
         if target == label {
             return Echo::Reconnect;
         }
@@ -231,7 +208,7 @@ where
                 .insert(label, echo_tx);
             let mut first = Some((packet_tx, packet_rx));
             let mut address = self.remote_addr()?;
-            let mut next = address.as_ref().map(|_| (label, Duration::ZERO));
+            let mut next = address.as_ref().map(|_| label);
             let mut failures = 0u32;
 
             while let Some(command) = wait_for_start(
@@ -260,29 +237,23 @@ where
                 };
 
                 let channels = first.take().unwrap_or_else(|| mpsc::channel(100));
-                let connect = timeout(
-                    policy.connect_timeout,
-                    open_transport(self.protocol(), addr),
-                );
+                let connect = open_transport(self.protocol(), addr);
                 let opened = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => Err(AttemptError::Disconnected(DisconnectReason::Shutdown)),
                     result = async {
                         let mut waiting = Control {
                             receiver: &mut echo_rx,
-                            initializing_until: None,
-                            paused_remaining: None,
-                            ready_since: None,
+                            ready: false,
                         };
                         waiting.wait(connect).await?
-                            .map_err(|_| AttemptError::Disconnected(DisconnectReason::ConnectTimeout))?
                             .map_err(|e| AttemptError::Disconnected(DisconnectReason::ConnectFailed(e.kind())))
                     } => result,
                 };
-                let (end, ready_since) = match opened {
+                let (end, ready) = match opened {
                     Err(error) => {
                         drop(channels);
-                        (error, None)
+                        (error, false)
                     }
                     Ok((rx, tx)) => {
                         publish(
@@ -305,14 +276,12 @@ where
                             echo_rx,
                             cancel.clone(),
                             context.clone(),
-                            policy.clone(),
                         );
                         let mut write_task = self.clone().spawn_write_task(
                             channels.1,
                             tx,
                             cancel.clone(),
                             context.clone(),
-                            policy.write_timeout,
                         );
 
                         // Join both tasks before clearing state or starting another attempt.
@@ -356,32 +325,32 @@ where
                     match command {
                         Echo::Connect(addr) => {
                             address = Some(addr);
-                            next = Some((label, Duration::ZERO));
+                            next = Some(label);
                         }
-                        Echo::Reconnect => next = Some((label, Duration::ZERO)),
+                        Echo::Reconnect => next = Some(label),
                         _ => {}
                     }
                 } else if !shutdown.is_cancelled() {
-                    if ready_since.is_some_and(|at| at.elapsed() >= policy.stable_after) {
+                    // Actual handshake completion is progress, not a period of silence.
+                    if ready {
                         failures = 0;
                     }
                     failures = failures.saturating_add(1);
-                    next = match self.recovery_action(&reason, failures) {
-                        RecoveryAction::Stop => None,
-                        RecoveryAction::Retry => Some((label, policy.delay(failures))),
-                        RecoveryAction::RetryAfter(wait) => {
-                            Some((label, wait.max(Duration::from_millis(1))))
-                        }
-                        RecoveryAction::RestartFrom(target) => {
-                            Some((target, policy.delay(failures)))
+                    next = if failures > policy.max_consecutive_failures {
+                        None
+                    } else {
+                        match self.recovery_action(&reason, failures) {
+                            RecoveryAction::Stop => None,
+                            RecoveryAction::Retry => Some(label),
+                            RecoveryAction::RestartFrom(target) => Some(target),
                         }
                     };
                     let description = match end {
                         AttemptError::Local(error) => format!("{error:#}"),
                         _ => format!("{reason:?}"),
                     };
-                    let text = if let Some((target, wait)) = next {
-                        format!("{description}; retry {target} in {wait:.2?} (failure {failures})")
+                    let text = if let Some(target) = next {
+                        format!("{description}; retry {target} on explicit failure {failures}")
                     } else {
                         failures = 0;
                         format!("{description}; stopped")
@@ -410,15 +379,11 @@ where
         mut echo_rx: Receiver<Echo>,
         cancel: CancellationToken,
         context: SharedContext,
-        policy: ReconnectPolicy,
     ) -> ReadTask {
         tokio::spawn(async move {
-            let now = Instant::now();
             let mut control = Control {
                 receiver: &mut echo_rx,
-                initializing_until: policy.initialization_timeout.map(|t| now + t),
-                paused_remaining: None,
-                ready_since: policy.initialization_timeout.is_none().then_some(now),
+                ready: false,
             };
             let read = async {
                 let mut processors = self.get_processors();
@@ -445,16 +410,9 @@ where
                 }
 
                 loop {
-                    let until = policy
-                        .read_timeout
-                        .filter(|_| control.ready_since.is_some())
-                        .map(|t| Instant::now() + t);
-                    let mut packet = control.wait(async {
-                        tokio::select! {
-                            _ = deadline(until) => Err(AttemptError::Disconnected(DisconnectReason::ReadTimeout)),
-                            result = self.read_next_packet(&mut *rx, &mut *reader, &mut buffer, &context) => result,
-                        }
-                    }).await??;
+                    let mut packet = control
+                        .wait(self.read_next_packet(&mut *rx, &mut *reader, &mut buffer, &context))
+                        .await??;
 
                     let mut outcome = Ok(());
                     'processors: for processor in &mut processors {
@@ -515,7 +473,7 @@ where
                 _ = cancel.cancelled() => Ok(()),
                 result = PENDING_HANDLERS.scope(Default::default(), read) => result,
             };
-            let ready = control.ready_since;
+            let ready = control.ready;
             (echo_rx, ready, result)
         })
     }
@@ -526,7 +484,6 @@ where
         mut tx: Box<dyn TransportWrite>,
         cancel: CancellationToken,
         context: SharedContext,
-        write_timeout: Option<Duration>,
     ) -> JoinHandle<Result<(), AttemptError>> {
         tokio::spawn(async move {
             let write = async {
@@ -537,11 +494,9 @@ where
                             let ctx = context.read().await;
                             serializer.serialize(&packet, &ctx)?
                         };
-                        let until = write_timeout.map(|t| Instant::now() + t);
-                        tokio::select! {
-                            _ = deadline(until) => return Err(AttemptError::Disconnected(DisconnectReason::WriteTimeout)),
-                            result = tx.write(&mut bytes) => { result.map_err(AttemptError::transport)?; }
-                        }
+                        tx.write(&mut bytes)
+                            .await
+                            .map_err(AttemptError::transport)?;
                     }
                 }
                 Ok(())
@@ -605,22 +560,9 @@ where
                         update(&mut ctx);
                     }
                 }
-                Request::PauseInitialization => {
-                    if let Some(at) = control.initializing_until.take() {
-                        control.paused_remaining =
-                            Some(at.saturating_duration_since(Instant::now()));
-                    }
-                }
-                Request::ResumeInitialization => {
-                    if let Some(remaining) = control.paused_remaining.take() {
-                        control.initializing_until = Some(Instant::now() + remaining);
-                    }
-                }
-                Request::Ready => {
-                    control.initializing_until = None;
-                    control.paused_remaining = None;
-                    control.ready_since.get_or_insert_with(Instant::now);
-                }
+                // Protocol queue/admission notifications are informational.
+                Request::PauseInitialization | Request::ResumeInitialization => {}
+                Request::Ready => control.ready = true,
                 Request::InitChoice(_, callback) if callback.is_some() => {
                     choice = callback.take();
                     let rest = requests.split_off(index + 1);

@@ -163,6 +163,46 @@ pub(crate) fn equipment_comparison_slots(
         })
 }
 
+/// A missing worn template prevents proving a candidate is inferior.
+/// A verified improvement at another slot remains usable.
+fn comparison_metadata_complete(
+    state: &wow_state::AuthoritativeState,
+    metadata: &ItemTemplateMetadata,
+) -> bool {
+    equipment_comparison_slots(state, metadata).all(|slot| {
+        observed_equipped_item(&state.inventory, slot)
+            .is_none_or(|id| state.inventory.item_metadata.contains_key(&id))
+    })
+}
+
+/// The shared scoring restriction: never trade a tank's shield for damage.
+/// Keep this separate from physical equipment-slot legality.
+fn comparison_slot_allowed(
+    snapshot: &Snapshot,
+    metadata: &ItemTemplateMetadata,
+    slot: u8,
+    class: u8,
+) -> bool {
+    if !equipment_slot_allowed(&snapshot.state, metadata, slot) {
+        return false;
+    }
+    let shield_slot = if slot == OFF_HAND && metadata.item_class == 2 {
+        Some(OFF_HAND)
+    } else {
+        displaced_hand(metadata, slot)
+    };
+    !(is_tank_spec(class, snapshot.gear_tree())
+        && shield_slot
+            .and_then(|slot| observed_equipped_item(&snapshot.state.inventory, slot))
+            .and_then(|id| snapshot.state.inventory.item_metadata.get(&id))
+            .is_some_and(|item| item.inventory_type == 14))
+}
+
+/// Fishing poles are profession tools, not combat equipment candidates.
+pub fn is_fishing_pole(metadata: &ItemTemplateMetadata) -> bool {
+    metadata.item_class == 2 && metadata.subclass == 20
+}
+
 /// A physical item may still appear in a backpack update after a newer
 /// equipment update confirms it is worn. Never plan or validate another
 /// equip from that conflicting row. Different GUIDs may share a template.
@@ -253,6 +293,9 @@ pub fn equipment_blocker(
     class: u8,
     level: u8,
 ) -> Option<&'static str> {
+    if is_fishing_pole(metadata) {
+        return Some("profession_tool");
+    }
     if metadata.required_level > u32::from(level) {
         return Some("level_too_low");
     }
@@ -363,7 +406,8 @@ fn player_meets_item_requirements(metadata: &ItemTemplateMetadata, class: u8, le
 
 /// Separate permanent class restrictions from level gates and trainable skills.
 pub fn permanently_unusable_equipment(metadata: &ItemTemplateMetadata, class: u8) -> bool {
-    if !matches!(class, 1..=9 | 11)
+    if is_fishing_pole(metadata)
+        || !matches!(class, 1..=9 | 11)
         || !matches!(metadata.item_class, 2 | 4)
         || destination_slots(metadata).is_empty()
     {
@@ -545,16 +589,13 @@ pub(crate) fn equipment_reward_gain(snapshot: &Snapshot, item_id: u32) -> Option
         };
     }
     if !state.inventory.equipment_slots_authoritative
-        || equipment_comparison_slots(state, metadata).any(|slot| {
-            observed_equipped_item(&state.inventory, slot)
-                .is_some_and(|id| !state.inventory.item_metadata.contains_key(&id))
-        })
+        || !comparison_metadata_complete(state, metadata)
     {
         return None;
     }
     if !observed_destination_slots(state, metadata)
         .iter()
-        .any(|&slot| equipment_slot_allowed(state, metadata, slot))
+        .any(|&slot| comparison_slot_allowed(snapshot, metadata, slot, class))
     {
         return Some(None);
     }
@@ -604,7 +645,7 @@ fn best_slot_with_score(
     };
     let mut best: Option<SlotComparison> = None;
     for &slot in slots {
-        if !equipment_slot_allowed(&snapshot.state, metadata, slot) {
+        if !comparison_slot_allowed(snapshot, metadata, slot, class) {
             continue;
         }
         let mut comparison = SlotComparison {
@@ -617,15 +658,6 @@ fn best_slot_with_score(
             let Some(equipped) = inventory.item_metadata.get(&equipped_id) else {
                 continue;
             };
-            if slot == OFF_HAND
-                && metadata.item_class == 2
-                && equipped.inventory_type == 14
-                && is_tank_spec(class, spec)
-            {
-                // The shield enables defensive abilities not represented by
-                // an item's raw stats. Don't trade it for off-hand damage.
-                continue;
-            }
             comparison.current_score = slot_score(equipped, slot);
             comparison.vacant = false;
         }
@@ -635,9 +667,6 @@ fn best_slot_with_score(
             let Some(offhand) = inventory.item_metadata.get(&offhand_id) else {
                 continue;
             };
-            if offhand.inventory_type == 14 && is_tank_spec(class, spec) {
-                continue;
-            }
             comparison.current_score += slot_score(offhand, displaced);
             comparison.vacant = false;
         }
@@ -651,7 +680,12 @@ fn best_slot_with_score(
             best = Some(comparison);
         }
     }
-    best
+    // A positive result can establish a usable upgrade even when another
+    // relevant slot lacks metadata. A negative result cannot prove inferiority.
+    best.filter(|comparison| {
+        comparison_metadata_complete(&snapshot.state, metadata)
+            || comparison.qualifies(UpgradePolicy::Owned)
+    })
 }
 
 fn observed_equipped_item(inventory: &InventoryState, slot: u8) -> Option<u32> {
@@ -1083,6 +1117,7 @@ mod tests {
 
     fn item(inventory_type: u32, item_level: u32, stat: (i32, i32)) -> ItemTemplateMetadata {
         ItemTemplateMetadata {
+            auction_template: None,
             name: String::new(),
             item_class: 4,
             subclass: 2,

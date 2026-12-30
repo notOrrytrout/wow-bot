@@ -1,10 +1,7 @@
 //! Bounded proxy-local actor admission evidence. Queue acceptance is not
 //! an upstream write or a confirmed gameplay outcome.
 use super::actor::WriterSessionId;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Instant};
 use wow_control_proto::ActionTransportResult;
 use wow_domain::{
     AccountId, ActionId, LaneId, MovementEpoch, OwnershipGeneration, WorkerGeneration,
@@ -71,7 +68,6 @@ impl AdmissionIdentity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionUnknown {
-    RetentionElapsed,
     ScopeRetired,
     PendingCapacity,
     PrimaryWriteUnknown,
@@ -115,24 +111,22 @@ struct AdmissionRecords {
     terminal: VecDeque<AdmissionRecord>,
     pending_limit: usize,
     terminal_limit: usize,
-    ttl: Duration,
 }
 
 impl Default for ReceiptAdmissionLedger {
     fn default() -> Self {
-        Self::new(512, 256, Duration::from_secs(30))
+        Self::new(512, 256)
     }
 }
 
 impl ReceiptAdmissionLedger {
-    pub(crate) fn new(pending_limit: usize, terminal_limit: usize, ttl: Duration) -> Self {
+    pub(crate) fn new(pending_limit: usize, terminal_limit: usize) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(
             AdmissionRecords {
                 pending: VecDeque::new(),
                 terminal: VecDeque::new(),
                 pending_limit,
                 terminal_limit,
-                ttl,
             },
         )))
     }
@@ -161,13 +155,8 @@ impl ReceiptAdmissionLedger {
     }
 
     fn claim(&self, key: AdmissionIdentity) -> (bool, Vec<AdmissionRecord>) {
-        let now = Instant::now();
         let mut records = self.0.lock().unwrap();
-        let ttl = records.ttl;
-        let mut changes = records.retire_pending(now, |record| {
-            (now.saturating_duration_since(record.at) >= ttl)
-                .then_some(AdmissionUnknown::RetentionElapsed)
-        });
+        let mut changes = Vec::new();
         let Some(record) = records.pending.iter_mut().find(|record| {
             record.identity == key
                 && matches!(
@@ -190,11 +179,7 @@ impl ReceiptAdmissionLedger {
         now: Instant,
     ) -> Vec<AdmissionRecord> {
         let mut records = self.0.lock().unwrap();
-        let ttl = records.ttl;
-        let mut changes = records.retire_pending(now, |record| {
-            (now.saturating_duration_since(record.at) >= ttl)
-                .then_some(AdmissionUnknown::RetentionElapsed)
-        });
+        let mut changes = Vec::new();
         let Some(index) = records
             .pending
             .iter()
@@ -252,11 +237,7 @@ impl ReceiptAdmissionLedger {
 
 impl AdmissionRecords {
     fn prepare(&mut self, key: AdmissionIdentity, now: Instant) -> Vec<AdmissionRecord> {
-        let ttl = self.ttl;
-        let mut changes = self.retire_pending(now, |record| {
-            (now.saturating_duration_since(record.at) >= ttl)
-                .then_some(AdmissionUnknown::RetentionElapsed)
-        });
+        let mut changes = Vec::new();
         if self.find(key).is_none() {
             self.push_pending(
                 AdmissionRecord {
@@ -305,7 +286,7 @@ impl AdmissionRecords {
         changes.push(record);
     }
 
-    // These local receipts are diagnostic only. Neither capacity nor expiry
+    // These local receipts are diagnostic only. Neither capacity nor scope retirement
     // changes gameplay admission or authorizes a retry.
     pub(crate) fn record_queue(
         &mut self,
@@ -313,11 +294,7 @@ impl AdmissionRecords {
         result: &ActionTransportResult,
         now: Instant,
     ) -> Vec<AdmissionRecord> {
-        let ttl = self.ttl;
-        let mut changes = self.retire_pending(now, |record| {
-            (now.saturating_duration_since(record.at) >= ttl)
-                .then_some(AdmissionUnknown::RetentionElapsed)
-        });
+        let mut changes = Vec::new();
         // Only the exact Prepared record may adopt its queue result.
         // Any already-queued or terminal record is immutable to duplicates.
         if let Some(index) = self
@@ -358,12 +335,9 @@ impl AdmissionRecords {
         current: Option<AdmissionScope>,
         now: Instant,
     ) -> Vec<AdmissionRecord> {
-        let ttl = self.ttl;
         self.retire_pending(now, |record| {
             if current != Some(record.identity.scope) {
                 Some(AdmissionUnknown::ScopeRetired)
-            } else if now.saturating_duration_since(record.at) >= ttl {
-                Some(AdmissionUnknown::RetentionElapsed)
             } else {
                 None
             }
@@ -434,7 +408,6 @@ pub(crate) fn record_admission_changes(
             AdmissionState::Unknown(reason) => (
                 "unknown",
                 Some(match reason {
-                    AdmissionUnknown::RetentionElapsed => "local_retention_elapsed",
                     AdmissionUnknown::ScopeRetired => "scope_retired",
                     AdmissionUnknown::PendingCapacity => "pending_capacity",
                     AdmissionUnknown::PrimaryWriteUnknown => "primary_write_uncertain",

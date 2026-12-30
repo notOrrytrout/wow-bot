@@ -14,8 +14,7 @@ use wow_state::{
     ground_effects::{GroundEffectObservation, MAX_GROUND_EFFECT_RADIUS_YARDS},
 };
 
-/// Decision freshness, not a spell duration. A still-visible old object
-/// becomes unknown, not a silently expired or safe area.
+/// Decision freshness for a dynamic observation, not the lifetime of a spell.
 pub const GROUND_EFFECT_MAX_AGE_MS: u64 = 30_000;
 const SAME_FLOOR_YARDS: f32 = 3.0;
 const OUTWARD_TOLERANCE_YARDS: f32 = 0.01;
@@ -67,6 +66,7 @@ pub struct GroundEffects {
 
 #[derive(Clone, Copy, Debug)]
 struct PotentialGroundEffect {
+    needs_fresh_observation: bool,
     source: GroundEffectSource,
     center: WorldPosition,
     radius_yards: Option<f32>,
@@ -164,12 +164,11 @@ pub fn observed_hostile_ground_effects_from_state(
         if caster == CasterDisposition::Friendly || spell == SpellDisposition::AllyOnly {
             continue;
         }
-        if id.0 != 0
+        let classified_harmful = id.0 != 0
             && effect.is_valid()
-            && effect_is_fresh(effect, now_ms)
             && caster == CasterDisposition::Hostile
-            && spell == SpellDisposition::Harmful
-        {
+            && spell == SpellDisposition::Harmful;
+        if classified_harmful && effect_is_current(effect, now_ms) {
             let area = HostileGroundEffect {
                 id: *id,
                 caster: effect.caster,
@@ -181,6 +180,7 @@ pub fn observed_hostile_ground_effects_from_state(
             result.areas.push(area);
         } else {
             result.uncertain.push(PotentialGroundEffect {
+                needs_fresh_observation: classified_harmful,
                 source: GroundEffectSource {
                     id: *id,
                     caster: effect.caster,
@@ -195,7 +195,8 @@ pub fn observed_hostile_ground_effects_from_state(
     result
 }
 
-fn effect_is_fresh(effect: &GroundEffectObservation, now_ms: u64) -> bool {
+fn effect_is_current(effect: &GroundEffectObservation, now_ms: u64) -> bool {
+    // Old or future evidence is unknown, not absence of the retained source.
     now_ms.checked_sub(effect.observed_at_ms).is_some_and(|age| age <= GROUND_EFFECT_MAX_AGE_MS)
         // A contradictory still-visible object at its explicit expiry is
         // uncertainty, not actionable positive evidence.
@@ -211,6 +212,23 @@ impl GroundEffects {
     /// claims the world is hazard-free; it means no examined envelope overlaps.
     pub fn position_risk(&self, position: WorldPosition) -> GroundEffectRisk {
         self.segment_risk(position, position.point)
+    }
+
+    /// True when a classified hostile envelope at this position requires a
+    /// fresh observation. This is not proof of active damage.
+    pub fn needs_fresh_observation_at(&self, position: WorldPosition) -> bool {
+        self.needs_fresh_observation_on(position, &[position.point])
+    }
+
+    fn needs_fresh_observation_on(&self, start: WorldPosition, points: &[Vec3]) -> bool {
+        self.uncertain
+            .iter()
+            .filter(|area| area.needs_fresh_observation)
+            .any(|area| {
+                segments(start, points).any(|(from, to)| {
+                    area.segment_risk(from, to) != GroundEffectRisk::ClearOfObserved
+                })
+            })
     }
 
     /// Exact sources of confirmed exposure at this position. This shares the
@@ -300,7 +318,7 @@ impl GroundEffects {
         points: &[Vec3],
         escaping: bool,
     ) -> bool {
-        if !valid_route(start, points) {
+        if !valid_route(start, points) || self.needs_fresh_observation_on(start, points) {
             return false;
         }
         if escaping && self.position_risk(start) == GroundEffectRisk::Intersects {
@@ -314,7 +332,7 @@ impl GroundEffects {
     /// It need not exit a large area in one movement tick, but must make
     /// outward progress inside each starting hazard without entering another.
     pub fn allows_ground_step(&self, start: WorldPosition, next: Vec3, escaping: bool) -> bool {
-        if !valid_route(start, &[next]) {
+        if !valid_route(start, &[next]) || self.needs_fresh_observation_on(start, &[next]) {
             return false;
         }
         if escaping && self.position_risk(start) == GroundEffectRisk::Intersects {
@@ -739,18 +757,29 @@ mod tests {
     }
 
     #[test]
-    fn stale_future_expired_or_unknown_evidence_does_not_fabricate_hazard_or_safety() {
+    fn stale_hostile_observation_is_unknown_and_never_clears_the_affected_route() {
         use GroundEffectRisk::*;
         let mut state = state();
         let local = pos(1, 0., 0., 5.);
         let far = pos(1, 30., 0., 5.);
-        for observed_at in [NOW - GROUND_EFFECT_MAX_AGE_MS - 1, NOW + 1] {
-            effect(&mut state).observed_at_ms = observed_at;
-            let effects = observed(&state);
-            assert!(effects.areas.is_empty());
-            assert_eq!(effects.position_risk(local), Unknown);
-            assert_eq!(effects.position_risk(far), ClearOfObserved);
-        }
+        effect(&mut state).observed_at_ms = NOW - GROUND_EFFECT_MAX_AGE_MS;
+        assert_eq!(observed(&state).position_risk(local), Intersects);
+        effect(&mut state).observed_at_ms -= 1;
+        let retained = observed(&state);
+        assert!(retained.areas.is_empty());
+        assert_eq!(retained.position_risk(local), Unknown);
+        assert!(retained.needs_fresh_observation_at(local));
+        assert!(!retained.needs_fresh_observation_at(far));
+        assert!(!retained.allows_ground_step(far, local.point, false));
+        assert!(!retained.allows_ground_route(far, &[local.point], false));
+        let clear = Vec3::new(35., 0., 5.);
+        assert!(retained.allows_ground_route(far, &[clear], false));
+        assert_eq!(retained.position_risk(far), ClearOfObserved);
+        effect(&mut state).observed_at_ms = NOW + 1;
+        let future = observed(&state);
+        assert!(future.areas.is_empty());
+        assert_eq!(future.position_risk(local), Unknown);
+        assert_eq!(future.position_risk(far), ClearOfObserved);
         effect(&mut state).observed_at_ms = NOW - 1000;
         effect(&mut state).expires_at_ms = Some(NOW);
         assert_eq!(observed(&state).position_risk(local), Unknown);

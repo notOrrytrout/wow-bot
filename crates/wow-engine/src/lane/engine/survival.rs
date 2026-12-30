@@ -5,13 +5,12 @@ use wow_policy::risk::ground_effects::{
     GroundEffectRisk, GroundEffectSource, GroundEffects, observed_hostile_ground_effects,
 };
 
-const ESCAPE_FAILURE_TTL: Duration = Duration::from_secs(15);
 // The policy generates at most three 16-direction rings per attempt.
 const MAX_ESCAPE_FAILURES: usize = 48;
 const ESCAPE_FAILURE_RADIUS: f32 = 4.;
 // The reclaim policy proposes one 16-direction ring and its center.
 const MAX_CORPSE_APPROACH_FAILURES: usize = 17;
-// One approach remains bounded by its original operation deadline. This
+// An approach is bounded by exact attempted origins and progress. This
 // separate small history closes repeat/oscillation without charging another
 // death route admission. The controlled static replay uses this same cap.
 const MAX_STATIC_ROUTE_JOINS: usize = 24;
@@ -57,7 +56,8 @@ pub(super) struct StaticJoinScope {
     route_target: Vec3,
     acceptable_range: f32,
     route_revision: u64,
-    stop_deadline: Instant,
+    stop_client_time: u32,
+    stop_state: StateRevision,
 }
 #[derive(Clone, Debug)]
 struct StaticJoinProgress {
@@ -86,11 +86,11 @@ impl StaticRouteJoin {
                 progress.scope.route_revision == revision && progress.forward_observed
             })
     }
-    /// The exact physical settlement retires the old step obligation;
-    /// only a timely matching settlement may admit the semantic join.
+    /// Only the exact physical settlement admits the semantic join.
     pub(super) fn note_stop_settled(&mut self, stop: &PendingOwnedStop) -> bool {
         let matches = self.pending.is_some_and(|scope| {
-            scope.stop_deadline == stop.deadline
+            scope.stop_client_time == stop.handoff.client_time
+                && scope.stop_state == stop.handoff.stamp.state
                 && scope.context.character == stop.handoff.character.unwrap_or(0)
                 && scope.destination.map == stop.handoff.map.unwrap_or(u32::MAX)
                 && ValidityStamp {
@@ -98,11 +98,7 @@ impl StaticRouteJoin {
                     ..scope.context.stamp
                 } == stop.handoff.stamp
         });
-        if matches
-            && self
-                .pending
-                .is_some_and(|scope| Instant::now() < scope.stop_deadline)
-        {
+        if matches {
             self.stop_confirmed = true;
         }
         matches
@@ -406,7 +402,7 @@ impl LaneEngine {
         }
     }
 
-    fn static_join_timeout_current(
+    fn static_join_failure_current(
         &self,
         movement: &PendingMovement,
         scope: StaticJoinScope,
@@ -536,7 +532,8 @@ impl LaneEngine {
                 route_target: movement.route_target(),
                 acceptable_range: movement.acceptable_range,
                 route_revision: route.revision,
-                stop_deadline: Instant::now(),
+                stop_client_time: 0,
+                stop_state: self.state.stamp().state,
             });
         let eligible = has_join_evidence
             && scope.is_some_and(|scope| {
@@ -564,7 +561,8 @@ impl LaneEngine {
             && let Some(stop) = self.pending_owned_stop.as_ref()
         {
             let mut scope = scope.expect("eligible current scope");
-            scope.stop_deadline = stop.deadline;
+            scope.stop_client_time = stop.handoff.client_time;
+            scope.stop_state = stop.handoff.stamp.state;
             movement.static_route_join.pending = Some(scope);
             movement.static_route_join.stop_confirmed = false;
             self.pending_movement = Some(movement);
@@ -593,28 +591,24 @@ impl LaneEngine {
         driver_alive
     }
 
+    // Retire only invalid semantic scope; physical stop is independent and
+    // remains until authoritative settlement.
     pub(super) fn expire_static_join_stop(&mut self) {
         if self.pending_owned_stop.is_some()
             && let Some(active) = self.pending_movement.as_ref()
             && let Some(scope) = active.static_route_join.pending
-            && (Instant::now() >= scope.stop_deadline
-                || (scope.owner.is_quest()
-                    && active.retry.started_at.elapsed() >= active.retry.operation_budget))
         {
             let locomotion = wow_navigation::LocomotionMode::from_server_flags(
                 self.state.authoritative.control.mover.is_some(),
                 self.active_movement_flags(),
             );
-            let current_timeout = scope.owner.is_quest()
-                && self.static_join_timeout_current(active, scope, locomotion);
-            let movement = self.pending_movement.take().expect("expired static join");
-            // Semantic attempt ends; the independent physical stop is not
-            // cleared or treated as stationary at its deadline.
-            self.fail_static_route_join(
-                &movement,
-                "static route join stop unconfirmed",
-                current_timeout,
-            );
+            if !self.static_join_scope_current(active, scope, locomotion)
+                || !self.static_join_owner_risk_current(scope)
+            {
+                let movement = self.pending_movement.take().expect("stale static join");
+                self.cancel_exact_static_join_job(&movement, scope);
+                self.fail_static_route_join(&movement, "static route join scope changed", false);
+            }
         }
     }
 
@@ -630,7 +624,7 @@ impl LaneEngine {
             self.state.authoritative.control.mover.is_some(),
             self.active_movement_flags(),
         );
-        let terminal = self.static_join_timeout_current(movement, scope, locomotion);
+        let terminal = self.static_join_failure_current(movement, scope, locomotion);
         let mut running = true;
         if self.pending_owned_stop.is_none()
             && (movement.awaiting_progress || self.state.authoritative.position.moving)
@@ -689,24 +683,6 @@ impl LaneEngine {
             );
             return true;
         }
-        let matching_worker = self.route_job.as_ref().is_some_and(|job| {
-            job.token.movement == movement.runtime.id
-                && job.token.epoch == movement.runtime.epoch
-                && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join) if join.scope == scope)
-        });
-        if movement.retry.started_at.elapsed() >= movement.retry.operation_budget
-            || (scope.owner.is_quest() && !matching_worker && Instant::now() >= scope.stop_deadline)
-        {
-            let terminal = scope.owner.is_quest()
-                && self.static_join_timeout_current(&movement, scope, locomotion);
-            self.cancel_exact_static_join_job(&movement, scope);
-            self.fail_static_route_join(
-                &movement,
-                "static_route_join_semantic_deadline_elapsed",
-                terminal,
-            );
-            return true;
-        }
         if self.pending_owned_stop.is_some()
             || !movement.static_route_join.stop_confirmed
             || self.state.authoritative.position.moving
@@ -755,28 +731,6 @@ impl LaneEngine {
             use_3d_arrival,
         };
 
-        let current_worker_timeout = scope.owner.is_quest()
-            && self.route_job.as_ref().is_some_and(|job| {
-                job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE
-                    && job.token.movement == movement.runtime.id
-                    && job.token.epoch == movement.runtime.epoch
-                    && matches!(&job.task, RoutePlanTask::StaticRouteJoin(join)
-                        if join.scope == scope
-                        && wow_navigation::GroundStaticJoinRequest {
-                            context: current_request.context, ..join.request
-                        } == current_request
-                        && controller.static_join_evidence_is_current(current_request, &join.evidence))
-            })
-            && self.static_join_timeout_current(&movement, scope, locomotion);
-        if current_worker_timeout {
-            self.cancel_exact_static_join_job(&movement, scope);
-            self.fail_static_route_join(
-                &movement,
-                "static_route_join_worker_deadline_elapsed",
-                true,
-            );
-            return true;
-        }
         if let Some(job) = self.route_job.as_mut() {
             let current = job.token.movement == movement.runtime.id
                 && job.token.epoch == movement.runtime.epoch
@@ -786,7 +740,7 @@ impl LaneEngine {
                     context: current_request.context,
                     ..join.request
                 } == current_request);
-            if !current || job.started_at.elapsed() >= ROUTE_PLAN_DEADLINE {
+            if !current {
                 job.cancellation.cancel();
             }
             if !job.task.is_finished() {
@@ -941,16 +895,6 @@ impl LaneEngine {
 
         // The old cursor was kept solely for a fresh current post-stop check.
         // A changed pose never inherits the pre-stop anchor.
-        if Instant::now() >= scope.stop_deadline {
-            let terminal = scope.owner.is_quest()
-                && self.static_join_timeout_current(&movement, scope, locomotion);
-            self.fail_static_route_join(
-                &movement,
-                "static_route_join_stop_deadline_elapsed",
-                terminal,
-            );
-            return true;
-        }
         let request = current_request;
         let (preview, evidence) = controller.preview_current_ground_prefix_for_static_join(request);
         let failure = match preview {
@@ -993,16 +937,6 @@ impl LaneEngine {
             );
             return true;
         }
-        if Instant::now() >= scope.stop_deadline {
-            let terminal = scope.owner.is_quest()
-                && self.static_join_timeout_current(&movement, scope, locomotion);
-            self.fail_static_route_join(
-                &movement,
-                "static_route_join_stop_deadline_elapsed",
-                terminal,
-            );
-            return true;
-        }
         let Ok(permit) = controller.try_acquire_route_planning_slot() else {
             self.pending_movement = Some(movement);
             return true;
@@ -1015,19 +949,12 @@ impl LaneEngine {
         let risk = ground_risk.clone();
         let purpose = movement.purpose;
         let started_at = Instant::now();
-        let operation_remaining = movement
-            .retry
-            .operation_budget
-            .saturating_sub(movement.retry.started_at.elapsed());
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             worker_controller.plan_static_obstruction_join(
                 request,
                 &worker_evidence,
-                &|| {
-                    worker_token.is_cancelled()
-                        || started_at.elapsed() >= ROUTE_PLAN_DEADLINE.min(operation_remaining)
-                },
+                &|| worker_token.is_cancelled(),
                 |plan, step| match step {
                     Some((from, next)) => risk.allows_step(from, next),
                     None => validate_route_candidate(plan, request.current, &risk, purpose, None)
@@ -1046,8 +973,8 @@ impl LaneEngine {
             },
             cancellation,
             started_at,
-            deadline_exceeded: false,
             turning_departure: None,
+            giver_context: None,
             task: RoutePlanTask::StaticRouteJoin(Box::new(StaticJoinJob {
                 task,
                 scope,
@@ -1062,26 +989,25 @@ impl LaneEngine {
 }
 
 #[derive(Default)]
-struct EscapeFailures(Vec<(WorldPosition, Instant)>);
+struct EscapeFailures(Vec<WorldPosition>);
 
 impl EscapeFailures {
-    fn blocked(&self, destination: WorldPosition, now: Instant) -> bool {
+    fn blocked(&self, destination: WorldPosition, _now: Instant) -> bool {
         self.0
             .iter()
-            .any(|(failed, until)| now < *until && nearby_escape_exit(*failed, destination))
+            .any(|failed| nearby_escape_exit(*failed, destination))
     }
 
-    fn record(&mut self, destination: WorldPosition, now: Instant) {
+    fn record(&mut self, destination: WorldPosition, _now: Instant) {
         if !destination.point.is_finite() {
             return;
         }
-        self.0.retain(|(old, until)| {
-            now < *until && !(old.map == destination.map && old.point == destination.point)
-        });
+        self.0
+            .retain(|old| !(old.map == destination.map && old.point == destination.point));
         if self.0.len() >= MAX_ESCAPE_FAILURES {
             self.0.remove(0);
         }
-        self.0.push((destination, now + ESCAPE_FAILURE_TTL));
+        self.0.push(destination);
     }
 }
 
@@ -1129,16 +1055,15 @@ fn environmental_escape_candidates(
     exits
 }
 
-// Bounded advisory avoidance evidence. Durable import retains its original expiry.
+// Count-bounded advisory avoidance evidence. Durable import retains its observed order.
 use wow_infra::memory::durable::{
-    DEATH_RISK_FLOOR_YARDS, DEATH_RISK_TTL, DeathRiskRecord, MAX_DEATH_RISKS,
-    death_risk_area_matches, wall_time_ms,
+    DEATH_RISK_FLOOR_YARDS, DeathRiskRecord, MAX_DEATH_RISKS, death_risk_area_matches, wall_time_ms,
 };
 
 struct DeathRisk {
     entry: u32,
     position: WorldPosition,
-    expires: Instant,
+    observed_at_ms: u64,
 }
 
 impl DeathRisk {
@@ -1162,32 +1087,27 @@ struct DeathRisks {
 }
 
 impl DeathRisks {
-    fn record(&mut self, owner: EntityId, entry: u32, position: WorldPosition, now: Instant) {
-        self.record_with_expiry(owner, entry, position, now, now + DEATH_RISK_TTL);
-    }
-    fn record_with_expiry(
+    fn record(
         &mut self,
         owner: EntityId,
         entry: u32,
         position: WorldPosition,
-        now: Instant,
-        expires: Instant,
+        observed_at_ms: u64,
     ) {
-        if entry == 0 || !position.point.is_finite() || expires <= now {
+        if entry == 0 || !position.point.is_finite() || observed_at_ms == 0 {
             return;
         }
         if self.owner != Some(owner) {
             self.recent.clear();
             self.owner = Some(owner);
         }
-        self.recent.retain(|risk| now < risk.expires);
         let position = if let Some(index) = self
             .recent
             .iter()
             .position(|risk| risk.matches(entry, position))
         {
             // Preserve existing anchor and newer local evidence on reload.
-            if self.recent[index].expires >= expires {
+            if self.recent[index].observed_at_ms >= observed_at_ms {
                 return;
             }
             self.recent.remove(index).position
@@ -1199,10 +1119,10 @@ impl DeathRisks {
                 .recent
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, risk)| risk.expires)
-                .map(|(index, risk)| (index, risk.expires));
-            if let Some((index, first_expiry)) = oldest {
-                if first_expiry > expires {
+                .min_by_key(|(_, risk)| risk.observed_at_ms)
+                .map(|(index, risk)| (index, risk.observed_at_ms));
+            if let Some((index, oldest_observation)) = oldest {
+                if oldest_observation > observed_at_ms {
                     return;
                 }
                 self.recent.remove(index);
@@ -1211,7 +1131,7 @@ impl DeathRisks {
         self.recent.push(DeathRisk {
             entry,
             position,
-            expires,
+            observed_at_ms,
         });
     }
 
@@ -1220,44 +1140,32 @@ impl DeathRisks {
         owner: Option<EntityId>,
         entry: u32,
         position: Option<WorldPosition>,
-        now: Instant,
+        _now: Instant,
     ) -> bool {
         owner.is_some()
             && self.owner == owner
             && position.is_some_and(|position| {
-                self.recent
-                    .iter()
-                    .any(|risk| now < risk.expires && risk.matches(entry, position))
+                self.recent.iter().any(|risk| risk.matches(entry, position))
             })
     }
 }
 
-const TACTICAL_REPOSITION_BUDGET: Duration = Duration::from_secs(2);
-const TACTICAL_ENCOUNTER_QUIET: Duration = Duration::from_secs(5);
-
 #[derive(Default)]
 struct CasterEngagement {
     tried: bool,
-    quiet_since: Option<Instant>,
-    active: Option<(EntityId, u32, Instant)>,
+    active: Option<(EntityId, u32)>,
 }
 
 impl CasterEngagement {
-    fn observe(&mut self, engaged: bool, now: Instant) {
-        if engaged {
-            if self.quiet_since.take().is_some_and(|since| {
-                now.saturating_duration_since(since) >= TACTICAL_ENCOUNTER_QUIET
-            }) {
-                self.tried = false;
-            }
-        } else {
-            self.quiet_since.get_or_insert(now);
+    fn observe(&mut self, confirmed_ended: bool) {
+        if confirmed_ended {
+            *self = Self::default();
         }
     }
 
-    fn begin(&mut self, target: EntityId, spell: u32, now: Instant) {
+    fn begin(&mut self, target: EntityId, spell: u32, _now: Instant) {
         self.tried = true;
-        self.active = Some((target, spell, now + TACTICAL_REPOSITION_BUDGET));
+        self.active = Some((target, spell));
     }
 }
 
@@ -1313,14 +1221,13 @@ pub(super) struct Safety {
     )>,
     release: Retry,
     death_requests: BTreeMap<ActionId, DeathRequestEvidence>,
-    self_resurrection_until: Option<Instant>,
+    self_resurrection_attempted: bool,
     query: Retry,
     route: Retry,
     reclaim_stage: usize,
-    reclaim_after: Option<Instant>,
-    ghost_since: Option<Instant>,
-    protection: Option<Instant>,
-    escape_retry: Option<Instant>,
+    ghost_observed: bool,
+    protection: bool,
+    last_corpse_route: Option<(WorldPosition, WorldPosition, Vec<Vec3>)>,
     escape_failures: EscapeFailures,
     escape_pet_recall: EscapePetRecall,
     environmental_escape: EnvironmentalEscape,
@@ -1375,20 +1282,8 @@ struct DeathRequestEvidence {
 #[derive(Default)]
 struct Retry {
     attempts: usize,
-    next: Option<Instant>,
 }
 impl Retry {
-    fn reserve_due(&mut self, now: Instant, seconds: &[u64]) -> bool {
-        if self.next.is_some_and(|deadline| now < deadline) {
-            return false;
-        }
-        let Some(&delay) = seconds.get(self.attempts) else {
-            return false;
-        };
-        self.next = Some(now + Duration::from_secs(delay));
-        true
-    }
-
     fn record_sent(&mut self) {
         self.attempts += 1;
     }
@@ -1408,9 +1303,7 @@ impl MovementPurpose {
 
 impl Safety {
     pub(super) fn reset_session(&mut self) {
-        let mut death_risks = std::mem::take(&mut self.death_risks);
-        let now = Instant::now();
-        death_risks.recent.retain(|risk| now < risk.expires);
+        let death_risks = std::mem::take(&mut self.death_risks);
         *self = Self {
             death_risks,
             ..Self::default()
@@ -1430,17 +1323,13 @@ impl Safety {
     pub(super) fn reconnect_death_risk_count(
         &self,
         state: &wow_state::AuthoritativeState,
-        now: Instant,
+        _now: Instant,
     ) -> usize {
         let owner = confirmed_death_risk_owner(state);
         if owner.is_none() || self.death_risks.owner != owner {
             return 0;
         }
-        self.death_risks
-            .recent
-            .iter()
-            .filter(|risk| now < risk.expires)
-            .count()
+        self.death_risks.recent.len()
     }
 
     pub(super) fn record_death(
@@ -1451,7 +1340,6 @@ impl Safety {
         else {
             return Vec::new();
         };
-        let now = Instant::now();
         let observed_at = wall_time_ms();
         let mut durable = Vec::new();
         for enemy in state.entities.0.values().filter(|enemy| {
@@ -1466,7 +1354,8 @@ impl Safety {
                 && Yards::between(at.point, position.point)
                     .is_some_and(|distance| distance.0 <= 40.)
             {
-                self.death_risks.record(player, enemy.entry, position, now);
+                self.death_risks
+                    .record(player, enemy.entry, position, observed_at);
                 // Local avoidance may use operational pose; persistence requires
                 // actual server pose plus observed hostile targeting evidence.
                 if state.position.provenance.is_server()
@@ -1486,20 +1375,16 @@ impl Safety {
         &mut self,
         character: u64,
         records: Vec<DeathRiskRecord>,
-        now: Instant,
+        _now: Instant,
     ) {
         let wall_now = wall_time_ms();
         for record in records.into_iter().take(MAX_DEATH_RISKS) {
-            if record.valid_at(wall_now)
-                && let Some(expires) =
-                    now.checked_add(Duration::from_millis(record.expires_at_ms - wall_now))
-            {
-                self.death_risks.record_with_expiry(
+            if record.valid_at(wall_now) {
+                self.death_risks.record(
                     EntityId(character),
                     record.entry,
                     record.position,
-                    now,
-                    expires,
+                    record.observed_at_ms,
                 );
             }
         }
@@ -1510,7 +1395,6 @@ impl Safety {
         status: PlayerLifeStatus,
         previous: Option<PlayerLifeStatus>,
     ) {
-        let now = Instant::now();
         match status {
             PlayerLifeStatus::Dead | PlayerLifeStatus::Ghost => {
                 if !previous.is_some_and(PlayerLifeStatus::requires_recovery) {
@@ -1522,21 +1406,22 @@ impl Safety {
                     self.caster_engagement = CasterEngagement::default();
                     self.release = Retry::default();
                     self.death_requests.clear();
-                    self.self_resurrection_until = None;
+                    self.self_resurrection_attempted = false;
                     self.query = Retry::default();
                     self.reset_route();
                     self.mode = "death_recovery";
-                    self.protection = None;
+                    self.protection = false;
+                    self.ghost_observed = false;
                 }
                 if status == PlayerLifeStatus::Ghost {
-                    self.ghost_since = Some(now);
+                    self.ghost_observed = true;
                 }
             }
             PlayerLifeStatus::Alive
                 if previous.is_some_and(PlayerLifeStatus::requires_recovery) =>
             {
-                self.protection = Some(now + Duration::from_secs(60));
-                self.ghost_since = None;
+                self.protection = true;
+                self.ghost_observed = false;
                 self.mode = "recover";
                 self.reset_route();
             }
@@ -1548,39 +1433,34 @@ impl Safety {
         self.corpse_approach_failures.clear();
         self.route = Retry::default();
         self.reclaim_stage = 0;
-        self.reclaim_after = None;
+        self.last_corpse_route = None;
     }
     fn reclaim_radius(&self) -> f32 {
         [32., 18., 10., 5.][self.reclaim_stage]
     }
-    pub(super) fn retry_closer(&mut self, now: Instant) -> bool {
+    pub(super) fn retry_closer(&mut self, _now: Instant) -> bool {
         if self.reclaim_radius() <= 5. {
             return false;
         }
         self.reclaim_stage += 1;
-        self.reclaim_after = Some(now + Duration::from_secs(10));
+        self.last_corpse_route = None;
         self.route = Retry::default();
         true
     }
-    pub(super) fn reclaim_waiting(&self, now: Instant) -> bool {
-        self.reclaim_after.is_some_and(|t| now < t)
-    }
     pub(super) fn self_resurrection_untried(&self) -> bool {
-        self.release.attempts == 0 && self.self_resurrection_until.is_none()
+        self.release.attempts == 0 && !self.self_resurrection_attempted
     }
-    pub(super) fn self_resurrection_waiting(&self, now: Instant) -> bool {
-        self.self_resurrection_until
-            .is_some_and(|deadline| now < deadline)
+    pub(super) fn self_resurrection_waiting(&self, _now: Instant) -> bool {
+        false
     }
-    pub(super) fn note_self_resurrection(&mut self, now: Instant) {
-        self.self_resurrection_until = Some(now + Duration::from_secs(3));
+    pub(super) fn note_self_resurrection(&mut self, _now: Instant) {
+        self.self_resurrection_attempted = true;
     }
-    pub(super) fn release_due(&mut self, now: Instant) -> bool {
-        self.release.reserve_due(now, &[2, 5, 10])
+    pub(super) fn release_due(&mut self, _now: Instant) -> bool {
+        self.release.attempts == 0
     }
-    pub(super) fn query_due(&mut self, now: Instant) -> bool {
-        self.query
-            .reserve_due(now, &[2, 2, 5, 15, 30, 60, 120, 300])
+    pub(super) fn query_due(&mut self, _now: Instant) -> bool {
+        self.query.attempts == 0
     }
     pub(super) fn note_death_request_sent(
         &mut self,
@@ -1630,20 +1510,58 @@ impl Safety {
             DeathRequestKind::Query => &mut self.query,
         };
         retry.attempts = retry.attempts.saturating_sub(1);
-        // The original pacing deadline remains in force after definite rejection.
+        // Only explicit exact rejection rearms this phase.
     }
 
     pub(super) fn release_exhausted(&self) -> bool {
-        self.release.attempts >= 3
+        self.release.attempts > 0
     }
     pub(super) fn query_exhausted(&self) -> bool {
-        self.query.attempts >= 8
+        self.query.attempts > 0
     }
 
-    pub(super) fn settled(&self, now: Instant) -> bool {
-        self.ghost_since
-            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(10))
+    pub(super) fn settled(&self, _now: Instant) -> bool {
+        self.ghost_observed
     }
+
+    pub(super) fn post_death_protected(&self) -> bool {
+        self.protection
+    }
+
+    fn refresh_post_death_protection(&mut self, snapshot: &Snapshot) -> bool {
+        if !self.protection {
+            return false;
+        }
+        use wow_policy::maintenance::{PlayerRecoveryKind, player_recovery_target_reached};
+        let ready = confirmed_death_risk_owner(&snapshot.state)
+            .and_then(|owner| snapshot.state.entities.0.get(&owner))
+            .is_some_and(|player| {
+                player.health.is_some_and(|(current, maximum)| {
+                    maximum > 0
+                        && player_recovery_target_reached(
+                            PlayerRecoveryKind::Food,
+                            current,
+                            maximum,
+                        )
+                }) && match player.power_type {
+                    Some(0) => player.power.is_some_and(|(current, maximum)| {
+                        maximum > 0
+                            && player_recovery_target_reached(
+                                PlayerRecoveryKind::Drink,
+                                current,
+                                maximum,
+                            )
+                    }),
+                    Some(_) => true,
+                    None => false,
+                }
+            });
+        if ready {
+            self.protection = false;
+        }
+        self.protection
+    }
+
     pub(super) fn status(&self) -> Value {
         let mut data = json!(self.encounter);
         data["mode"] = json!(self.mode);
@@ -1657,17 +1575,10 @@ impl Safety {
             self.escape_failures
                 .0
                 .iter()
-                .filter(|(_, until)| now < *until)
-                .map(|(destination, until)| json!({
-                    "destination": destination,
-                    "remaining_ms": until.saturating_duration_since(now).as_millis(),
-                }))
+                .map(|destination| json!({"destination": destination}))
                 .collect::<Vec<_>>()
         );
-        data["post_death_ms"] = json!(
-            self.protection
-                .map(|t| t.saturating_duration_since(Instant::now()).as_millis())
-        );
+        data["post_death_protection"] = json!(self.protection);
         data
     }
 }
@@ -1725,7 +1636,7 @@ impl LaneEngine {
         self.diagnostic(
             DiagnosticStream::Transition,
             "combat_tactical_reposition",
-            json!({"target": target, "destination": destination, "budget_ms": TACTICAL_REPOSITION_BUDGET.as_millis()}),
+            json!({"target": target, "destination": destination}),
         );
         true
     }
@@ -1734,15 +1645,14 @@ impl LaneEngine {
         &self,
         snapshot: &Snapshot,
         encounter: &Encounter,
-        now: Instant,
+        _now: Instant,
     ) -> bool {
         self.safety
             .caster_engagement
             .active
-            .is_some_and(|(target, _, deadline)| {
-                now < deadline
-                    && wow_policy::combat::survival::caster_reposition_context(snapshot, encounter)
-                        .is_some_and(|(_, threat)| threat.id == target)
+            .is_some_and(|(target, _)| {
+                wow_policy::combat::survival::caster_reposition_context(snapshot, encounter)
+                    .is_some_and(|(_, threat)| threat.id == target)
                     && self.pending_movement.as_ref().is_some_and(|movement| {
                         self.tactical_cast_envelope_contains(
                             movement.destination.map,
@@ -1755,7 +1665,7 @@ impl LaneEngine {
     /// A target can move while its pet engagement is still valid. Keep the
     /// committed route and each step within the selected cast's live envelope.
     pub(super) fn tactical_cast_envelope_contains(&self, map: u32, points: &[Vec3]) -> bool {
-        let Some((target, spell, _)) = self.safety.caster_engagement.active else {
+        let Some((target, spell)) = self.safety.caster_engagement.active else {
             return false;
         };
         let Some(enemy) = self
@@ -1783,12 +1693,11 @@ impl LaneEngine {
         let snapshot = Snapshot::from_state(&self.state.authoritative);
         let now = Instant::now();
         let player = confirmed_death_risk_owner(&snapshot.state);
+        let protected = self.safety.refresh_post_death_protection(&snapshot);
         let encounter = assess(
             &snapshot,
             |entry, at| self.safety.death_risks.matches(player, entry, at, now),
-            self.safety
-                .protection
-                .is_some_and(|deadline| now < deadline),
+            protected,
         );
         if !self.tactical_still_viable(&snapshot, &encounter, now) {
             return false;
@@ -1865,7 +1774,6 @@ impl LaneEngine {
         if wow_policy::combat::engagement::attackers(&snapshot).is_empty() {
             return false;
         }
-        self.safety.escape_retry = None;
         true
     }
 
@@ -1994,12 +1902,7 @@ impl LaneEngine {
         from: WorldPosition,
         corpse: WorldPosition,
     ) {
-        if self.pending_movement.is_some()
-            || !self
-                .safety
-                .route
-                .reserve_due(Instant::now(), &[15, 30, 60, 120, 300])
-        {
+        if self.pending_movement.is_some() || self.pending_owned_stop.is_some() {
             return;
         }
         let Some(controller) = self.movement_controller.as_ref() else {
@@ -2010,14 +1913,11 @@ impl LaneEngine {
             character: player.0,
         };
         let generation = self.state.authoritative.life.recovery_generation;
-        let started = Instant::now();
         self.safety
             .corpse_approach_failures
             .retain(|(failed, witness)| {
                 failed.matches(context, generation, corpse, from)
-                    && started.elapsed() < ROUTE_PLAN_DEADLINE
                     && controller.revalidate_ground_obstruction(*witness, context, from)
-                    && started.elapsed() < ROUTE_PLAN_DEADLINE
             });
         let failed = &self.safety.corpse_approach_failures;
         let mut points: Vec<_> = ring(corpse.point, self.safety.reclaim_radius() - 4.)
@@ -2036,7 +1936,12 @@ impl LaneEngine {
             .map(|p| p.point)
             .collect();
         points.sort_by(|a, b| from.point.distance(*a).total_cmp(&from.point.distance(*b)));
+        let key = (from, corpse, points.clone());
+        if self.safety.last_corpse_route.as_ref() == Some(&key) {
+            return;
+        }
         if self.safety_route(MovementPurpose::CorpseRun, points, 3.) {
+            self.safety.last_corpse_route = Some(key);
             self.safety.corpse_target = Some(corpse);
             self.safety.route.record_sent();
         }
@@ -2131,10 +2036,7 @@ impl LaneEngine {
         self.finish_pending_facing("cancelled", "environmental_danger");
         self.cancel_travel_recovery(now);
         if let Some(active) = self.active_player_recovery.take() {
-            self.maintenance_retry_after.insert(
-                (active.selection.spell, active.selection.player),
-                now + PLAYER_RECOVERY_RETRY,
-            );
+            self.defer_maintenance((active.selection.spell, active.selection.player));
             self.last_maintenance_status = Some("player_recovery_preempted".into());
         }
         self.pending_quest_action = None;
@@ -2145,11 +2047,7 @@ impl LaneEngine {
     }
 
     async fn protect_moving_escape(&mut self, snapshot: &Snapshot) {
-        if self
-            .combat_evidence
-            .awaiting_recovery_cast_response(Instant::now())
-            || !self.player_is_on_foot()
-        {
+        if !self.player_is_on_foot() {
             return;
         }
         let Some(spell) =
@@ -2157,6 +2055,9 @@ impl LaneEngine {
         else {
             return;
         };
+        if self.combat_evidence.blocks_spell(spell) {
+            return;
+        }
         let proposed = ProposedAction {
             id: ActionId(self.next_action),
             task: TaskId(self.next_task),
@@ -2211,10 +2112,7 @@ impl LaneEngine {
             return Some(true);
         }
         self.preempt_work_for_environmental_escape(now).await;
-        let protected = self
-            .safety
-            .protection
-            .is_some_and(|deadline| now < deadline);
+        let protected = self.safety.refresh_post_death_protection(snapshot);
         let owner = confirmed_death_risk_owner(&snapshot.state);
         let mut encounter = assess(
             snapshot,
@@ -2330,7 +2228,7 @@ impl LaneEngine {
 
     pub(super) async fn tick_safety(&mut self, snapshot: &Snapshot) -> Option<bool> {
         let now = Instant::now();
-        let protected = self.safety.protection.is_some_and(|t| now < t);
+        let protected = self.safety.refresh_post_death_protection(snapshot);
         let player = confirmed_death_risk_owner(&snapshot.state);
         // Combat escape is governed by current danger, never mission direction.
         // The interrupted quest is replanned after recovery by the normal scheduler.
@@ -2381,17 +2279,6 @@ impl LaneEngine {
             && (encounter.escape_routes.is_empty() || !can_plan_escape)
         {
             "defend_no_exit"
-        } else if !escaping
-            && encounter.player > 0
-            && (encounter.decision == "flee" || protected)
-            && self
-                .safety
-                .escape_retry
-                .is_some_and(|deadline| now < deadline)
-        {
-            // No escape step is available this tick, but the player is still
-            // under direct pressure. Let normal defense act while the route cools.
-            "defend_escape_cooldown"
         } else if target.is_some()
             && (encounter.decision == "flee"
                 || protected
@@ -2402,14 +2289,15 @@ impl LaneEngine {
             encounter.decision
         };
         let event = (mode, target, encounter.player, encounter.companions);
-        self.safety.caster_engagement.observe(target.is_some(), now);
-        if self
-            .safety
-            .caster_engagement
-            .quiet_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= TACTICAL_ENCOUNTER_QUIET)
-        {
+        let confirmed_ended = target.is_none()
+            && player
+                .and_then(|owner| snapshot.state.entities.0.get(&owner))
+                .and_then(|entity| entity.in_combat())
+                == Some(false);
+        self.safety.caster_engagement.observe(confirmed_ended);
+        if confirmed_ended {
             self.safety.escape_pet_recall = EscapePetRecall::default();
+            self.safety.escape_failures = EscapeFailures::default();
         }
 
         let tactical = active == Some(MovementPurpose::TacticalReposition);
@@ -2448,7 +2336,7 @@ impl LaneEngine {
                         .encounter
                         .redirect(from.point, m.destination.point)
                 });
-            if !redirect || self.safety.escape_retry.is_some_and(|t| now < t) {
+            if !redirect {
                 return Some(true);
             }
             self.diagnostic(
@@ -2487,25 +2375,20 @@ impl LaneEngine {
                     // nonmovement defense available, without arming a cooldown.
                     return (self.safety.encounter.player == 0).then_some(true);
                 }
-                if self.safety.escape_retry.is_some_and(|t| now < t) {
-                    return Some(true);
-                }
                 let routes = self.safety.encounter.escape_routes.clone();
                 if routes.is_empty() || !can_plan_escape {
-                    self.safety.escape_retry = Some(now + Duration::from_secs(2));
                     self.waiting("no safer escape route available".into());
                     return (self.safety.encounter.player == 0).then_some(true);
                 }
                 if self.safety_route(MovementPurpose::Escape, routes, 3.) {
-                    self.safety.escape_retry = Some(now + Duration::from_secs(2));
                     Some(true)
                 } else {
                     (self.safety.encounter.player == 0).then_some(true)
                 }
             }
             "recover" => {
-                self.service_protected_player_recovery(snapshot, now).await;
-                Some(true)
+                // No recovery action available: yield to other safe scheduler work.
+                self.service_protected_player_recovery(snapshot, now).await
             }
             "hold" => Some(true),
             _ => None,
@@ -2630,10 +2513,6 @@ mod tests {
             engine.pending_movement.is_none(),
             "no escape motion while stop is unresolved"
         );
-        assert!(
-            engine.safety.escape_retry.is_none(),
-            "unadmitted escape must not arm cooldown"
-        );
         let WorkerToProxy::Action(stop) = output.try_recv().expect("actual preemption stop") else {
             panic!("expected stop");
         };
@@ -2642,10 +2521,6 @@ mod tests {
         assert_eq!(
             engine.tick_environmental_safety(&snapshot).await,
             Some(true)
-        );
-        assert!(
-            engine.safety.escape_retry.is_none(),
-            "hazard changes need no delay"
         );
         let escape = engine.pending_movement.as_ref().unwrap();
         let escape_id = escape.runtime.id;
@@ -2713,7 +2588,6 @@ mod tests {
         let exposed = Snapshot::from_state(&engine.state.authoritative);
         assert_eq!(engine.tick_environmental_safety(&exposed).await, Some(true));
         assert!(engine.pending_movement.is_none());
-        assert!(engine.safety.escape_retry.is_none());
         let WorkerToProxy::Action(stop) = output.try_recv().expect("actual preemption stop") else {
             panic!("expected stop")
         };
@@ -3129,22 +3003,15 @@ mod tests {
         let now = Instant::now();
         let mut engagement = CasterEngagement::default();
         engagement.begin(EntityId(1), 686, now);
-        assert_eq!(
-            engagement.active,
-            Some((EntityId(1), 686, now + TACTICAL_REPOSITION_BUDGET))
-        );
-        engagement.observe(true, now + Duration::from_secs(8));
-        assert!(engagement.tried);
-        engagement.observe(false, now + Duration::from_secs(9));
-        engagement.observe(true, now + Duration::from_secs(10));
-        assert!(engagement.tried, "brief loss of sight cannot rearm a move");
-        engagement.observe(false, now + Duration::from_secs(11));
-        engagement.observe(true, now + Duration::from_secs(16));
-        assert!(!engagement.tried);
+        assert_eq!(engagement.active, Some((EntityId(1), 686)));
+        engagement.observe(false);
+        assert!(engagement.tried, "absence of confirmed end does not rearm");
+        engagement.observe(true);
+        assert!(!engagement.tried, "confirmed combat end rearms");
     }
 
     #[test]
-    fn repeated_death_risk_expires_and_remains_scoped_to_character_and_area() {
+    fn death_risk_remains_scoped_until_replaced_or_capacity_evicted() {
         let mut risks = DeathRisks::default();
         let now = Instant::now();
         let owner = EntityId(1);
@@ -3152,51 +3019,41 @@ mod tests {
             map: 1,
             ..Default::default()
         };
-        risks.record(owner, 587, position, now);
+        risks.record(owner, 587, position, 1);
         let shifted = WorldPosition {
             point: Vec3::new(20., 0., 0.),
             ..position
         };
         let repeated = now + Duration::from_secs(60);
-        risks.record(owner, 587, shifted, repeated);
+        risks.record(owner, 587, shifted, 2);
         assert_eq!(risks.recent.len(), 1);
         assert_eq!(risks.recent[0].position, position);
-        let active = now + DEATH_RISK_TTL;
+        let active = now + Duration::from_secs(3600);
         assert!(risks.matches(Some(owner), 587, Some(position), active));
         assert!(!risks.matches(Some(EntityId(2)), 587, Some(position), active));
         assert!(!risks.matches(Some(owner), 588, Some(position), active));
         assert!(!risks.matches(Some(owner), 587, None, active));
-        assert!(!risks.matches(Some(owner), 587, Some(position), repeated + DEATH_RISK_TTL));
+        assert!(risks.matches(
+            Some(owner),
+            587,
+            Some(position),
+            repeated + Duration::from_secs(3600)
+        ));
         for entry in 1..=MAX_DEATH_RISKS as u32 {
-            risks.record(owner, entry, position, repeated);
+            risks.record(owner, entry, position, 3 + u64::from(entry));
         }
         assert_eq!(risks.recent.len(), MAX_DEATH_RISKS);
         assert!(!risks.matches(Some(owner), 587, Some(position), repeated));
     }
 
     #[test]
-    fn corpse_route_unadmitted_attempts_keep_budget_and_pacing() {
+    fn corpse_route_unadmitted_attempts_do_not_consume_budget_or_create_a_wait() {
         let (mut engine, origin, corpse) = super::super::tests::graveyard_corpse_fixture();
-        let player = EntityId(3177);
         for _ in 0..7 {
-            engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
-            engine.route_to_corpse(player, origin, corpse);
-            assert!(
-                engine.pending_movement.is_none(),
-                "no movement controller, no admission"
-            );
-            assert_eq!(
-                engine.safety.route.attempts, 0,
-                "pre-admission failure cannot consume route budget"
-            );
-            let deadline = engine.safety.route.next.expect("bounded retry pacing");
-            assert!(deadline > Instant::now());
-            engine.route_to_corpse(player, origin, corpse);
-            assert_eq!(
-                engine.safety.route.next,
-                Some(deadline),
-                "unchanged wake cannot renew pacing"
-            );
+            engine.route_to_corpse(EntityId(3177), origin, corpse);
+            assert!(engine.pending_movement.is_none());
+            assert_eq!(engine.safety.route.attempts, 0);
+            assert!(engine.safety.last_corpse_route.is_none());
         }
     }
 
@@ -3222,8 +3079,7 @@ mod tests {
             Vec3::new(-6449.0825, 493.631_68, 386.312_56),
             Vec3::new(-6454.8525, 484.697_85, 386.0622),
         ];
-        let started = Instant::now();
-        let cancelled = || started.elapsed() >= ROUTE_PLAN_DEADLINE;
+        let cancelled = || false;
         for point in blocked {
             let plan = controller
                 .plan_route_cancellable_with_straightness(origin, point, 0.7, &cancelled)
@@ -3262,7 +3118,6 @@ mod tests {
         engine.state.authoritative.position.client_time += 1;
         engine.refresh_owned_stop();
         assert!(engine.pending_owned_stop.is_none());
-        engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
         engine.route_to_corpse(player, origin, corpse);
         let admitted = engine
             .pending_movement
@@ -3290,35 +3145,13 @@ mod tests {
             original_id
         );
         assert_eq!(engine.safety.route.attempts, 1);
-        for expected in 2..=5 {
-            // Force the next existing retry due without sleeping; the nav
-            // fixture separately ages the actual opaque witness past 30s.
-            // Retire test work without pretending physical movement or reclaim.
-            engine.pending_movement = None;
-            engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
-            engine.route_to_corpse(player, origin, corpse);
-            let next = engine
-                .pending_movement
-                .as_ref()
-                .expect("other approach after later retry");
-            let candidates = std::iter::once(next.destination.point)
-                .chain(next.alternate_destinations.iter().copied())
-                .collect::<Vec<_>>();
-            for failed in blocked {
-                assert!(
-                    !candidates
-                        .iter()
-                        .any(|candidate| candidate.distance(failed) <= 0.05),
-                    "later due retry must freshly revalidate retained exact obstruction: {failed:?}"
-                );
-            }
-            assert_eq!(engine.safety.route.attempts, expected);
-        }
         engine.pending_movement = None;
-        engine.safety.route.next = Some(Instant::now() - Duration::from_secs(1));
         engine.route_to_corpse(player, origin, corpse);
-        assert!(engine.pending_movement.is_none());
-        assert_eq!(engine.safety.route.attempts, 5);
+        assert!(
+            engine.pending_movement.is_none(),
+            "unchanged evidence cannot replay route admission"
+        );
+        assert_eq!(engine.safety.route.attempts, 1);
 
         // Capacity management only: reuse one real opaque segment to exercise
         // distinct metadata keys. These synthetic points are NOT route candidates
@@ -3417,7 +3250,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_escape_exit_cooldowns_are_local_timed_and_bounded() {
+    fn failed_escape_exits_are_local_and_do_not_expire() {
         let mut failures = EscapeFailures::default();
         let now = Instant::now();
         let at = |map, x, z| WorldPosition {
@@ -3430,7 +3263,7 @@ mod tests {
         assert!(!failures.blocked(at(1, 5., 0.), now));
         assert!(!failures.blocked(at(2, 2., 0.), now));
         assert!(!failures.blocked(at(1, 2., 6.), now));
-        assert!(!failures.blocked(at(1, 0., 0.), now + ESCAPE_FAILURE_TTL));
+        assert!(failures.blocked(at(1, 0., 0.), now + Duration::from_secs(86400)));
         for i in 1..=MAX_ESCAPE_FAILURES {
             failures.record(at(1, i as f32 * 8., 0.), now);
         }
@@ -3445,51 +3278,63 @@ mod tests {
         for radius in [18., 10., 5.] {
             assert!(safety.retry_closer(now));
             assert_eq!(safety.reclaim_radius(), radius);
-            assert!(safety.reclaim_waiting(now));
-            assert!(!safety.reclaim_waiting(now + Duration::from_secs(11)));
         }
         assert!(!safety.retry_closer(now));
         safety.reset_route();
         assert_eq!(safety.reclaim_radius(), 32.);
     }
     #[test]
-    fn death_request_reserve_preserves_actual_send_budget_on_pre_send_failure() {
+    fn death_request_admission_requires_actual_send_and_never_retries_silence() {
         let mut safety = Safety::default();
         let now = Instant::now();
         for i in 0..12 {
             assert!(safety.release_due(now + Duration::from_secs(20 * i)));
-            assert!(!safety.release_exhausted());
-            assert!(!safety.query_exhausted());
             assert!(safety.query_due(now + Duration::from_secs(20 * i)));
         }
-        assert_eq!(safety.release.attempts, 0);
-        assert_eq!(safety.query.attempts, 0);
-        for i in 0..8 {
-            let at = now + Duration::from_secs(400 * (i + 1));
-            if i < 3 {
-                assert!(safety.release_due(at));
-                safety.release.record_sent();
-            }
-            assert!(safety.query_due(at));
-            safety.query.record_sent();
-        }
+        safety.release.record_sent();
+        safety.query.record_sent();
+        assert!(!safety.release_due(now + Duration::from_secs(86400)));
+        assert!(!safety.query_due(now + Duration::from_secs(86400)));
         assert!(safety.release_exhausted() && safety.query_exhausted());
+    }
+
+    #[test]
+    fn resurrection_protection_requires_confirmed_recovered_resources() {
+        let mut safety = Safety::default();
+        safety.transition(PlayerLifeStatus::Alive, Some(PlayerLifeStatus::Ghost));
+        let mut state = wow_state::AuthoritativeState::default();
+        state.session.in_world = true;
+        state.session.character_guid = Some(7);
+        let player = EntityId(7);
+        assert!(safety.refresh_post_death_protection(&Snapshot::from_state(&state)));
+        state.entities.0.insert(
+            player,
+            wow_state::entities::EntityState {
+                id: player,
+                health: Some((100, 100)),
+                power_type: Some(0),
+                power: Some((1, 100)),
+                ..Default::default()
+            },
+        );
+        assert!(safety.refresh_post_death_protection(&Snapshot::from_state(&state)));
+        state.entities.0.get_mut(&player).unwrap().power = Some((100, 100));
+        assert!(!safety.refresh_post_death_protection(&Snapshot::from_state(&state)));
+        assert!(!safety.post_death_protected());
     }
 
     #[test]
     fn release_waits_for_ghost_and_retries_are_bounded() {
         let mut s = Safety::default();
         let now = Instant::now();
-        for i in 0..3 {
-            assert!(s.release_due(now + Duration::from_secs(20 * i)));
-            s.release.record_sent();
-        }
+        assert!(s.release_due(now));
+        s.release.record_sent();
         assert!(!s.release_due(now + Duration::from_secs(90)));
         s.transition(PlayerLifeStatus::Ghost, Some(PlayerLifeStatus::Dead));
-        assert!(!s.settled(now));
+        assert!(s.settled(now));
         assert!(s.settled(now + Duration::from_secs(11)));
         s.transition(PlayerLifeStatus::Alive, Some(PlayerLifeStatus::Ghost));
-        assert!(s.protection.is_some());
+        assert!(s.protection);
         s.transition(PlayerLifeStatus::Dead, Some(PlayerLifeStatus::Alive));
         assert!(s.release_due(Instant::now()));
     }

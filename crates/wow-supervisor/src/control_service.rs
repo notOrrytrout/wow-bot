@@ -1,8 +1,4 @@
-use std::time::Duration;
-use tokio::{
-    sync::{mpsc, watch},
-    time::timeout,
-};
+use tokio::sync::{mpsc, watch};
 use wow_control_proto::SupervisorCommand;
 use wow_domain::{LaneId, PauseReasons};
 
@@ -60,11 +56,10 @@ pub struct PauseDispatchUnavailable;
 
 /// Queue an explicit operator pause/resume update for the selected lane only.
 /// Success is channel admission, not evidence that the worker applied it.
-pub async fn queue_operator_pause(
+pub fn queue_operator_pause(
     route: Option<&mpsc::Sender<SupervisorCommand>>,
     lane: LaneId,
     paused: bool,
-    deadline: Duration,
 ) -> Result<(), PauseDispatchUnavailable> {
     if operator_pause_route_state(route) != PauseRouteState::Open {
         return Err(PauseDispatchUnavailable);
@@ -76,13 +71,9 @@ pub async fn queue_operator_pause(
     } else {
         (PauseReasons::empty(), PauseReasons::OPERATOR)
     };
-    timeout(
-        deadline,
-        service.submit(SupervisorCommand::UpdatePause { lane, set, clear }),
-    )
-    .await
-    .map_err(|_| PauseDispatchUnavailable)?
-    .map_err(|_| PauseDispatchUnavailable)
+    service
+        .try_submit(SupervisorCommand::UpdatePause { lane, set, clear })
+        .map_err(|_| PauseDispatchUnavailable)
 }
 
 pub struct LaneControlState {
@@ -127,7 +118,7 @@ mod tests {
         for paused in [true, false] {
             for route in [None, Some(&closed)] {
                 assert_eq!(
-                    queue_operator_pause(route, LaneId(1), paused, Duration::from_millis(10)).await,
+                    queue_operator_pause(route, LaneId(1), paused),
                     Err(PauseDispatchUnavailable)
                 );
             }
@@ -135,13 +126,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_pause_cannot_arrive_later_when_capacity_returns() {
+    async fn saturated_pause_defers_immediately_and_cannot_arrive_later() {
         let (sender, mut receiver) = mpsc::channel(1);
         sender
             .try_send(SupervisorCommand::StopLane(LaneId(1)))
             .unwrap();
         assert_eq!(
-            queue_operator_pause(Some(&sender), LaneId(1), true, Duration::from_millis(5)).await,
+            queue_operator_pause(Some(&sender), LaneId(1), true),
             Err(PauseDispatchUnavailable)
         );
         assert!(matches!(
@@ -156,8 +147,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         for paused in [true, false] {
             assert_eq!(
-                queue_operator_pause(Some(&sender), LaneId(2), paused, Duration::from_secs(1))
-                    .await,
+                queue_operator_pause(Some(&sender), LaneId(2), paused),
                 Ok(())
             );
             assert!(

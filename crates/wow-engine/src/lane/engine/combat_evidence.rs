@@ -1,6 +1,8 @@
 //! Retain bounded combat choices and cast evidence separately from transport.
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::{collections::BTreeMap, time::Instant};
 use wow_domain::{ActionId, EntityId, time::Millis};
 use wow_policy::combat::selector::{CombatAction, rotation_evidence_with_next_swing_guard};
 use wow_state::{AuthoritativeState, ProtocolObservation, Snapshot, totems::TotemSlot};
@@ -30,14 +32,10 @@ pub(super) fn observed_totems(state: &AuthoritativeState, now: Millis) -> Option
     }))
 }
 
-const CAST_EVIDENCE_WINDOW: Duration = Duration::from_secs(15);
-/// Preserve the old bounded retry window only for an unanswered ordinary
-/// cast, not all actions against the same target.
+// Transitional caller constant: remove when parent/loot test fixtures and
+// their scheduler gate migrate. Not used by this tracker.
+#[cfg(test)]
 pub(super) const RECOVERY_CAST_RESPONSE_WAIT: Duration = Duration::from_millis(2750);
-
-pub(super) fn within_cast_evidence_window(sent: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(sent) <= CAST_EVIDENCE_WINDOW
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum FailureTarget {
@@ -90,15 +88,15 @@ pub(super) struct CombatEvidence {
     pub rotation: Option<Value>,
     pub target: Option<EntityId>,
     pub last_result: Option<Value>,
-    pending: Option<PendingCast>,
+    pending: BTreeMap<u32, PendingCast>,
 }
 
 struct PendingCast {
     id: ActionId,
     spell: u32,
     target: Option<EntityId>,
-    sent_at: Instant,
     sent_unix_ms: u64,
+    accepted: bool,
     scope: Option<super::EconomicReceiptContext>,
 }
 
@@ -127,14 +125,14 @@ impl CombatEvidence {
         id: ActionId,
         spell: u32,
         target: Option<EntityId>,
-        now: Instant,
+        _now: Instant,
     ) {
-        self.pending = Some(PendingCast {
+        self.pending.entry(spell).or_insert(PendingCast {
             id,
             spell,
             target,
-            sent_at: now,
             sent_unix_ms: Millis::wall_clock_now().0,
+            accepted: false,
             scope: None,
         });
     }
@@ -148,116 +146,70 @@ impl CombatEvidence {
         scope: super::EconomicReceiptContext,
     ) {
         self.record_cast(id, spell, target, now);
-        if let Some(pending) = self.pending.as_mut() {
+        if let Some(pending) = self.pending.get_mut(&spell).filter(|p| p.id == id) {
             pending.scope = Some(scope);
         }
     }
 
-    /// Only a known noninstant cast awaiting its actual response can occupy
-    /// ordinary movement before the server has reported CastStarted.
-    pub(super) fn awaiting_noninstant_movement(
-        &self,
-        lane: &super::LaneState,
-        now: Instant,
-        wall: u64,
-    ) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
-            pending.scope.is_some_and(|scope| scope.matches(lane))
-                && self.awaiting_recovery_cast_response(now)
-                && wow_policy::combat::spells::metadata(pending.spell)
-                    .and_then(|metadata| metadata.cast_time_ms)
-                    .is_some_and(|ms| ms > 0)
-                && lane
-                    .authoritative
-                    .session
-                    .character_guid
-                    .map(EntityId)
-                    .and_then(|player| lane.authoritative.active_casts.get(&player))
-                    .is_none_or(|active| {
-                        active.spell != pending.spell
-                            || active.started_at_ms < pending.sent_unix_ms
-                            || active.ends_at_ms > wall
-                    })
-        })
+    /// Untargeted cast completion cannot distinguish multiple requests for one
+    /// spell. Keep the exact outstanding request; other spells remain eligible.
+    pub(super) fn blocks_spell(&self, spell: u32) -> bool {
+        self.pending.contains_key(&spell)
     }
 
-    pub(super) fn reject_transport(&mut self, action: ActionId) {
-        if self.pending.as_ref().is_some_and(|p| p.id == action) {
-            self.pending = None;
-        }
+    pub(super) fn transport_result(&mut self, action: ActionId, accepted: bool) {
+        self.pending.retain(|_, p| {
+            if p.id != action {
+                return true;
+            }
+            if accepted {
+                p.accepted = true;
+            }
+            p.accepted || accepted
+        });
     }
 
-    pub(super) fn awaiting_recovery_cast_response(&self, now: Instant) -> bool {
-        self.pending.as_ref().is_some_and(|cast| {
-            now.saturating_duration_since(cast.sent_at) < RECOVERY_CAST_RESPONSE_WAIT
-        })
-    }
-
-    /// The active cast packet has no target. Correlate only the bounded
-    /// current player request, not the last rotation or a diagnostic string.
+    /// The active cast packet has no target. Match only the current player's
+    /// reported active cast, not a queued but unanswered request.
     pub(super) fn settling_target(
         &self,
         state: &AuthoritativeState,
-        now: Instant,
+        _now: Instant,
         wall_ms: u64,
     ) -> Option<EntityId> {
-        let pending = self.pending.as_ref()?;
         let player = state.session.character_guid.map(EntityId)?;
-        if !within_cast_evidence_window(pending.sent_at, now) {
-            return None;
-        }
-        if let Some(active) = state.active_casts.get(&player) {
-            let matches_request =
-                active.spell == pending.spell && active.started_at_ms >= pending.sent_unix_ms;
-            if active.ends_at_ms > wall_ms {
-                return matches_request.then_some(pending.target).flatten();
-            }
-            // The observed end is the bound; don't add a post-cast wait.
-            if matches_request {
-                return None;
-            }
-        }
-        self.awaiting_recovery_cast_response(now)
+        let active = state.active_casts.get(&player)?;
+        let pending = self.pending.get(&active.spell)?;
+        (pending
+            .scope
+            .is_none_or(|scope| scope.character == Some(player.0))
+            && active.started_at_ms >= pending.sent_unix_ms
+            && active.ends_at_ms > wall_ms)
             .then_some(pending.target)
             .flatten()
     }
 
-    #[cfg(test)]
-    pub(super) fn expire_recovery_cast_response_for_test(&mut self) {
-        if let Some(cast) = self.pending.as_mut() {
-            cast.sent_at = Instant::now() - RECOVERY_CAST_RESPONSE_WAIT;
-        }
-    }
-
     pub fn clear_pending(&mut self) {
-        self.pending = None;
+        self.pending.clear();
     }
 
-    pub fn pending(&self, now: Instant) -> Option<Value> {
-        let p = self.pending.as_ref()?;
-        let status = if within_cast_evidence_window(p.sent_at, now) {
-            "queued_to_proxy"
-        } else {
-            "confirmation_not_observed"
-        };
-        Some(
-            json!({"action_id":p.id,"spell":p.spell,"target":p.target,"status":status,"unix_ms":p.sent_unix_ms}),
-        )
+    pub fn pending(&self, _now: Instant) -> Option<Value> {
+        let p = self.pending.values().max_by_key(|p| p.id.0)?;
+        Some(json!({
+            "action_id":p.id,"spell":p.spell,"target":p.target,
+            "status":"confirmation_not_observed","unix_ms":p.sent_unix_ms,
+            "pending_spell_count":self.pending.len(),
+        }))
     }
 
     pub(super) fn exact_failed_action(
         &self,
         observation: &ProtocolObservation,
         action: ActionId,
-        now: Instant,
+        _now: Instant,
     ) -> Option<u8> {
-        let pending = self.pending.as_ref()?;
-        if pending.id != action
-            || pending.target.is_none()
-            || !within_cast_evidence_window(pending.sent_at, now)
-        {
-            return None;
-        }
+        let pending = self.pending.values().find(|p| p.id == action)?;
+        pending.target?;
         match matching_cast_observation(
             observation,
             None,
@@ -270,23 +222,20 @@ impl CombatEvidence {
         }
     }
 
-    /// A targetless server failure can use the existing pending request's
-    /// target only when its spell and bounded observation window match.
+    /// A targetless server failure matches only the unique pending spell in
+    /// the current owned scope, not a later request for a different spell.
     pub(super) fn correlated_failure_target(
         &self,
         observation: &ProtocolObservation,
-        now: Instant,
+        _now: Instant,
     ) -> Option<EntityId> {
-        let pending = self.pending.as_ref()?;
         if let ProtocolObservation::CastFailed {
             spell,
             target: None,
             ..
         } = observation
-            && *spell == pending.spell
-            && within_cast_evidence_window(pending.sent_at, now)
         {
-            return pending.target;
+            return self.pending.get(spell)?.target;
         }
         None
     }
@@ -298,13 +247,14 @@ impl CombatEvidence {
         &self,
         state: &AuthoritativeState,
         observation: &ProtocolObservation,
-        now: Instant,
+        _now: Instant,
     ) -> Option<(EntityId, u32)> {
-        let pending = self.pending.as_ref()?;
         let caster = state.session.character_guid.map(EntityId)?;
         let active = state.active_casts.get(&caster)?;
-        if !within_cast_evidence_window(pending.sent_at, now)
-            || active.spell != pending.spell
+        let pending = self.pending.get(&active.spell)?;
+        if pending
+            .scope
+            .is_some_and(|scope| scope.character != Some(caster.0))
             || active.started_at_ms < pending.sent_unix_ms
             || !matches!(
                 matching_cast_observation(
@@ -326,12 +276,19 @@ impl CombatEvidence {
         &mut self,
         observation: &ProtocolObservation,
         player: Option<EntityId>,
-        now: Instant,
+        _now: Instant,
     ) {
-        let Some(p) = self.pending.as_ref() else {
+        let spell = match observation {
+            ProtocolObservation::CastFinished { spell, .. }
+            | ProtocolObservation::CastFailed { spell, .. } => *spell,
+            _ => return,
+        };
+        let Some(p) = self.pending.get(&spell) else {
             return;
         };
-        if !within_cast_evidence_window(p.sent_at, now) {
+        if p.scope
+            .is_some_and(|scope| scope.character != player.map(|id| id.0))
+        {
             return;
         }
         let (status, reason) = match matching_cast_observation(
@@ -350,7 +307,7 @@ impl CombatEvidence {
             "reason":reason,"unix_ms":Millis::wall_clock_now().0,
             "correlation":"same_spell_on_current_player_after_proxy_queue",
         }));
-        self.pending = None;
+        self.pending.remove(&spell);
     }
 }
 
@@ -367,8 +324,8 @@ mod tests {
         state.session.character_guid = Some(player.0);
         let mut evidence = CombatEvidence::default();
         evidence.record_cast(ActionId(1), 133, Some(target), now);
-        let sent = evidence.pending.as_ref().unwrap().sent_unix_ms;
-        assert_eq!(evidence.settling_target(&state, now, sent), Some(target));
+        let sent = evidence.pending.get(&133).unwrap().sent_unix_ms;
+        assert_eq!(evidence.settling_target(&state, now, sent), None);
         assert_eq!(
             evidence.settling_target(&state, now + RECOVERY_CAST_RESPONSE_WAIT, sent + 2750),
             None
@@ -397,12 +354,8 @@ mod tests {
         assert_eq!(evidence.settling_target(&state, now, sent), None);
         state.active_casts.get_mut(&player).unwrap().started_at_ms = sent;
         assert_eq!(
-            evidence.settling_target(
-                &state,
-                now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1),
-                sent + 1000
-            ),
-            None
+            evidence.settling_target(&state, now + Duration::from_secs(86400), sent + 1000),
+            Some(target)
         );
         evidence.observe(
             &ProtocolObservation::CastFinished {
@@ -416,14 +369,14 @@ mod tests {
     }
 
     #[test]
-    fn recovery_cast_wait_is_bounded_and_released_by_matching_server_result() {
+    fn unmatched_cast_defers_only_its_spell_and_releases_on_evidence() {
         let now = Instant::now();
         let player = EntityId(1);
         let target = EntityId(2);
         let mut evidence = CombatEvidence::default();
         evidence.record_cast(ActionId(1), 133, Some(target), now);
-        assert!(evidence.awaiting_recovery_cast_response(now + Duration::from_millis(250)));
-        assert!(!evidence.awaiting_recovery_cast_response(now + RECOVERY_CAST_RESPONSE_WAIT));
+        assert!(evidence.blocks_spell(133));
+        assert!(!evidence.blocks_spell(142));
         evidence.observe(
             &ProtocolObservation::CastFinished {
                 caster: target,
@@ -432,7 +385,9 @@ mod tests {
             Some(player),
             now + Duration::from_millis(500),
         );
-        assert!(evidence.awaiting_recovery_cast_response(now + Duration::from_millis(500)));
+        assert!(evidence.blocks_spell(133));
+        evidence.record_cast(ActionId(2), 142, Some(target), now);
+        assert!(evidence.blocks_spell(142));
         evidence.observe(
             &ProtocolObservation::CastFinished {
                 caster: player,
@@ -441,7 +396,8 @@ mod tests {
             Some(player),
             now + Duration::from_millis(600),
         );
-        assert!(!evidence.awaiting_recovery_cast_response(now + Duration::from_millis(600)));
+        assert!(!evidence.blocks_spell(133));
+        assert!(evidence.blocks_spell(142));
     }
 
     #[test]
@@ -451,7 +407,7 @@ mod tests {
         let victim = EntityId(2);
         let mut evidence = CombatEvidence::default();
         evidence.record_cast(ActionId(1), 133, Some(victim), now);
-        let sent = evidence.pending.as_ref().unwrap().sent_unix_ms;
+        let sent = evidence.pending.get(&133).unwrap().sent_unix_ms;
         let mut state = AuthoritativeState::default();
         state.session.character_guid = Some(player.0);
         state.active_casts.insert(
@@ -487,9 +443,9 @@ mod tests {
             evidence.rejected_active_cast(
                 &state,
                 &fail(133, Some(victim)),
-                now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1)
+                now + Duration::from_secs(86400)
             ),
-            None
+            Some((player, 133))
         );
         state.active_casts.get_mut(&player).unwrap().started_at_ms = sent.saturating_sub(1);
         assert_eq!(
@@ -569,12 +525,6 @@ mod tests {
             correlate(failure(78, None), FailureTarget::UnspecifiedAllowed),
             Some(ObservedCast::Failed(7))
         );
-        let now = Instant::now();
-        assert!(within_cast_evidence_window(now, now + CAST_EVIDENCE_WINDOW));
-        assert!(!within_cast_evidence_window(
-            now,
-            now + CAST_EVIDENCE_WINDOW + Duration::from_millis(1)
-        ));
     }
 
     #[test]

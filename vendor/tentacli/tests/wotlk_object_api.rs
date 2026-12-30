@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use tentacli::client::prelude::CtxMap;
 use tentacli::plugins::wow::wotlk::realm::object::types::movement::{
-    Movement, ObjectUpdateFlags, OrientedPoint3D, Point3D, PositionInfo,
+    Movement, ObjectUpdateFlags, OrientedPoint3D, Point3D,
 };
 use tentacli::plugins::wow::wotlk::realm::object::types::update_data::ObjectTypeMask;
 use tentacli::plugins::wow::wotlk::realm::object::types::update_fields::{
@@ -245,37 +245,45 @@ fn position_info_accessor_returns_world_space_location() {
         ObjectTypeId::GameObject,
         ObjectTypeMask::OBJECT | ObjectTypeMask::GAMEOBJECT,
     );
-    object.movement = Some(Movement {
-        object_update_flags: ObjectUpdateFlags::POSITION,
-        position_info: Some(PositionInfo {
-            transport_guid: PackedGuid(500),
-            world_object_point: Point3D {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            },
-            location: OrientedPoint3D {
-                point: Point3D {
-                    x: 101.0,
-                    y: 202.0,
-                    z: 303.0,
-                },
-                direction: 1.5,
-            },
-            corpse_direction: 0.0,
-        }),
-        ..Default::default()
-    });
+    // UPDATEFLAG_POSITION: packed transport GUID, world XYZ, offset XYZ
+    // (world XYZ again when unattached), world facing, corpse facing.
+    use binrw::BinRead;
+    use std::io::Cursor;
 
-    assert_eq!(
-        object.position(),
-        Some(Point3D {
-            x: 101.0,
-            y: 202.0,
-            z: 303.0,
-        })
-    );
-    assert_eq!(object.facing(), Some(1.5));
+    let world = Point3D {
+        x: -101.0,
+        y: 202.0,
+        z: 303.0,
+    };
+    let offset = Point3D {
+        x: 1.0,
+        y: -2.0,
+        z: 3.0,
+    };
+    for (guid_bytes, guid, second) in [(&[3, 0xf4, 1][..], 500, offset), (&[0][..], 0, world)] {
+        let mut bytes = ObjectUpdateFlags::POSITION.bits().to_le_bytes().to_vec();
+        bytes.extend_from_slice(guid_bytes);
+        for value in [
+            world.x, world.y, world.z, second.x, second.y, second.z, 1.5, 0.0,
+        ] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(Movement::read_le(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
+        let mut reader = Cursor::new(&bytes);
+        object.movement = Some(Movement::read_le(&mut reader).unwrap());
+        assert_eq!(reader.position(), bytes.len() as u64);
+        let info = object
+            .movement
+            .as_ref()
+            .unwrap()
+            .position_info
+            .as_ref()
+            .unwrap();
+        assert_eq!(info.transport_guid, PackedGuid(guid));
+        assert_eq!(info.location.point, second);
+        assert_eq!(object.position(), Some(world));
+        assert_eq!(object.facing(), Some(1.5));
+    }
 }
 
 #[test]

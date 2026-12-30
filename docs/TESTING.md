@@ -245,7 +245,7 @@ trial and stop the bot normally before reviewing the saved evidence.
 The configured-session actor tests cover both outcomes after the player idle window:
 
 - When the supervisor accepts the pause-clear request, the actor clears the idle-resume arm and publishes bot ownership.
-- When the supervisor is unavailable, the actor keeps resume armed, returns ownership to the player, and does not publish bot ownership. Retry delay increases from one second to a 30-second cap.
+- When the supervisor queue is closed, the player keeps control. The actor does not publish bot ownership or start a retry timer.
 
 The actor must not log a successful bot resume until the supervisor accepts the resume request.
 

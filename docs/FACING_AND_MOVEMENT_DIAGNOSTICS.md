@@ -7,7 +7,7 @@ for retained evidence commands.
 
 Manual same-timestamp landing handling is a narrow exception for an exact
 later-written player FallLand receipt within the current bridge and
-ownership scope. The private worker protocol is version 14. The receipt
+ownership scope. The private worker protocol is version 16. The receipt
 is a player prediction, not an authoritative server landing; all ordinary
 movement timestamps and server-correction fences retain their previous
 checks. See [manual control during a route](MOVEMENT_QUALITY.md#manual-control-during-a-route).
@@ -43,29 +43,29 @@ an inbound server-derived pose, not necessarily an echo of a particular write.
 
 A successfully written bot turn produces a distinct `FacingWritten` receipt
 inside the fenced local envelope. This is not reduced into authoritative pose.
-For eligible ordinary stationary-player combat, the worker correlates the
-receipt to the current facing action, mover, target, and scope, then revalidates
-the attack or cast using the written heading. That assumption is limited to the
-associated combat target; a subsequent contradictory matching-mover observation
-supersedes it. Controlled mover and retained quest interactions do not use this
-combat fast path.
+For eligible stationary-player combat, the worker matches the write to the
+action, mover, target and current ownership, then revalidates the attack or
+cast. An eligible solo quest interaction can also use its own exact write:
+the original command, stationary pose and quest prerequisites must still
+match. A receipt for another command or a controlled mover is not enough.
+Neither path turns a local heading into server confirmation.
 
 Facing terminal outcomes are deliberately separate:
 
 | Outcome | Meaning |
 | --- | --- |
 | `observed` | A genuine inbound server-derived orientation sample matched the mover and tolerance. It is not proof that a particular command caused the heading. |
-| `written_fallback` | A correlated successful local turn write allowed ordinary combat revalidation before the existing timeout; `local_write_received` is true and `authoritatively_confirmed` is false. |
-| `timeout_fallback` | The existing bounded one-second wait expired without qualifying confirmation or eligible written-combat receipt. Revalidation still applies. |
+| `written_fallback` | An exact successful local turn write allowed the original eligible command to be checked again; `local_write_received` is true and `authoritatively_confirmed` is false. |
 | `cancelled` | The prerequisite was invalidated or superseded; no confirmation is implied. |
 
-For retained quest-facing preparation, a fresh matching stationary inbound
-player heading can wake the normal scheduler immediately. Local predictions
-never satisfy that confirmation or grant objective/turn-in credit. The existing
-bounded quest fallback remains; en-route giver opportunities are cancelled when
-a qualifying heading is missing at the deadline. The shared watchdog uses
-non-confirming `Answered` evidence for successful local operational movement or
-written combat facing, without updating confirmed progress.
+A matching stationary inbound heading can wake the scheduler. Without a
+qualifying observation or exact eligible write, the quest command does not
+run. Other eligible work need not wait for a timer. A late write can settle
+the matching physical turn without restoring stale quest authority. The
+watchdog records a written fallback as `Answered`, not confirmed progress.
+Its bounded diagnostic history keeps recent outcomes for two minutes and
+evicts older keys when it reaches 64 entries. This measures failure recency;
+it does not make a deferred action eligible again.
 
 An ordinary checked-horizon contact may require a distinct exact residual
 movement. The dispatch and confirmation diagnostics are local operational
@@ -93,7 +93,9 @@ establish a protected floor crossing.
   A local route arrival can advance scheduling and revalidation, but cannot
   certify server arrival or award a quest objective.
 - The CLI `facing_written_fallbacks` count is separate from `facing_confirmations`,
-  `facing_timeouts`, and `facing_cancellations`. History without provenance cannot
+  `facing_cancellations`, and the historical `facing_timeouts` count. Older
+  records may contain `timeout_fallback`; it does not authorize a current
+  command. History without provenance cannot
   be retroactively relabelled. Use the recorded build identity and quality fields
   before comparing runs.
 

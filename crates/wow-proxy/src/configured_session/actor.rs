@@ -1,5 +1,6 @@
 pub use super::admission_receipts::AdmissionIdentity;
 use super::admission_receipts::{AdmissionRecord, AdmissionScope, ReceiptAdmissionLedger};
+use super::player::CastActivity;
 use super::state::{ConfiguredSessionState, ManualAirborneHold, ManualAirborneSample};
 use crate::{
     ownership::{ClientKind, ControlMode},
@@ -270,7 +271,10 @@ pub enum SessionMessage {
         generation: OwnershipGeneration,
     },
     ChannelActivity {
-        until: Instant,
+        caster: wow_domain::EntityId,
+        world: u64,
+        owner: OwnershipGeneration,
+        activity: CastActivity,
     },
     BotOn {
         committed: Option<tokio::sync::oneshot::Sender<bool>>,
@@ -318,6 +322,7 @@ impl SessionMessage {
                 | Self::WorldTransition { .. }
                 | Self::HeadlessReady { .. }
                 | Self::MovementPrediction { .. }
+                | Self::ChannelActivity { .. }
                 | Self::Observation(_)
                 | Self::LootSemantic(_)
                 | Self::TrainerAdmission(_)
@@ -641,7 +646,7 @@ impl ConfiguredSessionActor {
                 self.state.world_transfer_held = false;
                 self.state.observed_character = None;
                 self.state.observed_player_map = None;
-                self.clear_manual_airborne();
+                self.clear_manual_holds();
                 self.state.ownership.fence_movement();
                 self.world_generation = self.world_generation.wrapping_add(1).max(1);
                 let epoch = self.state.ownership.snapshot().movement_epoch;
@@ -688,7 +693,7 @@ impl ConfiguredSessionActor {
                     self.state.upstream_connected = false;
                     self.state.world_authoritative = false;
                     self.state.world_transfer_held = false;
-                    self.clear_manual_airborne();
+                    self.clear_manual_holds();
                     self.state.observed_character = None;
                     self.state.observed_player_map = None;
                     self.world_generation = self.world_generation.wrapping_add(1).max(1);
@@ -812,8 +817,26 @@ impl ConfiguredSessionActor {
                 }
                 false
             }
-            SessionMessage::ChannelActivity { until } => {
-                self.state.player.block_channel_until(until);
+            SessionMessage::ChannelActivity {
+                caster,
+                world,
+                owner,
+                activity,
+            } => {
+                let current = self.state.ownership.snapshot();
+                if attended.is_some()
+                    && world == self.world_generation
+                    && !self.state.world_transfer_held
+                    && self.state.world_authoritative
+                    && self.state.observed_character == Some(caster)
+                    && current.generation == owner
+                    && current.permits(ClientKind::Player)
+                    && self.state.player.idle_resume_armed
+                    && !self.state.player.explicit_manual_off
+                {
+                    // Scope only the idle handoff. This is not a gameplay result.
+                    self.state.player.observe_cast(activity);
+                }
                 false
             }
             SessionMessage::BotOn { committed: reply } => {
@@ -859,6 +882,8 @@ impl ConfiguredSessionActor {
             }
             SessionMessage::Tick(now) => {
                 if self.worker_ready()
+                    && !self.supervisor_tx.is_closed()
+                    && !self.state.world_transfer_held
                     && self.state.player.should_resume(now)
                     && self.state.upstream_connected
                     && !self.manual_airborne_blocks(now)
@@ -905,7 +930,7 @@ impl ConfiguredSessionActor {
                 if !value {
                     self.state.world_authoritative = false;
                     self.state.world_transfer_held = false;
-                    self.clear_manual_airborne();
+                    self.clear_manual_holds();
                     self.state.observed_character = None;
                     self.state.observed_player_map = None;
                 }
@@ -930,6 +955,9 @@ impl ConfiguredSessionActor {
             SessionMessage::WorldAuthoritative(value) => {
                 let changed = self.state.world_authoritative != value;
                 self.state.world_authoritative = value;
+                if !value {
+                    self.state.player.clear_cast_holds();
+                }
                 self.publish_session_state().await;
                 tracing::info!(lane=?self.state.lane, connected=self.state.upstream_connected, in_world=value, "configured world authority state changed");
                 if changed {
@@ -980,7 +1008,7 @@ impl ConfiguredSessionActor {
             } => {
                 self.state.world_transfer_held |= hold_for_server;
                 self.state.observed_player_map = None;
-                self.clear_manual_airborne();
+                self.clear_manual_holds();
                 let _movement_guard = self.lock_movement_gate().await;
                 self.state.ownership.fence_movement();
                 self.world_generation = self.world_generation.wrapping_add(1).max(1);
@@ -1123,7 +1151,8 @@ impl ConfiguredSessionActor {
         finished
     }
 
-    fn clear_manual_airborne(&mut self) {
+    fn clear_manual_holds(&mut self) {
+        self.state.player.clear_cast_holds();
         self.state.manual_airborne = None;
         self.state.manual_airborne_intent = None;
     }
@@ -1131,7 +1160,6 @@ impl ConfiguredSessionActor {
     fn manual_airborne_blocks(&mut self, now: Instant) -> bool {
         const MANUAL_AIRBORNE_DIAGNOSE_AFTER: std::time::Duration =
             std::time::Duration::from_secs(10);
-        const MANUAL_AIRBORNE_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
         let owner = self.state.ownership.snapshot();
         for hold in [
             &mut self.state.manual_airborne,
@@ -1146,10 +1174,7 @@ impl ConfiguredSessionActor {
             }
             if let Some(current) = hold.as_mut() {
                 let elapsed = now.saturating_duration_since(current.started);
-                if elapsed >= MANUAL_AIRBORNE_MAX_HOLD {
-                    tracing::warn!(lane=?self.state.lane, mover=?current.sample.mover, map=current.sample.map, world=current.sample.world, elapsed_ms=elapsed.as_millis() as u64, "manual airborne hold expired without landing; clearing stale hold so bot handoff can resume");
-                    *hold = None;
-                } else if !current.diagnosed && elapsed >= MANUAL_AIRBORNE_DIAGNOSE_AFTER {
+                if !current.diagnosed && elapsed >= MANUAL_AIRBORNE_DIAGNOSE_AFTER {
                     current.diagnosed = true;
                     tracing::warn!(lane=?self.state.lane, mover=?current.sample.mover, map=current.sample.map, world=current.sample.world, "manual airborne handoff remains blocked; awaiting actual landing or current write outcome");
                 }
@@ -1289,7 +1314,7 @@ impl ConfiguredSessionActor {
                 character_guid,
                 position,
             } => {
-                self.clear_manual_airborne();
+                self.clear_manual_holds();
                 self.state.observed_character = Some(wow_domain::EntityId(*character_guid));
                 self.state.observed_player_map = position.map(|pose| pose.map);
             }
@@ -1297,12 +1322,12 @@ impl ConfiguredSessionActor {
                 character_guid,
                 position,
             } => {
-                self.clear_manual_airborne();
+                self.clear_manual_holds();
                 self.state.observed_character = Some(wow_domain::EntityId(*character_guid));
                 self.state.observed_player_map = Some(position.map);
             }
             ProtocolObservation::LeftWorld => {
-                self.clear_manual_airborne();
+                self.clear_manual_holds();
                 self.state.observed_character = None;
                 self.state.observed_player_map = None;
             }
@@ -1376,7 +1401,7 @@ impl ConfiguredSessionActor {
             return false;
         }
         if explicit {
-            self.clear_manual_airborne();
+            self.clear_manual_holds();
         }
         let (ticket, wire_before) = {
             let _movement_guard = self.lock_movement_gate().await;
@@ -1411,7 +1436,7 @@ impl ConfiguredSessionActor {
     async fn finish_bot_handoff(
         &mut self,
         ticket: crate::ownership::TransitionTicket,
-        now: Instant,
+        _now: Instant,
     ) -> Result<bool, String> {
         // Never release player control for a superseded, duplicate, or wrong-target ticket.
         if ticket.target != ControlMode::Bot || !self.state.ownership.is_current(ticket) {
@@ -1432,15 +1457,11 @@ impl ConfiguredSessionActor {
                 Ok(committed)
             }
             Ok(()) => {
-                if self.state.ownership.fail(ticket) {
-                    self.state.player.resume_failed(now);
-                }
+                self.state.ownership.fail(ticket);
                 Ok(false)
             }
             Err(error) => {
-                if self.state.ownership.fail(ticket) {
-                    self.state.player.resume_failed(now);
-                }
+                self.state.ownership.fail(ticket);
                 Err(error)
             }
         };
@@ -2768,13 +2789,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_airborne_hold_expires_after_bounded_timeout() {
+    async fn manual_airborne_hold_waits_for_evidence_not_elapsed_time() {
         let (mut actor, _worker_rx, _supervisor_rx, at, _position) =
             airborne_manual_actor_fixture("accepted").await;
         assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(11)));
-        assert!(!actor.manual_airborne_blocks(at + std::time::Duration::from_secs(21)));
-        assert!(actor.state.manual_airborne.is_none());
-        assert!(actor.state.manual_airborne_intent.is_none());
+        assert!(actor.manual_airborne_blocks(at + std::time::Duration::from_secs(21)));
+        assert!(actor.state.manual_airborne.is_some());
     }
 
     #[tokio::test]
@@ -2989,7 +3009,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_idle_resume_keeps_resume_armed_and_does_not_publish_bot_ownership() {
+    async fn attended_cast_activity_extends_only_the_current_manual_lease() {
+        let (mut actor, _worker_rx, _supervisor_rx, at, _) =
+            airborne_manual_actor_fixture("unwritten").await;
+        actor.state.player.attach(42);
+        actor.state.world_authoritative = true;
+        let writer = actor.writer_sessions.allocate().unwrap();
+        assert!(actor.writer_sessions.register(writer, Some(42)));
+        let owner = actor.state.ownership.snapshot().generation;
+        let world = actor.world_generation;
+        let end = at + Duration::from_secs(6);
+        let event = |caster, world, owner, until| SessionMessage::Attended {
+            connection: 42,
+            event: Box::new(SessionMessage::Writer {
+                writer,
+                event: Box::new(SessionMessage::ChannelActivity {
+                    caster: wow_domain::EntityId(caster),
+                    world,
+                    owner,
+                    activity: CastActivity::CastUntil(until),
+                }),
+            }),
+        };
+        for (caster, scope, generation) in [
+            (2, world, owner),
+            (1, world + 1, owner),
+            (1, world, OwnershipGeneration(owner.get() + 1)),
+        ] {
+            actor.handle(event(caster, scope, generation, end)).await;
+            assert!(
+                actor
+                    .state
+                    .player
+                    .should_resume(end - Duration::from_millis(1))
+            );
+        }
+        actor.handle(event(1, world, owner, end)).await;
+        actor
+            .handle_fixture(SessionMessage::Tick(end - Duration::from_millis(1)))
+            .await;
+        assert!(!actor.state.ownership.snapshot().bot_allowed());
+        actor.handle_fixture(SessionMessage::Tick(end)).await;
+        assert!(actor.state.ownership.snapshot().bot_allowed());
+        actor
+            .handle(event(1, world, owner, end + Duration::from_secs(2)))
+            .await;
+        assert_eq!(actor.state.player.resume_deadline(), None);
+    }
+
+    #[tokio::test]
+    async fn closed_supervisor_keeps_manual_control_without_retrying_idle_handoff() {
         let (_, rx) = mpsc::channel(8);
         let (worker_tx, mut worker_rx) = mpsc::channel(8);
         let (upstream_tx, _upstream_rx) = mpsc::channel(8);
@@ -3034,10 +3103,7 @@ mod tests {
 
         assert!(actor.state.player.idle_resume_armed);
         assert!(!actor.state.ownership.snapshot().bot_allowed());
-        assert!(matches!(
-            worker_rx.recv().await,
-            Some(ProxyToWorker::OwnershipChanged(owner)) if !owner.bot_allowed
-        ));
+        assert!(worker_rx.try_recv().is_err());
         actor
             .handle_fixture(SessionMessage::Tick(
                 idle_deadline + Duration::from_millis(250),
@@ -3612,7 +3678,7 @@ mod tests {
     async fn late_queue_result_cannot_recreate_evicted_actual_admission_identity() {
         use super::super::admission_receipts::AdmissionState;
         let (mut actor, mut queued, _lifecycle) = retired_worker_dispatch_fixture();
-        actor.admission_receipts = ReceiptAdmissionLedger::new(1, 1, Duration::from_secs(10));
+        actor.admission_receipts = ReceiptAdmissionLedger::new(1, 1);
         let shared = actor.admission_receipts.clone();
         let scope = actor.admission_scope().unwrap();
         let mut identities = Vec::new();
@@ -3747,12 +3813,12 @@ mod tests {
     }
 
     #[test]
-    fn admission_ledger_pending_bounds_expiry_and_immutable_terminal_history() {
+    fn admission_ledger_pending_bounds_scope_retirement_and_immutable_terminal_history() {
         use super::super::admission_receipts::{AdmissionState, AdmissionUnknown};
         let (actor, _queued, _lifecycle) = retired_worker_dispatch_fixture();
         let scope = actor.admission_scope().unwrap();
         let now = Instant::now();
-        let ledger = ReceiptAdmissionLedger::new(2, 2, Duration::from_secs(10));
+        let ledger = ReceiptAdmissionLedger::new(2, 2);
         let key = |sequence| AdmissionIdentity {
             scope,
             action: ActionId(sequence),
@@ -3776,6 +3842,11 @@ mod tests {
             Some(AdmissionState::Unknown(AdmissionUnknown::PendingCapacity))
         );
         ledger.reap(Some(scope), now + Duration::from_secs(10));
+        assert_eq!(
+            ledger.get(key(2)).map(|r| r.state),
+            Some(AdmissionState::Queued)
+        );
+        ledger.reap(None, now + Duration::from_secs(10));
         assert!(
             ledger.get(key(1)).is_none(),
             "only already-terminal history may be evicted"
@@ -3783,7 +3854,7 @@ mod tests {
         for sequence in 2..=3 {
             assert_eq!(
                 ledger.get(key(sequence)).map(|record| record.state),
-                Some(AdmissionState::Unknown(AdmissionUnknown::RetentionElapsed))
+                Some(AdmissionState::Unknown(AdmissionUnknown::ScopeRetired))
             );
         }
         ledger.record_queue(
@@ -3795,7 +3866,7 @@ mod tests {
         );
         assert_eq!(
             ledger.get(key(3)).map(|record| record.state),
-            Some(AdmissionState::Unknown(AdmissionUnknown::RetentionElapsed))
+            Some(AdmissionState::Unknown(AdmissionUnknown::ScopeRetired))
         );
     }
 

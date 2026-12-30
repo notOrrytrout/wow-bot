@@ -115,6 +115,10 @@ impl HeadlessTrade {
         }
     }
 
+    pub(super) fn transition_pending(&self) -> bool {
+        self.deadline().is_some() || matches!(self.phase, Phase::Quarantined)
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self.phase {
             Phase::Pending(deadline) | Phase::Opening(deadline) | Phase::Closing(deadline) => {

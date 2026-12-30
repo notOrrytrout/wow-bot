@@ -1,6 +1,6 @@
 //! Default-off, character-scoped coordinator for one reviewed talent point.
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wow_infra::config::runtime_data::CharacterDevelopmentTuning;
 use wow_policy::talents::{
     TalentBlocked, TalentConfirmation, TalentEvidence, TalentGate, TalentPoint, TalentScope,
@@ -8,7 +8,6 @@ use wow_policy::talents::{
 };
 use wow_state::{AuthoritativeState, capabilities::TalentRank};
 
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_FAILED_ATTEMPTS: u8 = 3;
 
 #[derive(Default)]
@@ -19,7 +18,6 @@ pub(super) struct TalentFlow {
     attempted: Option<u64>,
     pending: Option<PendingPoint>,
     failures: u8,
-    retry_at: Option<Instant>,
     result: Option<Value>,
     result_dirty: bool,
     build: Option<Value>,
@@ -38,7 +36,6 @@ pub(super) struct PendingPoint {
     group_count: u8,
     unspent: Option<u32>,
     ranks: Vec<TalentRank>,
-    deadline: Instant,
 }
 
 impl PendingPoint {
@@ -60,7 +57,7 @@ impl TalentFlow {
         &mut self,
         state: &AuthoritativeState,
         config: CharacterDevelopmentTuning,
-        now: Instant,
+        _now: Instant,
     ) {
         let Some(seen) = talent_evidence(state) else {
             self.cancel_pending("talent_state_unknown");
@@ -101,7 +98,6 @@ impl TalentFlow {
             match confirm_point(pending.before(), seen, pending.point) {
                 TalentConfirmation::Confirmed => {
                     self.failures = 0;
-                    self.retry_at = None;
                     self.result_dirty = true;
                     self.result = Some(
                         json!({"status":"confirmed","talent":pending.point.talent_id,"rank":pending.point.requested_rank}),
@@ -116,10 +112,7 @@ impl TalentFlow {
                     // revealed intervening player input or a reset.
                     self.attempted = Some(seen.revision);
                 }
-                TalentConfirmation::Waiting if now < pending.deadline => {
-                    self.pending = Some(pending)
-                }
-                TalentConfirmation::Waiting => self.fail("confirmation_timeout", now),
+                TalentConfirmation::Waiting => self.pending = Some(pending),
             }
         }
 
@@ -218,13 +211,9 @@ impl TalentFlow {
         &mut self,
         state: &AuthoritativeState,
         config: CharacterDevelopmentTuning,
-        now: Instant,
+        _now: Instant,
     ) -> Option<PendingPoint> {
-        if !config.auto_talents
-            || self.pending.is_some()
-            || self.failures >= MAX_FAILED_ATTEMPTS
-            || self.retry_at.is_some_and(|until| now < until)
-        {
+        if !config.auto_talents || self.pending.is_some() || self.failures >= MAX_FAILED_ATTEMPTS {
             return None;
         }
         let seen = talent_evidence(state)?;
@@ -250,7 +239,6 @@ impl TalentFlow {
             group_count: seen.group_count,
             unspent: seen.free_points,
             ranks: seen.ranks?.to_vec(),
-            deadline: now + CONFIRM_TIMEOUT,
         })
     }
 
@@ -264,16 +252,21 @@ impl TalentFlow {
 
     pub fn cancel_pending(&mut self, reason: &'static str) {
         self.authorized_tree = None;
-        if self.pending.take().is_some() {
-            self.result_dirty = true;
-            self.result = Some(json!({"status":"cancelled","reason":reason}));
+        if self.pending.is_some() {
+            // Losing the ability to own scheduler work does not prove whether
+            // a previously queued point was applied. Keep exact scope/revision
+            // correlation until an observed talent-state result or scope change.
+            let deferred = json!({"status":"deferred","reason":reason});
+            if self.result.as_ref() != Some(&deferred) {
+                self.result_dirty = true;
+                self.result = Some(deferred);
+            }
         }
     }
 
-    pub fn fail(&mut self, reason: &'static str, now: Instant) {
+    pub fn fail(&mut self, reason: &'static str, _now: Instant) {
         self.failures = self.failures.saturating_add(1);
-        self.retry_at =
-            Some(now + Duration::from_secs(2 << self.failures.min(MAX_FAILED_ATTEMPTS)));
+        self.result_dirty = true;
         self.result =
             Some(json!({"status":"not_confirmed","reason":reason,"failed_attempts":self.failures}));
     }
@@ -288,7 +281,7 @@ impl TalentFlow {
         &self,
         state: &AuthoritativeState,
         config: CharacterDevelopmentTuning,
-        now: Instant,
+        _now: Instant,
     ) -> Value {
         let caps = &state.capabilities;
         json!({
@@ -299,7 +292,7 @@ impl TalentFlow {
             "groups":caps.talent_groups,
             "build":self.build,"available":self.available,"next":self.preview,
             "validate":self.preview,"result":self.result,
-            "retry_after_ms":self.retry_at.and_then(|at| at.checked_duration_since(now)).map(|d| d.as_millis())
+            "pending_confirmation":self.pending.is_some()
         })
     }
 }
@@ -406,6 +399,30 @@ mod tests {
             panic!("expected a typed talent spend")
         };
         (talent, rank, tree, active_group, observation_revision.get())
+    }
+
+    #[tokio::test]
+    async fn pending_point_yields_without_reissue_after_suspension_and_unchanged_evidence() {
+        let (mut engine, mut out) = automatic_engine(talents(Some(31), 0, &[vec![]]));
+        assert_eq!(engine.tick_character_development().await, Some(true));
+        let (pending, requested_rank, _, _, _) = learn(&mut out);
+        engine.talent_flow.cancel_pending("paused");
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(out.try_recv().is_err());
+        engine
+            .handle(LaneMessage::Observation(talents(Some(31), 0, &[vec![]])))
+            .await;
+        assert_eq!(engine.tick_character_development().await, None);
+        assert!(out.try_recv().is_err());
+        engine
+            .handle(LaneMessage::Observation(talents(
+                Some(30),
+                0,
+                &[vec![rank(pending, requested_rank)]],
+            )))
+            .await;
+        assert_eq!(report(&engine)["result"]["status"], "confirmed");
+        assert_eq!(report(&engine)["pending_confirmation"], false);
     }
 
     #[tokio::test]

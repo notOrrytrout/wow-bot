@@ -1,11 +1,15 @@
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use wow_domain::orientation::Radians;
 use wow_domain::{
     CMSG_EMOTE_OPCODE, CMSG_STANDSTATECHANGE_OPCODE, CMSG_TEXT_EMOTE_OPCODE, DebugEmote,
     DebugPosture, EntityId, GameplayCommand, Vec3, WorldPosition,
 };
 use wow_srp::wrath_header::ServerEncrypterHalf;
+use wow_tentacli_adapter::movement::{MovementWireFields, TransportWireFields};
 
 use super::packet::{
     read_f32_cursor as read_f32, read_packed_guid, read_u16_cursor as read_u16,
@@ -308,18 +312,15 @@ impl MovementClock {
     }
 
     pub(super) fn observe(&mut self, client_time_ms: u32) {
-        let observed = match self.last_generated {
-            Some(last) if !timestamp_is_after_or_equal(client_time_ms, last) => last,
-            _ => client_time_ms,
-        };
-        self.client_time_ms = observed;
-        self.anchored_at = Instant::now();
-        if self
-            .last_generated
-            .is_none_or(|last| timestamp_is_after(observed, last))
-        {
-            self.last_generated = Some(observed);
+        let now = self.current_timestamp();
+        // The first real client sample may use a different clock origin;
+        // after calibration only newer projected-time samples can reanchor.
+        if self.last_generated.is_some() && !timestamp_is_after(client_time_ms, now) {
+            return;
         }
+        self.client_time_ms = client_time_ms;
+        self.anchored_at = Instant::now();
+        self.last_generated = Some(client_time_ms);
     }
 
     pub(super) fn next_timestamp(&mut self) -> u32 {
@@ -346,7 +347,7 @@ pub(super) fn parse_server_near_teleport(body: &[u8]) -> Option<NearTeleportRequ
     let mut cursor = 0;
     let mover = EntityId(read_packed_guid(body, &mut cursor)?);
     let order = read_u32(body, &mut cursor)?;
-    let (flags, _, point, orientation) = decode_movement_info_payload(body, &mut cursor)?;
+    let (flags, _, point, orientation, _) = decode_movement_info_payload(body, &mut cursor)?;
     (mover.0 != 0
         && cursor == body.len()
         && orientation.is_finite()
@@ -379,6 +380,7 @@ fn timestamp_is_after(candidate: u32, previous: u32) -> bool {
     (candidate.wrapping_sub(previous) as i32) > 0
 }
 
+#[cfg(test)]
 fn timestamp_is_after_or_equal(candidate: u32, previous: u32) -> bool {
     candidate == previous || timestamp_is_after(candidate, previous)
 }
@@ -388,12 +390,18 @@ pub(super) fn movement_pose_is_finite(position: WorldPosition) -> bool {
 }
 
 pub(super) fn parse_time_sync_response(body: &[u8]) -> Option<(u32, u32)> {
+    if body.len() != 8 {
+        return None;
+    }
     let counter = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
     let client_time_ms = u32::from_le_bytes(body.get(4..8)?.try_into().ok()?);
     Some((counter, client_time_ms))
 }
 
 pub(super) fn parse_time_sync_request(body: &[u8]) -> Option<u32> {
+    if body.len() != 4 {
+        return None;
+    }
     Some(u32::from_le_bytes(body.get(..4)?.try_into().ok()?))
 }
 
@@ -415,21 +423,29 @@ pub(super) fn parse_cast_failed(body: &[u8]) -> Option<(u8, u32, u8)> {
     Some((cast_count, spell, reason))
 }
 
+/// One unresolved exact spell request per spell. Different spells can proceed,
+/// but absence of a result does not permit duplicating the same request.
+pub(super) struct PendingBotCast {
+    pub cast_count: u8,
+    pub target: Option<EntityId>,
+    pub caster: Option<EntityId>,
+    pub owner: Option<wow_domain::OwnershipGeneration>,
+    pub sent_at: Instant,
+}
+
 pub(super) fn take_bot_cast_failure(
     body: &[u8],
-    last_bot_cast: &mut Option<(u32, Option<EntityId>, std::time::Instant)>,
+    pending: &mut HashMap<u32, PendingBotCast>,
+    current_owner: Option<wow_domain::OwnershipGeneration>,
 ) -> Option<(u8, u32, u8, Option<EntityId>)> {
     let (cast_count, spell, reason) = parse_cast_failed(body)?;
-    let (pending_spell, target, at) = *last_bot_cast.as_ref()?;
-    if at.elapsed() >= Duration::from_secs(5) {
-        *last_bot_cast = None;
+    if pending.get(&spell)?.cast_count != cast_count {
         return None;
     }
-    if pending_spell != spell {
-        return None;
-    }
-    *last_bot_cast = None;
-    Some((cast_count, spell, reason, target))
+    let cast = pending.remove(&spell)?;
+    // Retire the physical correlation on the actual result, but never
+    // publish old semantic evidence under a different owner.
+    (cast.owner == current_owner).then_some((cast_count, spell, reason, cast.target))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,6 +686,7 @@ pub(super) fn encode_gameplay_command(
     const CMSG_SET_AMMO: u32 = 0x0268;
     const CMSG_BINDER_ACTIVATE: u32 = 0x01B5;
     const CMSG_BANKER_ACTIVATE: u32 = 0x01B7;
+    const CMSG_AUTOSTORE_BANK_ITEM: u32 = 0x0282;
     const CMSG_AUTOBANK_ITEM: u32 = 0x0283;
     const CMSG_BATTLEFIELD_STATUS: u32 = 0x02D3;
     const CMSG_BATTLEFIELD_PORT: u32 = 0x02D5;
@@ -926,6 +943,15 @@ pub(super) fn encode_gameplay_command(
             },
             None,
         ))),
+        GameplayCommand::BankWithdraw { bank_slot, .. } if (39..=66).contains(&bank_slot) => {
+            Ok(Some((
+                ClientFrame {
+                    opcode: CMSG_AUTOSTORE_BANK_ITEM,
+                    body: vec![0xff, bank_slot],
+                },
+                None,
+            )))
+        }
         GameplayCommand::BankDeposit { backpack_slot, .. } => Ok(Some((
             ClientFrame {
                 opcode: CMSG_AUTOBANK_ITEM,
@@ -1320,20 +1346,20 @@ pub(super) fn encode_gameplay_command(
                 .expect("finite facing orientation was checked above")
                 .0;
             let movement_time = movement_clock.next_timestamp();
-            let flags = base_movement_flags & !0x0000_0001_u32;
+            let flags = stationary_command_flags(base_movement_flags);
             let body = encode_simple_movement(
                 guid,
                 flags,
                 movement_time,
                 position.point,
                 position.orientation,
-            );
+            )?;
             Ok(Some((
                 ClientFrame {
                     opcode: MSG_MOVE_SET_FACING,
                     body,
                 },
-                Some((position, false, flags, movement_time)),
+                Some((position, has_movement_flags(flags), flags, movement_time)),
             )))
         }
         GameplayCommand::ReleaseSpirit => Ok(Some((
@@ -1396,14 +1422,14 @@ pub(super) fn encode_gameplay_command(
             let movement_time = movement_clock.next_timestamp();
             // Preserve server-authoritative capabilities such as flying/disable-gravity,
             // while setting forward movement for this step.
-            let flags = base_movement_flags | 0x0000_0001_u32;
+            let flags = stationary_command_flags(base_movement_flags) | 1;
             let body = encode_simple_movement(
                 guid,
                 flags,
                 movement_time,
                 position.point,
                 position.orientation,
-            );
+            )?;
             Ok(Some((
                 ClientFrame {
                     opcode: if base_movement_flags & 0x0000_0001 == 0 {
@@ -1427,20 +1453,20 @@ pub(super) fn encode_gameplay_command(
                 return Err("stop movement requested from an invalid canonical position".into());
             }
             let movement_time = movement_clock.next_timestamp();
-            let flags = base_movement_flags & !0x0000_0001_u32;
+            let flags = stationary_command_flags(base_movement_flags);
             let body = encode_simple_movement(
                 guid,
                 flags,
                 movement_time,
                 position.point,
                 position.orientation,
-            );
+            )?;
             Ok(Some((
                 ClientFrame {
                     opcode: MSG_MOVE_STOP,
                     body,
                 },
-                Some((position, false, flags, movement_time)),
+                Some((position, has_movement_flags(flags), flags, movement_time)),
             )))
         }
         other => Err(format!("{other:?}")),
@@ -1721,6 +1747,13 @@ pub(super) fn parse_force_run_speed_change(body: &[u8]) -> Option<(EntityId, u32
         .then_some((EntityId(guid), move_event, speed))
 }
 
+// Directional input (including pitch/turn), and voluntary climb/descent.
+// Do not erase falling, spline, transport or capability evidence.
+const VOLUNTARY_MOVEMENT_FLAGS: u32 = 0x00C0_00FF;
+fn stationary_command_flags(flags: u32) -> u32 {
+    flags & !VOLUNTARY_MOVEMENT_FLAGS
+}
+
 const ROOT: u32 = 0x0000_0800;
 pub(super) fn has_movement_flags(flags: u32) -> bool {
     wow_state::position::has_movement_flags(flags)
@@ -1742,7 +1775,7 @@ impl PlayerMotion {
 
     pub fn root_flags(flags: u32, rooted: bool) -> u32 {
         if rooted {
-            (flags & !wow_state::position::MOVING_FLAGS) | ROOT
+            stationary_command_flags(flags) | ROOT
         } else {
             flags & !ROOT
         }
@@ -1772,23 +1805,25 @@ pub(super) fn movement_ack(
     client_time: u32,
     position: WorldPosition,
     speed: Option<f32>,
-) -> ClientFrame {
-    let mut body = encode_simple_movement(
+    fields: MovementWireFields,
+) -> Result<ClientFrame, String> {
+    let mut body = encode_movement_info(
         correction.mover,
         flags,
         client_time,
         position.point,
         position.orientation,
-    );
+        fields,
+    )?;
     let guid_len = 1 + body[0].count_ones() as usize;
     body.splice(guid_len..guid_len, correction.counter.to_le_bytes());
     if let Some(speed) = speed {
         body.extend_from_slice(&speed.to_le_bytes());
     }
-    ClientFrame {
+    Ok(ClientFrame {
         opcode: correction.ack_opcode,
         body,
-    }
+    })
 }
 
 pub(super) fn encode_simple_movement(
@@ -1797,18 +1832,95 @@ pub(super) fn encode_simple_movement(
     client_time: u32,
     point: Vec3,
     orientation: f32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    if flags & (0x0000_3000 | 0x0800_0000) != 0 {
+        return Err(
+            "cannot generate ordinary locomotion while falling or following a server spline".into(),
+        );
+    }
+    encode_movement_info(
+        guid,
+        flags,
+        client_time,
+        point,
+        orientation,
+        MovementWireFields::default(),
+    )
+}
+
+fn encode_movement_info(
+    guid: EntityId,
+    flags: u32,
+    client_time: u32,
+    point: Vec3,
+    orientation: f32,
+    fields: MovementWireFields,
+) -> Result<Vec<u8>, String> {
     let mut body = Vec::with_capacity(45);
     push_packed_guid(&mut body, guid);
     body.extend_from_slice(&flags.to_le_bytes());
-    body.extend_from_slice(&0_u16.to_le_bytes());
+    body.extend_from_slice(&fields.extra_flags.to_le_bytes());
     body.extend_from_slice(&client_time.to_le_bytes());
-    body.extend_from_slice(&point.x.to_le_bytes());
-    body.extend_from_slice(&point.y.to_le_bytes());
-    body.extend_from_slice(&point.z.to_le_bytes());
-    body.extend_from_slice(&orientation.to_le_bytes());
-    body.extend_from_slice(&0_u32.to_le_bytes());
-    body
+    for value in [point.x, point.y, point.z, orientation] {
+        if !value.is_finite() {
+            return Err("invalid movement pose".into());
+        }
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    let push_float = |body: &mut Vec<u8>, value: f32| -> Result<(), String> {
+        if !value.is_finite() {
+            return Err("invalid conditional movement field".into());
+        }
+        body.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    };
+    if flags & 0x200 != 0 {
+        let t = fields
+            .transport
+            .filter(|t| t.guid.0 != 0)
+            .ok_or("transport movement lacks observed transport fields")?;
+        push_packed_guid(&mut body, t.guid);
+        for value in t.point {
+            push_float(&mut body, value)?;
+        }
+        body.extend_from_slice(&t.time.to_le_bytes());
+        body.push(t.seat);
+        if fields.extra_flags & 0x0400 != 0 {
+            body.extend_from_slice(
+                &t.time2
+                    .ok_or("transport movement lacks observed interpolated time")?
+                    .to_le_bytes(),
+            );
+        }
+    }
+    if movement_requires_pitch(flags, fields.extra_flags) {
+        push_float(
+            &mut body,
+            fields.pitch.ok_or("movement lacks observed pitch")?,
+        )?;
+    }
+    body.extend_from_slice(&fields.fall_time.to_le_bytes());
+    if flags & 0x1000 != 0 {
+        for value in fields
+            .jump
+            .ok_or("falling movement lacks observed jump fields")?
+        {
+            push_float(&mut body, value)?;
+        }
+    }
+    if flags & 0x0400_0000 != 0 {
+        push_float(
+            &mut body,
+            fields
+                .spline_elevation
+                .ok_or("movement lacks observed spline elevation")?,
+        )?;
+    }
+    Ok(body)
+}
+
+fn movement_requires_pitch(flags: u32, extra: u16) -> bool {
+    flags & (0x0020_0000 | 0x0200_0000) != 0 || extra & 0x0020 != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1818,7 +1930,10 @@ pub(super) struct MovementCorrectionExpectation {
     pub counter: u32,
 }
 
-fn decode_movement_info_payload(body: &[u8], cursor: &mut usize) -> Option<(u32, u32, Vec3, f32)> {
+fn decode_movement_info_payload(
+    body: &[u8],
+    cursor: &mut usize,
+) -> Option<(u32, u32, Vec3, f32, MovementWireFields)> {
     let flags = read_u32(body, cursor)?;
     let extra_flags = read_u16(body, cursor)?;
     let client_time = read_u32(body, cursor)?;
@@ -1828,32 +1943,67 @@ fn decode_movement_info_payload(body: &[u8], cursor: &mut usize) -> Option<(u32,
         read_f32(body, cursor)?,
     );
     let orientation = read_f32(body, cursor)?;
-
-    if flags & 0x0000_0200 != 0 {
-        read_packed_guid(body, cursor)?;
-        for _ in 0..4 {
-            read_f32(body, cursor)?;
-        }
-        read_u32(body, cursor)?;
-        body.get(*cursor)?;
+    let transport = if flags & 0x200 != 0 {
+        let guid = EntityId(read_packed_guid(body, cursor)?);
+        let point = [
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+        ];
+        let time = read_u32(body, cursor)?;
+        let seat = *body.get(*cursor)?;
         *cursor += 1;
-        if extra_flags & 0x0400 != 0 {
-            read_u32(body, cursor)?;
-        }
-    }
-    if flags & (0x0020_0000 | 0x0200_0000) != 0 || extra_flags & 0x0020 != 0 {
-        read_f32(body, cursor)?;
-    }
-    read_u32(body, cursor)?;
-    if flags & 0x0000_1000 != 0 {
-        for _ in 0..4 {
-            read_f32(body, cursor)?;
-        }
-    }
-    if flags & 0x0400_0000 != 0 {
-        read_f32(body, cursor)?;
-    }
-    Some((flags, client_time, point, orientation))
+        let time2 = if extra_flags & 0x0400 != 0 {
+            Some(read_u32(body, cursor)?)
+        } else {
+            None
+        };
+        Some(TransportWireFields {
+            guid,
+            point,
+            time,
+            seat,
+            time2,
+        })
+    } else {
+        None
+    };
+    let pitch = if movement_requires_pitch(flags, extra_flags) {
+        Some(read_f32(body, cursor)?)
+    } else {
+        None
+    };
+    let fall_time = read_u32(body, cursor)?;
+    let jump = if flags & 0x1000 != 0 {
+        Some([
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+            read_f32(body, cursor)?,
+        ])
+    } else {
+        None
+    };
+    let spline_elevation = if flags & 0x0400_0000 != 0 {
+        Some(read_f32(body, cursor)?)
+    } else {
+        None
+    };
+    Some((
+        flags,
+        client_time,
+        point,
+        orientation,
+        MovementWireFields {
+            extra_flags,
+            transport,
+            pitch,
+            fall_time,
+            jump,
+            spline_elevation,
+        },
+    ))
 }
 
 /// Decode one complete WotLK MovementInfo body. Conditional fields follow the
@@ -1864,7 +2014,8 @@ pub(super) fn decode_simple_movement(
 ) -> Option<(EntityId, u32, u32, Vec3, f32)> {
     let mut cursor = 0usize;
     let guid = read_packed_guid(body, &mut cursor)?;
-    let (flags, client_time, point, orientation) = decode_movement_info_payload(body, &mut cursor)?;
+    let (flags, client_time, point, orientation, _) =
+        decode_movement_info_payload(body, &mut cursor)?;
     if cursor != body.len() || guid == 0 || !point.is_finite() || !orientation.is_finite() {
         return None;
     }
@@ -2143,7 +2294,10 @@ pub(super) fn movement_matches_bot_visual(
     visual_age: Duration,
 ) -> bool {
     // Increase the position allowance as the client trails the bot visual.
-    // The cap covers 7 yards per second during the 1.25-second echo window.
+    // A delayed client frame is an echo only inside the original visual window.
+    if visual_age >= BOT_VISUAL_ECHO_WINDOW {
+        return false;
+    }
     let max_position_drift = (ECHO_POSITION_DRIFT_YARDS
         + ECHO_DRIFT_SPEED_YARDS_PER_SECOND * visual_age.as_secs_f32())
     .min(MAX_ECHO_POSITION_DRIFT_YARDS);
@@ -2311,7 +2465,15 @@ mod movement_clock_tests {
             flags = PlayerMotion::root_flags(flags, opcode == FORCE_ROOT);
             assert_eq!(flags & 1, 0);
             assert_eq!(motion.blocked(flags), opcode == FORCE_ROOT);
-            let ack = movement_ack(correction, flags, 12, WorldPosition::default(), None);
+            let ack = movement_ack(
+                correction,
+                flags,
+                12,
+                WorldPosition::default(),
+                None,
+                MovementWireFields::default(),
+            )
+            .unwrap();
             assert_eq!(
                 validate_movement_correction_ack(ack.opcode, &ack.body, correction),
                 Ok(EntityId(3158))
@@ -2638,6 +2800,31 @@ mod movement_clock_tests {
         .unwrap();
         assert_eq!(deposit.opcode, 0x0283);
         assert_eq!(deposit.body, [0xff, 23]);
+        let withdraw = |bank_slot, clock: &mut MovementClock| {
+            encode_gameplay_command(
+                GameplayCommand::BankWithdraw {
+                    banker,
+                    item: 2589,
+                    item_guid: EntityId(99),
+                    bank_slot,
+                },
+                Some(EntityId(7)),
+                None,
+                0,
+                clock,
+            )
+        };
+        let (withdrawn, _) = withdraw(39, &mut clock).unwrap().unwrap();
+        assert_eq!(withdrawn.opcode, 0x0282);
+        assert_eq!(withdrawn.body, [0xff, 39]);
+        assert!(
+            withdraw(23, &mut clock).is_err(),
+            "never toggle an inventory source into the bank"
+        );
+        assert!(
+            withdraw(67, &mut clock).is_err(),
+            "never guess bank bag slots"
+        );
     }
 
     #[test]
@@ -3125,23 +3312,217 @@ mod movement_clock_tests {
     }
 
     #[test]
+    fn clock_rejects_samples_behind_elapsed_projection_including_wrap() {
+        for (anchor, stale) in [(10_000_u32, 9_900), (u32::MAX - 200, 20)] {
+            let mut clock = MovementClock {
+                client_time_ms: anchor,
+                anchored_at: Instant::now() - Duration::from_millis(500),
+                last_generated: Some(anchor),
+            };
+            let before = clock.current_timestamp();
+            let old_anchor = clock.anchored_at;
+            clock.observe(stale);
+            assert_eq!(clock.anchored_at, old_anchor);
+            assert!(timestamp_is_after_or_equal(
+                clock.current_timestamp(),
+                before
+            ));
+            assert!(timestamp_is_after_or_equal(clock.next_timestamp(), before));
+        }
+        let mut clock = MovementClock::default();
+        clock.observe(u32::MAX - 2);
+        assert!(timestamp_is_after_or_equal(
+            clock.next_timestamp(),
+            u32::MAX - 2
+        ));
+    }
+
+    #[test]
+    fn movement_codec_roundtrips_conditional_fields_and_ack_tails() {
+        let p = Vec3::new(1.0, 2.0, 3.0);
+        let transport = TransportWireFields {
+            guid: EntityId(99),
+            point: [0.2, 0.3, 0.4, 0.5],
+            time: 96,
+            seat: 3,
+            time2: Some(91),
+        };
+        let all = MovementWireFields {
+            extra_flags: 0x0420,
+            transport: Some(transport),
+            pitch: Some(0.3),
+            fall_time: 11,
+            jump: Some([1., 0.2, 0.9, 4.]),
+            spline_elevation: Some(2.5),
+        };
+        for (flags, fields) in [
+            (
+                0x200,
+                MovementWireFields {
+                    extra_flags: 0x0400,
+                    transport: Some(transport),
+                    ..Default::default()
+                },
+            ),
+            (
+                0x00200000,
+                MovementWireFields {
+                    pitch: Some(0.3),
+                    ..Default::default()
+                },
+            ),
+            (
+                0x02000000,
+                MovementWireFields {
+                    pitch: Some(0.4),
+                    ..Default::default()
+                },
+            ),
+            (
+                0x1000,
+                MovementWireFields {
+                    jump: all.jump,
+                    fall_time: 11,
+                    ..Default::default()
+                },
+            ),
+            (
+                0x04000000,
+                MovementWireFields {
+                    spline_elevation: all.spline_elevation,
+                    ..Default::default()
+                },
+            ),
+            (0x200 | 0x1000 | 0x02000000 | 0x04000000, all),
+        ] {
+            assert!(encode_simple_movement(EntityId(7), flags, 12, p, 0.5).is_err());
+            let encoded = encode_movement_info(EntityId(7), flags, 12, p, 0.5, fields).unwrap();
+            let mut cursor = 0;
+            assert_eq!(read_packed_guid(&encoded, &mut cursor), Some(7));
+            assert_eq!(
+                decode_movement_info_payload(&encoded, &mut cursor),
+                Some((flags, 12, p, 0.5, fields))
+            );
+            assert_eq!(cursor, encoded.len());
+            let mut request = Vec::new();
+            push_packed_guid(&mut request, EntityId(7));
+            request.extend_from_slice(&5_u32.to_le_bytes());
+            let correction = movement_correction_expectation(FORCE_ROOT, &request).unwrap();
+            let ack = movement_ack(
+                correction,
+                flags,
+                12,
+                WorldPosition {
+                    point: p,
+                    orientation: 0.5,
+                    map: 1,
+                },
+                None,
+                fields,
+            )
+            .unwrap();
+            assert_eq!(
+                validate_movement_correction_ack(ack.opcode, &ack.body, correction),
+                Ok(EntityId(7))
+            );
+            let speed_correction = movement_correction_expectation(0x00E2, &request).unwrap();
+            let speed_ack = movement_ack(
+                speed_correction,
+                flags,
+                12,
+                WorldPosition {
+                    point: p,
+                    orientation: 0.5,
+                    map: 1,
+                },
+                Some(7.0),
+                fields,
+            )
+            .unwrap();
+            assert_eq!(
+                validate_movement_correction_ack(
+                    speed_ack.opcode,
+                    &speed_ack.body,
+                    speed_correction
+                ),
+                Ok(EntityId(7))
+            );
+            assert_eq!(
+                &speed_ack.body[speed_ack.body.len() - 4..],
+                &7.0_f32.to_le_bytes()
+            );
+            assert!(
+                movement_ack(
+                    correction,
+                    flags,
+                    12,
+                    WorldPosition::default(),
+                    None,
+                    MovementWireFields::default()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn stop_and_face_clear_voluntary_flags_without_fabricating_physics() {
+        let pose = WorldPosition::default();
+        let flags = VOLUNTARY_MOVEMENT_FLAGS | 0x0100_0000;
+        for command in [
+            GameplayCommand::StopMovement,
+            GameplayCommand::FaceDirection { orientation: 0.5 },
+        ] {
+            let (frame, update) = encode_gameplay_command(
+                command.clone(),
+                Some(EntityId(7)),
+                Some(pose),
+                flags,
+                &mut MovementClock::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                decode_simple_movement(frame.opcode, &frame.body).unwrap().1,
+                0x0100_0000
+            );
+            let (_, moving, flags, _) = update.unwrap();
+            assert!(!moving);
+            assert_eq!(flags, 0x0100_0000);
+            assert!(
+                encode_gameplay_command(
+                    command,
+                    Some(EntityId(7)),
+                    Some(pose),
+                    0x1000,
+                    &mut MovementClock::default()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn time_sync_response_round_trips_counter_and_client_timestamp() {
         let frame = encode_time_sync_response(7, 12_345);
 
         assert_eq!(frame.opcode, CMSG_TIME_SYNC_RESP_OPCODE);
         assert_eq!(parse_time_sync_response(&frame.body), Some((7, 12_345)));
         assert_eq!(parse_time_sync_response(&frame.body[..7]), None);
+        assert_eq!(parse_time_sync_response(&[0; 9]), None);
     }
 
     #[test]
     fn time_sync_request_reads_counter_and_rejects_short_body() {
         assert_eq!(parse_time_sync_request(&7_u32.to_le_bytes()), Some(7));
         assert_eq!(parse_time_sync_request(&[7, 0, 0]), None);
+        assert_eq!(parse_time_sync_request(&[0; 5]), None);
     }
 
     #[test]
     fn movement_decoder_requires_complete_conditional_fields_and_no_trailing_bytes() {
-        let body = encode_simple_movement(EntityId(7), 0x01, 12, Vec3::new(1.0, 2.0, 3.0), 0.5);
+        let body =
+            encode_simple_movement(EntityId(7), 0x01, 12, Vec3::new(1.0, 2.0, 3.0), 0.5).unwrap();
         assert!(decode_simple_movement(0x0B5, &body).is_some());
 
         let mut truncated = body.clone();
@@ -3152,8 +3533,9 @@ mod movement_clock_tests {
         trailing.push(0);
         assert!(decode_simple_movement(0x0B5, &trailing).is_none());
 
-        let falling =
-            encode_simple_movement(EntityId(7), 0x1000, 12, Vec3::new(1.0, 2.0, 3.0), 0.5);
+        let mut falling =
+            encode_simple_movement(EntityId(7), 0, 12, Vec3::new(1.0, 2.0, 3.0), 0.5).unwrap();
+        falling[2..6].copy_from_slice(&0x1000_u32.to_le_bytes());
         assert!(decode_simple_movement(0x0BB, &falling).is_none());
         let mut complete_jump = falling;
         for value in [1.0_f32, 0.25, 0.75, 7.0] {
@@ -3213,7 +3595,7 @@ mod movement_clock_tests {
     fn near_teleport_request_requires_complete_movement_info() {
         let mover = EntityId(7);
         let point = Vec3::new(12.0, 25.0, 3.0);
-        let movement = encode_simple_movement(mover, 0, 123, point, 0.5);
+        let movement = encode_simple_movement(mover, 0, 123, point, 0.5).unwrap();
         let mut request = Vec::new();
         push_packed_guid(&mut request, mover);
         let guid_len = request.len();
@@ -3244,7 +3626,8 @@ mod movement_clock_tests {
     #[test]
     fn near_teleport_ack_shared_correction_contract_does_not_require_flag_echo() {
         let mover = EntityId(7);
-        let movement = encode_simple_movement(mover, 0, 123, Vec3::new(12.0, 25.0, 3.0), 0.5);
+        let movement =
+            encode_simple_movement(mover, 0, 123, Vec3::new(12.0, 25.0, 3.0), 0.5).unwrap();
         let mut request = Vec::new();
         push_packed_guid(&mut request, mover);
         let guid_len = request.len();
@@ -3285,7 +3668,8 @@ mod movement_clock_tests {
         let expected = movement_correction_expectation(0x00E2, &request).unwrap();
         assert_eq!(expected.ack_opcode, 0x00E3);
 
-        let movement = encode_simple_movement(EntityId(7), 0, 12, Vec3::new(1.0, 2.0, 3.0), 0.5);
+        let movement =
+            encode_simple_movement(EntityId(7), 0, 12, Vec3::new(1.0, 2.0, 3.0), 0.5).unwrap();
         let mut ack = Vec::new();
         push_packed_guid(&mut ack, EntityId(7));
         ack.extend_from_slice(&19_u32.to_le_bytes());

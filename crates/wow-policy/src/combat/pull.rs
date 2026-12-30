@@ -57,14 +57,13 @@ fn voluntary_pull_rejection_with_level_rule(
         return Some("invalid_position_or_map");
     }
     use crate::risk::ground_effects::{GroundEffectRisk, observed_hostile_ground_effects};
-    // Do not voluntarily begin a pull while standing in confirmed hostile
-    // ground danger. Unknown evidence alone does not change pull eligibility;
-    // the target and subsequent movement remain subject to their own checks.
-    if observed_hostile_ground_effects(snapshot, wow_domain::time::Millis::wall_clock_now().0)
-        .position_risk(player_position)
-        == GroundEffectRisk::Intersects
-    {
+    let effects =
+        observed_hostile_ground_effects(snapshot, wow_domain::time::Millis::wall_clock_now().0);
+    if effects.position_risk(player_position) == GroundEffectRisk::Intersects {
         return Some("hostile_ground_effect");
+    }
+    if effects.needs_fresh_observation_at(player_position) {
+        return Some("hostile_ground_effect_needs_fresh_observation");
     }
     let player = state
         .session
@@ -368,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_pulls_yield_only_to_confirmed_ground_hazard_at_the_player() {
+    fn optional_pulls_yield_to_confirmed_or_stale_hostile_fields_at_the_player() {
         let mut state = fixture(6, 10, 10);
         state.session.in_world = true;
         let now = wow_domain::time::Millis::wall_clock_now().0;
@@ -405,12 +404,11 @@ mod tests {
             "the distant target is not the current player location"
         );
         effect.position = position(1, 0.);
-        effect.observed_at_ms =
-            now.saturating_sub(crate::risk::ground_effects::GROUND_EFFECT_MAX_AGE_MS + 10_000);
+        effect.observed_at_ms = now.saturating_sub(40_000);
         state.entities.0.get_mut(&effect_id).unwrap().ground_effect = Some(Box::new(effect));
         assert!(
-            safe(&state),
-            "stale ground evidence does not establish active danger"
+            !safe(&state),
+            "currently observed hostile ground evidence does not age into safety"
         );
     }
 

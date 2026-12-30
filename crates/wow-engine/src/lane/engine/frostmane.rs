@@ -3,10 +3,7 @@ use wow_policy::questing::frostmane;
 
 impl LaneEngine {
     pub(super) fn defer_frostmane_exploration(&mut self) {
-        self.search_retry_after.insert(
-            (FROSTMANE_HOLD_QUEST_ID, usize::MAX, 0),
-            Instant::now() + QUEST_SEARCH_RETRY_DELAY,
-        );
+        self.defer_search((FROSTMANE_HOLD_QUEST_ID, usize::MAX, 0));
     }
 
     pub(super) async fn tick_frostmane_exploration(&mut self, snapshot: &Snapshot) -> bool {
@@ -27,11 +24,7 @@ impl LaneEngine {
         if let Some(attempt) = self.frostmane_exploration_attempt {
             if attempt.payload == player {
                 self.defer_frostmane_exploration();
-                self.waiting(if Instant::now() < attempt.deadline {
-                    "Frostmane Hold exploration submitted; awaiting authoritative quest completion".into()
-                } else {
-                    "Frostmane Hold exploration confirmation expired; deferring uncertain credit without replay".into()
-                });
+                self.waiting("Frostmane Hold exploration submitted; deferring uncertain credit without replay".into());
                 return true;
             }
             // A different authoritative character does not inherit this attempt.

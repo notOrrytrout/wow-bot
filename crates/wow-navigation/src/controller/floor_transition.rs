@@ -104,12 +104,11 @@ fn directed_floor_portal_crossing(
     boundary: [Vec3; 2],
     sides: [Vec3; 2],
 ) -> bool {
-    let [p, q] = boundary;
-    let side = |point: Vec3| (q.x - p.x) * (point.y - p.y) - (q.y - p.y) * (point.x - p.x);
+    let side = |point| portal_side(boundary, point);
     let (upper, lower) = (side(sides[0]), side(sides[1]));
     upper * lower < 0.
-        && side(from.point) * upper >= 0.
-        && side(to.point) * lower >= 0.
+        && side(from.point) * upper > 0.
+        && side(to.point) * lower > 0.
         && crosses_exact_ground_portal(&[from, to], boundary)
 }
 
@@ -1068,6 +1067,38 @@ impl MovementController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directed_floor_portal_requires_actual_change_to_the_expected_side() {
+        let pose = |x, y, z| WorldPosition {
+            map: 0,
+            point: Vec3::new(x, y, z),
+            orientation: 0.,
+        };
+        let boundary = [Vec3::new(0., -1., 0.), Vec3::new(0., 1., 0.)];
+        let a = pose(-1., 0., 0.);
+        let b = pose(1., 0., 0.);
+        let on = pose(0., 0., 0.);
+        let sides = [a.point, b.point];
+        assert!(directed_floor_portal_crossing(a, b, boundary, sides));
+        assert!(!directed_floor_portal_crossing(b, a, boundary, sides));
+        assert!(!directed_floor_portal_crossing(a, on, boundary, sides));
+        assert!(!directed_floor_portal_crossing(on, b, boundary, sides));
+        assert!(!directed_floor_portal_crossing(a, a, boundary, sides));
+        assert!(!directed_floor_portal_crossing(
+            pose(-1., 0., 5.),
+            pose(1., 0., 5.),
+            boundary,
+            sides
+        ));
+        assert!(!directed_floor_portal_crossing(
+            pose(-1., 2., 0.),
+            pose(1., 2., 0.),
+            boundary,
+            sides
+        ));
+    }
+
     #[test]
     #[ignore = "requires deployed assets; exact production transition selector/crossing contact diagnostic"]
     fn production_transition_selector_actual_directed_contact_evidence() {

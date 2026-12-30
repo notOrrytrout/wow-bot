@@ -5,7 +5,6 @@ use wow_policy::combat::shaman::select_support_totem;
 #[derive(Default)]
 pub(super) struct TotemDispatch {
     attempted_revision: [Option<u64>; 4],
-    next_placement_at: Option<Instant>,
     last_mana: Option<u32>,
 }
 
@@ -37,14 +36,6 @@ impl LaneEngine {
         {
             return None;
         }
-        let now = Instant::now();
-        if self
-            .shaman_totems
-            .next_placement_at
-            .is_some_and(|at| at > now)
-        {
-            return None;
-        }
         let owner = EntityId(snapshot.state.session.character_guid?);
         let mana = snapshot.state.entities.0.get(&owner)?.power?.0;
         if self.shaman_totems.last_mana == Some(mana) {
@@ -71,7 +62,6 @@ impl LaneEngine {
             // this slot against the same evidence; restore it on a server
             // replacement, exact removal, or a new world scope.
             self.shaman_totems.attempted_revision[plan.slot as usize] = Some(plan.vacant_revision);
-            self.shaman_totems.next_placement_at = Some(now + Duration::from_secs(6));
             self.shaman_totems.last_mana = Some(mana);
             if self.diagnostics.is_some() {
                 self.combat_evidence.record_selection(
@@ -205,12 +195,8 @@ mod tests {
         );
         assert!(engine.pending_movement.is_none());
 
-        // Even after the pacing interval, the old vacancy does not authorize
-        // another cast; normal damage keeps running instead.
-        engine.shaman_totems.next_placement_at = Some(Instant::now());
-        engine
-            .combat_evidence
-            .expire_recovery_cast_response_for_test();
+        // Changed mana alone does not authorize the same vacancy again.
+        // Normal damage remains eligible immediately.
         engine.last_survival_attack = None;
         engine
             .state

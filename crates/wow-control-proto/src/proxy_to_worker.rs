@@ -124,11 +124,10 @@ pub struct PhysicalLootLease {
     pub manual_ambiguous: bool,
 }
 impl PhysicalLootLease {
+    /// A published lease is a real, unsettled wire request. A local receipt
+    /// deadline cannot establish that the realm closed it, even for an object use.
     pub fn blocks_taxi(self) -> bool {
-        self.manual_ambiguous
-            || !(self.kind == PhysicalLootKind::ObjectUse
-                && self.quarantined
-                && !self.response_seen)
+        true
     }
 }
 
@@ -378,7 +377,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
             if matches!(*value, ProtocolObservation::LootReleasedWithoutWindow { target: wow_domain::EntityId(42), action: wow_domain::ActionId(91) }))
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
     }
 
     #[test]
@@ -412,8 +411,8 @@ mod tests {
         assert!(
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::LootPhysicalState(value) if value == state)
         );
-        assert!(!state.lease.unwrap().blocks_taxi());
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
+        assert!(state.lease.unwrap().blocks_taxi());
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
     }
 
     #[test]
@@ -450,7 +449,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),
             ProxyToWorker::ActionResult {action:ActionId(8),result:ActionTransportResult::Accepted,loot_admission:Some(value)} if value==binding)
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
     }
 
     #[test]
@@ -498,7 +497,7 @@ mod tests {
                 matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),ProxyToWorker::LootSemantic(value) if value==event)
             );
         }
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 14);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
     }
 
     #[test]

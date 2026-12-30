@@ -795,6 +795,7 @@ pub(super) enum VisionRepairMode {
     StalledOpening,
     ShortObstruction,
     StructuralDeparture,
+    SupplementalOpening,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,6 +811,64 @@ impl VisionRepairSource {
             #[cfg(test)]
             Self::Synthetic => true,
         }
+    }
+
+    fn same_supported_origin(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Assets(old), Self::Assets(new)) => {
+                old.origin_surface().is_some()
+                    && old.origin_surface() == new.origin_surface()
+                    && new.current()
+                    && old.clone().include_current_survey(new)
+            }
+            #[cfg(test)]
+            (Self::Synthetic, Self::Synthetic) => true,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
+/// Exact observed yaw fences worker results. The memo itself compares known
+/// coverage on the existing ten-degree ray spacing, not yaw jitter or age.
+#[derive(Clone, Debug)]
+struct SupplementalBasis {
+    actor_yaw: f32,
+    known: Vec<(u8, f32, wow_navigation::detour::VisionDirectionalReason)>,
+}
+
+impl SupplementalBasis {
+    fn new(actor_yaw: f32, frame: &wow_navigation::detour::LocalVisionFrame) -> Self {
+        use wow_navigation::detour::VisionDirectionalReason::*;
+        let known = frame
+            .directional_evidence()
+            .into_iter()
+            .filter_map(|ray| {
+                if ray.checked_depth_yards <= 0. && matches!(ray.reason, Unknown | Occluded) {
+                    return None;
+                }
+                let sector = (ray.heading.to_degrees().rem_euclid(360.) / 10.).round() as u8 % 36;
+                Some((sector, ray.checked_depth_yards, ray.reason))
+            })
+            .collect();
+        Self { actor_yaw, known }
+    }
+
+    fn unchanged_or_weaker(&self, next: &Self) -> bool {
+        next.known.iter().all(|(sector, depth, reason)| {
+            self.known
+                .iter()
+                .any(|(before_sector, before_depth, before_reason)| {
+                    before_sector == sector
+                        && before_depth >= depth
+                        && (before_reason == reason
+                            || matches!(
+                                reason,
+                                wow_navigation::detour::VisionDirectionalReason::Unknown
+                                    | wow_navigation::detour::VisionDirectionalReason::Occluded
+                            ))
+                })
+        })
     }
 }
 
@@ -827,6 +886,9 @@ pub(super) struct VisionRepair {
     source: VisionRepairSource,
     pub(super) mode: VisionRepairMode,
     pub(super) opening: Option<Vec3>,
+    opening_depth: usize,
+    supplemental_basis: Option<SupplementalBasis>,
+    supplemental_assets: Option<wow_navigation::VisionAssetEvidence>,
 }
 
 impl VisionRepair {
@@ -852,6 +914,10 @@ impl VisionRepair {
             source,
             mode,
             opening,
+            opening_depth: opening.map_or(0, |point| frame.verified_opening_direction_depth(point)),
+            supplemental_basis: (mode == VisionRepairMode::SupplementalOpening)
+                .then(|| SupplementalBasis::new(vision.origin.orientation, frame)),
+            supplemental_assets: None,
         }
     }
 
@@ -869,6 +935,21 @@ impl VisionRepair {
             && self.destination == destination
             && self.range == range
             && self.source.current()
+            && self
+                .supplemental_basis
+                .as_ref()
+                .is_none_or(|basis| origin.orientation == basis.actor_yaw)
+            && self
+                .supplemental_assets
+                .as_ref()
+                .is_none_or(wow_navigation::VisionAssetEvidence::current)
+    }
+
+    pub(super) fn record_supplemental_assets(
+        &mut self,
+        assets: wow_navigation::VisionAssetEvidence,
+    ) {
+        self.supplemental_assets = Some(assets);
     }
 
     fn same_site(&self, other: &Self) -> bool {
@@ -881,7 +962,20 @@ impl VisionRepair {
             && self.anchor == other.anchor
             && self.support == other.support
             && self.mode == other.mode
-            && self.source == other.source
+            && (if self.mode == VisionRepairMode::SupplementalOpening {
+                self.source.same_supported_origin(&other.source)
+            } else {
+                self.source == other.source
+            })
+            && match (&self.supplemental_basis, &other.supplemental_basis) {
+                (Some(old), Some(new)) => old.unchanged_or_weaker(new),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.supplemental_assets.as_ref().is_none_or(wow_navigation::VisionAssetEvidence::current)
+            // A newly observed contiguous clear row can reopen this direction;
+            // a reduced/unchanged survey cannot invalidate negative evidence.
+            && other.opening_depth <= self.opening_depth
             && match (self.blocked, other.blocked) {
                 (Some(a), Some(b)) => a == b || same_approach(self.origin, a, other.origin, b),
                 (None, None) => true,
@@ -899,12 +993,18 @@ impl VisionRepair {
 pub(super) struct VisionRepairAttempt {
     pub(super) key: VisionRepair,
     pub(super) completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) supplemental_frame:
+        Option<std::sync::Arc<std::sync::OnceLock<wow_navigation::detour::LocalVisionFrame>>>,
+    pub(super) sensor_lease: Option<std::sync::Arc<super::local_vision::VisionScanLease>>,
 }
 impl VisionRepairAttempt {
     pub(super) fn new(key: VisionRepair) -> Self {
         Self {
+            supplemental_frame: (key.mode == VisionRepairMode::SupplementalOpening)
+                .then(Default::default),
             key,
             completed: Default::default(),
+            sensor_lease: None,
         }
     }
 }
