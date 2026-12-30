@@ -661,23 +661,11 @@ impl LaneEngine {
     ) -> Option<(Vec3, Option<ground_history::VisionRepair>)> {
         use ground_history::VisionRepairMode::*;
         let mode = if exact { ExactOpening } else { StalledOpening };
-        let candidates = if exact {
-            frame.ranked_verified_openings()
-        } else {
-            // Preserve the original two-scan advisory preference. Once that
-            // exact opening was consumed, only try independently verified
-            // distinct alternatives from this same bounded survey.
-            let preferred = frame.preferred_opening()?;
-            std::iter::once(preferred)
-                .chain(
-                    frame
-                        .ranked_verified_openings()
-                        .into_iter()
-                        .filter(|point| *point != preferred),
-                )
-                .take(4)
-                .collect()
-        };
+        let mut candidates = frame.ranked_verified_openings();
+        // Keep the two-scan advisory fallback only when there is no verified side.
+        if !exact && candidates.is_empty() {
+            candidates.push(frame.preferred_opening()?);
+        }
         let mut eligible = candidates
             .into_iter()
             .filter_map(|point| {
@@ -706,6 +694,18 @@ impl LaneEngine {
         locomotion: LocomotionMode,
         route_state: VisionRouteState,
     ) -> bool {
+        self.repair_vision_route(movement, player, locomotion, route_state, false)
+            .await
+    }
+
+    pub(super) async fn repair_vision_route(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        locomotion: LocomotionMode,
+        route_state: VisionRouteState,
+        step_blocked: bool,
+    ) -> bool {
         if !self.vision_repair_eligible(movement) {
             return false;
         }
@@ -718,6 +718,19 @@ impl LaneEngine {
         let blocked = self.blocked_edge(player);
         let exact_obstruction = route_state == VisionRouteState::Failed && blocked.is_some();
         let now = Instant::now();
+        // A rejected step and a current blocked center give independent evidence.
+        // Without a segment witness, retain the ordinary opening history.
+        let confirmed_center = step_blocked
+            && !exact_obstruction
+            && route_state == VisionRouteState::Failed
+            && self
+                .local_vision
+                .latest_fresh(context, now)
+                .is_some_and(|(frame, _)| {
+                    frame.sampled_at >= movement.retry.last_progress_at
+                        && frame.verified_center_blocked()
+                        && !frame.drop_ahead
+                });
         let structural_departure = route_state == VisionRouteState::Failed
             && !self.short_recovery_combat_active()
             && !movement.purpose.checks_combat_route_risk()
@@ -733,7 +746,7 @@ impl LaneEngine {
             );
         let admitted = if structural_departure {
             false
-        } else if exact_obstruction {
+        } else if exact_obstruction || confirmed_center {
             self.local_vision.should_replan_exact_obstruction(
                 context,
                 now,
@@ -818,7 +831,7 @@ impl LaneEngine {
                 "movement_id":movement.runtime.id.0, "map":player.map, "origin":player,
                 "destination":movement.destination, "opening":opening.map(|hint| hint.point),
                 "route_state":format!("{route_state:?}"),
-                "exact_static_obstruction":exact_obstruction,"short_recovery":short_recovery,"structural_departure":structural_departure,
+                "confirmed_center":confirmed_center,"exact_static_obstruction":exact_obstruction,"short_recovery":short_recovery,"structural_departure":structural_departure,
                 "vision_origin_provenance":origin_provenance,
             }),
         );
@@ -854,7 +867,7 @@ impl LaneEngine {
                 separation: None,
             });
         }
-        if exact_obstruction || structural_departure {
+        if exact_obstruction || confirmed_center || structural_departure {
             movement.route_turn = super::route_turn::RouteTurn::Obstruction;
         }
         self.waiting(
@@ -1894,6 +1907,55 @@ mod tests {
         );
         assert!(movement.runtime.route.is_some());
         assert!(proxy.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_step_uses_one_current_verified_side_without_an_edge_witness() {
+        use wow_navigation::vmap::StaticClearance;
+        for (verified, after_progress, blocked) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let (mut engine, mut proxy, player, context, now) = fixture();
+            let mut movement = engine.pending_movement.take().unwrap();
+            let at = now - Duration::from_millis(250);
+            if !after_progress {
+                movement.retry.last_progress_at = now;
+            }
+            let mut sample = frame(context, at, VisionCell::Blocked);
+            if verified {
+                for row in &mut sample.static_clearance {
+                    row[0..VISION_COLUMNS / 2].fill(StaticClearance::Clear);
+                }
+            }
+            let sides = sample.ranked_verified_openings();
+            assert_eq!(!sides.is_empty(), verified);
+            assert!(engine.local_vision.record_test_frame(
+                context,
+                at,
+                at + Duration::from_millis(10),
+                Some(sample)
+            ));
+            let repaired = engine
+                .repair_vision_route(
+                    &mut movement,
+                    player,
+                    LocomotionMode::Ground,
+                    VisionRouteState::Failed,
+                    blocked,
+                )
+                .await;
+            assert_eq!(repaired, verified && after_progress && blocked);
+            if repaired {
+                assert!(sides.contains(&movement.vision_via.as_ref().unwrap().point));
+                assert!(movement.runtime.route.is_none());
+            } else {
+                assert!(movement.runtime.route.is_some());
+            }
+            assert!(proxy.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

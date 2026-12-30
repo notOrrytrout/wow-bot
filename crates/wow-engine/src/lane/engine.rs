@@ -21046,11 +21046,12 @@ impl LaneEngine {
                 }
                 if matches!(error, wow_navigation::NavigationError::LocalGeometryBlocked) {
                     if self
-                        .try_vision_route_repair(
+                        .repair_vision_route(
                             &mut movement,
                             player,
                             locomotion,
                             local_vision::VisionRouteState::Failed,
+                            true,
                         )
                         .await
                     {
