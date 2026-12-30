@@ -1131,6 +1131,12 @@ impl AdmittedGroundHorizon {
         raw_repeats: bool,
         allow_crossing: bool,
     ) -> Option<Self> {
+        // The checked prefix starts at the player contact, unlike a raw mesh route.
+        if let [origin, next, ..] = proof.segment.points()
+            && !trail.allows_replacement_step(*origin, *next)
+        {
+            return None;
+        }
         let mut discarded_returning_tail = false;
         let crossing = if trail.returns_checked_horizon(proof.segment.points()) {
             if !allow_crossing {
@@ -18155,6 +18161,7 @@ impl LaneEngine {
                         )
                         .is_ok()
                             && planning_ground_risk.allows_step(route_start, next)
+                            && trail.allows_replacement_step(route_start.point, next)
                             && (separation.is_none()
                                 || trail.allows_separation_step(route_start.point, next))
                     };

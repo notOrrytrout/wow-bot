@@ -197,6 +197,8 @@ fn parallel_retrace_overlap(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> bool {
 pub(super) struct Trail {
     failed: VecDeque<[Vec3; 2]>,
     points: VecDeque<ObservedTrailPoint>,
+    // Keep short final steps even when the loop detector coalesces them.
+    last_leg: [Option<Vec3>; 2],
     separation_origins: Vec<Vec3>,
     used_crossings: Vec<CrossingReservation>,
     active_crossing: Option<Box<ActiveCrossing>>,
@@ -490,6 +492,9 @@ impl Trail {
         point: Vec3,
         observation: Option<GroundHistoryObservation>,
     ) -> ObservationOutcome {
+        if self.last_leg[1] != Some(point) {
+            self.last_leg = [self.last_leg[1], Some(point)];
+        }
         let mut arc = 0.;
         let mut append = true;
         if let Some(previous) = self.points.back() {
@@ -541,6 +546,18 @@ impl Trail {
         }
         self.separation_origins.push(origin);
         true
+    }
+
+    pub(super) fn allows_replacement_step(&self, origin: Vec3, next: Vec3) -> bool {
+        let [Some(previous), Some(current)] = self.last_leg else {
+            return true;
+        };
+        // A move to a different contact invalidates this incoming heading.
+        current != origin
+            || !wow_navigation::route_reverses_heading(
+                &[origin, next],
+                (origin.x - previous.x, origin.y - previous.y),
+            )
     }
 
     pub(super) fn recovery_departure(
@@ -1044,6 +1061,32 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_uses_last_executed_leg_across_stops() {
+        for (previous, current, next) in [
+            (
+                Vec3::new(-5597.655, -507.51172, 401.21722),
+                Vec3::new(-5597.542, -507.6416, 401.24658),
+                Vec3::new(-5598.2393, -507.633, 401.20322),
+            ),
+            (
+                Vec3::new(-6156.72, 382.8129, 395.92636),
+                Vec3::new(-6156.1387, 382.86722, 395.54242),
+                Vec3::new(-6156.5776, 383.2864, 395.85507),
+            ),
+        ] {
+            let mut trail = Trail::default();
+            trail.observe(previous);
+            assert!(trail.allows_replacement_step(current, next));
+            trail.observe(current);
+            trail.observe(current);
+            assert!(!trail.allows_replacement_step(current, next));
+            let forward = Vec3::new(current.x + 0.5, current.y, current.z);
+            assert!(trail.allows_replacement_step(current, forward));
+            assert!(trail.allows_replacement_step(forward, next));
+        }
+    }
 
     #[test]
     fn failed_approach_tracks_direction_across_step_boundaries() {
